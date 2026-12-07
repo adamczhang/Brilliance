@@ -238,6 +238,49 @@ def judge_text(text, judge, tok, exit_code=None):
     return problems, details, counts, skips
 
 
+# A smoke summary's layout line (win/investigations/release/smoke.ps1, and any release kit's runner that
+# writes the same summary): "layout <tag>: <profile> on bus(es) <buses>".
+SMOKE_LAYOUT = re.compile(r"\blayout (\S+): (\S+) on bus\(es\) ([0-9][0-9,]*)")
+
+
+def readme_smokes(repo):
+    """win/tools/recommended_quants.py's list for `repo` (loaded by path: the runner runs with -I)."""
+    spec = importlib.util.spec_from_file_location(
+        "recommended_quants", os.path.join(os.path.dirname(os.path.abspath(__file__)), "recommended_quants.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.readme_smokes(repo)
+
+
+def smoke_coverage(smokes, paths, texts):
+    """A gate that lists its smokes (`smokes`: [{"profile", "tp"}], the release's model-smoke list):
+    every listed profile has a summary among the logs, on as many cards as its `tp`, and no summary is
+    for a profile outside the list. Each log passing on its own is the per_log judge's part.
+    Returns (problems, details)."""
+    want = {s["profile"]: int(s.get("tp", 1)) for s in smokes}
+    seen, problems = {}, []
+    for p, t in zip(paths, texts):
+        hits = SMOKE_LAYOUT.findall(t)
+        if not hits:
+            problems.append("%s: no 'layout <tag>: <profile> on bus(es) <buses>' line" % os.path.basename(p))
+        for _tag, prof, buses in hits:
+            n = len([b for b in buses.split(",") if b])
+            if prof not in want:
+                problems.append("%s: a smoke of %s, which the plan's smoke list does not name"
+                                % (os.path.basename(p), prof))
+            elif n != want[prof]:
+                problems.append("%s: %s on %d card(s) (%s), the plan says %d"
+                                % (os.path.basename(p), prof, n, buses, want[prof]))
+            else:
+                seen.setdefault(prof, []).append(buses)
+    missing = [s for s in want if s not in seen]
+    if missing:
+        problems.append("no smoke for %s (the plan's smoke list)" % ", ".join(missing))
+    details = ["smokes: %d of %d listed profiles have a summary (%s)"
+               % (len(seen), len(want), "; ".join("%s on %s" % (k, ",".join(v)) for k, v in sorted(seen.items())))]
+    return problems, details
+
+
 CTEST_SUMMARY = re.compile(r"^(\d+)% tests passed(?:, (\d+) tests? failed)? out of (\d+)", re.MULTILINE)
 CTEST_NOTRUN = re.compile(r"^\s*(\d+) - (\S+) \((Skipped|Not Run|Disabled)\)", re.MULTILINE)
 CTEST_FAILED = re.compile(r"^\s*(\d+) - (\S+) \((Failed|Timeout|SEGFAULT|Exception|[^)]*)\)", re.MULTILINE)
@@ -373,7 +416,7 @@ class Runner:
                 "candidate": {"zip_sha256": self.cand.zip_sha256, "source_commit": self.cand.commit}}
 
     def result(self, gate, verdict, reason, **kw):
-        r = {"id": gate["id"], "title": gate.get("title", ""), "kind": gate["kind"],
+        r = {"id": gate["id"], "title": gate.get("title", ""), "kind": gate["kind"], "step": gate.get("step"),
              "class": gate.get("class", "D"), "required": bool(gate.get("required", True)),
              "verdict": verdict, "reason": reason, "binding": kw.pop("binding", "none"),
              "min_binding": gate.get("min_binding", "verified" if gate["kind"] == "log" else "run"),
@@ -691,6 +734,22 @@ class Runner:
         details += de
         counts.update(co)
         skips = sk
+        if gate.get("smokes") is not None:
+            smokes, why = gate["smokes"], []
+            if smokes == "readme":
+                # The list is README's recommended quants in the source tree, derived now, never copied
+                # (the owner, 2026-12-06): a changed recommendation is smoked by the next release.
+                smokes, why = readme_smokes(self.cand.source or REPO)
+                details.append("smoke list from %s's README: %s" % ("the source tree" if self.cand.source else "the runner's checkout",
+                                                                    ", ".join("%s (%d card%s)" % (s["profile"], s["tp"], "s" if s["tp"] > 1 else "")
+                                                                              for s in smokes)))
+            problems += ["README's recommended quants: %s" % w for w in why]
+            if smokes:
+                pr, de = smoke_coverage(smokes, paths, texts)
+                problems += pr
+                details += de
+            elif not why:
+                problems.append("the smoke list is empty")
         if ev.get("exit") is not None and gate.get("judge", {}).get("exit") is not None \
                 and ev["exit"] != gate["judge"]["exit"]:
             problems.append("the inputs record exit %s, expected %s" % (ev["exit"], gate["judge"]["exit"]))
@@ -1138,10 +1197,15 @@ def render_md(rec):
          "| Run | %s to %s |" % (rec["started"]["clock"], (rec.get("finished") or {}).get("clock", "?")),
          "| Leases | cards %s; solo window: %s |" % (",".join(map(str, rec["leases"]["cards"])) or "none",
                                                      rec["leases"]["solo_window"] or "none"),
-         "", "| Gate | Verdict | Bound | Reason |", "|---|---|---|---|"]
+         ""]
+    # A plan with release steps (`steps`, each gate's `step`) gets a Step column, in the plan's order.
+    stepped = any(g.get("step") is not None for g in rec["gates"])
+    L += (["| Step | Gate | Verdict | Bound | Reason |", "|---|---|---|---|---|"] if stepped
+          else ["| Gate | Verdict | Bound | Reason |", "|---|---|---|---|"])
     for g in rec["gates"]:
-        L.append("| %s%s | %s | %s | %s |" % (g["id"], "" if g["required"] else " (optional)", g["verdict"].upper(),
-                                              g["binding"], g["reason"].replace("|", "\\|")))
+        row = "%s%s | %s | %s | %s |" % (g["id"], "" if g["required"] else " (optional)", g["verdict"].upper(),
+                                        g["binding"], g["reason"].replace("|", "\\|"))
+        L.append(("| %s | " % ("" if g.get("step") is None else g["step"]) if stepped else "| ") + row)
     if s["failed"] or s["not_ready"]:
         L += ["", "## Not ready", ""]
         L += ["- failed: %s" % x for x in s["failed"]]
@@ -1181,11 +1245,25 @@ def check_plan(plan):
     gates = plan.get("gates")
     if not gates or gates[0].get("kind") != "identity":
         raise UsageError("a plan's first gate is the identity gate (kind 'identity')")
+    # Optional release steps: `steps` [{"n", "title"}]; then every gate but the identity gate names its
+    # `step`, one of them (the release process's five steps, the owner 2026-12-06).
+    steps = plan.get("steps")
+    if steps is not None:
+        if not isinstance(steps, list) or not steps or not all(isinstance(s, dict) and s.get("n") is not None
+                                                                and s.get("title") for s in steps):
+            raise UsageError("steps is a non-empty list of {\"n\", \"title\"}")
+        step_ns = [s["n"] for s in steps]
+        if len(set(step_ns)) != len(step_ns):
+            raise UsageError("steps: a step number is repeated")
     seen = set()
     for g in gates:
         if g.get("id") in seen or not g.get("id"):
             raise UsageError("gate id %r missing or repeated" % g.get("id"))
         seen.add(g["id"])
+        if steps is not None and g.get("kind") != "identity" and g.get("step") not in step_ns:
+            raise UsageError("gate %s: step %r is not one of the plan's steps %s" % (g["id"], g.get("step"), step_ns))
+        if steps is None and "step" in g:
+            raise UsageError("gate %s names a step, and the plan has no steps" % g["id"])
         if g.get("kind") not in KINDS:
             raise UsageError("gate %s: kind %r is not one of %s" % (g["id"], g.get("kind"), ", ".join(KINDS)))
         if g.get("class", "D") not in CLASSES:
@@ -1196,6 +1274,10 @@ def check_plan(plan):
             raise UsageError("gate %s: a command gate needs argv" % g["id"])
         if g["kind"] == "checks" and not g.get("folder"):
             raise UsageError("gate %s: a checks gate needs folder" % g["id"])
+        if "smokes" in g and g["smokes"] != "readme" and (
+                not isinstance(g["smokes"], list) or not g["smokes"] or
+                not all(isinstance(s, dict) and s.get("profile") for s in g["smokes"])):
+            raise UsageError("gate %s: smokes is \"readme\" or a non-empty list of {\"profile\", \"tp\"}" % g["id"])
         for pat in g.get("judge", {}).get("require", []) + g.get("judge", {}).get("forbid", []):
             re.compile(pat)
     return gates

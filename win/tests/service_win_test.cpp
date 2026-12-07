@@ -276,6 +276,63 @@ TEST(service_parse_refusals) {
     CHECK_EQ(refusal({"--service", "S", "--config", "c", "--stop-timeout", "86400"}), "(accepted)");
 }
 
+/* ------------------------------------------------------------------ --service-config (issue #7) */
+namespace {
+std::string config_refusal(std::vector<std::string> a, svc::ConfigArgs* out = nullptr) {
+    a.insert(a.begin(), {"radiance.exe", "--service-config"});
+    std::vector<char*> v = argv_of(a);
+    svc::ConfigArgs c;
+    std::string why;
+    const bool ok = svc::parse_config((int)a.size(), v.data(), &c, &why);
+    if (out) *out = c;
+    return ok ? "(accepted)" : why;
+}
+}   // namespace
+
+TEST(service_config_parse) {
+    svc::ConfigArgs c;
+    REQUIRE_EQ(config_refusal({"Brl-S", "--failure-actions", "86400", "restart/120000,none/0"}, &c), "(accepted)");
+    CHECK(c.kind == svc::ConfigArgs::Kind::FailureActions);
+    CHECK_EQ(c.name, "Brl-S");
+    CHECK_EQ(c.reset_s, 86400u);
+    REQUIRE_EQ(c.actions.size(), 2u);
+    CHECK_EQ(c.actions[0].first, 1u);   // SC_ACTION_RESTART
+    CHECK_EQ(c.actions[0].second, 120000u);
+    CHECK_EQ(c.actions[1].first, 0u);   // SC_ACTION_NONE
+    CHECK_EQ(c.actions[1].second, 0u);
+    REQUIRE_EQ(config_refusal({"Brl-S", "--failure-actions", "86400", "none/0"}, &c), "(accepted)");
+    REQUIRE_EQ(c.actions.size(), 1u);
+    CHECK_EQ(c.actions[0].first, 0u);
+    REQUIRE_EQ(config_refusal({"Brl-S", "--failure-actions-flag", "1"}, &c), "(accepted)");
+    CHECK(c.kind == svc::ConfigArgs::Kind::NonCrashFlag);
+    CHECK_EQ(c.value, 1u);
+    REQUIRE_EQ(config_refusal({"Brl-S", "--failure-actions-flag", "0"}, &c), "(accepted)");
+    CHECK_EQ(c.value, 0u);
+    REQUIRE_EQ(config_refusal({"Brl-S", "--preshutdown-ms", "600000"}, &c), "(accepted)");
+    CHECK(c.kind == svc::ConfigArgs::Kind::Preshutdown);
+    CHECK_EQ(c.value, 600000u);
+}
+
+TEST(service_config_refusals) {
+    CHECK(contains(config_refusal({}), "a service name and one setting are needed"));
+    CHECK(contains(config_refusal({"Brl-S"}), "a service name and one setting are needed"));
+    CHECK(contains(config_refusal({"a\\b", "--preshutdown-ms", "1"}), "is not a service name"));
+    CHECK(contains(config_refusal({"--preshutdown-ms", "1", "x"}), "is not a service name"));
+    CHECK(contains(config_refusal({"Brl-S", "--failure-actions", "86400"}), "needs RESET_SECONDS ACTIONS"));
+    CHECK(contains(config_refusal({"Brl-S", "--preshutdown-ms", "1", "2"}), "takes only one value"));
+    for (const char* bad : {"reboot/1000", "restart", "restart/", "restart/x", "none/0,", ",none/0", "restart/-1",
+                            "none/0,,none/0", "restart/99999999999"})
+        CHECK(contains(config_refusal({"Brl-S", "--failure-actions", "86400", bad}), "an action is restart/MS or none/MS"));
+    CHECK(contains(config_refusal({"Brl-S", "--failure-actions", "1d", "none/0"}), "the reset period is whole seconds"));
+    CHECK(contains(config_refusal({"Brl-S", "--failure-actions", "86400",
+                                   "none/0,none/0,none/0,none/0,none/0,none/0,none/0,none/0,none/0"}), "at most 8 actions"));
+    for (const char* bad : {"yes", "2", "", "-1"})
+        CHECK(contains(config_refusal({"Brl-S", "--failure-actions-flag", bad}), "takes 0 or 1"));
+    for (const char* bad : {"0", "-5", "x", "1s", ""})
+        CHECK(contains(config_refusal({"Brl-S", "--preshutdown-ms", bad}), "milliseconds from 1"));
+    CHECK(contains(config_refusal({"Brl-S", "--start-type", "auto"}), "is not a setting --service-config makes"));
+}
+
 TEST(service_default_log_beside_the_config) {
     CHECK_EQ(svc::default_log("C:\\ProgramData\\Brilliance\\services\\S\\S.yaml"),
              "C:\\ProgramData\\Brilliance\\services\\S\\S.log");

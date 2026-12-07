@@ -13,6 +13,7 @@
 #include "sample/host_ref.h"
 #include "sample/mtp_couple_evidence.h"
 #include "sample/sampler.h"
+#include "ppc/wire.h"
 #include "sample/vocab_view.h"
 #include "text/tokenizer.h"
 
@@ -3822,6 +3823,53 @@ TEST(a_follower_loading_rank_0s_packet_stages_what_its_own_build_would) {
             REQUIRE(nfail > 0);
             CHECK_OK(l.load_packet(sec.data(), nfail, 2, &skip));
             CHECK(skip);
+
+            /* ppcdraft-041: a drafter pass's greedy build crosses as a header alone. The follower
+             * makes the same build itself, into its greedy stage: the step's params, which its
+             * sampler upload may still be reading, are left exactly as loaded. */
+            {
+                std::vector<uint8_t> step_pk((size_t)own[0]->packet_bound(r - 1));
+                REQUIRE_OK(own[0]->build_step(reqs, 7));
+                const int64_t ns = own[0]->write_packet(r - 1, step_pk.data(),
+                                                        (int64_t)step_pk.size(), 3, 7, RAD_OK);
+                REQUIRE(ns > 0);
+                REQUIRE_OK(l.load_packet(step_pk.data(), ns, 3, &skip));
+            }
+            int64_t n_step = 0;
+            const DeviceSampleParams* step_rows = l.staged_params(&n_step);
+            REQUIRE(n_step > 0);
+            const std::vector<uint8_t> before((const uint8_t*)step_rows,
+                                              (const uint8_t*)(step_rows + n_step));
+            for (const int64_t rows : { (int64_t)2, (int64_t)0 }) {
+                REQUIRE_OK(own[0]->build_greedy(rows));
+                REQUIRE_OK(f.build_greedy(rows));
+                const uint64_t seq = rows ? 4 : 5;
+                const int64_t ng = own[0]->write_packet(r - 1, sec.data(), (int64_t)sec.size(), seq,
+                                                        7, RAD_OK);
+                CHECK_EQ(ng, (int64_t)sizeof(ppc::SampHdr));
+                REQUIRE_OK(l.load_packet(sec.data(), ng, seq, &skip));
+                CHECK(!skip);
+                int64_t ngf = -1, ngl = -1;
+                const DeviceSampleParams* gf = f.staged_params(&ngf);
+                const DeviceSampleParams* gl = l.staged_params(&ngl);
+                CHECK_EQ(ngl, rows);
+                CHECK_EQ(ngf, ngl);
+                if (rows > 0) CHECK(std::memcmp(gf, gl, (size_t)rows * sizeof *gf) == 0);
+                CHECK(!l.staged_logprobs());
+                CHECK(!l.staged_any_ngram());
+                CHECK(std::memcmp(before.data(), step_rows, before.size()) == 0);
+            }
+            /* A greedy header that claims a payload is refused. */
+            ppc::SampHdr gh{};
+            std::memcpy(&gh, sec.data(), sizeof gh);
+            gh.seq = 6;
+            gh.payload_bytes = 8;
+            std::vector<uint8_t> bad(sizeof gh + 8, 0);
+            gh.checksum = ppc::fnv1a(bad.data() + sizeof gh, 8);
+            std::memcpy(bad.data(), &gh, sizeof gh);
+            CHECK_EQ(l.load_packet(bad.data(), (int64_t)bad.size(), 6, &skip), RAD_E_STATE);
+            /* Rank 0 staged as the next follower's iteration expects: step 5's build. */
+            REQUIRE_OK(own[0]->build_step(reqs, 5));
         }
     }
 }

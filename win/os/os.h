@@ -473,6 +473,24 @@ bool gpu_process_instance(const std::string& instance, uint32_t* pid, uint64_t* 
  * service_wanted: whether the command line asks for it (a --service anywhere on it). */
 bool        service_wanted(int argc, char** argv);
 int         service_main(int argc, char** argv, int (*run_engine)(int, char**));
+/* `radiance --service-config NAME SETTING VALUE...` (Brilliance, issue #7): the SCM settings
+ * sc.exe cannot make, which win\serve.ps1 -Install sets on the service it creates (service.h,
+ * ConfigArgs, has the settings). 0 when the setting was made; 1 when the SCM refused it, with
+ * the Win32 error on stderr ("(error 1060)" for a service that does not exist); 2 for a command
+ * line it does not take. */
+int         service_config_main(int argc, char** argv);
+
+/* `radiance --send-ctrl-break PID` (Brilliance, issue #7): what win\tools\stop-server.ps1 runs to
+ * stop a server the way SIGTERM stops it on Linux. This process leaves its own console, attaches
+ * to PID's, shields itself with a handler that takes every event, and sends CTRL_BREAK_EVENT to
+ * that console's process group 0 -- every process on it, as the server's own Ctrl-Break key would.
+ * The engine's handler (on_terminate) takes it as SIGTERM: it drains and exits. ONLY CTRL_BREAK:
+ * nothing here ends, suspends or signals a process any other way. Exit status: 0 sent; 2 PID's
+ * console could not be attached (no such process, or one without a console); 4 the event could
+ * not be sent; 5 this process could not shield itself (nothing was sent); 1 a command line that
+ * is not one process id. Only the last is printed (stderr): after leaving its console this
+ * process has nowhere to print, and stop-server.ps1 says what each status means. */
+int         send_ctrl_break_main(int argc, char** argv);
 /* stdout and stderr -- the CRT streams, descriptors 1 and 2, and the standard handles children
  * inherit -- to the end of `path`, all through ONE handle opened for appending only, both streams
  * unbuffered. Works in a process started with no console, as the SCM starts a service. 0, or -1

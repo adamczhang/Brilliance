@@ -35,6 +35,7 @@
 #include <arch/rad_museglimmer_chat.h>
 #include <arch/rad_deepseek41_chat.h>
 #include <arch/rad_gemma4_chat.h>
+#include "../arch/mistral3/mistral3_chat.h"
 
 #include "util/json.h"
 
@@ -2126,6 +2127,49 @@ TEST(typed_argument_tags_are_refused_where_they_cannot_be_read) {
 
 /* DeepSeek-V4.1's declared format reads what the model's encoder (encoding/encoding.py) writes for
  * an assistant turn: test_encoding.py's V41_TOOL_CALL_OUTPUT and the calls of golden case 1. */
+/* Mistral 3 (Ministral 3, Medium 3.5; arch/mistral3/mistral3_chat.h): reasoning in [THINK] the
+ * model opens itself, calls as [TOOL_CALLS]name[ARGS]{json} with no ids, a bare [TOOL_CALLS] ending
+ * an unclosed block (llama.cpp's Ministral-3 parser and vLLM's Mistral parser read it so). */
+TEST(mistral3_reads_think_and_name_tagged_calls) {
+    const ChatFormat f = abi_format(mistral3::chat_format_v13());
+    const json tools = json::parse(R"([{"type":"function","function":{"name":"lookup",
+      "parameters":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}}}}},
+      {"type":"function","function":{"name":"get_weather","parameters":{"type":"object",
+      "properties":{"location":{"type":"string"}},"required":["location"]}}}])");
+    ReplyOptions ro;
+    ro.tools = &tools;
+    ro.generation_prompt = "[/INST]";
+    const auto p = parser_of(f, ro);
+    REQUIRE(p != nullptr);
+    bool strict = false;
+    const std::string full = "[THINK]The user wants weather.[/THINK]Checking.[TOOL_CALLS]get_weather"
+                             "[ARGS]{\"location\": \"Paris\"}[TOOL_CALLS]lookup[ARGS]{\"query\": \"x\", "
+                             "\"limit\": 2}";
+    const ReplyMessage m = reply_parse(*p, full, &strict);
+    CHECK(strict);
+    CHECK_EQ(m.reasoning, std::string("The user wants weather."));
+    CHECK_EQ(m.content, std::string("Checking."));
+    REQUIRE(m.calls.size() == 2);
+    CHECK_EQ(m.calls[0].name, std::string("get_weather"));
+    CHECK_EQ(m.calls[0].arguments, std::string("{\"location\":\"Paris\"}"));
+    CHECK_EQ(m.calls[1].name, std::string("lookup"));
+    CHECK_EQ(m.calls[1].arguments, std::string("{\"query\":\"x\",\"limit\":2}"));
+    std::string err = stream_all(*p, full);
+    if (!err.empty()) ::radtest::fail(__FILE__, __LINE__, err);
+    /* An unclosed block ends at a call. */
+    const ReplyMessage b = reply_parse(*p, "[THINK]plan it[TOOL_CALLS]lookup[ARGS]{\"query\": \"y\"}",
+                                       &strict);
+    CHECK_EQ(b.reasoning, std::string("plan it"));
+    REQUIRE(b.calls.size() == 1);
+    CHECK_EQ(b.calls[0].arguments, std::string("{\"query\":\"y\"}"));
+    /* No reasoning, no call: all content. */
+    const ReplyMessage c = reply_parse(*p, "Bonjour.", &strict);
+    CHECK(strict);
+    CHECK_EQ(c.content, std::string("Bonjour."));
+    CHECK(c.reasoning.empty());
+    CHECK(c.calls.empty());
+}
+
 TEST(deepseek41_reads_the_dsml_its_encoder_writes) {
     ChatFormat f;
     std::string why;

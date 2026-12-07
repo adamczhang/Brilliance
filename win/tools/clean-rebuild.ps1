@@ -78,5 +78,14 @@ if ($Compare) {
   Log "differing files by extension: $($kinds -join ', ')"
   foreach ($d in ($diff | Where-Object { $_ -notmatch '\.(exe|dll|map)$' })) { Log "  differs: $d" }
   foreach ($d in ($only_a + $only_b)) { Log "  only one side: $d" }
+  # The binaries' host code differs by timestamp and path; their GPU code must not, translation unit by
+  # translation unit, except the one unit built with VOPD (libr4d's multi-row GGML forms, R4D_MR_VOPD),
+  # whose pairing is not deterministic and whose bytes the RC's --mrcheck gate checks on a card instead
+  # (win\tools\devcode_compare.py; RELEASE-PROCESS.md).
+  $py = Join-Path $Dest '.toolchain\python\python.exe'
+  $dc = & $py -I (Join-Path $Dest 'win\tools\devcode_compare.py') ([IO.Path]::GetFullPath($Compare)) $zip.FullName 2>&1
+  $dcrc = $LASTEXITCODE
+  foreach ($l in $dc) { Log "  $l" }
+  if ($dcrc -ne 0) { Log 'STOPPED: GPU code differs outside the VOPD unit (DEVCODE FAIL)'; exit 1 }
 }
 Log 'DONE'

@@ -1,6 +1,9 @@
 # Brilliance preview profile: Qwen3.8-27B IQ4R-L-V4 on one Radeon AI PRO R9700.
-# 32K tokens of context, four requests at once, DFlash2 speculation at the container's own depth (7),
+# 32K tokens of context, five requests at once, DFlash2 speculation at the container's own depth (7),
 # the default (bf16) KV cache. Qualified (SUPPORT.md).
+# max-num-seqs 4 -> 5 (the 0.4.1 speed card, 2026-12-06, bus 3): eight requests at once raised the total
+# 42% over four (307 against 217 tok/s), and the KV cache at max-num-seqs 8 held 5.1 full-length
+# (32K-token) sessions, so five is the most that fits. Qualified at four; five is not soaked.
 #
 #   bin\radiance.exe --config profiles\qwen27-preview.yaml
 #
@@ -20,5 +23,5 @@ models:
   qwen3.8-27b:
     model: D:/models/hf/StillDeadcode/qwen3.8-27b-iqr-v4/qwen3.8-27b-iq4r-l-v4.rad
     tp: 1
-    max-num-seqs: 4
+    max-num-seqs: 5
     max-model-len: 32768

@@ -69,13 +69,22 @@ held it back, with the reason.
 
 A plan is a JSON file with the schema `brilliance-gate-plan/1`. Its first gate must be the
 identity gate. The release plan lives with the private release scripts, as `gate-plan.json` next
-to `make-snapshot.py`. It covers G0 to G7.
+to `make-snapshot.py`. It follows the release process's five steps (the owner, 2026-12-06): issues,
+docs, final build, first-user walkthrough, release. Its gate ids carry the step (`S1.issues` to
+`S5.review`); before 0.4.1 they were G0 to G7.
+
+A plan may list its **steps**, `"steps": [{"n": 1, "title": "..."}, ...]`. Then every gate except
+the identity gate names one with `"step": <n>`, the record keeps each result's step, and
+`EVIDENCE.md`'s summary table gets a Step column. A gate whose step the plan does not list, or a
+`step` in a plan without steps, is a usage error.
 
 ```json
-{"schema": "brilliance-gate-plan/1", "name": "release", "gates": [
+{"schema": "brilliance-gate-plan/1", "name": "release",
+ "steps": [{"n": 2, "title": "Docs: every release document final"}],
+ "gates": [
   {"id": "identity", "kind": "identity"},
-  {"id": "G1.docs_check", "kind": "command", "class": "D", "needs": ["source"],
-   "argv": ["{python}", "-I", "{source}/win/tools/docs_check.py", "--root", "{source}"],
+  {"id": "S2.docs_check", "step": 2, "kind": "command", "class": "D", "needs": ["source"],
+   "argv": ["{python}", "-I", "{source}/win/tools/docs_check.py", "--root", "{source}", "--release"],
    "judge": {"exit": 0, "require": ["^docs_check: .*; 0 errors, 0 warnings"], "forbid": ["^error: "]}}
 ]}
 ```
@@ -129,6 +138,19 @@ or a log in a code page is read as text, and CRLF line endings become LF.
 - `per_log: true`: judges each log on its own, for example one smoke summary per layout.
 - `min_logs`: the fewest logs that must be given.
 
+A gate may also carry **`smokes`**, its model-smoke list, beside `judge`. It is either a list of
+`{"profile", "tp"}` or `"readme"`.
+
+- With `"readme"`, the list is derived from the source tree's README "Recommended models" table by
+  `win/tools/recommended_quants.py` when the gate runs. The release plan's `S4.models` (the
+  walkthrough's load of every recommended profile) uses this, so a changed recommendation is loaded
+  by the next release. A summary may hold a companion load of the same family (Mistral Medium's
+  `-vision` profile) under a `companion <tag>: <profile> on bus(es) ...` line, which is not a layout line.
+- The gate fails when a listed profile has no summary, when a summary runs on another card count, or
+  when a summary is for a profile outside the list. A summary is matched by its `layout <tag>:
+  <profile> on bus(es) <buses>` line.
+- Each log must still pass the judge on its own (`per_log`).
+
 ## The inputs file
 
 The inputs file, schema `brilliance-gate-inputs/1`, describes one candidate. It is kept with that
@@ -139,11 +161,10 @@ candidate's evidence and is never committed. The record stores its hash.
  "expect": {"commit": "<40 hex>", "version": "0.3.0"},
  "private_source": "<private commit the snapshot was made from>",
  "vars": {"model": "<minicpm .rad>", "port": "8071", "smoke": "<smoke.ps1>", "upstream_tag": "v2.2.0"},
- "evidence": {"G1.snapshot": {"log": "<snapshot report>"},
-              "G4.smoke": {"logs": ["<layout 1 summary>", "<layout 2 summary>"]},
-              "G6.bench": {"measurements": "<measurements.json>"}},
- "skips": [{"gate": "G5.walkthrough", "reason": "..."}],
- "carryovers": [{"gate": "G3.host_suite", "reason": "...", "from": {"commit": "<earlier snapshot>",
+ "evidence": {"S3.snapshot": {"log": "<snapshot report>"},
+              "S4.models": {"logs": ["<family 1 summary>", "<family 2 summary>"]}},
+ "skips": [{"gate": "S4.walkthrough", "reason": "..."}],
+ "carryovers": [{"gate": "S3.host_suite", "reason": "...", "from": {"commit": "<earlier snapshot>",
                  "zip_sha256": "<earlier ZIP>"}, "changed_paths": ["win/serve.ps1"],
                  "diff": {"repo": "<a repository with both commits>", "from": "<a>", "to": "<b>"},
                  "covered_by": "...", "approved_by": "...", "evidence": ["<earlier suite log>"]}]}
@@ -193,15 +214,19 @@ quoted licence clauses where the template reproduces them.
 including in `--scan-only` mode. In this mode `ctx.zip` is empty and `ctx.source_names()` and
 `ctx.source_read(path)` read the filtered source ref's files. The runtime check verifies the
 source notice files and install rules for the two build-supplied texts. The release plan's
-`G0.scan` expects both checks in the scan log.
+`S3.scan` expects both checks in the scan log.
 
-`G7.licences` reads the profiles, support, terms and notices inside the candidate ZIP.
+`S3.licences` reads the profiles, support, terms and notices inside the candidate ZIP.
 `ctx.source_read(path)` reads a blob at the candidate commit in the build clone, which
 `profile-scope.json` requires (`--source`). The ZIP runtime check requires the SDK's COMGR
 licence when HIP libraries or kernels are present. A check that needs a different folder or its
 own options gets its own `checks` gate in the plan.
 
 ### Performance criteria (`criteria` gates)
+
+**The release plan has no `criteria` gate** (the owner, 2026-12-06: no speed benchmarks in the release
+checks). Speed is measured as separate engineering work. The gate kind stays as a capability, with its
+tests, and `win/tools/perf-criteria.json` stays as the criteria for that work.
 
 The criteria file comes from `--criteria`, or from `criteria` in the inputs or the plan. It has the
 schema `brilliance-perf-criteria/1`:
@@ -232,8 +257,8 @@ The default evaluator applies these rules to each metric:
 The perf-criteria stage owns the protocol, the targets and the floor. It can replace these rules
 by naming an `evaluator` module, which returns the same verdict dict as a check.
 
-**The release's criteria file** is `win/tools/perf-criteria.json`. The release plan names it as
-`{repo}/win/tools/perf-criteria.json`. Its top-level `metrics` are judged by the rules above. Its
+**The speed-work criteria file** is `win/tools/perf-criteria.json`. A plan that wants it names it as
+`{repo}/win/tools/perf-criteria.json` (the release plan no longer does). Its top-level `metrics` are judged by the rules above. Its
 `cases` add checks of their own, and the runner applies them whenever a criteria file has
 `cases` and no `evaluator`:
 
@@ -296,6 +321,18 @@ check plug-ins, a criteria file and measurements. The test exercises:
 - both extension points, including the criteria cases: bus sets per case, the four-bus lease,
   tuning, a matched baseline or a written verdict, and a read of the shipped
   `win/tools/perf-criteria.json`;
+- the smoke list:
+  - every listed profile smoked and passing;
+  - a missing, extra or wrong-card-count summary;
+  - a failed smoke;
+  - an empty list;
+  - `"readme"` from a fixture source tree, including a family added to its table;
 - `--resume`;
 - the build lease, both free and held;
-- refused plans.
+- refused plans;
+- release steps: each result's step, the Step column, and a step the plan lacks or a plan without
+  steps refused.
+
+`win/investigations/release/gate_plan_test.py` (private, not in ctest) checks the release plan
+itself: the five steps, every gate in one, `S2.docs_check --release`, the `S3.build` rule on fixture
+logs, `S4.models` derived from README, and no speed or soak gate.

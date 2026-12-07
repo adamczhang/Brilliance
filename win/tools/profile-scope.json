@@ -139,6 +139,20 @@
       "index_row": "ERNIE-5.5-Flash-Preview",
       "use_restrictions": []
     },
+    "ernie55-iq3rs": {
+      "file": "gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-iq3rs-iq8r-h8-dspark-experimental.rad",
+      "licence": "apache-2.0",
+      "gated": false,
+      "index_row": "ERNIE-5.5-Flash-Preview",
+      "use_restrictions": []
+    },
+    "ernie55-iqr-v4-u3": {
+      "file": "eniga/ernie-5.5-flash-iqr-v4/ernie55-iqr-v4-u3.rad",
+      "licence": "apache-2.0",
+      "gated": false,
+      "index_row": "ERNIE-5.5-Flash-Preview",
+      "use_restrictions": []
+    },
     "glm53-flash-iqr-v4": {
       "file": "animusnull/glm-5.3-flash-iqr-v4/glm53-flash-iqr-v4.rad",
       "licence": "glm-5.3-flash-mit",
@@ -147,8 +161,91 @@
       "terms_row": "GLM-5.3-Flash",
       "use_restrictions": []
     },
+    "mistral-medium-3.5-q4km": {
+      "file": "dad-vibes/Mistral-Medium-3.5-128B-Q4_K_M-rad/mistral-medium-3.5-128b-q4_k_m.rad",
+      "licence": "mistral-modified-mit",
+      "gated": false,
+      "index_row": "Mistral Medium 3.5",
+      "use_restrictions": [
+        "No rights for a company whose monthly revenue (or its employer's) exceeded US$20 million in the preceding month: a commercial licence from Mistral AI, or its hosted services.",
+        "Keep the attribution notice and the permission notice with copies and substantial portions of the model."
+      ],
+      "terms": {
+        "heading": "Mistral Medium 3.5",
+        "required_text": [
+          "By using Mistral Medium 3.5 here you agree to its licence.",
+          "sales@mistral.ai"
+        ],
+        "quoted_licence_sections": [
+          [
+            "1. The above attribution notice",
+            "THE MODEL IS PROVIDED"
+          ]
+        ]
+      }
+    },
+    "mistral-medium-3.5-q4ks-eagle": {
+      "file": "dad-vibes/Mistral-Medium-3.5-128B-Q4_K_S-EAGLE-rad/mistral-medium-3.5-128b-q4_k_s-eagle.rad",
+      "licence": "mistral-modified-mit",
+      "gated": false,
+      "index_row": "Mistral Medium 3.5",
+      "use_restrictions": [
+        "No rights for a company whose monthly revenue (or its employer's) exceeded US$20 million in the preceding month: a commercial licence from Mistral AI, or its hosted services.",
+        "Keep the attribution notice and the permission notice with copies and substantial portions of the model."
+      ],
+      "terms": {
+        "heading": "Mistral Medium 3.5",
+        "required_text": [
+          "By using Mistral Medium 3.5 here you agree to its licence.",
+          "sales@mistral.ai"
+        ],
+        "quoted_licence_sections": [
+          [
+            "1. The above attribution notice",
+            "THE MODEL IS PROVIDED"
+          ]
+        ]
+      }
+    },
+    "ministral3-3b-vision-bf16": {
+      "file": "mistralai/Ministral-3-3B-Instruct-2512-rad/ministral3-3b-vision-bf16.rad",
+      "licence": "apache-2.0",
+      "gated": false,
+      "index_row": "Ministral 3 3B",
+      "use_restrictions": []
+    },
     "hy4-flash-iqr-v4-u3": {
       "file": "keptn/hy4-flash-iqr-v4/hy4-flash-iqr-v4-u3.rad",
+      "licence": "tencent-hy-1.0",
+      "gated": false,
+      "index_row": "Hy4-flash",
+      "use_restrictions": [
+        "A Model-as-a-Service business needs a separate written licence from Tencent before use when its worldwide revenue exceeds US$50 million in 12 months, or in a product or service with more than 100 million monthly active users, except qualifying internal use.",
+        "Keep the licence, the copyright and attribution notices and the NOTICE file with copies and derivative works."
+      ],
+      "terms": {
+        "heading": "Hy4-flash",
+        "required_text": ["By using Hy4-flash here you agree to its licence.", "hy_partners@tencent.com"],
+        "quoted_licence_sections": [["10. Additional Commercial Terms.", "END OF TERMS AND CONDITIONS"]]
+      }
+    },
+    "hy4-flash-exl3-m300": {
+      "file": "keptn/hy4-flash-exl3/hy4-flash-exl3-v3-m300.rad",
+      "licence": "tencent-hy-1.0",
+      "gated": false,
+      "index_row": "Hy4-flash",
+      "use_restrictions": [
+        "A Model-as-a-Service business needs a separate written licence from Tencent before use when its worldwide revenue exceeds US$50 million in 12 months, or in a product or service with more than 100 million monthly active users, except qualifying internal use.",
+        "Keep the licence, the copyright and attribution notices and the NOTICE file with copies and derivative works."
+      ],
+      "terms": {
+        "heading": "Hy4-flash",
+        "required_text": ["By using Hy4-flash here you agree to its licence.", "hy_partners@tencent.com"],
+        "quoted_licence_sections": [["10. Additional Commercial Terms.", "END OF TERMS AND CONDITIONS"]]
+      }
+    },
+    "hy4-flash-exl3-m410": {
+      "file": "keptn/hy4-flash-exl3/hy4-flash-exl3-v3-m410.rad",
       "licence": "tencent-hy-1.0",
       "gated": false,
       "index_row": "Hy4-flash",
@@ -378,18 +475,6 @@
         "qwen4-35b-a3b": "qwen4-35b-iq4r-v4-df2"
       }
     },
-    "qwen4-35b-1card-df2-nodraft": {
-      "support": "Preview",
-      "models": {
-        "qwen4-35b-a3b": "qwen4-35b-iq4r-v4-df2"
-      }
-    },
-    "qwen4-35b-1card-df2-ngram-ram": {
-      "support": "Preview",
-      "models": {
-        "qwen4-35b-a3b": "qwen4-35b-iq4r-v4-df2"
-      }
-    },
     "qwen4-35b-1card-mtp": {
       "support": "Preview",
       "models": {
@@ -432,6 +517,24 @@
         "ernie-5.5-flash": "ernie55-iq8r-dspark"
       }
     },
+    "ernie55-4card-iq3rs-dspark": {
+      "support": "Preview",
+      "models": {
+        "ernie-5.5-flash": "ernie55-iq3rs"
+      }
+    },
+    "ernie55-2card-iqr": {
+      "support": "Preview",
+      "models": {
+        "ernie-5.5-flash-iqr": "ernie55-iqr-v4-u3"
+      }
+    },
+    "ernie55-4card-iq3rs-ppc-dspark-b32": {
+      "support": "Preview",
+      "models": {
+        "ernie-5.5-flash": "ernie55-iq3rs"
+      }
+    },
     "ernie55-4card-ppc-b32": {
       "support": "Preview",
       "models": {
@@ -445,6 +548,18 @@
       }
     },
     "glm53-flash-4card-ppc-b32": {
+      "support": "Preview",
+      "models": {
+        "glm-5.3-flash": "glm53-flash-iqr-v4"
+      }
+    },
+    "glm53-flash-4card-ppc-decode": {
+      "support": "Preview",
+      "models": {
+        "glm-5.3-flash": "glm53-flash-iqr-v4"
+      }
+    },
+    "glm53-flash-4card-ppc-decode-b32": {
       "support": "Preview",
       "models": {
         "glm-5.3-flash": "glm53-flash-iqr-v4"
@@ -492,10 +607,10 @@
         "deepseek-v4.1-flash": "deepseek-v4.1-flash"
       }
     },
-    "hy4-4card-dfly": {
-      "support": "Preview",
+    "deepseek41-4card-b32": {
+      "support": "Runs, not yet qualified",
       "models": {
-        "hy4-flash": "hy4-flash-iqr-v4-u3"
+        "deepseek-v4.1-flash": "deepseek-v4.1-flash"
       }
     },
     "hy4-2card": {
@@ -504,10 +619,22 @@
         "hy4-flash": "hy4-flash-iqr-v4-u3"
       }
     },
-    "hy4-2card-dfly": {
+    "hy4-2card-m300": {
       "support": "Preview",
       "models": {
-        "hy4-flash": "hy4-flash-iqr-v4-u3"
+        "hy4-flash": "hy4-flash-exl3-m300"
+      }
+    },
+    "hy4-4card-m410": {
+      "support": "Preview",
+      "models": {
+        "hy4-flash": "hy4-flash-exl3-m410"
+      }
+    },
+    "hy4-4card-m410-b32": {
+      "support": "Preview",
+      "models": {
+        "hy4-flash": "hy4-flash-exl3-m410"
       }
     },
     "ernie55-4card": {
@@ -534,12 +661,6 @@
         "glm-5.3-flash": "glm53-flash-iqr-v4"
       }
     },
-    "hy4-2card-u4": {
-      "support": "Preview",
-      "models": {
-        "hy4-flash": "hy4-flash-iqr-v4-u4"
-      }
-    },
     "hy4-4card-dfly-u4": {
       "support": "Preview",
       "models": {
@@ -559,12 +680,6 @@
       }
     },
     "flashnext-2card-512k": {
-      "support": "Runs",
-      "models": {
-        "qwen3.8-next-flash": "qwen3.8-next-flash"
-      }
-    },
-    "flashnext-2card-fast": {
       "support": "Runs",
       "models": {
         "qwen3.8-next-flash": "qwen3.8-next-flash"
@@ -612,12 +727,6 @@
         "qwen-image": "qwen-image"
       }
     },
-    "qwen27-8k-plain": {
-      "support": "Qualified",
-      "models": {
-        "qwen3.8-27b": "qwen3.8-27b-iq4r"
-      }
-    },
     "qwen27-iq8r-1card": {
       "support": "Soak-clean",
       "models": {
@@ -642,16 +751,49 @@
         "qwen3.6-35b-a3b": "qwen3.6-35b-a3b"
       }
     },
+    "mistral-medium-35-4card-b32": {
+      "support": "Preview",
+      "models": {
+        "mistral-medium-3.5": "mistral-medium-3.5-q4km"
+      }
+    },
+    "mistral-medium-35-4card-b32-eagle": {
+      "support": "Preview",
+      "models": {
+        "mistral-medium-3.5": "mistral-medium-3.5-q4km"
+      }
+    },
+    "mistral-medium-35-4card-b32-vision": {
+      "support": "Preview",
+      "models": {
+        "mistral-medium-3.5": "mistral-medium-3.5-q4km"
+      }
+    },
+    "mistral-medium-35-4card-b32-q4ks-eagle": {
+      "support": "Preview",
+      "models": {
+        "mistral-medium-3.5": "mistral-medium-3.5-q4ks-eagle"
+      }
+    },
+    "ministral3-3b-1card": {
+      "support": "Runs",
+      "models": {
+        "ministral3-3b": "ministral3-3b-vision-bf16"
+      }
+    },
     "sandbox": {
       "support": "Preview",
       "models": {
         "muse-glimmer-30b-2card": "muse-glimmer-30b",
+        "mistral-medium-35-4card-b32": "mistral-medium-3.5-q4km",
+        "mistral-medium-35-4card-b32-eagle": "mistral-medium-3.5-q4km",
+        "mistral-medium-35-4card-b32-vision": "mistral-medium-3.5-q4km",
+        "mistral-medium-35-4card-b32-q4ks-eagle": "mistral-medium-3.5-q4ks-eagle",
+        "ministral3-3b-1card": "ministral3-3b-vision-bf16",
         "flux3-klein-1card": "flux-3-klein",
         "krea2-turbo-1card": "krea-2-turbo",
         "qwen4-35b-1card-df2": "qwen4-35b-iq4r-v4-df2",
         "qwen4-35b-1card-df2-fixed": "qwen4-35b-iq4r-v4-df2",
-        "qwen4-35b-1card-df2-nodraft": "qwen4-35b-iq4r-v4-df2",
-        "qwen4-35b-1card-df2-ngram-ram": "qwen4-35b-iq4r-v4-df2",
         "qwen4-35b-1card-mtp": "qwen4-35b-iq4r-v4-mtp",
         "qwen4-35b-iq8r-2card": "qwen4-35b-iq8r",
         "qwen4-35b-iq8r-df2-2card": "qwen4-35b-iq8r-df2",
@@ -659,6 +801,8 @@
         "flashnext-4card-b32": "qwen3.8-next-flash",
         "hy4-4card-dfly-u4-b32": "hy4-flash-iqr-v4-u4",
         "ernie55-4card-b32": "ernie55-iq8r-dspark",
+        "ernie55-4card-iq3rs-dspark": "ernie55-iq3rs",
+        "ernie55-2card-iqr": "ernie55-iqr-v4-u3",
         "glm53-flash-4card-b32": "glm53-flash-iqr-v4",
         "deepseek41-2card-oneproc": "deepseek-v4.1-flash",
         "embeddinggemma2-1card": "embeddinggemma2",
@@ -668,23 +812,22 @@
         "ernie55-4card": "ernie55-iq8r-dspark",
         "glm53-flash-4card": "glm53-flash-iqr-v4",
         "deepseek41-4card": "deepseek-v4.1-flash",
+        "deepseek41-4card-b32": "deepseek-v4.1-flash",
         "flashnext-1card": "qwen3.8-next-flash",
         "flashnext-2card": "qwen3.8-next-flash",
         "flashnext-2card-512k": "qwen3.8-next-flash",
-        "flashnext-2card-fast": "qwen3.8-next-flash",
         "flashnext-4card": "qwen3.8-next-flash",
         "gemma4-12b-1card": "gemma4-12b",
         "gemma4-31b-1card": "gemma4-31b",
         "hy4-2card": "hy4-flash-iqr-v4-u3",
-        "hy4-2card-dfly": "hy4-flash-iqr-v4-u3",
-        "hy4-2card-u4": "hy4-flash-iqr-v4-u4",
-        "hy4-4card-dfly": "hy4-flash-iqr-v4-u3",
+        "hy4-2card-m300": "hy4-flash-exl3-m300",
+        "hy4-4card-m410": "hy4-flash-exl3-m410",
+        "hy4-4card-m410-b32": "hy4-flash-exl3-m410",
         "hy4-4card-dfly-u4": "hy4-flash-iqr-v4-u4",
         "inkling2-mini-iqr-v4-1card": "inkling2-mini-iq4r-v4",
         "ltx-2.5-1card": "ltx-2.5",
         "minicpm5-2b-1card": "minicpm5-2b",
         "qwen-image-1card": "qwen-image",
-        "qwen27-8k-plain": "qwen3.8-27b-iq4r",
         "qwen27-iq8r-1card": "qwen3.8-27b-iq8r",
         "qwen27-iq8r-2card": "qwen3.8-27b-iq8r",
         "qwen27-preview": "qwen3.8-27b-iq4r",

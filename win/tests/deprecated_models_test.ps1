@@ -109,6 +109,33 @@ try {
   $r = Serve @('no-such-profile-x', '-WhatIf', '-Cpu', '-Exe', $Exe)
   Check ($r.Rc -ne 0 -and (Has $r.Out "no profile 'no-such-profile-x' (looked for a file") -and -not (Has $r.Out $see)) "an unknown name keeps the plain message:`n$($r.Out)"
 
+  # ================================================================== the profiles removed in 0.4.1
+  # Each name is answered with its replacement (a profile that ships) and SUPPORT.md's table, which
+  # lists every one of them.
+  $support = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\SUPPORT.md'), [Text.Encoding]::UTF8)
+  $removedTable = ($support -split '(?m)^### Profiles removed in 0\.4\.1')[1]
+  $removedTable = if ($removedTable) { ($removedTable -split '(?m)^##')[0] } else { '' }
+  $see041 = 'Profiles removed in 0.4.1'
+  $removed041 = [ordered]@{
+    'qwen27-8k-plain' = 'qwen27-preview'; 'qwen4-35b-1card-df2-nodraft' = 'qwen4-35b-1card-df2'
+    'qwen4-35b-1card-df2-ngram-ram' = 'qwen4-35b-1card-df2'; 'flashnext-2card-fast' = 'flashnext-2card'
+    'hy4-4card-dfly' = 'hy4-4card-m410'; 'hy4-2card-u4' = 'hy4-2card-m300'; 'hy4-2card-dfly' = 'hy4-2card-m300'
+    'ernie55-4card-iq3rs' = 'ernie55-4card-iq3rs-ppc-dspark-b32'; 'ernie55-4card-iq3rs-b32' = 'ernie55-4card-iq3rs-ppc-dspark-b32'
+    'ernie55-4card-iq3rs-dspark-b32' = 'ernie55-4card-iq3rs-ppc-dspark-b32'; 'ernie55-4card-b32-dspark' = 'ernie55-4card-b32'
+    'ministral3-3b-1card-vision' = 'ministral3-3b-1card'
+  }
+  foreach ($n in $removed041.Keys) {
+    $use = $removed041[$n]
+    Check (-not (Test-Path (Join-Path $profiles "$n.yaml"))) "0.4.1's removed $n is not shipped"
+    Check (Test-Path (Join-Path $profiles "$use.yaml")) "$n's replacement $use ships"
+    Check ($removedTable.Contains("``$n``")) "SUPPORT.md's 'Profiles removed in 0.4.1' table lists $n"
+    $r = Serve @($n, '-WhatIf', '-Cpu', '-Exe', $Exe)
+    Check ($r.Rc -ne 0 -and (Has $r.Out "no profile '$n'") -and (Has $r.Out 'removed in Brilliance 0.4.1') -and
+           (Has $r.Out "Use instead: $use") -and (Has $r.Out $see041) -and -not (Has $r.Out $see)) "0.4.1's removed ${n}:`n$($r.Out)"
+  }
+  $r = Serve @('flashnext-2card-fast.yaml', '-WhatIf', '-Cpu', '-Exe', $Exe)
+  Check ($r.Rc -ne 0 -and (Has $r.Out 'Use instead: flashnext-2card')) "0.4.1's flashnext-2card-fast, named with its extension:`n$($r.Out)"
+
   # ================================================================== the profile's model:, by name and repository
   $p = Join-Path $tmp 'old inkling.yaml'
   New-Profile $p @('D:/models/hf/StillDeadcode/inkling-2-mini-iq8r/inkling-2-mini-iq8r.rad  # 0.3.1')

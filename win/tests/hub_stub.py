@@ -7,9 +7,11 @@ Serves the repos under --root (ROOT/<owner>/<repo>/<files>) the way hfget.ps1 re
 Only the revision 'main' and the --commit sha are known; anything else is a 404.
 
 --drop N cuts the first N file responses short: the headers promise the whole body, half of what
-was asked is sent, and the connection is closed, as a dropped link does. Every request is logged
-to --log, one line each ("<method> <path> <range>"), so a test can count transfers. The port it
-listens on is written to --port-file once it listens. Standard library only.
+was asked is sent, and the connection is closed, as a dropped link does. --token T makes every repo
+gated: a request without "Authorization: Bearer T" is answered 401. Every request is logged to
+--log, one line each ("<method> <path> <range> <auth>", auth "ok", "bad" or "-" for none), so a
+test can count transfers and see the token arrive. The port it listens on is written to
+--port-file once it listens. Standard library only.
 """
 import argparse
 import hashlib
@@ -26,6 +28,7 @@ ap.add_argument("--port-file", required=True)
 ap.add_argument("--log", required=True)
 ap.add_argument("--commit", default="0123456789abcdef0123456789abcdef01234567")
 ap.add_argument("--drop", type=int, default=0)
+ap.add_argument("--token", default="")
 args = ap.parse_args()
 
 lock = threading.Lock()
@@ -75,7 +78,11 @@ class Hub(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlsplit(self.path)
         parts = [unquote(p) for p in u.path.split("/") if p]
-        log("GET %s %s" % (u.path, self.headers.get("Range", "-")))
+        auth = self.headers.get("Authorization")
+        said = "-" if auth is None else ("ok" if args.token and auth == "Bearer " + args.token else "bad")
+        log("GET %s %s %s" % (u.path, self.headers.get("Range", "-"), said))
+        if args.token and said != "ok":
+            return self.send_json({"error": "gated"}, 401)
         if len(parts) >= 6 and parts[:2] == ["api", "models"] and parts[4] == "revision":
             rev = "/".join(parts[5:])
             if not repo_dir(parts[2], parts[3]) or not known(rev):

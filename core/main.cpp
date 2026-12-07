@@ -18,6 +18,7 @@
 
 #if defined(_WIN32)
 #include "device/device.h"   /* Brilliance: dev_host_only, for BRILLIANCE_DEVICE=host */
+#include "device/list_cards.h"   /* Brilliance (issue #7): radiance --list-cards */
 #include "os/os.h"
 
 #include <cstdlib>
@@ -236,10 +237,16 @@ int main(int argc, char** argv) {
                 const auto g = m.cfg.given.find(flag);
                 return g != m.cfg.given.end() ? g->second : std::string("default");
             };
-            RAD_INFO("%s: model %s: model from %s, num-speculative-tokens %s (%s)", path.c_str(),
+            /* A separate drafter (draft-model:, or BRILLIANCE_MODEL_DRAFT) is named with its
+             * source; a model without one keeps the line as it was. */
+            std::string draft = m.cfg.draft_model.empty() ? std::string()
+                : ", draft-model " + m.cfg.draft_model + " (" + msrc("--draft-model") + ")";
+            if (!m.cfg.weight_sidecar.empty())
+                draft += ", weight-sidecar " + m.cfg.weight_sidecar + " (" + msrc("--weight-sidecar") + ")";
+            RAD_INFO("%s: model %s: model from %s, num-speculative-tokens %s (%s)%s", path.c_str(),
                      m.name.c_str(), msrc("--model").c_str(),
                      m.cfg.n_spec < 0 ? "auto" : std::to_string(m.cfg.n_spec).c_str(),
-                     msrc("--num-speculative-tokens").c_str());
+                     msrc("--num-speculative-tokens").c_str(), draft.c_str());
         }
         return 0;
     }
@@ -263,6 +270,9 @@ int main(int argc, char** argv) {
     }
 
     rad::Config cfg = std::move(fleet.models[0].cfg);
+    /* Brilliance: the per-card reserves the fleet's load gives a served model (memory. and the
+     * model's own card-headroom-mib); an offline run has no fleet, and went without them. */
+    cfg.card_headroom_mib = rad::fleet::card_headroom_for(fleet, fleet.models[0]);
     if (cfg.proceed_incompatible) rad::Engine::print_unsupported_banner();
 
     if (!rad::resolve_hf_model(cfg)) return 1;   /* a repo id: fetched, and `model` points at it */
@@ -297,6 +307,16 @@ int main(int argc, char** argv) {
  * starts; it runs radiance_main on the service's thread and turns a service stop into the drain
  * Ctrl-Break starts (win/SERVICE.md). Every other command line is radiance_main's, unchanged. */
 int main(int argc, char** argv) {
+    /* Brilliance (issue #7): the native calls win\tools\stop-server.ps1, serve.ps1's card probe
+     * and serve.ps1 -Install used to compile into PowerShell (Add-Type), which antivirus heuristics
+     * flag in the package. Each is the whole command line's first word and runs before anything
+     * else here: no priority change, no service, no engine. */
+    if (argc >= 2) {
+        const int i = 1;
+        if (!std::strcmp(argv[i], "--send-ctrl-break")) return rad::os::send_ctrl_break_main(argc, argv);
+        if (!std::strcmp(argv[i], "--list-cards")) return rad::list_cards_main(argc, argv);
+        if (!std::strcmp(argv[i], "--service-config")) return rad::os::service_config_main(argc, argv);
+    }
     /* process_init's W lines through the logger, so the startup report's FINDINGS counts them. */
     rad::os::set_log_sink(&rad::log_line_at);
     /* A service runs process_init itself, once its --env-from-file values are set: its

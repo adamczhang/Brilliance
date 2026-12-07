@@ -1001,9 +1001,15 @@ int parse_tokenizer_json(const char* path, VocabBuild& out, bool use_post_proces
 
     RAD_TRY(parse_tokenizer_json_buf(text, path, out, use_post_processor_ids));
 
-    /* The sibling config carries the ids and the chat template. */
+    /* The sibling config carries the ids and the chat template. Brilliance: on Windows a path
+     * may use either separator; cut at '/' alone, a backslash path read the config from the
+     * working directory instead and every special id came out -1 (rad-convert, 2026-12-06). */
     const std::string p(path);
+#if defined(_WIN32)
+    const size_t slash = p.find_last_of("/\\");
+#else
     const size_t slash = p.find_last_of('/');
+#endif
     read_config(slash == std::string::npos ? std::string() : p.substr(0, slash + 1),
                 out, use_post_processor_ids);
 
@@ -1030,7 +1036,7 @@ namespace {
  *
  * The list is not exhaustive. A GGUF whose `pre` is missing is refused, with the advice to
  * convert from tokenizer.json. */
-struct PreEntry { const char* name; const char* regex[4]; bool byte_encode; };
+struct PreEntry { const char* name; const char* regex[4]; bool byte_encode; bool ignore_merges = false; };
 
 /* The patterns several entries share. */
 constexpr const char* kGpt2 =
@@ -1041,6 +1047,13 @@ constexpr const char* kQwen2 =
     "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 constexpr const char* kGpt4o =
     "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+/* Brilliance (2026-12-06): Tekken, as llama.cpp b13030 has it (LLAMA_VOCAB_PRE_TYPE_TEKKEN): the
+ * lookaheads take \p{M} too, so a combining mark stays in its word as in the tokenizer.json
+ * pattern (06938ac12 had \p{L} alone). llama.cpp maps both "tekken" and "pixtral" to it, with
+ * ignore_merges (a whole pre-token in the vocab is one token); this table sent "pixtral" to the
+ * Llama-3 split (\p{N}{1,3}, no casing rule), which numbers, among others, tell apart. */
+constexpr const char* kTekken =
+    "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 constexpr const char* kLines = "[^\\n]+|[\\n]+";
 
 const PreEntry k_pre[] = {
@@ -1049,7 +1062,6 @@ const PreEntry k_pre[] = {
     { "llama-bpe", { kLlama3 }, true },
     { "llama-v3", { kLlama3 }, true },
     { "falcon3", { kLlama3 }, true },
-    { "pixtral", { kLlama3 }, true },
     { "lfm2", { kLlama3 }, true },
     { "dbrx", { kLlama3 }, true },
     { "smaug-bpe", { kLlama3 }, true },
@@ -1078,7 +1090,8 @@ const PreEntry k_pre[] = {
     { "qwen35", { "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" }, true },
     { "gpt-4o", { kGpt4o }, true },
     { "llama4", { kGpt4o }, true },
-    { "tekken", { "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" }, true },
+    { "tekken", { kTekken }, true, true },
+    { "pixtral", { kTekken }, true, true },
     { "seed-coder", { "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1}| ?[^\\s\\p{L}\\p{N}\\r\\n]+|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" }, true },
     { "kimi-k2", { "[\\p{Han}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" }, true },
     { "whitespace", { "\\S+" }, false },
@@ -1158,6 +1171,7 @@ int vocab_from_gguf(const GgufFile& g, VocabBuild& out) {
             s.iarg = 1;   /* Isolated */
             out.steps.push_back(s);
         }
+        out.ignore_merges = e->ignore_merges;
         if (e->byte_encode) {
             VocabStep s;
             s.kind  = RAD_PRE_BYTELEVEL;

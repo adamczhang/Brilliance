@@ -57,6 +57,17 @@
   mismatch deletes it and fails the run, so the hub cannot hand back one file for another at the
   same size, and a resumed transfer cannot splice into a plausible length.
 
+  A SPLIT CONTAINER (Brilliance, 2026-12-06): the Hub takes files up to 50 GB, so a large container
+  ships as <name>.rad.part-00, -01, ... with a SHA256SUMS beside them that covers each part and the
+  joined file. The set counts as the one container <name>.rad: [file] may name it, and a repo of one
+  such set is fetched whole. Each part is fetched (resumable, LFS-checked as any file) and its
+  sha256 compared with SHA256SUMS; the parts are joined in order into <name>.rad, whose sha256 must
+  match SHA256SUMS' line for it; then the parts are deleted (-KeepParts keeps them). The verified
+  join is recorded in <dest>\.hfget-joined-<name>.rad, so a later run keeps the joined file instead
+  of fetching the deleted parts again. A part set without a SHA256SUMS, or with a gap in its
+  numbering, refuses the listing (exit 1). The joined copy needs its size in free space beside the
+  parts, which the plan counts.
+
   Adapted from Brilliance 0.2.2's scripts/hfget.ps1 to radiance 2.1's hfget.sh.
 
   Exit status: 0 complete (with -Plan: the plan was printed); 3 nothing on disk was changed (the
@@ -75,7 +86,8 @@ param(
   [Parameter(Position = 1)][string]$Dest,
   [Parameter(Position = 2)][string]$Rev = 'main',
   [Parameter(Position = 3)][string]$Only = '',
-  [switch]$Plan
+  [switch]$Plan,
+  [switch]$KeepParts
 )
 
 $ErrorActionPreference = 'Continue'
@@ -117,32 +129,21 @@ $curlCfg = ''
 if ($token) {
   $headers['Authorization'] = "Bearer $token"
   $curlCfg = 'header = "Authorization: Bearer ' + ($token -replace '\\', '\\' -replace '"', '\"') + '"' + "`n"
-  # Windows PowerShell opens a redirected stdin in Console.InputEncoding with its preamble, which
-  # under code page 65001 is a UTF-8 BOM, and curl rejects the config whose first option it
-  # prefixes. The same code page without a preamble; with no console to set it on, the field
-  # behind it. PowerShell 7 drops the preamble itself.
+  # A UTF-8 BOM ahead of the config's first option makes curl reject it. Windows PowerShell's
+  # Process.Start writes the preamble of Console.InputEncoding into a redirected stdin as it starts
+  # the child (before anything can be written past it), and under code page 65001 that encoding has
+  # one; the same code page without a preamble is set here, through the console's own setter.
+  # PowerShell 7 is told the encoding per process (Start-Curl). powershell.exe always has a console
+  # (started without one, it runs no script), so the setter has one to set; should it still fail,
+  # the run stops here, before anything changes, rather than send curl a config it rejects.
   if ($PSVersionTable.PSEdition -ne 'Core' -and [Console]::InputEncoding.GetPreamble().Length -gt 0) {
-    $plain = New-Object System.Text.UTF8Encoding($false)
-    try { [Console]::InputEncoding = $plain } catch {
-      $fld = [Console].GetField('_inputEncoding', [Reflection.BindingFlags]'NonPublic,Static')
-      if ($fld) { $fld.SetValue($null, $plain) }
+    try { [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
+    if ([Console]::InputEncoding.GetPreamble().Length -gt 0) {
+      [Console]::Error.WriteLine('hfget: HF_TOKEN is set, but the console input encoding adds a byte-order mark curl would reject and could not be changed; nothing was fetched')
+      exit 3
     }
   }
 }
-
-# Free space and the in-use probe below are Win32 calls: DriveInfo takes only a drive root, and .NET
-# cannot open a file for DELETE access alone. Without them the script still runs, on DriveInfo and
-# on Remove-Item.
-$native = $false
-try {
-  Add-Type -Namespace HfGet -Name Native -ErrorAction Stop -MemberDefinition @'
-[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-public static extern bool GetDiskFreeSpaceEx(string directory, out ulong available, out ulong total, out ulong free);
-[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
-'@
-  $native = $true
-} catch { $native = $false }
 
 # THE COMMIT THE REVISION NAMES, asked first, so the listing and every file are read at that one
 # commit and the plan can say which it is. A hub or mirror that does not answer (or answers with
@@ -194,7 +195,7 @@ $files = @($listing | Where-Object { $_.type -eq 'file' })
 $bad = @($files | Where-Object {
   $p = [string]$_.path
   $p -match '^[/\\]' -or $p -match '(^|[/\\])\.\.([/\\]|$)' -or $p -match '[\x00-\x1f\x7f]' -or
-  $p -match '(^|[/\\])\.hfget-manifest' -or $p -match '^[A-Za-z]:' -or $p -match '\\' -or
+  $p -match '(^|[/\\])\.hfget-(manifest|joined|partial)' -or $p -match '^[A-Za-z]:' -or $p -match '\\' -or
   # curl ends a URL path at '#' or '?' and fetches the stripped name, a real object a listing can
   # name with its size and oid, so the bytes would land under a name nobody asked for (upstream
   # 444b851, hfget.sh's screen).
@@ -211,9 +212,43 @@ if ($haveSt -gt 0) {
           $_.path -match '(^|/)(pytorch_model|consolidated)[^/]*\.pth$')
   })
 }
+# SPLIT CONTAINERS (Brilliance): <name>.rad.part-NN pieces, numbered from 0 without a gap, with a
+# SHA256SUMS in the same folder. A listing that also holds <name>.rad itself serves that, and its
+# parts are ordinary files.
+$splits = @{}      # <name>.rad -> its part entries in order
+$splitSums = @{}   # <name>.rad -> the SHA256SUMS path beside it
+foreach ($f in $files) {
+  if ([string]$f.path -notmatch '^(.+\.rad)\.part-(\d+)$') { continue }
+  $b = $Matches[1]
+  if (@($files | Where-Object { $_.path -eq $b }).Count) { continue }
+  if (-not $splits.ContainsKey($b)) { $splits[$b] = New-Object System.Collections.Generic.List[object] }
+  $splits[$b].Add([pscustomobject]@{ Index = [int]$Matches[2]; File = $f })
+}
+foreach ($b in @($splits.Keys)) {
+  $ordered = @($splits[$b] | Sort-Object Index)
+  for ($i = 0; $i -lt $ordered.Count; $i++) {
+    if ($ordered[$i].Index -ne $i) {
+      [Console]::Error.WriteLine("hfget: $Repo@$Rev splits $b into parts with a gap or a repeat at part $i; refusing the listing")
+      exit 1
+    }
+  }
+  $splits[$b] = @($ordered | ForEach-Object { $_.File })
+  $dir = if ($b -match '/') { $b.Substring(0, $b.LastIndexOf('/') + 1) } else { '' }
+  $sums = "${dir}SHA256SUMS"
+  if (-not @($files | Where-Object { $_.path -eq $sums }).Count) {
+    [Console]::Error.WriteLine("hfget: $Repo@$Rev splits $b into $($ordered.Count) parts with no $sums beside them to check the join; refusing the listing")
+    exit 1
+  }
+  $splitSums[$b] = $sums
+}
 # Several top-level containers and no file named: the choice is the operator's, made before a byte
 # moves (radiance serves one, and core\hf_model.cpp refuses such a directory after the download).
+# A split container counts as one, at the size of its parts.
 $rads = @($files | Where-Object { $_.path -like '*.rad' -and $_.path -notmatch '/' })
+foreach ($b in $splits.Keys) {
+  if ($b -match '/') { continue }
+  $rads += [pscustomobject]@{ path = "$b (in $(@($splits[$b]).Count) parts)"; size = [int64](@($splits[$b]) | Measure-Object size -Sum).Sum }
+}
 if (-not $Only -and $rads.Count -gt 1) {
   [Console]::Error.WriteLine("hfget: $Repo@$Rev holds $($rads.Count) containers; name the one to fetch (nothing was fetched):")
   foreach ($r in ($rads | Sort-Object { [int64]$_.size })) {
@@ -222,9 +257,18 @@ if (-not $Only -and $rads.Count -gt 1) {
   [Console]::Error.WriteLine("  hfget.ps1 $Repo <dest-dir> $Rev <file>")
   exit 4
 }
+# The split containers this run joins: the one [file] names, or every one in a whole-repo fetch.
+$joins = @()
 if ($Only) {
-  $files = @($files | Where-Object { $_.path -eq $Only })
+  if ($splits.ContainsKey($Only)) {
+    $joins = @($Only)
+    $files = @(@($splits[$Only]) + @($files | Where-Object { $_.path -eq $splitSums[$Only] }))
+  } else {
+    $files = @($files | Where-Object { $_.path -eq $Only })
+  }
   if ($files.Count -eq 0) { [Console]::Error.WriteLine("hfget: $Repo@$Rev has no file '$Only'"); exit 3 }
+} else {
+  $joins = @($splits.Keys | Sort-Object)
 }
 if ($files.Count -eq 0) { [Console]::Error.WriteLine('hfget: the listing has no files'); exit 3 }
 
@@ -284,15 +328,54 @@ function Get-Sha256([string]$p) {
   } finally { $alg.Dispose() }
 }
 
-# GetDiskFreeSpaceEx takes any directory, so a share or a mounted folder reports its own volume and
-# the caller's quota. $null when nothing can say, and the run goes ahead unchecked.
+# THE FREE SPACE OF THE VOLUME THE BYTES LAND ON, which is not always the one the path names: a
+# store's <owner>\<repo> is often a junction to another drive (D:\models\hf\... to C:\models\hf\...),
+# and a folder can have a volume mounted on it. From the nearest folder that exists, each junction
+# or symbolic link on the way is followed to its target; a drive root then answers through
+# DriveInfo (the caller's quota, as Explorer shows), a volume mounted on a folder through
+# Win32_Volume. $null when nothing can say (a \\server\share, say), and the run goes ahead unchecked.
 function Get-FreeBytes([string]$dir) {
-  if ($script:native) {
-    $a = [uint64]0; $t = [uint64]0; $f = [uint64]0
-    $d = $dir; if (-not $d.EndsWith('\')) { $d += '\' }
-    if ([HfGet.Native]::GetDiskFreeSpaceEx($d, [ref]$a, [ref]$t, [ref]$f)) { return [int64]$a }
+  try { return Find-FreeBytes $dir } catch { return $null }
+}
+function Find-FreeBytes([string]$dir) {
+  # Up to the path's own root and no further (Split-Path past a share's root gives '\', the
+  # current drive's).
+  $p = [System.IO.Path]::GetFullPath($dir)
+  $top = [System.IO.Path]::GetPathRoot($p).TrimEnd('\')
+  while (-not (Test-Path -LiteralPath $p -PathType Container)) {
+    if (-not $top -or $p.TrimEnd('\') -eq $top) { return $null }
+    $p = Split-Path -Parent $p
   }
-  $root = [System.IO.Path]::GetPathRoot($dir)
+  for ($hop = 0; $hop -lt 32; $hop++) {
+    $root = [System.IO.Path]::GetPathRoot($p)
+    $rest = @($p.Substring($root.Length).Split([char[]]'\/', [StringSplitOptions]::RemoveEmptyEntries))
+    $cur = $root
+    $moved = $false
+    for ($i = 0; $i -lt $rest.Count; $i++) {
+      $cur = Join-Path $cur $rest[$i]
+      $it = Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue
+      if (-not $it -or -not ($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { continue }
+      # Windows PowerShell gives the target as an array, PowerShell 7 as a string; a reparse point of
+      # another kind (a cloud placeholder, say) has none and stays on this volume.
+      $t = [string](@($it.Target) | Select-Object -First 1)
+      if (-not $t) { continue }
+      if ($t -match 'Volume\{[0-9A-Fa-f-]+\}') {
+        $id = "\\?\$($Matches[0])\"
+        try {
+          $v = Get-CimInstance -ClassName Win32_Volume -ErrorAction Stop | Where-Object { $_.DeviceID -eq $id } | Select-Object -First 1
+          if ($v -and $null -ne $v.FreeSpace) { return [int64]$v.FreeSpace }
+        } catch { }
+        return $null
+      }
+      if (-not [System.IO.Path]::IsPathRooted($t)) { $t = Join-Path (Split-Path -Parent $cur) $t }
+      if ($i + 1 -lt $rest.Count) { $t = Join-Path $t ($rest[($i + 1)..($rest.Count - 1)] -join '\') }
+      $p = [System.IO.Path]::GetFullPath($t)
+      $moved = $true
+      break
+    }
+    if (-not $moved) { break }
+  }
+  $root = [System.IO.Path]::GetPathRoot($p)
   if ($root -match '^[A-Za-z]:\\?$') {
     try { return [int64](New-Object System.IO.DriveInfo($root)).AvailableFreeSpace } catch { }
   }
@@ -300,13 +383,54 @@ function Get-FreeBytes([string]$dir) {
 }
 
 # DELETE access with every sharing mode granted fails exactly when another process holds the file
-# without FILE_SHARE_DELETE -- an engine serving this copy -- which is when Remove-Item would.
+# without FILE_SHARE_DELETE -- an engine serving this copy -- which is when Remove-Item would. .NET
+# asks for it by FileSystemRights: Windows PowerShell's FileStream takes them, PowerShell 7's
+# FileSystemAclExtensions.Create does.
 function Test-InUse([string]$p) {
-  if (-not $script:native) { return $false }
-  $h = [HfGet.Native]::CreateFile($p, 0x00010000, 7, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
-  $busy = $h.IsInvalid -and (Test-Path -LiteralPath $p)
-  $h.Dispose()
-  return $busy
+  if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $false }
+  $s = $null
+  try {
+    $share = [System.IO.FileShare]'ReadWrite, Delete'
+    $rights = [System.Security.AccessControl.FileSystemRights]::Delete
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+      $s = [System.IO.FileSystemAclExtensions]::Create([System.IO.FileInfo]$p, [System.IO.FileMode]::Open, $rights, $share, 4096, [System.IO.FileOptions]::None, $null)
+    } else {
+      $s = New-Object System.IO.FileStream($p, [System.IO.FileMode]::Open, $rights, $share, 4096, [System.IO.FileOptions]::None)
+    }
+    return $false
+  } catch {
+    return (Test-Path -LiteralPath $p)
+  } finally {
+    if ($s) { $s.Dispose() }
+  }
+}
+
+# SPLIT CONTAINERS: which part is whose, and whether a run joined and verified the set before (its
+# .hfget-joined record names the same parts at the same keys, and the joined file has their length).
+# Such a set's parts are 'joined': kept as the joined file, whether or not the parts are still here.
+$entryOf = @{}
+foreach ($e in $entries) { $entryOf[$e.Path] = $e }
+$partOf = @{}
+$joinState = @{}
+foreach ($b in $joins) {
+  $paths = @($splits[$b] | ForEach-Object { [string]$_.path })
+  foreach ($pp in $paths) { $partOf[$pp] = $b }
+  $size = [int64]0
+  foreach ($pp in $paths) { $size += $entryOf[$pp].Size }
+  $rec = Join-Path $Dest (".hfget-joined-" + ($b -replace '[\\/]', '_'))
+  $out = Local-Path $b
+  $ok = $false
+  if ((Test-Path -LiteralPath $rec -PathType Leaf) -and (Test-Path -LiteralPath $out -PathType Leaf) -and
+      (Get-Item -LiteralPath $out).Length -eq $size) {
+    $said = @{}
+    foreach ($line in [IO.File]::ReadAllLines($rec)) {
+      $t = $line.Split("`t", 2)
+      if ($t.Count -eq 2 -and $t[0] -ne 'sha256') { $said[$t[1]] = $t[0] }
+    }
+    $ok = $said.Count -eq $paths.Count
+    foreach ($pp in $paths) { if ($said[$pp] -ne $entryOf[$pp].Key) { $ok = $false } }
+  }
+  $joinState[$b] = [pscustomobject]@{ Parts = $paths; Size = $size; Record = $rec; Out = $out; Done = $ok }
 }
 
 # WHAT THE LOCAL BYTES ARE decides what is done with them: the ledger's word when a run touched
@@ -317,6 +441,10 @@ function Test-InUse([string]$p) {
 $work = New-Object System.Collections.Generic.List[object]
 foreach ($e in $entries) {
   $lp = Local-Path $e.Path
+  if ($partOf.ContainsKey($e.Path) -and $joinState[$partOf[$e.Path]].Done) {
+    $work.Add([pscustomobject]@{ Entry = $e; Local = $lp; Len = [int64]-1; Act = 'joined'; Why = $partOf[$e.Path] })
+    continue
+  }
   $len = [int64]-1
   if (Test-Path -LiteralPath $lp -PathType Leaf) { $len = (Get-Item -LiteralPath $lp).Length }
   $ver = ''; $whole = $false
@@ -346,8 +474,11 @@ $need = [int64]0
 foreach ($p in $work) {
   $need += $p.Entry.Size
   if ($p.Act -eq 'resume') { $todo += $p.Entry.Size - $p.Len }
-  elseif ($p.Act -ne 'keep') { $todo += $p.Entry.Size }
+  elseif ($p.Act -ne 'keep' -and $p.Act -ne 'joined') { $todo += $p.Entry.Size }
 }
+# A join still to make writes the whole container beside its parts.
+$joinBytes = [int64]0
+foreach ($b in $joins) { if (-not $joinState[$b].Done) { $joinBytes += $joinState[$b].Size } }
 $free = Get-FreeBytes $Dest
 # THE PLAN, before anything changes: where from (repo, revision, commit), where to, each file with
 # its exact size and what happens to it, and the bytes still to fetch.
@@ -359,16 +490,24 @@ foreach ($p in $work) {
     'new'    { 'to fetch' }
     'resume' { "to resume at byte $($p.Len)" }
     'fresh'  { "to fetch again whole ($($p.Why))" }
+    'joined' { "kept (joined into $($p.Why) and verified by an earlier run)" }
   }
   Write-Output ("hfget:   {0}  {1:N0} bytes, {2}" -f $p.Entry.Path, $p.Entry.Size, $what)
 }
+foreach ($b in $joins) {
+  $js = $joinState[$b]
+  if ($js.Done) { Write-Output "hfget: $b is the $($js.Parts.Count) parts joined and verified ($($js.Record))"; continue }
+  Write-Output ("hfget: {0}: {1} parts, joined after the fetch into {2} ({3:N0} bytes) and checked against {4}; the parts are then {5}" -f
+                $b, $js.Parts.Count, $js.Out, $js.Size, $splitSums[$b], $(if ($KeepParts) { 'kept (-KeepParts)' } else { 'deleted' }))
+}
 Write-Output ("hfget: {0} file(s), {1:N0} bytes ({2:N2} GiB); {3:N0} bytes ({4:N2} GiB) to fetch" -f $entries.Count, $need, ($need / 1GB), $todo, ($todo / 1GB))
+if ($joinBytes -gt 0) { Write-Output ("hfget: and {0:N0} bytes ({1:N2} GiB) for the joined copy beside the parts" -f $joinBytes, ($joinBytes / 1GB)) }
 if ($haveSt -gt 0) { Write-Output 'hfget: safetensors present, pickle weight formats skipped' }
 if ($null -eq $free) {
   [Console]::Error.WriteLine('hfget: warning: free space on the destination cannot be measured; going ahead')
 } else {
   Write-Output ("hfget: {0:N1} GiB free on the destination volume" -f ($free / 1GB))
-  if ($todo -gt $free) { [Console]::Error.WriteLine('hfget: THE DOWNLOAD DOES NOT FIT'); exit 3 }
+  if ($todo + $joinBytes -gt $free) { [Console]::Error.WriteLine('hfget: THE DOWNLOAD DOES NOT FIT'); exit 3 }
 }
 if ($Plan) { Write-Output 'hfget: -Plan: nothing was fetched or changed'; exit 0 }
 
@@ -378,6 +517,13 @@ $stale = @($work | Where-Object { $_.Act -eq 'fresh' })
 foreach ($p in $stale) {
   if (Test-InUse $p.Local) {
     [Console]::Error.WriteLine("hfget: $($p.Entry.Path) is to be fetched again ($($p.Why)) but another process has it open; nothing was changed")
+    exit 3
+  }
+}
+foreach ($b in $joins) {
+  $js = $joinState[$b]
+  if (-not $js.Done -and (Test-Path -LiteralPath $js.Out) -and (Test-InUse $js.Out)) {
+    [Console]::Error.WriteLine("hfget: $b is to be joined again but another process has $($js.Out) open; nothing was changed")
     exit 3
   }
 }
@@ -431,6 +577,9 @@ function Start-Curl($job) {
   $psi.Arguments = $cargs -join ' '
   $psi.UseShellExecute = $false
   $psi.RedirectStandardInput = [bool]$curlCfg
+  # PowerShell 7: the config's encoding, with no preamble, for this child alone (Windows PowerShell
+  # has no such property, and the console's encoding was made preamble-free above instead).
+  if ($curlCfg -and $psi.PSObject.Properties['StandardInputEncoding']) { $psi.StandardInputEncoding = New-Object System.Text.UTF8Encoding($false) }
   $proc = [System.Diagnostics.Process]::Start($psi)
   if ($curlCfg) {
     # A curl that has already died is reported by its exit status in Finish-One.
@@ -486,6 +635,11 @@ function Reap-One {
 foreach ($p in $work) {
   $e = $p.Entry
   if ($p.Act -eq 'failed') { continue }
+  if ($p.Act -eq 'joined') {
+    Write-Output "  = $($e.Path) (joined into $($p.Why))"
+    Add-Content -LiteralPath $manTmp -Value ("{0}`t{1}" -f $e.Key, $e.Path) -Encoding ASCII
+    continue
+  }
   if ($p.Act -eq 'keep') {
     Write-Output "  = $($e.Path)"
     Add-Content -LiteralPath $manTmp -Value ("{0}`t{1}" -f $e.Key, $e.Path) -Encoding ASCII
@@ -504,6 +658,75 @@ foreach ($p in $work) {
   $running.Add($job)
 }
 while ($running.Count -gt 0) { Reap-One }
+
+# THE JOINS, once every part is here and whole: each part's sha256 (the listing's, which the fetch
+# or an earlier run checked the bytes against) must be SHA256SUMS' line for it; the parts are then
+# written in order into <name>.rad.joining while it is hashed, and it becomes <name>.rad only when
+# that hash is SHA256SUMS' line for the joined file. A failure leaves the parts as they are.
+function Join-Split([string]$b) {
+  $js = $joinState[$b]
+  $want = @{}
+  foreach ($line in [IO.File]::ReadAllLines((Local-Path $splitSums[$b]))) {
+    if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') { $want[(($Matches[2] -split '[\\/]')[-1])] = $Matches[1].ToLowerInvariant() }
+  }
+  $leaf = ($b -split '/')[-1]
+  if (-not $want.ContainsKey($leaf)) {
+    [Console]::Error.WriteLine("hfget: $($splitSums[$b]) has no line for $leaf, so the join cannot be checked")
+    $script:failed = $true; return
+  }
+  foreach ($pp in $js.Parts) {
+    $l = ($pp -split '/')[-1]
+    $have = $entryOf[$pp].Sha
+    if (-not $have) { $have = Get-Sha256 (Local-Path $pp) }
+    if (-not $want.ContainsKey($l) -or $have -ne $want[$l]) {
+      [Console]::Error.WriteLine("hfget: $pp is sha256 $have, and $($splitSums[$b]) says $(if ($want.ContainsKey($l)) { $want[$l] } else { 'nothing about it' })")
+      $script:failed = $true; return
+    }
+  }
+  Write-Output "hfget: joining the $($js.Parts.Count) parts of $b, each matching $($splitSums[$b])"
+  $tmpOut = "$($js.Out).joining"
+  $alg = $null
+  try { $alg = New-Object System.Security.Cryptography.SHA256Cng } catch { $alg = [System.Security.Cryptography.SHA256]::Create() }
+  $buf = New-Object byte[] (8MB)
+  try {
+    $o = [System.IO.FileStream]::new($tmpOut, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 1MB)
+    try {
+      foreach ($pp in $js.Parts) {
+        $i = [System.IO.FileStream]::new((Local-Path $pp), [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read, 1MB, [System.IO.FileOptions]::SequentialScan)
+        try {
+          while (($n = $i.Read($buf, 0, $buf.Length)) -gt 0) {
+            $o.Write($buf, 0, $n)
+            [void]$alg.TransformBlock($buf, 0, $n, $null, 0)
+          }
+        } finally { $i.Dispose() }
+      }
+    } finally { $o.Dispose() }
+    [void]$alg.TransformFinalBlock($buf, 0, 0)
+    $got = [BitConverter]::ToString($alg.Hash).Replace('-', '').ToLowerInvariant()
+  } finally { $alg.Dispose() }
+  if ($got -ne $want[$leaf]) {
+    [Console]::Error.WriteLine("hfget: the joined $b is sha256 $got, and $($splitSums[$b]) says $($want[$leaf]); the parts are kept")
+    Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
+    $script:failed = $true; return
+  }
+  if (Test-Path -LiteralPath $js.Out) { Remove-Item -LiteralPath $js.Out -Force -ErrorAction Stop }
+  Move-Item -LiteralPath $tmpOut -Destination $js.Out -ErrorAction Stop
+  $lines = @("sha256`t$got") + @(foreach ($pp in $js.Parts) { "$($entryOf[$pp].Key)`t$pp" })
+  [IO.File]::WriteAllLines("$($js.Record).tmp", [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
+  Move-Item -LiteralPath "$($js.Record).tmp" -Destination $js.Record -Force -ErrorAction Stop
+  Write-Output "hfget: verified the join $($js.Out) (sha256 $got, as $($splitSums[$b]) says)"
+  if ($KeepParts) { Write-Output "hfget: the parts are kept (-KeepParts)"; return }
+  foreach ($pp in $js.Parts) { Remove-Item -LiteralPath (Local-Path $pp) -Force -ErrorAction Stop }
+  Write-Output "hfget: deleted the $($js.Parts.Count) parts after the verified join"
+}
+if (-not $failed) {
+  foreach ($b in $joins) {
+    if ($joinState[$b].Done) { continue }
+    Begin-Change
+    Join-Split $b
+    if ($failed) { break }
+  }
+}
 
 if ($failed) {
   Remove-Item -LiteralPath $manTmp -Force

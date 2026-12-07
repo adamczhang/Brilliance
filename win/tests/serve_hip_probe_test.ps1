@@ -6,8 +6,9 @@
 .DESCRIPTION
   ctest runs it (win\tests\CMakeLists.txt):
     powershell -File win\tests\serve_hip_probe_test.ps1
-  serve.ps1 asks the HIP runtime for each card's PCI bus in a PowerShell of its own. Here
-  BRILLIANCE_SERVE_TEST_HIP_PROBE puts a stand-in script in the probe's place, and a radiance.cmd stub
+  serve.ps1 asks the HIP runtime for each card's PCI bus through radiance --list-cards, a process of
+  its own. Here BRILLIANCE_SERVE_TEST_HIP_PROBE puts a stand-in program (a .cmd taking the same
+  arguments) in the probe's place, and a radiance.cmd stub
   in radiance's (it prints the mask it was given), so nothing here touches a card. Exit 0 when every
   check holds, 1 otherwise (each failure printed).
 
@@ -60,14 +61,26 @@ try {
   [IO.File]::WriteAllText($yaml, "server:`n  host: 127.0.0.1`n  port: 18377`nmodels:`n  a:`n    model: C:/nonexistent/a.rad`n")
   $stub = Join-Path $tmp 'radiance.cmd'
   [IO.File]::WriteAllText($stub, "@echo mask=%HIP_VISIBLE_DEVICES%`r`n@exit /b 0`r`n")
-  # What the real probe prints: the count, then each device's PCI id and integrated flag. Here the
-  # iGPU (bus 0x21) is device 0 and the card on bus 3 device 1. It answers only when it sees the
-  # variable serve.ps1 sets for the probe, so the probe is shown to get serve.ps1's environment.
-  $answers = Join-Path $tmp 'answers.ps1'
-  [IO.File]::WriteAllText($answers, "if (-not `$env:BRL_SERVE_HIP_BIN) { 'BRL_SERVE_HIP_BIN not set'; exit 0 }`n'count 2'`n'device 0 0000:21:00.0 1'`n'device 1 0000:03:00.0 0'`n")
-  $stalls = Join-Path $tmp 'stalls.ps1'
+  # The probe is radiance --list-cards --out FILE --for-pid PID (issue #7); the stand-ins take the
+  # same arguments. What the real one writes: the count, then each device's PCI id and integrated
+  # flag. Here the iGPU (bus 0x21) is device 0 and the card on bus 3 device 1. It answers only when
+  # it is given radiance's arguments and sees no HIP_VISIBLE_DEVICES (serve.ps1 clears it for the
+  # whole numbering -Bus needs), so the probe is shown to get both.
+  $answers = Join-Path $tmp 'answers.cmd'
+  [IO.File]::WriteAllText($answers, (@(
+    '@echo off',
+    'if not "%~1"=="--list-cards" exit /b 2',
+    'if not "%~2"=="--out" exit /b 2',
+    'if not "%~4"=="--for-pid" exit /b 2',
+    'if defined HIP_VISIBLE_DEVICES (> "%~3" echo error the probe saw HIP_VISIBLE_DEVICES=%HIP_VISIBLE_DEVICES%& exit /b 0)',
+    '> "%~3.part" echo count 2',
+    '>> "%~3.part" echo device 0 0000:21:00.0 1',
+    '>> "%~3.part" echo device 1 0000:03:00.0 0',
+    'move /y "%~3.part" "%~3" >nul',
+    'exit /b 0') -join "`r`n") + "`r`n")
+  $stalls = Join-Path $tmp 'stalls.cmd'
   $stallSeconds = 25
-  [IO.File]::WriteAllText($stalls, "Start-Sleep -Seconds $stallSeconds`n'count 0'`n")
+  [IO.File]::WriteAllText($stalls, "@echo off`r`nping -n $($stallSeconds + 1) 127.0.0.1 >nul`r`nexit /b 0`r`n")
 
   # ======================================================================= an answer
   $r = Serve @($yaml, '-Exe', $stub, '-Bus', '3') @{ BRILLIANCE_SERVE_TEST_HIP_PROBE = $answers }
@@ -76,6 +89,9 @@ try {
   # no -Bus: every discrete card, the iGPU hidden, as before
   $r = Serve @($yaml, '-Exe', $stub) @{ BRILLIANCE_SERVE_TEST_HIP_PROBE = $answers }
   Check ($r.Rc -eq 0 -and (Has $r.Out 'mask=1') -and (Has $r.Out 'hidden from HIP: PCI bus 33 (0x21), integrated')) "no -Bus: the iGPU hidden:`n$($r.Out)"
+  # a caller's HIP_VISIBLE_DEVICES: -Bus needs HIP's whole numbering, so the probe runs without it
+  $r = Serve @($yaml, '-Exe', $stub, '-Bus', '3') @{ BRILLIANCE_SERVE_TEST_HIP_PROBE = $answers; HIP_VISIBLE_DEVICES = '0' }
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'mask=1') -and -not (Has $r.Out 'the probe saw')) "-Bus 3 under a caller's mask: the probe sees none:`n$($r.Out)"
   # a short limit that the answer is well within
   $r = Serve @($yaml, '-Exe', $stub, '-Bus', '3') @{ BRILLIANCE_SERVE_TEST_HIP_PROBE = $answers; BRILLIANCE_SERVE_HIP_TIMEOUT_S = '20' }
   Check ($r.Rc -eq 0 -and (Has $r.Out 'mask=1')) "an answer within the limit:`n$($r.Out)"
@@ -95,7 +111,7 @@ try {
     if ($o -match 'helper pid (\d+), left running') {
       $hp = [int]$Matches[1]
       $proc = Get-Process -Id $hp -ErrorAction SilentlyContinue
-      Check ($null -ne $proc -and $proc.ProcessName -eq 'powershell') "${what}: the probe (pid $hp) is left running, not ended"
+      Check ($null -ne $proc -and $proc.ProcessName -eq 'cmd') "${what}: the probe (pid $hp) is left running, not ended"
       if ($proc) { $left += $proc }
     } else {
       Check $false "${what}: the error names the probe's process id:`n$o"

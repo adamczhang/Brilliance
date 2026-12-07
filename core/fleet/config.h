@@ -72,6 +72,10 @@ struct ModelEntry {
     /* The cards this model may be placed on, in the file's order; empty means any of the
      * fleet's. Not part of `args`: it decides where the engine runs, not how it is configured. */
     std::vector<int>         cards;
+    /* Brilliance: the model's own memory.card-headroom-mib, card ordinal -> MiB, over the memory
+     * level's for this model's engine (a fleet of profiles, the Sandbox, keeps each one's reserve).
+     * Not part of `args`; placement still uses the memory level's. */
+    std::map<int, int64_t>   card_headroom_mib;
     int64_t                  ttl_ms   = 0;     /* idle time before parking; 0 = never */
     FlexSpec                 flex;
     ParkSpec                 park;
@@ -199,5 +203,12 @@ ArgDiff diff_args(const std::vector<std::string>& before, const std::vector<std:
 
 /* Whether a loaded engine may take a new value of `flag` ("--draft-depth-stop") in place. */
 bool warm_key(const std::string& flag);
+
+/* Brilliance: the per-card reserves one model's engine runs with: memory.card-headroom-mib, then the
+ * model's own card-headroom-mib card by card over it. The fleet's load and the offline modes (KL,
+ * calibration, diagnose, which run one engine without the fleet) both take it from here, so a -b32
+ * profile keeps its fourth card lighter in either (2026-12-06: an ERNIE-5.5 --kld-record run had
+ * no reserve on bus 32 and peaked there at 30.60 GiB, against 29.69 serving). */
+std::map<int, int64_t> card_headroom_for(const FleetConfig& fc, const ModelEntry& m);
 
 }  // namespace rad::fleet

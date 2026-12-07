@@ -12,6 +12,7 @@
 #include "ppc/supervise.h"
 #include "ppc/life.h"
 #include "rad_types.h"
+#include "rad_core.h"
 
 #include <atomic>
 #include <chrono>
@@ -57,6 +58,37 @@ TEST(a_childs_command_line_is_the_supervisors_plus_its_rank) {
     CHECK_EQ(child_cmdline("C:\\b\\radiance.exe", 5, argv, 2),
              std::string("C:\\b\\radiance.exe --config \"D:\\p f\\x.yaml\" --ppc-rank 2"));
     CHECK_EQ(rank_log_path("D:\\logs\\srv", 3), std::string("D:\\logs\\srv.rank3.log"));
+}
+
+/* ppcdraft-041: the model's own drafter is admitted (num-speculative-tokens); prompt lookup alone
+ * and draft coupling are still refused, each naming its setting. */
+TEST(the_supervisor_admits_a_drafter_and_refuses_coupling_and_prompt_lookup_alone) {
+    Config base;
+    base.tp = 4;
+    const size_t n0 = config_refusals(base).size();
+    auto has = [](const std::vector<std::string>& v, const char* w) {
+        for (const std::string& s : v)
+            if (s.find(w) != std::string::npos) return true;
+        return false;
+    };
+    Config d = base;
+    d.n_spec = 7;
+    const std::vector<std::string> rd = config_refusals(d);
+    CHECK_EQ(rd.size(), n0);
+    CHECK(!has(rd, "drafter"));
+    Config g = d;
+    g.spec_ngram = 3;
+    const std::vector<std::string> rg = config_refusals(g);
+    CHECK_EQ(rg.size(), n0 + 1);
+    CHECK(has(rg, "--spec-ngram"));
+    Config c = d;
+    c.draft_coupling = true;
+    const std::vector<std::string> rc = config_refusals(c);
+    CHECK_EQ(rc.size(), n0 + 1);
+    CHECK(has(rc, "--draft-coupling"));
+    Config t = d;
+    t.draft_verify_traversal = true;
+    CHECK(has(config_refusals(t), "--draft-coupling"));
 }
 
 TEST(the_probe_line_is_read) {

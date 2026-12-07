@@ -233,7 +233,7 @@ def a5(c):
         ok = rc == 0 and m and int(m.group(3)) == 0 and wrote and int(wrote.group(1)) == 0
         say("A5", "PASS" if ok else "FAIL", f"rad-kbench --kernels libr4d:libref over data/kernels_hy4.rkb: rc {rc}, "
                                             f"{m.group(0) if m else 'no summary'}; {c.work}/a5-kbench.log")
-        rc, out = run(["flock", GPU_LOCK, f"{c.build}/bin/r4d_selftest", f"{c.home}/kernels/libr4d.so"], f"{c.work}/a5-selftest.log",
+        rc, out = run(["flock", GPU_LOCK, f"{c.build}/bin/r4d_selftest", f"{c.home}/kernels/libr4d.so", "--catalogue"], f"{c.work}/a5-selftest.log",
                       {"RADIANCE_HOME": c.home}, 3600)
         hy4 = ("ihc_", "gate_mul", "mla_", "attn_kv_sink", "idx_", "engram_", "embed_lookup_q", "qsa_", "cast_i32", "fill_i32",
                "quant_act_fp8_grp", "dequant_fp8")

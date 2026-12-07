@@ -24,6 +24,10 @@ struct R4dGgMrCall {
     long long y_ld;
     int M, N, K;
     bool chain = false;   /* the row's `chain` parameter: the chained form (r4d_chain.h) */
+    /* The op's `fma` (speed2-041): the form sums with fused multiply-adds, and a shape the table
+     * does not name runs the form's rule instead of declining to the stock kernel, so every M sums
+     * the same way. Not the stock kernel's bits. */
+    bool fma = false;
 };
 
 /* r4d_gg_mr_gemm's answer for a call the form does not take (a block type other than q5_K / q6_K / q8_0,

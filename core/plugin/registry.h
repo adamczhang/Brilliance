@@ -352,6 +352,13 @@ public:
      * bounded slot. Unset - the default, and what the tools get - adds no parameter, so every kernel
      * is served what it was before the option existed. */
     void set_ar_windowed(int on) { ar_windowed_ = on; }
+    /* Brilliance (ppcfast-041): a process-per-card rank stops initialising instances at the first
+     * refusal. Its peers are other processes, each initialising the same instances in the same
+     * order, and every collective's setup is a rendezvous: carrying on would leave each later
+     * collective waiting for a rank that has already failed (libr4d's 60 s registration bound, once
+     * an instance), where stopping fails the declare, and so the job, at once. */
+    void set_init_fail_fast(bool on) { init_fail_fast_ = on; }
+    bool init_fail_fast() const { return init_fail_fast_; }
     void fini_instances();
     size_t n_instances() const;
 
@@ -416,6 +423,7 @@ private:
     long long tp_group_ = -1;
     bool      declare_only_ = false;
     int       ar_windowed_ = 0;   /* the model asked; see set_ar_windowed */
+    bool      init_fail_fast_ = false;   /* see set_init_fail_fast */
 
     int  stage_(const std::string& path, Staged* out);
     int  commit_(Staged& s, int order);

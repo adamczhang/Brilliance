@@ -92,6 +92,9 @@ struct GgMrArgs {
     int NS;                              /* stages a row (the last may be partial) */
     int SS;                              /* stages a slab */
     int x_al;
+    /* speed2-041: the op's `fma` (R4dGgMrCall::fma): the products accumulated with fused multiply-adds,
+     * the same order. Not the stock kernel's bytes. */
+    int fma;
 };
 
 /* ------------------------------------------------------------------ weight words
@@ -124,6 +127,12 @@ __device__ __forceinline__ void mr_load(const uint8_t* b, int u, uint32_t* r) {
         mr_b64(b + 16 + l0, r + 4);
         mr_b64(b + 48 + 64 * jp + l0, r + 6);
         mr_b64(b + 80 + 64 * jp + l0, r + 8);
+    } else if constexpr (T == GG_Q4_K) {
+        const int jp = u >> 2, l0 = 8 * (u & 3);
+        mr_b64(b, r);
+        mr_b64(b + 8, r + 2);
+        mr_b64(b + 16 + 64 * jp + l0, r + 4);
+        mr_b64(b + 48 + 64 * jp + l0, r + 6);
     } else {
         Gg<T>::load(b, u, r);
     }
@@ -135,7 +144,7 @@ __device__ __forceinline__ void mr_piece(int k, int& U, int& G) {
     if constexpr (Gg<T>::QK == 32) {                  /* q8_0, iq4_nl, the float form: goff = 8 g */
         U = k >> 5;
         G = (k >> 3) & 3;
-    } else if constexpr (T == GG_Q5_K || T == GG_Q6_K) {
+    } else if constexpr (T == GG_Q5_K || T == GG_Q4_K || T == GG_Q6_K) {
         /* goff = 128 (u >> 2) + 32 g + 8 (u & 3) (Q5_K's 64 (g >> 1) + 32 (g & 1) is 32 g) */
         const int q = (k >> 3) & 31;
         U = 8 * (k >> 8) + 4 * (q >> 4) + (q & 3);
@@ -278,7 +287,23 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
                 });
         }
         load(s + PD, rw);
-        if (act) {
+        if (act && A.fma) {
+#pragma unroll
+            for (int G = 0; G < 4; ++G) {
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    const float* xp = xb + m * VPS;
+                    const float4 a = *(const float4*)(xp + ((2 * G) * LPR + i) * 4);
+                    const float4 c = *(const float4*)(xp + ((2 * G + 1) * LPR + i) * 4);
+                    const float xv[8] = { a.x, a.y, a.z, a.w, c.x, c.y, c.z, c.w };
+#pragma unroll
+                    for (int r = 0; r < R; ++r)
+#pragma unroll
+                        for (int t = 0; t < 8; ++t)
+                            acc[r][m][0] = __builtin_fmaf(xv[t], w[r][8 * G + t], acc[r][m][0]);
+                }
+            }
+        } else if (act) {
 #pragma unroll
             for (int G = 0; G < 4; ++G) {
 #pragma unroll
@@ -368,6 +393,7 @@ int mr_launch(RadStream s, int ty, bool f32out, int H, int R, int MT, const GgMr
     if (f32out) {
         switch (ty) {
         case GG_Q5_K: return mr_launch_t<GG_Q5_K, float>(s, H, R, MT, A, grid, thr, lds);
+        case GG_Q4_K: return mr_launch_t<GG_Q4_K, float>(s, H, R, MT, A, grid, thr, lds);
         case GG_Q6_K: return mr_launch_t<GG_Q6_K, float>(s, H, R, MT, A, grid, thr, lds);
         case GG_Q8_0: return mr_launch_t<GG_Q8_0, float>(s, H, R, MT, A, grid, thr, lds);
         default: return R4D_GG_MR_DECLINE;
@@ -377,6 +403,7 @@ int mr_launch(RadStream s, int ty, bool f32out, int H, int R, int MT, const GgMr
     if (f32out) return ty == GG_Q6_K ? MR_T(GG_Q6_K, float) : R4D_GG_MR_DECLINE;
     switch (ty) {
     case GG_Q5_K: return MR_T(GG_Q5_K, uint16_t);
+    case GG_Q4_K: return MR_T(GG_Q4_K, uint16_t);
     case GG_Q6_K: return MR_T(GG_Q6_K, uint16_t);
     case GG_Q8_0: return MR_T(GG_Q8_0, uint16_t);
     default: return R4D_GG_MR_DECLINE;
@@ -438,11 +465,31 @@ bool mr_tab(const R4dGgMrCall& c, int* H, int* R, int* cap, int* WN) {
     return false;
 }
 
+/* speed2-041: with the op's `fma` the stock kernel is no fallback (it does not fuse), so a shape the
+ * table names at other M takes its nearest band's form: e.g. a 256-row k projection whose stock
+ * kernel won at 4 rows keeps its 1-3 row form (H1R1) rather than the rule's H4 (3x slower there). */
+bool mr_tab_near(const R4dGgMrCall& c, int* H, int* R, int* cap, int* WN) {
+    int best = -1, dist = 1 << 30;
+    for (int k = 0; k < (int)(sizeof(kMrForms) / sizeof(kMrForms[0])); ++k) {
+        const MrTab& t = kMrForms[k];
+        if (t.H <= 0 || t.ty != c.ty || t.f32 != (c.f32out ? 1 : 0) || t.N != c.N || t.K != c.K) continue;
+        const int d = c.M < t.m_lo ? t.m_lo - c.M : (c.M > t.m_hi ? c.M - t.m_hi : 0);
+        if (d < dist) { dist = d; best = k; }
+    }
+    if (best < 0) return false;
+    const MrTab& t = kMrForms[best];
+    *H = t.H; *R = t.R > 0 ? t.R : 1; *cap = t.MT; *WN = t.WN;
+    return true;
+}
+
 bool mr_pick(const R4dGgMrCall& c, MrForm* f) {
     int H = 4, R = c.N >= 4096 ? 2 : 1, cap = 0, WN = 0;
     /* The switch (no pin): the table's form, or decline to the stock kernel. A pin, and the bench's forced rule
      * (h -1), keep their own form. */
-    if (g_mr_pin_h == 0 && !mr_tab(c, &H, &R, &cap, &WN)) return false;
+    if (g_mr_pin_h == 0 && !mr_tab(c, &H, &R, &cap, &WN)) {
+        if (!c.fma) return false;
+        (void)mr_tab_near(c, &H, &R, &cap, &WN);   /* else the rule: still a fused sum */
+    }
     if (g_mr_pin_h > 0) {
         H = g_mr_pin_h;
         R = g_mr_pin_r > 0 ? g_mr_pin_r : 1;
@@ -491,9 +538,9 @@ int r4d_gg_mr_on() { return g_mr_pin_h != 0 ? 1 : g_mr_on; }
 extern "C" void r4d_gg_mr_set(int on) { g_mr_on = on ? 1 : 0; }
 
 int r4d_gg_mr_gemm(RadStream s, const R4dGgMrCall& c) {
-    if (c.ty != GG_Q5_K && c.ty != GG_Q6_K && c.ty != GG_Q8_0) return R4D_GG_MR_DECLINE;
+    if (c.ty != GG_Q5_K && c.ty != GG_Q4_K && c.ty != GG_Q6_K && c.ty != GG_Q8_0) return R4D_GG_MR_DECLINE;
     if (c.M < 1 || c.M > kMrMaxM || c.N < 1 || c.K < 1) return R4D_GG_MR_DECLINE;
-    if (c.ty == GG_Q5_K && ((uintptr_t)c.w & 3u)) return R4D_GG_MR_DECLINE;
+    if ((c.ty == GG_Q5_K || c.ty == GG_Q4_K) && ((uintptr_t)c.w & 3u)) return R4D_GG_MR_DECLINE;
     MrForm f{};
     if (!mr_pick(c, &f)) return R4D_GG_MR_DECLINE;
     GgMrArgs A{};
@@ -504,6 +551,7 @@ int r4d_gg_mr_gemm(RadStream s, const R4dGgMrCall& c) {
     A.NS = (A.UK + 32 / f.H - 1) / (32 / f.H);
     A.SS = f.SS;
     A.x_al = c.x_al;
+    A.fma = c.fma ? 1 : 0;   /* the op's `fma` (gg_gemm) */
     std::snprintf(g_mr_last, sizeof g_mr_last, "H%d R%d MT%d WN%d SS%d grid %dx%d lds %u", f.H, f.R, f.MT, f.WN,
                   f.SS, f.gx, f.gy, f.lds);
     return mr_launch(s, c.ty, c.f32out, f.H, f.R, f.MT, A, dim3((unsigned)f.gx, (unsigned)f.gy), 32u * f.WN, f.lds,
@@ -560,6 +608,7 @@ int r4d_gg_mr_emu_stock(const R4dGgMrCall& c, int rpw) {
               : (c.f32out ? mr_emu_stock_t<T, 1, float>(c, grid, lds, A) : mr_emu_stock_t<T, 1, uint16_t>(c, grid, lds, A)))
     switch (c.ty) {
     case GG_Q5_K: return MR_EMU_ST(GG_Q5_K);
+    case GG_Q4_K: return MR_EMU_ST(GG_Q4_K);
     case GG_Q6_K: return MR_EMU_ST(GG_Q6_K);
     case GG_Q8_0: return MR_EMU_ST(GG_Q8_0);
     default: return -1;

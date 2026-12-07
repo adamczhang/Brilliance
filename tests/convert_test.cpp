@@ -18,6 +18,7 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <map>
 
@@ -1465,6 +1466,65 @@ TEST(chat_template_flag_bakes_the_template) {
     std::string bad;
     CHECK_EQ(convert(w.ckpt, { "-o", d / "bad.rad", "--recipe", w.recipe,
                                "--chat-template", d / "absent.jinja" }, &bad), 1);
+}
+
+/* Brilliance (2026-12-06): --tokenizer reads the special ids from the tokenizer_config.json beside
+ * it, with either separator on Windows; it refuses when that file is absent or its eos_token does
+ * not resolve (--allow-unset-special-ids writes them anyway), and warns for another named token
+ * that does not resolve. A backslash path used to miss the config and write every id as -1. */
+TEST(tokenizer_flag_reads_the_config_beside_it_and_refuses_unset_ids) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_tok");
+    const std::string tok = d / "tok", lone = d / "lone", bad = d / "bad";
+    for (const std::string& s : { tok, lone, bad }) {
+        REQUIRE(mkdir(s.c_str(), 0755) == 0);
+        REQUIRE(copy_file(w.ckpt + "/tokenizer.json", s + "/tokenizer.json"));
+    }
+    REQUIRE(tiny::write_text(tok + "/tokenizer_config.json",
+                             R"({"bos_token":"<|endoftext|>","eos_token":"<|im_end|>",)"
+                             R"("pad_token":{"content":"<|im_start|>"},"unk_token":"<|nope|>"})"));
+    REQUIRE(tiny::write_text(bad + "/tokenizer_config.json",
+                             R"({"bos_token":"<|endoftext|>","eos_token":"<|nope|>"})"));
+    auto ids = [](const std::string& rad, int32_t* bos, int32_t* eos, int32_t* pad) {
+        RadFile f;
+        if (f.open(rad.c_str()) != RAD_OK) return false;
+        VocabBuild vb;
+        if (vocab_deserialize(f.base(), (uint64_t)f.size(), f.vocab().h, vb) != RAD_OK) return false;
+        *bos = vb.bos; *eos = vb.eos; *pad = vb.pad;
+        return true;
+    };
+    int32_t bos = 0, eos = 0, pad = 0;
+    std::string log;
+
+    REQUIRE_EQ(convert(w.ckpt, { "-o", d / "fwd.rad", "--recipe", w.recipe, "--tokenizer",
+                                 tok + "/tokenizer.json" }, &log), 0);
+    REQUIRE(ids(d / "fwd.rad", &bos, &eos, &pad));
+    CHECK_EQ(bos, (int32_t)tiny::kEndOfText);
+    CHECK_EQ(eos, (int32_t)tiny::kImEnd);
+    CHECK_EQ(pad, (int32_t)tiny::kImStart);
+    CHECK(has(log, "unk_token '<|nope|>'"));   /* named, unresolved, only a warning */
+#if defined(_WIN32)
+    std::string back = tok + "/tokenizer.json";
+    std::replace(back.begin(), back.end(), '/', '\\');
+    REQUIRE_EQ(convert(w.ckpt, { "-o", d / "back.rad", "--recipe", w.recipe, "--tokenizer", back },
+                       &log), 0);
+    REQUIRE(ids(d / "back.rad", &bos, &eos, &pad));
+    CHECK_EQ(bos, (int32_t)tiny::kEndOfText);
+    CHECK_EQ(eos, (int32_t)tiny::kImEnd);
+    CHECK_EQ(pad, (int32_t)tiny::kImStart);
+#endif
+
+    CHECK(convert(w.ckpt, { "-o", d / "lone.rad", "--recipe", w.recipe, "--tokenizer",
+                            lone + "/tokenizer.json" }, &log) != 0);
+    CHECK(has(log, "refusing to write unresolved special ids"));
+    CHECK(convert(w.ckpt, { "-o", d / "bad.rad", "--recipe", w.recipe, "--tokenizer",
+                            bad + "/tokenizer.json" }, &log) != 0);
+    CHECK(has(log, "eos_token '<|nope|>'"));
+    REQUIRE_EQ(convert(w.ckpt, { "-o", d / "forced.rad", "--recipe", w.recipe, "--tokenizer",
+                                 lone + "/tokenizer.json", "--allow-unset-special-ids" }, &log), 0);
+    REQUIRE(ids(d / "forced.rad", &bos, &eos, &pad));
+    CHECK_EQ(eos, (int32_t)-1);
 }
 
 /* A convert stopped after one large weight keeps its journal and a resume finishes the rest

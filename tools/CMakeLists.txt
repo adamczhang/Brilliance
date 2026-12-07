@@ -86,6 +86,11 @@ endif()
 # rad-sidecar: a container's plain weights quantised into a small sidecar container that the engine serves in
 # their place (the `weight-sidecar` setting); the quantisers rad-convert runs.
 rad_add_tool(rad-sidecar  rad_sidecar.cpp)
+# Brilliance: --mmproj, llama.cpp's Pixtral mmproj as an extension sidecar (Mistral Medium 3.5's pictures).
+target_sources(rad-sidecar PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/rad_sidecar_mmproj.cpp)
+# rad-drafter: a Mistral-format EAGLE draft head written as a container of its own (draft.* entries, llama.cpp
+# blocks), which the engine serves beside the model under `draft-model`.
+rad_add_tool(rad-drafter  rad_drafter.cpp)
 rad_add_tool(rad-kbench    rad_kbench.cpp)
 # The timing pass (--bench): the only part of rad-kbench that needs the device layer's internals.
 target_sources(rad-kbench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/kbench_timer.cpp)
@@ -103,7 +108,7 @@ endif()
 
 # rad-schemas matters most in an installed prefix: it needs only the four exports every kernel
 # plugin has, so it can debug an out-of-tree plugin the engine cannot load.
-install(TARGETS rad-info rad-convert rad-sidecar rad-kbench rad-tune rad-schemas rad-tokcheck rad-yaml
+install(TARGETS rad-info rad-convert rad-sidecar rad-drafter rad-kbench rad-tune rad-schemas rad-tokcheck rad-yaml
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # rad-chatparse: the reply parser's acceptance run against a checkpoint's real tokenizer and chat

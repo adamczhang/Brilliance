@@ -126,6 +126,28 @@ try {
   $r = Serve @('sandbox', '-Bus', '3,9', '-WhatIf', '-Exe', $Exe)
   $dropped = @([regex]::Matches($r.Out, 'dropped (\S+):') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
   Check ($r.Rc -eq 0 -and $wider.Count -gt 0 -and ($dropped -join ',') -eq $want) "sandbox on buses 3 and 9: only the entries wider than two dropped (want '$want', got '$($dropped -join ',')'):`n$($r.Out)"
+
+  # Brilliance (2026-12-06): each Sandbox entry keeps its profile's memory keys. Every -b32 profile's
+  # card-headroom-mib is in its own entry, the default entries carry none, and radiance accepts the
+  # whole sandbox on four cards.
+  $entries = @{}; $entry = $null
+  foreach ($line in [IO.File]::ReadAllLines((Join-Path $PSScriptRoot '..\profiles\sandbox.yaml'))) {
+    if ($line -match '^  ([\w.-]+):') { $entry = $Matches[1]; $entries[$entry] = @() }
+    elseif ($entry -and $line -match '^    (\S.*)$') { $entries[$entry] += $Matches[1] }
+  }
+  foreach ($f in Get-ChildItem (Join-Path $PSScriptRoot '..\profiles') -Filter '*-b32.yaml') {
+    $name = $f.BaseName
+    if (-not $entries.ContainsKey($name)) { continue }   # a process-per-card profile has no entry
+    $want = @([IO.File]::ReadAllLines($f.FullName) | Where-Object { $_ -match '^  card-headroom-mib:' } | ForEach-Object { $_.Trim() })
+    if (-not $want.Count) { continue }   # a -b32 profile that needs no reserve (it fits as it is)
+    Check ($want.Count -eq 1 -and ($entries[$name] -contains $want[0])) "sandbox: $name keeps its profile's $want (has: $($entries[$name] -join '; '))"
+    $base = $name -replace '-b32$', ''
+    if ($entries.ContainsKey($base)) {
+      Check (-not @($entries[$base] | Where-Object { $_ -match '^card-headroom-mib:' }).Count) "sandbox: $base, the default, carries no card-headroom-mib ($($entries[$base] -join '; '))"
+    }
+  }
+  $r = Serve @('sandbox', '-Check', '-Exe', $Exe)
+  Check ($r.Rc -eq 0) "sandbox on four cards: radiance --check accepts the entries' memory keys:`n$($r.Out)"
 } finally {
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

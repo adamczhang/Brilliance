@@ -155,7 +155,9 @@ TEST(admission_refuses_past_the_job_limit_naming_the_largest_pool) {
     CHECK(has(o.why, "104.00 GiB"));
     CHECK(has(o.why, "100.00 GiB job limit"));
     CHECK(has(o.why, "24.00 GiB a rank"));
-    CHECK(has(o.why, "host-pool-mib 24576"));
+    /* ppcfast-041: a rank's posted pool is not the setting (host-pool-mib is the job's total, and
+     * a rank's pool also holds the pinned embedding); the engine names the setting itself. */
+    CHECK(!has(o.why, "host-pool-mib"));
 }
 
 TEST(admission_holds_one_floor_over_every_ranks_peak) {

@@ -23,12 +23,12 @@
 # passes greedy consistency checks (drafter on against off, TP4 against TP2) and stops cleanly on
 # Ctrl-Break; no soak, stop-under-load or concurrency qualification has run on it. u4 is the file
 # with the lowest KL (the model card). Measured with BetterBench (2026-11-28, each R9700 at -20% power
-# / -50 mV / VRAM 2518 MHz): about 157 tok/s combined decode, the same as u3's hy4-4card-dfly.
+# / -50 mV / VRAM 2518 MHz): about 157 tok/s combined decode, the same as u3 with these settings.
 #
 # What the settings do:
 #   placement: all_vram           every rank holds every routed expert's 384-column share (about
 #                                 18 GiB of experts a card). With this context and drafter the card
-#                                 holds about 30.1 GiB (u3's hy4-4card-dfly: 28.6 GiB).
+#                                 holds about 30.1 GiB (u3: 28.6 GiB).
 #   max-model-len 65536 x 8       65,536 tokens of context, eight requests at once, a bf16 KV cache.
 #   max-num-batched-tokens 8192   prefill steps of up to 8,192 tokens; with checkpoint-interval 4096
 #   prefill-span 2                a lone prefill spans two checkpoint intervals a step.
@@ -59,11 +59,12 @@
 #   .\serve.ps1 hy4-4card-dfly-u4-b32 -Fetch     fetch the model if it is not whole, then serve it
 #   .\serve.ps1 hy4-4card-dfly-u4-b32
 #
-# The model file: keptn/hy4-flash-iqr-v4 on Hugging Face, hy4-flash-iqr-v4-u4.rad, 140.11 GiB
-# (150,444,707,840 bytes; formerly hy4-flash-iqr-v4-np.rad, the same file).
+# The model file: keptn/hy4-flash-iqr on Hugging Face, hy4-flash-iqr-v4-np.rad (the u4 file; the
+# model: line below names the test machine's copy, saved as hy4-flash-iqr-v4-u4.rad), 140.11 GiB
+# (150,444,707,840 bytes), SHA-256 41d17bc0f07ba6dda1eaa565597bdeca5327f3618d9b07f2c947a4f117de4f05.
 # Tencent Hy License 1.0 (/terms/licenses/tencent-hy-1.0; a separate licence for large MaaS
 # businesses, TERMS-OF-USE.md).
-# brilliance-fetch: keptn/hy4-flash-iqr-v4 main hy4-flash-iqr-v4-u4.rad
+# brilliance-fetch: keptn/hy4-flash-iqr 2a4bbd5d2c50aa63f9484b4db952080af52dc940 hy4-flash-iqr-v4-np.rad
 #
 # The cards: without -Bus every discrete card HIP shows is used, the integrated GPU left out.
 #

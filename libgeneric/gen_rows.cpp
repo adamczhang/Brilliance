@@ -312,6 +312,8 @@ static const RadConstraint cNemotron[] = { C_IN("dtype", "bf16"), C_GE("M", 1), 
 static const RadConstraint cNemotronMerge[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("merge",2) };
 static const RadConstraint cNemotronRope128[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim",128) };
 static const RadConstraint cNemotronRope64[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim",64) };
+/* Brilliance: Mistral Medium 3.5's Pixtral tower, 1664 wide in 16 heads. */
+static const RadConstraint cPixtralRope104[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim",104) };
 static const RadConstraint cPatchFold[] = { C_IN("dtype", "bf16 f32"), C_LE("C", 64) };
 static const RadConstraint cPixtralPatch[] = { C_IN("dtype","bf16"), C_EQ("K",588), C_GE("M",1), C_LE("M",2147483647), C_GE("N",1), C_LE("N",2147483647) };
 static const RadConstraint cPosembResample[] = { C_GE("S_h", 1), C_GE("S_w", 1), C_GE("T_h", 1),
@@ -1580,6 +1582,12 @@ ROW_DEV("pixtral_rope_h128_bf16", "pixtral_rope", "attn",
     "head_dim 128, pitched active rows",
     "bf16",
     50, cNemotronRope128, NOTUNE, gen_pixtral_init, gen_rotary_fini, gen_rad_pixtral_rope, gen_nemotron_scratch),
+
+ROW_DEV("pixtral_rope_h104_bf16", "pixtral_rope", "attn",
+    "Pixtral axial rotary with BF16 product seams",
+    "head_dim 104 (Mistral Medium 3.5's tower), pitched active rows",
+    "bf16",
+    50, cPixtralRope104, NOTUNE, gen_pixtral_init, gen_rotary_fini, gen_rad_pixtral_rope, gen_nemotron_scratch),
 
 ROW_DEV_NOTUNE("embed_lookup_bf16", "embed_lookup", "vocab",
     "embedding gather, one workgroup a token",

@@ -1,7 +1,10 @@
 # Brilliance profile: DeepSeek-V4.1-Flash-1017 (the stock UD-IQ1_S RAD2 file: IQ1_S and IQ2_XXS
 # routed experts) on two Radeon AI PRO R9700s, tensor parallel (TP2), ONE PROCESS A CARD
 # (process-per-card), every off-card expert pinned, staged to the card for prefill. A short-context
-# baseline: 4,096 tokens, one request, a bf16 KV cache, plain decoding.
+# baseline: 4,096 tokens, three requests at once, a bf16 KV cache, plain decoding.
+# max-num-seqs 1 -> 3 (the 0.4.1 speed card, 2026-12-06, buses 3 and 9): two and four requests at once
+# raised the total 38% and 26% (55 and 70 tok/s against 40.0 for one), and the KV cache at max-num-seqs 4
+# held 3.0 full-length (4,096-token) sessions, so three is the most that fits.
 #
 # Two cards cannot hold the routed experts. Under one process Windows charges every pin to both
 # cards, so one process at two cards may pin only about 47.8 GiB, and deepseek41-2card-oneproc
@@ -50,8 +53,8 @@
 #                                 staging the pooled experts once.
 #   tp-wire: exact                the collectives carry exact bf16 through pinned host memory
 #   p2p: off                      (the only wire process-per-card carries; no peer-to-peer on Windows).
-#   num-speculative-tokens: 0     the file's built-in drafter (DSpark) is not loaded (process-per-card
-#                                 serves no drafter yet); no prompt lookup.
+#   num-speculative-tokens: 0     the file's built-in drafter (DSpark) is not loaded in this profile
+#                                 (its drafter under process-per-card is unchecked); no prompt lookup.
 #   ngram-placement: disk         the 103 GiB Engram table stays in the container's file mapping;
 #                                 each step reads the rows it needs from it on the host
 #                                 (process-per-card requires it).
@@ -71,7 +74,27 @@
 #   kernels: libr4d,libref        the card kernels, and the reference library for the host-side
 #                                 rows (libavx has no rows for this model's new ops yet).
 #
-# On the test machine (2026-12-01, ROCm 10.2, buses 3 and 9, each R9700 at -20% power / -50 mV /
+# Two decode switches from Radiance 2.6 (upstream PR #836), set by the brilliance-env line below
+# (the launcher applies it; radiance --config started by hand runs without them):
+#   RADIANCE_DS41_STEP_TRIM=7     three trims of the step's program (the shared expert's gate_up
+#                                 under the router's projection, each layer's router writing its own
+#                                 row of the routing table, the shared arm's ones plane filled once
+#                                 a step); no output byte changes.
+#   RADIANCE_R4D_MOE_LIVE=1       the IQ2_XXS routed-expert kernel walks only the experts that have
+#                                 rows at a decode step; the same tiles, the same bits.
+# Measured on the test machine (2026-12-06, Brilliance 0.4.1, the settings below): decode 34.1
+# tok/s against 33.5 without them (+1.6%; STEP_TRIM=7 alone +0.9%, MOE_LIVE=1 alone +0.7%), greedy
+# output identical (8 golden prompts, token ids and log-probabilities); prefill unchanged. PR #836's
+# other two switches do nothing here: RADIANCE_DS41_CHAIN needs chained launches, which Windows'
+# backend does not have, and RADIANCE_DS41_AR_PCN3 acts at three ranks only. To run without them
+# for a start: -Env RADIANCE_DS41_STEP_TRIM=0,RADIANCE_R4D_MOE_LIVE=0.
+# brilliance-env: RADIANCE_DS41_STEP_TRIM=7,RADIANCE_R4D_MOE_LIVE=1
+#
+# On the test machine (2026-12-06, Brilliance 0.4.1, buses 3 and 9, each R9700 at -20% power / -50
+# mV / VRAM 2518 MHz; one client, the 8 greedy chat prompts): decode about 34.1 tok/s with the
+# switches above (33.5 without), prefill about 1,290 tok/s at 2K. Each card peaked at 30.99 GiB of
+# VRAM; Available host memory fell to about 37 GiB at its lowest.
+# Earlier (2026-12-01, Brilliance 0.3.4, ROCm 10.2, buses 3 and 9, each R9700 at -20% power / -50 mV /
 # VRAM 2518 MHz, a fresh boot; one client's timings, two passes each, a spread under 0.3%; the same
 # session measured deepseek41-2card-oneproc): decode 27.3 tok/s on 8 greedy chat prompts (one
 # process: 23.8), prefill about 1,512 tok/s at 2K and 1,327 at 3.5K (one process: about 148 and
@@ -145,7 +168,7 @@ models:
     weights-disk-tier: true
     expert-ram-mib: 0
     max-model-len: 4096
-    max-num-seqs: 1
+    max-num-seqs: 3
     max-num-batched-tokens: 2048
     kv-cache-dtype: bf16
     num-speculative-tokens: 0

@@ -341,6 +341,21 @@ static const PushPace& push_pace() {
 
 static const bool g_dbg_issue = std::getenv("RADIANCE_DEBUG_ISSUE") != nullptr;
 
+/* RADIANCE_DEBUG_SKIP_OPS (issue_body): op names separated by ',', '+' or ';', read once. */
+static bool debug_skip_op(const OpPlan& p, const RadBatch* batch) {
+    static const std::string list = [] {
+        const char* v = std::getenv("RADIANCE_DEBUG_SKIP_OPS");
+        if (!v || !*v) return std::string();
+        RAD_WARN("issue: RADIANCE_DEBUG_SKIP_OPS=%s: ops so named are skipped on steps of 64 tokens "
+                 "or fewer (a timing ablation; the output is wrong)", v);
+        std::string s = "," + std::string(v) + ",";
+        for (char& ch : s) if (ch == '+' || ch == ';') ch = ',';   /* serve.ps1 -Env splits on ',' */
+        return s;
+    }();
+    if (list.empty() || !p.info || !batch || batch->n_tok > 64) return false;
+    return list.find("," + p.info->op + ",") != std::string::npos;
+}
+
 int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n,
                               RadTensor* out) {
     const uint64_t key = ((uint64_t)h << 32) | (uint32_t)operand;
@@ -747,6 +762,11 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
 
     /* RAD_N_BATCH: the ranged parameter is the step's token count. */
     if (n == RAD_N_BATCH) n = batch_ ? batch_->n_tok : 0;
+
+    /* RADIANCE_DEBUG_SKIP_OPS=op,op: a timing ablation (speed-041). On steps of 64 tokens or
+     * fewer, ops so named are not issued at all, so a decode's step time without them shows what
+     * they cost unprofiled. The output is wrong while it is set; never for a served model. */
+    if (debug_skip_op(p, batch_)) return RAD_OK;
 
     /* The bucket table: two to four bands sorted by inclusive upper bound, from the candidate
      * kernels' LE/GE/EQ constraints on the ranged parameter (spec §2.2). A linear scan is the

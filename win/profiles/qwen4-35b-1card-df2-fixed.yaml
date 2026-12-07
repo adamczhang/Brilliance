@@ -2,7 +2,7 @@
 # window: DFlash2 drafts 7 tokens every step. The repeatable arm of qwen4-35b-1card-df2: under
 # draft-window adaptive the drafts a step carries follow the measured step cost, so greedy text can
 # differ run to run where two tokens nearly tie; fixed does not depend on timing. Use it for greedy
-# identity checks (DFlash2 on against qwen4-35b-1card-df2-nodraft) and as the fixed-depth arm of a
+# identity checks (DFlash2 on against this profile with -Draft off) and as the fixed-depth arm of a
 # speed comparison (upstream, Linux, one R9700: 255-260 tok/s mean single-stream decode against 272
 # adaptive).
 # Every other setting is qwen4-35b-1card-df2's (checkpoint-draft-window included: a prefix hit

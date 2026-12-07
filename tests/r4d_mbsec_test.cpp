@@ -349,6 +349,24 @@ TEST(mbsec_barrier_gives_up) {
     close_view(&a);
     close_view(&b);
 }
+
+/* ppcfast-041: the job's abort (g_job_abort, set by r4d_ar_open_gates) ends a registration wait at
+ * once, on a section no instance cache holds yet. */
+TEST(mbsec_barrier_ends_on_the_jobs_abort) {
+    const Layout L = two();
+    View a;
+    CHECK_EQ(open_view(&a, uniq("jobabort"), L.total), std::string());
+    Hdr* h = (Hdr*)a.v;
+    CHECK_EQ(claim(h, L), std::string());
+    g_job_abort.store(1u);
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string e = barrier(h, 2, 1, 20000);
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    g_job_abort.store(0u);
+    CHECK(e.find("the job was aborted") != std::string::npos);
+    CHECK(s < 2.0);
+    close_view(&a);
+}
 #endif
 
 RAD_TEST_MAIN()

@@ -272,8 +272,14 @@ std::string machine_report_json(const MachineInfo& m, const Advice& a) {
 std::vector<std::string> config_refusals(const Config& c) {
     std::vector<std::string> no;
     if (c.tp < 2 || c.tp > kMaxRanks) no.push_back("it needs tp 2 to 8 (this model has tp " + std::to_string(c.tp) + ")");
-    if (c.n_spec > 0 || c.spec_ngram > 0)
-        no.push_back("it serves no drafter yet; set num-speculative-tokens: 0");
+    /* ppcdraft-041: the model's own drafter is carried (num-speculative-tokens); the engine
+     * refuses the drafter kinds it does not carry once the model is declared (a tree, history). */
+    if (c.spec_ngram > 0)
+        no.push_back("prompt lookup alone (--spec-ngram) is not carried; serve the model's own "
+                     "drafter (num-speculative-tokens) or set spec-ngram: 0");
+    if (c.draft_coupling || c.draft_verify_traversal)
+        no.push_back("--draft-coupling (and --draft-verify traversal) is not carried; set "
+                     "draft-coupling: off");
     if (c.prefix_cache_mib > 0)
         no.push_back("the prefix cache's host tier is not carried yet; set prefix-cache-mib: 0 (the device "
                      "prefix cache stays on)");

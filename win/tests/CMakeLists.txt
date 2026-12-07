@@ -51,6 +51,15 @@ add_test(NAME serve_hip_probe_test
                  -File "${CMAKE_CURRENT_SOURCE_DIR}/serve_hip_probe_test.ps1")
 set_tests_properties(serve_hip_probe_test PROPERTIES LABELS unit TIMEOUT 120)
 
+# radiance's own subcommands for what the scripts compiled into PowerShell before (issue #7):
+# --list-cards with no card shown (count 0), its --out/--for-pid file; --send-ctrl-break's command
+# line, and a real Ctrl-Break through tools\stop-server.ps1 to a stand-in in a hidden console of its
+# own (python.exe; those cases skipped without it). No card, nothing ended by force.
+add_test(NAME radiance_subcommands_test
+         COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+                 -File "${CMAKE_CURRENT_SOURCE_DIR}/radiance_subcommands_test.ps1" -Exe "$<TARGET_FILE:radiance>")
+set_tests_properties(radiance_subcommands_test PROPERTIES LABELS unit TIMEOUT 180)
+
 # serve.ps1's answers for removed profiles and deprecated containers (by file name, repository, a
 # synthetic .rad header, a block-FP8 config.json, a -Fetch line), and every shipped profile left
 # alone. -WhatIf -Cpu throughout: radiance runs only as --check, no card is asked.
@@ -145,6 +154,17 @@ if(RAD_PYTHON3)
     add_test(NAME ab_bench_test
              COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_SOURCE_DIR}/win/tools/ab_bench_test.py)
     set_tests_properties(ab_bench_test PROPERTIES LABELS unit TIMEOUT 60
+                         ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+  endif()
+
+  # win\tools\speedcard.py, the speed card's helper: SSE parsing, the steady-window total, the stop rule
+  # (a gain under 10%, a refusal), the plan, the derived profile and the report, and its ladder against
+  # a fake streaming server. Loopback only. Kept out of the public source like the A/B bench, so the
+  # test is registered only beside it.
+  if(EXISTS ${CMAKE_SOURCE_DIR}/win/tools/speedcard.py)
+    add_test(NAME speedcard_test
+             COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_SOURCE_DIR}/win/tools/speedcard_test.py)
+    set_tests_properties(speedcard_test PROPERTIES LABELS unit TIMEOUT 60
                          ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
   endif()
 

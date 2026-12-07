@@ -442,11 +442,31 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         const double factor = gf("rope.scaling.factor", gf("rope.scale_linear", 0.0));
         const bool none = type == "none" || (type == "linear" && (factor == 0.0 || factor == 1.0));
         if (!none) {
+            /* Mistral 3 (Medium 3.5, Ministral 3): llama.cpp's get_yarn_attn_factor is
+             * get_mscale(f, 1) / get_mscale(f, m) for yarn_log_multiplier m (the config's
+             * mscale_all_dim; 0 in a file made after the c4be198 config fix, 1 before it), and
+             * cos and sin are scaled by it. Written as config.json's `attention_factor`, which
+             * yarn_from reads, so both a fixed and a pre-fix file are served as llama.cpp serves
+             * them. Other architectures keep the refusal below. */
+            const bool m3_yarn = a == "mistral3" && type == "yarn";
+            if (m3_yarn) {
+                const double f = factor, lm = gf("rope.scaling.yarn_log_multiplier", 0.0);
+                auto mscale = [](double s, double mm) {
+                    return s <= 1.0 ? 1.0 : 0.1 * mm * std::log(s) + 1.0;
+                };
+                if (!std::isfinite(lm) || lm < 0.0) {
+                    RAD_ERR("the GGUF sets mistral3.rope.scaling.yarn_log_multiplier = %g", lm);
+                    return RAD_E_FORMAT;
+                }
+                out->kv("rope_scaling.attention_factor",
+                        fmt("%.17g", mscale(f, 1.0) / mscale(f, lm)));
+            }
             const struct { const char* key; double neutral; } kOff[] = {
                 { "rope.scaling.attn_factor", 1.0 }, { "rope.scaling.yarn_attn_factor", 1.0 },
                 { "rope.scaling.yarn_log_multiplier", 0.0 } };
             for (const auto& k : kOff)
-                if (gf(k.key, k.neutral) != k.neutral) {
+                if ((!m3_yarn || std::strcmp(k.key, "rope.scaling.yarn_log_multiplier")) &&
+                    gf(k.key, k.neutral) != k.neutral) {
                     RAD_ERR("the GGUF sets %s.%s = %g; that modifier of the rotary's scaling is "
                             "not implemented", a.c_str(), k.key, gf(k.key, k.neutral));
                     return RAD_E_UNSUPPORTED;
@@ -735,14 +755,55 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
 int Checkpoint::open_gguf(const std::string& path) {
     RAD_TRY(gguf_.open(path.c_str()));
     kind_ = Gguf;
-    for (const GgufTensor& t : gguf_.tensors()) {
+    /* A split GGUF (llama.cpp's gguf-split, `<stem>-00001-of-0000N.gguf`): the first shard holds the
+     * metadata and its own tensors, `split.count` names how many shards there are, and each later
+     * shard's tensors sit at offsets relative to its own data section. The first shard is the path
+     * given; the others are read beside it by name, each checked to say it is shard i of the same
+     * count. */
+    std::vector<const GgufFile*> files{ &gguf_ };
+    int64_t split_count = 0;
+    if (gguf_.get_i64("split.count", &split_count) && split_count > 1) {
+        int64_t no = -1;
+        gguf_.get_i64("split.no", &no);
+        const std::string tail = fmt("-%05d-of-%05d.gguf", 1, (int)split_count);
+        if (no != 0 || path.size() <= tail.size() ||
+            path.compare(path.size() - tail.size(), tail.size(), tail) != 0) {
+            RAD_ERR("%s: a split GGUF (split.count %lld) is opened from its first shard, "
+                    "named <stem>%s", path.c_str(), (long long)split_count, tail.c_str());
+            return RAD_E_FORMAT;
+        }
+        const std::string stem = path.substr(0, path.size() - tail.size());
+        for (int64_t i = 2; i <= split_count; ++i) {
+            const std::string p = stem + fmt("-%05d-of-%05d.gguf", (int)i, (int)split_count);
+            gguf_more_.push_back(std::make_unique<GgufFile>());
+            RAD_TRY(gguf_more_.back()->open(p.c_str()));
+            int64_t sno = -1, scount = -1;
+            gguf_more_.back()->get_i64("split.no", &sno);
+            gguf_more_.back()->get_i64("split.count", &scount);
+            if (sno != i - 1 || scount != split_count) {
+                RAD_ERR("%s: says it is split %lld of %lld, expected %lld of %lld", p.c_str(),
+                        (long long)sno, (long long)scount, (long long)(i - 1),
+                        (long long)split_count);
+                return RAD_E_FORMAT;
+            }
+            files.push_back(gguf_more_.back().get());
+        }
+        RAD_INFO("gguf: %s is split %lld ways; every shard read", path.c_str(),
+                 (long long)split_count);
+    }
+    for (const GgufFile* f : files)
+    for (const GgufTensor& t : f->tensors()) {
+        if (index_.count(t.name)) {
+            RAD_ERR("%s: tensor '%s' is in more than one shard", path.c_str(), t.name.c_str());
+            return RAD_E_FORMAT;
+        }
         SrcTensor s;
         s.name  = t.name;
         s.ggml  = t.ggml_type;
         s.rad_dtype = gguf_to_rad_dtype(t.ggml_type);
         /* GGUF is fastest-first; everything from here on is row-major. */
         for (int d = (int)t.n_dims - 1; d >= 0; --d) s.shape.push_back(t.ne[d]);
-        s.data  = gguf_.tensor_data(t);
+        s.data  = f->tensor_data(t);
         s.bytes = (int64_t)t.bytes;
         if (!s.data) {
             RAD_ERR("%s: '%s' has no readable extent", path.c_str(), t.name.c_str());
@@ -3375,7 +3436,7 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
 static bool ggml_plane_encoding(uint32_t ggml_type, RadEncoding* e) {
     if (ggml_type != lq::ggml::GGML_TYPE_Q8_0 && ggml_type != lq::ggml::GGML_TYPE_Q4_K &&
         ggml_type != lq::ggml::GGML_TYPE_Q6_K && ggml_type != lq::ggml::GGML_TYPE_IQ2_XXS &&
-        ggml_type != lq::ggml::GGML_TYPE_Q5_1)
+        ggml_type != lq::ggml::GGML_TYPE_Q5_1 && ggml_type != lq::ggml::GGML_TYPE_Q5_K)
         return false;
     const lq::ggml::PlaneKind* pk = lq::ggml::plane_kind(ggml_type);
     if (!pk) return false;
@@ -3671,7 +3732,7 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
     if (dt == RAD_DT_INVALID) {
         out->why = std::string("'") + p0.name + "' is a GGUF " +
                    (gguf_dtype(p0.ggml) ? gguf_dtype(p0.ggml)->name : "block") + " tensor";
-        /* Q8_0, Q4_K and Q6_K become their planes when every piece is of that type and they join
+        /* Q8_0, Q4_K, Q5_K and Q6_K become their planes when every piece is of that type and they join
          * along rows, so each row of the weight is one source row of blocks. rad-convert imports
          * them; the loader refuses them, since the blocks interleave what the planes hold apart. */
         bool one_type = true;

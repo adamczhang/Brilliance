@@ -131,7 +131,50 @@ TEST(a_card_keeps_its_own_headroom) {
     CHECK(refused("memory:\n  card-headroom-mib: 4096\nmodels:\n  a: {model: /m/a.rad}\n"));
     CHECK(refused("memory:\n  card-headroom-mib: {gpu0: 4096}\nmodels:\n  a: {model: /m/a.rad}\n"));
     CHECK(refused("memory:\n  card-headroom-mib: {0: -1}\nmodels:\n  a: {model: /m/a.rad}\n"));
-    CHECK(refused("models:\n  a: {model: /m/a.rad, card-headroom-mib: {0: 1}}\n"));
+    CHECK(refused("server:\n  card-headroom-mib: {0: 1}\nmodels:\n  a: {model: /m/a.rad}\n"));
+}
+
+/* Brilliance (2026-12-06): a model's own card-headroom-mib, over the memory level's for that model
+ * alone, so a fleet of profiles (the Sandbox) keeps each one's reserve: a -b32 entry keeps bus 32
+ * lighter and the others do not. It is not an engine flag, so `args` do not carry it. */
+TEST(a_model_keeps_its_own_card_headroom) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("memory:\n  gpu-headroom-mib: 160\n  card-headroom-mib: {0: 512}\n"
+                   "models:\n  a: {model: /m/a.rad, card-headroom-mib: {3: 1120}}\n"
+                   "  b: {model: /m/b.rad}\n", &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), 2u);
+    const fleet::ModelEntry& a = fc.models[0].name == "a" ? fc.models[0] : fc.models[1];
+    const fleet::ModelEntry& b = fc.models[0].name == "a" ? fc.models[1] : fc.models[0];
+    CHECK_EQ(a.card_headroom_mib.size(), 1u);
+    CHECK_EQ(a.card_headroom_mib.count(3), 1u);
+    CHECK_EQ(a.card_headroom_mib.count(3) ? a.card_headroom_mib.at(3) : 0, 1120);
+    CHECK(b.card_headroom_mib.empty());
+    CHECK_EQ(fc.card_headroom_mib.size(), 1u);
+    for (const std::string& s : a.args) CHECK(s.find("card-headroom") == std::string::npos);
+    /* A default reaches every model; a model's own replaces it. */
+    CHECK_EQ(yload("defaults:\n  card-headroom-mib: {1: 64}\n"
+                   "models:\n  a: {model: /m/a.rad, card-headroom-mib: {3: 1120}}\n"
+                   "  b: {model: /m/b.rad}\n", &fc), RAD_OK);
+    for (const fleet::ModelEntry& e : fc.models) {
+        if (e.name == "a") { CHECK_EQ(e.card_headroom_mib.size(), 1u); CHECK_EQ(e.card_headroom_mib.count(3), 1u); }
+        else               { CHECK_EQ(e.card_headroom_mib.size(), 1u); CHECK_EQ(e.card_headroom_mib.count(1), 1u); }
+    }
+    CHECK(refused("models:\n  a: {model: /m/a.rad, card-headroom-mib: 4096}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad, card-headroom-mib: {gpu0: 1}}\n"));
+    /* What each engine runs with (card_headroom_for): the fleet's load and an offline run alike
+     * (Brilliance, 2026-12-06: a --kld-record run had none, and bus 32 peaked at 30.60 GiB). */
+    CHECK_EQ(yload("memory:\n  card-headroom-mib: {0: 512, 3: 64}\n"
+                   "models:\n  a: {model: /m/a.rad, card-headroom-mib: {3: 1120}}\n"
+                   "  b: {model: /m/b.rad}\n", &fc), RAD_OK);
+    for (const fleet::ModelEntry& e : fc.models) {
+        const std::map<int, int64_t> h = fleet::card_headroom_for(fc, e);
+        CHECK_EQ(h.size(), 2u);
+        CHECK_EQ(h.count(0) ? h.at(0) : -1, (int64_t)512);
+        CHECK_EQ(h.count(3) ? h.at(3) : -1, (int64_t)(e.name == "a" ? 1120 : 64));
+    }
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK(fleet::card_headroom_for(fc, fc.models.front()).empty());
+    CHECK(refused("models:\n  a: {model: /m/a.rad, card-headroom-mib: {0: -1}}\n"));
 }
 
 /* memory.pinned-numa-node: the node pinned host memory prefers, -1 (unset) for each card's own. */

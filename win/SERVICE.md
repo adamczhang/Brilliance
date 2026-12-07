@@ -1,24 +1,30 @@
 # Brilliance as a Windows service (preview)
 
-The LocalSystem service is a **preview in Brilliance 0.4.0**. Host tests check the launcher's
-install and uninstall dry runs, including the planned YAML copy, environment, key handling and
-recovery settings. They also cover log rotation, simulated service controls and exit codes, and
-console runs of `radiance --service` with no model loaded. The console runs verify health, API-key
-handling and shutdown through the service stop path and Ctrl-Break.
+`serve.ps1 -Install` runs the server as a Windows service under LocalSystem. It is a **preview** in
+Brilliance 0.4.1: the parts below that need an elevated install have not been run on a release.
 
-Elevated Service Control Manager (SCM) install, installed key file permissions (ACL), graceful
-stop and detachment under SCM, boot and preshutdown, reinstall, and one-restart recovery remain
-unverified. The no-GPU recovery drill is blocked before registration by the launcher's no-card
-guard when HIP enumeration succeeds. A GPU stall may be reported in the log and health status.
-The Windows process stays up on a stall, so SCM recovery does not start.
-[Windows known-issue table](SUPPORT.md#known-issues)
+| Checked by host tests | Not yet verified on an installed service |
+|---|---|
+| Install and uninstall dry runs: the YAML copy, environment, key handling, recovery settings | Install by the Service Control Manager (SCM) |
+| Log rotation, simulated service controls and exit codes | Permissions on the installed key file |
+| `radiance --service` in a console with no model: health, API key, stop through the service path and Ctrl-Break | Graceful stop and detachment under SCM; boot and shutdown |
+| | Reinstall, and the one-restart recovery |
 
-For a first trial, unpack the package into a folder only administrators can change, such as
-`C:\Program Files\Brilliance` and use full model paths. Review `-Install -WhatIf` without
-elevation. A real install requires an elevated PowerShell. Use `-Manual -NoRestart` if you want
-to control every start. Check the log, `/health` and an inference request before relying on the
-service, and verify the installed key ACL if you use a key. Use the console launcher for
-workloads that depend on the established console start and stop path.
+- **A GPU stall does not restart the service.** It shows in the log and in `/health`, but the
+  process stays up, so SCM's recovery never starts. Someone has to act.
+- The no-card recovery drill cannot run yet: the launcher's no-card guard refuses the install first.
+- [Known issues](SUPPORT.md#known-issues) tracks these.
+
+**For a first trial:**
+
+1. Unpack the package into a folder only administrators can change, such as
+   `C:\Program Files\Brilliance`, and use full model paths.
+2. Review `.\serve.ps1 <profile> -Install -WhatIf`. It needs no elevation.
+3. Install from an elevated PowerShell. Add `-Manual -NoRestart` to control every start yourself.
+4. Before relying on it, check the log, `/health` and a test request, and with a key, the key
+   file's permissions.
+
+Workloads that depend on a proven start and stop should use the console launcher instead.
 
 ## Expected service behavior
 
@@ -49,8 +55,8 @@ engine takes it as soon as it registers, before it loads anything.
 While it drains, the service reports `STOP_PENDING` with a new checkpoint every 2 s (wait hint
 10 s), so the SCM sees progress.
 
-**Nothing ends the process by force.** Under Brilliance 0.2.2, killing a process with work on a GPU
-took the display driver down. If the drain has not finished after `--stop-timeout` (180 s by
+**Nothing ends the process by force.** Killing a process with work on a GPU has taken the display
+driver down. If the drain has not finished after `--stop-timeout` (180 s by
 default), the log says so, with the process id, and the checkpoint stops moving. The service stays
 `STOP_PENDING` until the engine returns. Do not `taskkill /f` it. Run `brl-stacks <pid>` (in `bin\`)
 to see where it waits, and decide from there.
@@ -74,9 +80,8 @@ a hang. A person has to act (`SUPPORT.md`, "Hang detection").
 
 A device error that stops a serving model's engine ends the process through upstream's `fatal()`: a
 `radiance: fatal:` line in the log, then `_exit(70)`, with no stop reported to the Service Control
-Manager. That covers a two-card host-mailbox fault the engine cannot recover (since 2026-11-18;
-`SUPPORT.md`, known issue 1) and, since 2026-11-19, any other device error
-(`RAD_E_DEVICE`) the step loop stops on; other stops (out of memory, an unload or a swap) do not
+Manager. That covers a two-card host-mailbox fault the engine cannot recover (`SUPPORT.md`, known
+issue 1) and any other device error (`RAD_E_DEVICE`) the step loop stops on; other stops (out of memory, an unload or a swap) do not
 exit. The manager should then see the process end unexpectedly, which the recovery below counts
 as a failure. Unverified: no such fault has been run under the service, so the codes `sc.exe query`
 shows for it are not recorded.
@@ -148,108 +153,72 @@ settings and ACLs on any service you install.
 
 ## Moving a service to a new release
 
-**Reinstall remains unverified under SCM.** A service starts the `radiance.exe` it was installed
-from. To move it to a new release, record its settings, uninstall it and install it again from
-the new folder. `-Install` refuses a name already registered. Use the sequence in the next
-section with your source and target releases. For alpha.4 and later, read any listener overrides
-from the service's `Environment` and skip the alpha.3-specific `server:` edits in step 2. Use
-`-ApiKey env:NAME` for a key held in a file. Alpha.4 cut a profile name at its first dot, so use
-`-Name` with the old name when uninstalling one such as `Brilliance-ltx-2`. Alpha.5 and later
-use the full name, such as `Brilliance-ltx-2.5-1card`.
+A service runs the `radiance.exe` it was installed from, and `-Install` refuses a name already
+registered. So record the service's settings, uninstall it, and install it again from the new
+folder. This follows the launcher's logic but has not been run on an installed service.
 
-## Moving an alpha.3 service to alpha.4
+In an elevated PowerShell, from the new release's folder (unpacked beside the old one, never over it):
 
-These steps follow the launcher logic. The migration remains unverified on an installed service.
-
-A service runs the `radiance.exe` it was installed from, so an alpha.3 service keeps running
-alpha.3 until it is installed again. There is no upgrade in place: `-Install` refuses a name that is
-already installed. So record what the service has, remove it, and install it again from alpha.4.
-Three things changed in `-Install`:
-
-- alpha.3 wrote the service's YAML as the profile with its `server:` block rewritten (`host`,
-  `port`, `api-key-env` from `-Listen`, `-Port`, `-ApiKey`). alpha.4 copies the profile as it is and
-  puts those three into the service's environment (`BRILLIANCE_SERVER_*`, above).
-- alpha.3 dropped a profile's `api-key:` line when `-ApiKey` was given. alpha.4 refuses a profile
-  that holds `api-key:`, with or without `-ApiKey`.
-- Without `-Bus`, `-Device` or the shell's `HIP_VISIBLE_DEVICES`, alpha.4 gives the service every
-  discrete card with an integrated GPU hidden. Give the same `-Bus` as before.
-
-In an elevated PowerShell:
-
-0. **Unpack alpha.4 into a folder of its own** under `C:\Program Files` (for example
-   `C:\Program Files\Brilliance-0.3.0-alpha.4`), check its hash, and run the rest from there. Do not
-   unpack over the alpha.3 folder: the service is running its `radiance.exe`.
+1. **Record what the service has.**
 
        Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
        $svc = 'Brilliance-qwen27-preview'      # the service's name
        $dir = "$env:ProgramData\Brilliance\$svc"
-
-1. **Record what the service has now.**
-
-       sc.exe qc $svc         # BINARY_PATH_NAME (the alpha.3 radiance.exe, any --log, --env-from-file, --stop-timeout), START_TYPE
+       sc.exe qc $svc         # BINARY_PATH_NAME (any --log, --env-from-file, --stop-timeout), START_TYPE
        sc.exe qfailure $svc   # a RESTART action, or none (installed with -NoRestart)
        (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\$svc").Environment
-       Copy-Item "$dir\$svc.yaml" "$dir\$svc.alpha3.yaml"
+       Copy-Item "$dir\$svc.yaml" "$dir\$svc.old.yaml"
 
-   They map onto alpha.4's options: `DEMAND_START` is `-Manual`; `--log FILE` is `-Log FILE`;
-   `--stop-timeout S` is `-StopTimeoutS S`; `--env-from-file NAME=...` is `-ApiKey env:NAME`; no
-   failure action is `-NoRestart`; the YAML copy's `server:` `host` and `port` are `-Listen` and
-   `-Port`; the environment's `HIP_VISIBLE_DEVICES` is the HIP indices of the cards you named (give
-   the same `-Bus`), and its other names (besides `BRILLIANCE_HF_CACHE`) are `-Env` values.
+   | What you see | The option to give |
+   |---|---|
+   | `START_TYPE` `DEMAND_START` | `-Manual` |
+   | `--log FILE` | `-Log FILE` |
+   | `--stop-timeout S` | `-StopTimeoutS S` |
+   | `--env-from-file NAME=...` | `-ApiKey env:NAME` |
+   | No failure action | `-NoRestart` |
+   | `HIP_VISIBLE_DEVICES` in the environment | The same `-Bus` as before |
+   | `BRILLIANCE_SERVER_HOST`, `_PORT`, `_API_KEY` | `-Listen`, `-Port`, `-ApiKey` |
+   | Other names (besides `BRILLIANCE_HF_CACHE`) | `-Env NAME=VALUE` |
 
-2. **Bring your changes into the profile.** `-Install` replaces `$svc.yaml` with the profile as it
-   is. If you edited the service's copy after installing it (a model path, a setting), make the
-   same change in the profile you install from, best the alpha.4 package's own
-   `profiles\<profile>.yaml`. Leave out the `server:` lines alpha.3 wrote: `-Listen`, `-Port` and
-   `-ApiKey` give them now. Remove any `api-key:` line and use `-ApiKey env:NAME`.
-
-3. **With a key, put it in this shell first.** `-Uninstall` deletes the key file, and `-Install
-   -ApiKey env:NAME` reads the key from the installing shell:
+2. **Carry your edits over.** `-Install` copies the profile as it is. If you edited the service's
+   copy after installing (a model path, a setting), make the same change in the new release's
+   `profiles\<profile>.yaml`. Remove any `api-key:` line and use `-ApiKey env:NAME`.
+3. **With a key, load it into this shell first.** `-Uninstall` deletes the key file, and `-Install`
+   reads the key from the shell (`NAME` is the variable from `--env-from-file`):
 
        $env:NAME = ([IO.File]::ReadAllText("$env:ProgramData\Brilliance\keys\$svc.key")).Trim()
 
-   (`NAME` is the variable from `--env-from-file`.) `BRILLIANCE_HF_CACHE` comes from the installing
-   shell too; check that this one has it if the old environment did.
-
-4. **Remove the alpha.3 service.** Its running requests end with the drain, so pick a quiet moment.
-   Either package's `serve.ps1` removes it by name (add `-Name` if it was installed with one):
+   `BRILLIANCE_HF_CACHE` also comes from the installing shell; set it if the old environment had it.
+4. **Remove the old service** at a quiet moment: running requests end with the drain.
 
        .\serve.ps1 qwen27-preview -Uninstall -WhatIf
        .\serve.ps1 qwen27-preview -Uninstall
 
-   A service that has not stopped within `-WaitS` (300 s) is left alone, not deleted and not
-   killed; run `-Uninstall` again once it has stopped. The YAML and the logs stay.
-
-5. **Install it from alpha.4**, with the options from step 1. Preview first:
+   Add `-Name` if it was installed with one. Services installed by 0.3.0-alpha.4 cut the profile
+   name at its first dot (`Brilliance-ltx-2` for `ltx-2.5-1card`); give that name with `-Name`.
+5. **Install from the new release**, with the options from step 1. Preview first:
 
        .\serve.ps1 qwen27-preview -Bus 3 -Install -WhatIf
        .\serve.ps1 qwen27-preview -Bus 3 -Install
 
-   In the preview, the `sc.exe create` line names alpha.4's `bin\radiance.exe`, the YAML is the
-   profile, and the environment holds the same `HIP_VISIBLE_DEVICES` as in step 1 and the
-   `BRILLIANCE_SERVER_*` values; `-Install` prints the host, port and key the service will use. The
-   alpha.3 log stays, and the first start keeps it as `.log.1`.
-
-6. **Start it and check it serves** (steps 3 and 4 of the qualification below), and that it is
-   alpha.4. With a key, add `-Headers @{ Authorization = "Bearer $env:NAME" }` to the `/version`
-   request.
+   The `sc.exe create` line should name the new `bin\radiance.exe`.
+6. **Start it and check it** (steps 3 and 4 of the qualification below), and that `/version`
+   reports the new release. With a key, add `-Headers @{ Authorization = "Bearer $env:NAME" }`.
 
        Start-Service $svc
-       Invoke-RestMethod http://127.0.0.1:8000/health
-       (Invoke-RestMethod http://127.0.0.1:8000/version).brilliance.version   # 0.3.0-alpha.4
+       (Invoke-RestMethod http://127.0.0.1:8000/version).brilliance.version
 
-7. **A firewall rule that names the program** (the one alpha.3's `-Install` printed for the local
-   network names alpha.3's `radiance.exe`) must name alpha.4's now:
+7. **Update a firewall rule that names the program:**
 
        Get-NetFirewallRule -DisplayName $svc | Set-NetFirewallApplicationFilter -Program "$PWD\bin\radiance.exe"
 
-8. **Once it serves,** delete `$dir\$svc.alpha3.yaml` and the alpha.3 folder, and close this shell
-   (it holds the key).
+8. **Once it serves,** delete `$dir\$svc.old.yaml` and the old release's folder, and close this
+   shell: it holds the key.
 
 ## Qualification, in an elevated PowerShell
 
-This checklist records the expected results for future qualification. The elevated steps and
-the Windows restart were deferred for 0.3.0 to 0.4.0.
+The expected results, for anyone qualifying the service on their machine. These elevated steps and
+the Windows restart have not been run on a release.
 
 The service in these steps is `Brilliance-qwen27-preview`, the preview profile on the card on
 PCI bus 3, loopback, no key. Adjust `-Bus`, `-Listen` and `-ApiKey` to the machine's policy; a

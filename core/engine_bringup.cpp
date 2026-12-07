@@ -43,6 +43,8 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/statvfs.h>
+#include <sys/stat.h>
+#include <cerrno>
 #include <unistd.h>
 #if defined(_WIN32)
 #include <dlfcn.h>   /* Brilliance: libr4d's r4d_win_mailbox_default, by name (Engine::plan) */
@@ -71,6 +73,11 @@
 #include <chrono>
 
 namespace rad {
+
+/* Brilliance (ppcdraft-041): the most the loader pins at once beside the pools -- PinRing's ring,
+ * the sweep's ring and eight staging windows of at most kSweepWindowMax (static_asserted against
+ * them below, where they are defined). */
+constexpr int64_t kLoaderPinBound = (1ll << 30) + (1ll << 30) + 8 * ((128ll << 20) + (2 << 12));
 
 /* Brilliance: page-aligned host blocks. The UCRT has no std::aligned_alloc; its aligned blocks
  * come from _aligned_malloc and must go back through _aligned_free, never free(). Elsewhere these
@@ -799,7 +806,8 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             p.push_back({ "the encoder towers", "--vision-tower-placement ram",
                           "set --vision-tower-placement vram",
                           (int64_t)ranks_.size() * cfg_.tower_host_mib * MiB });
-        p.push_back({ "the checkpoint store and the host activation arenas", "", "", host_late });
+        p.push_back({ "the checkpoint store, the host activation arenas and KL mode's logits", "", "",
+                      host_late });
         return p;
     };
     const std::vector<HostPart> pools_parts = still_parts(false, false);
@@ -819,6 +827,11 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
         emb = TablePlacement::Vram;
         emb_why = "no table only a token gather reads (an output head tied to it reads it too, "
                   "whole, every step)";
+    } else if (emb == TablePlacement::Ram && kld_keeps_embedding_on_card(cfg_.kld(), emb_asked)) {
+        emb = TablePlacement::Vram;
+        emb_why = fmt("KL mode: its pinned logits buffer (%s) takes the host room the table would, "
+                      "and the load's staging needs the rest",
+                      humanb(kld_logits_pin_bytes(true, cfg_.max_tok, meta_.n_vocab)).c_str());
     } else if (emb == TablePlacement::Ram) {
         if (!emb_room()) {
             /* In a fleet the claim left it out already (Engine::plan): on the card it would come
@@ -1173,8 +1186,22 @@ WeightSourceFn Engine::sources() const {
  * stored. Refused at open: a file that is not a container, a sidecar written from a container of
  * another size or architecture, an entry the container does not hold or holds at another rank or
  * shape, a routed expert's entry (experts sit at a fixed stride the container's own expert
- * directory addresses). Empty (the default): no second file, the container answers alone. */
+ * directory addresses). Empty (the default): no second file, the container answers alone.
+ *
+ * Brilliance: an extension sidecar (`sidecar.kind` = extension; rad-sidecar --mmproj writes one
+ * from llama.cpp's mmproj) adds what the container lacks instead: every entry is a name the
+ * container does not hold (a vision tower's `v.*`), and its metadata (vision_config.*,
+ * processor.*, radiance.encoder, ...) joins the model's, refused where it would change a value the
+ * container states. The text container stays as it is (Mistral Medium 3.5's 78 GB). */
 int Engine::open_weight_sidecar() {
+    if (side_is_drafter_) {
+        if (!cfg_.weight_sidecar.empty()) {
+            RAD_ERR("--weight-sidecar %s and --draft-model %s are served from the same second "
+                    "container slot; give one", cfg_.weight_sidecar.c_str(), cfg_.draft_model.c_str());
+            return RAD_E_INVAL;
+        }
+        return RAD_OK;
+    }
     side_.reset();
     if (cfg_.weight_sidecar.empty()) return RAD_OK;
     const char* path = cfg_.weight_sidecar.c_str();
@@ -1182,6 +1209,15 @@ int Engine::open_weight_sidecar() {
         RAD_ERR("--weight-sidecar %s: a sidecar replaces entries of a .rad container, and %s is a "
                 "checkpoint", path, cfg_.model.c_str());
         return RAD_E_INVAL;
+    }
+    /* Brilliance: a sidecar that is not on disk is said so in one line (a file of its own, easy to leave
+     * behind), as a missing draft-model is. */
+    if (struct stat st{}; ::stat(path, &st) != 0 && (errno == ENOENT || errno == ENOTDIR)) {
+        RAD_ERR("--weight-sidecar %s: the model's weight sidecar is not there. It is a file of its own: "
+                "fetch it (serve.ps1 <profile> -Fetch fetches the sidecar a profile declares with "
+                "'# brilliance-fetch-sidecar:'), give another copy (serve.ps1 -Sidecar FILE), or serve "
+                "without it (-Sidecar off, or remove weight-sidecar:)", path);
+        return RAD_E_IO;
     }
     auto side = std::make_unique<RadFile>();
     RAD_TRY(side->open(path));
@@ -1202,6 +1238,8 @@ int Engine::open_weight_sidecar() {
         RAD_ERR("--weight-sidecar %s holds no entries", path);
         return RAD_E_FORMAT;
     }
+    const bool extension = !std::strcmp(side->get_s("sidecar.kind", ""), "extension");
+    if (extension) return open_extension_sidecar(std::move(side));
     int64_t bytes = 0, replaced = 0;
     std::map<std::string, int> forms;
     for (int64_t i = 0; i < side->entry_count(); ++i) {
@@ -1245,8 +1283,182 @@ int Engine::open_weight_sidecar() {
     return RAD_OK;
 }
 
+/* Brilliance: an extension sidecar (see open_weight_sidecar): its entries are new names, its
+ * metadata joins the model's. */
+int Engine::open_extension_sidecar(std::unique_ptr<RadFile> side) {
+    const char* path = cfg_.weight_sidecar.c_str();
+    int64_t bytes = 0;
+    for (int64_t i = 0; i < side->entry_count(); ++i) {
+        const RadFileEntry& s = side->entry(i);
+        const std::string name = side->str(s.name);
+        if (file_->find(name)) {
+            RAD_ERR("--weight-sidecar %s: '%s' is already an entry of %s; an extension sidecar adds "
+                    "weights the container lacks and replaces none", path, name.c_str(),
+                    cfg_.model.c_str());
+            return RAD_E_INVAL;
+        }
+        if (s.expert >= 0) {
+            RAD_ERR("--weight-sidecar %s: '%s' is a routed expert's weight; an extension sidecar "
+                    "adds only other weights", path, name.c_str());
+            return RAD_E_INVAL;
+        }
+        if (!rad_enc_valid(&side->encoding(s))) {
+            RAD_ERR("--weight-sidecar %s: '%s' carries a malformed encoding", path, name.c_str());
+            return RAD_E_FORMAT;
+        }
+        bytes += (int64_t)s.bytes;
+    }
+    /* The metadata: every key but the sidecar's own bookkeeping, added where the container has
+     * none and refused where it states another value. */
+    int64_t added = 0;
+    for (int64_t i = 0; i < side->meta_count(); ++i) {
+        const RadFileKV& kv = side->meta_at(i);
+        const std::string key = side->str(kv.key);
+        if (key.rfind("sidecar.", 0) == 0) continue;
+        std::string val;
+        switch (kv.type) {
+            case RAD_P_INT:  val = fmt("%lld", (long long)kv.v.i); break;
+            case RAD_KV_F64: val = fmt("%.17g", kv.v.f); break;
+            default:         val = side->str(kv.v.s); break;
+        }
+        bool have = false;
+        for (size_t k = 0; k < meta_kv_k_.size(); ++k) {
+            if (meta_kv_k_[k] != key) continue;
+            have = true;
+            if (meta_kv_v_[k] != val) {
+                RAD_ERR("--weight-sidecar %s: metadata '%s' is '%s' there and '%s' in %s; an "
+                        "extension sidecar adds metadata and changes none", path, key.c_str(),
+                        val.c_str(), meta_kv_v_[k].c_str(), cfg_.model.c_str());
+                return RAD_E_INVAL;
+            }
+        }
+        if (have) continue;
+        meta_kv_k_.push_back(key);
+        meta_kv_v_.push_back(val);
+        ++added;
+    }
+    meta_kv_kp_.clear(); meta_kv_vp_.clear();
+    for (auto& s : meta_kv_k_) meta_kv_kp_.push_back(s.c_str());
+    for (auto& s : meta_kv_v_) meta_kv_vp_.push_back(s.c_str());
+    meta_.n_kv   = (int)meta_kv_kp_.size();
+    meta_.kv_key = meta_kv_kp_.data();
+    meta_.kv_val = meta_kv_vp_.data();
+    RAD_INFO("weight sidecar (extension): %lld entries, %s added to %s, and %lld metadata keys, "
+             "read from %s (--weight-sidecar)", (long long)side->entry_count(),
+             humanb(bytes).c_str(), cfg_.model.c_str(), (long long)added, path);
+    side_ = std::move(side);
+    return RAD_OK;
+}
+
+/* --draft-model FILE, a drafter container rad-drafter wrote for this model: an EAGLE head's weights,
+ * none of them a name the model container holds (the head's layers numbered after the trunk's), and its configuration under
+ * `draft.` (with `drafter.target_*` naming the model it was made for). Its keys join the model's
+ * metadata, so the architecture plugin sees the same `draft.` block a merged drafter
+ * (rad-convert --draft-model) carries; its entries answer the weight sources first, as a
+ * weight sidecar's do (sources()), and are loaded into pools like a sidecar's. The model
+ * container is not changed. Refused at open: a file that is not a container, another
+ * architecture or width or vocabulary, an entry the model holds, a routed
+ * expert, a key outside `draft.` / `drafter.`, and a model container that already carries a
+ * drafter. Called from read_metadata with the model's keys read and before the rotary is applied,
+ * so a drafter's YaRN keys are seen like a merged one's. */
+int Engine::open_draft_model() {
+    side_is_drafter_ = false;
+    if (cfg_.draft_model.empty()) return RAD_OK;
+    const char* path = cfg_.draft_model.c_str();
+    /* Brilliance: a drafter that is not on disk is said so in one line, with how to get it or how
+     * to go without it, rather than the reader's bare "No such file" (a separate drafter is a
+     * download of its own, and is easy to leave behind). Never served without it silently. */
+    if (struct stat st{}; ::stat(path, &st) != 0 && (errno == ENOENT || errno == ENOTDIR)) {
+        RAD_ERR("--draft-model %s: the model's drafter (speculative decoding) is not there. It is a "
+                "file of its own: fetch it (serve.ps1 <profile> -Fetch fetches the companion a profile "
+                "declares with '# brilliance-fetch-draft:'), or serve without it (serve.ps1 asks, or "
+                "BRILLIANCE_MODEL_DRAFT=off, or remove draft-model: and set num-speculative-tokens: 0)",
+                path);
+        return RAD_E_IO;
+    }
+    auto d = std::make_unique<RadFile>();
+    RAD_TRY(d->open(path));
+    const std::string a_d = d->str(d->header().arch_id), a_m = file_->str(file_->header().arch_id);
+    if (a_d != a_m) {
+        RAD_ERR("--draft-model %s: its architecture is '%s', the model's '%s'", path, a_d.c_str(),
+                a_m.c_str());
+        return RAD_E_FORMAT;
+    }
+    int64_t te = -1, tv = -1;
+    if (!d->get_i("drafter.target_n_embd", &te) || !d->get_i("drafter.target_n_vocab", &tv)) {
+        RAD_ERR("--draft-model %s names no target (drafter.target_n_embd / drafter.target_n_vocab): "
+                "rad-drafter writes them; a model container is passed as --model", path);
+        return RAD_E_FORMAT;
+    }
+    if (te != meta_.n_embd || tv != meta_.n_vocab) {
+        RAD_ERR("--draft-model %s was made for a model %lld wide over %lld tokens, and %s is %lld "
+                "wide over %lld", path, (long long)te, (long long)tv, cfg_.model.c_str(),
+                (long long)meta_.n_embd, (long long)meta_.n_vocab);
+        return RAD_E_FORMAT;
+    }
+    for (const auto& k : meta_kv_k_)
+        if (k.rfind("draft.", 0) == 0) {
+            RAD_ERR("--draft-model %s: %s already carries a drafter (its `%s` key); serve that one, "
+                    "or a container without it", path, cfg_.model.c_str(), k.c_str());
+            return RAD_E_INVAL;
+        }
+    if (d->entry_count() <= 0) {
+        RAD_ERR("--draft-model %s holds no entries", path);
+        return RAD_E_FORMAT;
+    }
+    int64_t bytes = 0;
+    for (int64_t i = 0; i < d->entry_count(); ++i) {
+        const RadFileEntry& e = d->entry(i);
+        const std::string name = d->str(e.name);
+        if (file_->find(name)) {
+            RAD_ERR("--draft-model %s: '%s' is an entry of %s too; a drafter container adds its "
+                    "head's weights and replaces none of the model's", path, name.c_str(),
+                    cfg_.model.c_str());
+            return RAD_E_FORMAT;
+        }
+        if (e.expert >= 0) {
+            RAD_ERR("--draft-model %s: '%s' is a routed expert's weight, which a drafter container "
+                    "does not carry", path, name.c_str());
+            return RAD_E_INVAL;
+        }
+        if (!rad_enc_valid(&d->encoding(e))) {
+            RAD_ERR("--draft-model %s: '%s' carries a malformed encoding", path, name.c_str());
+            return RAD_E_FORMAT;
+        }
+        bytes += (int64_t)e.bytes;
+    }
+    int64_t n_keys = 0;
+    for (int64_t i = 0; i < d->meta_count(); ++i) {
+        const RadFileKV& kv = d->meta_at(i);
+        const std::string k = d->str(kv.key);
+        if (k.rfind("draft.", 0) != 0 && k.rfind("drafter.", 0) != 0) {
+            RAD_ERR("--draft-model %s: its key '%s' is outside `draft.` and `drafter.`", path,
+                    k.c_str());
+            return RAD_E_FORMAT;
+        }
+        meta_kv_k_.push_back(k);
+        switch (kv.type) {
+            case RAD_P_INT:  meta_kv_v_.push_back(fmt("%lld", (long long)kv.v.i)); break;
+            case RAD_KV_F64: meta_kv_v_.push_back(fmt("%.17g", kv.v.f)); break;
+            default:         meta_kv_v_.push_back(d->str(kv.v.s)); break;
+        }
+        ++n_keys;
+    }
+    RAD_INFO("draft model: %lld entries, %s, and %lld keys from %s (--draft-model), served beside %s",
+             (long long)d->entry_count(), humanb(bytes).c_str(), (long long)n_keys, path,
+             cfg_.model.c_str());
+    side_ = std::move(d);
+    side_is_drafter_ = true;
+    return RAD_OK;
+}
+
 int Engine::read_metadata() {
     if (!is_container(cfg_.model)) {
+        if (!cfg_.draft_model.empty()) {
+            RAD_ERR("--draft-model %s: a drafter container is served beside a .rad container, and "
+                    "%s is a checkpoint", cfg_.draft_model.c_str(), cfg_.model.c_str());
+            return RAD_E_INVAL;
+        }
         RAD_TRY(read_checkpoint_metadata());
         return open_weight_sidecar();   /* --weight-sidecar: refused for a checkpoint; nothing when empty */
     }
@@ -1304,6 +1516,7 @@ int Engine::read_metadata() {
             default:         meta_kv_v_.push_back(file_->str(kv.v.s)); break;
         }
     }
+    RAD_TRY(open_draft_model());   /* --draft-model: its keys join these; nothing when empty */
     RAD_TRY(apply_rope_scaling());
     meta_kv_kp_.clear(); meta_kv_vp_.clear();
     for (auto& s : meta_kv_k_) meta_kv_kp_.push_back(s.c_str());
@@ -1425,6 +1638,8 @@ int Engine::load_plugins() {
         slot_base_ = base;
         reg_->set_tp_group(base);
         reg_->set_declare_only(cfg_.debug_graph && device_is_host());
+        /* Brilliance (ppcfast-041): a job's rank fails its declare at the first refused instance. */
+        reg_->set_init_fail_fast(cfg_.ppc_rank >= 0);
     }
     /* Whether this engine serves bounded all-reduce scratch is the model's answer, not a key: the
      * block that builds the rows knows whether its pool is worth bounding
@@ -1611,7 +1826,11 @@ static int64_t measure_mem_bw(int device) {
 }
 ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, int mode,
                                   int64_t bytes, int64_t ar_bytes, int32_t ar_hops,
-                                  int64_t mem_bw, const char* bw_src, bool peer, int n_spec) {
+                                  int64_t mem_bw, const char* bw_src, bool peer, int n_spec,
+                                  bool deterministic) {
+    /* Brilliance: under --deterministic the trade ignores the drafter (engine_priv.h). */
+    const bool spec_ignored = deterministic && n_spec > 0;
+    if (deterministic) n_spec = 0;
     const int64_t wire = (peer ? 40LL : 7LL) * 1000000000LL; /* bytes a second */
     const int64_t hop_ns = peer ? 4000LL : 29000LL;
     const int64_t rows = n_spec > 0 ? 1LL + n_spec : 1LL;
@@ -1650,6 +1869,10 @@ ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, in
               (long long)saved, (long long)cost, (int)ar_hops, ar_hops > 1 ? "s" : "",
               (long long)rows, rows > 1 ? "s" : "", peer ? "peer access" : "pinned host memory",
               mem_bw / 1000000000.0, bw_src);
+    if (spec_ignored && mode == 0 && ok && sh_world > 1)
+        return { on ? 1 : 0,
+                 why + " (weighed as without a drafter: under --deterministic a drafter changes no "
+                       "sharding choice, so drafting on and off sum the trunk in the same order)" };
     return { on ? 1 : 0, why };
 }
 
@@ -1929,7 +2152,7 @@ int Engine::declare() {
         if (pb.attn_shard_groups > 0)
             while (attn_world > 1 && pb.attn_shard_groups % attn_world) --attn_world;
         const bool peer = p2p_measured_ >= 0 ? p2p_measured_ == 1 : cfg_.p2p != RAD_P2P_OFF;
-        const bool weigh = (peer || cfg_.n_spec == 0) &&
+        const bool weigh = (peer || cfg_.n_spec == 0 || cfg_.deterministic) &&
                            ((pb.trunk_shard_ok && world > 1 && cfg_.shard_trunk == 0) ||
                             (pb.attn_shard_ok && attn_world > 1 && cfg_.shard_attn == 0));
         const std::vector<int> cards = rank_devices();
@@ -1952,10 +2175,24 @@ int Engine::declare() {
         }
         /* measure_mem_bw selects each card in turn; leave the thread on the first rank's. */
         if (!cards.empty()) (void)rad_dev_set(cards[0]);
+        /* Brilliance, PPC-1 (ppcdraft-041): a job's rank sees only its own card, so its copy
+         * measures that card alone, and two ranks could weigh the trade differently and declare
+         * different programs: different collectives, met at every one of them by a peer that never
+         * comes (the eniga TP2 start of 2026-12-06). The job weighs the slowest card's figure, as
+         * one process does over all its cards, and every rank must reach the same answer. */
+        if (ppc_) {
+            int64_t bw_all = mem_bw > 0 ? mem_bw : INT64_MAX;
+            RAD_TRY(ppc_agree_min("plan.shard_bw", &bw_all));
+            if (bw_all != INT64_MAX && bw_all != mem_bw) {
+                mem_bw = bw_all;
+                bw_src = "the job's slowest card, measured by a copy on each rank";
+            }
+        }
         auto eval_shard = [&](const char* flag, int32_t ok, int sh_world, int mode,
                               int64_t bytes, int64_t ar_bytes, int32_t ar_hops) {
             const ShardDecision d = eval_shard_decision(flag, ok, sh_world, mode, bytes, ar_bytes,
-                                                        ar_hops, mem_bw, bw_src, peer, cfg_.n_spec);
+                                                        ar_hops, mem_bw, bw_src, peer, cfg_.n_spec,
+                                                        cfg_.deterministic);
             decide(flag, d.on ? "on" : "off", d.why.c_str());
             return d.on;
         };
@@ -1964,6 +2201,19 @@ int Engine::declare() {
         attn_shard_  = eval_shard("--shard-attn", pb.attn_shard_ok, attn_world, cfg_.shard_attn,
                                   pb.attn_shard_bytes, pb.attn_shard_ar_bytes,
                                   pb.attn_shard_ar_hops);
+        /* The same inputs give the same answer; this makes sure of it before anything is declared
+         * on the strength of it. */
+        if (ppc_) {
+            const uint64_t mine = (trunk_shard_ ? 1u : 0u) | (attn_shard_ ? 2u : 0u);
+            int who = -1;
+            if (ppc_->agree_equal("plan.shard", mine, &who) < 0) {
+                RAD_ERR("process-per-card: rank %d split the trunk or the attention differently "
+                        "from rank 0 (this rank: --shard-trunk %s, --shard-attn %s); every rank must "
+                        "declare the same program; pin shard-trunk and shard-attn (on or off)", who,
+                        trunk_shard_ ? "on" : "off", attn_shard_ ? "on" : "off");
+                return RAD_E_STATE;
+            }
+        }
     }
     /* Trees: a block drafter's proposals verified as a tree, where the model's plugin measured a
      * gain with one (RadArchProbe::tree_pays; the Gemma 4 31B with DFlash2: +7% single-stream
@@ -2888,6 +3138,16 @@ int Engine::plan() {
         /* In a fleet of several models the fleet grants this engine its part of each card
          * (fleet/broker.h); everything after splits the grant as it would the card. The free
          * reading is taken again after the grant, since making room changed it. */
+        /* Brilliance: KL mode keeps a default embedding on the card (kld_keeps_embedding_on_card),
+         * decided before the fleet's VRAM ask, which leaves a host-placed table out of the card. */
+        if (cfg_.embedding_placement == TablePlacement::Ram &&
+            kld_keeps_embedding_on_card(cfg_.kld(), cfg_.embedding_placement_given)) {
+            cfg_.embedding_placement = TablePlacement::Vram;
+            emb_on_card_why_ = fmt("KL mode: its pinned logits buffer (%s) takes the host room the "
+                                   "table would, and the load's staging needs the rest",
+                                   humanb(kld_logits_pin_bytes(true, cfg_.max_tok,
+                                                               meta_.n_vocab)).c_str());
+        }
         if (broker_) {
             /* The tables in host memory and what startup pins beside them are settled before the
              * ask, which leaves those tables out: a load counts on this room while it waits for its
@@ -2895,7 +3155,8 @@ int Engine::plan() {
              * out of the cache's floor. An embedding left to its default goes to the card when the
              * host cannot hold it; a placement asked for is refused. */
             const int64_t late = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + ck_store + host_arenas +
-                                 handoff_host;
+                                 handoff_host +
+                                 kld_logits_pin_bytes(cfg_.kld(), cfg_.max_tok, meta_.n_vocab);
             const TablePlacement emb_first = cfg_.embedding_placement;
             auto pin_for = [&](bool emb) {
                 const TablePlacement at = emb ? TablePlacement::Ram : TablePlacement::Vram;
@@ -2983,9 +3244,12 @@ int Engine::plan() {
                            (long long)t));
             }
         }
+        /* Brilliance: KL mode's pinned logits buffer is a late pin too (kld_logits_pin_bytes). */
         RAD_TRY(resolve_table_placement(facts, emb_bytes, wfs, kv_floor, ngram_bytes,
                                         ngram_device, ngram_host,
-                                        ck_store + host_arenas + handoff_host));
+                                        ck_store + host_arenas + handoff_host +
+                                            kld_logits_pin_bytes(cfg_.kld(), cfg_.max_tok,
+                                                                 meta_.n_vocab)));
         /* --draft-expert-placement host: the drafter's experts are pinned in the host pool before
          * the strategy runs, so they leave the elastic plane the card must hold and the pool must
          * have room for them on top of the trunk's spill. The pool grows here, before the split,
@@ -3346,7 +3610,12 @@ int Engine::plan() {
     if (ppc_) {
         int64_t pool = 0;
         for (const Config& rc : rank_cfg_) pool += rc.host_pool_total_mib() * ((int64_t)1 << 20);
-        RAD_TRY(ppc_admit(pool, 0, cfg_.expert_ram_mib * ((int64_t)1 << 20),
+        /* Brilliance (ppcdraft-041): the loader's own pins (its upload ring, its sweep ring and
+         * the sweep's staging windows) are made while every pool is already pinned. Planned here,
+         * an over-large pool is refused before anything is pinned; unplanned, the job ledger
+         * refused the staging windows mid-load (2026-12-06, ERNIE with DSpark at a 79 GiB pool:
+         * 6.97 GiB of the job limit left beside the pools, "the upload ... failed: device error"). */
+        RAD_TRY(ppc_admit(pool, kLoaderPinBound, cfg_.expert_ram_mib * ((int64_t)1 << 20),
                           expert_tiers ? relay_scratch_bound(1) : 0));
     }
     /* B-03: every rank's pinned host pool is allocated inside the configure below; the phase
@@ -3655,6 +3924,9 @@ void* sweep_take(int64_t bytes) {
     return rad_dev_alloc(bytes, RAD_MEM_HOST_PINNED);
 }
 
+static_assert(kLoaderPinBound == (1ll << 30) + kSweepRingBytes + 8 * (kSweepWindowMax + (2 << 12)),
+              "kLoaderPinBound (the job's admission) follows the sweep's ring and windows");
+
 void sweep_give(void* p, int64_t bytes) {
     if (!p) return;
     {
@@ -3954,6 +4226,7 @@ private:
     std::vector<std::vector<RadEvent>> free_ev_;
     int status_ = RAD_OK;
 };
+static_assert(PinRing::kBytes == (1ll << 30), "kLoaderPinBound (the job's admission) counts PinRing's ring");
 
 class RelayoutPool {
 public:
@@ -4414,8 +4687,8 @@ private:
                 if (!s.dev) std::memcpy(s.dst + off, src[0] + off, (size_t)len);
                 else if ((us = upload(s.dst + off, src[0] + off, len, s.device)) < 0) break;
             }
-            if (us < 0) RAD_ERR("load: '%s': the upload to device %d failed: %s", w.name.c_str(),
-                                s.device, rad_strerror(us));
+            if (us < 0) RAD_ERR("load: '%s': the upload to device %d failed: %s (%s)", w.name.c_str(),
+                                s.device, rad_strerror(us), rad_dev_last_error());
             return us;
         }
         RadTensor pt[RAD_ENC_MAX_PLANES];
@@ -4499,8 +4772,8 @@ private:
             }
             const int gs = ring_.give(pc);
             if (st == RAD_OK) st = gs;
-            if (st < 0) RAD_ERR("load: '%s': the upload to device %d failed: %s", w.name.c_str(),
-                                s.device, rad_strerror(st));
+            if (st < 0) RAD_ERR("load: '%s': the upload to device %d failed: %s (%s)", w.name.c_str(),
+                                s.device, rad_strerror(st), rad_dev_last_error());
         } else if (partial_host) {
             for (const auto& [off, len] : parts)
                 std::memcpy(s.dst + off, out + off, (size_t)len);

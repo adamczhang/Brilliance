@@ -1,0 +1,14 @@
+keptn42/radiance-ktq (formerly radiance-exl3-oot), https://codeberg.org/keptn42/radiance-ktq
+tag ktq-2.6.0-r0.6.1, commit 53da394ab78cd1ae3ab0383e3a45cbe5e4981b77 (Radiance v2.6.0, plugin ABI 48)
+
+Taken unchanged:
+  plugins/ktqi/                  -> ktqi/
+  common/ktqimport/              -> ktqimport/
+  common/ktq_arch/ktqi_moe_bank.h -> ktq_arch/ktqi_moe_bank.h
+  LICENSE, NOTICE, LICENSES/MIT-exllamav3.txt
+Brilliance's own: CMakeLists.txt (stands in for keptn's root CMakeLists.txt), this file.
+Brilliance changes to the vendored files are listed below, one line each.
+  ktqi/tests/ktqi_twopass_host_test.c: amalloc over _aligned_malloc on Windows (the UCRT has no
+    posix_memalign), every later free mapped to _aligned_free; as Brilliance's exl3i copy did.
+  ktqi/tests/test_twopass.hip, ktqi_gpu_test.hip: a RAD_* ternary inside a Run{} initialiser cast to
+    uint32_t (enums are int on Windows; clang refuses the narrowing).

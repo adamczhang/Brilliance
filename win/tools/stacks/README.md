@@ -1,19 +1,26 @@
 # brl-stacks: the stacks of a process that stopped making progress
 
-A server that stops making progress on Windows is not always reported: `/health` answers
-`"status":"stuck"` only when a thread has been blocked waiting on a card for a minute with nothing
-completing, it can keep answering `ok` through other stalls, and the process is never ended for a
-stall (`SUPPORT.md`, "Hang detection"). The engine's step watchdog
-(`W step: nothing has been logged ...`) prints only the step thread's stack. `brl-stacks` reads the
-stack of every thread it can open, from outside the process; a thread it cannot open is listed as
-`thread N: cannot open (error E)`. For a service, which runs as LocalSystem, run it from an
-elevated PowerShell. From the unpacked package's folder, in PowerShell:
+Use it when a server stops making progress, before you stop it. Windows does not always report a
+stall:
+
+- `/health` answers `"status":"stuck"` only after a thread has waited on a card for a minute with
+  nothing completing. Through other stalls it can keep answering `ok`.
+- The process is never ended for a stall (`SUPPORT.md`, "Hang detection").
+- The engine's step watchdog (`W step: nothing has been logged ...`) prints only the step thread's
+  stack.
+
+`brl-stacks` reads the stack of every thread it can open, from outside the process. A thread it
+cannot open is listed as `thread N: cannot open (error E)`. For a service, which runs as
+LocalSystem, run it from an elevated PowerShell.
+
+From the unpacked package's folder, in PowerShell:
 
     .\bin\brl-stacks.exe <pid> | Out-File -Encoding utf8 stacks.txt
     python -I libexec\brilliance\resolve-stacks.py stacks.txt bin\radiance.map > stacks-resolved.txt
 
-(`Out-File -Encoding utf8` matters in Windows PowerShell 5.1, whose `>` writes UTF-16, which
-`resolve-stacks.py` does not read. In `cmd`, `bin\brl-stacks.exe <pid> > stacks.txt` is fine.)
+Use `Out-File -Encoding utf8`: in Windows PowerShell 5.1, `>` writes UTF-16, which
+`resolve-stacks.py` does not read. In `cmd`, `bin\brl-stacks.exe <pid> > stacks.txt` is fine.
+Attach `stacks-resolved.txt` to a bug report.
 
 - **What it does to the process.** Each thread is suspended only while its stack is read, then
   resumed. Nothing is changed and nothing is ended.

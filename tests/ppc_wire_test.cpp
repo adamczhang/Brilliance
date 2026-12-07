@@ -190,7 +190,7 @@ TEST(a_lost_reordered_damaged_or_truncated_record_is_refused) {
     bad = std::vector<uint8_t>(sec.begin(), sec.begin() + n);
     CmdHdr h;
     std::memcpy(&h, bad.data(), sizeof h);
-    h.version = 2;
+    h.version = kWireVersion + 1;
     std::memcpy(bad.data(), &h, sizeof h);
     CHECK_EQ(decode_cmd(bad.data(), n, 9, &v), RAD_E_STATE);
     h.version = kWireVersion;
@@ -224,6 +224,42 @@ TEST(a_sampler_packet_header_is_checked) {
     CHECK_EQ(check_samp(pk.data(), 70, 5, &out), RAD_E_STATE);
     pk[70] ^= 1;
     CHECK_EQ(check_samp(pk.data(), (int64_t)pk.size(), 5, &out), RAD_E_STATE);
+}
+
+/* ppcdraft-041: version 2 (drafter passes cross as records, a greedy build as a header alone);
+ * a version-1 record or packet is refused, never read with the new meaning. */
+TEST(a_version_1_record_or_packet_is_refused) {
+    CHECK_EQ(kWireVersion, (uint16_t)2);
+    CmdWriter w;
+    w.reset();
+    w.kv_marks(42);
+    std::vector<uint8_t> sec((size_t)w.bytes());
+    REQUIRE(w.encode(sec.data(), (int64_t)sec.size(), kCmdAll, 1, 3, 1) > 0);
+    CmdView v;
+    CHECK_OK(decode_cmd(sec.data(), (int64_t)sec.size(), 1, &v));
+    CHECK_EQ(v.hdr.draft_pass, 1);
+    CmdHdr h{};
+    std::memcpy(&h, sec.data(), sizeof h);
+    h.version = 1;
+    std::memcpy(sec.data(), &h, sizeof h);
+    CHECK_EQ(decode_cmd(sec.data(), (int64_t)sec.size(), 1, &v), RAD_E_STATE);
+
+    SampHdr g{};
+    g.magic = kSampMagic;
+    g.version = 1;
+    g.seq = 1;
+    g.greedy = 1;
+    g.n_seq = 2;
+    g.checksum = fnv1a(nullptr, 0);
+    std::vector<uint8_t> pk(sizeof g);
+    std::memcpy(pk.data(), &g, sizeof g);
+    SampHdr out{};
+    CHECK_EQ(check_samp(pk.data(), (int64_t)pk.size(), 1, &out), RAD_E_STATE);
+    g.version = kWireVersion;
+    std::memcpy(pk.data(), &g, sizeof g);
+    CHECK_OK(check_samp(pk.data(), (int64_t)pk.size(), 1, &out));
+    CHECK_EQ((int)out.greedy, 1);
+    CHECK_EQ(out.n_seq, 2);
 }
 
 RAD_TEST_MAIN()

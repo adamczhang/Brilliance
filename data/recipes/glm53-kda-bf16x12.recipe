@@ -1,0 +1,79 @@
+# glm53-kda-bf16x12.recipe -- a weight sidecar for GLM-5.3-Flash IQR-V4 (animusnull/glm-5.3-flash-iqr-v4,
+# glm53-flash-iqr-v4.rad): the 34 KDA layers' bf16 projections (attn_qkv, attn_output) packed
+# losslessly as bf16x12 (12.25 bits a value; docs/TOOLS.md), 9.13 GB of them in 7.02 GB.
+#
+#   rad-sidecar glm53-flash-iqr-v4.rad -o glm53-kda-bf16x12.rad --recipe glm53-kda-bf16x12.recipe
+#
+# Served with `weight-sidecar: glm53-kda-bf16x12.rad` beside the container in a glm5next profile: each
+# entry stands in for the container's bf16 one, the GEMMs (libr4d gemm_bf16x12_nt_*) rebuild its own
+# bf16 values and give the bf16 rows' bytes, so greedy output is unchanged, and a decode step reads a
+# quarter fewer bytes of these weights (2.28 GB a card at four cards). The MLA layers (3, 7, ..., 43)
+# keep their IQ8R attn_output and are not named; every other weight stays in the container.
+blk.0.attn_qkv.weight      bf16x12
+blk.0.attn_output.weight   bf16x12
+blk.1.attn_qkv.weight      bf16x12
+blk.1.attn_output.weight   bf16x12
+blk.2.attn_qkv.weight      bf16x12
+blk.2.attn_output.weight   bf16x12
+blk.4.attn_qkv.weight      bf16x12
+blk.4.attn_output.weight   bf16x12
+blk.5.attn_qkv.weight      bf16x12
+blk.5.attn_output.weight   bf16x12
+blk.6.attn_qkv.weight      bf16x12
+blk.6.attn_output.weight   bf16x12
+blk.8.attn_qkv.weight      bf16x12
+blk.8.attn_output.weight   bf16x12
+blk.9.attn_qkv.weight      bf16x12
+blk.9.attn_output.weight   bf16x12
+blk.10.attn_qkv.weight      bf16x12
+blk.10.attn_output.weight   bf16x12
+blk.12.attn_qkv.weight      bf16x12
+blk.12.attn_output.weight   bf16x12
+blk.13.attn_qkv.weight      bf16x12
+blk.13.attn_output.weight   bf16x12
+blk.14.attn_qkv.weight      bf16x12
+blk.14.attn_output.weight   bf16x12
+blk.16.attn_qkv.weight      bf16x12
+blk.16.attn_output.weight   bf16x12
+blk.17.attn_qkv.weight      bf16x12
+blk.17.attn_output.weight   bf16x12
+blk.18.attn_qkv.weight      bf16x12
+blk.18.attn_output.weight   bf16x12
+blk.20.attn_qkv.weight      bf16x12
+blk.20.attn_output.weight   bf16x12
+blk.21.attn_qkv.weight      bf16x12
+blk.21.attn_output.weight   bf16x12
+blk.22.attn_qkv.weight      bf16x12
+blk.22.attn_output.weight   bf16x12
+blk.24.attn_qkv.weight      bf16x12
+blk.24.attn_output.weight   bf16x12
+blk.25.attn_qkv.weight      bf16x12
+blk.25.attn_output.weight   bf16x12
+blk.26.attn_qkv.weight      bf16x12
+blk.26.attn_output.weight   bf16x12
+blk.28.attn_qkv.weight      bf16x12
+blk.28.attn_output.weight   bf16x12
+blk.29.attn_qkv.weight      bf16x12
+blk.29.attn_output.weight   bf16x12
+blk.30.attn_qkv.weight      bf16x12
+blk.30.attn_output.weight   bf16x12
+blk.32.attn_qkv.weight      bf16x12
+blk.32.attn_output.weight   bf16x12
+blk.33.attn_qkv.weight      bf16x12
+blk.33.attn_output.weight   bf16x12
+blk.34.attn_qkv.weight      bf16x12
+blk.34.attn_output.weight   bf16x12
+blk.36.attn_qkv.weight      bf16x12
+blk.36.attn_output.weight   bf16x12
+blk.37.attn_qkv.weight      bf16x12
+blk.37.attn_output.weight   bf16x12
+blk.38.attn_qkv.weight      bf16x12
+blk.38.attn_output.weight   bf16x12
+blk.40.attn_qkv.weight      bf16x12
+blk.40.attn_output.weight   bf16x12
+blk.41.attn_qkv.weight      bf16x12
+blk.41.attn_output.weight   bf16x12
+blk.42.attn_qkv.weight      bf16x12
+blk.42.attn_output.weight   bf16x12
+blk.44.attn_qkv.weight      bf16x12
+blk.44.attn_output.weight   bf16x12

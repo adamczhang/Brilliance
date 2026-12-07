@@ -3085,3 +3085,110 @@ TEST(g3_junctions_write_the_codes_their_readers_take) {
     /* every junction that writes codes removes the quantiser behind it */
     CHECK(had_on < count_op(off.b, "had_quant_act_i8g"));
 }
+
+/* Brilliance (exl3-041): keptn's Hy4-flash EXL3 containers. Their routed experts are KTQ / EXL3-V3
+ * trellis records (plugin/ktqi's `ktqi` encoding, written by keptn's converter under the legacy
+ * scheme name `exl3i`), gate_up stacked with suh.1 and down plain, a rate a projection; the trunk is
+ * the IQR files'. They are served by plugin/ktqi's moe_ktq_gate_up / moe_ktq_down over the bf16
+ * latent (no rotated codes of the latent), each rank holding an even width shard of every expert,
+ * or whole experts under RADIANCE_HY4_EXPERTS_WHOLE=1. */
+namespace {
+int64_t g_ktq_ff = 512;   /* the experts' full width in these cases (moe_intermediate_size) */
+const int g_ktq_m[2] = { 48, 40 };   /* gate_up k3, down k2.5 (the m300 file's layer 1 is k2.5 / k3) */
+RadEncoding enc_ktqi(bool legacy, int m, bool stacked, int64_t rows, int64_t cols) {
+    RadEncoding e{};
+    if (ktqi_encoding_make(m, KTQI_CB_MAD, stacked ? 1 : 0, rows, cols, &e) != RAD_OK) std::abort();
+    if (legacy) rad_enc_copy_str(e.scheme, KTQI_LEGACY_SCHEME);
+    return e;
+}
+void ktqi_encs_as(RadBuilder* b, bool legacy) {
+    bf16_encs(b);
+    const int64_t L = 128;   /* the mini preset's latent (routed_expert_hidden_size) */
+    b->encs[0].second = enc_ktqi(legacy, g_ktq_m[0], true, 2 * g_ktq_ff, L);
+    b->encs[1].second = enc_ktqi(legacy, g_ktq_m[1], false, L, g_ktq_ff);
+}
+void exl3i_encs(RadBuilder* b) { ktqi_encs_as(b, true); }
+void ktqi_encs(RadBuilder* b) { ktqi_encs_as(b, false); }
+void ktqi_gate_up_i8_down_encs(RadBuilder* b) {
+    ktqi_encs_as(b, true);
+    b->encs[1].second = enc_i8(true);
+}
+}  // namespace
+
+TEST(ktq_routed_experts_are_served_by_the_ktq_ops_over_the_bf16_latent) {
+    for (void (*encs)(RadBuilder*) : { exl3i_encs, ktqi_encs })
+        for (int world : { 1, 2, 4 })
+            for (int rank = 0; rank < world; ++rank) {
+                Declared d(encs, world, rank, true, g_ktq_ff);   /* mini4: heads split four ways */
+                REQUIRE_EQ(d.rc, RAD_OK);
+                const RadBuilder& b = d.b;
+                const int64_t F = g_ktq_ff / world;   /* an even width shard of every expert */
+                CHECK_EQ(count_op(b, "moe_gemm_q"), 0);
+                CHECK_EQ(count_op(b, "moe_gemm"), 0);
+                CHECK_EQ(count_op(b, KTQI_OP_MOE_GU), 2);   /* two MoE layers */
+                CHECK_EQ(count_op(b, KTQI_OP_MOE_DN), 2);
+                char r[2][16];
+                ktqi_rate_str(g_ktq_m[0], r[0]);
+                ktqi_rate_str(g_ktq_m[1], r[1]);
+                for (int i = 0; i < 2; ++i) {
+                    const RecOp* gu = find_op(b, KTQI_OP_MOE_GU, i);
+                    const RecOp* dn = find_op(b, KTQI_OP_MOE_DN, i);
+                    REQUIRE(gu != nullptr && dn != nullptr);
+                    CHECK_EQ(pint(gu, "N"), 2 * F);
+                    CHECK_EQ(pint(gu, "K"), 128);
+                    CHECK_EQ(pint(gu, "n_expert"), 8);   /* every expert, at 1 / world of its width */
+                    CHECK_EQ(pstr(gu, "dtype"), std::string(r[0]));
+                    CHECK_EQ(pstr(gu, "codebook"), std::string("mad"));
+                    CHECK_EQ(pflt(gu, "limit"), 10.0);   /* the model's swiglu_limit, in the op */
+                    CHECK_EQ(pint(dn, "N"), 128);
+                    CHECK_EQ(pint(dn, "K"), F);
+                    CHECK_EQ(pstr(dn, "dtype"), std::string(r[1]));
+                }
+                /* The op clamps and multiplies itself: no separate product, and no rotated codes of
+                 * the latent for the experts (they read its bf16 plane). */
+                CHECK_EQ(count_op(b, "swiglu_clamped"), 0);
+                const rad_buf lat = buf_named(b, "moe.latent");
+                for (const auto& o : b.ops)
+                    if (o.op.rfind("had_quant_act", 0) == 0) CHECK(!in(o.reads, lat));
+                /* Each plane of each expert is its own conditional view, row- or column-sharded
+                 * when the ranks split the width. */
+                int recs = 0;
+                for (const auto& w : b.weights) {
+                    if (w.name.find("_exps.") == std::string::npos) continue;
+                    CHECK_EQ(w.d.access, (int)RAD_ACCESS_CONDITIONAL);
+                    if (w.name.size() > 7 && w.name.compare(w.name.size() - 7, 7, ".record") == 0) {
+                        ++recs;
+                        const bool gu = w.name.find("gate_up") != std::string::npos;
+                        CHECK_EQ(w.d.shard, (int)(world == 1 ? RAD_SHARD_NONE
+                                                       : gu       ? RAD_SHARD_ROW
+                                                                  : RAD_SHARD_COL));
+                    }
+                }
+                CHECK_EQ(recs, 2 * 2 * 8);   /* two layers, two projections, eight experts */
+                every_weight_read(d.b);
+                steps_clean_at(d.b, rank, world);
+            }
+}
+
+TEST(ktq_routed_experts_are_whole_a_rank_on_request) {
+    setenv("RADIANCE_HY4_EXPERTS_WHOLE", "1", 1);
+    for (int world : { 2, 4 })
+        for (int rank = 0; rank < world; ++rank) {
+            Declared d(exl3i_encs, world, rank, true, g_ktq_ff);
+            REQUIRE_EQ(d.rc, RAD_OK);
+            const RecOp* gu = find_op(d.b, KTQI_OP_MOE_GU, 0);
+            REQUIRE(gu != nullptr);
+            CHECK_EQ(pint(gu, "N"), 2 * g_ktq_ff);
+            CHECK_EQ(pint(gu, "n_expert"), 8 / world);
+            for (const auto& w : d.b.weights)
+                if (w.name.find("_exps.") != std::string::npos)
+                    CHECK_EQ(w.d.shard, (int)RAD_SHARD_NONE);
+            steps_clean_at(d.b, rank, world);
+        }
+    unsetenv("RADIANCE_HY4_EXPERTS_WHOLE");
+}
+
+TEST(a_ktq_gate_up_beside_another_down_form_is_refused) {
+    Declared d(ktqi_gate_up_i8_down_encs, 2, 0, false, g_ktq_ff);
+    CHECK(d.rc != RAD_OK);
+}

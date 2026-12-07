@@ -484,6 +484,77 @@ def main():
     check("a CPU gate past its timeout fails", gate(rec, "cpugate")["verdict"] == "fail"
           and "no exit within" in gate(rec, "cpugate")["reason"])
 
+    # 6b. a gate that lists its smokes (the release's model smokes) -------------------------------
+    print("6b. a smoke list: every listed profile smoked and passing, nothing else")
+    sjudge = {"per_log": True, "require": ["VERDICT \\S+: (\\d+) of \\1 checks passed; tuning unchanged; events 0"],
+              "forbid": ["^\\S+ \\S+\\s+FAIL\\b"]}
+    splan = base_plan([{"id": "smoke", "kind": "log", "class": "F", "judge": sjudge,
+                        "smokes": [{"profile": "one-1card", "tp": 1}, {"profile": "four-4card-b32", "tp": 4}]}])
+
+    def slog(name, prof, buses, ok=True):
+        return write(os.path.join(tmp, "smokes", name + ".summary.txt"),
+                     "1:00:00 PM  layout %s: %s on bus(es) %s\n1:00:05 PM  %s  chat Paris: 200 'Paris'\n"
+                     "1:00:09 PM  VERDICT %s: %s of 13 checks passed; tuning unchanged; events 0\n"
+                     % (name, prof, buses, "PASS" if ok else "FAIL", name, "13" if ok else "12"))
+    a, b = slog("one", "one-1card", "6"), slog("four", "four-4card-b32", "3,6,9,32")
+    p, rec = run(tmp, "smokes-good", splan, {"evidence": {"smoke": {"logs": [a, b]}}}, zpath, extra=["--allow-cards", "3,6,9,32"])
+    check("every listed profile smoked and passing: pass", gate(rec, "smoke")["verdict"] == "pass", gate(rec, "smoke")["reason"])
+    p, rec = run(tmp, "smokes-missing", splan, {"evidence": {"smoke": {"logs": [a]}}}, zpath, extra=["--allow-cards", "3,6,9,32"])
+    check("a listed profile with no summary fails, naming it", gate(rec, "smoke")["verdict"] == "fail"
+          and "four-4card-b32" in gate(rec, "smoke")["reason"], gate(rec, "smoke")["reason"])
+    c = slog("other", "other-2card", "3,9")
+    p, rec = run(tmp, "smokes-extra", splan, {"evidence": {"smoke": {"logs": [a, b, c]}}}, zpath, extra=["--allow-cards", "3,6,9,32"])
+    check("a smoke outside the list fails", gate(rec, "smoke")["verdict"] == "fail"
+          and "other-2card" in gate(rec, "smoke")["reason"], gate(rec, "smoke")["reason"])
+    d = slog("four3", "four-4card-b32", "3,6,9")
+    p, rec = run(tmp, "smokes-cards", splan, {"evidence": {"smoke": {"logs": [a, d]}}}, zpath, extra=["--allow-cards", "3,6,9,32"])
+    check("a listed profile on another card count fails", gate(rec, "smoke")["verdict"] == "fail"
+          and "the plan says 4" in gate(rec, "smoke")["reason"], gate(rec, "smoke")["reason"])
+    e = slog("fourbad", "four-4card-b32", "3,6,9,32", ok=False)
+    p, rec = run(tmp, "smokes-fail", splan, {"evidence": {"smoke": {"logs": [a, e]}}}, zpath, extra=["--allow-cards", "3,6,9,32"])
+    check("a listed smoke whose checks failed fails the gate", gate(rec, "smoke")["verdict"] == "fail")
+    p, rec = run(tmp, "smokes-badplan", base_plan([{"id": "smoke", "kind": "log", "class": "F", "smokes": []}]), None, zpath)
+    check("an empty smoke list is a usage error (exit 3)", p.returncode == 3 and rec is None)
+    # "smokes": "readme": the list is derived from the source tree's README when the gate runs.
+    src = os.path.join(tmp, "readme-src")
+    write(os.path.join(src, "README.md"),
+          "# x\n\n## Recommended models\n\nIntro.\n\n| Model | Download | Profile | 1 card |\n|---|---|---|---|\n"
+          "| One | [`owner/repo`](https://x) | `one-1card` | 1 |\n| Four | [`four-file.rad`](https://x) | `four-4card` (4) | 2 |\n\n"
+          "| Other table | `not-a-smoke` |\n|---|---|\n")
+    for name, tp in (("one-1card", 1), ("four-4card", 4), ("four-4card-b32", 4), ("not-a-smoke", 1)):
+        write(os.path.join(src, "win", "profiles", name + ".yaml"), "server:\n  tp: %d\n" % tp)
+    wjson(os.path.join(src, "win", "tools", "profile-scope.json"),
+          {"profiles": {"one-1card": {}, "four-4card": {}, "four-4card-b32": {}, "not-a-smoke": {}}})
+
+    def src_commit(msg):
+        """Commit the fixture source tree; a candidate at that commit (identity checks --source's HEAD)."""
+        g = ["git", "-C", src, "-c", "user.name=t", "-c", "user.email=fixture", "-c", "core.autocrlf=false"]
+        if not os.path.isdir(os.path.join(src, ".git")):
+            subprocess.run(["git", "init", "-q", src], check=True)
+        subprocess.run(g + ["add", "-A"], check=True)
+        subprocess.run(g + ["commit", "-q", "-m", msg], check=True)
+        head = subprocess.run(["git", "-C", src, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        z, _, _ = make_candidate(os.path.join(tmp, "cand-" + msg), commit=head)
+        return z
+
+    rplan = base_plan([{"id": "smoke", "kind": "log", "class": "F", "judge": sjudge, "smokes": "readme", "needs": ["source"]}])
+    rz = src_commit("readme1")
+    p, rec = run(tmp, "smokes-readme", rplan, {"evidence": {"smoke": {"logs": [a, b]}}}, rz,
+                 extra=["--allow-cards", "3,6,9,32", "--source", src])
+    check("smokes from README: one-1card and four-4card's -b32 variant, both smoked: pass",
+          gate(rec, "smoke")["verdict"] == "pass", gate(rec, "smoke")["reason"])
+    write(os.path.join(src, "README.md"), open(os.path.join(src, "README.md"), encoding="utf-8").read()
+          .replace("| Four | [`four-file.rad`](https://x) | `four-4card` (4) | 2 |\n",
+                   "| Four | [`four-file.rad`](https://x) | `four-4card` (4) | 2 |\n| Two | [x](https://x) | `two-2card` | 3 |\n"))
+    write(os.path.join(src, "win", "profiles", "two-2card.yaml"), "server:\n  tp: 2\n")
+    rz = src_commit("readme2")
+    p, rec = run(tmp, "smokes-readme-new", rplan, {"evidence": {"smoke": {"logs": [a, b]}}}, rz,
+                 extra=["--allow-cards", "3,6,9,32", "--source", src])
+    check("a family added to README is smoked by the next run: no smoke for it fails",
+          gate(rec, "smoke")["verdict"] == "fail" and "two-2card" in gate(rec, "smoke")["reason"], gate(rec, "smoke")["reason"])
+    check("... and a profile outside profile-scope is named", "profile-scope" in gate(rec, "smoke")["reason"],
+          gate(rec, "smoke")["reason"])
+
     # 7. refused plans and inputs ----------------------------------------------------------------
     print("7. usage errors: nothing judged")
     p, rec = run(tmp, "bad-plan", {"schema": "brilliance-gate-plan/1", "gates": [{"id": "x", "kind": "command"}]},
@@ -491,6 +562,26 @@ def main():
     check("a plan not starting with identity exits 3", p.returncode == 3 and rec is None)
     p, rec = run(tmp, "bad-inputs", base_plan([]), {"skips": [{"gate": "nope", "reason": "r"}]}, zpath)
     check("inputs naming an unknown gate exit 3", p.returncode == 3)
+
+    # 8. release steps (the release process's five steps, the owner 2026-12-06) ------------------
+    print("8. steps: every gate names a step of the plan; EVIDENCE.md has a Step column")
+    stepped = base_plan([cmd_gate("docs", "print('ok')", {"exit": 0})])
+    stepped["steps"] = [{"n": 1, "title": "one"}, {"n": 2, "title": "two"}]
+    for g, n in zip(stepped["gates"][1:], (1, 2)):
+        g["step"] = n
+    p, rec = run(tmp, "steps", stepped, None, zpath, pkg)
+    check("a stepped plan runs, each result carrying its step",
+          p.returncode == 0 and rec and [g.get("step") for g in rec["gates"]] == [None, 1, 2], p.stdout + p.stderr)
+    md = open(os.path.join(tmp, "steps", "out", "EVIDENCE.md"), encoding="utf-8").read() if rec else ""
+    check("EVIDENCE.md has the Step column", "| Step | Gate | Verdict | Bound | Reason |" in md and "| 2 | docs |" in md)
+    bad = json.loads(json.dumps(stepped))
+    bad["gates"][2]["step"] = 3
+    p, rec = run(tmp, "steps-bad", bad, None, zpath, pkg)
+    check("a gate naming a step the plan lacks exits 3", p.returncode == 3 and rec is None, p.stdout + p.stderr)
+    bad = base_plan([cmd_gate("docs", "print('ok')", {"exit": 0})])
+    bad["gates"][2]["step"] = 1
+    p, rec = run(tmp, "steps-none", bad, None, zpath, pkg)
+    check("a step in a plan without steps exits 3", p.returncode == 3 and rec is None, p.stdout + p.stderr)
 
     if not FAILS:
         shutil.rmtree(tmp, ignore_errors=True)

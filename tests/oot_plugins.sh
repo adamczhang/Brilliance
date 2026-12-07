@@ -85,11 +85,13 @@ dirs="libref libquant"
 # libcdna without gfx908, and the checks below compare the two builds of the same list, not a fixed
 # list.
 # A device library by name; dir_of gives its directory under the source and build trees.
+# Brilliance: libgeneric (Radiance 2.5's hardware-neutral kernel library, built for every GPU target)
+# is one too; without it the tree's home held libgeneric and the out-of-tree home did not.
 dir_of() {
   echo "$1"
 }
 devlibs=""
-for d in libr4d libr3d libhalo libcdna; do
+for d in libr4d libgeneric libr3d libhalo libcdna; do
   [ -f "$S/$(dir_of $d)/CMakeLists.txt" ] && [ -f "$B/radiance_home/kernels/$d.$SO" ] && devlibs="$devlibs $d"
 done
 devdirs=""

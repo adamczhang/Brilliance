@@ -83,6 +83,9 @@ set(R4D_UNITS
   # Seven queries per KV head at head_dim 128: Nanbeige4.3-33B (56 over 8). Seven divides neither
   # 384 nor 64, so the unit runs 21 warps and caps a decode workgroup at 63 rows; see its header.
   "r4d_attn_paged_h128_gqa7|"
+  # Brilliance: twelve queries per KV head at head_dim 128: Mistral Medium 3.5 (96 over 8, 24 over 2 at
+  # four ranks). The gqa8 body with the ratio set; 32 query positions a prefill block, 5 a decode.
+  "r4d_attn_paged_h128_gqa12|"
   "r4d_attn_vit_h72_bf16|"
   # An encoder's dense attention (bidirectional, GQA in the workgroup, a two-sided window) and
   # the small ops around it: act_mul, seg_mean, qk_norm_rope with a v norm, the f32 widening.
@@ -149,6 +152,9 @@ set(R4D_UNITS
   # own so that W4's even kernels above stay as they were; picked by r4d_ar_wide_host.hip's coded
   # launcher only for a weighted instance (r4d_ar4_weights.h).
   "r4d_ar_wide_tw|"
+  # Brilliance (speed-041): the four-rank host one-shot without the resend's acknowledgement
+  # (BRILLIANCE_AR4_LEAN), a unit of its own so that W1's and W2's kernels stay as they were.
+  "r4d_ar_wide_lean|"
   "r4d_gemm_bf16_nt_m16|"
   "r4d_gemm_bf16_nt_m64|"
   # The same GEMM over bf16x12 weights (a bf16 weight in 12.25 bits a value, losslessly), all three
@@ -257,6 +263,20 @@ foreach(u ${R4D_UNITS})
   list(APPEND R4D_SRC "${src}")
 endforeach()
 
+# Brilliance (speed2-041): the decode band's multi-row GGML forms compiled with VOPD, the wave32 dual
+# issue of two independent VALU instructions, which rad_hip_repeatable (cmake/RadAddPlugin.cmake)
+# turns off on LLVM 24 for REPEATABLE BUILDS: its pairing pass is not deterministic, so two compiles
+# may pair differently (different .text and speed, the same arithmetic). This unit trades that for
+# speed: without it it holds no v_dual_ instruction, with it about 250,000, and its 4-row forms
+# (EAGLE's verify) are VALU-bound. The same instructions on the same operands, so the same bytes
+# (r4d_selftest --mrcheck compares every form with the stock kernel, a unit built without it). The
+# later -mllvm wins. -DR4D_MR_VOPD=OFF builds the unit as before.
+option(R4D_MR_VOPD "libr4d: VOPD dual issue for the multi-row GGML forms" ON)
+if(R4D_MR_VOPD)
+  set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/r4d_ds41_ggml_mr.hip" APPEND PROPERTY COMPILE_OPTIONS
+               -mllvm -amdgpu-enable-vopd=1)
+endif()
+
 # The host sources are declaration only: the row table, weight layouts and relayouts, operand
 # descriptions and fusion claims. They are pure host C++ that includes neither r4d.h nor
 # hip_runtime.h, so these tables compile and can be inspected without ROCm.
@@ -297,7 +317,7 @@ target_link_libraries(r4d_selftest PRIVATE radiance::abi ${CMAKE_DL_LIBS} ${RAD_
 target_include_directories(r4d_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 set_target_properties(r4d_selftest PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 # Installed beside the tools, so the image can run the rows' own card checks without a build tree:
-#   r4d_selftest /opt/radiance/share/radiance/kernels/libr4d.so [--case <row>]
+#   r4d_selftest /opt/radiance/share/radiance/kernels/libr4d.so [--catalogue | --case <row>]
 # The collective cases need every card of the box in the container.
 install(TARGETS r4d_selftest RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 

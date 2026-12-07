@@ -71,8 +71,8 @@
 #   max-num-batched-tokens: 2048  prefill steps of up to 2,048 tokens.
 #   prefix-cache-mib: (unset)     the prefix cache's host tier is not carried between processes yet,
 #                                 so process-per-card refuses it; the prefix cache on the cards stays.
-#   num-speculative-tokens: 0     the bundled DSpark drafter is off (process-per-card serves no
-#                                 drafter yet).
+#   num-speculative-tokens: 0     the bundled DSpark drafter is off in this profile (process-per-card
+#                                 carries a drafter since 0.4.1; this profile was measured without).
 #   deterministic: true           placement is fixed at load (process-per-card requires it).
 #   prefill-stage: on             runs the prefill stager on this fixed placement: two layers' share
 #                                 of the pinned experts (643 MiB a card, out of the experts' VRAM:

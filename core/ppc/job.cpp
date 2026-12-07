@@ -164,8 +164,7 @@ JobAdmitOut admit_job(const JobAdmitIn& in) {
     if (in.avail >= 0) bound((in.avail - in.floor - beside) / n);
     o.max_pool = most;
     const std::string fits = most > 0
-        ? "a pool of at most " + gib_text(most) + " a rank (host-pool-mib " +
-              std::to_string(most / kMiB) + ") fits"
+        ? "a pinned pool of at most " + gib_text(most) + " a rank fits"
         : std::string("no pool fits beside what the ranks need");
 
     for (int i = 0; i < n; ++i) {

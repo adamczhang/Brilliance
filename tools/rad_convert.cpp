@@ -69,6 +69,65 @@ namespace {
 
 bool file_exists(const std::string& p) { std::ifstream f(p); return (bool)f; }
 
+/* Brilliance: the directory part of a path, with its separator ("" for a bare name). Windows
+ * takes either separator. */
+std::string path_dir(const std::string& p) {
+#if defined(_WIN32)
+    const size_t s = p.find_last_of("/\\");
+#else
+    const size_t s = p.find_last_of('/');
+#endif
+    return s == std::string::npos ? std::string() : p.substr(0, s + 1);
+}
+
+/* Brilliance (2026-12-06): --tokenizer's special ids. The ids come from the tokenizer_config.json
+ * beside the tokenizer.json; without it (or a path the reader cut wrongly) every special id was
+ * written as -1 with only an INFO line, and the container served with no BOS and no EOS. Refused,
+ * unless `allow`, when there is no tokenizer_config.json beside it or the eos_token it names does
+ * not resolve; any other named special token that does not resolve is a warning. */
+int check_tokenizer_ids(const std::string& tokjson, const VocabBuild& vb, bool allow) {
+    const std::string cfg = path_dir(tokjson) + "tokenizer_config.json";
+    Json c;
+    bool have = false;
+    if (std::ifstream f(cfg); f) {
+        try { f >> c; have = c.is_object(); } catch (const std::exception&) { have = false; }
+    }
+    char ids[96];
+    std::snprintf(ids, sizeof ids, "bos %d, eos %d, pad %d, unk %d", (int)vb.bos, (int)vb.eos,
+                  (int)vb.pad, (int)vb.unk);
+    bool refuse = false;
+    if (!have) {
+        RAD_WARN("tokenizer: no readable %s beside --tokenizer %s, so the special ids come from "
+                 "tokenizer.json alone (%s)", cfg.c_str(), tokjson.c_str(), ids);
+        refuse = true;
+    } else {
+        std::string unresolved;
+        for (const auto& [key, id] : { std::pair<const char*, int32_t>{ "bos_token", vb.bos },
+                                       { "eos_token", vb.eos }, { "pad_token", vb.pad },
+                                       { "unk_token", vb.unk } }) {
+            const Json* v = c.contains(key) ? &c[key] : nullptr;
+            if (v && v->is_object() && v->contains("content")) v = &(*v)["content"];
+            if (!v || !v->is_string() || id >= 0) continue;
+            unresolved += std::string(unresolved.empty() ? "" : ", ") + key + " '" +
+                          v->get<std::string>() + "'";
+            if (!std::strcmp(key, "eos_token")) refuse = true;
+        }
+        if (!unresolved.empty())
+            RAD_WARN("tokenizer: %s names %s, not in %s's vocabulary; written as -1 (%s)",
+                     cfg.c_str(), unresolved.c_str(), tokjson.c_str(), ids);
+    }
+    if (!refuse) return 0;
+    if (allow) {
+        RAD_WARN("tokenizer: --allow-unset-special-ids: writing the special ids as they are (%s)",
+                 ids);
+        return 0;
+    }
+    RAD_ERR("tokenizer: refusing to write unresolved special ids (%s). Pass a tokenizer.json "
+            "whose tokenizer_config.json sits beside it, or --allow-unset-special-ids to write "
+            "them anyway.", ids);
+    return -1;
+}
+
 /* ---- resumable writes: a journal of finished large weights beside the output ---------------
  * Without it a kill throws away every finished expert, because begin() truncates. The journal
  * names each large weight after its planes are written, so the next run can keep those and
@@ -423,6 +482,10 @@ void usage() {
         "                       Declare checks the recipe against the kernels it resolves\n"
         "      --tokenizer F    tokenizer.json; its declared chain is baked instead of being\n"
         "                       reconstructed from a pre-tokenizer name\n"
+        "                       (with its tokenizer_config.json beside it: refused when that is\n"
+        "                       absent or its eos_token does not resolve)\n"
+        "      --allow-unset-special-ids  write --tokenizer's special ids even when they are\n"
+        "                       unresolved (-1)\n"
         "      --tokenizer2 F   a second tokenizer.json, baked as the container's second vocab:\n"
         "                       a generator that reads its prompt through two tokenizers\n"
         "      --add FILE       one more .safetensors file merged into the checkpoint, its tensor\n"
@@ -592,6 +655,7 @@ int main(int argc, char** argv) {
     int      report_n = 20;
     bool     no_error = false;
     bool     verbose = false, plan_only = false, list_quant = false, skeleton = false;
+    bool     allow_unset_ids = false;   /* --allow-unset-special-ids (Brilliance) */
     int      resume_mode = 0;        /* --resume / --no-resume; 0 = by the journal's presence */
     int64_t  checkpoint_at = -1;     /* --checkpoint-at N: keep the files after N large weights */
     std::string reuse_path, changed_path, vision_base, sources_path, dump_spec, dump_out;
@@ -627,6 +691,7 @@ int main(int argc, char** argv) {
         else if (a == "--kernels")   hierarchy = rad_split_list(next("--kernels"));
         else if (a == "--tokenizer") tokjson = next("--tokenizer");
         else if (a == "--tokenizer2") tokjson2 = next("--tokenizer2");
+        else if (a == "--allow-unset-special-ids") allow_unset_ids = true;
         else if (a == "--add")       add_files.push_back(next("--add"));
         else if (a == "--config")    config_dir = next("--config");
         else if (a == "--imatrix")   imat_path = next("--imatrix");
@@ -1760,6 +1825,7 @@ int main(int argc, char** argv) {
     const bool use_post_processor_ids = uses_qwen3_embedding_tokenizer(meta.m);
     if (!tokjson.empty()) {
         if (parse_tokenizer_json(tokjson.c_str(), vb, use_post_processor_ids) < 0) { w.abort(); return 1; }
+        if (check_tokenizer_ids(tokjson, vb, allow_unset_ids) < 0) { w.abort(); return 1; }
     } else if (ck.is_gguf()) {
         /* GGUF has no declared chain, only the pre-tokeniser name llama.cpp derived by hashing the
          * original tokenizer.json. core/text reconstructs from the name where it can and refuses

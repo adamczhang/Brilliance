@@ -22607,6 +22607,16 @@ static const MrShape kMrShapes[] = {
     { "tp4_shexp_gate_up_r0", 1536, 5120, "q6_K,q8_0", false }, { "tp4_shexp_down_r0", 5120, 768, "q6_K,q8_0", false },
     { "tp4_shexp_gate_up_r1", 1024, 5120, "q6_K,q8_0", false }, { "tp4_shexp_down_r1", 5120, 512, "q6_K,q8_0", false },
     { "tp4_head", 32320, 5120, "q6_K", true },
+    /* Mistral Medium 3.5 (arch/mistral3) at TP4, one rank's shapes: q 24 heads of 128, k/v 2 KV heads,
+     * o and down split by K, gate|up 2 x 7168 rows, the head by vocab rows; each in the types bartowski's
+     * Q4_K_M holds it in (q, v, down q4_K or q6_K by layer; k and o q5_K; gate|up q4_K). */
+    { "m35_tp4_attn_q", 3072, 12288, "q4_K,q6_K", false },
+    { "m35_tp4_attn_qv", 3328, 12288, "q4_K,q6_K", false },   /* q and v fused (arch/mistral3) */
+    { "m35_tp4_attn_kv", 256, 12288, "q4_K,q5_K,q6_K", false },
+    { "m35_tp4_attn_output", 12288, 3072, "q5_K", false },
+    { "m35_tp4_ffn_gate_up", 14336, 12288, "q4_K", false },
+    { "m35_tp4_ffn_down", 12288, 7168, "q4_K,q6_K", false },
+    { "m35_tp4_head", 32768, 12288, "q6_K", true },
 };
 /* --mr-shapes a,b,...: only the shapes named (a prefix match: "tp2_" takes every TP2 shape). */
 static bool mr_shape_on(const MrShape& sh) {
@@ -22624,7 +22634,8 @@ static bool mr_shape_on(const MrShape& sh) {
     return false;
 }
 struct MrTy { const char* name; int qk, bb; };
-static const MrTy kMrTypes[] = { { "q5_K", 256, 176 }, { "q6_K", 256, 210 }, { "q8_0", 32, 34 } };
+static const MrTy kMrTypes[] = { { "q5_K", 256, 176 }, { "q6_K", 256, 210 }, { "q8_0", 32, 34 },
+                                 { "q4_K", 256, 144 } };
 static bool mr_in(const char* list, const char* name) {
     return (std::string(",") + list + ",").find(std::string(",") + name + ",") != std::string::npos;
 }
@@ -22680,7 +22691,10 @@ static void mr_weights(std::vector<uint8_t>& hw, const MrTy& ty, int64_t N, int6
             uint8_t* blk = hw.data() + n * rb + b * ty.bb;
             const uint16_t d = f16(), dm = f16();
             if (!std::strcmp(ty.name, "q6_K")) std::memcpy(blk + 208, &d, 2);
-            else { std::memcpy(blk, &d, 2); if (!std::strcmp(ty.name, "q5_K")) std::memcpy(blk + 2, &dm, 2); }
+            else {
+                std::memcpy(blk, &d, 2);
+                if (!std::strcmp(ty.name, "q5_K") || !std::strcmp(ty.name, "q4_K")) std::memcpy(blk + 2, &dm, 2);
+            }
         }
 }
 /* 48 activation rows: values in [-4, 4], zeros of both signs and bf16 subnormals sprinkled; row 5 holds an
@@ -22732,6 +22746,166 @@ static bool mr_setup(MrLaunch& L, const Plugin& pl, const MrShape& sh, const MrT
  * form and the first differing output. Also, as information (MRINFO): whether the stock path gives row m of an
  * M-row call the bytes it gives the row alone, for every m < M <= 48 (whether a speculative verify pass's rows can
  * ever differ from plain decode's). */
+/* --perfbw [MiB] [iters] (Brilliance): the card's measured memory ceiling, which the GEMM rows' GB/s are
+ * read against. Read: libr4d's `prefetch` row (16-byte loads a lane, grid-stride, nothing written) over a
+ * MiB-sized buffer, far past the 64 MB on-die cache, at 64 .. 1024 workgroups; the best is the read ceiling.
+ * Copy: hipMemcpyAsync device to device over half the buffer, counted as read + write bytes. One GPU process,
+ * one card (whatever HIP_VISIBLE_DEVICES shows first). BWPERF lines, then BWCEIL with the best of each. */
+static void bw_perf(const Plugin& pl, long long mib, int iters) {
+    if (mib < 256) mib = 256;
+    if (iters < 1) iters = 20;
+    const size_t bytes = (size_t)mib << 20;
+    void* buf = dalloc(bytes);
+    if (!buf) { std::printf("  FAIL --perfbw: no %lld MiB of device memory\n", mib); ++g_fail; return; }
+    st_memset(buf, 0x5a, bytes);
+    st_stream_sync(nullptr);
+    const RadKernelInfo* row = find(pl, "prefetch");
+    if (!row) { std::printf("  FAIL --perfbw: the prefetch row is absent\n"); ++g_fail; return; }
+    double best_read = 0.0, best_copy = 0.0;
+    std::printf("memory ceiling: a %lld MiB buffer, %d launches a point (the first %d untimed)\n", mib, iters, iters);
+    for (long long nb : { 64, 128, 256, 512, 1024 }) {
+        std::vector<RadTensor> ts = { T(buf, RAD_U8, { (int64_t)bytes }) };
+        std::vector<RadParam> ps = { PI("bytes", (int64_t)bytes), PI("blocks", nb) };
+        RadArgs a{};
+        a.t = ts.data(); a.n_t = 1; a.p = ps.data(); a.n_p = (int)ps.size(); a.world_size = 1;
+        const double us = st_time_us([&](int) { (void)row->launch(&a, nullptr); }, iters, nullptr);
+        const double gbs = (double)bytes / (us * 1e3);
+        best_read = std::max(best_read, gbs);
+        std::printf("BWPERF read prefetch blocks=%lld %.1f us %.1f GB/s\n", nb, us, gbs);
+    }
+    {
+        const size_t half = bytes / 2;
+        const double us = st_time_us([&](int) {
+            hip_ck(hipMemcpyAsync((char*)buf + half, buf, half, hipMemcpyDeviceToDevice, nullptr), "hipMemcpyAsync", __LINE__);
+        }, iters, nullptr);
+        best_copy = 2.0 * (double)half / (us * 1e3);
+        std::printf("BWPERF copy hipMemcpyAsync D2D %zu MiB %.1f us %.1f GB/s (read + write)\n", half >> 20, us, best_copy);
+    }
+    std::printf("BWCEIL read %.1f GB/s copy %.1f GB/s\n", best_read, best_copy);
+}
+
+/* --q4check (Brilliance): libr4d's native q4_K rows against its q5_K rows on the same blocks widened (qh zero),
+ * byte for byte: Mistral Medium 3.5's TP4 q4_K shapes, the decode band (stock, and pinned multi-row forms) at
+ * M = 1 .. 16, the tiled and WMMA rows at M = 17, 48, 64, 512, and embed_lookup_ggml. The two types decode the
+ * same values in the same order, so any difference is a bug in the q4_K path. One GPU process; FAIL lines name
+ * the row, M and the first differing output. */
+static void ds_q4_check(const Plugin& pl) {
+    struct Sh { const char* name; int64_t N, K; };
+    static const Sh shapes[] = { { "attn_q", 3072, 12288 }, { "attn_kv", 256, 12288 },
+                                 { "ffn_gate_up", 14336, 12288 }, { "ffn_down", 12288, 7168 } };
+    const MrTy q4 = { "q4_K", 256, 144 }, q5 = { "q5_K", 256, 176 };
+    const MrHooks h = mr_hooks(pl);
+    const MrPin pins[] = { { 0, 0, 0, 0, 0 }, { 1, 1, 0, 0, 0 }, { 2, 2, 0, 0, 0 }, { 4, 2, 0, 0, 0 }, { -1, 0, 0, 0, 0 } };
+    long long cmp = 0, bad = 0;
+    auto widen = [](const std::vector<uint8_t>& a, int64_t nblk) {
+        std::vector<uint8_t> b((size_t)(nblk * 176));
+        for (int64_t i = 0; i < nblk; ++i) {
+            const uint8_t* s = a.data() + i * 144;
+            uint8_t* d = b.data() + i * 176;
+            std::memcpy(d, s, 16);          /* d, dmin, scales */
+            std::memset(d + 16, 0, 32);     /* qh */
+            std::memcpy(d + 48, s + 16, 128);
+        }
+        return b;
+    };
+    auto first_diff = [](const std::vector<uint8_t>& x, const std::vector<uint8_t>& y) {
+        for (size_t i = 0; i < x.size(); ++i) if (x[i] != y[i]) return (long long)i;
+        return -1LL;
+    };
+    std::printf("q4_K native rows vs q5_K rows on the widened blocks, byte for byte\n");
+    for (const Sh& sh : shapes) {
+        dfree_all();
+        std::vector<uint8_t> w4;
+        mr_weights(w4, q4, sh.N, sh.K, 0xA5A5ull ^ (uint64_t)(sh.N * 131 + sh.K));
+        const std::vector<uint8_t> w5 = widen(w4, sh.N * (sh.K / 256));
+        const int64_t MX = 512;
+        std::vector<uint16_t> hx((size_t)(MX * sh.K));
+        StXorShift64 rnd(0x5150ull ^ (uint64_t)sh.K);
+        for (auto& v : hx) v = h_to_bf16((float)((int)(rnd() % 20001) - 10000) / 2500.0f);
+        void* d4 = dput(w4), *d5 = dput(w5), *dx = dput(hx);
+        const size_t ymax = (size_t)std::max<int64_t>(MX * sh.N, 64 * sh.K) * 2;   /* the GEMMs and the 64-row embedding */
+        void* y4 = dalloc(ymax), *y5 = dalloc(ymax);
+        if (!d4 || !d5 || !dx || !y4 || !y5) { std::printf("  FAIL %s: alloc\n", sh.name); ++g_fail; continue; }
+        auto run = [&](const char* rn, const MrTy& ty, void* w, void* y, int64_t M) {
+            MrLaunch L;
+            L.row = find(pl, rn);
+            if (!L.row) return -1;
+            L.ts = { T(nullptr, RAD_BF16, { M, sh.K }), T(nullptr, RAD_U8, { sh.N, sh.K / 256 * ty.bb }),
+                     T(nullptr, RAD_BF16, { M, sh.N }) };
+            L.ps = { PI("M", M), PI("N", sh.N), PI("K", sh.K), PS("type", ty.name), PS("dtype", "bf16") };
+            std::memset(&L.a, 0, sizeof(L.a));
+            L.a.t = L.ts.data(); L.a.n_t = (int)L.ts.size(); L.a.p = L.ps.data(); L.a.n_p = (int)L.ps.size();
+            L.a.world_size = 1;
+            return L.run(dx, w, y);
+        };
+        auto compare = [&](const char* rn, int64_t M, const char* what) {
+            const size_t yb = (size_t)(M * sh.N) * 2;
+            st_memset(y4, 0xff, yb);
+            st_memset(y5, 0x00, yb);
+            const int r4 = run(rn, q4, d4, y4, M), r5 = run(rn, q5, d5, y5, M);
+            st_stream_sync(nullptr);
+            if (r4 != RAD_OK || r5 != RAD_OK) {
+                std::printf("  FAIL %s %s M=%lld %s: launch rc q4 %d q5 %d\n", sh.name, rn, (long long)M, what, r4, r5);
+                ++g_fail; ++bad; return;
+            }
+            std::vector<uint8_t> a(yb), b(yb);
+            st_memcpy(a.data(), y4, yb, hipMemcpyDeviceToHost);
+            st_memcpy(b.data(), y5, yb, hipMemcpyDeviceToHost);
+            ++cmp;
+            const long long at = first_diff(a, b);
+            if (at >= 0) {
+                std::printf("  FAIL %s %s M=%lld %s: first difference at byte %lld\n", sh.name, rn, (long long)M, what, at);
+                ++g_fail; ++bad;
+            }
+        };
+        for (int64_t M = 1; M <= 16; ++M)
+            for (const MrPin& p : pins) {
+                if (p.h && !h.pin) continue;
+                if (h.pin) mr_apply(h, p);
+                compare("gemm_nt_ggml_qk256_gemv", M, mr_pin_name(p).c_str());
+            }
+        if (h.pin) h.pin(0, 0, 0, 0);
+        for (int64_t M : { 1, 17, 48, 64, 512 }) compare("gemm_nt_ggml_qk256_tiled", M, "tiled");
+        /* the embedding: rows by token id */
+        {
+            const int64_t M = 64;
+            std::vector<int32_t> tok((size_t)M);
+            for (auto& t : tok) t = (int32_t)(rnd() % (uint64_t)sh.N);
+            void* dt = dput(tok);
+            auto emb = [&](const MrTy& ty, void* w, void* y) {
+                MrLaunch L;
+                L.row = find(pl, "embed_lookup_ggml_qk256");
+                if (!L.row) return -1;
+                L.ts = { T(nullptr, RAD_I32, { M }), T(nullptr, RAD_U8, { sh.N, sh.K / 256 * ty.bb }),
+                         T(nullptr, RAD_BF16, { M, sh.K }) };
+                L.ps = { PI("M", M), PI("n_embd", sh.K), PI("n_vocab", sh.N), PS("type", ty.name), PS("dtype", "bf16"),
+                         PI("vocab_offset", 0) };
+                std::memset(&L.a, 0, sizeof(L.a));
+                L.a.t = L.ts.data(); L.a.n_t = (int)L.ts.size(); L.a.p = L.ps.data(); L.a.n_p = (int)L.ps.size();
+                L.a.world_size = 1;
+                return L.run(dt, w, y);
+            };
+            const size_t yb = (size_t)(M * sh.K) * 2;
+            st_memset(y4, 0xff, yb);
+            st_memset(y5, 0x00, yb);
+            const int r4 = emb(q4, d4, y4), r5 = emb(q5, d5, y5);
+            st_stream_sync(nullptr);
+            std::vector<uint8_t> a(yb), b(yb);
+            st_memcpy(a.data(), y4, yb, hipMemcpyDeviceToHost);
+            st_memcpy(b.data(), y5, yb, hipMemcpyDeviceToHost);
+            ++cmp;
+            if (r4 != RAD_OK || r5 != RAD_OK || first_diff(a, b) >= 0) {
+                std::printf("  FAIL %s embed_lookup_ggml_qk256: rc q4 %d q5 %d, first difference %lld\n", sh.name, r4, r5,
+                            first_diff(a, b));
+                ++g_fail; ++bad;
+            }
+        }
+        std::printf("  %s %lldx%lld: done\n", sh.name, (long long)sh.N, (long long)sh.K);
+    }
+    dfree_all();
+    std::printf("Q4CHECK %lld comparisons, %lld differ\n", cmp, bad);
+}
+
 static void ds_mr_check(const Plugin& pl, const char* tlist) {
     const MrHooks h = mr_hooks(pl);
     if (!h.pin) { std::printf("--mrcheck: r4d_gg_mr_pin absent (a plugin without the multi-row form)\n"); return; }
@@ -45746,20 +45920,24 @@ static std::vector<std::string> child_cards() {
 }
 
 /* Every row runs in a child of its own (the file's header says why). Rows are independent, so
- * they first run `jobs` at a time on each card: a child sees every card, its own first (the
- * device order rotated to start at it, so a one-card row lands there and a several-card row still
- * finds its peers), and writes into a buffer of its own that is printed whole when it exits, in
- * row order. A row that passes or skips there is done. A row that fails or crashes is run again,
- * after the parallel pass, the way a lone run does: one child at a time, printing straight to
- * stdout. Only that second run counts, so a row that lost a race for VRAM or a queue to its
- * neighbours reports what it reports alone. `jobs` 0 is the lone run for every row. */
+ * they first run `jobs` at a time on each card, and each child writes into a buffer of its own
+ * that is printed whole when it exits, in row order. A row that passes there is done. A row that
+ * fails or crashes is run again, after the parallel pass, the way a lone run does: one child at a
+ * time, printing straight to stdout. Only that second run counts, so a row that lost a race for
+ * VRAM or a queue to its neighbours reports what it reports alone. `jobs` 0 is the lone run for
+ * every row.
+ *
+ * Brilliance (2026-12-06): in the parallel pass a child sees its own card only, so `jobs` is the
+ * number of GPU processes on each card and a several-card row cannot reach a card another child
+ * holds. Upstream gave each child every card, its own first, and six children a card; on the test machine that
+ * ran about six processes a card, one of them page-faulted a GPU and Windows' scheduler
+ * bugchecked. A row that skips there (a several-card row finds one card) runs again in the lone
+ * pass with every card, like a failure; with one card the views are the same and a skip stands. */
 static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, int jobs) {
     const std::vector<std::string> cards = child_cards();
-    /* Each card's device list for its children: every card, that one first. */
-    std::vector<std::string> lists(cards.size());
-    for (size_t c = 0; c < cards.size(); ++c)
-        for (size_t k = 0; k < cards.size(); ++k)
-            lists[c] += (k ? "," : "") + cards[(c + k) % cards.size()];
+    /* Each card's device list for its children: that card alone (Brilliance; see above). */
+    const std::vector<std::string>& lists = cards;
+    const bool skip_again = cards.size() > 1;
     using clk = std::chrono::steady_clock;
     const auto t_all = clk::now();
 
@@ -45775,8 +45953,8 @@ static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, 
     std::vector<int> again;
     if (jobs > 0 && !cards.empty()) {
         const int slots = jobs * (int)cards.size();
-        std::printf("\ndevice smoke tests (one child process per row, %d at a time on %zu card(s))\n",
-                    slots, cards.size());
+        std::printf("\ndevice smoke tests (one child process per row, %d at a time on %zu card(s), "
+                    "%d a card, each child on its card alone)\n", slots, cards.size(), jobs);
         std::fflush(stdout);
         struct Run { pid_t pid; int k; int fd; clk::time_point t0; };
         std::vector<Run> running;
@@ -45827,7 +46005,8 @@ static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, 
             running.erase(it);
             --card_load[(size_t)card_of[(size_t)r.k]];
             secs[(size_t)r.k] = std::chrono::duration<double>(clk::now() - r.t0).count();
-            if (WIFEXITED(st) && (WEXITSTATUS(st) == CH_OK || WEXITSTATUS(st) == CH_SKIP)) {
+            if (WIFEXITED(st) && (WEXITSTATUS(st) == CH_OK ||
+                                  (WEXITSTATUS(st) == CH_SKIP && !skip_again))) {
                 if (WEXITSTATUS(st) == CH_SKIP) ++g_skip;
                 std::string& o = out[(size_t)r.k];
                 const off_t len = lseek(r.fd, 0, SEEK_END);
@@ -45844,7 +46023,8 @@ static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, 
         flush_ready();
         std::sort(again.begin(), again.end());
         if (!again.empty())
-            std::printf("\n%zu row(s) did not pass beside the others; each again alone\n", again.size());
+            std::printf("\n%zu row(s) did not pass beside the others (or skipped on one card); "
+                        "each again alone with every card\n", again.size());
     } else {
         std::printf("\ndevice smoke tests (one child process per row)\n");
         for (int k = 0; k < n_rows; ++k) again.push_back(k);
@@ -45885,12 +46065,15 @@ static void run_isolated(const Plugin&, const char*, const char*, int) {
 /* ------------------------------------------------------------------ main */
 
 static void usage(void) {
-    std::printf("usage: r4d_selftest <plugin.so> [--case <row>] [--jobs N]\n"
-                "  no --case: the catalogue, the static checks, then one child process per row\n"
-                "  --case:    that row's smoke test alone, in this process -- the reproducer\n"
-                "  --jobs N:  rows run N at a time on each card, each on its card alone, and a row\n"
-                "             that does not pass there runs again alone with every card (default 6;\n"
-                "             0 runs every row alone)\n"
+    std::printf("usage: r4d_selftest <plugin.so> [--catalogue [--jobs N] | --case <row> | <mode>]\n"
+                "  no mode:     runs nothing; prints what --catalogue would run (Brilliance)\n"
+                "  --catalogue: the catalogue, the static checks, then one child process per row\n"
+                "               on the cards (never on the test machine: AGENTS.md)\n"
+                "  --case:      that row's smoke test alone, in this process -- the reproducer\n"
+                "  --jobs N:    with --catalogue, rows run N at a time on each card, each on its card\n"
+                "               alone, and a row that does not pass there runs again alone with every\n"
+                "               card (default 1, one GPU process a card; 0 runs every row alone)\n"
+                "  --which:     name the mode the other arguments select and exit, touching no card\n"
                 "  --perfwpa N K M [iters] [pb1]:  the int5 and int4 x int8 tiled GEMMs (gemm_w5a8i8_tiled,\n"
                 "             gemm_w4a8i8_tiled), warmed, min / median time and a hash of the output.\n"
                 "  --perfiqr N K M B [iters]:  the IQR row over a B-bit V4 trunk form (B + 10: the head-fed\n"
@@ -46066,8 +46249,21 @@ static void st_crash_probe_install();
 static void st_crash_probe_mark(int phase, const char* what);
 #endif
 
+/* Brilliance: --which (2026-12-06). Name the mode these arguments select and stop before the plugin
+ * is loaded, so nothing touches a card. On the test machine, a timing flag that fell through to the default
+ * catalogue started its device smoke tests (many children a card) and Windows' GPU scheduler
+ * bugchecked; tests/r4d_selftest_modes.sh checks every timing flag alone with this. */
+static bool g_which = false;
+static int which_mode(const char* label) {
+    std::printf("r4d_selftest: mode %s\n", label);
+    std::fflush(stdout);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     bool mrc = false, mrp = false; const char* mr_m = nullptr; int mr_it = 0; const char* mr_t = nullptr;   /* --mrcheck / --perfmr */
+    bool q4c = false;          /* --q4check (Brilliance) */
+    bool bw_on = false; long long bw_mib = 2048; int bw_it = 20;   /* --perfbw (Brilliance) */
     /* Before the runtime starts: eight ranks on one card need a hardware queue each. */
     if (st_one_card() && !std::getenv("GPU_MAX_HW_QUEUES")) setenv("GPU_MAX_HW_QUEUES", "16", 0);
     /* tp4-link-weight: the engine's four-rank two-shot weights its shards from a start-time link
@@ -46142,9 +46338,11 @@ int main(int argc, char** argv) {
     int mf_it = 200;
     long long kda_m = 0, proj_m = 0;
     int kda_it = 50, proj_it = 100;
-    /* Six children a card: at eight, the cards' 16 SDMA queues run out (the driver logs "No more
-     * SDMA queue to allocate") and a run is barely shorter. */
-    int jobs = 6;
+    /* Brilliance: one child a card (one GPU process a card, the test machine's rule). Upstream ran
+     * six (at eight the cards' 16 SDMA queues run out); six a card preceded the 2026-12-06
+     * bugcheck. --jobs still sets it. */
+    int jobs = 1;
+    bool catalogue = false;    /* --catalogue (Brilliance): the default catalogue only on request */
     const char* x12_file = nullptr;
     long long x12_woff = 0, x12_n = 0, x12_k = 0, x12_m = 0;
     int x12_it = 100;
@@ -46257,6 +46455,12 @@ int main(int argc, char** argv) {
             auto digits = [](const char* t) { return *t && std::strspn(t, "0123456789") == std::strlen(t); };
             if (i + 1 < argc && digits(argv[i + 1])) mla_it = (int)std::strtol(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d && !digits(argv[i + 1])) mla_fill = argv[++i];
+        } else if (!std::strcmp(argv[i], "--q4check")) {
+            q4c = true;
+        } else if (!std::strcmp(argv[i], "--perfbw")) {
+            bw_on = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') bw_mib = std::strtoll(argv[++i], nullptr, 0);
+            opt_int(i, bw_it);
         } else if (!std::strcmp(argv[i], "--mrcheck")) {
             mrc = true; opt_str(i, mr_t);
         } else if (!std::strcmp(argv[i], "--mr-shapes")) {
@@ -46432,6 +46636,10 @@ int main(int argc, char** argv) {
             if (i + 1 < argc && *argv[i + 1] &&
                 std::strspn(argv[i + 1], "0123456789") == std::strlen(argv[i + 1]))
                 x12_it = (int)std::strtol(argv[++i], nullptr, 0);
+        } else if (!std::strcmp(argv[i], "--which")) {
+            g_which = true;
+        } else if (!std::strcmp(argv[i], "--catalogue")) {
+            catalogue = true;
         } else if (!std::strcmp(argv[i], "--jobs")) {
             if (i + 1 >= argc) { usage(); return 2; }
             jobs = std::atoi(argv[++i]);
@@ -46467,21 +46675,25 @@ int main(int argc, char** argv) {
     /* Timing modes run alone, without the catalogue. */
 #ifdef RAD_HAVE_HIP
 #define RUN_PERF_MODE(cond, label, body, ret) \
-    if (cond) { if (!load(&pl, path)) return 1; body; return (ret); }
+    if (cond) { if (g_which) return which_mode(label); if (!load(&pl, path)) return 1; body; return (ret); }
 #else
 #define RUN_PERF_MODE(cond, label, body, ret) \
-    if (cond) { if (!load(&pl, path)) return 1; skip((label), "built without HIP"); return (ret); }
+    if (cond) { if (g_which) return which_mode(label); if (!load(&pl, path)) return 1; skip((label), "built without HIP"); return (ret); }
 #endif
     RUN_PERF_MODE(ea_t > 0 && ea_ctx > 0, "ERNIE attention timing",
                   ernie_attn_perf(pl, ea_t, ea_ctx, ea_it), 0);
     RUN_PERF_MODE(us_t > 0 && us_ctx > 0, "sparse attention timing",
                   usel_perf(pl, us_t, us_ctx, us_it), 0);
+    RUN_PERF_MODE(q4c, "q4_K rows against q5_K on widened blocks", { ds_q4_check(pl); dfree_all(); },
+                  g_fail ? 1 : 0);
+    RUN_PERF_MODE(bw_on, "memory ceiling", { bw_perf(pl, bw_mib, bw_it); dfree_all(); }, g_fail ? 1 : 0);
     RUN_PERF_MODE(mrc || mrp, "multi-row decode form",
                   { if (mrc) ds_mr_check(pl, mr_t); if (mrp) ds_mr_perf(pl, mr_m, mr_it, mr_t); dfree_all(); },
                   g_fail ? 1 : 0);
     RUN_PERF_MODE(pg_q > 0 && pg_ctx > 0, "paged attention timing",
                   paged_perf(pl, pg_q, pg_ctx, pg_it), 0);
     if (x12_file) {
+        if (g_which) return which_mode("x12 GEMM check and timing");
         if (!load(&pl, path)) return 1;
 #ifdef RAD_HAVE_HIP
         if (x12_tune_mode) x12_tune(pl, x12_file, x12_woff, x12_n, x12_k, x12_it);
@@ -46494,6 +46706,7 @@ int main(int argc, char** argv) {
         return g_fail;
     }
     if (kvs_it > 0) {
+        if (g_which) return which_mode("attn_kv_sink timing");
         if (!load(&pl, path)) return 1;
 #ifdef RAD_HAVE_HIP
         kv_sink_perf(pl, kvs_it);
@@ -46522,7 +46735,11 @@ int main(int argc, char** argv) {
         moe_perf(pl, moe_m, moe_it, moe_e, moe_k, moe_pool, perf_w6nl);
         dfree_all();
         if (!perf_w6nl) moe_iqr_perf(pl, moe_m, moe_it, moe_e, moe_k);
+    }, 0);
+    /* Brilliance: four-rank all-reduce timing, out of the routed-expert mode's body (where a merge
+     * had left it, so --perfar4 alone ran the catalogue). */
     if (ar4_n >= 0) {
+        if (g_which) return which_mode("four-rank all-reduce timing");
         if (!load(&pl, path)) return 1;
 #ifdef RAD_HAVE_HIP
         {
@@ -46543,7 +46760,6 @@ int main(int argc, char** argv) {
 #endif
         return 0;
     }
-    }, 0);
     RUN_PERF_MODE(m16_m, "bf16 expert GEMM timing",
                   { moe16_perf(pl, m16_m, m16_it, m16_e, m16_k, m16_d); dfree_all(); }, 0);
     RUN_PERF_MODE(ar8_n >= 0, "eight-rank all-reduce timing", {
@@ -46565,6 +46781,7 @@ int main(int argc, char** argv) {
     RUN_PERF_MODE(bench_m, "paged attention bench",
                   { mla_paged_bench(pl, bench_m, bench_hists, bench_heads, bench_it); dense_prefill_bench(pl, bench_it); dfree_all(); }, 0);
     if (idx_ctx) {
+        if (g_which) return which_mode("hy4 indexer timing");
         if (!load(&pl, path)) return 1;
 #ifdef RAD_HAVE_HIP
         idx_perf(pl, idx_ctx, idx_m, dsa_it);
@@ -46595,6 +46812,19 @@ int main(int argc, char** argv) {
 
     /* The child: one row, no catalogue or static checks, and an exit code for the parent, since
      * a faulting row may print nothing. */
+    if (g_which) return which_mode(g_case ? "one device smoke case (--case)" : catalogue ? "catalogue" : "none");
+    /* Brilliance (2026-12-06): no named mode runs nothing. The catalogue's device smoke tests
+     * start many GPU processes; a timing flag that fell through to them bugchecked the test machine, so they
+     * run only when asked for by name. */
+    if (!g_case && !catalogue) {
+        std::printf("r4d_selftest: no mode named, so nothing runs.\n"
+                    "  --catalogue would run: the static checks on %s, then the device smoke tests,\n"
+                    "  one child process per row, %d at a time on each card (each child on its card\n"
+                    "  alone), and the rows that do not pass there again one at a time with every card.\n"
+                    "  Never run it on the test machine (AGENTS.md). Timing modes and --case: see --help.\n",
+                    path, jobs);
+        return 2;
+    }
     if (g_case) {
 #if defined(_WIN32)
         st_crash_probe_install();

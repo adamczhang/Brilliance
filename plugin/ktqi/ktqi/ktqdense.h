@@ -1,0 +1,13 @@
+/* ktqdense.h -- the includes of ktqdense_device.hip.h, the device helpers of the token-embedding gathers
+ * (embed_ktqi.hip): the RAD ABI types and the KTQ decode constants. The name is historical; the header declares
+ * nothing else. */
+#ifndef KTQDENSE_H
+#define KTQDENSE_H
+
+#include "rad_abi.h"
+#include "ktq_decode.h"
+
+#include <stdint.h>
+#include <string.h>
+
+#endif  /* KTQDENSE_H */

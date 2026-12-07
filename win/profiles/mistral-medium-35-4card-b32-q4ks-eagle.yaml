@@ -1,0 +1,46 @@
+# Brilliance profile: mistral-medium-35-4card-b32-q4ks-eagle, Mistral Medium 3.5 128B from bartowski's
+# Q4_K_S GGUF with Mistral's EAGLE draft head in the same container, on four Radeon AI PRO R9700s, tensor
+# parallel (TP4). The -b32 variant: sized so the card on PCI bus 32 stays under 30.5 GiB of VRAM.
+#
+#   .\serve.ps1 mistral-medium-35-4card-b32-q4ks-eagle -Bus 3,6,9,32
+#
+# The container: rad-convert of mistralai_Mistral-Medium-3.5-128B-Q4_K_S-00001-of-00002.gguf (both shards),
+# host only, with Mistral's tokenizer.json and the GGUF's chat template (Q4_K / Q5_K / Q6_K per tensor as
+# the GGUF holds them; [q | v] fused in the 44 layers whose q and v share a block type, q, k and v apart in
+# the 44 where q is q6_K over a q5_K v), then the EAGLE head appended in place:
+#
+#   rad-drafter mistral-medium-3.5-q4ks-eagle.rad Mistral-Medium-3.5-128B-EAGLE --into
+#
+# One file serves the model and its drafter, so there is no draft-model. Each step drafts 3 tokens (the
+# best of 3 and 4 measured on the Q4_K_M container) and the trunk verifies them in one pass; greedy
+# output is the same as without the drafter (num-speculative-tokens: 0 serves it plain).
+#
+# Memory a card (measured on the test machine): about 24.8 GiB on every card with the drafter, bus 32
+# included (23.55 GiB with num-speculative-tokens: 0); 5.6 GiB of it the KV cache for two sequences of 32K.
+#
+# Speed (four R9700s at -20% board power, -50 mV, VRAM 2518 MHz), measured before 0.4.1's FMA and VOPD
+# GEMV kernels and not since: about 26.3 tok/s of single-stream decode with 3 drafts against about 21.8
+# plain (2.22 tokens a step); greedy output byte-identical to plain.
+#
+# The model: dad-vibes/Mistral-Medium-3.5-128B-Q4_K_S-EAGLE-rad (71.05 GiB in eight parts; -Fetch fetches,
+# checks and joins them, and serves the joined file). Licence: Mistral AI's Modified MIT (no rights for a
+# company whose monthly revenue exceeds US$20 million; PREVIEW.md, "Model licences").
+#
+# A container you converted yourself from the same GGUF (rad-convert, on the CPU) serves the same way:
+# pass it with -Model <its path>, or point model: at it.
+# brilliance-fetch: dad-vibes/Mistral-Medium-3.5-128B-Q4_K_S-EAGLE-rad 19167ebabad287f4108a33388cd4baec0e5a1f30 mistral-medium-3.5-128b-q4_k_s-eagle.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+scheduler:
+  load-timeout: 900s
+models:
+  mistral-medium-3.5:
+    model: D:/models/hf/dad-vibes/Mistral-Medium-3.5-128B-Q4_K_S-EAGLE-rad/mistral-medium-3.5-128b-q4_k_s-eagle.rad
+    num-speculative-tokens: 3
+    tp: 4
+    placement: all_vram
+    max-num-seqs: 2
+    max-model-len: 32768
+    kv-cache-dtype: bf16
+    max-num-batched-tokens: 2048

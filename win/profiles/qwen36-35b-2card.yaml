@@ -34,5 +34,5 @@ models:
     max-num-seqs: 4
     max-model-len: 32768
     kv-cache-dtype: i8
-    # weight-prefetch off: Windows TP2 A/B on flashnext-2card-fast (prefetch-ab, 2026-11-22): update p50 18.2 -> 13.1 ms, combined decode +37%, greedy output identical; same host-staged collective path.
+    # weight-prefetch off: Windows TP2 A/B on flashnext-2card's wht6 form (prefetch-ab, 2026-11-22): update p50 18.2 -> 13.1 ms, combined decode +37%, greedy output identical; same host-staged collective path.
     weight-prefetch: off

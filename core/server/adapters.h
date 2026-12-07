@@ -527,6 +527,10 @@ public:
      *
      * `declared` is the architecture plugin's reply format (rad_arch_chat_format), or null to
      * derive it from the template. A declaration the parser cannot run is refused at startup. */
+    /* Brilliance: a pooled model's template (an embedding model's or a reranker's) renders its
+     * `messages` input only and serves no tools, so its tool probe stays quiet. Before init(). */
+    void set_tools_unused(bool v) { t_.set_tools_unused(v); }
+
     int init(const Vocab& v, const RadChatFormat* declared = nullptr,
              const std::string& plugin = std::string()) {
         const int st = t_.load_from_vocab(v);

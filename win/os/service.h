@@ -65,6 +65,32 @@ bool        read_value_file(const std::string& path, std::string* value, std::st
  * before it is kept. Nothing happens when there is no `path`. */
 void        rotate_log(const std::string& path);
 
+/* `radiance --service-config NAME SETTING VALUE...` (Brilliance, issue #7): one of the SCM settings
+ * sc.exe cannot make, through ChangeServiceConfig2W, which win\serve.ps1 -Install sets on the
+ * service it has just created (it compiled the same calls into PowerShell through Add-Type before):
+ *
+ *   --failure-actions RESET_SECONDS ACTIONS   the recovery actions: ACTIONS is a comma-separated
+ *                                             list of restart/MS and none/MS (an action and the
+ *                                             delay before it), in failure order. An explicit
+ *                                             none/0 last: the SCM repeats the LAST action for every
+ *                                             later failure, and sc.exe drops an empty one.
+ *   --failure-actions-flag 0|1                FAILURE_ACTIONS_ON_NONCRASH_FAILURES: whether a
+ *                                             non-zero exit nobody asked for is a failure too
+ *   --preshutdown-ms MS                       how long the SCM waits at shutdown (PRESHUTDOWN)
+ */
+struct ConfigArgs {
+    enum class Kind { None, FailureActions, NonCrashFlag, Preshutdown };
+    Kind        kind = Kind::None;
+    std::string name;
+    uint32_t    reset_s = 0;                                   /* --failure-actions */
+    std::vector<std::pair<uint32_t, uint32_t>> actions;        /* SC_ACTION: type (0 none,
+                                                                  1 restart), delay in ms */
+    uint32_t    value = 0;                                     /* the flag, or the ms */
+};
+/* The command line (argv[1] is --service-config). False, with what is wrong in *why, for anything
+ * but one service name and one setting with its values. */
+bool        parse_config(int argc, char** argv, ConfigArgs* a, std::string* why);
+
 /* What the service tells the SCM: SERVICE_STATUS's fields that change. */
 struct Status {
     uint32_t state = 0;

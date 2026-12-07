@@ -9,6 +9,7 @@ Radiance installs **8 binaries** plus the `rad-export` helper script (and builds
 | `rad-info` | Inspect `.rad` container metadata, tensors, vocab, recipes, unreferenced holes, or loaded plugins (`--plugins`) |
 | `rad-convert` | Convert and quantise Hugging Face / GGUF checkpoints (plus vision towers & drafters) into `.rad` containers |
 | `rad-sidecar` | Quantise selected plain weights of an existing `.rad` into a sidecar `.rad` (`weight-sidecar`) |
+| `rad-drafter` | Write a Mistral-format EAGLE draft head as a drafter `.rad` of its own, served beside the model with `draft-model` |
 | `rad-kbench` | Verify kernel correctness against `libref` and benchmark throughput/bandwidth (`--bench`, `--report`) |
 | `rad-tune` | Auto-tune kernel `RadTunable` axes for a model's declared shapes on the local GPU |
 | `rad-schemas` | Print and diff op schemas declared by kernel `.so` plugins |
@@ -85,6 +86,16 @@ Quantises a subset of plain weights from an existing `.rad` into a small sidecar
 
 ```sh
 rad-sidecar model.rad -o sidecar.rad --recipe sidecar.recipe
+```
+
+---
+
+## `rad-drafter`
+
+Writes a Mistral-format EAGLE draft head (`params.json` and `consolidated.safetensors`, FP8 with one scale a tensor) as a drafter container of its own: every entry under `draft.`, the linears as llama.cpp blocks (`--type`, q8_0 by default), the norms f32. The model container is only read, for the target it names. Serve it with `draft-model:` beside the model's `model:`:
+
+```sh
+rad-drafter mistral-medium-3.5-q4km.rad Mistral-Medium-3.5-128B-EAGLE -o medium-eagle-q8_0.rad
 ```
 
 ---

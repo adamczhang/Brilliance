@@ -93,6 +93,15 @@ __device__ __forceinline__ int arw_g_src(int k, int row16, int n16, int sp16) {
 // dtype 0 bf16, 1 fp16, 2 fp32.
 void arw_rs_oneshot(int dtype, int nb, int nt, hipStream_t st, const int4* in4, int4* out4, int n16,
                     const ArwArgs& A);
+// ---- speed-041's (r4d_ar_wide_lean.hip): the one-shot without the resend's acknowledgement, a wrong
+// copy recovered from another receiver's copy of the same push.
+void arw_lean_oneshot(int dtype, int nb, int nt, hipStream_t st, const int4* in4, int4* out4, int n16,
+                      const ArwArgs& A);
+// ...and the junction after it (ar_rmsnorm at four ranks): M rows of n bf16, a block a row, `thr`
+// threads (1024, 512 or 256); `res` optional, `y` may alias `x`.
+void arw_lean_rmsnorm(int M, int thr, hipStream_t st, unsigned short* x, unsigned short* res,
+                      const void* w, bool w_f32, unsigned short* y, int n, int r_ld, int y_ld,
+                      float eps, float wadd, const ArwArgs& A);
 void arw_rs_hc_write(bool gather, bool by_inv, int nb, int nt, hipStream_t st, int4* y4,
                      const unsigned short* inj, unsigned short* h, int n16, int n, int hc,
                      long long irow, long long hrow, const R4dArGather& G, const int* inv,

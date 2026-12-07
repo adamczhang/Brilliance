@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Exercise the known-issue schema and the public evidence links in SUPPORT.md."""
+"""Exercise the known-issue schema and the public evidence links in SUPPORT.md, and --release's
+placeholder rule."""
 from pathlib import Path
 import sys
 import unittest
@@ -81,6 +82,24 @@ class KnownIssuesTest(unittest.TestCase):
         self.assertEqual(report.errors + report.warnings, [])
         docs_check.check_link(ROOT, "win/SUPPORT.md", 3, "../README.md", report)
         self.assertIn("does not resolve to the same document in the package", report.warnings[0])
+
+
+class ReleasePlaceholderTest(unittest.TestCase):
+    """docs_check --release refuses <!-- FILL --> placeholders (release step 2: the docs are final)."""
+
+    def errors(self, text):
+        report = docs_check.Report()
+        docs_check.check_release_placeholders("README.md", enumerate(text.splitlines(), 1), report)
+        return report.errors
+
+    def test_fill_refused(self):
+        errs = self.errors("| a | b |\n| Qwen | about 86 | <!-- FILL: c8 from the speed card --> |\n")
+        self.assertEqual(len(errs), 1)
+        self.assertIn("README.md:2: placeholder left for the release", errs[0])
+        self.assertEqual(len(self.errors("x <!--FILL--> y\n")), 1)
+
+    def test_other_comments_allowed(self):
+        self.assertEqual(self.errors("<!-- pending -->\n<!-- a note -->\nFILLED in\n"), [])
 
 
 if __name__ == "__main__":

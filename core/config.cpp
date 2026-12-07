@@ -1339,15 +1339,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 "cut the suffix chain where its path score (the product of the\n"
                 "follower frequencies along it, SuffixDecoding's D) falls under D\n(default 0.3)",
                 &Config::draft_suffix_min_score, "a number"),
-        opt_custom("--draft-model", "PATH", "NOT IMPLEMENTED -- merge the drafter at convert time",
-                [](const char*, const char*, Config*, ParseCtx*) {
-                    RAD_ERR("--draft-model is not implemented. This engine loads its drafter from the "
-                            "model container, not from a second one: merge it at conversion time with "
-                            "`rad-convert --draft-model DIR` and pass the container to --model. "
-                            "An MTP head that ships inside the target checkpoint needs neither flag.");
-                    return false;
-                },
-                [](const Config&) { return std::string("not implemented (the container's own drafter)"); }),
+        opt_str("--draft-model", "FILE",
+                "a drafter container of its own (rad-drafter writes one): its\n"
+                "entries and `draft.` keys are served beside the model container's,\n"
+                "which stays unchanged. A drafter merged at conversion\n"
+                "(rad-convert --draft-model) needs none. Empty (default): none",
+                &Config::draft_model, "none"),
 
         opt_str("--host", "ADDR", "listen address", &Config::host),
         opt_int("--port", "N", "listen port", &Config::port, 0, 65535),

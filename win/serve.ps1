@@ -19,6 +19,10 @@
     .\serve.ps1 minicpm5-2b-1card -Cpu                  on the CPU: no GPU touched, the host kernels
     .\serve.ps1 minicpm5-2b-1card -Fetch -Bus 3         fetch the profile's model if it is not whole, serve it
     .\serve.ps1 qwen27-preview -Model D:\m\q.rad -Bus 3 serve this file in place of the profile's model:
+    .\serve.ps1 mistral-medium-35-4card-b32-eagle -NoPrompt   a missing drafter: warn, serve without it
+    .\serve.ps1 mistral-medium-35-4card-b32 -Draft off       the model without its drafter (plain decoding)
+    .\serve.ps1 mistral-medium-35-4card-b32 -Draft D:\d.rad  this drafter file in place of the profile's
+    .\serve.ps1 mistral-medium-35-4card-b32-vision -Sidecar D:\s.rad  this picture sidecar in place of the profile's
     .\serve.ps1 qwen27-preview -Bus 3 -Install          register it as a service (elevated)
     .\serve.ps1 qwen27-preview -Install -WhatIf         print what -Install would run; change nothing
     .\serve.ps1 qwen27-preview -Uninstall               stop it (the drain) and remove it (elevated)
@@ -89,6 +93,34 @@
   SHA-256 before it is kept. Then the verified file is served, as -Model would. With no network a
   copy a complete fetch left is served, and said so. -Fetch -WhatIf prints the fetcher's plan and
   transfers nothing. With several models in the profile, -ModelName says which one these replace.
+  A container the Hub holds as <file>.rad.part-NN pieces with a SHA256SUMS (a file over the Hub's
+  50 GB limit) is fetched as its parts, each checked against SHA256SUMS, joined in order into
+  <file>.rad, whose SHA-256 is checked too, and served; the parts are then deleted, or kept with
+  -KeepParts. The brilliance-fetch line names <file>.rad, or nothing when the repo holds one set.
+
+  THE DRAFTER (-NoPrompt): a model whose profile names a separate drafter (draft-model:, a file of its
+  own, such as an EAGLE head rad-drafter wrote) that is not on disk is warned about before radiance
+  starts: what is missing, the entry's notes (the speed it gives, how to make it) and, when the
+  entry says where it comes from,
+      # brilliance-fetch-draft: <owner/repo> <revision> [<file>]
+  (inside the model's entry, indented like its keys), the download with its size. In a console the
+  launcher asks: download it now (the -Fetch fetcher: resumable, checked), or serve without it. With
+  no console to ask (-NoPrompt, a redirected input, -Install, -WhatIf) that model is served without
+  speculation (BRILLIANCE_MODEL_DRAFT=<model>=off for radiance's reader) and the warning says how to
+  fetch it later. -Fetch fetches a declared drafter with the model; a copy a complete fetch left in
+  the store is served when the profile's path has none. A drafter merged into the model's own
+  container needs none of this. radiance itself refuses a missing draft-model: file with one line
+  saying how to get it, and never serves without it unasked. -Draft FILE serves that file as the
+  model's drafter for this start, and -Draft off serves the model without speculation (in a profile
+  of several models, -ModelName says which); the profile is not edited.
+
+  THE SIDECAR (-Sidecar): a profile's weight-sidecar: (a file of its own, such as Mistral Medium 3.5's
+  picture tower that rad-sidecar wrote) is handled the same way, declared inside the model's entry with
+      # brilliance-fetch-sidecar: <owner/repo> <revision> [<file>]
+  -Fetch fetches it with the model, a copy a complete fetch left is served, and a missing one is offered
+  for download in a console. Without it the profile cannot serve pictures, so a start with no console
+  to ask (or a no) stops, naming the repository; -Sidecar FILE serves another copy and -Sidecar off
+  serves the model without it (BRILLIANCE_MODEL_SIDECAR).
 
   DEPRECATED MODELS: a profile name this release removed (0.3.1's inkling2-mini-1card and
   inkling2-mini-dspark-1card, 0.2.2's .psd1 names) is answered with the profile that replaces it.
@@ -168,6 +200,15 @@ param(
   [string]$ModelName = '',
   [switch]$Fetch,
   [string]$ModelDir = '',
+  [switch]$KeepParts,     # -Fetch of a split container: keep the .part-NN files after the join
+  # THE DRAFTER (above): never ask; a missing drafter is warned about and its model served without it.
+  [switch]$NoPrompt,
+  # THE DRAFTER: this file in place of a model's draft-model: for this start, or 'off' to serve it
+  # without its drafter (-ModelName says which model when the profile has several).
+  [string]$Draft = '',
+  # THE SIDECAR: this file in place of a model's weight-sidecar: for this start, or 'off' to serve it
+  # without it (-ModelName says which model when the profile has several).
+  [string]$Sidecar = '',
   # PROCESS PER CARD (above): plan the profile both ways and print the advice; start nothing.
   [switch]$Advise,
   [string]$AdviseDir = ''
@@ -189,8 +230,11 @@ if ($StopTimeoutS -lt 1 -or $StopTimeoutS -gt 86400) { throw '-StopTimeoutS take
 if ($Uninstall -and ($Cpu -or $Model -or $Fetch)) { throw '-Cpu, -Model and -Fetch go with a start or -Install, not -Uninstall' }
 if ($Cpu -and ($Bus -or $Device)) { throw '-Cpu uses no GPU: it takes neither -Bus nor -Device' }
 if ($Model -and $Fetch) { throw '-Model and -Fetch: one at a time (-Fetch serves the file it fetched)' }
-if ($ModelName -and -not ($Model -or $Fetch)) { throw '-ModelName says which model -Model or -Fetch replaces; give one of them' }
+if ($ModelName -and -not ($Model -or $Fetch -or $Draft -or $Sidecar)) { throw '-ModelName says which model -Model, -Fetch, -Draft or -Sidecar replaces; give one of them' }
+if ($Sidecar -and $Uninstall) { throw '-Sidecar goes with a start or -Install, not -Uninstall' }
+if ($Draft -and ($Uninstall -or $Cpu)) { throw '-Draft goes with a start or -Install on cards: -Cpu serves no drafter, and -Uninstall starts nothing' }
 if ($ModelDir -and -not $Fetch) { throw '-ModelDir is where -Fetch stores a model; give -Fetch' }
+if ($KeepParts -and -not $Fetch) { throw '-KeepParts keeps the parts -Fetch joins; give -Fetch' }
 
 # The service's name: the profile's, unless one is given. Letters, digits, '.', '_' and '-' only, so
 # it is the same word in sc.exe, the registry and the file names below.
@@ -346,60 +390,13 @@ function Add-ReplaceFile([string]$path, [string]$text, [string]$shownText, [stri
   Add-Ps "[IO.File]::WriteAllText($(Quote-Ps $path), $shownText)" { param($d) [IO.File]::WriteAllText($d.Path, $d.Text) } @{ Path = $path; Text = $text } $body
 }
 
-# The SCM settings sc.exe cannot make: failure actions with an explicit "none" (sc.exe's own
+# The SCM settings sc.exe cannot make -- failure actions with an explicit "none" (sc.exe's own
 # parser drops an empty action, and the SCM repeats the LAST action for every later failure, so a
 # list ending in restart restarts forever), the flag that counts a non-zero exit as a failure, and
-# the time the SCM waits at shutdown (PRESHUTDOWN) for the drain. ChangeServiceConfig2W, as
-# Brilliance 0.2.2's installer called it.
-function Add-BrlSvcType {
-  if ('BrlSvc' -as [type]) { return }
-  Add-Type -TypeDefinition @'
-using System; using System.ComponentModel; using System.Runtime.InteropServices;
-public static class BrlSvc {
-  [StructLayout(LayoutKind.Sequential)] struct FailureActions {
-    public uint dwResetPeriod; public IntPtr lpRebootMsg; public IntPtr lpCommand; public uint cActions; public IntPtr lpsaActions; }
-  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr OpenSCManagerW(string machine, string db, uint access);
-  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr OpenServiceW(IntPtr scm, string name, uint access);
-  [DllImport("advapi32.dll", SetLastError = true)] static extern bool CloseServiceHandle(IntPtr h);
-  [DllImport("advapi32.dll", SetLastError = true, EntryPoint = "ChangeServiceConfig2W")] static extern bool ChangeFa(IntPtr svc, uint level, ref FailureActions info);
-  [DllImport("advapi32.dll", SetLastError = true, EntryPoint = "ChangeServiceConfig2W")] static extern bool ChangeDword(IntPtr svc, uint level, ref uint info);
-  const uint SC_MANAGER_CONNECT = 0x1, SERVICE_CHANGE_CONFIG = 0x2, SERVICE_START = 0x10;
-  const uint FAILURE_ACTIONS = 2, FAILURE_ACTIONS_FLAG = 4, PRESHUTDOWN_INFO = 7;
-  static void With(string name, Action<IntPtr> f) {
-    IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
-    if (scm == IntPtr.Zero) throw new Win32Exception();
-    try {
-      // SERVICE_START too: a restart action needs it.
-      IntPtr s = OpenServiceW(scm, name, SERVICE_CHANGE_CONFIG | SERVICE_START);
-      if (s == IntPtr.Zero) throw new Win32Exception();
-      try { f(s); } finally { CloseServiceHandle(s); }
-    } finally { CloseServiceHandle(scm); }
-  }
-  // actions: SC_ACTION pairs, type then delay in ms (0 none, 1 restart).
-  public static void SetFailureActions(string name, uint resetSeconds, uint[] actions) {
-    With(name, s => {
-      int n = actions.Length / 2;
-      IntPtr a = Marshal.AllocHGlobal(8 * Math.Max(n, 1));
-      try {
-        for (int i = 0; i < n; ++i) {
-          Marshal.WriteInt32(a, 8 * i, (int)actions[2 * i]);
-          Marshal.WriteInt32(a, 8 * i + 4, (int)actions[2 * i + 1]);
-        }
-        FailureActions fa = new FailureActions();
-        fa.dwResetPeriod = resetSeconds; fa.cActions = (uint)n; fa.lpsaActions = a;
-        if (!ChangeFa(s, FAILURE_ACTIONS, ref fa)) throw new Win32Exception();
-      } finally { Marshal.FreeHGlobal(a); }
-    });
-  }
-  public static void SetFailureActionsOnNonCrashFailures(string name, bool on) {
-    With(name, s => { uint v = on ? 1u : 0u; if (!ChangeDword(s, FAILURE_ACTIONS_FLAG, ref v)) throw new Win32Exception(); });
-  }
-  public static void SetPreshutdownTimeout(string name, uint ms) {
-    With(name, s => { uint v = ms; if (!ChangeDword(s, PRESHUTDOWN_INFO, ref v)) throw new Win32Exception(); });
-  }
-}
-'@
-}
+# the time the SCM waits at shutdown (PRESHUTDOWN) for the drain -- are radiance's own
+# --service-config (win\os\service.h), ChangeServiceConfig2W as Brilliance 0.2.2's installer called
+# it. This script compiled those calls into PowerShell before; antivirus heuristics flag that
+# (issue #7).
 
 # ===================================================================================== -Uninstall
 # STOPPED FIRST, THEN DELETED. sc.exe delete alone only marks a running service for deletion: it
@@ -511,6 +508,26 @@ $removedProfiles['deepseek41'] = "it $old022 Use instead the profile deepseek41-
 foreach ($n in 'deepseek41-tp4', 'deepseek41-tp2x2') { $removedProfiles[$n] = "it $old022 Use instead the profile deepseek41-4card, with dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad (deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad)." }
 $removedProfiles['glm53-flash-tp4'] = "it $old022 GLM-5.3-Flash is served from glm53-flash-iqr-v4.rad (animusnull/glm-5.3-flash-iqr-v4) with the profile glm53-flash-4card."
 $removedProfiles['gemma4-26b-a4b-fp8'] = "it $old022 There is no Gemma 4 26B-A4B profile; the profiled Gemma 4 models are gemma4-31b-1card and gemma4-12b-1card."
+# The profiles removed in 0.4.1, measurement variants and duplicates whose models still load: name =
+# (what replaces it, why it went). SUPPORT.md's "Profiles removed in 0.4.1" table lists the same.
+$removed041See = 'See SUPPORT.md (beside serve.ps1), "Profiles removed in 0.4.1".'
+$removed041 = [ordered]@{
+  'qwen27-8k-plain'               = @('qwen27-preview with -Draft off', 'it was a bring-up baseline, plain decoding at 8K')
+  'qwen4-35b-1card-df2-nodraft'   = @('qwen4-35b-1card-df2 with -Draft off', 'it was a comparison copy with the drafter off')
+  'qwen4-35b-1card-df2-ngram-ram' = @('qwen4-35b-1card-df2; for a pinned n-gram table, set ngram-placement: ram in a copy', 'it was a measurement copy: the same output with about 26 GiB more host memory')
+  'flashnext-2card-fast'          = @('flashnext-2card; for the lossy wire, set tp-wire: wht6 in a copy', 'its lossy wire (wht6) with SDMA was experimental, and its decode gain was within noise')
+  'hy4-4card-dfly'                = @('hy4-4card-m410, or hy4-4card-dfly-u4 with -Model naming the u3 file', "it was hy4-4card-dfly-u4's settings with the u3 file")
+  'hy4-2card-u4'                  = @('hy4-2card-m300, or hy4-2card (u3, faster than u4 on two cards)', 'u4 on two cards was the slowest Hy4 layout')
+  'hy4-2card-dfly'                = @('hy4-2card-m300 (the EXL3 m300 file with the DFly2 drafter, faster), or hy4-2card (u3, drafting off)', 'the m300 profile replaced u3 with DFly2 on two cards')
+  'ernie55-4card-iq3rs'           = @('ernie55-4card-iq3rs-ppc-dspark-b32 or ernie55-4card-iq3rs-dspark, with -Draft off for no drafting', 'it was a drafting-off measurement copy')
+  'ernie55-4card-iq3rs-b32'       = @('ernie55-4card-iq3rs-ppc-dspark-b32 or ernie55-4card-iq3rs-dspark, with -Draft off for no drafting', 'it was a drafting-off measurement copy')
+  'ernie55-4card-iq3rs-dspark-b32' = @('ernie55-4card-iq3rs-ppc-dspark-b32 (faster) or ernie55-4card-iq3rs-dspark', 'it was a one-process measurement copy')
+  'ernie55-4card-b32-dspark'      = @('ernie55-4card-b32 (DSpark was slower on this container)', 'it was a measurement copy')
+  'ministral3-3b-1card-vision'    = @('ministral3-3b-1card, which reads pictures too', 'it was a duplicate of ministral3-3b-1card')
+}
+foreach ($n in $removed041.Keys) {
+  $removedProfiles[$n] = "it was removed in Brilliance 0.4.1: $($removed041[$n][1]); its model still loads.`n  Use instead: $($removed041[$n][0])."
+}
 
 # A .rad's header, read without loading: magic, format version, architecture and the metadata's
 # string values (abi\rad_format.h: RadFileHeader, then RadFileKV of 24 bytes each). $null when the
@@ -610,8 +627,9 @@ function Get-ProfileModels([string[]]$text) {
 $yaml = $Profile
 if (-not (Test-Path $yaml)) { $yaml = Join-Path $PSScriptRoot "profiles\$Profile.yaml" }
 if (-not (Test-Path $yaml)) {
-  $gone = $removedProfiles[($stem -replace '\.psd1$', '')]
-  if ($gone) { throw "no profile '$Profile': $gone`n  $deprecatedSee" }
+  $goneKey = $stem -replace '\.psd1$', ''
+  $gone = $removedProfiles[$goneKey]
+  if ($gone) { throw "no profile '$Profile': $gone`n  $(if ($removed041.Contains($goneKey)) { $removed041See } else { $deprecatedSee })" }
   throw "no profile '$Profile' (looked for a file, and for profiles\$Profile.yaml)"
 }
 $yaml = (Resolve-Path $yaml).Path
@@ -624,11 +642,13 @@ $lines = [IO.File]::ReadAllLines($yaml)
 # a value left in this shell from elsewhere does not apply.
 $serverEnv = [ordered]@{ BRILLIANCE_SERVER_HOST = $null; BRILLIANCE_SERVER_PORT = $null; BRILLIANCE_SERVER_API_KEY = $null
                          BRILLIANCE_DEVICE = $null; BRILLIANCE_SERVER_KERNELS = $null; BRILLIANCE_MODEL_SPECULATION = $null
-                         BRILLIANCE_MODEL_PATH = $null; BRILLIANCE_MODEL_NAME = $null; BRILLIANCE_PPC = $null }
+                         BRILLIANCE_MODEL_PATH = $null; BRILLIANCE_MODEL_NAME = $null; BRILLIANCE_PPC = $null
+                         BRILLIANCE_MODEL_DRAFT = $null; BRILLIANCE_MODEL_SIDECAR = $null }
 $serverFrom = @{ BRILLIANCE_SERVER_HOST = '-Listen'; BRILLIANCE_SERVER_PORT = '-Port'; BRILLIANCE_SERVER_API_KEY = '-ApiKey'
                  BRILLIANCE_DEVICE = '-Cpu'; BRILLIANCE_SERVER_KERNELS = '-Cpu'; BRILLIANCE_MODEL_SPECULATION = '-Cpu'
                  BRILLIANCE_MODEL_PATH = $(if ($Fetch) { '-Fetch' } else { '-Model' }); BRILLIANCE_MODEL_NAME = '-ModelName'
-                 BRILLIANCE_PPC = '-Ppc' }
+                 BRILLIANCE_PPC = '-Ppc'; BRILLIANCE_MODEL_DRAFT = $(if ($Draft) { '-Draft and the drafter check' } else { 'the drafter check' })
+                 BRILLIANCE_MODEL_SIDECAR = $(if ($Sidecar) { '-Sidecar and the sidecar check' } else { 'the sidecar check' }) }
 if ($Ppc) {
   if ($Cpu) { throw '-Ppc and -Cpu: one process a card needs cards' }
   $serverEnv['BRILLIANCE_PPC'] = '1'
@@ -662,9 +682,9 @@ if ($Model) {
 }
 
 # ---- the cards
-# HIP's devices, asked of the HIP runtime beside radiance in a PowerShell of its own that exits
+# HIP's devices, asked of the HIP runtime by radiance --list-cards in a process of its own that exits
 # straight after (device count, PCI ids and the integrated flag; no context, memory or queue on any
-# card). -Whole clears HIP_VISIBLE_DEVICES there, so the indices are HIP's whole numbering (what -Bus
+# card). -Whole clears HIP_VISIBLE_DEVICES for it, so the indices are HIP's whole numbering (what -Bus
 # and -Device translate to); without it the caller's mask stands, so cards it hides are not asked
 # about at all (HIP_VISIBLE_DEVICES=-1: none), and each index is the card's place among those shown.
 # BRILLIANCE_SERVE_TEST_DEVICES replaces the question in win\tests (the whole table,
@@ -706,58 +726,24 @@ function Get-HipDevices([switch]$Whole) {
       throw "BRILLIANCE_SERVE_HIP_TIMEOUT_S='$t': the seconds the card probe may take, a whole number from 1 to 3600"
     }
   }
-  # hipDeviceAttributeIntegrated is 16 in HIP 7's hipDeviceAttribute_t (hip_runtime_api.h);
-  # hipErrorNoDevice (100) is a mask that leaves nothing.
-  $probe = @'
-$ErrorActionPreference = 'Stop'
-if ($env:BRL_SERVE_HIP_WHOLE) { Remove-Item Env:HIP_VISIBLE_DEVICES -ErrorAction SilentlyContinue }
-$env:PATH = $env:BRL_SERVE_HIP_BIN + ';' + $env:PATH
-Add-Type -TypeDefinition @"
-using System; using System.Runtime.InteropServices; using System.Text;
-public static class BrlHip {
-  [DllImport("amdhip64_7.dll")] public static extern int hipGetDeviceCount(out int n);
-  [DllImport("amdhip64_7.dll")] public static extern int hipDeviceGetPCIBusId(StringBuilder id, int len, int dev);
-  [DllImport("amdhip64_7.dll")] public static extern int hipDeviceGetAttribute(out int v, int attr, int dev);
-}
-"@
-$n = 0
-$rc = [BrlHip]::hipGetDeviceCount([ref]$n)
-if ($rc -eq 100) { 'count 0'; exit 0 }
-if ($rc -ne 0) { "error hipGetDeviceCount $rc"; exit 0 }
-"count $n"
-for ($d = 0; $d -lt $n; $d++) {
-  $sb = New-Object System.Text.StringBuilder 64
-  $v = 0
-  if ([BrlHip]::hipDeviceGetAttribute([ref]$v, 16, $d) -ne 0) { $v = -1 }
-  if ([BrlHip]::hipDeviceGetPCIBusId($sb, 64, $d) -eq 0) { "device $d $($sb.ToString()) $v" } else { "device $d ? $v" }
-}
-'@
-  # BRILLIANCE_SERVE_TEST_HIP_PROBE (win\tests only): a script file whose text replaces the probe, so
-  # a test can stand in a probe that stalls or answers without loading the HIP runtime.
-  if ($testProbe) { $probe = [IO.File]::ReadAllText($testProbe) }
-  $self = (Get-Process -Id $PID).Path
-  $saved = @{ BRL_SERVE_HIP_BIN = $env:BRL_SERVE_HIP_BIN; BRL_SERVE_HIP_WHOLE = $env:BRL_SERVE_HIP_WHOLE }
-  $env:BRL_SERVE_HIP_BIN = $bin
-  $env:BRL_SERVE_HIP_WHOLE = $(if ($Whole) { '1' } else { $null })
-  # The probe runs as a script file in a hidden PowerShell of its own, waited for up to the limit, and
-  # writes what it printed (stderr too) to a file beside it, in this process's temp folder. It is
-  # started through the shell (Start-Process with no redirection), which hands it this environment
-  # as set above and none of this process's handles: one left running must not hold a caller's pipe
-  # (serve.ps1 ... | Tee, a test's 2>&1) open after this script has exited.
-  $stem = Join-Path ([IO.Path]::GetTempPath()) ("brilliance-hip-probe-$PID-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
-  $probeFile = "$stem.ps1"; $outFile = "$stem.txt"
+  # The probe is radiance itself (radiance --list-cards, win\device\list_cards.h), which asks HIP for
+  # the count, each device's PCI id and its integrated flag, and nothing else. It used to be a
+  # hidden PowerShell compiling those three calls into itself, which antivirus heuristics read as a
+  # loader (issue #7). BRILLIANCE_SERVE_TEST_HIP_PROBE (win\tests only) names a program run in its
+  # place with the same arguments, so a test can stand in one that stalls or answers without
+  # loading the HIP runtime.
+  $probeExe = if ($testProbe) { $testProbe } else { $exePath }
+  # It is started through the shell (Start-Process with no redirection), which hands it this
+  # environment and none of this process's handles: one left running must not hold a caller's pipe
+  # (serve.ps1 ... | Tee, a test's 2>&1) open after this script has exited. It writes its answer to
+  # a file in this process's temp folder (a .part renamed when whole), and one that answers after
+  # this process has gone deletes it instead (--for-pid).
+  $outFile = Join-Path ([IO.Path]::GetTempPath()) ("brilliance-hip-probe-$PID-" + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt')
+  $savedMask = [Environment]::GetEnvironmentVariable('HIP_VISIBLE_DEVICES', 'Process')
   $p = $null
   try {
-    [IO.File]::WriteAllText($probeFile, $probe, (New-Object Text.UTF8Encoding($true)))
-    $q = { param($s) "'" + ($s -replace "'", "''") + "'" }
-    # The output goes to a .part file and is renamed when whole. A probe that outlived this script
-    # (past the limit) clears its own files when it ends.
-    $wrap = "`$o = @(); try { `$o = @(& $(& $q $probeFile) 2>&1 | ForEach-Object { `"`$_`" }) } catch { `$o += `"`$_`" }; " +
-            "Remove-Item -LiteralPath $(& $q $probeFile) -Force -ErrorAction SilentlyContinue; " +
-            "if (-not (Get-Process -Id $PID -ErrorAction SilentlyContinue)) { exit 0 }; " +
-            "[IO.File]::WriteAllLines($(& $q "$outFile.part"), [string[]]`$o); Move-Item -LiteralPath $(& $q "$outFile.part") -Destination $(& $q $outFile)"
-    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrap))
-    $p = Start-Process -FilePath $self -ArgumentList "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $enc" -WindowStyle Hidden -PassThru
+    if ($Whole) { [Environment]::SetEnvironmentVariable('HIP_VISIBLE_DEVICES', $null, 'Process') }
+    $p = Start-Process -FilePath $probeExe -ArgumentList "--list-cards --out `"$outFile`" --for-pid $PID" -WindowStyle Hidden -PassThru
     if (-not $p.WaitForExit($limitS * 1000)) {
       # Never ended by force: it has the HIP runtime loaded, and ending a process inside the graphics
       # driver can leave the cards unusable until Windows restarts. It ends when the driver answers.
@@ -769,10 +755,10 @@ for ($d = 0; $d -lt $n; $d++) {
     $o = @()
     if (Test-Path -LiteralPath $outFile) { $o = @([IO.File]::ReadAllLines($outFile) | Where-Object { $_ -ne '' }) }
   } finally {
-    foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }
-    # A probe left running keeps its files until it ends (above).
+    [Environment]::SetEnvironmentVariable('HIP_VISIBLE_DEVICES', $savedMask, 'Process')
+    # A probe left running writes nothing once this process has gone (above).
     if (-not $script:hipProbeFatal) {
-      Remove-Item -LiteralPath $probeFile, $outFile, "$outFile.part" -Force -ErrorAction SilentlyContinue
+      Remove-Item -LiteralPath $outFile, "$outFile.part" -Force -ErrorAction SilentlyContinue
     }
   }
   $devs = @(); $count = -1
@@ -971,6 +957,8 @@ function Add-EnvSpec([string]$spec, [string]$from) {
     if ($n -eq 'HIP_VISIBLE_DEVICES') { throw "${from}: HIP_VISIBLE_DEVICES: choose the cards with -Bus (PCI buses) or -Device (HIP indices)" }
     if ($n -match '^BRILLIANCE_SERVER_') { throw "${from}: ${n}: the listener and key come from the profile's server: block, or -Listen, -Port and -ApiKey" }
     if ($n -match '^BRILLIANCE_(DEVICE|MODEL_PATH|MODEL_NAME|MODEL_SPECULATION)$') { throw "${from}: ${n}: -Cpu, -Model, -Fetch and -ModelName set it" }
+    if ($n -eq 'BRILLIANCE_MODEL_DRAFT') { throw "${from}: ${n}: the drafter check sets it (THE DRAFTER: -NoPrompt, -Fetch)" }
+    if ($n -eq 'BRILLIANCE_MODEL_SIDECAR') { throw "${from}: ${n}: -Sidecar and the sidecar check set it (THE SIDECAR: -Fetch)" }
     if ($n -match 'KEY|TOKEN|SECRET|PASSWORD') { throw "${from}: $n looks like a secret, and these values are printed and (with -Install) readable by local users. A key goes through -ApiKey env:NAME" }
     if (-not $v) { throw "${from}: $n has no value" }
     if ($v -match "[`r`n`0]") { throw "${from}: the value of $n is more than one line" }
@@ -987,70 +975,343 @@ foreach ($n in $envOrder) { Write-Host "serve: environment $n=$($envSet[$n]) (fr
 
 # -Fetch. The profile's `# brilliance-fetch: <owner/repo> <revision> [<file>]` line names what; the
 # store (-ModelDir, BRILLIANCE_HF_CACHE, radiance's own cache) where. hfget.ps1 runs in this console,
-# so its plan and its progress are seen and Ctrl-C stops it; -WhatIf runs it with -Plan.
-function Invoke-Fetch {
-  $marks = @($lines | Where-Object { $_ -match '^\s*#\s*brilliance-fetch\s*:' })
-  if (-not $marks.Count) { throw "-Fetch: the profile $profileLeaf has no '# brilliance-fetch: <owner/repo> <revision> [<file>]' line saying what to fetch. Fetch it yourself (libexec\brilliance\hfget.ps1) and pass -Model <the file>" }
-  if ($marks.Count -gt 1) { throw "-Fetch: the profile $profileLeaf has $($marks.Count) brilliance-fetch lines; it takes one" }
-  $f = @(($marks[0] -replace '^\s*#\s*brilliance-fetch\s*:', '').Trim() -split '\s+' | Where-Object { $_ })
+# so its plan and its progress are seen and Ctrl-C stops it; -WhatIf runs it with -Plan. A model's
+# drafter declared with `# brilliance-fetch-draft:` (THE DRAFTER below) is fetched the same way.
+function Get-FetchSpec([string]$mark, [string]$key, [string]$who) {
+  $f = @(($mark -replace "^\s*#\s*$key\s*:", '').Trim() -split '\s+' | Where-Object { $_ })
   if ($f.Count -lt 2 -or $f.Count -gt 3 -or $f[0] -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$' -or
       ($f.Count -eq 3 -and ($f[2] -match '(^|[/\\])\.\.([/\\]|$)' -or $f[2] -match '^[/\\]|^[A-Za-z]:|[#?]'))) {
-    throw "-Fetch: '$($marks[0].Trim())' is not '# brilliance-fetch: <owner/repo> <revision> [<file>]'"
+    throw "${who}: '$($mark.Trim())' is not '# ${key}: <owner/repo> <revision> [<file>]'"
   }
-  $repo = $f[0]; $rev = $f[1]; $file = $(if ($f.Count -eq 3) { $f[2] } else { '' })
-  # A container this release does not serve is refused before any transfer.
-  foreach ($what in @($(if ($file) { "$repo/$file" }), $repo)) {
-    if (-not $what) { continue }
-    $hit = Find-DeprecatedModel $what
-    if ($hit -and $hit.Entry.Act -eq 'refuse') { throw ("-Fetch, in the profile $profileLeaf's brilliance-fetch line: " + (Format-Deprecated $hit $what)) }
-  }
+  return [pscustomobject]@{ Repo = $f[0]; Rev = $f[1]; File = $(if ($f.Count -eq 3) { $f[2] } else { '' }) }
+}
+function Get-FetchStore {
   $store = $ModelDir
   if (-not $store) { $store = $env:BRILLIANCE_HF_CACHE }
   if (-not $store -and $env:XDG_CACHE_HOME) { $store = Join-Path $env:XDG_CACHE_HOME 'radiance\hf' }
   if (-not $store -and $env:LOCALAPPDATA) { $store = Join-Path $env:LOCALAPPDATA 'radiance\hf' }
   if (-not $store) { throw '-Fetch: no store to fetch into: give -ModelDir' }
-  $store = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($store)
-  $dest = Join-Path $store ($repo -replace '/', '\')
+  return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($store)
+}
+# Where a spec lands in the store, and the manifest hfget writes only once every file arrived whole
+# and matched its SHA-256 (.hfget-manifest-<file> for one file, .hfget-manifest for a whole repo).
+function Get-FetchDest($spec) {
+  $dest = Join-Path (Get-FetchStore) ($spec.Repo -replace '/', '\')
+  $path = $(if ($spec.File) { Join-Path $dest ($spec.File -replace '/', '\') } else { $dest })
+  $manifest = Join-Path $dest $(if ($spec.File) { '.hfget-manifest-' + ($spec.File -replace '[\\/]', '_') } else { '.hfget-manifest' })
+  return [pscustomobject]@{ Dest = $dest; Path = $path; Manifest = $manifest }
+}
+# hfget.ps1 in this console (its plan and progress shown, each line indented); -Capture keeps its
+# lines too, for the plan's byte count. Returns the exit code and the lines.
+function Invoke-HfGet($spec, [switch]$Plan, [switch]$Capture) {
   $hfget = @((Join-Path $PSScriptRoot 'libexec\brilliance\hfget.ps1'), (Join-Path $PSScriptRoot 'libexec\hfget.ps1')) |
     Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
   if (-not $hfget) { throw "-Fetch: no libexec\brilliance\hfget.ps1 beside this script" }
   $self = (Get-Process -Id $PID).Path
-  $fargs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $hfget, $repo, $dest, $rev)
-  if ($file) { $fargs += $file }
-  if ($WhatIf) { $fargs += '-Plan' }
-  Write-Host "serve: -Fetch: $repo at $rev$(if ($file) { ", the file $file" }) into $dest (the profile's brilliance-fetch line)"
+  $fargs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $hfget, $spec.Repo, (Get-FetchDest $spec).Dest, $spec.Rev)
+  if ($spec.File) { $fargs += $spec.File }
+  if ($Plan) { $fargs += '-Plan' }
+  if ($KeepParts) { $fargs += '-KeepParts' }
+  $seen = New-Object System.Collections.Generic.List[string]
   $ErrorActionPreference = 'Continue'
-  & $self @fargs 2>&1 | ForEach-Object { Write-Host "  $_" }
+  & $self @fargs 2>&1 | ForEach-Object { $t = "$_"; if ($Capture) { $seen.Add($t) }; Write-Host "  $t" }
   $rc = $LASTEXITCODE
   $ErrorActionPreference = 'Stop'
-  # The manifest hfget writes only once every file arrived whole and matched its SHA-256; for one
-  # file it is .hfget-manifest-<file>, for a whole repo .hfget-manifest.
-  $manifest = Join-Path $dest $(if ($file) { '.hfget-manifest-' + ($file -replace '[\\/]', '_') } else { '.hfget-manifest' })
-  $whole = Test-Path -LiteralPath $manifest
-  if ($WhatIf) {
-    if ($rc -ne 0) { throw "-Fetch -WhatIf: the fetcher's plan failed (exit $rc, above)" }
-  } elseif ($rc -eq 3 -and $whole) {
-    Write-Host "serve: -Fetch: the fetcher changed nothing (exit 3, above: the hub could not be asked, or the file is in use); serving the copy a complete fetch left, verified then ($manifest)"
-  } elseif ($rc -eq 4) {
-    throw "-Fetch: $repo holds several containers and the profile's brilliance-fetch line names none; add the file to that line (one of those above)"
-  } elseif ($rc -ne 0) {
-    throw "-Fetch: the fetch did not complete (hfget exit $rc, above). Run the same command again: it resumes"
-  } elseif (-not $whole) {
-    throw "-Fetch: the fetcher exited 0 but left no manifest ($manifest)"
-  }
-  $path = $dest
-  if ($file) { $path = Join-Path $dest ($file -replace '/', '\') }
-  elseif (-not $WhatIf) {
-    # A whole repo: its lone container, as radiance serves a fetched repo id (core\hf_model.cpp).
-    $rads = @(Get-ChildItem -LiteralPath $dest -Filter '*.rad' -File)
-    if ($rads.Count -eq 1) { $path = $rads[0].FullName }
-    elseif ($rads.Count -gt 1) { throw "-Fetch: $dest holds $($rads.Count) containers; name one in the profile's brilliance-fetch line" }
-  }
-  if (-not $WhatIf -and -not (Test-Path -LiteralPath $path)) { throw "-Fetch: $path is not there after the fetch" }
-  $serverEnv['BRILLIANCE_MODEL_PATH'] = $path
+  return [pscustomobject]@{ Rc = $rc; Lines = $seen.ToArray() }
 }
+# The path a fetch leaves for radiance: the named file, or a whole repo's lone container (as radiance
+# serves a fetched repo id, core\hf_model.cpp). $who heads every refusal.
+function Complete-Fetch($spec, [int]$rc, [string]$who) {
+  $d = Get-FetchDest $spec
+  $whole = Test-Path -LiteralPath $d.Manifest
+  if ($WhatIf) {
+    if ($rc -ne 0) { throw "$who -WhatIf: the fetcher's plan failed (exit $rc, above)" }
+  } elseif ($rc -eq 3 -and $whole) {
+    Write-Host "serve: ${who}: the fetcher changed nothing (exit 3, above: the hub could not be asked, or the file is in use); serving the copy a complete fetch left, verified then ($($d.Manifest))"
+  } elseif ($rc -eq 4) {
+    throw "${who}: $($spec.Repo) holds several containers and the profile's line names none; add the file to that line (one of those above)"
+  } elseif ($rc -ne 0) {
+    throw "${who}: the fetch did not complete (hfget exit $rc, above). Run the same command again: it resumes"
+  } elseif (-not $whole) {
+    throw "${who}: the fetcher exited 0 but left no manifest ($($d.Manifest))"
+  }
+  $path = $d.Path
+  if (-not $spec.File -and -not $WhatIf) {
+    $rads = @(Get-ChildItem -LiteralPath $d.Dest -Filter '*.rad' -File)
+    if ($rads.Count -eq 1) { $path = $rads[0].FullName }
+    elseif ($rads.Count -gt 1) { throw "${who}: $($d.Dest) holds $($rads.Count) containers; name one in the profile's line" }
+  }
+  if (-not $WhatIf -and -not (Test-Path -LiteralPath $path)) { throw "${who}: $path is not there after the fetch" }
+  return $path
+}
+function Invoke-Fetch {
+  $marks = @($lines | Where-Object { $_ -match '^\s*#\s*brilliance-fetch\s*:' })
+  if (-not $marks.Count) {
+    # A profile that declares only its drafter's source: -Fetch fetches that (THE DRAFTER below).
+    if (@($companions | Where-Object { $_.Source }).Count -or @($sidecars | Where-Object { $_.Source }).Count) {
+      Write-Host "serve: -Fetch: the profile $profileLeaf names no source for its model (no brilliance-fetch line), so its model: is served as written; its drafter or weight sidecar is fetched below"
+      return
+    }
+    throw "-Fetch: the profile $profileLeaf has no '# brilliance-fetch: <owner/repo> <revision> [<file>]' line saying what to fetch. Fetch it yourself (libexec\brilliance\hfget.ps1) and pass -Model <the file>"
+  }
+  if ($marks.Count -gt 1) { throw "-Fetch: the profile $profileLeaf has $($marks.Count) brilliance-fetch lines; it takes one" }
+  $spec = Get-FetchSpec $marks[0] 'brilliance-fetch' '-Fetch'
+  # A container this release does not serve is refused before any transfer.
+  foreach ($what in @($(if ($spec.File) { "$($spec.Repo)/$($spec.File)" }), $spec.Repo)) {
+    if (-not $what) { continue }
+    $hit = Find-DeprecatedModel $what
+    if ($hit -and $hit.Entry.Act -eq 'refuse') { throw ("-Fetch, in the profile $profileLeaf's brilliance-fetch line: " + (Format-Deprecated $hit $what)) }
+  }
+  $d = Get-FetchDest $spec
+  Write-Host "serve: -Fetch: $($spec.Repo) at $($spec.Rev)$(if ($spec.File) { ", the file $($spec.File)" }) into $($d.Dest) (the profile's brilliance-fetch line)"
+  $r = Invoke-HfGet $spec -Plan:$WhatIf
+  $serverEnv['BRILLIANCE_MODEL_PATH'] = Complete-Fetch $spec $r.Rc '-Fetch'
+}
+
+# ---- THE DRAFTER (a model's separate drafter, its draft-model: file). Some models decode faster with
+# a drafter shipped as a file of its own (an EAGLE head written by rad-drafter); a drafter merged into
+# the model's container needs nothing here. When a model's draft-model: file is not on disk, radiance
+# would refuse to load that model, so before it starts:
+#   - a copy a complete fetch left in the store (THE MODEL FILE above) is served instead, and said so;
+#   - otherwise the launcher warns: what is missing, the entry's `# brilliance-draft-note:` lines (the
+#     speed it gives, how to make it), and, when the entry declares where it comes from,
+#         # brilliance-fetch-draft: <owner/repo> <revision> [<file>]
+#     the download (the fetcher's plan, with the size);
+#   - in a console (a start, or -Background) it asks: download it now (through the same fetcher as
+#     -Fetch: resumable, each file checked against its SHA-256), or, with no source, serve without it;
+#   - with no console to ask (-NoPrompt, a redirected input, powershell -NonInteractive, -Install,
+#     -WhatIf, -Advise) it serves that model without speculation and says how to fetch it later.
+# Without it: BRILLIANCE_MODEL_DRAFT=<model>=off for radiance's reader (no draft-model, num-speculative-
+# tokens 0 for that model alone). A fetched drafter outside the profile's path: <model>=<the file>.
+# -Fetch fetches every declared drafter with the model. -Cpu serves no drafter at all (nothing to do).
+# -Check only reports. The declaration lines sit inside the model's entry, indented like its keys, so
+# the Sandbox's entry (win\tools\sandbox_profile.py) carries them too.
+function Get-Companions([string[]]$text) {
+  $out = @(); $inModels = $false; $cur = $null
+  foreach ($l in $text) {
+    if ($l -match '^([A-Za-z_][\w-]*)\s*:') { $inModels = ($Matches[1] -eq 'models'); $cur = $null; continue }
+    if (-not $inModels) { continue }
+    if ($l -match '^  ([^\s#][^:]*?)\s*:') {
+      $cur = [pscustomobject]@{ Name = $Matches[1]; Draft = ''; Source = $null; Notes = @() }
+      $out += $cur; continue
+    }
+    if (-not $cur) { continue }
+    if ($l -match '^\s{3,}draft-model\s*:\s*(.*?)\s*(\s#.*)?$') {
+      $v = $Matches[1].Trim().Trim('"', "'")
+      if ($v -and $v -ne 'none') { $cur.Draft = $v }
+    } elseif ($l -match '^\s+#\s*brilliance-fetch-draft\s*:') {
+      if ($cur.Source) { throw "the profile $profileLeaf's model $($cur.Name) has two brilliance-fetch-draft lines; it takes one" }
+      $cur.Source = Get-FetchSpec $l 'brilliance-fetch-draft' "the profile $profileLeaf's model $($cur.Name)"
+    } elseif ($l -match '^\s+#\s*brilliance-draft-note\s*:\s*(.*)$') {
+      $cur.Notes += $Matches[1].Trim()
+    }
+  }
+  foreach ($c in $out) {
+    if ($c.Source -and -not $c.Draft) { Write-Host "serve: note: the profile's model $($c.Name) declares a drafter source (brilliance-fetch-draft) and has no draft-model: line; the line is not used" }
+  }
+  return @($out | Where-Object { $_.Draft })
+}
+# A console a person can answer in: not -NoPrompt, not a service or a redirected input, not
+# powershell -NonInteractive. BRILLIANCE_SERVE_TEST_INTERACTIVE=1 (win\tests only) asks anyway and
+# reads the answer from the redirected input.
+function Test-CanAsk {
+  if ($NoPrompt) { return $false }
+  if ($env:BRILLIANCE_SERVE_TEST_INTERACTIVE -eq '1') { return $true }
+  if (-not [Environment]::UserInteractive) { return $false }
+  try { if ([Console]::IsInputRedirected) { return $false } } catch { return $false }
+  if (@([Environment]::GetCommandLineArgs() | Where-Object { $_ -match '^-noni' }).Count) { return $false }
+  return $true
+}
+# Yes or no, Enter taking the default. End of input is no answer ($null).
+function Read-YesNo([string]$question, [bool]$default) {
+  for ($i = 0; $i -lt 3; $i++) {
+    Write-Host -NoNewline "serve: $question $(if ($default) { '[Y/n]' } else { '[y/N]' }) "
+    $a = [Console]::In.ReadLine()
+    if ($null -eq $a) { Write-Host ''; return $null }
+    $a = $a.Trim()
+    if ($a -eq '') { return $default }
+    if ($a -match '^(y|yes)$') { return $true }
+    if ($a -match '^(n|no)$') { return $false }
+    Write-Host "serve: please answer y or n"
+  }
+  return $null
+}
+function Resolve-Companions {
+  $set = [ordered]@{}
+  $ask = (Test-CanAsk) -and -not ($WhatIf -or $Install -or $Advise -or $Check)
+  # -Draft: this start's drafter for one model, over its draft-model: and past the checks below.
+  $target = ''
+  if ($Draft) {
+    $names = @(Get-ProfileModels $lines | ForEach-Object { $_.Name })
+    $target = $(if ($ModelName) { $ModelName } elseif ($names.Count -eq 1) { $names[0] } else { '' })
+    if (-not $target) { throw "-Draft: the profile $profileLeaf has $($names.Count) models ($($names -join ', ')); name the one with -ModelName" }
+    if ($names -notcontains $target) { throw "-Draft: '$target' is not a model of the profile $profileLeaf ($($names -join ', '))" }
+    if ($Draft -eq 'off') {
+      $set[$target] = 'off'
+      Write-Host "serve: -Draft off: '$target' serves without its drafter (no speculation)"
+    } else {
+      $file = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Draft)
+      if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "-Draft ${Draft}: no such file" }
+      $set[$target] = $file
+      Write-Host "serve: -Draft: '$target' drafts with $file"
+    }
+  }
+  foreach ($c in $companions) {
+    if ($target -and $c.Name -eq $target) { continue }
+    $want = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($c.Draft)
+    $who = "the drafter of '$($c.Name)'"
+    if ($Fetch -and $c.Source) {
+      $d = Get-FetchDest $c.Source
+      Write-Host "serve: -Fetch: $who, $($c.Source.Repo) at $($c.Source.Rev)$(if ($c.Source.File) { ", the file $($c.Source.File)" }) into $($d.Dest) (its brilliance-fetch-draft line)"
+      $r = Invoke-HfGet $c.Source -Plan:$WhatIf
+      $got = Complete-Fetch $c.Source $r.Rc "-Fetch, $who"
+      if ($got -ine $want) { $set[$c.Name] = $got }
+      continue
+    }
+    if (Test-Path -LiteralPath $want -PathType Leaf) { continue }
+    # A copy a complete fetch left in the store (an earlier -Fetch, or an earlier yes).
+    if ($c.Source) {
+      $d = Get-FetchDest $c.Source
+      if ($c.Source.File -and (Test-Path -LiteralPath $d.Manifest) -and (Test-Path -LiteralPath $d.Path -PathType Leaf)) {
+        Write-Host "serve: $who, $($c.Draft), is not there; serving the copy a complete fetch left, $($d.Path) (verified then: $($d.Manifest))"
+        $set[$c.Name] = $d.Path
+        continue
+      }
+    }
+    Write-Host "serve: WARNING: $who is missing: $($c.Draft) is not there."
+    Write-Host "serve:   It is the model's drafter for speculative decoding, a file of its own; without it '$($c.Name)' serves at plain decoding speed."
+    foreach ($n in $c.Notes) { Write-Host "serve:   $n" }
+    if ($Check) {
+      if ($c.Source) { Write-Host "serve:   It comes from $($c.Source.Repo) at $($c.Source.Rev)$(if ($c.Source.File) { ", the file $($c.Source.File)" }); a start asks whether to download it, and -Fetch fetches it." }
+      else { Write-Host "serve:   The profile names no download for it; a start asks whether to serve without it." }
+      continue
+    }
+    $plan = $null
+    if ($c.Source) {
+      $d = Get-FetchDest $c.Source
+      Write-Host "serve:   It comes from $($c.Source.Repo) at $($c.Source.Rev)$(if ($c.Source.File) { ", the file $($c.Source.File)" }), into $($d.Dest). The fetcher's plan:"
+      $plan = Invoke-HfGet $c.Source -Plan -Capture
+      $size = 'its size unknown: the hub could not be asked (above)'
+      foreach ($l in $plan.Lines) {
+        if ($l -match '; ([\d,]+) bytes \(([\d.,]+) GiB\) to fetch') { $size = "$($Matches[1]) bytes, $($Matches[2]) GiB" }
+      }
+    } else {
+      Write-Host "serve:   The profile names no download for it (no brilliance-fetch-draft line in the model's entry)."
+    }
+    $yes = $null
+    if ($ask) {
+      if ($c.Source) {
+        $yes = Read-YesNo "Download $who ($size) now? No serves '$($c.Name)' without speculation." $true
+        if ($yes) {
+          $r = Invoke-HfGet $c.Source
+          $set[$c.Name] = Complete-Fetch $c.Source $r.Rc "the download of $who"
+          continue
+        }
+      } else {
+        $yes = Read-YesNo "Serve '$($c.Name)' without speculation?" $true
+        if ($yes -eq $false) { throw "stopped: $who is missing ($($c.Draft)), and serving without it was declined. Put the file there (the notes above say how), then start again" }
+      }
+    }
+    $set[$c.Name] = 'off'
+    $how = if ($c.Source) { "Fetch it later with .\serve.ps1 $Profile -Fetch (it fetches the drafter with the model)" } else { 'Put the file there (the notes above say how) and start again' }
+    $why = if ($ask -and $null -eq $yes) { 'no answer' } elseif ($ask) { 'as answered' } elseif ($NoPrompt) { '-NoPrompt' } elseif ($WhatIf) { '-WhatIf asks nothing; a start in a console would ask' } elseif ($Install) { 'a service has no console to ask in' } elseif ($Advise) { '-Advise plans without it' } else { 'no console to ask in' }
+    Write-Host "serve: serving '$($c.Name)' without speculation ($why): BRILLIANCE_MODEL_DRAFT=$($c.Name)=off. $how."
+  }
+  if ($set.Count) {
+    foreach ($k in $set.Keys) { if ($set[$k] -match '\|') { throw "the drafter path $($set[$k]) holds a '|'" } }
+    $serverEnv['BRILLIANCE_MODEL_DRAFT'] = (@($set.Keys | ForEach-Object { "$_=$($set[$_])" }) -join '|')
+  }
+}
+# THE SIDECAR (above): each model's weight-sidecar: and its `# brilliance-fetch-sidecar:` line.
+function Get-Sidecars([string[]]$text) {
+  $out = @(); $inModels = $false; $cur = $null
+  foreach ($l in $text) {
+    if ($l -match '^([A-Za-z_][\w-]*)\s*:') { $inModels = ($Matches[1] -eq 'models'); $cur = $null; continue }
+    if (-not $inModels) { continue }
+    if ($l -match '^  ([^\s#][^:]*?)\s*:') { $cur = [pscustomobject]@{ Name = $Matches[1]; File = ''; Source = $null }; $out += $cur; continue }
+    if (-not $cur) { continue }
+    if ($l -match '^\s{3,}weight-sidecar\s*:\s*(.*?)\s*(\s#.*)?$') {
+      $v = $Matches[1].Trim().Trim('"', "'")
+      if ($v -and $v -ne 'none') { $cur.File = $v }
+    } elseif ($l -match '^\s+#\s*brilliance-fetch-sidecar\s*:') {
+      if ($cur.Source) { throw "the profile $profileLeaf's model $($cur.Name) has two brilliance-fetch-sidecar lines; it takes one" }
+      $cur.Source = Get-FetchSpec $l 'brilliance-fetch-sidecar' "the profile $profileLeaf's model $($cur.Name)"
+    }
+  }
+  return @($out | Where-Object { $_.File })
+}
+function Resolve-Sidecars {
+  $set = [ordered]@{}
+  $ask = (Test-CanAsk) -and -not ($WhatIf -or $Install -or $Advise -or $Check)
+  $target = ''
+  if ($Sidecar) {
+    $names = @(Get-ProfileModels $lines | ForEach-Object { $_.Name })
+    $target = $(if ($ModelName) { $ModelName } elseif ($names.Count -eq 1) { $names[0] } else { '' })
+    if (-not $target) { throw "-Sidecar: the profile $profileLeaf has $($names.Count) models ($($names -join ', ')); name the one with -ModelName" }
+    if ($names -notcontains $target) { throw "-Sidecar: '$target' is not a model of the profile $profileLeaf ($($names -join ', '))" }
+    if ($Sidecar -eq 'off') {
+      $set[$target] = 'off'
+      Write-Host "serve: -Sidecar off: '$target' serves without its weight sidecar"
+    } else {
+      $file = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Sidecar)
+      if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "-Sidecar ${Sidecar}: no such file" }
+      $set[$target] = $file
+      Write-Host "serve: -Sidecar: '$target' reads its weight sidecar from $file"
+    }
+  }
+  foreach ($c in $sidecars) {
+    if ($target -and $c.Name -eq $target) { continue }
+    $want = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($c.File)
+    $who = "the weight sidecar of '$($c.Name)'"
+    if ($Fetch -and $c.Source) {
+      $d = Get-FetchDest $c.Source
+      Write-Host "serve: -Fetch: $who, $($c.Source.Repo) at $($c.Source.Rev)$(if ($c.Source.File) { ", the file $($c.Source.File)" }) into $($d.Dest) (its brilliance-fetch-sidecar line)"
+      $r = Invoke-HfGet $c.Source -Plan:$WhatIf
+      $got = Complete-Fetch $c.Source $r.Rc "-Fetch, $who"
+      if ($got -ine $want) { $set[$c.Name] = $got }
+      continue
+    }
+    if (Test-Path -LiteralPath $want -PathType Leaf) { continue }
+    if ($c.Source) {
+      $d = Get-FetchDest $c.Source
+      if ($c.Source.File -and (Test-Path -LiteralPath $d.Manifest) -and (Test-Path -LiteralPath $d.Path -PathType Leaf)) {
+        Write-Host "serve: $who, $($c.File), is not there; serving the copy a complete fetch left, $($d.Path) (verified then: $($d.Manifest))"
+        $set[$c.Name] = $d.Path
+        continue
+      }
+    }
+    $from = if ($c.Source) { "$($c.Source.Repo) at $($c.Source.Rev)$(if ($c.Source.File) { ", the file $($c.Source.File)" })" } else { '' }
+    $how = if ($c.Source) { ".\serve.ps1 $Profile -Fetch fetches it from $from" } else { 'the profile names no download for it' }
+    Write-Host "serve: WARNING: $who is missing: $($c.File) is not there. It is a file of its own (such as a picture tower); $how. -Sidecar FILE serves another copy, -Sidecar off serves the model without it."
+    if ($Check -or $WhatIf -or $Advise) { continue }
+    if ($ask -and $c.Source) {
+      $plan = Invoke-HfGet $c.Source -Plan -Capture
+      $size = 'its size unknown: the hub could not be asked (above)'
+      foreach ($l in $plan.Lines) { if ($l -match '; ([\d,]+) bytes \(([\d.,]+) GiB\) to fetch') { $size = "$($Matches[1]) bytes, $($Matches[2]) GiB" } }
+      if (Read-YesNo "Download $who ($size) from $($c.Source.Repo) now?" $true) {
+        $r = Invoke-HfGet $c.Source
+        $set[$c.Name] = Complete-Fetch $c.Source $r.Rc "the download of $who"
+        continue
+      }
+    }
+    throw "stopped: $who is missing ($($c.File)); $how, or give -Sidecar FILE (another copy) or -Sidecar off (the model without it)"
+  }
+  if ($set.Count) {
+    foreach ($k in $set.Keys) { if ($set[$k] -match '\|') { throw "the sidecar path $($set[$k]) holds a '|'" } }
+    $serverEnv['BRILLIANCE_MODEL_SIDECAR'] = (@($set.Keys | ForEach-Object { "$_=$($set[$_])" }) -join '|')
+  }
+}
+$sidecars = @(Get-Sidecars $lines)
+$companions = @(Get-Companions $lines)
 # -Fetch: the profile's model, fetched (or found whole) and verified, then served as -Model would.
 if ($Fetch) { Invoke-Fetch }
+# The drafters (THE DRAFTER above). -Cpu turns drafting off for every model, the drafter files too.
+if (-not $Cpu -and ($companions.Count -or $Draft)) { Resolve-Companions }
+# The weight sidecars (THE SIDECAR above), for -Cpu too.
+if ($sidecars.Count -or $Sidecar) { Resolve-Sidecars }
+# BRILLIANCE_SERVE_TEST_NO_START=1 (win\tests only): a start decides everything above (the cards, the
+# drafter answers, the variables), then prints it as -WhatIf does and starts nothing.
+if ($env:BRILLIANCE_SERVE_TEST_NO_START -eq '1' -and -not ($Check -or $Install -or $Advise)) { $WhatIf = $true }
 
 # The model each entry will serve: the profile's model: lines, with -Model's or -Fetch's file over
 # the entry it replaces. One this release does not serve is refused here, before radiance loads
@@ -1071,6 +1332,9 @@ foreach ($s in $served) {
   if ($hit.Entry.Act -eq 'refuse' -and ($served.Count -eq 1 -or $s.PSObject.Properties['From'])) { throw $msg }
   Write-Host "serve: note: $msg"
 }
+# BRILLIANCE_MODEL_NAME names the model BRILLIANCE_MODEL_PATH replaces; with -ModelName given for -Draft
+# alone there is no path, and radiance's reader refuses the name without one.
+if (-not $serverEnv['BRILLIANCE_MODEL_PATH']) { $serverEnv['BRILLIANCE_MODEL_NAME'] = $null }
 foreach ($n in $serverEnv.Keys) { if ($serverEnv[$n]) { Write-Host "serve: environment $n=$($serverEnv[$n]) (from $($serverFrom[$n]); over the profile)" } }
 
 # Set for radiance, and this shell's own values put back after it (a value like
@@ -1193,16 +1457,16 @@ if ($Install) {
   Add-Native $scExe "description $Name $(Quote-Arg "Brilliance (radiance) local inference server: $stem. win\SERVICE.md")"
   if ($NoRestart) {
     Add-Note "recovery: none, ever (-NoRestart)"
-    Add-Ps "[BrlSvc]::SetFailureActions('$Name', 86400, @(0, 0))" { param($d) Add-BrlSvcType; [BrlSvc]::SetFailureActions($d.Name, 86400, [uint32[]]@(0, 0)) } @{ Name = $Name }
+    Add-Native $exePath "--service-config $(Quote-Arg $Name) --failure-actions 86400 none/0"
   } else {
     Add-Note "recovery: the first failure in a day restarts it after 2 minutes, every later one does nothing (not into a card that is in trouble again)"
-    Add-Ps "[BrlSvc]::SetFailureActions('$Name', 86400, @(1, 120000, 0, 0))" { param($d) Add-BrlSvcType; [BrlSvc]::SetFailureActions($d.Name, 86400, [uint32[]]@(1, 120000, 0, 0)) } @{ Name = $Name }
+    Add-Native $exePath "--service-config $(Quote-Arg $Name) --failure-actions 86400 restart/120000,none/0"
   }
   Add-Note "a non-zero exit nobody asked for is a failure too, not only a crash (a requested stop never is)"
-  Add-Ps "[BrlSvc]::SetFailureActionsOnNonCrashFailures('$Name', `$true)" { param($d) Add-BrlSvcType; [BrlSvc]::SetFailureActionsOnNonCrashFailures($d.Name, $true) } @{ Name = $Name }
+  Add-Native $exePath "--service-config $(Quote-Arg $Name) --failure-actions-flag 1"
   $preMs = [Math]::Max(180000, $StopTimeoutS * 1000)
   Add-Note "at shutdown the SCM waits up to $($preMs / 1000) s (PRESHUTDOWN) for the drain"
-  Add-Ps "[BrlSvc]::SetPreshutdownTimeout('$Name', $preMs)" { param($d) Add-BrlSvcType; [BrlSvc]::SetPreshutdownTimeout($d.Name, [uint32]$d.Ms) } @{ Name = $Name; Ms = $preMs }
+  Add-Native $exePath "--service-config $(Quote-Arg $Name) --preshutdown-ms $preMs"
   if ($svcEnv.Count) {
     $shownEnv = ($svcEnv | ForEach-Object { Quote-Ps $_ }) -join ', '
     Add-Note "the service's environment (not secret: readable by local users)"
@@ -1213,7 +1477,6 @@ if ($Install) {
   Add-Native $scExe "qfailure $Name"
 
   if ($WhatIf) {
-    Add-BrlSvcType   # compiled, not called: a real -Install will not stop at it
     Show-Steps '-Install'
     exit 0
   }

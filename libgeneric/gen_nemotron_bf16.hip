@@ -60,7 +60,12 @@ __global__ void rope(uint16_t* x, int64_t ld, int64_t cs, const int* pos, int64_
                      int M, int D, int H, int K, RotaryFrequency frequency, float magnitude,
                      bool pixtral, const int* valid) {
     if (*valid != 1) return;
-    const int i = threadIdx.x % (D / 2), h = threadIdx.x / (D / 2) + blockIdx.x * (NT / (D / 2));
+    /* Whole heads a block: NT / (D / 2) of them (Brilliance: a head_dim that does not divide 2 NT,
+     * Medium 3.5's tower's 104, leaves the block's last threads idle rather than rotating the next
+     * block's first head again). */
+    const int per = NT / (D / 2);
+    if ((int)threadIdx.x >= per * (D / 2)) return;
+    const int i = threadIdx.x % (D / 2), h = threadIdx.x / (D / 2) + blockIdx.x * per;
     if (h >= H + K) return;
     for (int64_t r = blockIdx.y; r < M; r += gridDim.y) {
         const int axis = pixtral ? i / (D / 4) : 0;
@@ -163,6 +168,12 @@ int finish() {
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
+/* The head widths a rotary serves: Ministral's 64 and 128; Pixtral's towers any multiple of 4 up to
+ * 128 (Medium 3.5's is 104), the frequencies and the axis split being per quarter head. */
+bool rotary_width(int64_t D, bool pix) {
+    return pix ? D >= 8 && D <= 128 && D % 4 == 0 : D == 64 || D == 128;
+}
+
 int rotary_init(const RadParam* p, int np, void** out, bool pix) {
     if (!out) return RAD_E_INVAL;
     RadArgs a{};
@@ -171,7 +182,7 @@ int rotary_init(const RadParam* p, int np, void** out, bool pix) {
     const int64_t D = gen_geti_or(&a, "head_dim", 0);
     const float theta = (float)gen_getf(&a, "theta", 0.0);
     const RadYarn yarn = rad_yarn_args(&a);
-    if ((D != 64 && D != 128) || !std::isfinite(theta) || theta <= 0 || !rad_yarn_valid(yarn))
+    if (!rotary_width(D, pix) || !std::isfinite(theta) || theta <= 0 || !rad_yarn_valid(yarn))
         return RAD_E_SHAPE;
     auto* f = new (std::nothrow) RotaryFrequency;
     if (!f) return RAD_E_NOMEM;
@@ -191,14 +202,15 @@ int rotary(const RadArgs* a, RadStream stream, bool pix) {
                   H = gen_geti_or(a, "n_head", 0), K = pix ? H : gen_geti_or(a, "n_head_kv", 0);
     const float theta = (float)gen_getf(a, "theta", 0.0);
     const RadYarn yarn = rad_yarn_args(a);
-    if (M <= 0 || M > INT_MAX || M > gen_geti_or(a, "M", 0) || (D != 64 && D != 128) || H <= 0 ||
+    if (M <= 0 || M > INT_MAX || M > gen_geti_or(a, "M", 0) || !rotary_width(D, pix) || H <= 0 ||
         H > 1024 || K <= 0 || K > H || H % K || !std::isfinite(theta) || theta <= 0 ||
         !rad_yarn_valid(yarn) || !matrix(x, M, (H + 2 * K) * D) || !indices(p, M, pix ? 2 : 1))
         return RAD_E_SHAPE;
     if (!a->instance) return RAD_E_STATE;
     int rc = prepare(a, stream, p, (int)M, pix ? 1 : 0);
     if (rc < 0) return rc;
-    hipLaunchKernelGGL(rope, dim3(((H + K) * (D / 2) + NT - 1) / NT, std::min<int64_t>(M, 65535)),
+    const int64_t per = NT / (D / 2);   /* whole heads a block (rope) */
+    hipLaunchKernelGGL(rope, dim3((H + K + per - 1) / per, std::min<int64_t>(M, 65535)),
                        dim3(NT), 0, (hipStream_t)stream, (uint16_t*)x.data, x.stride[0], x.stride[1],
                        (const int*)p.data, p.stride[p.rank - 1], pix ? p.stride[0] : 0, (int)M,
                        (int)D, (int)H, (int)K, *(const RotaryFrequency*)a->instance, yarn.magnitude,

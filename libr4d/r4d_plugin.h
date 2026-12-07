@@ -355,6 +355,13 @@ int     r4d_rad_attn_decode_h128_gqa16_i8 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa16_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa16_bf16 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa16_scratch(const RadArgs*);
+/* Brilliance: head_dim 128 at twelve queries per KV head (r4d_attn_paged_h128_gqa12.hip). */
+int     r4d_rad_attn_prefill_h128_gqa12_i8 (const RadArgs*, RadStream);
+int     r4d_rad_attn_prefill_h128_gqa12_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_h128_gqa12_i8 (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa12_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa12_bf16 (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa12_scratch(const RadArgs*);
 /* Twelve queries per KV head, head_dim 256 only: Qwen3.8-Flash-Next's QSA layers. Same body,
  * another instantiation (r4d_attn_paged_h256_gqa12.hip). */
 int     r4d_rad_attn_prefill_h256_gqa12_bf16(const RadArgs*, RadStream);
@@ -566,6 +573,7 @@ int  r4d_rad_ar_ln_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int  r4d_rad_ar_rmsnorm(const RadArgs*, RadStream);
+int  r4d_rad_ar_rmsnorm_4rank(const RadArgs*, RadStream);   /* speed-041 */
 int  r4d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int  r4d_rad_ar_hc_write(const RadArgs*, RadStream);
 /* ar_hc_write at four ranks, exact wire only, on an instance of the wide family keyed by its own

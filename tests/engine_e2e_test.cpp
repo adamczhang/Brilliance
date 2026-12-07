@@ -5504,6 +5504,46 @@ TEST(a_weight_sidecar_serves_its_entries_in_place_of_the_containers) {
     Ran s4 = radiance(w.llama_rad, with_side(d / "reshape.rad"));
     CHECK(s4.status != 0);
     CHECK(has(s4.log, "it does not reshape it"));
+
+    /* Brilliance: an extension sidecar (sidecar.kind extension, rad-sidecar --mmproj) adds entries and metadata
+     * instead. Refused: one naming an entry the container holds, one whose metadata changes a value the container
+     * states. Served: new entries (here one no plugin declares) and a new key leave llama.rad's numbers as they are. */
+    auto extension = [&](const std::string& path, const std::string& name, const char* key, const char* val) {
+        rad::RadWriter wr;
+        if (wr.begin(path.c_str()) != 0) return false;
+        wr.set_arch(f.str(f.header().arch_id));
+        wr.meta_i("sidecar.container_bytes", f.size());
+        wr.meta_s("sidecar.kind", "extension");
+        if (key) wr.meta_s(key, val);
+        rad::RadWriter::Weight ww;
+        ww.name = name;
+        ww.enc = rad_enc_plain(RAD_BF16);
+        ww.rank = 1;
+        ww.shape[0] = 64;
+        std::vector<uint8_t> zeros(128, 0);
+        const void* pl[1] = { zeros.data() };
+        if (wr.add_weight(ww, pl) < 0) { wr.abort(); return false; }
+        return wr.finish() == 0;
+    };
+    REQUIRE(extension(d / "ext_replace.rad", "output.weight", nullptr, nullptr));
+    a[1] = d / "s5";
+    Ran s5 = radiance(w.llama_rad, with_side(d / "ext_replace.rad"));
+    CHECK(s5.status != 0);
+    CHECK(has(s5.log, "replaces none"));
+    REQUIRE(extension(d / "ext_meta.rad", "v.extra.weight", "n_embd", "12345"));
+    a[1] = d / "s6";
+    Ran s6 = radiance(w.llama_rad, with_side(d / "ext_meta.rad"));
+    CHECK(s6.status != 0);
+    CHECK(has(s6.log, "changes none"));
+    REQUIRE(extension(d / "ext_ok.rad", "v.extra.weight", "extension.note", "added"));
+    a[1] = d / "s7";
+    Ran s7 = radiance(w.llama_rad, with_side(d / "ext_ok.rad"));
+    REQUIRE_RAN(s7);
+    CHECK(has(s7.log, "weight sidecar (extension): 1 entries"));
+    CHECK(has(s7.log, "1 metadata keys"));
+    const bool same0 = same_recording(ref0, d / "s7", &why);
+    if (!same0) fprintf(stderr, "    extension sidecar vs llama.rad: %s\n", why.c_str());
+    CHECK(same0);
 }
 
 RAD_TEST_MAIN()

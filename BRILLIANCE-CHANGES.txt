@@ -4,10 +4,10 @@ Brilliance is a fork of Radiance (https://codeberg.org/StillDeadcode/radiance), 
 Apache License 2.0 (LICENSE; NOTICE credits Radiance's authors). This tree is upstream's
 commit 9daa52a91e309dd98982d2e9cb3209eae2bbc734 plus the Windows port.
 As section 4(b) of the licence asks, this file states which of upstream's files Brilliance
-has changed: the 504 listed under "Modified" carry changes made for Brilliance. Files under
+has changed: the 527 listed under "Modified" carry changes made for Brilliance. Files under
 "Added" are Brilliance's own. Every other file is upstream's, unchanged.
 
-Modified (504)
+Modified (527)
 
   .gitignore
   CMakeLists.txt
@@ -23,6 +23,7 @@ Modified (504)
   arch/common/rad_block_audio_codec.h
   arch/common/rad_block_glm_router.h
   arch/common/rad_block_hc.h
+  arch/common/rad_block_mlp_q.h
   arch/common/rad_block_moe_q.h
   arch/common/rad_block_mtp_hc.h
   arch/common/rad_glm_tp.h
@@ -30,6 +31,7 @@ Modified (504)
   arch/deepseek41/ds41_vision.h
   arch/inkling2/inkling2.cpp
   arch/ltx2/ltx2.cpp
+  arch/nemotron35_embed/nemotron35_embed.cpp
   arch/qwen4exp_fp8/qwen4exp_fp8.cpp
   cmake/RadAddPlugin.cmake
   cmake/radiance-config.cmake.in
@@ -60,10 +62,12 @@ Modified (504)
   core/engine_hostmem.cpp
   core/engine_hostmem.h
   core/engine_mm.cpp
+  core/engine_priv.h
   core/engine_probe.cpp
   core/fleet/config.cpp
   core/fleet/config.h
   core/fleet/fleet.cpp
+  core/format/checkpoint.cpp
   core/format/radfile.cpp
   core/format/radfile.h
   core/format/safetensors.cpp
@@ -158,6 +162,8 @@ Modified (504)
   core/server/sink.h
   core/server/speech_stream.cpp
   core/server/videos.cpp
+  core/text/chat.cpp
+  core/text/chat.h
   core/text/chatfmt.cpp
   core/text/chatparse.cpp
   core/text/tokenizer.h
@@ -175,7 +181,9 @@ Modified (504)
   data/kbench_rows/kbench_rows_kernels_moe_libr4d.txt
   data/kernels_moe.rkb
   docs/ARCHITECTURES.md
+  docs/GUIDE.md
   docs/OPS.md
+  docs/TOOLS.md
   kernelcommon/rad_ar_entry.h
   kernelcommon/rad_gpu_fp8_layout.h
   kernelcommon/rad_gpu_shapes.h
@@ -301,6 +309,8 @@ Modified (504)
   libhalo/halo_rows.cpp
   libhalo/halo_sam_attn_bf16.hip
   libhalo/halo_vsa.hip
+  libquant/lq_ggml_planes.cpp
+  libquant/lq_ggml_planes.h
   libquant/lq_ggml_port.cpp
   libquant/lq_ggml_port.h
   libquant/lq_ggml_tables.cpp
@@ -352,6 +362,13 @@ Modified (504)
   libr4d/r4d_chain.h
   libr4d/r4d_dflash_conv_body.h
   libr4d/r4d_ds41_elem.hip
+  libr4d/r4d_ds41_gg_mr_forms.h
+  libr4d/r4d_ds41_ggml.hip
+  libr4d/r4d_ds41_ggml.inc
+  libr4d/r4d_ds41_ggml_layout.cpp
+  libr4d/r4d_ds41_ggml_mr.h
+  libr4d/r4d_ds41_ggml_mr.hip
+  libr4d/r4d_ds41_ggml_shapes.inc
   libr4d/r4d_ds41_sparse.hip
   libr4d/r4d_ds41_walk.hip
   libr4d/r4d_dsa.hip
@@ -390,6 +407,7 @@ Modified (504)
   libr4d/r4d_moe_iqr.hip
   libr4d/r4d_moe_mxfp4.hip
   libr4d/r4d_moe_sort.h
+  libr4d/r4d_nemotron_bf16.hip
   libr4d/r4d_plugin.h
   libr4d/r4d_qk_norm_rope_gate.hip
   libr4d/r4d_qsa_score_bf16.hip
@@ -429,6 +447,7 @@ Modified (504)
   tests/chatparse_test.cpp
   tests/checkpoint_test.cpp
   tests/config_test.cpp
+  tests/convert_test.cpp
   tests/cputail_test.cpp
   tests/cvec_test.cpp
   tests/dashboard_test.cpp
@@ -482,6 +501,7 @@ Modified (504)
   tests/sched_test.cpp
   tests/server_test.cpp
   tests/shape_test.cpp
+  tests/shard_auto_test.cpp
   tests/share_test.cpp
   tests/shipped_plugins_test.cpp
   tests/spark25_validation.py
@@ -489,6 +509,7 @@ Modified (504)
   tests/spechub_device_test.cpp
   tests/speech_stream_test.cpp
   tests/speech_test.cpp
+  tests/text_test.cpp
   tests/tiny_model.h
   tests/tokenizer_test.cpp
   tests/torch_zip_test.cpp
@@ -499,6 +520,7 @@ Modified (504)
   tests/work_counter.h
   tools/CMakeLists.txt
   tools/dashboard_embed.py
+  tools/gg_mr_forms.py
   tools/iface.cpp
   tools/kbench_core.cpp
   tools/kbench_core.h
@@ -506,6 +528,7 @@ Modified (504)
   tools/rad_add_vision.cpp
   tools/rad_convert.cpp
   tools/rad_kbench.cpp
+  tools/rad_sidecar.cpp
   tools/rad_tokcheck.cpp
   tools/vhead.py
   vendor/SHA256SUMS
@@ -514,11 +537,12 @@ Modified (504)
   vendor/llama/common/jinja/value.cpp
   vendor/llama/src/unicode.cpp
 
-Added (445)
+Added (557)
 
   .gitattributes
   RADIANCE-README.md
   REFERENCE.md
+  arch/common/rad_block_pixtral.h
   arch/deepseek41/CONTRACT.md
   arch/hyv4flash/CMakeLists.txt
   arch/hyv4flash/chat.h
@@ -531,6 +555,10 @@ Added (445)
   arch/hyv4flash/hyv4flash_indexer.h
   arch/hyv4flash/hyv4flash_moe.h
   arch/hyv4flash/hyv4flash_vision.h
+  arch/mistral3/CMakeLists.txt
+  arch/mistral3/mistral3.cpp
+  arch/mistral3/mistral3_chat.h
+  arch/mistral3/mistral3_rope.h
   core/diag/linkprobe.cpp
   core/diag/linkprobe.h
   core/engine_linkprobe.cpp
@@ -564,6 +592,7 @@ Added (445)
   data/kbench_rows/kbench_rows_kernels_moe_libgeneric.txt
   data/kernels_hy4.py
   data/kernels_hy4.rkb
+  data/recipes/glm53-kda-bf16x12.recipe
   data/recipes/hy4-flash-bf16-f32.recipe
   data/recipes/hy4-flash-bf16.recipe
   data/recipes/hy4-flash-dfly-i8.recipe
@@ -588,11 +617,13 @@ Added (445)
   libr4d/r4d_ar_wide_coded.h
   libr4d/r4d_ar_wide_host.h
   libr4d/r4d_ar_wide_host.hip
+  libr4d/r4d_ar_wide_lean.hip
   libr4d/r4d_ar_wide_rs.hip
   libr4d/r4d_ar_wide_ts.hip
   libr4d/r4d_ar_wide_tw.hip
   libr4d/r4d_ar_wide_x.h
   libr4d/r4d_attn_kv_sink_h256.hip
+  libr4d/r4d_attn_paged_h128_gqa12.hip
   libr4d/r4d_dfly.hip
   libr4d/r4d_engram_bf16.hip
   libr4d/r4d_idx_pool_gated_f32.hip
@@ -606,6 +637,87 @@ Added (445)
   libr4d/r4d_mla_sink.hip
   libref/ref_dfly.cpp
   libref/ref_hy4.cpp
+  plugin/ktqi/CMakeLists.txt
+  plugin/ktqi/LICENSE
+  plugin/ktqi/LICENSES/MIT-exllamav3.txt
+  plugin/ktqi/NOTICE
+  plugin/ktqi/UPSTREAM
+  plugin/ktqi/ktq_arch/ktqi_moe_bank.h
+  plugin/ktqi/ktqi/CMakeLists.txt
+  plugin/ktqi/ktqi/README.md
+  plugin/ktqi/ktqi/embed_ktqi.cpp
+  plugin/ktqi/ktqi/embed_ktqi.h
+  plugin/ktqi/ktqi/embed_ktqi.hip
+  plugin/ktqi/ktqi/embed_tq.cpp
+  plugin/ktqi/ktqi/embed_tq.h
+  plugin/ktqi/ktqi/embed_tq.hip
+  plugin/ktqi/ktqi/ktqdense.h
+  plugin/ktqi/ktqi/ktqdense_device.hip.h
+  plugin/ktqi/ktqi/ktqi.h
+  plugin/ktqi/ktqi/ktqi_8a8.hip.h
+  plugin/ktqi/ktqi/ktqi_a8.h
+  plugin/ktqi/ktqi/ktqi_a8_dev.h
+  plugin/ktqi/ktqi/ktqi_a8_gemm.hip
+  plugin/ktqi/ktqi/ktqi_a8_prep.hip
+  plugin/ktqi/ktqi/ktqi_a8q.hip.h
+  plugin/ktqi/ktqi/ktqi_chain.hip.h
+  plugin/ktqi/ktqi/ktqi_dev.h
+  plugin/ktqi/ktqi/ktqi_mad.hip.h
+  plugin/ktqi/ktqi/ktqi_moe.h
+  plugin/ktqi/ktqi/ktqi_moe.hip.h
+  plugin/ktqi/ktqi/ktqi_moe_dev.h
+  plugin/ktqi/ktqi/ktqi_moe_mad_frac.hip
+  plugin/ktqi/ktqi/ktqi_moe_mad_int.hip
+  plugin/ktqi/ktqi/ktqi_nt.hip.h
+  plugin/ktqi/ktqi/ktqi_nt_mad_frac.hip
+  plugin/ktqi/ktqi/ktqi_nt_mad_int.hip
+  plugin/ktqi/ktqi/ktqi_pin.h
+  plugin/ktqi/ktqi/ktqi_plan.h
+  plugin/ktqi/ktqi/ktqi_plan_tab.h
+  plugin/ktqi/ktqi/ktqi_rate.hip.h
+  plugin/ktqi/ktqi/ktqi_rerank.hip
+  plugin/ktqi/ktqi/ktqi_rerank_dev.h
+  plugin/ktqi/ktqi/ktqi_slot_table.h
+  plugin/ktqi/ktqi/ktqr4d_common.hip.h
+  plugin/ktqi/ktqi/ktqr4d_dev.h
+  plugin/ktqi/ktqi/ktqr4d_gemm_fields.h
+  plugin/ktqi/ktqi/moe.c
+  plugin/ktqi/ktqi/moe_ref.c
+  plugin/ktqi/ktqi/nt.c
+  plugin/ktqi/ktqi/pin.c
+  plugin/ktqi/ktqi/rerank.c
+  plugin/ktqi/ktqi/rerank_ref.c
+  plugin/ktqi/ktqi/rows.c
+  plugin/ktqi/ktqi/tests/bench_twopass.hip
+  plugin/ktqi/ktqi/tests/embed_ktqi_gpu_test.hip
+  plugin/ktqi/ktqi/tests/embed_ktqi_test.cpp
+  plugin/ktqi/ktqi/tests/ktqi_gpu_test.hip
+  plugin/ktqi/ktqi/tests/ktqi_moe_host_test.cpp
+  plugin/ktqi/ktqi/tests/ktqi_moe_schema_test.cpp
+  plugin/ktqi/ktqi/tests/ktqi_plan_tab_test.cpp
+  plugin/ktqi/ktqi/tests/ktqi_plan_test.c
+  plugin/ktqi/ktqi/tests/ktqi_rerank_host_test.c
+  plugin/ktqi/ktqi/tests/ktqi_slot_test.cpp
+  plugin/ktqi/ktqi/tests/ktqi_twopass_frag.cpp
+  plugin/ktqi/ktqi/tests/ktqi_twopass_host_test.c
+  plugin/ktqi/ktqi/tests/ktqi_twopass_ref.c
+  plugin/ktqi/ktqi/tests/ktqi_twopass_ref.h
+  plugin/ktqi/ktqi/tests/moe_fixture.h
+  plugin/ktqi/ktqi/tests/test_aq.hip
+  plugin/ktqi/ktqi/tests/test_ks.hip
+  plugin/ktqi/ktqi/tests/test_moe.hip
+  plugin/ktqi/ktqi/tests/test_r16.hip
+  plugin/ktqi/ktqi/tests/test_rerank.hip
+  plugin/ktqi/ktqi/tests/test_twopass.hip
+  plugin/ktqi/ktqimport/common/ktq_decode.c
+  plugin/ktqi/ktqimport/common/ktq_decode.h
+  plugin/ktqi/ktqimport/common/ktqi_decode.c
+  plugin/ktqi/ktqimport/common/ktqi_decode.h
+  plugin/ktqi/ktqimport/include/ktq_act.h
+  plugin/ktqi/ktqimport/include/ktqi_abi.h
+  plugin/ktqi/ktqimport/include/ktqi_encoding.h
+  plugin/ktqi/ktqimport/include/ktqi_moe_abi.h
+  plugin/ktqi/ktqimport/include/ktqi_rerank.h
   tests/ar_bytes_test.cpp
   tests/data/chat/hy4flash/LICENSE
   tests/data/chat/hy4flash/NOTICE
@@ -647,8 +759,11 @@ Added (445)
   tests/hyv4flash_calib_test.cpp
   tests/hyv4flash_chat_test.cpp
   tests/hyv4flash_convert_test.cpp
+  tests/kld_pin_plan_test.cpp
   tests/link_probe_test.cpp
   tests/ltx2_vocoder_names_test.cpp
+  tests/mistral3_rope_test.cpp
+  tests/mistral3_vision_test.cpp
   tests/mkhy4mmgolden.py
   tests/ngram_auto_test.cpp
   tests/ngram_prefetch_test.cpp
@@ -666,6 +781,7 @@ Added (445)
   tests/r4d_emu/test_mla_kv.cpp
   tests/r4d_emu/test_mla_sink.cpp
   tests/r4d_mbsec_test.cpp
+  tests/r4d_selftest_modes.sh
   tests/ref_hy4_ops_test.cpp
   tests/stoplog_test.cpp
   tests/table_fill_test.cpp
@@ -676,6 +792,8 @@ Added (445)
   tools/hf_logits_to_kld.py
   tools/hy4flash_ready.py
   tools/hy4flash_rollback_gate.py
+  tools/rad_drafter.cpp
+  tools/rad_sidecar_mmproj.cpp
   tools/rad_warm_bench.cpp
   vendor/patches/0023-unicode-a-16-bit-wchar_t-keeps-one-unit-per-codepoint.patch
   vendor/patches/0025-jinja-str-format-and-none-membership.patch
@@ -724,6 +842,8 @@ Added (445)
   win/device/coll_trace.h
   win/device/hip_copy.hip
   win/device/hipnative.cpp
+  win/device/list_cards.cpp
+  win/device/list_cards.h
   win/device/pin_ledger.h
   win/device/stall_watch.h
   win/device/stream_card.h
@@ -789,6 +909,9 @@ Added (445)
   win/licenses/pal-zstd.LICENSE
   win/licenses/pal.LICENSE
   win/licenses/radiance-exl3.NOTICE
+  win/licenses/radiance-ktq-exllamav3.LICENSE
+  win/licenses/radiance-ktq.LICENSE
+  win/licenses/radiance-ktq.NOTICE
   win/licenses/rocclr.LICENSE
   win/licenses/rocm-kpack.LICENSE
   win/licenses/rocr-hsa-runtime.LICENSE
@@ -809,6 +932,7 @@ Added (445)
   win/model-licenses/krea-2-turbo-iq8r-notice.txt
   win/model-licenses/ltx-2.5-distilled-iq8r-notice.txt
   win/model-licenses/ltx-2.x-community-license.txt
+  win/model-licenses/mistral-modified-mit.txt
   win/model-licenses/muse-glimmer-usage-policy.txt
   win/model-licenses/nemotron-3.5-rerank-notice.txt
   win/model-licenses/openmdw-1.1.txt
@@ -825,16 +949,19 @@ Added (445)
   win/package.ps1
   win/profiles/deepseek41-2card-oneproc.yaml
   win/profiles/deepseek41-2card.yaml
+  win/profiles/deepseek41-4card-b32.yaml
   win/profiles/deepseek41-4card.yaml
   win/profiles/embeddinggemma2-1card.yaml
+  win/profiles/ernie55-2card-iqr.yaml
   win/profiles/ernie55-4card-b32.yaml
+  win/profiles/ernie55-4card-iq3rs-dspark.yaml
+  win/profiles/ernie55-4card-iq3rs-ppc-dspark-b32.yaml
   win/profiles/ernie55-4card-ppc-b32.yaml
   win/profiles/ernie55-4card-ppc.yaml
   win/profiles/ernie55-4card.yaml
   win/profiles/ernie55-expert-profile.json
   win/profiles/flashnext-1card.yaml
   win/profiles/flashnext-2card-512k.yaml
-  win/profiles/flashnext-2card-fast.yaml
   win/profiles/flashnext-2card.yaml
   win/profiles/flashnext-4card-b32.yaml
   win/profiles/flashnext-4card.yaml
@@ -844,30 +971,35 @@ Added (445)
   win/profiles/glm53-expert-profile.json
   win/profiles/glm53-flash-4card-b32.yaml
   win/profiles/glm53-flash-4card-ppc-b32.yaml
+  win/profiles/glm53-flash-4card-ppc-decode-b32.yaml
+  win/profiles/glm53-flash-4card-ppc-decode.yaml
   win/profiles/glm53-flash-4card-ppc.yaml
   win/profiles/glm53-flash-4card.yaml
-  win/profiles/hy4-2card-dfly.yaml
-  win/profiles/hy4-2card-u4.yaml
+  win/profiles/hy4-2card-m300.yaml
   win/profiles/hy4-2card.yaml
   win/profiles/hy4-4card-dfly-u4-b32.yaml
   win/profiles/hy4-4card-dfly-u4.yaml
-  win/profiles/hy4-4card-dfly.yaml
+  win/profiles/hy4-4card-m410-b32.yaml
+  win/profiles/hy4-4card-m410.yaml
+  win/profiles/hy4-expert-profile.json
   win/profiles/inkling2-mini-iqr-v4-1card.yaml
   win/profiles/krea2-turbo-1card.yaml
   win/profiles/ltx-2.5-1card.yaml
   win/profiles/minicpm5-2b-1card.yaml
+  win/profiles/ministral3-3b-1card.yaml
+  win/profiles/mistral-medium-35-4card-b32-eagle.yaml
+  win/profiles/mistral-medium-35-4card-b32-q4ks-eagle.yaml
+  win/profiles/mistral-medium-35-4card-b32-vision.yaml
+  win/profiles/mistral-medium-35-4card-b32.yaml
   win/profiles/muse-glimmer-30b-2card.yaml
   win/profiles/nemotron-rerank-1card.yaml
   win/profiles/qwen-image-1card.yaml
-  win/profiles/qwen27-8k-plain.yaml
   win/profiles/qwen27-iq8r-1card.yaml
   win/profiles/qwen27-iq8r-2card.yaml
   win/profiles/qwen27-preview.yaml
   win/profiles/qwen3-asr-1card.yaml
   win/profiles/qwen36-35b-2card.yaml
   win/profiles/qwen4-35b-1card-df2-fixed.yaml
-  win/profiles/qwen4-35b-1card-df2-ngram-ram.yaml
-  win/profiles/qwen4-35b-1card-df2-nodraft.yaml
   win/profiles/qwen4-35b-1card-df2.yaml
   win/profiles/qwen4-35b-1card-mtp.yaml
   win/profiles/qwen4-35b-iq4r-2card.yaml
@@ -893,6 +1025,7 @@ Added (445)
   win/tests/pin_limit_test.cpp
   win/tests/plan_only_cli_test.cmake
   win/tests/rad_export_cmd_test.ps1
+  win/tests/radiance_subcommands_test.ps1
   win/tests/rank_report_test.ps1
   win/tests/selftest_ref_path_test.cpp
   win/tests/serve_hip_probe_test.ps1
@@ -911,6 +1044,7 @@ Added (445)
   win/tools/capture_proxy.py
   win/tools/check-yaml.ps1
   win/tools/clean-rebuild.ps1
+  win/tools/devcode_compare.py
   win/tools/docs_check.py
   win/tools/fixtures/opencode-disk-after-tool.json
   win/tools/fixtures/stoplog/tp2-retire-bounded.log
@@ -941,6 +1075,7 @@ Added (445)
   win/tools/qualify_api.py
   win/tools/rank-report.ps1
   win/tools/reach_sweep.py
+  win/tools/recommended_quants.py
   win/tools/reload-server.ps1
   win/tools/replay_chat.py
   win/tools/sampler_fidelity.py
@@ -961,3 +1096,7 @@ Added (445)
   win/tools/test-log.ps1
   win/tools/ttft_probe.py
   win/tools/vm-mirror.ps1
+
+Removed from upstream (1)
+
+  arch/nemotron35_embed/pixtral.h

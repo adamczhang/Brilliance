@@ -112,6 +112,11 @@ public:
      * The engine uses this path. */
     int load_from_vocab(const Vocab& v);
 
+    /* Brilliance: a template that only renders a pooled model's `messages` input (an embedding
+     * model or a reranker) serves no tools, so a failed tool probe is not worth a warning. Set
+     * before load(). */
+    void set_tools_unused(bool v) { tools_unused_ = v; }
+
     bool ready() const;
     const ChatCaps& caps() const;
     const std::string& source() const;
@@ -130,6 +135,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    bool tools_unused_ = false;
 };
 
 }  /* namespace rad */

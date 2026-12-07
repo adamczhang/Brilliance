@@ -374,6 +374,16 @@ int Engine::ppc_admit(int64_t pool, int64_t pinned_other, int64_t ram_store, int
     }
     if (st < 0) {
         RAD_ERR("process-per-card: the job does not fit: %s", out.why.c_str());
+        /* Brilliance (ppcfast-041): the setting that fits. A rank's posted pool is its share of
+         * host-pool-mib (the job's total, split over the ranks) plus what else it pins in that
+         * pool (the token embedding, a tower); the hint above is in those terms. */
+        const int64_t share = rank_cfg_.empty() ? 0 : rank_cfg_[0].host_pool_mib * ((int64_t)1 << 20);
+        const int64_t extra = pool - share;
+        if (cfg_.ppc_rank == 0 && out.max_pool > extra && extra >= 0)
+            RAD_ERR("process-per-card: host-pool-mib %lld fits (the job's total: %s a rank for the "
+                    "experts, beside the %s each rank's pool also holds)",
+                    (long long)((out.max_pool - extra) / ((int64_t)1 << 20) * cfg_.tp),
+                    ppc::gib_text(out.max_pool - extra).c_str(), ppc::gib_text(extra).c_str());
         return st;
     }
     if (cfg_.ppc_rank == 0)

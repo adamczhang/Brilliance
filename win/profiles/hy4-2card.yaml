@@ -29,11 +29,11 @@
 #   .\serve.ps1 hy4-2card -Fetch -Bus 3,9     fetch the model if it is not whole, then serve it
 #   .\serve.ps1 hy4-2card -Bus 3,9
 #
-# The model file: keptn/hy4-flash-iqr-v4 on Hugging Face, hy4-flash-iqr-v4-u3.rad, 128.61 GiB
+# The model file: keptn/hy4-flash-iqr on Hugging Face, hy4-flash-iqr-v4-u3.rad, 128.61 GiB
 # (138,093,449,672 bytes), SHA-256 c4a80918139f2bae4d097976fd2794ca3f1f56e9ea7eb60600188c45f4f5e7aa.
 # Tencent Hy License 1.0 (/terms/licenses/tencent-hy-1.0; a separate licence for large MaaS
 # businesses, TERMS-OF-USE.md).
-# brilliance-fetch: keptn/hy4-flash-iqr-v4 main hy4-flash-iqr-v4-u3.rad
+# brilliance-fetch: keptn/hy4-flash-iqr 2a4bbd5d2c50aa63f9484b4db952080af52dc940 hy4-flash-iqr-v4-u3.rad
 #
 # The cards: name the two with -Bus (the pair on the widest links). Windows HIP determines device
 # order. The engine's startup report shows each serving rank and its PCI address.

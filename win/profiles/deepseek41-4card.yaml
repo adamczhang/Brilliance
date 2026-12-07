@@ -1,6 +1,9 @@
 # Brilliance profile: DeepSeek-V4.1-Flash-1017 (the stock UD-IQ1_S RAD2 file: IQ1_S and IQ2_XXS
 # routed experts) on four Radeon AI PRO R9700s, tensor parallel (TP4), every routed expert on the
-# cards. A short-context baseline: 4,096 tokens, one request, a bf16 KV cache, plain decoding.
+# cards. A short-context baseline: 4,096 tokens, two requests at once, a bf16 KV cache, plain decoding.
+# max-num-seqs 1 -> 2 (the 0.4.1 speed card, 2026-12-06, the -b32 variant on buses 3, 6, 9 and 32): two
+# and four requests at once raised the total 60% and 39% (116 and 162 tok/s against 72.7 for one), and
+# the KV cache at max-num-seqs 4 held 2.4 full-length (4,096-token) sessions, so two is the most that fits.
 # Runs, not yet qualified: it loads, serves raw completions (with the BOS this profile adds) and
 # chat with thinking on and off, and stops cleanly on Ctrl-Break. No soak, stop or concurrency
 # checks have run on it.
@@ -30,6 +33,26 @@
 #                                 one. Served without this profile, send that token yourself.
 #   kernels: libr4d,libref        the card kernels, and the reference library for the host-side
 #                                 rows (libavx has no rows for this model's new ops yet).
+#
+# Two decode switches from Radiance 2.6 (upstream PR #836), set by the brilliance-env line below
+# (the launcher applies it; radiance --config started by hand runs without them):
+#   RADIANCE_DS41_STEP_TRIM=7     three trims of the step's program (the shared expert's gate_up
+#                                 under the router's projection, each layer's router writing its own
+#                                 row of the routing table, the shared arm's ones plane filled once
+#                                 a step); no output byte changes.
+#   RADIANCE_R4D_MOE_LIVE=1       the IQ2_XXS routed-expert kernel walks only the experts that have
+#                                 rows at a decode step; the same tiles, the same bits.
+# PR #836's other two switches do nothing here: RADIANCE_DS41_CHAIN needs chained launches, which
+# Windows' backend does not have, and RADIANCE_DS41_AR_PCN3 acts at three ranks only (four ranks
+# always fuse). To run without the two for a start: -Env RADIANCE_DS41_STEP_TRIM=0,RADIANCE_R4D_MOE_LIVE=0.
+# brilliance-env: RADIANCE_DS41_STEP_TRIM=7,RADIANCE_R4D_MOE_LIVE=1
+#
+# Speed on the test machine (2026-12-06, Brilliance 0.4.1, buses 3, 6, 9 and 32, each R9700 at -20%
+# power / -50 mV / VRAM 2518 MHz; one client, 8 greedy chat prompts; measured with
+# deepseek41-4card-b32, this profile with the fourth card kept about 1 GiB lighter): decode about
+# 78.5 tok/s with the switches, 73.9 without (that arm was the session's first load, on a cold file
+# cache, so the switches' share of the gap is smaller than it looks); prefill about 1,740 tok/s at
+# 2K; greedy output identical with and without the switches (token ids and log-probabilities).
 #
 # Memory on the test machine: about 29.7 GiB of VRAM a card held, and about 21 GiB less host
 # memory available while it served (the pinned pool and mailboxes; the Engram table's pages are
@@ -74,7 +97,7 @@ models:
     placement: expert_tiered
     host-pool-mib: 16384
     max-model-len: 4096
-    max-num-seqs: 1
+    max-num-seqs: 2
     max-num-batched-tokens: 512
     kv-cache-dtype: bf16
     num-speculative-tokens: 0

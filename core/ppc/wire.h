@@ -32,7 +32,9 @@ namespace ppc {
 
 constexpr uint32_t kCmdMagic   = 0x444d4350u;   /* "PCMD" */
 constexpr uint32_t kSampMagic  = 0x504d5350u;   /* "PSMP" */
-constexpr uint16_t kWireVersion = 1;
+/* 2 (ppcdraft-041): drafter passes are released with records, and a sampler packet may describe a
+ * drafter's greedy build (SampHdr::greedy), which version 1 refused. */
+constexpr uint16_t kWireVersion = 2;
 
 /* FNV-1a over `n` bytes, continuing from `h` (the audit's checksum). */
 inline uint64_t fnv1a(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
@@ -228,7 +230,11 @@ template <class T> bool read_pod(const CmdSection& s, T* out) {
  * [n_seq, max_hist] int32 (any_hist); DRY marks [n_seq, max_hist] u8 (any_brk); n-gram pairs
  * [n_seq, 2] int32 (any_ngram); whitelist [n_seq, mask_words] u32 (any_wl); then, for each row
  * with RAD_SP_MASK, its mask [mask_words] u32. Mask and whitelist rows are this follower's own
- * window, cut on rank 0. */
+ * window, cut on rank 0.
+ *
+ * `greedy` (version 2): rank 0 staged a drafter pass's greedy build (Sampler::build_greedy) of
+ * n_seq rows. The packet is the header alone; the follower makes the same build itself, into its
+ * own greedy stage, so it never writes the stage the step's sampler may still be uploading. */
 struct SampHdr {                /* 64 B */
     uint32_t magic;
     uint16_t version;

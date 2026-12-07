@@ -295,6 +295,8 @@ static const int64_t kArWire6Chunk = 512;
  * wire, on the compressed one when a chunk tiles the row. The preceding block asks the same
  * question before skipping its own collective. */
 inline bool ar_fused_ok(const Geom& g, int64_t T) {
+    /* Brilliance (speed-041): four ranks only where the plugin asked (Geom::ar4_norm_rows). */
+    if (g.world == 4) return g.ar4_norm_rows > 0 && T >= 1 && T <= g.ar4_norm_rows && g.n_embd > 0;
     if (g.world != 2 || T * g.n_embd <= 0) return false;
     return ar_wire_is_exact(g, T) || (g.n_embd % kArWire6Chunk) == 0;
 }
@@ -464,6 +466,9 @@ struct NormQuant {
     rad_buf    res = 0;
     rad_op     op = 0;
     rad_op     op_add = 0;
+    /* Brilliance (speed-041): plain with a residual and Geom::fuse_add_norm, the add and the norm as
+     * one `add_rmsnorm` launch (op_add and op stay declared beside it). */
+    rad_op     op_addn = 0;
     /* The same op with the preceding all-reduce folded in, declared when the caller passes
      * `fuse_ar` (this norm is the collective's sole consumer). Both forms are declared and step()
      * chooses, since the wire depends on T; the predecessor asks the same question and skips its
@@ -486,6 +491,7 @@ struct NormQuant {
     /* The op this step runs: the fused form for the step's wire if declared, else the plain op. */
     rad_op pick(int64_t T) const {
         if (op_arn && ar_wire_is_exact(gm, T)) return op_arn;
+        if (op_arn && gm.world == 4 && ar_fused_ok(gm, T)) return op_arn;   /* plain only */
         if (op_arn6 && ar_fused_ok(gm, T)) return op_arn6;
         return op;
     }
@@ -506,7 +512,7 @@ inline int NormQuant::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad
     gm = g;
     this->n = n;                    /* the parameter shadows the member; the member is the pitch */
     plain = !a.cq() && !a.cs();
-    op_add = op_arn = op_arn6 = 0;
+    op_add = op_arn = op_arn6 = op_addn = 0;
     if (plain) {
         if (!src || !a.x || !w || n <= 0 || (!res && fuse_ar != kArNone))
             return RAD_E_INVAL;
@@ -524,6 +530,41 @@ inline int NormQuant::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad
                                RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype)), RAD_WEIGHTS(w)),
                 {res ? res : src}, {a.x});
         if (!op) return RAD_E_INVAL;
+        if (res && g.fuse_add_norm && rad_op_declared(b, "add_rmsnorm")) {
+            op_addn = RAD_OP(b, "add_rmsnorm",
+                             RAD_PARAMS(RAD_RANGE("M", 1, M), RAD_INT("n", n), RAD_F64("eps", g.eps),
+                                        RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype)),
+                             RAD_WEIGHTS(w));
+            if (op_addn && rad_op_resolved(b, op_addn)) {
+                rad_buf rd2[2] = { res, src };
+                rad_buf wr2[2] = { res, a.x };
+                rad_op_reads (b, op_addn, rd2, 2);
+                rad_op_writes(b, op_addn, wr2, 2);
+            } else {
+                op_addn = 0;
+            }
+        }
+        /* Brilliance (speed-041): the four-rank junction, at the heights the plugin bounded it to. A
+         * plugin that sets Geom::ar4_norm_rows has every predecessor skip its all-reduce on
+         * ar_fused_ok, so a norm that cannot take it must fail the load, not run without it. */
+        if (res && fuse_ar != kArNone && g.world == 4 && g.ar4_norm_rows > 0) {
+            const int64_t M4 = M < g.ar4_norm_rows ? M : g.ar4_norm_rows;
+            op_arn = RAD_OP(b, "ar_rmsnorm",
+                            RAD_PARAMS(RAD_RANGE("M", 1, M4), RAD_INT("n", n),
+                                       RAD_F64("eps", g.eps), RAD_INT("world_size", g.world),
+                                       RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                            RAD_WEIGHTS(w));
+            if (!op_arn || !rad_op_resolved(b, op_arn)) {
+                fprintf(stderr, "radiance: the four-rank all-reduce + norm junction (ar_rmsnorm at "
+                                "world_size 4, up to %lld rows) resolves to no kernel here\n",
+                        (long long)M4);
+                return RAD_E_UNSUPPORTED;
+            }
+            rad_buf rd4[2] = { src, res };
+            rad_buf wr4[3] = { src, res, a.x };
+            rad_op_reads (b, op_arn, rd4, 2);
+            rad_op_writes(b, op_arn, wr4, 3);
+        }
         if (res && fuse_ar != kArNone && g.world == 2) {
             op_arn = rw(b, RAD_OP(b, "ar_rmsnorm",
                             RAD_PARAMS(RAD_RANGE("M", 1, M), RAD_INT("n", n),
@@ -631,9 +672,14 @@ inline void NormQuant::step_plain(RadCtx* c, int64_t T, int64_t r0, int64_t rows
 inline void NormQuant::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
     if (rows <= 0) rows = T - r0;
     if (plain) {
-        if (op_arn && ar_wire_is_exact(gm, rows)) {
+        if (op_arn && (ar_wire_is_exact(gm, rows) || (gm.world == 4 && ar_fused_ok(gm, rows)))) {
             RAD_ISSUE_N(c, op_arn, rows, brow_slice(src, r0, rows, n),
                         brow_slice(res, r0, rows, n), RAD_W(w), brow_slice(a.x, r0, rows, n));
+            return;
+        }
+        if (op_addn) {
+            RAD_ISSUE_N(c, op_addn, rows, brow_slice(res, r0, rows, n), brow_slice(src, r0, rows, n),
+                        RAD_W(w), brow_slice(a.x, r0, rows, n));
             return;
         }
         if (op_add)
@@ -1546,7 +1592,9 @@ inline int LinearQ::probe(RadBuilder* b, Names& nm, const Geom& g, const char* b
     probed_g8 = known ? linear_w8h_group(enc) : (int64_t)RAD_SCALE_GROUP;
     /* llama.cpp's blocks are read against the bf16 plane, as a bf16 weight is. */
     const bool blocks = known && ggml_type_of(enc);
-    reads_x = g.w_bf16 || plain || view || probed_i8 || blocks ||
+    /* bf16x12 (the declare's own path) reads the bf16 plane as a bf16 weight does. */
+    const bool x12 = known && rad_enc_is(&enc, "bf16x12") && enc.n_planes > 0;
+    reads_x = g.w_bf16 || plain || view || probed_i8 || blocks || x12 ||
               (known && (linear_is_w4(enc) || linear_is_row_i8(enc)));
     return RAD_OK;
 }
@@ -1667,10 +1715,58 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
         w = decl_w_n(b, wn, ggml_codes_dtype(enc), { N, K }, access, shard, grp, 0, rp.w, rp.n);
         if (!w) return RAD_E_INVAL;
         if (span_hi > 0) RAD_ARCH_TRY(rad_weight_shard_span(b, w, span_lo, span_hi));
-        op = rw(b, RAD_OP(b, "gemm_nt_ggml",
+        if (g.ggml_fma)   /* Geom::ggml_fma: the multi-row form's fused multiply-adds */
+            op = rw(b, RAD_OP(b, "gemm_nt_ggml",
+                       RAD_PARAMS(RAD_RANGE("M", lo, max_rows > 0 ? max_rows : g.max_tok),
+                                  RAD_INT("N", N), RAD_INT("K", K), RAD_STR("type", ggml),
+                                  RAD_STR("dtype", g.dtype), RAD_INT("fma", 1)),
+                       RAD_WEIGHTS(w)),
+                   { a.x }, { y });
+        else
+            op = rw(b, RAD_OP(b, "gemm_nt_ggml",
+                       RAD_PARAMS(RAD_RANGE("M", lo, max_rows > 0 ? max_rows : g.max_tok),
+                                  RAD_INT("N", N), RAD_INT("K", K), RAD_STR("type", ggml),
+                                  RAD_STR("dtype", g.dtype)),
+                       RAD_WEIGHTS(w)),
+                   { a.x }, { y });
+        return op ? RAD_OK : RAD_E_INVAL;
+    }
+
+    /* ---- bf16x12 (libquant's lossless 12.25-bit packing of a bf16 weight, docs/TOOLS.md), read by
+     * `gemm_nt` at dtype "bf16x12" over the bf16 plane, as decl_linear_bf16 declares it for the bf16
+     * blocks: every bf16x12 row rebuilds the weight's own bf16 values and gives the bf16 row's bytes
+     * (gemm_bf16x12_nt_*). A linear a container keeps bf16 can so be served from a weight sidecar
+     * (rad-sidecar, `bf16x12`) with the same output and a quarter fewer bytes read. Its 32-value
+     * blocks run along K, so a column slice (and this rank's K) must be whole blocks; row parts and
+     * row slices apply as for bf16 (every slice carries the whole escape table). glm-041. */
+    if (known && rad_enc_is(&enc, "bf16x12") && enc.n_planes > 0) {
+        if (stored) {
+            fprintf(stderr, "radiance: '%s' views '%s', which only a block-fp8 linear may\n", wn,
+                    stored);
+            return RAD_E_INVAL;
+        }
+        if (!a.x) {
+            fprintf(stderr, "radiance: '%s' is bf16x12 and its input has no bf16 plane in this "
+                            "model\n", wn);
+            return RAD_E_DTYPE;
+        }
+        const bool col = shard == RAD_SHARD_COL && span_hi > 0;
+        if (K % 32 || (col && (span_lo % 32 || span_hi % 32))) {
+            fprintf(stderr, "radiance: '%s' is bf16x12, whose blocks cover 32 of K, and this rank "
+                            "reads %lld columns%s\n", wn, (long long)K,
+                    col ? " from a slice that cuts a block" : "");
+            return RAD_E_INVAL;
+        }
+        RowParts rp;
+        RAD_ARCH_TRY(rp.set(row_parts, 1, 1, base, "rows"));
+        bf16 = true;
+        w_dtype = enc.plane[0].dtype;
+        w = decl_w_n(b, wn, w_dtype, { N, K }, access, shard, grp, 0, rp.w, rp.n);
+        if (!w) return RAD_E_INVAL;
+        if (span_hi > 0) RAD_ARCH_TRY(rad_weight_shard_span(b, w, span_lo, span_hi));
+        op = rw(b, RAD_OP(b, "gemm_nt",
                    RAD_PARAMS(RAD_RANGE("M", lo, max_rows > 0 ? max_rows : g.max_tok),
-                              RAD_INT("N", N), RAD_INT("K", K), RAD_STR("type", ggml),
-                              RAD_STR("dtype", g.dtype)),
+                              RAD_INT("N", N), RAD_INT("K", K), RAD_STR("dtype", "bf16x12")),
                    RAD_WEIGHTS(w)),
                { a.x }, { y });
         return op ? RAD_OK : RAD_E_INVAL;

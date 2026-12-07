@@ -118,8 +118,32 @@ struct ShardDecision {
     int on = 0;
     std::string why;
 };
+/* Brilliance: under --deterministic the auto trade is weighed as if nothing drafted (one row, no
+ * drafter veto), so a drafter changes no sharding choice and drafting on and off sum the trunk in
+ * the same order (ERNIE-5.5 with DSpark, 2026-12-06: 0 of 10 golden prompts identical otherwise). */
 ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, int mode,
                                   int64_t bytes, int64_t ar_bytes, int32_t ar_hops,
-                                  int64_t mem_bw, const char* bw_src, bool peer, int n_spec);
+                                  int64_t mem_bw, const char* bw_src, bool peer, int n_spec,
+                                  bool deterministic = false);
+
+/* Brilliance: the host memory KL mode pins beside the pools for each step's logits
+ * (engine_kld.cpp: max-num-batched-tokens rows of every rank's vocabulary columns, f32, which add
+ * up to the whole vocabulary once). Zero outside KL mode. The pin plan counts it with the other
+ * late pins, so a table placed in host memory (the token embedding) cannot take the room the load's
+ * own staging needs: on 2026-12-06 an ERNIE-5.5 --kld-record run at four cards pinned the embedding
+ * (1.54 GiB) into the room the 2 GiB prefix tier leaves in KL mode, the 1.54 GiB logits buffer
+ * came on top, and the load ran out of pinned staging windows (1.38 GiB of the cap left for them;
+ * a serving load of the same profile had 2.46 GiB and loaded). */
+inline int64_t kld_logits_pin_bytes(bool kld_mode, int64_t max_tok, int64_t n_vocab) {
+    return kld_mode && max_tok > 0 && n_vocab > 0 ? max_tok * n_vocab * (int64_t)sizeof(float) : 0;
+}
+
+/* Brilliance: a token embedding left to its default stays on the card in KL mode. An offline
+ * scoring run gains nothing from freeing its VRAM, and its pinned logits buffer already takes the
+ * room the table would; pinned, it left the load's staging short (above). A placement named on the
+ * command line or in the profile is kept. */
+inline bool kld_keeps_embedding_on_card(bool kld_mode, bool placement_asked) {
+    return kld_mode && !placement_asked;
+}
 
 }  /* namespace rad */

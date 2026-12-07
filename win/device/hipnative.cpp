@@ -37,6 +37,7 @@
 #include "stall_watch.h"
 #include "coll_trace.h"
 #include "device/aql.h"     /* the AQL test hooks this backend answers in aql.cpp's place */
+#include "device/cvt.h"     /* rad_cvt::pair_ok, for the converting copy */
 #include "rad_format.h"     /* RAD_ALIGN_POOL */
 #include "rad_internal.h"
 #include "os/os.h"
@@ -72,6 +73,9 @@ extern "C" int brl_hip_copy_ranges(void* dst, const void* src, uint64_t prefix,
 extern "C" int brl_hip_copy(void* dst, const void* src, uint64_t bytes, void* stream);
 extern "C" int brl_hip_copy2d(void* dst, uint64_t dpitch, const void* src, uint64_t spitch,
                               uint64_t width, uint64_t height, void* stream);
+extern "C" int brl_hip_cvt2d(void* dst, uint64_t dpitch, int dst_dtype, const void* src,
+                             uint64_t spitch, int src_dtype, uint64_t n, uint64_t height,
+                             void* stream);
 
 /* DXGI for the per-process video-memory budgets, gdi32 for the kernel thunks (D3DKMT*) that count
  * every process's use of a card. Named here so the backend carries its own link needs. */
@@ -2090,6 +2094,61 @@ int n_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
     return RAD_OK;
 }
 
+/* THE CONVERTING PITCHED COPY (rad_memcpy_2d_cvt_async; Radiance 2.6.0): f32 to bf16 or f16 and
+ * back, `n` elements a row, one kernel on the stream's compute queue (win/device/hip_copy.hip, the
+ * AQL backend's kernels through the same core/device/cvt.h, so every element rounds as on Linux and
+ * on the host backend). Its caller is the KV checkpoint narrowed by --checkpoint-dtype bf16|f16
+ * (core/mem/kv.cpp): narrowed on the way out, widened on the way back. Equal dtypes never reach a
+ * backend (the dispatcher hands them to the plain pitched copy).
+ *
+ * The checks are the AQL backend's (aql.cpp, a_memcpy_2d_cvt_async), which the host backend makes
+ * too, so a caller bug fails the same way everywhere: a pair it does not convert is refused
+ * (RAD_E_UNSUPPORTED), a base or pitch off its element or a pitch shorter than its row is invalid,
+ * and pageable memory is refused (the kernel converts in place, across the link for pinned host
+ * memory). A kernel reads and writes through the virtual address, so a rectangle longer than one
+ * mapping of elastic memory needs no row-by-row fallback here, unlike the runtime's pitched copy. */
+int n_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* src,
+                          int64_t spitch, int src_dtype, int64_t n, int64_t height, RadStream s) {
+    if (!s) {
+        device_set_error("rad_memcpy_2d_cvt_async: null stream");
+        return RAD_E_INVAL;
+    }
+    if (!rad_cvt::pair_ok(dst_dtype, src_dtype)) {
+        device_set_error("rad_memcpy_2d_cvt_async: no conversion from dtype %d to %d (f32 to "
+                         "bf16 or f16 and back)", src_dtype, dst_dtype);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (n == 0 || height == 0) return RAD_OK;
+    const int64_t dw = rad_dtype_bytes((uint32_t)dst_dtype, n);
+    const int64_t sw = rad_dtype_bytes((uint32_t)src_dtype, n);
+    const int64_t de = rad_dtype_bytes((uint32_t)dst_dtype, 1);
+    const int64_t se = rad_dtype_bytes((uint32_t)src_dtype, 1);
+    if (!dst || !src || n < 0 || height < 0 || dpitch < dw || spitch < sw ||
+        ((uint64_t)(uintptr_t)dst | (uint64_t)dpitch) % (uint64_t)de ||
+        ((uint64_t)(uintptr_t)src | (uint64_t)spitch) % (uint64_t)se) {
+        device_set_error("rad_memcpy_2d_cvt_async(%p <- %p): n=%lld h=%lld dpitch=%lld "
+                         "spitch=%lld -- each side's base and pitch on its element, and no pitch "
+                         "shorter than its row", dst, src, (long long)n, (long long)height,
+                         (long long)dpitch, (long long)spitch);
+        return RAD_E_INVAL;
+    }
+    const int64_t dext = (height - 1) * dpitch + dw, sext = (height - 1) * spitch + sw;
+    if (!vm_backed(dst, dext, "rad_memcpy_2d_cvt_async") ||
+        !vm_backed(src, sext, "rad_memcpy_2d_cvt_async"))
+        return RAD_E_INVAL;
+    if (!card_reaches(dst) || !card_reaches(src)) {
+        device_set_error("rad_memcpy_2d_cvt_async(%p <- %p): both sides must be memory the card "
+                         "reaches (device or pinned host)", dst, src);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (brl_hip_cvt2d(dst, (uint64_t)dpitch, dst_dtype, src, (uint64_t)spitch, src_dtype,
+                      (uint64_t)n, (uint64_t)height, s) < 0)
+        return hip_fail(hipGetLastError(), "brl_cvt2d (the converting pitched copy's kernel)");
+    (void)slog::note(s, 'C', nullptr, nullptr, 0, sw * height);
+    slog::note_copy(dst, dext, s, '2');
+    return RAD_OK;
+}
+
 /* PAGEABLE MEMORY IS REFUSED, as the AQL backend refuses it (device.h, contract note 1):
  * RAD_MEM_HOST is memory the device has never been shown. Kept identical so a path that works here
  * works on Linux. Checked against the record before HIP is asked, so the refusal does not depend on
@@ -2851,6 +2910,7 @@ const DeviceBackend* hipnative_backend_if_present(void) {
 
         g_nat.memcpy_async = n_memcpy_async;
         g_nat.memcpy_2d_async = n_memcpy_2d_async;
+        g_nat.memcpy_2d_cvt_async = n_memcpy_2d_cvt_async;
         g_nat.memset_async = n_memset_async;
         g_nat.memcpy_ranges_async = n_memcpy_ranges_async;
         g_nat.memcpy_list_async = n_memcpy_list_async;

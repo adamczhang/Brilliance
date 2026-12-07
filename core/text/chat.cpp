@@ -100,7 +100,7 @@ int ChatTemplate::load(const std::string& jinja_source, const std::string& bos,
     impl_->caps.typed_content       = get("supports_typed_content", false);
     impl_->caps.object_arguments    = get("supports_object_arguments", false);
     impl_->caps.probe_error         = common_chat_templates_get_probe_error(impl_->tmpls.get());
-    if (!impl_->caps.tools && !impl_->caps.probe_error.empty())
+    if (!impl_->caps.tools && !impl_->caps.probe_error.empty() && !tools_unused_)
         RAD_WARN("chat: the template's tool capability probe failed (%s), so tools are off. A "
                  "template that declares tools and fails here calls something this engine lacks",
                  impl_->caps.probe_error.c_str());

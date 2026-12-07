@@ -1054,18 +1054,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* The routed arms' format, before any buffer (MoeQ::probe maps each probed expert). */
     std::vector<MoeQ::Src> msrc((size_t)s.n_layer);
-    bool any_quant = false, calib = false;
+    bool any_quant = false, calib = false, any_ktqi = false;
     for (int l = 0; l < (int)s.n_layer; ++l)
         if (s.is_moe[(size_t)l]) {
             RAD_ARCH_TRY(Ffn::probe(b, nm, s, l, &msrc[(size_t)l]));
             const int arm = Ffn::arm(msrc[(size_t)l]);
             any_quant = any_quant || arm != kArmBf16;
+            any_ktqi = any_ktqi || msrc[(size_t)l].cfg.expert_ktqi != 0;
             m.arm = std::max(m.arm, arm);   /* one int8 layer makes the arm int8 */
             calib = calib || msrc[(size_t)l].cfg.calib;
         }
     /* bf16 experts and a calibration run whole a rank, quantised ones a slice of every expert's
      * width (Ffn::place); the probe read layer l's first expert this rank maps either way. */
-    RAD_ARCH_TRY(Ffn::place(s, calib || !any_quant));
+    /* KTQ / EXL3-V3 experts read the bf16 latent like bf16 ones, but are sliced like the quantised
+     * forms (the ops take an even width shard, 768 / 384 at TP2 / TP4); RADIANCE_HY4_EXPERTS_WHOLE=1
+     * (or RADIANCE_EXPERTS_WHOLE=1) serves them whole a rank instead, as keptn's plugin offers. */
+    const bool ktqi_whole = any_ktqi && rad::ktq::experts_whole_env("RADIANCE_HY4_EXPERTS_WHOLE");
+    RAD_ARCH_TRY(Ffn::place(s, calib || ktqi_whole || (!any_quant && !any_ktqi)));
     for (int l = 0; l < (int)s.n_layer; ++l)
         if (s.is_moe[(size_t)l]) Ffn::apply(s, msrc[(size_t)l].cfg);
 

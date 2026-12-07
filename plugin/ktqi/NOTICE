@@ -1,0 +1,64 @@
+radiance-ktq
+Copyright 2026 keptn42 and the radiance contributors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository packages out-of-tree KTQ (and legacy EXL3-V3 compatible)
+plugins targeting the Radiance Plugin ABI 48 SDK. It builds on software from
+the following projects:
+
+Radiance
+--------
+
+Copyright 2026 Deadcode and the radiance contributors
+Licensed under the Apache License, Version 2.0.
+
+The architecture plugins, shared block helpers, and host test harness in this
+repository derive from Radiance's plugin ABI and reference architectures
+(qwen35, qwen4exp_fp8, gemma4_bf16, bailing_hybrid, rad_block_moe_q,
+rad_block_dflash2), with upstream EXL3 foundations contributed by:
+
+- Deadcode and the Radiance contributors: Radiance inference engine, plugin
+  ABI, out-of-tree SDK, and stock model architectures
+- Deadcode (mad codebook and iqr_gemv_kernel): Solo author of the computed
+  mad codebook and byte-sum iqr_gemv_kernel decode form designed for
+  Radiance IQR
+- Hero422: EXL3-V3 mad quantization stack (rad-exl3-mix), foundational RDNA 4
+  dense kernels and performance optimizations, initial exl3i/mad MoE port,
+  exl3quant importer base, and Qwen 3.5 dense plugin
+- Code000: External Hy4-flash plugin and HIP kernel foundation
+  (RadianceHy4Flash, adapted to OOT and KTQ by keptn42), initial qwen35_exl3
+  skeleton, and upstream draft-coupling and GPU kernel-chaining foundations
+- keptn42: Out-of-tree plugin monorepo and KTQ architecture, RDNA 4 MoE
+  kernel extensions and optimizations, and multi-architecture MoE plugins
+  (Qwen 4, Qwen 3.5 MoE, Gemma 4, Hy4-flash, Ling, Nemotron-H)
+- rkcth: Ripple-65B / DFlash2 fixes (PR #3) and Qwen4 DFlash2 review and
+  hardening feedback
+- krisf: Hy4-flash i8 latent KV cache report and diagnosis (Issue #4)
+
+For individual per-release fixes, kernel optimizations, and bug reports, see
+CHANGELOG.md.
+
+radiance-exl3
+-------------
+
+Copyright 2026 Dylan Johnston
+Licensed under the Apache License, Version 2.0.
+
+The routed-expert MoE rows (moe_ktq_gate_up / moe_ktq_down / moe_ktq_up,
+formerly moe_exl3_gate_up / moe_exl3_down) derive from radiance-exl3:
+- common/ktqimport/include/ktqi_moe_abi.h (op contract)
+- plugins/ktqi/moe_ref.c (host reference)
+- plugins/ktqi/ktqi_moe.hip.h and plugins/ktqi/moe.c (device rows)
+- common/ktq_arch/rad_block_moe_q_ktq.h (declare_ktqi / issue_ktqi wiring)
+
+exllamav3
+---------
+
+Copyright (c) 2025 turboderp
+Licensed under the MIT License (see LICENSES/MIT-exllamav3.txt).
+
+The EXL3 trellis wire format and Hadamard decode algorithms in
+common/ktqimport/common/ktq_decode.c,
+common/ktqimport/common/ktqi_decode.c, and plugins/ktqi/ are a clean-room
+C/HIP transcription of exllamav3's EXL3 decoding specification.

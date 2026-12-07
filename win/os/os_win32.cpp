@@ -1382,6 +1382,37 @@ bool Captured::can_interrupt(std::string* why) {
     return share_console(why);
 }
 
+namespace {
+/* Every event to this process is taken here and goes no further: the Ctrl-Break it sends to the
+ * console it attached to reaches it too. */
+BOOL WINAPI take_every_event(DWORD) { return TRUE; }
+}   // namespace
+
+int send_ctrl_break_main(int argc, char** argv) {
+    unsigned long pid = 0;
+    {
+        char* end = nullptr;
+        const char* s = argc == 3 ? argv[2] : "";
+        errno = 0;
+        const unsigned long v = std::strtoul(s, &end, 10);
+        if (!*s || !end || *end || errno || v == 0 || v > 0xFFFFFFFFul || *s < '0' || *s > '9') {
+            std::fprintf(stderr, "usage: radiance --send-ctrl-break PID\n"
+                                 "  Ctrl-Break to the console of process PID (win\\tools\\stop-server.ps1)\n");
+            return 1;
+        }
+        pid = v;
+    }
+    // The order stop-server.ps1's PowerShell helper had: leave this console, attach to the
+    // server's, shield, send, and stay attached long enough for the event to be delivered.
+    FreeConsole();
+    if (!AttachConsole((DWORD)pid)) return 2;
+    if (!SetConsoleCtrlHandler(take_every_event, TRUE)) { FreeConsole(); return 5; }
+    if (!GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0)) { FreeConsole(); return 4; }
+    Sleep(500);
+    FreeConsole();
+    return 0;
+}
+
 void Captured::kill() {
     if (proc_) TerminateProcess((HANDLE)proc_, 1);
 }

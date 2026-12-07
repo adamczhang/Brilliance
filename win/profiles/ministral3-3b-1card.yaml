@@ -1,0 +1,27 @@
+# Brilliance profile: Ministral 3 3B Instruct (2512) in bf16 on one Radeon AI PRO R9700, served by the
+# mistral3 plugin. The validation model for Mistral Medium 3.5's decoder: the same Mistral 3 text
+# graph (YaRN, Llama 4 query temperature, tekken v15 chat format) at a size that fits a card and a
+# CPU reference. Meant for text; since 0.4.1 it serves the container with the Pixtral tower (the one
+# the removed ministral3-3b-1card-vision served), so the tower loads too (about 0.8 GiB) and pictures work here as
+# well. The text weights are the same as the text-only conversion's, tensor for tensor.
+#
+#   .\serve.ps1 ministral3-3b-1card -Bus 6
+#
+# The model file is a container made from mistralai/Ministral-3-3B-Instruct-2512-BF16 with
+#   rad-convert <that folder> -o ministral3-3b-vision-bf16.rad --arch ministral3
+# by a build whose mistral3 plugin declares the tower (host only; 7.9 GiB). The architecture id must be
+# `ministral3`: the Hugging Face id `mistral3`
+# is the bidirectional Nemotron-3.5-Embed's (nemotron35_embed).
+#
+# Holds about 7.2 GiB of weights on the card plus the KV cache (128 KiB a token in bf16, 26 layers x
+# 8 KV heads x 128 x 2 x 2 bytes = 104 KiB, rounded). Chat: Mistral's template from the checkpoint;
+# replies parse [THINK]...[/THINK] reasoning and [TOOL_CALLS]name[ARGS]{json} calls.
+server:
+  host: 127.0.0.1
+  port: 8000
+models:
+  ministral3-3b:
+    model: C:/models/hf/mistralai/Ministral-3-3B-Instruct-2512-rad/ministral3-3b-vision-bf16.rad
+    tp: 1
+    max-num-seqs: 4
+    max-model-len: 32768

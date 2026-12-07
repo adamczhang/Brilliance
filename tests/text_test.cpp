@@ -2255,6 +2255,94 @@ TEST(gguf_vocabularies_are_rebuilt_from_the_pre_name) {
     }
 }
 
+/* Brilliance (2026-12-06): `pixtral` is Tekken, as in llama.cpp, which maps "tekken" and "pixtral"
+ * to LLAMA_VOCAB_PRE_TYPE_TEKKEN with ignore_merges. The table had sent "pixtral" to the Llama-3
+ * split, which cuts digits in threes where Tekken cuts each one. */
+TEST(gguf_pixtral_is_the_tekken_split_with_ignore_merges) {
+    VocabBuild px, tk, l3;
+    CHECK_OK(tok_gguf("gpt2", "pixtral").build(&px));
+    CHECK_OK(tok_gguf("gpt2", "tekken").build(&tk));
+    CHECK_OK(tok_gguf("gpt2", "llama-bpe").build(&l3));
+    CHECK(px.ignore_merges);
+    CHECK(tk.ignore_merges);
+    CHECK(!l3.ignore_merges);
+    REQUIRE(!px.steps.empty() && !tk.steps.empty());
+    CHECK_EQ(px.steps[0].arg0, tk.steps[0].arg0);
+    const std::vector<std::string> digits = { "1", "2", "3", "4", "5" };
+    CHECK(gguf_split(px, "12345") == digits);
+    CHECK(gguf_split(l3, "12345") != digits);
+    /* A combining mark stays in its word (U+0301 after "e"), as the tokenizer.json pattern keeps it. */
+    const std::vector<std::string> cafe = { "cafe\xcc\x81" };
+    CHECK(gguf_split(px, "cafe\xcc\x81") == cafe);
+}
+
+/* Brilliance (2026-12-06): a Mistral GGUF whose `pre` is "pixtral" (Ministral 3, Mistral Medium
+ * 3.5) tokenises as the model's own tokenizer.json does: the GGUF is rebuilt here from that file's
+ * tokens, types and merges, and the ids of both agree on English with contractions, numbers, CJK,
+ * accents and code. RAD_TEST_TEKKEN_TOKENIZER names the tokenizer.json (Ministral-3-3B-Instruct-2512's
+ * is 17 MB, so it is not in the repo); unset, the case skips. */
+TEST(a_pixtral_gguf_tokenises_as_its_tokenizer_json) {
+    const char* path = std::getenv("RAD_TEST_TEKKEN_TOKENIZER");
+    if (!path || !*path) SKIP("set RAD_TEST_TEKKEN_TOKENIZER to a Tekken tokenizer.json (Ministral-3-3B-Instruct-2512)");
+    VocabBuild js;
+    REQUIRE_OK(parse_tokenizer_json(path, js));
+    REQUIRE(js.ignore_merges);
+    std::vector<std::string> merges;
+    merges.reserve(js.merges.size());
+    for (const auto& [a, b] : js.merges) merges.push_back(js.tokens[a] + " " + js.tokens[b]);
+    std::vector<int32_t> types(js.types.begin(), js.types.end());
+    auto gguf = [&](const char* pre, VocabBuild* out) {
+        TokGguf t;
+        t.str("tokenizer.ggml.model", "gpt2");
+        t.str("tokenizer.ggml.pre", pre);
+        t.strs("tokenizer.ggml.tokens", js.tokens);
+        t.i32s("tokenizer.ggml.token_type", types);
+        t.strs("tokenizer.ggml.merges", merges);
+        return t.build(out);
+    };
+    VocabBuild gg, l3;
+    REQUIRE_OK(gguf("pixtral", &gg));
+    REQUIRE_OK(gguf("llama-bpe", &l3));
+    auto tok = [](VocabBuild&& vb) {
+        auto v = std::make_shared<Vocab>();
+        auto t = std::make_shared<Tokenizer>();
+        if (v->load(std::move(vb)) < 0 || t->init(v) < 0) t.reset();
+        return t;
+    };
+    const auto tj = tok(std::move(js)), tg = tok(std::move(gg)), tl = tok(std::move(l3));
+    REQUIRE(tj && tg && tl);
+    const char* samples[] = {
+        "I'm sure they're here, but we don't know if you'll see it; she'd've LIKED it.",
+        "In 2025 the price rose from $1,234.56 to 98765 (a 12.5% rise); call 555-0100 ext. 42.",
+        "\xe6\x9d\xb1\xe4\xba\xac\xe3\x81\xaf\xe6\x97\xa5\xe6\x9c\xac\xe3\x81\xae\xe9\xa6\x96\xe9\x83\xbd\xe3\x81\xa7\xe3\x81\x99\xe3\x80\x82"
+        "\xe5\x8c\x97\xe4\xba\xac\xe6\xac\xa2\xe8\xbf\x8e\xe4\xbd\xa0\xef\xbc\x81 "
+        "\xec\x84\x9c\xec\x9a\xb8\xec\x9d\x80 \xed\x81\xac\xeb\x8b\xa4.",   /* Japanese, Chinese, Korean */
+        "Caf\xc3\xa9 na\xc3\xafve r\xc3\xa9sum\xc3\xa9, cafe\xcc\x81 decomposed, \xc3\x9c" "BER \xc3\x80 LA CR\xc3\x88" "ME.",
+        "def parseHTTPResponse(xmlHttpRequest):\n    return {\"CamelCase\": [1, 22, 333]}\n\n\tend\r\n",
+        "  leading   spaces and trailing   ",
+    };
+    int old_differs = 0;
+    for (const char* s : samples) {
+        std::vector<int32_t> a, b, c;
+        CHECK_OK(tj->encode(s, a, false, false));
+        CHECK_OK(tg->encode(s, b, false, false));
+        CHECK_OK(tl->encode(s, c, false, false));
+        CHECK(a == b);
+        old_differs += a != c;
+        if (a != b) {
+            std::string x, y;
+            for (int32_t i : a) x += " " + std::to_string(i);
+            for (int32_t i : b) y += " " + std::to_string(i);
+            fprintf(stderr, "    %s\n    json%s\n    gguf%s\n", s, x.c_str(), y.c_str());
+        }
+    }
+    /* For the record, not a check: how many samples the old mapping (the Llama-3 split, no
+     * ignore_merges) tokenised differently. Tekken's merges rarely cross the splits' differences,
+     * which is why the old mapping went unnoticed. */
+    fprintf(stderr, "    the Llama-3 split differs on %d of %zu samples\n", old_differs,
+            sizeof samples / sizeof samples[0]);
+}
+
 /* ================================================================== normalisation, independently */
 
 /* The four normal forms against CPython's unicodedata, an implementation independent of the ICU

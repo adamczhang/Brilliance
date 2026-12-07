@@ -219,7 +219,8 @@ public:
      * every n-gram whitelist row for each follower's window, as that follower's own build would;
      * write_packet serialises the staging for one follower (core/ppc/wire.h, SampHdr) and the
      * follower stages exactly that with load_packet. A follower never sees begin_request,
-     * accept_token or end_request. Drafter builds (build_greedy, coupling) are refused under PPC. */
+     * accept_token or end_request. A drafter's greedy build (build_greedy) crosses as a header
+     * alone and the follower repeats it (wire version 2); a coupled build is refused. */
     VocabWindow window() const;
     void set_peer_windows(const std::vector<VocabWindow>& peers);
     int  n_peers() const { return (int)peers_.size(); }

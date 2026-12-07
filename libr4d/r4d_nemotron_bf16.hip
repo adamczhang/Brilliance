@@ -35,6 +35,12 @@ __global__ __launch_bounds__(32) void attention(const uint16_t* q, const uint16_
                                                 const int* valid) {
   if (*valid != 1) return;
   using BF = DT16<0>;
+  /* The scalar form: 64 (as before), and a width that is no whole number of WMMA tiles
+   * (Brilliance: Mistral Medium 3.5's Pixtral tower, 104). A lane keeps the output dims of every
+   * other 8-wide chunk, (2t + h) * 8 + e, which at 64 is the t * 16 + h * 8 + e the WMMA form
+   * keeps. */
+  constexpr bool kScalar = D == 64 || D % 16 != 0;
+  constexpr int NC = kScalar ? (D / 8 + 1) / 2 : D / 16;
   const int lane = threadIdx.x, c = lane & 15, h = lane >> 4;
   const int begin = cu[(int64_t)blockIdx.z * cus], end = cu[(int64_t)(blockIdx.z + 1) * cus];
   const int qi = blockIdx.x * 16 + c, head = blockIdx.y, kh = head / G;
@@ -49,14 +55,14 @@ __global__ __launch_bounds__(32) void attention(const uint16_t* q, const uint16_
   }
   __shared__ uint16_t sv[D][24];
   __shared__ float sp[16][16];
-  v8f acc[D / 16];
-  for (int t = 0; t < D / 16; ++t)
+  v8f acc[NC];
+  for (int t = 0; t < NC; ++t)
     acc[t] = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
   float mx = -INFINITY, denom = 0;
   for (int pass = 0; pass < 3; ++pass) {
     for (int kb = begin; kb < end; kb += 16) {
       v8f s = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
-      if constexpr (D == 64) {
+      if constexpr (kScalar) {
         for (int e = 0; e < 8; ++e) {
           const int kr = min(kb + h * 8 + e, end - 1);
           float dot = 0;
@@ -82,9 +88,9 @@ __global__ __launch_bounds__(32) void attention(const uint16_t* q, const uint16_
           mx = fmaxf(mx, p[e]);
         else
           p[e] = expf(p[e] - mx);
-        if (pass == 1 && D != 64) denom += p[e];
+        if (pass == 1 && !kScalar) denom += p[e];
       }
-      if constexpr (D == 64) {
+      if constexpr (kScalar) {
         if (pass == 1) {
           for (int e = 0; e < 8; ++e)
             denom += __shfl(p[e], c);
@@ -93,14 +99,17 @@ __global__ __launch_bounds__(32) void attention(const uint16_t* q, const uint16_
         }
       }
       if (pass != 2) continue;
-      if constexpr (D == 64) {
+      if constexpr (kScalar) {
         for (int e = 0; e < 8; ++e)
           sp[c][h * 8 + e] = narrow(p[e] / denom);
         __syncthreads();
         for (int j = 0; j < 16 && kb + j < end; ++j)
-          for (int t = 0; t < D / 16; ++t)
+          for (int t = 0; t < NC; ++t) {
+            const int d0 = (2 * t + h) * 8;
+            if (d0 >= D) continue;
             for (int e = 0; e < 8; ++e)
-              acc[t][e] += sp[c][j] * bf2f(v[(int64_t)(kb + j) * vl + kh * D + t * 16 + h * 8 + e]);
+              acc[t][e] += sp[c][j] * bf2f(v[(int64_t)(kb + j) * vl + kh * D + d0 + e]);
+          }
         __syncthreads();
         continue;
       }
@@ -121,12 +130,15 @@ __global__ __launch_bounds__(32) void attention(const uint16_t* q, const uint16_
       __syncthreads();
     }
     if (pass == 0) mx = fmaxf(mx, __shfl_xor(mx, 16));
-    if (pass == 1 && D != 64) denom += __shfl_xor(denom, 16);
+    if (pass == 1 && !kScalar) denom += __shfl_xor(denom, 16);
   }
   if (qi >= end - begin) return;
-  for (int t = 0; t < D / 16; ++t)
+  for (int t = 0; t < NC; ++t) {
+    const int d0 = kScalar ? (2 * t + h) * 8 : t * 16 + h * 8;
+    if (d0 >= D) continue;
     for (int e = 0; e < 8; ++e)
-      out[(int64_t)(begin + qi) * ol + head * D + t * 16 + h * 8 + e] = f32_to_bf16(acc[t][e]);
+      out[(int64_t)(begin + qi) * ol + head * D + d0 + e] = f32_to_bf16(acc[t][e]);
+  }
 }
 
 bool matrix(const RadTensor& t, int64_t m, int64_t n) {
@@ -159,7 +171,7 @@ extern "C" int r4d_rad_embed_attn(const RadArgs* a, RadStream stream) {
   const int64_t M = q.rank == 2 ? q.shape[0] : 0, D = r4d_geti_or(a, "head_dim", 0),
                 G = r4d_geti_or(a, "gqa", 0), H = D > 0 ? q.shape[1] / D : 0,
                 S = cu.rank == 1 ? cu.shape[0] - 1 : 0;
-  if (M <= 0 || M > INT_MAX || M > r4d_geti_or(a, "M", 0) || (D != 64 && D != 128) || G <= 0 ||
+  if (M <= 0 || M > INT_MAX || M > r4d_geti_or(a, "M", 0) || (D != 64 && D != 104 && D != 128) || G <= 0 ||
       H <= 0 || H > 65535 || H % G || S <= 0 || S > 65535 || r4d_geti_or(a, "causal", 0) != 0 ||
       !matrix(q, M, H * D) || !matrix(k, M, H / G * D) || !matrix(v, M, H / G * D) ||
       !matrix(o, M, H * D) || !indices(cu, S + 1) || q.stride[1] != 1 || k.stride[1] != 1 ||
@@ -182,6 +194,8 @@ extern "C" int r4d_rad_embed_attn(const RadArgs* a, RadStream stream) {
                      (const int*)a->scratch)
   if (D == 64) {
     LAUNCH(64);
+  } else if (D == 104) {
+    LAUNCH(104);
   } else {
     LAUNCH(128);
   }

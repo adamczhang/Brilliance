@@ -823,6 +823,8 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
          * also draft round 1 for drafting rows, whose inputs are the last row of their history run
          * (RadBatch::draft_out_ids), so it ends in the lm_head over those rows. Round r >= 2 embeds
          * round r-1's proposal, which the advance takes from the proposal buffer on the card. */
+        /* PPC-1 (ppcdraft-041): the followers' copy of the pass's build, before its advance. */
+        if (seam_) RAD_TRY(seam_upload());
         const int drafted = rd == 0 ? (int)db->n_draft_out : n;
         if (history_only && (n != 0 || drafted != 0 || rd != 0)) {
             RAD_ERR("'%s' history-only calibration cannot reserve draft proposals", drafter_.name);
@@ -843,6 +845,14 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
             }
         }
 
+        /* PPC-1: the pass's record and greedy packet, before the release. */
+        if (seam_) {
+            if (const int rs = seam_draft_release(db); rs < 0) {
+                RAD_ERR("drafter '%s': pass %d of step %d could not be released to the followers: "
+                        "%s", drafter_.name, rd, step, rad_strerror(rs));
+                return rs;
+            }
+        }
         const auto tC = std::chrono::steady_clock::now();
         issue_what_.store(kIssueAll, std::memory_order_release);
         step_batch_.store(db, std::memory_order_release);
@@ -1149,6 +1159,15 @@ int Engine::block_pass(const RadBatch* db, const char* what, int step) {
             return s;
         }
     }
+    /* PPC-1 (ppcdraft-041): the followers' record of this pass (its SPAN was recorded when it was
+     * built) and its zero-row greedy packet where the pass has outputs (the query pass). */
+    if (seam_) {
+        if (const int rs = seam_draft_release(db); rs < 0) {
+            RAD_ERR("drafter '%s': the %s pass of step %d could not be released to the followers: "
+                    "%s", drafter_.name, what, step, rad_strerror(rs));
+            return rs;
+        }
+    }
     issue_what_.store(kIssueAll, std::memory_order_release);
     step_batch_.store(db, std::memory_order_release);
     barrier_->arrive_and_wait();
@@ -1225,6 +1244,8 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
      * drafter will need, and skipping would leave a permanent hole in its cache. A tree verify's
      * context rows store only the accepted path, at its committed positions (ADV_CTXTREE). */
     const RadBatch* const cb = sched_.block_context(step);
+    /* PPC-1: the followers' copy of the build, recorded before anything that runs against it. */
+    if (cb && seam_) RAD_TRY(seam_upload());
     if (cb) {
         if (tree_) RAD_TRY(advance_all(ADV_CTXTREE, 0, false));
         RAD_TRY(block_pass(cb, "context", step));
@@ -1257,6 +1278,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     if (n <= 0) return RAD_OK;
     const RadBatch* qb = sched_.block_query(step);
     if (!qb) return RAD_OK;
+    if (seam_) RAD_TRY(seam_upload());
     RAD_TRY(advance_all(ADV_BLOCK, 0, false));
     RAD_TRY(block_pass(qb, "query", step));
     RAD_TRY(advance_all(ADV_BTAKE, steps, true, n));

@@ -282,18 +282,19 @@ int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
     if (!std::strcmp(mt, "hy_v4_flash") && rad_meta_geti(&m, "vision_config.num_hidden_layers", 0) > 0)
         return hy_from_meta(m, this, why);
 
-    /* Pixtral (Mistral3 / Ministral3) has a compound match predicate. */
-    if (!std::strcmp(mt, "mistral3") &&
-        !std::strcmp(rad_meta_gets(&m, "text_config.model_type", ""), "ministral3") &&
-        !std::strcmp(vmt, "pixtral") &&
-        !meta_bool(m, "is_causal", true) && !meta_bool(m, "text_config.is_causal", true)) {
+    /* Pixtral (Mistral3 / Ministral3) has a compound match predicate: Nemotron 3.5's
+     * bidirectional embedder and the causal decoders (Ministral 3; Mistral Medium 3.5, whose GGUF
+     * container takes model_type and vision_config from its mmproj sidecar and states no
+     * text_config). */
+    const char* tmt = rad_meta_gets(&m, "text_config.model_type", "");
+    if (!std::strcmp(mt, "mistral3") && (!*tmt || !std::strcmp(tmt, "ministral3")) &&
+        !std::strcmp(vmt, "pixtral")) {
         family = Family::Pixtral;
         patch = (int32_t)rad_meta_geti(&m, "vision_config.patch_size", 0);
         merge = (int32_t)rad_meta_geti(&m, "spatial_merge_size", 0);
         temporal = 1;
         if (patch != 14 || merge != 2)
-            return fail(RAD_E_UNSUPPORTED,
-                        "Nemotron 3.5's Pixtral processor requires patch 14 and merge 2");
+            return fail(RAD_E_UNSUPPORTED, "the Pixtral processor requires patch 14 and merge 2");
         pixtral_longest_edge =
             (int32_t)rad_meta_geti(&m, "processor.image_processor.size.longest_edge", 1120);
         tok_image = (int32_t)rad_meta_geti(&m, "image_token_index", -1);

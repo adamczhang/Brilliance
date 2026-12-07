@@ -50,6 +50,17 @@
 #include "rad_linear.h"
 #include "rad_block_glm_router.h"
 #include "rad_device.h"
+/* KTQ / EXL3-V3 experts (the `ktqi` encoding, and legacy `exl3i`; plugin/ktqi's moe_ktq_gate_up /
+ * moe_ktq_down, vendored from keptn42's radiance-ktq): the encoding, the op schemas, the operand
+ * positions and the shared routed-expert bank. Header-only. An installed SDK carries them beside
+ * this file; in the tree they are read where plugin/ktqi keeps them. */
+#if __has_include("ktqi_moe_bank.h")
+#include "ktqi_moe_abi.h"
+#include "ktqi_moe_bank.h"
+#else
+#include "../../plugin/ktqi/ktqimport/include/ktqi_moe_abi.h"
+#include "../../plugin/ktqi/ktq_arch/ktqi_moe_bank.h"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -298,6 +309,14 @@ struct MoeQ {
          * reads it against the rotated int8 activations (dtype `i8a8h`, libr4d's moe_gemm_iqr).
          * Set with `expert_rot`. */
         int     expert_iqr   = 0;
+        /* KTQ / EXL3-V3 trellis experts (Brilliance; the `ktqi` encoding, or keptn's legacy
+         * `exl3i`): gate_up stacked with suh.1, down plain, whole experts or an even width shard of
+         * every expert, read by plugin/ktqi's moe_ktq_gate_up / moe_ktq_down, which take the bf16
+         * activation and do the rotations and silu(gate) * up (with swiglu_limit) themselves. The
+         * rate and the codebook are each layer's and projection's own. Format 15. */
+        int     expert_ktqi  = 0;
+        /* Optional gated activation for KTQ gate_up (null keeps silu). */
+        const char* glu = nullptr;
         /* Plain bf16 experts (no quantising recipe). Both GEMMs are `moe_gemm` over one table of
          * whole experts with `silu_mul` between, and the shared arm follows the trunk
          * (Geom::w_bf16). Not sliced by parity: each expert is served whole on its rank, which
@@ -601,8 +620,8 @@ struct MoeQ {
      * rotated w4nl codebook, 5 and 6 that codebook at E4M3 scales per 64 and 32 of K, 7 its
      * five-bit form per 64, 8 OCP MXFP4, 9 block fp8 at f32 scales, 10 rotated int8, 11 the rotated
      * computed trellis under one f32 scale a row (an IQR weight an expert), 12 the codebook's
-     * six-bit form per 64, 13 llama.cpp's blocks of any GGUF type moe_gemm_ggml reads; RAD_E_DTYPE
-     * otherwise. */
+     * six-bit form per 64, 13 llama.cpp's blocks of any GGUF type moe_gemm_ggml reads, 15 KTQ
+     * trellis records (ktqi, or the legacy exl3i); RAD_E_DTYPE otherwise. 14 is unused. */
     static int format_of(const RadEncoding& e);
     struct MoeFmtSpec {
         const char* served;
@@ -616,7 +635,7 @@ struct MoeQ {
         uint8_t     fam_fp8, fam_i8;
         const char* label() const { return served ? served : served8; }
     };
-    static constexpr MoeFmtSpec kMoeFmts[14] = {
+    static constexpr MoeFmtSpec kMoeFmts[16] = {
         { "fp8a8",     nullptr,       RAD_F8E4M3, "codes",                     RAD_BF16,   RAD_SCALE_GROUP, "scale",         0,0,0,0,0,0,0,0,0,0,0,0, 0,0 },
         { "w4a8",      nullptr,       RAD_I4,     "codes",                     RAD_BF16,   RAD_SCALE_GROUP, "scale",         1,0,0,0,0,0,0,0,0,0,0,0, 0,0 },
         { "w4a8h",     "w4a8i8h",     RAD_I4,     "codes",                     RAD_BF16,   RAD_SCALE_GROUP, "scale",         1,1,0,0,0,0,0,0,0,0,0,0, 0,1 },
@@ -631,8 +650,13 @@ struct MoeQ {
         { nullptr,     "i8a8h",       0,          "codes,trellis,trellis.mad", RAD_F32,    1,               "scale,scale.col",0,1,0,1,0,0,0,0,0,0,0,0, 0,1 },
         { "w6nl64a8h", nullptr,       RAD_U6,     "codes,table",               RAD_F8E4M3, 1,               "scale,scale.1", 1,1,0,0,1,2,0,1,0,0,0,0, 1,0 },
         { "ggml",      nullptr,       RAD_F8E4M3, "codes",                     RAD_BF16,   RAD_SCALE_GROUP, "scale",         0,0,0,0,0,0,0,0,0,1,0,0, 0,0 },
+        /* 14: unused. 15: KTQ records, served by plugin/ktqi's own ops (declare_ktqi), never
+         * through this table's views; the row only names the form. */
+        { nullptr,     nullptr,       0,          "",                          0,          1,               "",              0,0,0,0,0,0,0,0,0,0,0,0, 0,0 },
+        { "ktqi",      nullptr,       RAD_U32,    "record",                    RAD_F16,    1,               "suh,svh",       0,0,0,0,0,0,0,0,0,0,0,0, 0,0 },
     };
     static int fmt_from_config(const Config& cfg) {
+        if (cfg.expert_ktqi) return 15;
         for (int i = 13; i >= 0; --i) {
             const MoeFmtSpec& s = kMoeFmts[i];
             if (cfg.expert_w4 == s.w4 && cfg.expert_rot == s.rot && cfg.expert_i8 == s.i8 &&
@@ -654,8 +678,16 @@ struct MoeQ {
     bool        ct_ok = false;
     int64_t     ct_wq[2] = { 0, 0 };
     std::vector<rad_weight> ct_parts;
-    /* Both bf16 and GGUF-block experts read the bf16 activation, whole on their rank. */
-    bool act_bf16() const { return c.expert_bf16 || c.expert_ggml; }
+    /* KTQ experts (Brilliance, expert_ktqi): the shared routed-expert bank (plugin/ktqi's
+     * ktqi_moe_bank.h: rates, codebooks, parity weight tables, the two ops), and gate_up's f16 h,
+     * rotated for down (h_rot 1), [rows * top_k, n_ff_exp]. */
+    rad::ktq::KtqiMoeBank ktq_bank{};
+    rad_buf     b_xih = 0;
+    int  declare_ktqi(RadBuilder* b, Names& nm, int l);
+    void issue_ktqi(RadCtx* c_, rad_op op_h, int op, int64_t rows, RadOperand in,
+                    RadOperand out) const;
+    /* bf16, GGUF-block and KTQ experts read the bf16 activation. */
+    bool act_bf16() const { return c.expert_bf16 || c.expert_ggml || c.expert_ktqi; }
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                  const Wire& wire, const Src& src, bool fold = false, bool add_out = true,
@@ -705,6 +737,7 @@ struct MoeQ {
 };
 
 inline int MoeQ::format_of(const RadEncoding& e) {
+    if (ktqi_encoding_is(&e)) return 15;
     if (linear_is_mxfp4(e)) return 8;
     if (ggml_type_of(e)) return 13;
     if (rad_enc_is(&e, "plain") && e.n_planes == 1 && e.plane[0].dtype == RAD_BF16) return 3;
@@ -839,7 +872,8 @@ inline int MoeQ::probe(RadBuilder* b, Names& nm, int l, const Src& src, Config* 
                             "f32, or its 32-entry five-bit form at a 64, or OCP MXFP4 "
                             "(fp4_e2m1*e8m0[1x32]), or rotated int8 (i8*bf16[1x128]/fwht128), or "
                             "the rotated computed trellis under one f32 scale a row, or a GGUF's "
-                            "llama.cpp blocks. Convert it with a recipe that "
+                            "llama.cpp blocks, or KTQ / EXL3-V3 trellis records (ktqi, exl3i). "
+                            "Convert it with a recipe that "
                             "makes one of them.\n",
                     guw, en);
             return RAD_E_DTYPE;
@@ -849,6 +883,7 @@ inline int MoeQ::probe(RadBuilder* b, Names& nm, int l, const Src& src, Config* 
         if (f != 3) break;
     }
     const MoeFmtSpec& fs = kMoeFmts[f];
+    cfg->expert_ktqi      = f == 15 ? 1 : 0;
     cfg->expert_w4        = fs.w4;
     cfg->expert_rot       = fs.rot;
     cfg->expert_i8        = fs.i8;
@@ -1029,6 +1064,25 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                     kMoeFmts[fmt[i]].label());
             return RAD_E_DTYPE;
         }
+    }
+    /* KTQ experts: every one of the layer's experts this rank holds, both projections, read at one
+     * rate and codebook a projection (plugin/ktqi's bank checks the records' shapes too). */
+    if (c.expert_ktqi) {
+        if (c.ff_hi[0] > 0 || c.ff_hi4[0] > 0) {
+            fprintf(stderr, "radiance: layer %d's KTQ experts take an even width shard or whole "
+                            "experts; uneven column slices are not served\n", l);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (c.n_ff_exp % RAD_SCALE_GROUP || g.n_embd % RAD_SCALE_GROUP) {
+            fprintf(stderr, "radiance: an expert is %lldx%lld per rank, which is not a whole number "
+                            "of %dx%d blocks\n",
+                    (long long)c.n_ff_exp, (long long)g.n_embd, RAD_SCALE_GROUP, RAD_SCALE_GROUP);
+            return RAD_E_INVAL;
+        }
+        const bool ep_probe = c.n_expert != c.n_expert_all;
+        const int64_t F_full = ep_probe ? c.n_ff_exp : c.n_ff_exp * g.world;
+        RAD_ARCH_TRY(ktq_bank.probe(b, nm, l, ne, g.n_embd, F_full, c.ungated != 0,
+                                    [this](int64_t e) { return gid(e); }));
     }
     n_reg = ne - (int64_t)prot.size();
     if (!prot.empty()) {
@@ -1327,7 +1381,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         return rad_weight_shard_span(b, h, qlo[q] / unit, qhi[q] / unit);
     };
     const bool rot = c.expert_rot != 0;
-    if (act_bf16()) {
+    if (c.expert_ktqi) {
+        RAD_ARCH_TRY(declare_ktqi(b, nm, l));
+    } else if (act_bf16()) {
         /* ---- Plain bf16 experts: one table per projection of whole experts in expert order
          * (`moe_gemm`, expert e at entry e), so the two loops must not be merged. Each expert is
          * its own movement unit, and its container bytes are what the kernel reads, so the file
@@ -2105,6 +2161,45 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     return RAD_OK;
 }
 
+/* ---- KTQ experts (expert_ktqi, Brilliance): plugin/ktqi's routed-expert ops over this rank's
+ * experts, through the bank vendored with it (plugin/ktqi/ktq_arch/ktqi_moe_bank.h, keptn42's
+ * radiance-ktq). A rank holds whole experts (expert parallel, RAD_SHARD_NONE) or an even width
+ * shard of every expert (F = F_all / world, F % 128 == 0): gate_up [2F, D] and down [D, F], each
+ * plane a run declared even experts then odd, so a (plane, class) table is one RAD_WTAB. gate_up
+ * reads the bf16 normed input (one row a token) and writes f16 h rotated for down; down reads h in
+ * the scatter's order and writes the bf16 `edn` rows the gather sums. Each expert is its own
+ * movement unit (grp_expert_slot) with RAD_ACCESS_CONDITIONAL, so the planner tiers experts as it
+ * does any other form. No protected experts, calibration tap, prefetch or CPU tail. */
+inline int MoeQ::declare_ktqi(RadBuilder* b, Names& nm, int l) {
+    const bool ep = c.n_expert != c.n_expert_all;
+    if (c.ff_hi[0] > 0 || c.ff_hi4[0] > 0) {
+        fprintf(stderr, "radiance: layer %d's KTQ experts take an even width shard or whole "
+                        "experts; uneven column slices are not served\n", l);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (!prot.empty() || c.calib || c.expert_rot || c.expert_w4) {
+        fprintf(stderr, "radiance: layer %d: KTQ experts take no protected bf16 experts, "
+                        "calibration tap or rotated / four-bit form\n", l);
+        return RAD_E_UNSUPPORTED;
+    }
+    b_xih = decl_b(b, nm.f("blk.%d.moe_ktqi_h", l), RAD_F16, {c.rows * c.top_k, c.n_ff_exp});
+    if (!b_xih) return RAD_E_INVAL;
+    const int rc = ktq_bank.declare(
+        b, nm, l, g.world, ep, c.n_expert, c.top_k, c.rows, g.n_embd, c.n_ff_exp, c.ungated != 0,
+        c.swiglu_limit, c.glu, [this](int64_t e) { return gid(e); }, w.h.x, w.sorted, w.eoff,
+        b_xih, w.edn);
+    if (rc != RAD_OK) return rc;
+    op_gu = ktq_bank.op_gu;
+    op_dn = ktq_bank.op_dn;
+    return RAD_OK;
+}
+
+/* One KTQ op over this rank's tables, each operand where ktqi_moe_positions() puts it. */
+inline void MoeQ::issue_ktqi(RadCtx* c_, rad_op op_h, int op, int64_t rows, RadOperand in,
+                             RadOperand out) const {
+    ktq_bank.issue(c_, op_h, op, c.n_expert, c.top_k, rows, in, w.sorted, w.eoff, out);
+}
+
 /* The shared arm's first stage: its one-column gate and its gate_up over the normed input. Its
  * buffers are step-tall, so the pass offset applies as in an MlpQ slice. */
 inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
@@ -2268,7 +2363,10 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         d.sorted = w.sorted; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
         ct_posted = rad_cpu_tail_post(c_, &d) > 0;
     }
-    if (act_bf16())
+    if (c.expert_ktqi)
+        issue_ktqi(c_, op_gu, c.ungated ? KTQI_MOE_UP : KTQI_MOE_GATE_UP, rows,
+                   brow_slice(w.h.x, r0, rows, g.n_embd), brows(b_xih, rows * k));
+    else if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
                     brows(w.egu, rows * k));
@@ -2302,7 +2400,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         shared_up(c_, T, r0, rows,
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
     if (beside && beside->fn && r0 == 0 && !sh_router) beside->fn(c_, beside->arg);
-    gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
+    if (!c.expert_ktqi) gq_exp.step(c_, w.egu, rows * k, 0, rows * k);   /* KTQ: inside gate_up */
     if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
     /* The shared arm's down projection in front of the routed down GEMM on a step of
      * [sh_down_first_lo, sh_down_first_hi] rows. Behind it (below) the two still run together,
@@ -2317,7 +2415,9 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * coupling, chain 1 / 2 / 3 (two / three / four rows): -0.28% / -0.21% / -0.25% a step. */
     const bool sh_dn_first = shared && T >= sh_down_first_lo && T <= sh_down_first_hi;
     if (sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
-    if (act_bf16())
+    if (c.expert_ktqi)
+        issue_ktqi(c_, op_dn, KTQI_MOE_DOWN, rows, brows(b_xih, rows * k), brows(w.edn, rows * k));
+    else if (act_bf16())
         RAD_ISSUE_N(c_, op_dn, rows, brows(w.eff.x, rows * k), RAD_WTAB(w_dn[0], ne),
                     brows(w.sorted, rows * k), brows(w.eoff, ne + 1), brows(w.edn, rows * k));
     else if (ncls == 4) {

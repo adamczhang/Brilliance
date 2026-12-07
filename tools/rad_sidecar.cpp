@@ -40,6 +40,10 @@
 
 using namespace rad;
 
+/* rad_sidecar_mmproj.cpp: llama.cpp's Pixtral mmproj as an extension sidecar. */
+int rad_sidecar_mmproj(const std::string& model, const std::string& mmproj, const std::string& out,
+                       int64_t longest_edge, bool plan_only);
+
 namespace {
 
 void usage() {
@@ -58,6 +62,11 @@ void usage() {
         "                     rules. Repeatable\n"
         "      --home DIR     $RADIANCE_HOME (its quantizers/)\n"
         "      --plan-only    print what each matched entry becomes, write nothing\n"
+        "      --mmproj GGUF  instead of quantising: an extension sidecar holding llama.cpp's\n"
+        "                     Pixtral mmproj (bf16 or f32) as the mistral3 plugin's vision tower,\n"
+        "                     with its vision metadata; the container gains pictures unchanged\n"
+        "      --longest-edge N  with --mmproj: the processor's longest picture edge in pixels\n"
+        "                     (default 1540, Hugging Face's; a multiple of 28)\n"
         "  -v, --verbose\n"
         "  -h, --help\n"
         "\n"
@@ -90,7 +99,8 @@ struct Job {
 }  /* namespace */
 
 int main(int argc, char** argv) {
-    std::string in, out, home = rad_home();
+    std::string in, out, home = rad_home(), mmproj;
+    int64_t longest_edge = 0;
     std::vector<std::string> recipe_files, quant_flags;
     bool plan_only = false, verbose = false;
     for (int i = 1; i < argc; ++i) {
@@ -104,6 +114,8 @@ int main(int argc, char** argv) {
         else if (a == "--quant") quant_flags.push_back(next("--quant"));
         else if (a == "--home") home = next("--home");
         else if (a == "--plan-only") plan_only = true;
+        else if (a == "--mmproj") mmproj = next("--mmproj");
+        else if (a == "--longest-edge") longest_edge = std::atoll(next("--longest-edge"));
         else if (a == "-v" || a == "--verbose") { verbose = true; log_set_level(Log::Debug); }
         else if (!a.empty() && a[0] == '-') {
             std::fprintf(stderr, "rad-sidecar: unrecognised argument '%s'. Try --help.\n",
@@ -111,6 +123,14 @@ int main(int argc, char** argv) {
             return 2;
         } else if (in.empty()) in = a;
         else { std::fprintf(stderr, "rad-sidecar: more than one input given\n"); return 2; }
+    }
+    if (!mmproj.empty()) {
+        if (in.empty() || (out.empty() && !plan_only) || !recipe_files.empty() ||
+            !quant_flags.empty()) {
+            usage();
+            return 2;
+        }
+        return rad_sidecar_mmproj(in, mmproj, out, longest_edge, plan_only) < 0 ? 1 : 0;
     }
     if (in.empty() || (out.empty() && !plan_only) ||
         (recipe_files.empty() && quant_flags.empty())) {

@@ -269,7 +269,9 @@ struct Ffn {
      * rotated int8, the codebook forms rotated E4M3. */
     static int arm(const MoeQ::Src& src) {
         const MoeQ::Config& c = src.cfg;
-        if (c.expert_bf16) return kArmBf16;
+        /* KTQ / EXL3-V3 experts (keptn's EXL3 containers) read the bf16 latent and rotate it
+         * themselves (moe_ktq_gate_up). */
+        if (c.expert_bf16 || c.expert_ktqi) return kArmBf16;
         return c.expert_i8 || c.expert_iqr ? kArmI8 : kArmE4M3;
     }
 
@@ -358,7 +360,7 @@ struct Ffn {
                 }
             }
             /* Quantised experts read their codes (MoeWire); bf16 ones the bf16 plane. */
-            ge.w_bf16 = src->cfg.expert_bf16 != 0;
+            ge.w_bf16 = src->cfg.expert_bf16 != 0 || src->cfg.expert_ktqi != 0;
             RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, *src, false, false));
             /* The codes the gather wrote, if it took the quantising form (declare sets it). */
             if (w.sum.q8 && moe.gather_q8) lat_out.fed_codes = &w.sum;

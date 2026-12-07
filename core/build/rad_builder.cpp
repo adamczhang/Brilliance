@@ -712,6 +712,15 @@ void Builder::finish_instances() {
                 prog_.misses.push_back({ oi.op, display_geometry(oi, b).str(), b.span,
                                          b.miss[d], d, oi.index });
                 r = Resolved{};
+                /* Brilliance (ppcfast-041): a process-per-card rank stops here
+                 * (Registry::set_init_fail_fast); the declare has failed either way. */
+                if (reg_.init_fail_fast()) {
+                    err(s, "%s: process-per-card: no further instance is initialised after this "
+                        "refusal (the other ranks' collectives would each wait for this rank); "
+                        "if the ranks disagree on an instance's shape, they declared different "
+                        "programs", oi.op.c_str());
+                    return;
+                }
             }
         }
     }

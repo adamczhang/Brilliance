@@ -1,0 +1,75 @@
+# Brilliance profile: ernie55-4card-iq3rs-dspark, ERNIE-5.5-Flash-Preview's IQ3R-S container on four
+# Radeon AI PRO R9700s with the bundled DSpark drafter on (a variant).
+#
+#   num-speculative-tokens: 7     DSpark proposes one block of seven tokens a step (the only depth the
+#                                 ernie55 plugin runs); the target verifies the block in the same step.
+#   draft-window: adaptive        the verify window follows the measured acceptance. Not yet measured in
+#                                 one process; one process a card measured it faster than the fixed
+#                                 window (81.0 against 76.6 tok/s on IQ3R-S, 49 against 45 on MXFP4).
+#                                 The figures below are the fixed window's. It changes no token: the
+#                                 verify accepts only what greedy decoding takes.
+#   shard-trunk: on, shard-attn: on
+#                                 pinned to what drafting off chooses, so drafting on and off sum the
+#                                 trunk in the same order: greedy tokens and log-probabilities are
+#                                 byte-identical to drafting off (10 of 10 golden prompts).
+#                                 (Since pm/ernie-041 80e63233, deterministic: true makes the auto choice
+#                                 ignore the drafter too.)
+#
+# The model file: gostar77/ernie-5.5-flash-iq8r-dspark-radiance on Hugging Face (revision c5ed006b),
+# ernie55-iq3rs-iq8r-h8-dspark-experimental.rad, 128,977,899,840 bytes (120.12 GiB), SHA-256
+# 61900ebb87f1a589e04073eaf05aaad6c9c9dce5a532a696a22cc6a9c7d7afbd: ERNIE-5.5-Flash-Preview with its routed
+# experts as IQ3R-S (marked experimental by its author), the IQ8R trunk and the bundled DSpark drafter;
+# Apache-2.0. The container carries no chat template: ernie55-chat-template.jinja from the same repository
+# (`.\serve.ps1 ernie55-4card-b32 -Fetch` fetches it with the IQ8R container's revision).
+# brilliance-fetch: gostar77/ernie-5.5-flash-iq8r-dspark-radiance c5ed006bd22b94e3162513807f0399b931117da0 ernie55-iq3rs-iq8r-h8-dspark-experimental.rad
+#
+# The layout is ernie55-4card's (four cards, TP4, expert_tiered, hot-first expert profile);
+# The figures below were measured in its -b32 layout (memory: card-headroom-mib: {3: 1120}, the fourth card,
+# bus 32 on the test machine, keeping about 1 GiB more free; that variant was removed in 0.4.1). The IQ3R-S experts are smaller than the release's MXFP4, so nearly all of
+# them stay on the cards: about 24.6 GiB of routed experts a card, 0.45-1.44 GiB a rank in the pinned pool,
+# none in the RAM store or read from the drive. The RAM store and pool sizes are ernie55-4card-b32's, as
+# measured.
+#
+# Quality against the MXFP4 container (2026-12-06, 20 greedy prompts: chat, code, GSM8K-style, a tool call,
+# French, Chinese): greedy text identical on 4 of 20, the rest diverging at tokens 0-111 with small
+# log-probability gaps before the split (top-5 overlap 0.77-0.90); every checkable answer correct on both
+# (arithmetic, 6 word problems, the tool call's arguments identical).
+#
+# Measured on the test machine in the -b32 layout (2026-12-06, Brilliance pm/ernie-041
+# 80e63233, -20% / -50 mV / 2518 MHz, buses 6, 3, 9, 32; the golden 8 greedy, server timings): decode 76.6
+# tok/s (3.25 tokens a step at 42.5 ms, 32% of drafts accepted) against 63.3 with drafting off and 28.9 for
+# the MXFP4 container; prefill 1,276 / 1,245 tok/s at 2K / 8K; bus 32 peaked at 29.67 GiB; the lowest
+# Available while serving was about 82 GiB.
+#
+#   .\serve.ps1 ernie55-4card-iq3rs-dspark
+#
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d
+scheduler:
+  load-timeout: 1200s
+models:
+  ernie-5.5-flash:
+    model: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-iq3rs-iq8r-h8-dspark-experimental.rad
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 18432
+    weights-disk-tier: true
+    expert-ram-mib: 49152
+    max-num-seqs: 1
+    max-model-len: 16384
+    max-num-batched-tokens: 2048
+    prefix-cache-mib: 2048
+    override-chat-template: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-chat-template.jinja
+    num-speculative-tokens: 7
+    draft-window: adaptive
+    shard-trunk: on
+    shard-attn: on
+    deterministic: true
+    prefill-stage: on
+    expert-profile: ernie55-expert-profile.json
+    # weight-prefetch off: the setting this profile was checked with, as the other host-tiered profiles; not measured for this model.
+    weight-prefetch: off

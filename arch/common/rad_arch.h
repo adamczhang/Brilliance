@@ -980,6 +980,19 @@ struct Geom {
      * Not used by the gated delta net's `ssm_norm`: RMSNormGated is a plain RMS norm in these
      * families too (gains near 0.88) and `gdn_gated_rmsnorm` has no such parameter. */
     float   wadd       = 0.0f;
+    /* Brilliance (speed-041): a plain (bf16) NormQuant that folds a residual add takes the add and
+     * the norm as one `add_rmsnorm` launch where a loaded library serves it (byte-identical to the
+     * pair: libgeneric's add_rmsnorm_bf16). Set by a plugin that opts in; off, the pair as before. */
+    bool    fuse_add_norm = false;
+    /* Brilliance (speed-041): at four ranks, steps of up to this many rows fold the preceding
+     * all-reduce into the next plain norm (`ar_rmsnorm` at world_size 4, libr4d's host-mailbox
+     * junction), as two ranks always may (ar_fused_ok). 0, every plugin that does not set it: none. */
+    int64_t ar4_norm_rows = 0;
+    /* Brilliance (speed2-041): a GGUF linear's `gemm_nt_ggml` (and a plugin's own logits_gemm_ggml)
+     * declared with `fma` 1: at decode heights libr4d's multi-row form sums each output with fused
+     * multiply-adds, at every M (a row keeps its bits from a 1-row decode to a 4-row verify). Not
+     * the stock kernel's bits; a plugin opts in (mistral3, RADIANCE_MISTRAL3_FMA). */
+    bool    ggml_fma = false;
     /* The same for the per-head q/k norms, set separately: a different tensor (partly negative
      * gains in this family, which only `1 + w` explains) that a family could treat differently. */
     float   wadd_qk    = 0.0f;

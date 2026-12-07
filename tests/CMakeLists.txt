@@ -10,6 +10,12 @@
 #   fast     every test with none of slow, gpu, oot and perf, set at the end of this file: the
 #            inner loop (`ctest --preset fast`, or `ctest -L fast`)
 #
+# Brilliance: arch/common/rad_block_moe_q.h reads plugin/ktqi's header-only KTQ expert contract and
+# bank (rad_abi carries the path for plugins); the tests that compile architectures without linking
+# rad_abi find them here, with the build's arch/ include root the bank's <arch/rad_arch.h> names.
+include_directories(${CMAKE_SOURCE_DIR}/plugin/ktqi/ktqimport/include ${CMAKE_SOURCE_DIR}/plugin/ktqi/ktq_arch
+                    ${CMAKE_BINARY_DIR}/rad_include)
+
 # The tests named in RAD_TESTS_NO_CORE below do not link rad_core: they supply
 # their own recording fake of the declare-phase C ABI (arch_fakes.h), so plugins are tested without
 # depending on core/build/'s builder. With the archive linked, a new ABI call missing from the fake
@@ -780,12 +786,31 @@ endif()
 # inputs. It needs a card and forks a child per row (about fifteen minutes on an R9700), so it is
 # labelled `slow`; the default `ctest` still runs it.
 if(RAD_HIP_FOUND AND TARGET r4d_selftest)
+  # Brilliance: the catalogue runs only with --catalogue (2026-12-06), and never on the test machine, where its
+  # device smoke tests preceded a bugcheck (AGENTS.md), so the Windows build keeps it disabled.
   add_test(NAME r4d_selftest
-           COMMAND r4d_selftest ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
+           COMMAND r4d_selftest ${RAD_PLUGIN_OUT}/kernels/libr4d.so --catalogue)
   set_tests_properties(r4d_selftest PROPERTIES
     LABELS "slow;gpu"
     TIMEOUT 2400
     ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
+  if(WIN32)
+    set_tests_properties(r4d_selftest PROPERTIES DISABLED TRUE)
+  endif()
+endif()
+
+# Brilliance: every r4d_selftest timing flag, given alone, selects its timing mode and never the
+# default catalogue (tests/r4d_selftest_modes.sh, through `--which`, which exits before the plugin is
+# loaded). Host only, no card: on 2026-12-06 a flag that fell through to the catalogue started its
+# device smoke tests and the test machine bugchecked.
+if(TARGET r4d_selftest)
+  add_test(NAME r4d_selftest_modes
+           COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/r4d_selftest_modes.sh $<TARGET_FILE:r4d_selftest>
+                   ${CMAKE_SOURCE_DIR}/libr4d/r4d_selftest.cpp)
+  set_tests_properties(r4d_selftest_modes PROPERTIES
+    LABELS "fast;unit"
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "HIP_VISIBLE_DEVICES=-1;ROCR_VISIBLE_DEVICES=99")
 endif()
 
 # cdna_selftest checks libcdna's row table (constraints, priorities, shape hooks) and diffs every

@@ -66,7 +66,8 @@ const char* const kRepeatable[] = { "lora", "allow-host", "trusted-proxy" };
 
 /* The fleet's own keys on a model. `defaults:` may carry every one but aliases, pool and cards
  * (read_model_keys). */
-const char* const kModelFleetKeys[] = { "aliases", "pool", "priority", "pin", "ttl", "flex", "park", "cards" };
+const char* const kModelFleetKeys[] = { "aliases", "pool", "priority", "pin", "ttl", "flex", "park", "cards",
+                                        "card-headroom-mib" /* Brilliance */ };
 
 const char* const kTopKeys[] = { "server", "cards", "memory", "scheduler", "defaults", "models", "groups" };
 
@@ -163,6 +164,8 @@ private:
     std::vector<std::string> memory_args_;              /* memory flags, in file order */
     std::map<std::string, std::string> shared_given_;   /* flag (with dashes) -> YAML path */
     std::string model_path_for_;                         /* the model BRILLIANCE_MODEL_PATH replaces */
+    std::map<std::string, std::string> draft_for_;       /* model -> BRILLIANCE_MODEL_DRAFT's off or file */
+    std::map<std::string, std::string> sidecar_for_;     /* model -> BRILLIANCE_MODEL_SIDECAR's off or file */
 
     std::string where(Node n) const {
         const ryml::Location loc = n.location(parser_);
@@ -322,8 +325,9 @@ private:
         if (level != "server" && (in(kServerKeys, key) || key == "log")) return key + " belongs under server:";
         if (level != "memory" && level != "model" && in(kMemoryFlagKeys, key))
             return key + " belongs under memory: or a model";
-        if (level != "memory" && (key == "host-mib" || key == "disk-tier" || key == "card-headroom-mib" ||
-                                  key == "pinned-numa-node"))
+        if (level != "memory" && level != "model" && key == "card-headroom-mib")
+            return key + " belongs under memory: or a model";
+        if (level != "memory" && (key == "host-mib" || key == "disk-tier" || key == "pinned-numa-node"))
             return key + " belongs under memory:";
         if (level != "model" && flags_.count(key))
             return key + " is a per-model key; put it under the model or defaults:";
@@ -350,6 +354,9 @@ private:
     int read_server(const Item& sec, FleetConfig* out);
     int server_overrides();
     int model_target(const Item& models, const std::vector<Item>& entries);
+    int draft_target(const Item& models, const std::vector<Item>& entries);
+    int per_model_files(const char* var, const char* what, const Item& models,
+                        const std::vector<Item>& entries, std::map<std::string, std::string>* out);
     void model_overrides(const std::string& name, std::vector<std::string>* args,
                          std::map<std::string, std::string>* given) const;
     int read_memory(const Item& sec, FleetConfig* out);
@@ -358,6 +365,7 @@ private:
     int read_groups(const Item& sec, FleetConfig* out);
     int read_model_keys(const Item& sec, bool is_defaults, std::vector<Item>* out);
     int read_fleet_key(const Item& it, ModelEntry* e);
+    int card_map(const Item& it, std::map<int, int64_t>* out);
     /* A `models:` entry that names a `pool:` (docs/MULTIMODEL.md §8.5). */
     int read_virtual(const Item& ent, const std::vector<Item>& own, FleetConfig* out,
                      std::map<std::string, std::string>* taken);
@@ -404,13 +412,22 @@ int Reader::read_server(const Item& sec, FleetConfig* out) {
  *                               the GPU package's card kernels are not loaded). Unlike upstream's
  *                               RADIANCE_KERNELS it replaces the file's own list.
  * Model keys, for the same reason (model_overrides):
- *   BRILLIANCE_MODEL_SPECULATION  off: every model with num-speculative-tokens: 0 and no spec-ngram
- *                               (serve.ps1 -Cpu: the host kernels cannot run every drafter).
+ *   BRILLIANCE_MODEL_SPECULATION  off: every model with num-speculative-tokens: 0, no spec-ngram and
+ *                               no draft-model (serve.ps1 -Cpu: the host kernels cannot run every
+ *                               drafter).
  *   BRILLIANCE_MODEL_PATH       the model: of the file's one model, or of BRILLIANCE_MODEL_NAME's
  *                               when it names several (serve.ps1 -Model, -Fetch); its
  *                               model-revision goes with it.
  *   BRILLIANCE_MODEL_PLAN_ONLY  1: every model with plan-only: true (serve.ps1 -Advise plans the
- *                               profile as it is, with no copy of it). */
+ *                               profile as it is, with no copy of it).
+ *   BRILLIANCE_MODEL_DRAFT      a model's separate drafter (its draft-model:), per model:
+ *                               NAME=off | NAME=FILE, several joined by '|' (no Windows path holds
+ *                               one); with one model the NAME= may be left out. off serves it with no
+ *                               draft-model and num-speculative-tokens 0; FILE replaces its
+ *                               draft-model (serve.ps1: a missing companion declined, or fetched).
+ *   BRILLIANCE_MODEL_SIDECAR    a model's weight sidecar (its weight-sidecar:), the same form: NAME=off
+ *                               serves it without the sidecar, NAME=FILE replaces it (serve.ps1 -Sidecar,
+ *                               or a sidecar fetched outside the profile's path). */
 int Reader::server_overrides() {
     auto drop = [this](const char* flag) {
         for (size_t i = 0; i < shared_args_.size();) {
@@ -467,6 +484,7 @@ int Reader::model_target(const Item& models, const std::vector<Item>& entries) {
         RAD_ERR("%s: BRILLIANCE_MODEL_SPECULATION takes off, not '%s'", origin_.c_str(), spec.c_str());
         return RAD_E_INVAL;
     }
+    if (int s = draft_target(models, entries); s < 0) return s;
     const std::string path = env_text("BRILLIANCE_MODEL_PATH");
     const std::string want = env_text("BRILLIANCE_MODEL_NAME");
     if (path.empty()) {
@@ -493,6 +511,47 @@ int Reader::model_target(const Item& models, const std::vector<Item>& entries) {
                              names + ")");
 }
 
+/* Brilliance: BRILLIANCE_MODEL_DRAFT and BRILLIANCE_MODEL_SIDECAR, read once the models are listed:
+ * each item NAME=off or NAME=FILE (the first '=' splits it when what precedes it names a model), or,
+ * with one model, a bare off or FILE. A name that is not a model, an empty value, or a bare item beside
+ * several models is refused rather than guessed at. */
+int Reader::draft_target(const Item& models, const std::vector<Item>& entries) {
+    if (int s = per_model_files("BRILLIANCE_MODEL_DRAFT", "a drafter file", models, entries, &draft_for_); s < 0)
+        return s;
+    return per_model_files("BRILLIANCE_MODEL_SIDECAR", "a weight sidecar", models, entries, &sidecar_for_);
+}
+
+int Reader::per_model_files(const char* var, const char* what, const Item& models,
+                            const std::vector<Item>& entries, std::map<std::string, std::string>* out) {
+    out->clear();
+    const std::string v = env_text(var);
+    if (v.empty()) return RAD_OK;
+    std::string names;
+    for (const Item& e : entries) names += (names.empty() ? "" : ", ") + e.key;
+    size_t at = 0;
+    while (at <= v.size()) {
+        const size_t bar = v.find('|', at);
+        const std::string item = v.substr(at, bar == std::string::npos ? std::string::npos : bar - at);
+        at = bar == std::string::npos ? v.size() + 1 : bar + 1;
+        if (item.empty()) continue;
+        std::string name, value = item;
+        const size_t eq = item.find('=');
+        if (eq != std::string::npos)
+            for (const Item& e : entries)
+                if (e.key == item.substr(0, eq)) { name = e.key; value = item.substr(eq + 1); break; }
+        if (name.empty()) {
+            if (entries.size() != 1)
+                return fail(models.node, std::string(var) + " item '" + item + "' names no model of " +
+                                         names + " (NAME=off or NAME=FILE)");
+            name = entries.front().key;
+        }
+        if (value.empty())
+            return fail(models.node, std::string(var) + " gives " + name + " no value (off or " + what + ")");
+        (*out)[name] = value;
+    }
+    return RAD_OK;
+}
+
 /* Brilliance: a model's flags with the launcher's model overrides applied over the file's
  * (server_overrides has the server's). Each replaced flag is dropped with its value, the new one
  * appended, and its source recorded as the variable. */
@@ -517,8 +576,23 @@ void Reader::model_overrides(const std::string& name, std::vector<std::string>* 
         args->push_back(v);
         (*given)[flag] = std::string("environment (") + var + ")";
     };
+    /* BRILLIANCE_MODEL_SIDECAR: off serves the model without its weight sidecar, FILE replaces it. */
+    if (const auto w = sidecar_for_.find(name); w != sidecar_for_.end()) {
+        if (w->second == "off") drop("--weight-sidecar");
+        else set("--weight-sidecar", w->second, "BRILLIANCE_MODEL_SIDECAR");
+    }
+    /* Before speculation off, which then drops a drafter this set. */
+    if (const auto d = draft_for_.find(name); d != draft_for_.end()) {
+        if (d->second == "off") {
+            drop("--draft-model");
+            set("--num-speculative-tokens", "0", "BRILLIANCE_MODEL_DRAFT");
+        } else {
+            set("--draft-model", d->second, "BRILLIANCE_MODEL_DRAFT");
+        }
+    }
     if (env_text("BRILLIANCE_MODEL_SPECULATION") == "off") {
         drop("--spec-ngram");
+        drop("--draft-model");   /* no drafting: its separate drafter is not opened either */
         set("--num-speculative-tokens", "0", "BRILLIANCE_MODEL_SPECULATION");
     }
     if (const std::string lp = env_text("BRILLIANCE_MODEL_LINK_PROBE"); !lp.empty())
@@ -562,19 +636,7 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
             continue;
         }
         if (k == "card-headroom-mib") {
-            if (!it.node.is_map())
-                return fail(it.node, it.path + " takes a map of card ordinal to MiB, as {0: 4096}");
-            std::vector<Item> cards;
-            if (int s = children(it.node, it.path, &cards); s < 0) return s;
-            for (const Item& c : cards) {
-                char* end = nullptr;
-                const long card = std::strtol(c.key.c_str(), &end, 10);
-                if (c.key.empty() || *end || card < 0 || card > 255)
-                    return fail(c.node, c.path + ": a card is named by its ordinal, 0 or above");
-                int64_t mib = 0;
-                if (int s = integer(c, 0, kMaxMib, &mib); s < 0) return s;
-                out->card_headroom_mib[(int)card] = mib;
-            }
+            if (int s = card_map(it, &out->card_headroom_mib); s < 0) return s;
             continue;
         }
         if (!in(kMemoryFlagKeys, k)) {
@@ -726,8 +788,30 @@ int Reader::read_virtual(const Item& ent, const std::vector<Item>& own, FleetCon
     return RAD_OK;
 }
 
+/* card-headroom-mib's value: a map of card ordinal to MiB, as {0: 4096}. */
+int Reader::card_map(const Item& it, std::map<int, int64_t>* out) {
+    if (!it.node.is_map())
+        return fail(it.node, it.path + " takes a map of card ordinal to MiB, as {0: 4096}");
+    std::vector<Item> cards;
+    if (int s = children(it.node, it.path, &cards); s < 0) return s;
+    for (const Item& c : cards) {
+        char* end = nullptr;
+        const long card = std::strtol(c.key.c_str(), &end, 10);
+        if (c.key.empty() || *end || card < 0 || card > 255)
+            return fail(c.node, c.path + ": a card is named by its ordinal, 0 or above");
+        int64_t mib = 0;
+        if (int s = integer(c, 0, kMaxMib, &mib); s < 0) return s;
+        (*out)[(int)card] = mib;
+    }
+    return RAD_OK;
+}
+
 int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
     const std::string& k = it.key;
+    if (k == "card-headroom-mib") {   /* Brilliance: the model's own, over memory:'s */
+        e->card_headroom_mib.clear();
+        return card_map(it, &e->card_headroom_mib);
+    }
     if (k == "aliases") {
         std::vector<Node> names;
         if (scalar(it.node)) names.push_back(it.node);
@@ -1432,6 +1516,13 @@ ArgDiff diff_args(const std::vector<std::string>& before, const std::vector<std:
                                                   shown(hb, hb ? ib->second : ""));
     }
     return d;
+}
+
+/* Brilliance: memory.card-headroom-mib, then the model's own card by card (config.h). */
+std::map<int, int64_t> card_headroom_for(const FleetConfig& fc, const ModelEntry& m) {
+    std::map<int, int64_t> out = fc.card_headroom_mib;
+    for (const auto& [c, mib] : m.card_headroom_mib) out[c] = mib;
+    return out;
 }
 
 }  // namespace rad::fleet

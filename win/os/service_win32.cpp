@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <io.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -113,6 +114,83 @@ bool parse(int argc, char** argv, Args* a, std::string* why) {
     }
     a->config = full_path(a->config);
     a->log = have_log ? full_path(a->log) : default_log(a->config);
+    return true;
+}
+
+namespace {
+/* A whole number from 0 to `max`, digits only. */
+bool parse_u32(const std::string& t, uint32_t max, uint32_t* out) {
+    if (t.empty() || t.size() > 10 || t.find_first_not_of("0123456789") != std::string::npos) return false;
+    const unsigned long long v = std::strtoull(t.c_str(), nullptr, 10);
+    if (v > max) return false;
+    *out = (uint32_t)v;
+    return true;
+}
+}   // namespace
+
+bool parse_config(int argc, char** argv, ConfigArgs* a, std::string* why) {
+    *a = ConfigArgs{};
+    const char* usage = " (radiance --service-config NAME --failure-actions RESET_SECONDS ACTIONS |"
+                        " --failure-actions-flag 0|1 | --preshutdown-ms MS)";
+    if (argc < 4 || std::strcmp(argv[1], "--service-config") != 0) {
+        *why = std::string("a service name and one setting are needed") + usage;
+        return false;
+    }
+    a->name = argv[2];
+    if (a->name.empty() || a->name[0] == '-' || a->name.find_first_of("/\\") != std::string::npos) {
+        *why = "'" + a->name + "' is not a service name (one without / or \\)";
+        return false;
+    }
+    const std::string s = argv[3];
+    const int want = s == "--failure-actions" ? 2 : 1;
+    if (argc != 4 + want) {
+        *why = s + (argc < 4 + want ? " needs " : " takes only ") + (want == 2 ? "RESET_SECONDS ACTIONS" : "one value") + usage;
+        return false;
+    }
+    const std::string v = argv[4];
+    if (s == "--failure-actions") {
+        a->kind = ConfigArgs::Kind::FailureActions;
+        if (!parse_u32(v, 0xFFFFFFFEu, &a->reset_s)) {
+            *why = "--failure-actions: the reset period is whole seconds, not '" + v + "'";
+            return false;
+        }
+        const std::string list = argv[5];
+        size_t at = 0;
+        while (at <= list.size()) {
+            const size_t comma = std::min(list.find(',', at), list.size());
+            const std::string item = list.substr(at, comma - at);
+            const size_t slash = item.find('/');
+            const std::string kind = item.substr(0, slash);
+            uint32_t ms = 0;
+            if (slash == std::string::npos || (kind != "restart" && kind != "none") ||
+                !parse_u32(item.substr(slash + 1), 0xFFFFFFFFu, &ms)) {
+                *why = "--failure-actions: an action is restart/MS or none/MS, not '" + item + "'";
+                return false;
+            }
+            a->actions.emplace_back(kind == "restart" ? 1u : 0u, ms);
+            at = comma + 1;
+        }
+        if (a->actions.size() > 8) {
+            *why = "--failure-actions: at most 8 actions";
+            return false;
+        }
+    } else if (s == "--failure-actions-flag") {
+        a->kind = ConfigArgs::Kind::NonCrashFlag;
+        if (v != "0" && v != "1") {
+            *why = "--failure-actions-flag takes 0 or 1, not '" + v + "'";
+            return false;
+        }
+        a->value = v == "1" ? 1u : 0u;
+    } else if (s == "--preshutdown-ms") {
+        a->kind = ConfigArgs::Kind::Preshutdown;
+        if (!parse_u32(v, 0xFFFFFFFEu, &a->value) || a->value == 0) {
+            *why = "--preshutdown-ms takes milliseconds from 1, not '" + v + "'";
+            return false;
+        }
+    } else {
+        *why = "'" + s + "' is not a setting --service-config makes" + usage;
+        return false;
+    }
     return true;
 }
 
@@ -464,6 +542,55 @@ std::wstring console_stop_event_name() {
 }   // namespace
 
 bool service_wanted(int argc, char** argv) { return service::wanted(argc, argv); }
+
+int service_config_main(int argc, char** argv) {
+    service::ConfigArgs a;
+    std::string why;
+    if (!service::parse_config(argc, argv, &a, &why)) {
+        std::fprintf(stderr, "radiance --service-config: %s\n", why.c_str());
+        return 2;
+    }
+    auto refused = [&](const char* call) {
+        const DWORD err = GetLastError();
+        std::fprintf(stderr, "radiance --service-config %s: %s: %s (error %lu)\n", a.name.c_str(), call,
+                     win32_message(err).c_str(), err);
+        return 1;
+    };
+    // Connect only; the service itself is opened for changing its configuration and, since a
+    // restart action needs it, for starting it.
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return refused("OpenSCManager");
+    SC_HANDLE svc = OpenServiceW(scm, widen(a.name).c_str(), SERVICE_CHANGE_CONFIG | SERVICE_START);
+    if (!svc) {
+        const int rc = refused("OpenService");
+        CloseServiceHandle(scm);
+        return rc;
+    }
+    BOOL ok = FALSE;
+    const char* call = "ChangeServiceConfig2";
+    if (a.kind == service::ConfigArgs::Kind::FailureActions) {
+        std::vector<SC_ACTION> acts;
+        for (const auto& [type, ms] : a.actions)
+            acts.push_back(SC_ACTION{type == 1 ? SC_ACTION_RESTART : SC_ACTION_NONE, ms});
+        SERVICE_FAILURE_ACTIONSW fa{};
+        fa.dwResetPeriod = a.reset_s;
+        fa.cActions = (DWORD)acts.size();
+        fa.lpsaActions = acts.data();
+        ok = ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &fa);
+    } else if (a.kind == service::ConfigArgs::Kind::NonCrashFlag) {
+        SERVICE_FAILURE_ACTIONS_FLAG f{};
+        f.fFailureActionsOnNonCrashFailures = a.value ? TRUE : FALSE;
+        ok = ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &f);
+    } else {
+        SERVICE_PRESHUTDOWN_INFO p{};
+        p.dwPreshutdownTimeout = a.value;
+        ok = ChangeServiceConfig2W(svc, SERVICE_CONFIG_PRESHUTDOWN_INFO, &p);
+    }
+    const int rc = ok ? 0 : refused(call);
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return rc;
+}
 
 int service_main(int argc, char** argv, int (*run_engine)(int, char**)) {
     g_run = run_engine;

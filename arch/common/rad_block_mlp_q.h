@@ -186,7 +186,8 @@ inline int MlpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, cons
      * gate_up encodings, a clamped (swiglu_limit) product, and a capped SiTU product (bf16 plane
      * only) take the pair. */
     const bool fold_ok = swiglu_limit <= 0 && !gate_up.f32_scale && !situ;
-    if (fold_ok && !gate_up.bf16 && !gate_up.w4 && !gate_up.i8 && !gate_up.row_i8)
+    if (fold_ok && !gate_up.bf16 && !gate_up.w4 && !gate_up.i8 && !gate_up.row_i8 &&
+        !gate_up.ggml)   /* the fp8 fold reads codes and scales; llama.cpp's blocks have neither */
         op_gated = decl_gated_fold(b, g.max_tok, gate_up.N, gate_up.K, gate_up.w, gate_up.ws,
                                    { w.h.q, w.h.s },
                                    gq_ffn.want_x

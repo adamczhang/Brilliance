@@ -152,9 +152,14 @@ inline std::string claim(Hdr* h, const Layout& L) {
     return "";
 }
 
+/* Brilliance (ppcfast-041): set once this process's job has aborted (r4d_ar_open_gates, which the
+ * engine calls from the job's abort). A section still being registered is in no instance cache yet,
+ * so its own abort word is not written; every barrier reads this as well. */
+inline std::atomic<uint32_t> g_job_abort{ 0 };
+
 /* A barrier on the arrival counter: this rank's `round`-th (1-based) wait on this section. Every
- * rank calls it the same number of times. Returns empty, or why it gave up: a peer's abort, or
- * `timeout_ms` with the count. */
+ * rank calls it the same number of times. Returns empty, or why it gave up: a peer's abort, the
+ * job's abort (g_job_abort), or `timeout_ms` with the count. */
 inline std::string barrier(Hdr* h, int world, int round, int timeout_ms) {
     const uint32_t want = (uint32_t)world * (uint32_t)round;
     h->arrive.fetch_add(1);
@@ -163,6 +168,7 @@ inline std::string barrier(Hdr* h, int world, int round, int timeout_ms) {
         if (h->arrive.load() >= want) return "";
         const uint32_t a = h->abort.load();
         if (a) return "rank " + std::to_string((int)a - 1) + " gave up on this mailbox";
+        if (g_job_abort.load()) return "the job was aborted";
         if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(timeout_ms))
             return std::to_string(h->arrive.load()) + " of " + std::to_string(want) +
                    " arrivals after " + std::to_string(timeout_ms / 1000) + " s";

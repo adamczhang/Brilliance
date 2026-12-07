@@ -27,6 +27,18 @@
 #                                 where two tokens nearly tie (seen on 0.3.4's Inkling 2 profile, the same
 #                                 DFlash2 + adaptive pairing, 2026-12-05). For repeatable greedy output,
 #                                 and for "drafter on = off" checks, use qwen4-35b-1card-df2-fixed.
+#   draft-hybrid: on              prompt copies beside DFlash2: where the sequence's last 8+ tokens
+#                                 occurred earlier in its prompt or output, the step verifies what
+#                                 followed there (up to the draft depth) instead of the drafter's
+#                                 block. The verify decides, so the output is the same. Measured
+#                                 2026-12-06 on TensorFold's public bench prompts (one card, bus 3,
+#                                 build 5ac7b448, 256 greedy tokens), single-stream decode
+#                                 without -> with it: edit (a file copied back
+#                                 with a small change, 8 prompts) 479.9 -> 512.4 tok/s, acceptance
+#                                 0.69-0.91 -> 0.87-1.00; code 259.9 -> 270.2; chat 207.3 -> 207.2.
+#                                 The edit prompts' greedy text was identical with it, without it
+#                                 and with the drafter off; on code and chat the adaptive window
+#                                 varied greedy text between repeats with or without it (above).
 #   prefix-cache-mib: 2048        a 2 GiB prefix cache in host memory.
 #   checkpoint-slots: 32          32 linear-state snapshots in pinned host memory (about 2 GiB,
 #                                 estimate), so repeated long prompts reuse their prefix. Not auto: at
@@ -42,8 +54,8 @@
 #                                 show room to lower it.
 #   ngram-placement: disk         the 19.07 GiB E4M3 n-gram (PLE) table is read from the container's
 #                                 file mapping, a few rows a token (the default for
-#                                 these profiles; both placements are to be measured). qwen4-35b-1card-df2-ngram-ram
-#                                 pins it in host memory instead, the container README's layout.
+#                                 these profiles). ngram-placement: ram pins it in host memory instead, the
+#                                 container README's layout: bit-identical output, about 26 GiB of host memory.
 #
 # Memory (estimates from the container, to be replaced by -Advise and a measured start):
 #   the card: about 20.8 GiB of weights (16.37 GiB IQR-V4 routed experts, trunk, lm_head, vision tower,
@@ -57,10 +69,9 @@
 #   .\serve.ps1 qwen4-35b-1card-df2 -Bus 3 -Advise      the plan only: what goes where; loads nothing
 #   .\serve.ps1 qwen4-35b-1card-df2 -Bus 3
 #
-# Variants: qwen4-35b-1card-df2-ngram-ram (the table pinned in host RAM),
-# qwen4-35b-1card-df2-fixed (DFlash2 at a fixed depth 7),
-# qwen4-35b-1card-df2-nodraft (this file, drafter off) and qwen4-35b-1card-mtp (the same base weights
-# with the MTP head instead of DFlash2). They differ only in the drafter.
+# Variants: qwen4-35b-1card-df2-fixed (DFlash2 at a fixed depth 7) and qwen4-35b-1card-mtp (the same
+# base weights with the MTP head instead of DFlash2); -Draft off serves this file with the drafter off. They differ only in the drafter; draft-hybrid is set in this
+# file only (the variants run without prompt copies).
 #
 # The model file: davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2 on Hugging Face (revision 7cec5d62),
 # qwen4-35b-a3b-iq4r-v4-df2.rad, 39.85 GiB (42,790,420,480 bytes), SHA-256
@@ -91,5 +102,6 @@ models:
     checkpoint-slots: 32
     num-speculative-tokens: auto
     draft-window: adaptive
+    draft-hybrid: on
     checkpoint-draft-window: true
     ngram-placement: disk

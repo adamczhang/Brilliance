@@ -49,8 +49,10 @@
       "note": "Since 0.4.0 the profiles serve the stock UD-IQ1_S container. Earlier DeepSeek figures were measured with bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad (deepseek-v4.1-flash-1017-uncensored.rad, 269650269832 bytes), which has the same trunk and routed experts at the same encodings and sizes."
     },
     "hy4_flash_u4": {
-      "repository": "keptn/hy4-flash-iqr-v4",
-      "file": "hy4-flash-iqr-v4-u4.rad"
+      "repository": "keptn/hy4-flash-iqr",
+      "revision": "2a4bbd5d",
+      "file": "hy4-flash-iqr-v4-np.rad",
+      "sha256": "41d17bc0f07ba6dda1eaa565597bdeca5327f3618d9b07f2c947a4f117de4f05"
     },
     "qwen4_iq4r_df2": {
       "repository": "davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2",
@@ -81,6 +83,7 @@
     },
     "flashnext-2card-fast": {
       "config": "profiles/flashnext-2card-fast.yaml",
+      "removed": "0.4.1: the profile was removed; its cases are history",
       "model": "flash_next",
       "card_set": "tp2",
       "wire": "wht6",
@@ -124,11 +127,13 @@
     },
     "qwen4-35b-1card-df2-nodraft": {
       "config": "profiles/qwen4-35b-1card-df2-nodraft.yaml",
+      "removed": "0.4.1: the profile was removed; its cases are history",
       "model": "qwen4_iq4r_df2",
       "card_set": "tp1"
     },
     "qwen4-35b-1card-df2-ngram-ram": {
       "config": "profiles/qwen4-35b-1card-df2-ngram-ram.yaml",
+      "removed": "0.4.1: the profile was removed; its cases are history",
       "model": "qwen4_iq4r_df2",
       "card_set": "tp1"
     },

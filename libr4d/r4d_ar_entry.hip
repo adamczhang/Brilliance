@@ -117,6 +117,13 @@ extern "C" void r4d_arw_oneshot(const long long* ps, const long long* pf, long l
                                 long long rank, long long stream, long long nblocks,
                                 long long nthreads, long long drain, long long acq, long long pub,
                                 long long stage, long long inj, long long rs);
+extern "C" void r4d_arw_rmsnorm_lean(const long long* ps, const long long* pf, long long my_scratch,
+                                     long long my_flags, long long seq_ctrs, long long slot_stride16,
+                                     long long x, long long res, long long w, long long w_f32,
+                                     long long y, long long M, long long n, long long r_ld,
+                                     long long y_ld, double eps, double wadd, long long rank,
+                                     long long stream, long long nthreads, long long drain,
+                                     long long acq, long long pub, long long stage);
 extern "C" void r4d_arw_twoshot(const long long* ps, const long long* pf, long long my_scratch,
                                 long long my_flags, long long seq_ctrs, long long slot_stride16,
                                 long long inp, long long out, long long n_elem, long long dtype,
@@ -3447,6 +3454,8 @@ static bool arf_describe(const ArInst* in, std::string* out) {
  * are unmapped (release), so a view seen here is mapped. */
 extern "C" int r4d_ar_open_gates(void) {
 #if defined(_WIN32)
+    /* ppcfast-041: a rank still registering a section (mbsec_join) leaves its wait too. */
+    r4d_mbsec::g_job_abort.store(1u);
     long long n = 0;
     std::lock_guard<std::mutex> lk(g_cache_mu);
     for (const CacheSlot& s : g_cache) {
@@ -4219,6 +4228,32 @@ static bool ar_resend_on() {
 /* Test hook (r4d_selftest): 1 on, 0 off, -1 from the environment again. Only between launches. */
 extern "C" void r4d_ar_resend_pin(int on) { g_resend.store(on < 0 ? -1 : (on ? 1 : 0)); }
 
+/* Brilliance (speed-041): BRILLIANCE_AR4_LEAN=1 (or on) runs the four-rank host one-shot
+ * (ar_oneshot_4rank_exact below its two-shot band) as r4d_ar_wide_lean.hip's kernel: W1's push
+ * check and loud stop, with a wrong copy recovered from another receiver's copy of the same push
+ * instead of the resend's acknowledged exchange, which keeps every writer in the kernel for one more
+ * host round trip. The same output bytes. Off by default; read once. Only the one-shot: the
+ * two-shot band, the fused writes and the gather keep their kernels. */
+static std::atomic<int> g_lean4{ -1 };
+static bool ar_lean4_on() {
+#if !defined(_WIN32)
+    return false;
+#else
+    int v = g_lean4.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("BRILLIANCE_AR4_LEAN");
+        v = (e && *e && (!std::strcmp(e, "1") || !std::strcmp(e, "on") || !std::strcmp(e, "ON"))) ? 1 : 0;
+        int want = -1;
+        if (g_lean4.compare_exchange_strong(want, v) && v)
+            r4d_log(1, "r4d: BRILLIANCE_AR4_LEAN=%s: the four-rank host one-shot all-reduce recovers a "
+                    "wrong copy from another receiver's copy (r4d_ar_wide_lean.hip), without the "
+                    "resend's acknowledgement", e);
+        v = g_lean4.load(std::memory_order_relaxed);
+    }
+    return v != 0;
+#endif
+}
+
 /* The `drain` bit asking a two-rank launcher for the exchange (R4D_AR_RESEND_BIT): a host twin
  * (the instance has a VRAM mirror) with the switch on; 0 otherwise. The launcher takes it only with
  * `stage` != 0 and strips it. */
@@ -4594,7 +4629,7 @@ extern "C" int r4d_rad_ar_oneshot_4rank_exact(const RadArgs* a, RadStream s) {
                             in->my_seq, in->slot16, c.inp, c.out, c.numel, in->dtype, in->rank,
                             (long long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
                             c.pub, in->my_stage, ar_inj_take_w(in, R4D_AR_OP_W_ONESHOT, 0),
-                            ar_resend_on() ? 1LL : 0LL));
+                            ar_lean4_on() ? 2LL : ar_resend_on() ? 1LL : 0LL));
         return RAD_OK;
     }
     const long long gate = link_gate(a), early = in->host ? 0LL : gate;
@@ -5124,6 +5159,49 @@ extern "C" int r4d_rad_ar_rmsnorm(const RadArgs* a, RadStream s) {
         (int)rp, (int)yp, (long long)(uintptr_t)s, nblocks, 0, cfgv.drain, cfgv.acq, in->my_stage,
         r4d_geti_or(a, "chain", 0) != 0 ? 1 : 0);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
+}
+
+/* ar_rmsnorm at four ranks (speed-041): the host mailbox's lean one-shot (r4d_ar_wide_lean.hip) of
+ * every row in its own block, then the residual add and the norm in the same kernel, byte-identical
+ * to all_reduce + add + rmsnorm (the two-rank row's epilogue). Host mailbox only (the instance's
+ * wide_x, Windows); over P2P the row is refused. The operands and checks are r4d_rad_ar_rmsnorm's;
+ * a block a row, so M <= R4D_AR_WIDE_MAX_BLOCKS. */
+extern "C" int r4d_rad_ar_rmsnorm_4rank(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 4) return RAD_E_SHAPE;
+    if (!in->wide_x) return RAD_E_UNSUPPORTED;
+    const RadTensor* x  = r4d_opt(a, AN_X);
+    const RadTensor* rs = r4d_opt(a, AN_RESID);
+    const RadTensor* w  = r4d_opt(a, AN_W);
+    const RadTensor* y  = r4d_opt(a, AN_Y);
+    if (!x || !w || !y) return RAD_E_INVAL;
+    if (!r4d_contig(w)) return RAD_E_STRIDE;
+    if (x->rank != 2 || y->rank != 2) return RAD_E_SHAPE;
+    const long long M = x->shape[0], K = x->shape[1];
+    if (M < 1 || K < 1 || M > R4D_AR_WIDE_MAX_BLOCKS) return RAD_E_SHAPE;
+    if (M * K > in->max_numel || M > in->max_blocks) return RAD_E_SHAPE;
+    if (K % 8) return RAD_E_SHAPE;
+    if (x->dtype != RAD_BF16 || y->dtype != RAD_BF16 || (rs && rs->dtype != RAD_BF16)) return RAD_E_DTYPE;
+    if (r4d_numel(w) != K) return RAD_E_SHAPE;
+    if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (y->shape[0] != M || y->shape[1] != K) return RAD_E_SHAPE;
+    if (rs && (rs->rank != 2 || rs->shape[0] != M || rs->shape[1] != K)) return RAD_E_SHAPE;
+    const long long xp = r4d_row_pitch(x), yp = r4d_row_pitch(y);
+    const long long rp = rs ? r4d_row_pitch(rs) : 0;
+    if (xp < 0 || yp < 0 || rp < 0) return RAD_E_STRIDE;
+    if (xp != K) return RAD_E_STRIDE;
+    if (r4d_geti_or(a, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
+    R4dArCfg cfgv;
+    r4d_cfg_ar(a, &cfgv);
+    R4D_TRY("ar_rmsnorm_bf16_4rank (host)",
+        r4d_arw_rmsnorm_lean(in->peer_scratch, in->peer_flags, in->my_scratch, in->my_flags,
+                             in->my_seq, in->slot16, r4d_addr(x), rs ? r4d_addr(rs) : 0,
+                             r4d_addr(w), w->dtype == RAD_F32 ? 1 : 0, r4d_addr(y), M, K, rp, yp,
+                             r4d_getf(a, "eps", 1e-6), r4d_getf(a, "wadd", 0.0), in->rank,
+                             (long long)(uintptr_t)s, r4d_act_threads((int)M, (int)K), cfgv.drain,
+                             cfgv.acq, cfgv.pub, in->my_stage));
+    return RAD_OK;
 }
 
 /* The all-reduce and the sandwich-norm junction after it, int8 out: exact `all_reduce` of `x`, then

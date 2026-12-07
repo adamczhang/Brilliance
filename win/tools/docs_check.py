@@ -30,6 +30,7 @@ own priority to below normal on Windows. Standard library only.
 """
 import argparse
 import functools
+import importlib.util
 import os
 import re
 import sys
@@ -456,9 +457,11 @@ def _ps_params(text):
 
 def cli_flags(root):
     out = {}
-    # radiance: its own command line (main.cpp) and the service mode's (service_win32.cpp).
+    # radiance: its own command line (main.cpp), the service mode's and --service-config's
+    # (service_win32.cpp), and --list-cards' (list_cards.cpp).
     for rel, rx in (("core/main.cpp", r"strcmp\(argv\[i\],\s*\"(-{1,2}[a-z][a-z0-9-]*)\"\)"),
-                    ("win/os/service_win32.cpp", r"(?:\bs ==|strcmp\(argv\[i\],)\s*\"(--[a-z][a-z0-9-]*)\"")):
+                    ("win/os/service_win32.cpp", r"(?:\bs ==|strcmp\(argv\[i\],)\s*\"(--[a-z][a-z0-9-]*)\""),
+                    ("win/device/list_cards.cpp", r"\bs ==\s*\"(--[a-z][a-z0-9-]*)\"")):
         text = _strip_c_comments(_read(root, rel))
         for m in re.finditer(rx, text):
             _add(out, "radiance", m.group(1), rel, text, m.start(1))
@@ -477,7 +480,7 @@ def cli_flags(root):
             _add(out, "ps:" + kind, "-" + name, rel, text, pos)
         # The marked comment lines a profile carries for the launcher (`# brilliance-env: ...`),
         # as the script's code matches them.
-        for m in re.finditer(r"#\\s\*(brilliance-[a-z]+)\\s\*:", text):
+        for m in re.finditer(r"#\\s\*(brilliance-[a-z]+(?:-[a-z]+)*)\\s\*:", text):
             _add(out, "profile-comment", "# " + m.group(1) + ":", rel, text, m.start(1))
     return out
 
@@ -730,11 +733,24 @@ def check_known_issues(lines, rep):
             rep.err(where, "known issue Status must be open, preview, not supported, or explained")
 
 
+FILL_RE = re.compile(r"<!--\s*FILL\b")
+
+
+def check_release_placeholders(doc, numbered_lines, rep):
+    """--release (the release process's step 2, docs final; the owner, 2026-12-06): a release document
+    may not keep a `<!-- FILL ... -->` placeholder. They are allowed while the release is prepared."""
+    for n, line in numbered_lines:
+        if FILL_RE.search(line):
+            rep.err("%s:%d" % (doc, n), "placeholder left for the release: %s" % line.strip()[:110])
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--root", default=".", help="the repository root (default: .)")
     ap.add_argument("--fix-reference-lines", action="store_true",
                     help="rewrite REFERENCE.md's Read at lines that have moved, then check")
+    ap.add_argument("--release", action="store_true",
+                    help="also refuse every <!-- FILL --> placeholder in the release documents (release step 2)")
     a = ap.parse_args()
     lower_priority()
     root = os.path.abspath(a.root)
@@ -756,6 +772,8 @@ def main():
             rep.err(doc, "missing")
             continue
         md = doc.endswith(".md")
+        if a.release and md:
+            check_release_placeholders(doc, lines_of(root, doc), rep)
         in_code = False
         for n, line in lines_of(root, doc, comments_only=is_profile):
             if md and line.lstrip().startswith("```"):
@@ -790,6 +808,18 @@ def main():
     if os.path.isfile(os.path.join(root, KNOWN_ISSUES_DOC)):
         check_known_issues(lines_of(root, KNOWN_ISSUES_DOC), rep)
     check_reference(root, rep, fix_lines=a.fix_reference_lines)
+
+    # The release's step-4 loads are README's recommended quants (win/tools/recommended_quants.py; the owner,
+    # 2026-12-06): every family row must name an existing profile in profile-scope, with a -b32
+    # variant where it uses four cards, so the next release can load it.
+    rq_path = os.path.join(root, "win", "tools", "recommended_quants.py")
+    if os.path.isfile(rq_path):
+        spec = importlib.util.spec_from_file_location("recommended_quants", rq_path)
+        rq = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rq)
+        _rows, problems = rq.readme_smokes(root)
+        for pr in problems:
+            rep.err("README.md (%s)" % rq.SECTION.lstrip("# "), pr)
 
     for p in PENDING:
         if p[:2] not in pending_seen:

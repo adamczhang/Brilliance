@@ -143,6 +143,15 @@ if(RAD_HIP_FOUND)
   # The CPU tail's post and merge kernels (runtime/cputail.h).
   target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/cputail.hip)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/runtime/cputail.hip PROPERTIES LANGUAGE HIP)
+  # A fixed compilation unit ID per source, as rad_add_plugin gives plugin sources
+  # (cmake/RadAddPlugin.cmake). clang's default __hip_cuid_<hash> changed from build to build, so two
+  # clean builds of one commit gave every executable different code objects (only that symbol's name
+  # and the name-hash tables; Brilliance 0.4.1's device-code compare).
+  foreach(_rad_src device/aql_blit.hip sched/advance.hip runtime/wtab.hip runtime/xprefetch.hip runtime/cputail.hip)
+    string(SHA256 _rad_cuid "rad_core/${_rad_src}")
+    string(SUBSTRING "${_rad_cuid}" 0 16 _rad_cuid)
+    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/${_rad_src} APPEND PROPERTY COMPILE_OPTIONS "-cuid=${_rad_cuid}")
+  endforeach()
   # Core kernels are built for every AMD GPU family, not only RAD_GPU_TARGETS: every copy and fill
   # runs them, so without a code object the engine cannot start on a card even when a third-party
   # kernel plugin supports it. The loader prefers the exact chip when both exist

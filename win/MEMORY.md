@@ -65,7 +65,7 @@ in tiers 1 and 2. Two levers matter most:
   pools after the load. Every buffer the card writes stays coherent, and so do dynamic profiles
   (Flash-Next), whose pools are rewritten while serving. The startup log's `host pool:` line says
   how each rank's pool was allocated. `host-pool-noncoherent: off` keeps the whole pool coherent.
-  `SUPPORT.md` lists the remaining gap as a known issue.
+  The remaining gap is a known issue in `SUPPORT.md`.
 
 ## 3. The budget Windows gives pinned memory
 
@@ -118,7 +118,7 @@ refuses and how it stops.
 ### Measured (the test machine, all four cards at -20% board power, -50 mV, VRAM at 2518 MHz)
 
 ERNIE-5.5-Flash-Preview at four cards, 16K x 1; decode over 8 greedy prompts, raw prefill at 2K
-and 8K; each arm twice on one boot:
+and 8K; each layout measured twice after one boot:
 
 | Layout | Profile | Decode tok/s | Prefill 2K / 8K tok/s |
 |---|---|---|---|
@@ -131,7 +131,7 @@ and 8K; each arm twice on one boot:
 - The one-a-card job pins 65.54 GiB; its peak is 79.54 GiB; the lowest Available seen while it
   served was 36.2 GiB.
 
-DeepSeek-V4.1 at two cards (ROCm 10.2, a fresh boot):
+DeepSeek-V4.1 at two cards (ROCm 10.2, after a fresh boot, before 0.4.1's decode switches; with them `deepseek41-2card` decodes about 34.1 tok/s):
 
 | Layout | Profile | Decode tok/s | Prefill 2K / 3.5K tok/s |
 |---|---|---|---|
@@ -166,8 +166,8 @@ less the 6 GiB floor. Your startup report has the real numbers.
 - **96 GB:** four-card models get about 17 GiB pinned in one process; use hot-first expert profiles
   so the pinned room holds the busiest experts.
 - **128 GB (the test machine):** every shipped profile runs. The four-card big models are limited by
-  the 22.9 GiB one-process limit, not by RAM; one process a card unlocks about 95 GiB
-  (`ernie55-4card-ppc` pins about 65.5 GiB).
+  the 22.9 GiB one-process limit, not by RAM; one process a card raises it to about 106 GiB in
+  all (`ernie55-4card-ppc` pins about 65.5 GiB).
 - **256 GB:** one process at two cards can pin about 100 GiB; one process a card lets the big Flash
   models keep nearly every expert pinned.
 - **Cards:** with one card the whole budget is one process's and the card's VRAM is the limit; with

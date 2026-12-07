@@ -1,0 +1,54 @@
+# Brilliance profile: mistral-medium-35-4card-b32-vision, Mistral Medium 3.5 128B with pictures: the -b32
+# layout (bartowski's Q4_K_M imported into a .rad, TP4 on four Radeon AI PRO R9700s, sized so the card on
+# PCI bus 32 stays under 30.5 GiB of VRAM) plus its Pixtral vision tower from bartowski's bf16 mmproj.
+#
+#   .\serve.ps1 mistral-medium-35-4card-b32-vision -Bus 3,6,9,32
+#
+# The tower: a weight sidecar that adds the mmproj's 439 tensors as the mistral3 plugin's `v.*` weights
+# (294 entries, bf16) and the vision metadata, written once with
+#   rad-sidecar <the .rad> --mmproj mmproj-mistralai_Mistral-Medium-3.5-128B-bf16.gguf -o <sidecar>
+# The 78 GB text container is not rewritten; the sidecar names its size and refuses any other. The
+# sidecar is on the Hub as dad-vibes/Mistral-Medium-3.5-128B-vision-rad (4.99 GiB): -Fetch fetches it
+# with the model, a start offers to download it when it is missing, and -Sidecar FILE serves a copy
+# kept elsewhere.
+#
+# Drafting is off here: EAGLE (on by default in mistral-medium-35-4card-b32) has not been checked with
+# pictures yet.
+#
+# Pictures: Hugging Face's processor (longest edge 1540 px; the mmproj states no preproc size), a 1540 x
+# 1540 picture is 55 x 55 = 3,025 rows plus 54 [IMG_BREAK] and one [IMG_END]. One encoder pass takes up to
+# 12,100 patches (110 x 110, the largest picture).
+#
+# Memory a card (measured on the test machine):
+#   weights  18.26 GiB of text shard plus the tower and projector, replicated: 2.49 B + 0.18 B
+#            parameters, 4.99 GiB bf16, kept on the card (vision-tower-placement: vram; the engine's
+#            default sends them to pinned host memory when the KV pool looks tight, and every picture
+#            then reads 5 GiB over the link: 2.3-2.9 s a picture request there against 0.7-1.1 s here)
+#   KV cache one sequence of 32K tokens, 2.75 GiB (the -b32 profile's two leave too little room)
+#   total    27.78-27.80 GiB peak on every card, bus 32 included (22.8 with the tower in host memory)
+# Host: one process; available host RAM fell by about 12.6 GiB while it served.
+# The model: dad-vibes/Mistral-Medium-3.5-128B-Q4_K_M-rad (73.02 GiB in eight parts; -Fetch fetches,
+# checks and joins them, and serves the joined file). Licence: Mistral AI's Modified MIT (no rights
+# for a company whose monthly revenue exceeds US$20 million; PREVIEW.md, "Model licences").
+#
+# A container you converted yourself from the same GGUF (rad-convert, on the CPU) serves the same way:
+# pass it with -Model <its path>, or point model: at it.
+# brilliance-fetch: dad-vibes/Mistral-Medium-3.5-128B-Q4_K_M-rad f131672f1ae17b3bbb21c235c12d8597de61f530 mistral-medium-3.5-128b-q4_k_m.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+scheduler:
+  load-timeout: 900s
+models:
+  mistral-medium-3.5:
+    model: D:/models/hf/dad-vibes/Mistral-Medium-3.5-128B-Q4_K_M-rad/mistral-medium-3.5-128b-q4_k_m.rad
+    weight-sidecar: D:/models/hf/dad-vibes/Mistral-Medium-3.5-128B-vision-rad/mistral-medium-3.5-pixtral-sidecar.rad
+    # brilliance-fetch-sidecar: dad-vibes/Mistral-Medium-3.5-128B-vision-rad 692a555451219c13cb4ea68a094ae16f798ad06e mistral-medium-3.5-pixtral-sidecar.rad
+    tp: 4
+    placement: all_vram
+    max-num-seqs: 1
+    max-model-len: 32768
+    kv-cache-dtype: bf16
+    max-num-batched-tokens: 2048
+    mm-max-patches: 12100
+    vision-tower-placement: vram

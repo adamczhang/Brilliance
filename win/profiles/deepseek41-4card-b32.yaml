@@ -1,0 +1,131 @@
+# Brilliance profile: deepseek41-4card-b32, the bus-32 variant of deepseek41-4card (identical otherwise,
+# its two decode switches included).
+# It keeps the card on PCI bus 32 under 30.5 GiB of VRAM: on the test machine that card sits on a
+# riser and is kept below that load; the default profile stays as it is, the trimmed layout is this variant.
+# What changes:
+#   memory.card-headroom-mib: {3: 1120}
+#                                 card 3, the fourth card the startup report counts, is bus 32
+#                                 (HIP orders the cards 6, 3, 9, 32; the report's 'card 0000:20:00.0
+#                                 rank 3 (device 3)' line confirms it): it keeps 1120 MiB free instead
+#                                 of the 96 MiB the others keep. On the test machine 15 of its 3,840
+#                                 expert units (108 MiB) moved to its share of the host pool (4 GiB a
+#                                 rank); the other three cards hold all of theirs.
+# Measured on the test machine (2026-12-06, Brilliance 0.4.1, buses 3, 6, 9 and 32, each R9700 at
+# -20% power / -50 mV / VRAM 2518 MHz): bus 32 peaked at 29.97 GiB of VRAM (deepseek41-4card: 29.94
+# on 0.4.0), the other cards at 30.82-30.95 GiB; Available host memory fell to about 84 GiB at its
+# lowest. Decode about 78.5 tok/s with the switches (73.9 without, a cold first load), greedy output
+# identical with and without them. With max-num-seqs 4 (a trial copy; this profile serves two
+# requests): about 77 tok/s for one chat, about 123 in all for two and about 176 for four (each
+# request's own decode rate times the chats); the KV cache held 2.4 full-length (4,096-token)
+# sessions at once.
+#
+# Brilliance profile: DeepSeek-V4.1-Flash-1017 (the stock UD-IQ1_S RAD2 file: IQ1_S and IQ2_XXS
+# routed experts) on four Radeon AI PRO R9700s, tensor parallel (TP4), every routed expert on the
+# cards. A short-context baseline: 4,096 tokens, two requests at once, a bf16 KV cache, plain decoding.
+# max-num-seqs 1 -> 2 (the 0.4.1 speed card, 2026-12-06, the -b32 variant on buses 3, 6, 9 and 32): two
+# and four requests at once raised the total 60% and 39% (116 and 162 tok/s against 72.7 for one), and
+# the KV cache at max-num-seqs 4 held 2.4 full-length (4,096-token) sessions, so two is the most that fits.
+# Runs, not yet qualified: it loads, serves raw completions (with the BOS this profile adds) and
+# chat with thinking on and off, and stops cleanly on Ctrl-Break. No soak, stop or concurrency
+# checks have run on it.
+#
+# What the settings do:
+#   placement: expert_tiered      each rank's 96 routed experts a layer go to its card first; one that
+#                                 fits neither the card nor the rank's share of the host pool makes
+#                                 the load refuse (no --weights-disk-tier). On the test machine all
+#                                 3,840 expert units a rank fit the card (26.8 GiB), so the host pool
+#                                 held nothing.
+#   host-pool-mib: 16384          the pinned host pool for weights, 4 GiB a rank, for a card with
+#                                 less free VRAM. It is allocated whole at load, used or not.
+#   max-model-len: 4096           one sequence of 4,096 tokens: about 39 MiB of cache a card.
+#   max-num-batched-tokens: 512   prefill steps of up to 512 tokens.
+#   tp-wire: exact                the collectives carry exact bf16 through pinned host memory
+#   p2p: off                      (no peer-to-peer on Windows).
+#   num-speculative-tokens: 0     the file's built-in drafter (DSpark) is not loaded; no prompt lookup.
+#   ngram-placement: disk         the 103 GiB Engram table stays in the container's file mapping;
+#                                 each step reads the rows it needs from it on the host.
+#   deterministic: true           placement is fixed at load.
+#   override-add-bos: true        raw prompts (/completion, /v1/completions) get the BOS token in
+#                                 front. The model expects it, but its reference tokenizer adds
+#                                 none (tokenizer_config.json: add_bos_token false), so neither does
+#                                 the container; without it a raw prompt degenerates into repeated
+#                                 filler. Chat is unaffected: its template writes the BOS. A prompt
+#                                 that already opens with <｜begin▁of▁sentence｜> gets no second
+#                                 one. Served without this profile, send that token yourself.
+#   kernels: libr4d,libref        the card kernels, and the reference library for the host-side
+#                                 rows (libavx has no rows for this model's new ops yet).
+#
+# Two decode switches from Radiance 2.6 (upstream PR #836), set by the brilliance-env line below
+# (the launcher applies it; radiance --config started by hand runs without them):
+#   RADIANCE_DS41_STEP_TRIM=7     three trims of the step's program (the shared expert's gate_up
+#                                 under the router's projection, each layer's router writing its own
+#                                 row of the routing table, the shared arm's ones plane filled once
+#                                 a step); no output byte changes.
+#   RADIANCE_R4D_MOE_LIVE=1       the IQ2_XXS routed-expert kernel walks only the experts that have
+#                                 rows at a decode step; the same tiles, the same bits.
+# PR #836's other two switches do nothing here: RADIANCE_DS41_CHAIN needs chained launches, which
+# Windows' backend does not have, and RADIANCE_DS41_AR_PCN3 acts at three ranks only (four ranks
+# always fuse). To run without the two for a start: -Env RADIANCE_DS41_STEP_TRIM=0,RADIANCE_R4D_MOE_LIVE=0.
+# brilliance-env: RADIANCE_DS41_STEP_TRIM=7,RADIANCE_R4D_MOE_LIVE=1
+#
+# Speed on the test machine (2026-12-06, Brilliance 0.4.1, buses 3, 6, 9 and 32, each R9700 at -20%
+# power / -50 mV / VRAM 2518 MHz; one client, 8 greedy chat prompts; measured with
+# deepseek41-4card-b32, this profile with the fourth card kept about 1 GiB lighter): decode about
+# 78.5 tok/s with the switches, 73.9 without (that arm was the session's first load, on a cold file
+# cache, so the switches' share of the gap is smaller than it looks); prefill about 1,740 tok/s at
+# 2K; greedy output identical with and without the switches (token ids and log-probabilities).
+#
+# Memory on the test machine: about 29.7 GiB of VRAM a card held, and about 21 GiB less host
+# memory available while it served (the pinned pool and mailboxes; the Engram table's pages are
+# file cache). The load read 140 GiB from the file and took about 30 s.
+#
+# The checkpoint states no sampling of its own: a request that sends no sampler fields is sampled at
+# temperature 1 over the whole vocabulary. Send temperature (and top_p) with each request.
+#
+#   .\serve.ps1 deepseek41-4card-b32
+#   bin\radiance.exe --config profiles\deepseek41-4card-b32.yaml
+#
+# The model file: dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad on Hugging Face,
+# deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad, 276,864,962,560 bytes (257.85 GiB), SHA-256
+# ca919496c90b2011bf867130225c578ca78fdad85a1f50875a6ee2759f6ba5ee, reassembled from the
+# repository's 26 parts (its README and SHA256SUMS). Stock DeepSeek-V4.1-Flash-1017 at Unsloth's
+# UD-IQ1_S mix, not edited; MIT. Point `model:` at where it is. The paired sidecar beside it (q8_0
+# copies of the drafter's dense weights) is not used: this profile loads no drafter.
+# bakon3's uncensored container (bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad,
+# deepseek-v4.1-flash-1017-uncensored.rad) has the same trunk and routed experts, at the same
+# encodings and sizes (rad-info, 2026-12-05), and serves with this profile too; only its drafter
+# differs (MXFP4 experts, not loaded here). The memory and speed figures in this file were measured
+# with bakon3's container; the stock file loads and answers on Radiance 2.6
+# (2026-12-05; the fourth card peaked at 29.94 GiB).
+#
+# The cards: without -Bus every discrete card HIP shows is used, the integrated GPU left out.
+# Windows HIP determines device order. The engine's startup report lists the rank assignments.
+#
+# Loopback only and no key. To serve the local network: .\serve.ps1 deepseek41-4card-b32 -Listen 0.0.0.0
+# -ApiKey env:NAME (or -ApiKey off), and allow the port for the private network only.
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,libref
+memory:
+  card-headroom-mib: {3: 1120}
+scheduler:
+  load-timeout: 600s
+models:
+  deepseek-v4.1-flash:
+    model: D:/models/hf/dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad/deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 16384
+    max-model-len: 4096
+    max-num-seqs: 2
+    max-num-batched-tokens: 512
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 0
+    ngram-placement: disk
+    deterministic: true
+    override-add-bos: true
+    # weight-prefetch off: not measured at TP4; same host-staged collective path as TP2, where an A/B (prefetch-ab, 2026-11-22) measured update p50 18.2 -> 13.1 ms, combined decode +37%, greedy output identical. The G6 gate measures it.
+    weight-prefetch: off

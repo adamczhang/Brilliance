@@ -1123,6 +1123,24 @@ static const RadConstraint cAttnDecodeH128G16Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
+/* Brilliance: twelve queries per KV head at head_dim 128 (Mistral Medium 3.5): a decode workgroup's
+ * 64 rows hold 5 query positions. */
+static const RadConstraint cAttnPrefillH128G12I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 12), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH128G12Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 12), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeH128G12I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 12), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeH128G12Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 12), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
 /* Key rename: libr4d writes C_IN("q_dtype","bf16") and C_IN("kv_dtype","bf16"); docs/OPS.md's
  * `attn_dense` has one `dtype`. The predicate is unchanged.
  *
@@ -1998,6 +2016,12 @@ static const RadConstraint cArRmsNorm[] = {
     C_DIV("n", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 2),
     C_P2P,
 };
+/* ar_rmsnorm at four ranks (speed-041): a block a row, decode and verify heights; the host twin is
+ * the one that runs (r4d_rad_ar_rmsnorm_4rank refuses P2P). */
+static const RadConstraint cArRmsNorm4[] = {
+    C_GE("M", 1), C_LE("M", 64), C_DIV("n", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4),
+    C_P2P,
+};
 /* The rotated int8 twins: `n DIV 128`, since a rotation block cannot straddle the end of a row
  * (which also gives the all-reduce's 16B words). */
 static const RadConstraint cArRmsNormHadQuantI8g[] = {
@@ -2655,6 +2679,8 @@ static const RadConstraint cNemotronRope64[] = { C_IN("dtype", "bf16"), C_GE("M"
 static const RadConstraint cNemotronRope128[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim",128) };
 static const RadConstraint cNemotronAttn64[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim",64), C_EQ("causal",0) };
 static const RadConstraint cNemotronAttn128[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim",128), C_EQ("causal",0) };
+/* Brilliance: Mistral Medium 3.5's Pixtral tower (1664 = 16 x 104). */
+static const RadConstraint cNemotronAttn104[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim",104), C_EQ("causal",0) };
 static const RadConstraint cAttnDenseH640[] = {
     C_EQ("head_dim", 640), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
@@ -2801,12 +2827,17 @@ extern "C" int r4d_rad_gemm_nt_multi(const RadArgs* a, RadStream s) {
         const char* key = i == 0 ? "src0" : i == 1 ? "src1" : "src2";
         const int src = (int)rad_args_geti_or(a, key, 0);
         if (src < 0 || src > 1 || !in[src]) return RAD_E_INVAL;
-        const RadParam ps[] = { RAD_INT("M", M), RAD_INT("N", N[i]), RAD_INT("K", K),
+        /* `M` is the op's declared range; the rows this call carries are the activation's, which
+         * gemm_ops reads too. Choosing on the range would give a decode step the tiled kernel
+         * (upstream PR #901, be910395; GLM-5.3-Flash TP4 process-per-card on the test machine, c1 decode
+         * 29.2 -> 27.6 ms a step, greedy output byte-identical, glm-041). */
+        const int64_t rows = in[src]->rank >= 2 ? in[src]->shape[0] : M;
+        const RadParam ps[] = { RAD_INT("M", rows), RAD_INT("N", N[i]), RAD_INT("K", K),
                                 RAD_STR("dtype", "bf16") };
         const RadTensor ts[] = { *in[src], *rad_arg_in(a, 1 + i), *rad_arg_in(a, 4 + i) };
         RadArgs sub = *a;
         sub.t = ts; sub.n_t = 3; sub.p = ps; sub.n_p = (int)(sizeof ps / sizeof ps[0]);
-        const bool tiled = M > 64 && N[i] >= 128 && K % 64 == 0;
+        const bool tiled = rows > 64 && N[i] >= 128 && K % 64 == 0;
         const int rc = tiled ? r4d_rad_gemm_bf16_tiled(&sub, s) : r4d_rad_gemm_bf16_m64(&sub, s);
         if (rc < 0) return rc;
     }
@@ -2857,6 +2888,11 @@ ROW_DEV_NOTUNE("embed_attn_h128_bf16", "embed_attn", "attn",
     "head_dim 128, pitched active rows",
     "bf16",
     50, cNemotronAttn128, r4d_rad_embed_attn, r4d_nemotron_scratch),
+ROW_DEV_NOTUNE("embed_attn_h104_bf16", "embed_attn", "attn",
+    "Three-pass BF16 eager whole-segment attention (scalar)",
+    "head_dim 104 (Mistral Medium 3.5's tower), pitched active rows",
+    "bf16",
+    50, cNemotronAttn104, r4d_rad_embed_attn, r4d_nemotron_scratch),
 
 /* ---------------------------------- the small model ops (r4d_model_bf16.hip) ----------------
  *
@@ -4233,6 +4269,33 @@ ROW_DEV("attn_decode_h128_gqa16_bf16kv", "attn_paged", "attn",
     D_7,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G16Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16_bf16, r4d_rad_attn_decode_h128_gqa16_scratch, nullptr, nullptr, r4d_shape_attn_paged),
 
+/* Brilliance: twelve queries per KV head at head_dim 128, from r4d_attn_paged_h128_gqa12.hip: Mistral
+ * Medium 3.5 (96 query heads over 8; 24 over 2 at four ranks). 32 query positions a prefill block, a
+ * decode workgroup of 60 rows -- five query positions. */
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa12_i8", "attn_paged", "attn",
+    D_0,
+    "head_dim 128, 12 queries per kv head, paged block 16, varlen",
+    D_2,
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G12I8, r4d_rad_attn_prefill_h128_gqa12_i8, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa12_bf16kv", "attn_paged", "attn",
+    D_0,
+    "head_dim 128, 12 queries per kv head, paged block 16, varlen",
+    "bf16 query, bf16 kv cache, bf16 out",
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G12Bf16, r4d_rad_attn_prefill_h128_gqa12_bf16, nullptr, nullptr, nullptr, r4d_shape_attn_paged),
+
+ROW_DEV("attn_decode_h128_gqa12_i8", "attn_paged", "attn",
+    D_16,
+    "head_dim 128, 12 queries per kv head, paged block 16, q_len*gqa <= 60, no window",
+    D_1,
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G12I8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa12_i8, r4d_rad_attn_decode_h128_gqa12_i8_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("attn_decode_h128_gqa12_bf16kv", "attn_paged", "attn",
+    D_16,
+    "head_dim 128, 12 queries per kv head, paged block 16, q_len*gqa <= 60, no window",
+    D_7,
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G12Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa12_bf16, r4d_rad_attn_decode_h128_gqa12_scratch, nullptr, nullptr, r4d_shape_attn_paged),
+
 ROW_DEV_NOTUNE("attn_vit_h72_bf16", "attn_dense", "attn",
     "dense non-causal vision-encoder attention, varlen over images / windows",
     "head_dim 72 native (no padding to 128), multi-head (no GQA), contiguous q/k/v/o, one cu_seqlens segment per image",
@@ -5252,6 +5315,12 @@ ROW_DEV("ar_rmsnorm_bf16", "ar_rmsnorm", "norm",
     "exactly 2 ranks; n a multiple of 8 and x unpitched, because x is the message and a block pushes its rows as 16B words; the exact wire only; a block owns whole ROWS, so the block count is clamped to M; the residual may be null, y may not",
     "bf16 in and out; the reduced sum rounded to bf16 as the standalone exact all-reduce stores it, the residual add rounded and stored as `add` does, and the norm taken of the stored row at rmsnorm_bf16's width -- byte-identical to all_reduce + add + rmsnorm",
     R4D_PRIO_ONLY, cArRmsNorm, ROW(tAr), nullptr, r4d_rad_ar_ln_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm, nullptr, nullptr, nullptr, r4d_shape_ar_rmsnorm, nullptr, r4d_fuse_ar_rmsnorm),
+
+ROW_DEV("ar_rmsnorm_bf16_4rank", "ar_rmsnorm", "norm",
+    "the four-rank exact one-shot all-reduce and the residual add and RMS norm that always follow it, in one kernel, into a bf16 output",
+    "exactly 4 ranks; the host mailbox only (the P2P row refuses at launch); n a multiple of 8 and x unpitched (it is the message); a block a row, M at most 64; the exact wire only; the residual may be null, y may not",
+    "bf16 in and out; the reduced sum rounded to bf16 as the standalone exact all-reduce stores it, the residual add rounded and stored as `add` does, and the norm taken of the stored row in kR4dSumLanes' partition -- byte-identical to all_reduce + add + rmsnorm",
+    R4D_PRIO_ONLY, cArRmsNorm4, ROW(tAr), nullptr, r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_4rank, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV("ar_rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_i8g", "quant",
     "the two-rank all-reduce and the residual add, RMS norm, 128-wide Hadamard and per-(row, 128) int8 quantisation that always follow it, in one kernel; the all-reduce's output is never read back",

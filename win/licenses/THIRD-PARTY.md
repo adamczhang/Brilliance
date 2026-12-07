@@ -11,7 +11,8 @@ contain and the files that carry their licence terms and notices.
 - **What is not here.** The engine's own third-party code (cpp-httplib, yyjson, llama.cpp and the
   rest) is named in `NOTICE`, one directory up, and its texts are beside this file too. The kernel
   libraries in `share\radiance\kernels` (`libr4d.dll`, `libgeneric.dll`, the Windows CPU kernels
-  and the rest) are Radiance's own code under its Apache 2.0 `LICENSE` and `NOTICE`.
+  and the rest) are Radiance's own code under its Apache 2.0 `LICENSE` and `NOTICE`, except
+  `ktqi.dll`, keptn42's radiance-ktq (the radiance-ktq section below).
 - Standalone texts retain upstream's bytes. The notice files and the source table identify
   extracts and compilations of upstream licence comments. A text that refers to `COPYING` or
   `LICENSES/...` means the file the table lists under that upstream name.
@@ -41,7 +42,7 @@ contexts those encoders open. Hardware decoding is configured out (`--disable-hw
 
 What ships and what does not:
 
-- **No H.264 encoder implementation ships in Brilliance 0.4.0.** OpenH264 and x264 are not in
+- **No H.264 encoder implementation ships in Brilliance 0.4.1.** OpenH264 and x264 are not in
   the package; `avcodec-62.dll` holds none of OpenH264's `Wels*` symbols.
 - **The bundled FFmpeg keeps exactly two H.264 encoders.** Both are thin wrappers that hand the
   work to an encoder its maker licenses; neither contains an H.264 encoder of its own.
@@ -54,8 +55,8 @@ What ships and what does not:
     refuses any other name; the engine takes no other H.264 encoder, even from a different FFmpeg.
 - **What produces H.264.** Video generation (`/v1/videos`) writes its MP4s through them, and an
   image-to-video model's first frame goes through an H.264 round trip with the same two. Video
-  generation works on one card and is not yet qualified. Speech synthesis (TTS) is not supported
-  in 0.4.0, and music generation, which shares its route, is not served; music writes WAV or raw
+  generation is qualified on one card with `h264_mf`; `h264_amf` is not yet qualified. Speech synthesis (TTS) is not supported
+  in 0.4.1, and music generation, which shares its route, is not served; music writes WAV or raw
   PCM itself and needs no encoder.
 - **Who covers H.264 output.** H.264 output through `h264_amf` or `h264_mf` is covered by the
   licence terms of that encoder's vendor (AMD for AMF, Microsoft for Media Foundation), not by
@@ -235,13 +236,20 @@ temperature for the dashboard. They are taken from the ADL SDK's headers (`adl_s
 `atiadlxx.dll`, comes with the AMD driver and is loaded at run time from System32. AMD's newer
 ADLX is not used; its SDK licence does not allow an open-source engine to carry it.
 
-## radiance-exl3 and exllamav3
+## radiance-exl3, radiance-ktq and exllamav3
 
-Since 0.4.0 (Radiance 2.5) the package ships no EXL3-V3 plugin: upstream maintains `plugin/exl3i`
-and the architectures over it out of tree. `NOTICE`, one directory up, still names radiance-exl3
-(Apache-2.0) and exllamav3 (MIT) for that out-of-tree plugin, so `radiance-exl3.NOTICE` keeps
+`NOTICE`, one directory up, names radiance-exl3 (Apache-2.0) and exllamav3 (MIT) for the EXL3-V3
+kernels, which upstream Radiance maintains out of tree since 2.5; `radiance-exl3.NOTICE` keeps
 radiance-exl3's notice and exllamav3's MIT text (Copyright (c) 2025 Turboderp,
 https://github.com/turboderp-org/exllamav3).
+
+Since 0.4.1 the package ships `ktqi` (`share\radiance\kernels\ktqi.dll`), the KTQ / EXL3-V3 trellis
+kernels that serve keptn's Hy4-flash EXL3 files, built from keptn42's radiance-ktq
+(https://codeberg.org/keptn42/radiance-ktq, tag `ktq-2.6.0-r0.6.1`), Apache-2.0: `radiance-ktq.LICENSE`
+and its notice `radiance-ktq.NOTICE` (Copyright 2026 keptn42 and the radiance contributors; its
+routed-expert rows derive from radiance-exl3, Copyright 2026 Dylan Johnston; its decode is a
+clean-room transcription of exllamav3's EXL3 format), with exllamav3's MIT text as
+`radiance-ktq-exllamav3.LICENSE`.
 
 ## Attribution these licences ask for in the documentation
 

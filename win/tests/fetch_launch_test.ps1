@@ -4,8 +4,10 @@
   Brilliance: libexec\hfget.ps1 and serve.ps1 -Fetch against a stand-in hub on loopback -- the plan
   printed before a transfer, a fresh destination, a warm cache that transfers nothing, a transfer
   cut short and resumed (by the next run, and by each try within a run, from the byte it reached),
-  a repo of several containers that needs a choice, and the verified file served without an edit to
-  the profile. No card, no network beyond 127.0.0.1, fixture bytes only.
+  a repo of several containers that needs a choice, a gated repo fetched with HF_TOKEN (also under
+  a console in code page 65001), a file to be replaced that another process holds, the free space
+  of a destination behind a junction, and the verified file served without an edit to the profile.
+  No card, no network beyond 127.0.0.1, fixture bytes only.
 .DESCRIPTION
   ctest runs it (win\tests\CMakeLists.txt) with the radiance.exe of the build tree:
     powershell -File win\tests\fetch_launch_test.ps1 -Exe build-win\hip\bin\radiance.exe
@@ -32,12 +34,13 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ("brl-fetch-launch-test-" + [Guid]::
 New-Item -ItemType Directory $tmp | Out-Null
 $hubProc = $null
 $saved = @{}
-foreach ($k in @('HF_ENDPOINT', 'HF_TOKEN', 'BRILLIANCE_HF_CACHE', 'HIP_VISIBLE_DEVICES', 'BRILLIANCE_SERVE_TEST_DEVICES')) { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
-function Start-Hub([int]$drop = 0) {
+foreach ($k in @('HF_ENDPOINT', 'HF_TOKEN', 'BRILLIANCE_HF_CACHE', 'HIP_VISIBLE_DEVICES', 'BRILLIANCE_SERVE_TEST_DEVICES', 'BRILLIANCE_MODEL_DRAFT')) { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
+function Start-Hub([int]$drop = 0, [string]$token = '') {
   foreach ($f in @('port', 'log')) { Remove-Item -LiteralPath (Join-Path $tmp $f) -ErrorAction SilentlyContinue }
-  $script:hubProc = Start-Process -FilePath $py.Source -WindowStyle Hidden -PassThru -ArgumentList @(
-    '-I', "`"$(Join-Path $PSScriptRoot 'hub_stub.py')`"", '--root', "`"$(Join-Path $tmp 'hub')`"",
+  $hubArgs = @('-I', "`"$(Join-Path $PSScriptRoot 'hub_stub.py')`"", '--root', "`"$(Join-Path $tmp 'hub')`"",
     '--port-file', "`"$(Join-Path $tmp 'port')`"", '--log', "`"$(Join-Path $tmp 'log')`"", '--drop', "$drop")
+  if ($token) { $hubArgs += @('--token', $token) }
+  $script:hubProc = Start-Process -FilePath $py.Source -WindowStyle Hidden -PassThru -ArgumentList $hubArgs
   for ($i = 0; $i -lt 100 -and -not (Test-Path -LiteralPath (Join-Path $tmp 'port')); $i++) { Start-Sleep -Milliseconds 100 }
   $port = [IO.File]::ReadAllText((Join-Path $tmp 'port')).Trim()
   $env:HF_ENDPOINT = "http://127.0.0.1:$port"
@@ -130,6 +133,121 @@ try {
   $r = Run $hfget @('brl-test/multi', $md, 'main', 'small.rad')
   Check ($r.Rc -eq 0 -and (Test-Path -LiteralPath (Join-Path $md 'small.rad')) -and -not (Test-Path -LiteralPath (Join-Path $md 'big.rad'))) "the chosen one alone is fetched:`n$($r.Out)"
 
+  # ======================================================================= a gated repo, HF_TOKEN
+  # The hub answers only with the token. curl reads it from a config on its stdin (-K -), never its
+  # command line, and rejects a config a byte-order mark precedes. Under a console in code page
+  # 65001, Windows PowerShell's Process.Start writes one into the pipe unless hfget makes the
+  # console's input encoding plain first (0.4.0 also reached a private field by reflection for it,
+  # which antivirus heuristics flag: issue #7).
+  $tok = 'hf_brlTestToken0123456789'
+  Stop-Hub; Start-Hub 0 $tok
+  $env:HF_TOKEN = $null
+  $gd = Join-Path $tmp 'dest gated'
+  $r = Run $hfget @('brl-test/one', $gd, 'main', 'm.rad')
+  Check ($r.Rc -eq 3 -and (Has $r.Out 'a gated or private repo needs HF_TOKEN')) "a gated repo without HF_TOKEN is refused, nothing changed:`n$($r.Out)"
+  $env:HF_TOKEN = $tok
+  $r = Run $hfget @('brl-test/one', $gd, 'main', 'm.rad')
+  Check ($r.Rc -eq 0 -and (Sha (Join-Path $gd 'm.rad')) -eq (Sha $src)) "a gated repo with HF_TOKEN: fetched and verified:`n$($r.Out)"
+  Check ((HubLog) -match "GET /brl-test/one/resolve/$commit/m.rad - ok" -and -not ((HubLog) -match ' bad')) "curl sent the token (from its stdin config):`n$(HubLog)"
+  $keepEnc = [Console]::InputEncoding
+  $bom = $false
+  try { [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($true); $bom = $true } catch { }
+  if ($bom) {
+    try {
+      $gd65001 = Join-Path $tmp 'dest gated 65001'
+      $r = Run $hfget @('brl-test/one', $gd65001, 'main', 'm.rad')
+      Check ($r.Rc -eq 0 -and (Sha (Join-Path $gd65001 'm.rad')) -eq (Sha $src) -and -not ((HubLog) -match ' bad')) "a gated repo under code page 65001: no byte-order mark reaches curl:`n$($r.Out)"
+    } finally { [Console]::InputEncoding = $keepEnc }
+  } else { Write-Host '  (no console to set code page 65001 on: that case is skipped)' }
+  $env:HF_TOKEN = $null
+  Stop-Hub; Start-Hub
+
+  # ======================================================================= a file another process holds
+  # A file changed upstream is fetched again whole, but not while another process holds the local
+  # copy without FILE_SHARE_DELETE (an engine serving it): exit 3, nothing changed, the manifest
+  # still vouching for the old copy. Released, it is replaced.
+  $uh = Join-Path $tmp 'hub\brl-test\inuse\u.rad'
+  [void][IO.Directory]::CreateDirectory((Split-Path -Parent $uh))
+  $b = New-Object byte[] 70000; $rng.NextBytes($b); [IO.File]::WriteAllBytes($uh, $b)
+  $ud = Join-Path $tmp 'dest inuse'
+  $r = Run $hfget @('brl-test/inuse', $ud, 'main', 'u.rad')
+  Check ($r.Rc -eq 0) "in use: the first copy is fetched:`n$($r.Out)"
+  $old = Sha (Join-Path $ud 'u.rad')
+  $rng.NextBytes($b); [IO.File]::WriteAllBytes($uh, $b)
+  $held = [IO.File]::Open((Join-Path $ud 'u.rad'), 'Open', 'Read', 'Read')
+  try { $r = Run $hfget @('brl-test/inuse', $ud, 'main', 'u.rad') } finally { $held.Dispose() }
+  Check ($r.Rc -eq 3 -and (Has $r.Out 'another process has it open; nothing was changed') -and (Sha (Join-Path $ud 'u.rad')) -eq $old -and
+         (Test-Path -LiteralPath (Join-Path $ud '.hfget-manifest-u.rad'))) "in use: a held file to be replaced stops the run, nothing changed:`n$($r.Out)"
+  $r = Run $hfget @('brl-test/inuse', $ud, 'main', 'u.rad')
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'changed upstream') -and (Sha (Join-Path $ud 'u.rad')) -eq (Sha $uh)) "in use: released, the changed file is fetched again whole:`n$($r.Out)"
+
+  # ======================================================================= free space behind a junction
+  # The destination's free space is the volume the bytes land on, found through junctions (a store's
+  # D:\models\hf\<owner>\<repo> is often one to C:) with no Win32 call (issue #7). Here the junction
+  # stays on the temp volume, so this checks the walk through it, not a second volume.
+  $real = Join-Path $tmp 'real store'
+  [void][IO.Directory]::CreateDirectory($real)
+  $link = Join-Path $tmp 'linked store'
+  & cmd.exe /c mklink /J "$link" "$real" | Out-Null
+  $r = Run $hfget @('brl-test/one', (Join-Path $link 'a\b'), 'main', 'm.rad', '-Plan')
+  $want = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($real))).AvailableFreeSpace / 1GB
+  $said = if ($r.Out -match 'hfget: ([\d,.]+) GiB free on the destination volume') { [double]($Matches[1] -replace ',', '') } else { -1 }
+  Check ($r.Rc -eq 0 -and [Math]::Abs($said - $want) -lt 1 -and -not (Has $r.Out 'cannot be measured')) "free space behind a junction is its target volume's ($said GiB, $([Math]::Round($want, 1)) expected):`n$($r.Out)"
+  Check (-not (Test-Path -LiteralPath (Join-Path $real 'a'))) "-Plan behind a junction creates nothing"
+  & cmd.exe /c rmdir "$link" | Out-Null
+
+  # ======================================================================= a split container
+  # Brilliance (2026-12-06): a container over the Hub's 50 GB limit ships as s.rad.part-NN with a
+  # SHA256SUMS covering the parts and the joined file (the dad-vibes repos). The parts are fetched,
+  # each checked against SHA256SUMS, joined in order, the join checked, and the parts deleted; a
+  # second run keeps the joined file and transfers nothing. Three parts of 128, 128 and 37 KiB here.
+  $whole = New-Object byte[] 300000; $rng.NextBytes($whole)
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  function Hex([byte[]]$b) { [BitConverter]::ToString($sha.ComputeHash($b)).Replace('-', '').ToLowerInvariant() }
+  $cuts = @(@(0, 131072), @(131072, 131072), @(262144, 37856))
+  foreach ($repo in @('split', 'splitbad', 'splitgap', 'nosums')) {
+    $d = Join-Path $tmp "hub\brl-test\$repo"
+    [void][IO.Directory]::CreateDirectory($d)
+    $sums = @()
+    for ($i = 0; $i -lt 3; $i++) {
+      if ($repo -eq 'splitgap' -and $i -eq 1) { continue }
+      $b = New-Object byte[] $cuts[$i][1]
+      [Array]::Copy($whole, $cuts[$i][0], $b, 0, $cuts[$i][1])
+      $n = 's.rad.part-{0:D2}' -f $i
+      [IO.File]::WriteAllBytes((Join-Path $d $n), $b)
+      $sums += "$(Hex $b)  $n"
+    }
+    $sums += $(if ($repo -eq 'splitbad') { "$('0' * 64)  s.rad" } else { "$(Hex $whole)  s.rad" })
+    if ($repo -ne 'nosums') { [IO.File]::WriteAllText((Join-Path $d 'SHA256SUMS'), (($sums -join "`n") + "`n")) }
+    [IO.File]::WriteAllText((Join-Path $d 'README.md'), "a split test repo`n")
+  }
+  $wantSha = Hex $whole
+  $sd = Join-Path $tmp 'dest split'
+  $r = Run $hfget @('brl-test/split', $sd, 'main', 's.rad', '-Plan')
+  Check ($r.Rc -eq 0 -and (Has $r.Out 's.rad: 3 parts, joined after the fetch') -and (Has $r.Out 'and 300,000 bytes') -and -not (Test-Path -LiteralPath $sd)) "split, -Plan: the join is planned, nothing created:`n$($r.Out)"
+  $r = Run $hfget @('brl-test/split', $sd, 'main', 's.rad')
+  $joined = Join-Path $sd 's.rad'
+  Check ($r.Rc -eq 0 -and (Test-Path -LiteralPath $joined) -and (Sha $joined) -eq $wantSha) "split: the parts are joined into the whole file:`n$($r.Out)"
+  Check ((Has $r.Out 'verified the join') -and (Has $r.Out "hfget: verified $joined") -and (Test-Path -LiteralPath (Join-Path $sd '.hfget-joined-s.rad'))) "split: the join is verified and recorded:`n$($r.Out)"
+  Check (-not @(Get-ChildItem -LiteralPath $sd -Filter 's.rad.part-*').Count -and (Has $r.Out 'deleted the 3 parts')) "split: the parts are deleted after the join"
+  $before = Transfers 's.rad.part-00'
+  $r = Run $hfget @('brl-test/split', $sd, 'main', 's.rad')
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'joined into s.rad and verified by an earlier run') -and (Has $r.Out '0 bytes (0.00 GiB) to fetch') -and (Transfers 's.rad.part-00') -eq $before -and (Sha $joined) -eq $wantSha) "split, again: the joined file is kept, nothing transferred:`n$($r.Out)"
+  $sw = Join-Path $tmp 'dest split whole'
+  $r = Run $hfget @('brl-test/split', $sw, 'main')
+  Check ($r.Rc -eq 0 -and (Sha (Join-Path $sw 's.rad')) -eq $wantSha -and (Test-Path -LiteralPath (Join-Path $sw 'README.md'))) "split, the whole repo: one container, joined:`n$($r.Out)"
+  $sk = Join-Path $tmp 'dest split keep'
+  $r = Run $hfget @('brl-test/split', $sk, 'main', 's.rad', '-KeepParts')
+  Check ($r.Rc -eq 0 -and (Sha (Join-Path $sk 's.rad')) -eq $wantSha -and @(Get-ChildItem -LiteralPath $sk -Filter 's.rad.part-*').Count -eq 3) "split, -KeepParts: joined, and the parts kept:`n$($r.Out)"
+  $sb = Join-Path $tmp 'dest split bad'
+  $r = Run $hfget @('brl-test/splitbad', $sb, 'main', 's.rad')
+  Check ($r.Rc -ne 0 -and $r.Rc -ne 3 -and (Has $r.Out 'the parts are kept') -and -not (Test-Path -LiteralPath (Join-Path $sb 's.rad')) -and -not (Test-Path -LiteralPath (Join-Path $sb 's.rad.joining')) -and
+         @(Get-ChildItem -LiteralPath $sb -Filter 's.rad.part-*').Count -eq 3 -and -not (Test-Path -LiteralPath (Join-Path $sb '.hfget-manifest-s.rad'))) "split, a join SHA256SUMS disagrees with: fails, no joined file, the parts kept:`n$($r.Out)"
+  $r = Run $hfget @('brl-test/splitgap', (Join-Path $tmp 'dest gap'), 'main', 's.rad')
+  Check ($r.Rc -eq 1 -and (Has $r.Out 'with a gap or a repeat at part 1') -and -not ((HubLog) -match 'GET /brl-test/splitgap/resolve/')) "split with a gap: the listing is refused:`n$($r.Out)"
+  $r = Run $hfget @('brl-test/nosums', (Join-Path $tmp 'dest nosums'), 'main', 's.rad')
+  Check ($r.Rc -eq 1 -and (Has $r.Out 'no SHA256SUMS beside them')) "split without SHA256SUMS: the listing is refused:`n$($r.Out)"
+
   # ======================================================================= serve.ps1 -Fetch
   $env:BRILLIANCE_SERVE_TEST_DEVICES = '0:33:1,1:6:0,2:3:0,3:9:0,4:32:0'
   $env:HIP_VISIBLE_DEVICES = $null
@@ -166,6 +284,167 @@ try {
   Check ($r.Rc -ne 0 -and (Has $r.Out 'holds several containers') -and -not (Test-Path -LiteralPath (Join-Path $store 'brl-test\multi'))) "-Fetch of an ambiguous repo is refused before a transfer:`n$($r.Out)"
   $r = Run $serve @($profile, '-Fetch', '-Model', $served, '-WhatIf', '-Exe', $Exe)
   Check ($r.Rc -ne 0 -and (Has $r.Out '-Model and -Fetch: one at a time')) "-Fetch with -Model:`n$($r.Out)"
+  # A split container served by -Fetch: the profile names the joined file.
+  $splitProfile = Join-Path $tmp 'split.yaml'
+  [IO.File]::WriteAllText($splitProfile, "# brilliance-fetch: brl-test/split main s.rad`nserver:`n  port: 18392`nmodels:`n  a:`n    model: C:/nowhere/s.rad`n")
+  $splitServed = Join-Path $store 'brl-test\split\s.rad'
+  $r = Run $serve @($splitProfile, '-Fetch', '-ModelDir', $store, '-Cpu', '-Check', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "model a = $splitServed, tp 1") -and (Sha $splitServed) -eq $wantSha) "-Fetch of a split container serves the joined file:`n$($r.Out)"
+  $r = Run $serve @($splitProfile, '-KeepParts', '-WhatIf', '-Exe', $Exe)
+  Check ($r.Rc -ne 0 -and (Has $r.Out '-KeepParts keeps the parts -Fetch joins')) "-KeepParts without -Fetch is refused:`n$($r.Out)"
+
+  # ======================================================================= the drafter (THE DRAFTER)
+  # A model whose draft-model: file is missing: warned about (what, the entry's notes, the download
+  # and its size), then, in a console, asked (BRILLIANCE_SERVE_TEST_INTERACTIVE=1 reads the answer
+  # from the redirected input); with no console, served without speculation. A yes fetches it through
+  # the -Fetch fetcher and serves the verified file; -Fetch fetches it with the model; a copy a
+  # complete fetch left is served later without asking. BRILLIANCE_SERVE_TEST_NO_START=1 stands in for
+  # a start: everything is decided, then printed as -WhatIf does, with radiance's own reading.
+  $dh = Join-Path $tmp 'hub\brl-test\draft\d.rad'
+  [void][IO.Directory]::CreateDirectory((Split-Path -Parent $dh))
+  $b = New-Object byte[] 65536; $rng.NextBytes($b); [IO.File]::WriteAllBytes($dh, $b)
+  $dprof = Join-Path $tmp 'draft.yaml'
+  [IO.File]::WriteAllText($dprof, ("# a test profile with a drafter of its own`nserver:`n  port: 18394`nmodels:`n  a:`n    model: C:/nowhere/m.rad`n" +
+    "    draft-model: C:/nowhere/d.rad`n    # brilliance-fetch-draft: brl-test/draft main d.rad`n" +
+    "    # brilliance-draft-note: about 26 tok/s with it, about 21 without (a test note)`n    num-speculative-tokens: 3`n"))
+  $dstore = Join-Path $tmp 'draft store'
+  $dgot = Join-Path $dstore 'brl-test\draft\d.rad'
+  function RunAsked([string]$answer, [string[]]$a, [switch]$NoStart) {
+    $keep = @{}
+    foreach ($k in 'BRILLIANCE_SERVE_TEST_INTERACTIVE', 'BRILLIANCE_SERVE_TEST_NO_START') { $keep[$k] = [Environment]::GetEnvironmentVariable($k) }
+    $env:BRILLIANCE_SERVE_TEST_INTERACTIVE = '1'
+    $env:BRILLIANCE_SERVE_TEST_NO_START = $(if ($NoStart) { '1' } else { $null })
+    try {
+      $ErrorActionPreference = 'Continue'
+      $o = $answer | & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $serve @a 2>&1 | ForEach-Object { "$_" }
+      $rc = $LASTEXITCODE
+      $ErrorActionPreference = 'Stop'
+    } finally { foreach ($k in $keep.Keys) { [Environment]::SetEnvironmentVariable($k, $keep[$k]) } }
+    return [pscustomobject]@{ Out = ($o -join "`n"); Rc = $rc }
+  }
+  $env:BRILLIANCE_HF_CACHE = $dstore
+  # no console (powershell -NonInteractive), -WhatIf: warned, the plan with its size, served without
+  $before = Transfers 'd.rad'
+  $r = Run $serve @($dprof, '-Bus', '3', '-WhatIf', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "WARNING: the drafter of 'a' is missing: C:/nowhere/d.rad is not there") -and (Has $r.Out 'about 26 tok/s with it, about 21 without (a test note)') -and
+         (Has $r.Out 'd.rad  65,536 bytes, to fetch')) "missing drafter, no console: the warning, the note and the download's size:`n$($r.Out)"
+  Check ((Has $r.Out 'BRILLIANCE_MODEL_DRAFT=a=off') -and (Has $r.Out 'num-speculative-tokens 0 (environment (BRILLIANCE_MODEL_DRAFT))') -and -not (Has $r.Out 'draft-model C:/nowhere') -and
+         -not (Has $r.Out '[Y/n]')) "missing drafter, no console: no question, served without speculation in radiance's own reading:`n$($r.Out)"
+  Check ((Transfers 'd.rad') -eq $before -and -not (Test-Path -LiteralPath $dstore)) "missing drafter, no console: nothing transferred or created"
+  # a console with -NoPrompt: the same, no question
+  $r = RunAsked 'y' @($dprof, '-Bus', '3', '-NoPrompt', '-Exe', $Exe) -NoStart
+  Check ($r.Rc -eq 0 -and -not (Has $r.Out '[Y/n]') -and (Has $r.Out "serving 'a' without speculation (-NoPrompt)") -and (Has $r.Out 'BRILLIANCE_MODEL_DRAFT=a=off') -and
+         (Has $r.Out "-Fetch (it fetches the drafter with the model)") -and -not (Test-Path -LiteralPath $dgot)) "-NoPrompt: no question, served without it, how to fetch it later:`n$($r.Out)"
+  # a console, answered no: served without speculation, nothing fetched
+  $r = RunAsked 'n' @($dprof, '-Bus', '3', '-Exe', $Exe) -NoStart
+  Check ($r.Rc -eq 0 -and (Has $r.Out "Download the drafter of 'a' (65,536 bytes, 0.00 GiB) now?") -and (Has $r.Out "serving 'a' without speculation (as answered)") -and
+         (Has $r.Out 'num-speculative-tokens 0 (environment (BRILLIANCE_MODEL_DRAFT))') -and -not (Test-Path -LiteralPath $dgot)) "asked, no: served without it, nothing fetched:`n$($r.Out)"
+  Check ((Transfers 'd.rad') -eq $before) "asked, no: nothing transferred"
+  # a console, answered yes: fetched, checked, and served as the drafter
+  $r = RunAsked 'y' @($dprof, '-Bus', '3', '-Exe', $Exe) -NoStart
+  Check ($r.Rc -eq 0 -and (Test-Path -LiteralPath $dgot) -and (Sha $dgot) -eq (Sha $dh) -and (Has $r.Out "hfget: verified $dgot")) "asked, yes: the drafter is fetched and verified:`n$($r.Out)"
+  Check ((Has $r.Out "BRILLIANCE_MODEL_DRAFT=a=$dgot") -and (Has $r.Out "draft-model $dgot (environment (BRILLIANCE_MODEL_DRAFT))") -and (Has $r.Out 'num-speculative-tokens 3 (models.a.num-speculative-tokens)')) "asked, yes: radiance reads the fetched drafter, speculation kept:`n$($r.Out)"
+  Check (([IO.File]::ReadAllText($dprof)).Contains('draft-model: C:/nowhere/d.rad')) "the profile is not edited"
+  # later starts: the copy that fetch left is served, nothing asked or transferred
+  $before = Transfers 'd.rad'
+  $r = RunAsked 'n' @($dprof, '-Bus', '3', '-Exe', $Exe) -NoStart
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'serving the copy a complete fetch left') -and -not (Has $r.Out '[Y/n]') -and -not (Has $r.Out 'WARNING') -and
+         (Has $r.Out "draft-model $dgot (environment (BRILLIANCE_MODEL_DRAFT))") -and (Transfers 'd.rad') -eq $before) "a fetched drafter is served later, nothing asked or transferred:`n$($r.Out)"
+  $r = Run $serve @($dprof, '-Check', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "draft-model $dgot (environment (BRILLIANCE_MODEL_DRAFT))")) "-Check reads the fetched drafter too:`n$($r.Out)"
+  $env:BRILLIANCE_HF_CACHE = $null
+  # -Check with the drafter missing: reported only (no question, no plan, no override)
+  $r = RunAsked 'n' @($dprof, '-Check', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "WARNING: the drafter of 'a' is missing") -and (Has $r.Out 'a start asks whether to download it') -and -not (Has $r.Out '[Y/n]') -and
+         -not (Has $r.Out 'to fetch') -and (Has $r.Out 'draft-model C:/nowhere/d.rad (models.a.draft-model)')) "-Check: reported, nothing asked or planned:`n$($r.Out)"
+  # -Cpu serves no drafter: nothing to warn about, and radiance opens none
+  $r = Run $serve @($dprof, '-Cpu', '-WhatIf', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and -not (Has $r.Out 'WARNING') -and -not (Has $r.Out 'draft-model ') -and (Has $r.Out 'num-speculative-tokens 0 (environment (BRILLIANCE_MODEL_SPECULATION))')) "-Cpu: no drafter warning, no drafter opened:`n$($r.Out)"
+  # -Fetch gets the model and the drafter, both verified, both served
+  $both = Join-Path $tmp 'both.yaml'
+  [IO.File]::WriteAllText($both, ("# brilliance-fetch: brl-test/one main m.rad`nserver:`n  port: 18395`nmodels:`n  a:`n    model: C:/nowhere/m.rad`n" +
+    "    draft-model: C:/nowhere/d.rad`n    # brilliance-fetch-draft: brl-test/draft main d.rad`n    num-speculative-tokens: 3`n"))
+  $fstore = Join-Path $tmp 'fetch both'
+  $r = Run $serve @($both, '-Fetch', '-ModelDir', $fstore, '-Check', '-Exe', $Exe)
+  $fm = Join-Path $fstore 'brl-test\one\m.rad'; $fd = Join-Path $fstore 'brl-test\draft\d.rad'
+  Check ($r.Rc -eq 0 -and (Has $r.Out "model a = $fm, tp 1") -and (Has $r.Out "draft-model $fd (environment (BRILLIANCE_MODEL_DRAFT))") -and
+         (Sha $fm) -eq (Sha $src) -and (Sha $fd) -eq (Sha $dh) -and -not (Has $r.Out 'WARNING')) "-Fetch: the model and its drafter, both verified and served:`n$($r.Out)"
+  $r = Run $serve @($both, '-Fetch', '-ModelDir', (Join-Path $tmp 'fetch both plan'), '-WhatIf', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "-Fetch: the drafter of 'a', brl-test/draft at main") -and (Has $r.Out 'd.rad  65,536 bytes, to fetch') -and
+         -not (Test-Path -LiteralPath (Join-Path $tmp 'fetch both plan'))) "-Fetch -WhatIf: the drafter's plan too, nothing created:`n$($r.Out)"
+  # -Fetch of a profile that declares only its drafter's source
+  $r = Run $serve @($dprof, '-Fetch', '-ModelDir', (Join-Path $tmp 'fetch draft only'), '-Check', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'names no source for its model') -and (Has $r.Out "draft-model $(Join-Path $tmp 'fetch draft only\brl-test\draft\d.rad') (environment (BRILLIANCE_MODEL_DRAFT))")) "-Fetch, a drafter source only: the drafter is fetched:`n$($r.Out)"
+  # radiance's reader: BRILLIANCE_MODEL_DRAFT by model name, and what it refuses
+  $two = Join-Path $tmp 'two.yaml'
+  [IO.File]::WriteAllText($two, "server:`n  port: 18396`nmodels:`n  a:`n    model: C:/nowhere/m.rad`n    draft-model: C:/nowhere/d.rad`n    num-speculative-tokens: 3`n  b:`n    model: C:/nowhere/n.rad`n    draft-model: C:/nowhere/e.rad`n    num-speculative-tokens: 3`n")
+  function RadCheck([string]$cfg, [string]$draft) {
+    $keep = $env:BRILLIANCE_MODEL_DRAFT; $env:BRILLIANCE_MODEL_DRAFT = $draft
+    try { $ErrorActionPreference = 'Continue'; $o = & $Exe --config $cfg --check 2>&1 | ForEach-Object { "$_" }; $rc = $LASTEXITCODE; $ErrorActionPreference = 'Stop' }
+    finally { $env:BRILLIANCE_MODEL_DRAFT = $keep }
+    return [pscustomobject]@{ Out = ($o -join "`n"); Rc = $rc }
+  }
+  $r = RadCheck $two 'b=off|a=C:/else/d2.rad'
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'model a: model from models.a.model, num-speculative-tokens 3 (models.a.num-speculative-tokens), draft-model C:/else/d2.rad (environment (BRILLIANCE_MODEL_DRAFT))') -and
+         (Has $r.Out 'model b: model from models.b.model, num-speculative-tokens 0 (environment (BRILLIANCE_MODEL_DRAFT))') -and -not (Has $r.Out 'e.rad')) "BRILLIANCE_MODEL_DRAFT, by name: one replaced, one off:`n$($r.Out)"
+  $r = RadCheck $two 'off'
+  Check ($r.Rc -ne 0 -and (Has $r.Out "BRILLIANCE_MODEL_DRAFT item 'off' names no model of a, b")) "BRILLIANCE_MODEL_DRAFT without a name beside two models is refused:`n$($r.Out)"
+  $r = RadCheck $two 'a='
+  Check ($r.Rc -ne 0 -and (Has $r.Out 'BRILLIANCE_MODEL_DRAFT gives a no value')) "BRILLIANCE_MODEL_DRAFT with an empty value is refused:`n$($r.Out)"
+  $r = RadCheck $dprof 'off'
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'num-speculative-tokens 0 (environment (BRILLIANCE_MODEL_DRAFT))') -and -not (Has $r.Out 'draft-model ')) "BRILLIANCE_MODEL_DRAFT=off with one model: no drafter, no drafting:`n$($r.Out)"
+  # -Draft: this start's drafter for one model (a file, or off), past the drafter check, the profile
+  # unedited; -ModelName says which model of several, and needs no -Model then.
+  $own = Join-Path $tmp 'own drafter.rad'
+  [IO.File]::WriteAllBytes($own, [byte[]](1..64))
+  $r = Run $serve @($dprof, '-Bus', '3', '-Draft', $own, '-WhatIf', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "-Draft: 'a' drafts with $own") -and (Has $r.Out "draft-model $own (environment (BRILLIANCE_MODEL_DRAFT))") -and
+         -not (Has $r.Out 'WARNING') -and (Has $r.Out 'num-speculative-tokens 3 (models.a.num-speculative-tokens)')) "-Draft FILE: served as the drafter, no warning:`n$($r.Out)"
+  $r = Run $serve @($dprof, '-Bus', '3', '-Draft', 'off', '-WhatIf', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "-Draft off: 'a' serves without its drafter") -and (Has $r.Out 'num-speculative-tokens 0 (environment (BRILLIANCE_MODEL_DRAFT))') -and
+         -not (Has $r.Out 'WARNING') -and -not (Has $r.Out 'draft-model ')) "-Draft off: no drafter, no drafting, no warning:`n$($r.Out)"
+  $r = Run $serve @($dprof, '-Bus', '3', '-Draft', (Join-Path $tmp 'no such drafter.rad'), '-WhatIf', '-Exe', $Exe)
+  Check ($r.Rc -ne 0 -and (Has $r.Out 'no such file')) "-Draft of a missing file is refused:`n$($r.Out)"
+  $r = Run $serve @($dprof, '-Cpu', '-Draft', 'off', '-WhatIf', '-Exe', $Exe)
+  Check ($r.Rc -ne 0 -and (Has $r.Out '-Cpu serves no drafter')) "-Draft with -Cpu is refused:`n$($r.Out)"
+  $r = Run $serve @($two, '-Bus', '3', '-Draft', 'off', '-WhatIf', '-Exe', $Exe)
+  Check ($r.Rc -ne 0 -and (Has $r.Out 'name the one with -ModelName')) "-Draft beside two models needs -ModelName:`n$($r.Out)"
+  $r = Run $serve @($two, '-Bus', '3', '-Draft', $own, '-ModelName', 'b', '-NoPrompt', '-WhatIf', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "draft-model $own (environment (BRILLIANCE_MODEL_DRAFT))") -and (Has $r.Out "BRILLIANCE_MODEL_DRAFT=b=$own|a=off") -and
+         -not (Has $r.Out 'BRILLIANCE_MODEL_NAME')) "-Draft -ModelName b: b's drafter replaced, a's missing one handled, no model name without a path:`n$($r.Out)"
+
+  # ======================================================================= the weight sidecar (THE SIDECAR)
+  # A model's weight-sidecar: that is missing: warned about, offered in a console (yes fetches it), and
+  # without a console the start stops naming the repository; -Fetch fetches it; -Sidecar FILE|off.
+  $sh = Join-Path $tmp 'hub\brl-test\side\s.rad'
+  [void][IO.Directory]::CreateDirectory((Split-Path -Parent $sh))
+  $b = New-Object byte[] 32768; $rng.NextBytes($b); [IO.File]::WriteAllBytes($sh, $b)
+  $sprof = Join-Path $tmp 'side.yaml'
+  [IO.File]::WriteAllText($sprof, ("server:`n  port: 18397`nmodels:`n  a:`n    model: C:/nowhere/m.rad`n    weight-sidecar: C:/nowhere/s.rad`n" +
+    "    # brilliance-fetch-sidecar: brl-test/side main s.rad`n"))
+  $sstore = Join-Path $tmp 'side store'
+  $sgot = Join-Path $sstore 'brl-test\side\s.rad'
+  $env:BRILLIANCE_HF_CACHE = $sstore
+  $r = Run $serve @($sprof, '-Bus', '3', '-WhatIf', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "WARNING: the weight sidecar of 'a' is missing: C:/nowhere/s.rad") -and (Has $r.Out '-Fetch fetches it from brl-test/side at main') -and
+         -not (Test-Path -LiteralPath $sstore)) "missing sidecar, -WhatIf: warned, the repository named, nothing fetched:`n$($r.Out)"
+  $r = RunAsked '' @($sprof, '-Bus', '3', '-NoPrompt', '-Exe', $Exe) -NoStart
+  Check ($r.Rc -ne 0 -and (Has $r.Out "stopped: the weight sidecar of 'a' is missing") -and (Has $r.Out 'brl-test/side')) "missing sidecar, no console: the start stops, naming the repository:`n$($r.Out)"
+  $r = RunAsked 'n' @($sprof, '-Bus', '3', '-Exe', $Exe) -NoStart
+  Check ($r.Rc -ne 0 -and (Has $r.Out 'Download the weight sidecar') -and (Has $r.Out 'stopped:') -and -not (Test-Path -LiteralPath $sgot)) "missing sidecar, asked, no: stops, nothing fetched:`n$($r.Out)"
+  $r = RunAsked 'y' @($sprof, '-Bus', '3', '-Exe', $Exe) -NoStart
+  Check ($r.Rc -eq 0 -and (Sha $sgot) -eq (Sha $sh) -and (Has $r.Out "weight-sidecar $sgot (environment (BRILLIANCE_MODEL_SIDECAR))")) "missing sidecar, asked, yes: fetched, verified and read by radiance:`n$($r.Out)"
+  $r = Run $serve @($sprof, '-Check', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'serving the copy a complete fetch left') -and (Has $r.Out "weight-sidecar $sgot (environment (BRILLIANCE_MODEL_SIDECAR))")) "a fetched sidecar is served later without asking:`n$($r.Out)"
+  $env:BRILLIANCE_HF_CACHE = $null
+  $r = Run $serve @($sprof, '-Fetch', '-ModelDir', (Join-Path $tmp 'fetch side'), '-Check', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "weight-sidecar $(Join-Path $tmp 'fetch side\brl-test\side\s.rad') (environment (BRILLIANCE_MODEL_SIDECAR))")) "-Fetch fetches the declared sidecar:`n$($r.Out)"
+  $r = Run $serve @($sprof, '-Bus', '3', '-Sidecar', 'off', '-WhatIf', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "-Sidecar off: 'a' serves without its weight sidecar") -and -not (Has $r.Out 'weight-sidecar ') -and -not (Has $r.Out 'WARNING')) "-Sidecar off: no sidecar, no warning:`n$($r.Out)"
+  $r = Run $serve @($sprof, '-Bus', '3', '-Sidecar', $own, '-WhatIf', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "weight-sidecar $own (environment (BRILLIANCE_MODEL_SIDECAR))")) "-Sidecar FILE: served in place of the profile's:`n$($r.Out)"
+  $r = Run $serve @($sprof, '-Bus', '3', '-Env', 'BRILLIANCE_MODEL_SIDECAR=x', '-WhatIf', '-Exe', $Exe)
+  Check ($r.Rc -ne 0 -and (Has $r.Out '-Sidecar and the sidecar check set it')) "-Env BRILLIANCE_MODEL_SIDECAR is refused:`n$($r.Out)"
 } finally {
   Stop-Hub
   foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }

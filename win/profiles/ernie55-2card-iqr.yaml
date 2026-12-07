@@ -1,0 +1,79 @@
+# Brilliance profile: ernie55-2card-iqr, ERNIE-5.5-Flash-Preview in eniga's IQR-V4 container on TWO Radeon AI
+# PRO R9700s (TP2), one process, with the bundled DSpark drafter. Preview.
+#
+# The model file: eniga/ernie-5.5-flash-iqr-v4 on Hugging Face (revision 4bc4c697), ernie55-iqr-v4-u3.rad,
+# 136,361,308,480 bytes (127.0 GiB), SHA-256
+# 2820b86f5d422d41130a1aa16e5dfdc549ef37672a65d6a6bd11f19c199f0133: routed experts' gate_up as IQR-V4 3-bit
+# trellis codes and their down projections as 4-bit codes into a 16-level codebook, both after a 128-point
+# Walsh-Hadamard rotation; Baidu's block-FP8 trunk as released; the DSpark drafter.
+# Apache-2.0. The container carries no chat template: ernie55-chat-template.jinja from the same repository.
+# brilliance-fetch: eniga/ernie-5.5-flash-iqr-v4 4bc4c697c62567188c59dd3d77f0566039d6f695
+#
+# What the settings do:
+#   tp: 2, placement: expert_tiered   attention and half the routed experts on each card; the experts that do
+#                                 not fit (about 17.9 GiB a card stay) go to the pinned pool, then to RAM.
+#   host-pool-mib: 40960          a 40 GiB pinned pool (20 GiB a rank). One process that sees two cards may
+#                                 pin 47.83 GiB on the test machine (Windows' budget / cards seen - 2 GiB);
+#                                 eniga's own 84 GiB pool cannot be pinned in one process, and the limit is
+#                                 never raised.
+#   weights-disk-tier: true,      the experts past the pool are held in ordinary RAM (18 GiB a rank) and
+#   expert-ram-mib: 36864         copied to the card when a step routes to them; the rest, about 1.45 GiB
+#                                 a rank, is read from the container as needed (the start's weights-from-disk
+#                                 warning). A larger store moves them off the drive but needs about 12 GiB
+#                                 more available at start.
+#   kv-cache-dtype: i8            the DSA layers' latent cache at int8, eniga's setting.
+#   max-model-len 131072 x 4      eniga's context and sequences.
+#   num-speculative-tokens: 7,    DSpark proposes one block of seven tokens (the only depth the plugin runs);
+#   draft-window: adaptive        the window follows each sequence's acceptance (eniga's setting; greedy
+#                                 text is then not repeatable token for token between runs).
+#   deterministic: true           placement fixed at load; with it, a drafter changes no sharding choice.
+#   prefill-stage: on, expert-profile: ernie55-expert-profile.json (beside this file), weight-prefetch: off
+#                                 as ernie55-4card (the expert profile was recorded on gostar77's container
+#                                 of the same model; placement only).
+#   p2p: off, tp-wire: exact      the collectives through pinned host memory (no peer-to-peer on Windows).
+#                                 eniga's README reports a deadlock on stock Radiance 2.6.0 at TP2 from
+#                                 chained launches; Windows builds never chain launches.
+#
+# On the test machine (2026-12-06, Brilliance 0.4.1, buses 3 and 9, each R9700 at -20% power / -50 mV / VRAM
+# 2518 MHz): listening after about 33 s; the start planned a host peak of about 88 GiB (pinned pools
+# 41.5 GiB, the RAM store 36 GiB, the loader 10 GiB) and pinned 42.5 of the 47.83 GiB; the lowest Available
+# while serving was about 20 GiB, so start it with at least about 95 GiB available. Each card peaked at
+# about 30.7 GiB. All 20 test prompts (chat, code, GSM8K-style, a tool call, French, Chinese) answered;
+# against the MXFP4 container (ernie55-4card) the greedy text matched on 3 of 20, every checkable answer
+# (8) was correct, and the tool call was identical. Speed: see the speed card. Not soaked.
+#
+# The cards: name the two with -Bus (the pair on the widest links):
+#   .\serve.ps1 ernie55-2card-iqr -Bus 3,9
+#   .\serve.ps1 ernie55-2card-iqr -Bus 3,9 -Fetch    fetch the repository if it is not whole, then serve
+#
+# Loopback only and no key. To serve the local network: .\serve.ps1 ernie55-2card-iqr -Bus 3,9 -Listen 0.0.0.0
+# -ApiKey env:NAME (or -ApiKey off), and allow the port for the private network only.
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d
+scheduler:
+  load-timeout: 1200s
+models:
+  ernie-5.5-flash-iqr:
+    model: D:/models/hf/eniga/ernie-5.5-flash-iqr-v4/ernie55-iqr-v4-u3.rad
+    override-chat-template: D:/models/hf/eniga/ernie-5.5-flash-iqr-v4/ernie55-chat-template.jinja
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 40960
+    weights-disk-tier: true
+    expert-ram-mib: 36864
+    kv-cache-dtype: i8
+    max-num-seqs: 4
+    max-model-len: 131072
+    max-num-batched-tokens: 2048
+    prefix-cache-mib: 2048
+    num-speculative-tokens: 7
+    draft-window: adaptive
+    deterministic: true
+    prefill-stage: on
+    expert-profile: ernie55-expert-profile.json
+    # weight-prefetch off: the setting ernie55-4card was checked with; not measured for this container.
+    weight-prefetch: off

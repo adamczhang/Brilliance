@@ -26,6 +26,12 @@ if(NOT EXISTS ${RAD_ARCH_INCLUDE_ROOT}/arch)
   file(CREATE_LINK ${CMAKE_CURRENT_SOURCE_DIR}/common ${RAD_ARCH_INCLUDE_ROOT}/arch SYMBOLIC)
 endif()
 target_include_directories(rad_abi INTERFACE $<BUILD_INTERFACE:${RAD_ARCH_INCLUDE_ROOT}>)
+# Brilliance: rad_block_moe_q.h's KTQ / EXL3-V3 expert form reads plugin/ktqi's header-only op
+# contract and routed-expert bank (vendored from keptn42's radiance-ktq). In the tree they are found
+# here; an installed SDK carries them flat in arch/ (below).
+target_include_directories(rad_abi INTERFACE
+  $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/plugin/ktqi/ktqimport/include>
+  $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/plugin/ktqi/ktq_arch>)
 
 foreach(d ${RAD_ARCH_DIRS})
   if(NOT IS_DIRECTORY ${d})
@@ -57,3 +63,8 @@ endforeach()
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/common/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance/arch
         FILES_MATCHING PATTERN "*.h")
+install(FILES ${CMAKE_SOURCE_DIR}/plugin/ktqi/ktqimport/include/ktqi_moe_abi.h
+              ${CMAKE_SOURCE_DIR}/plugin/ktqi/ktqimport/include/ktqi_encoding.h
+              ${CMAKE_SOURCE_DIR}/plugin/ktqi/ktqimport/common/ktqi_decode.h
+              ${CMAKE_SOURCE_DIR}/plugin/ktqi/ktq_arch/ktqi_moe_bank.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance/arch)

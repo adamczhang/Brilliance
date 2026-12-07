@@ -10,7 +10,7 @@
  * mscale numerator/denominator give magnitude 1, independently of its position-dependent Q scale.
  */
 #include <arch/rad_arch.h>
-#include "pixtral.h"
+#include <arch/rad_block_pixtral.h>
 
 #include <cmath>
 #include <cstring>
@@ -104,6 +104,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             "radiance: nemotron35_embed: the embedding limit is 32768 tokens; set --max-model-len 32768 or lower\n");
         return RAD_E_INVAL;
     }
+    if (!false_value(rad_meta_gets(meta, "text_config.is_causal", nullptr)))
+        std::fprintf(stderr, "radiance: nemotron35_embed serves bidirectional embedding models; a causal Mistral 3 checkpoint is served by mistral3 after `rad-convert --arch ministral3`\n");
     if (std::strcmp(rad_meta_gets(meta, "model_type", ""), "mistral3") ||
         std::strcmp(rad_meta_gets(meta, "text_config.model_type", ""), "ministral3") ||
         !false_value(rad_meta_gets(meta, "is_causal", nullptr)) ||

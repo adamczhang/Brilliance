@@ -12,7 +12,7 @@ include_guard(GLOBAL)
 
 # Brilliance's own release: what the package name carries. The project() version stays radiance's,
 # the release this tree was taken from.
-set(BRILLIANCE_VERSION "0.4.0" CACHE INTERNAL "Brilliance's release")
+set(BRILLIANCE_VERSION "0.4.1" CACHE INTERNAL "Brilliance's release")
 # The upstream revision the port is on, as `git describe --tags` names it, and its commit; an upstream
 # merge moves it. Since the merge of upstream's main at 855c1b07 (2026-11-28) it is past v2.3.0.
 # Since the 2.6.0 merge: v2.6.0 plus upstream's docs-only commit on top of it (9daa52a9), which
@@ -381,12 +381,27 @@ function(brl_windows_finalize)
     # on the runtime's copy engines does not keep (hip_copy.hip says why).
     list(APPEND _src "${CMAKE_SOURCE_DIR}/win/device/hip_copy.hip")
     set_source_files_properties("${CMAKE_SOURCE_DIR}/win/device/hip_copy.hip" PROPERTIES LANGUAGE HIP)
+    # A fixed compilation unit ID, as core/CMakeLists.txt gives rad_core's own HIP sources: clang's
+    # default __hip_cuid_<hash> changes from build to build (0.4.1's device-code compare). Source
+    # properties are per directory: this pass runs in the top-level one, so the option is set in
+    # rad_core's own (core/) with TARGET_DIRECTORY, or the compile never sees it.
+    string(SHA256 _rad_cuid "rad_core/win/device/hip_copy.hip")
+    string(SUBSTRING "${_rad_cuid}" 0 16 _rad_cuid)
+    set_property(SOURCE "${CMAKE_SOURCE_DIR}/win/device/hip_copy.hip" TARGET_DIRECTORY rad_core
+                 APPEND PROPERTY COMPILE_OPTIONS "-cuid=${_rad_cuid}")
     set_property(TARGET rad_core PROPERTY SOURCES "${_src}")
     get_target_property(_lo rad_core INTERFACE_LINK_OPTIONS)
     if(_lo)
       list(FILTER _lo EXCLUDE REGEX "^LINKER:(-rpath,|--export-dynamic-symbol=)")
       set_property(TARGET rad_core PROPERTY INTERFACE_LINK_OPTIONS "${_lo}")
     endif()
+  endif()
+
+  # THE CARD LIST (radiance --list-cards, win/device/list_cards.h): serve.ps1 -Bus asks radiance for
+  # the HIP runtime's PCI ids instead of compiling the HIP calls into PowerShell (issue #7). In every
+  # Windows build; without HIP it says there is no runtime.
+  if(TARGET rad_core)
+    target_sources(rad_core PRIVATE "${CMAKE_SOURCE_DIR}/win/device/list_cards.cpp")
   endif()
 
   # THE HUGGING FACE FETCHER. core/hf_model.cpp runs <exe>\..\libexec\brilliance\hfget.ps1 for a
@@ -477,8 +492,11 @@ function(brl_windows_finalize)
   # VC++ runtime is distributed under, and where the FFmpeg DLLs' source is.
   install(DIRECTORY "${CMAKE_SOURCE_DIR}/win/licenses/" DESTINATION share/doc/radiance/third_party)
   # radiance-exl3: upstream's NOTICE names it (and exllamav3, MIT) for the out-of-tree exl3i plugin;
-  # since 2.5.0 no EXL3 plugin is built here, but win/licenses/radiance-exl3.NOTICE (installed with
-  # that directory above) keeps radiance-exl3's notice and exllamav3's MIT text, which NOTICE lacks.
+  # win/licenses/radiance-exl3.NOTICE (installed with that directory above) keeps radiance-exl3's
+  # notice and exllamav3's MIT text, which NOTICE lacks.
+  # radiance-ktq (0.4.1): plugin/ktqi's ktqi kernels, vendored from keptn42's radiance-ktq (Apache-2.0;
+  # its routed-expert rows derive from radiance-exl3, its trellis decode from exllamav3, MIT). Its own
+  # LICENSE, NOTICE and exllamav3 text are copied into win/licenses (radiance-ktq.*) and ship with it.
   # THE WINDOWS CONTRACT TESTS (win/tests), beside the tree's own; before the pass below, so their
   # executables get the manifest and the runtime DLLs too.
   if(RAD_BUILD_TESTS AND TARGET radiance)

@@ -65,9 +65,13 @@ try {
   $bin = "$q --service Brl-SvcTest --config $yaml --env-from-file BRL_SVC_TEST_KEY=$keyFile"
   Check (Has $o "$sc create Brl-SvcTest binPath= `"$bin`" start= delayed-auto DisplayName= `"Brilliance (svc test)`"") "sc.exe create line:`n$o"
   Check (Has $o "$sc description Brl-SvcTest ") 'a description'
-  Check (Has $o "[BrlSvc]::SetFailureActions('Brl-SvcTest', 86400, @(1, 120000, 0, 0))") 'restart once after 2 minutes, then nothing'
-  Check (Has $o "[BrlSvc]::SetFailureActionsOnNonCrashFailures('Brl-SvcTest', `$true)") 'non-crash failures count'
-  Check (Has $o "[BrlSvc]::SetPreshutdownTimeout('Brl-SvcTest', 180000)") 'a 180 s preshutdown wait'
+  # the settings sc.exe cannot make, by radiance itself (--service-config; issue #7: no Add-Type),
+  # shown as the step runs it: the exe quoted once (Quote-Arg), not escaped as inside binPath=
+  $qe = if ($Exe -match '\s') { "`"$Exe`"" } else { $Exe }
+  Check (Has $o "$qe --service-config Brl-SvcTest --failure-actions 86400 restart/120000,none/0") "restart once after 2 minutes, then nothing:`n$o"
+  Check (Has $o "$qe --service-config Brl-SvcTest --failure-actions-flag 1") 'non-crash failures count'
+  Check (Has $o "$qe --service-config Brl-SvcTest --preshutdown-ms 180000") 'a 180 s preshutdown wait'
+  Check (-not (Has $o 'BrlSvc') -and -not (Has $o 'Add-Type')) 'nothing is compiled into PowerShell'
   Check (Has $o "-Name Environment -Type MultiString -Value @('HIP_VISIBLE_DEVICES=2', 'BRILLIANCE_HF_CACHE=X:\test-hf', 'BRILLIANCE_SERVER_HOST=0.0.0.0', 'BRILLIANCE_SERVER_PORT=18365', 'BRILLIANCE_SERVER_API_KEY=env:BRL_SVC_TEST_KEY')") "the card, the model store and the listener in the service environment:`n$o"
   Check (Has $o "$icacls $(Split-Path $keyFile) /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F`n") 'the key folder: SYSTEM and Administrators only'
   Check (Has $o "$icacls $data /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX") 'the data folder: users read'
@@ -79,7 +83,7 @@ try {
   Check (Has $o 'the service will listen on 0.0.0.0 port 18365 (host from environment (BRILLIANCE_SERVER_HOST), port from environment (BRILLIANCE_SERVER_PORT)), API key from BRL_SVC_TEST_KEY') "radiance's reader says what the service will listen on:`n$o"
   Check (Has $o "--config $yaml --check") 'the YAML checked by radiance'
   # the steps come in the order they must run
-  $order = @("WriteAllText('$yaml'", "WriteAllText('$keyFile'", '--check', "$sc create", 'SetFailureActions(', 'Set-ItemProperty', "$sc qfailure")
+  $order = @("WriteAllText('$yaml'", "WriteAllText('$keyFile'", '--check', "$sc create", '--failure-actions ', 'Set-ItemProperty', "$sc qfailure")
   $at = -1; $inOrder = $true
   foreach ($x in $order) { $i = $o.IndexOf($x); if ($i -le $at) { $inOrder = $false }; $at = $i }
   Check $inOrder 'the steps are in order'
@@ -95,8 +99,8 @@ try {
   Check (Has $o 'DisplayName= "Brilliance (svc test)"') 'the display name keeps the profile''s'
   Check (Has $o "start= demand") '-Manual: on demand'
   Check (Has $o "--stop-timeout 600") '-StopTimeoutS reaches the command line'
-  Check (Has $o "SetPreshutdownTimeout('$name', 600000)") 'the preshutdown wait covers the stop timeout'
-  Check (Has $o "@(0, 0))") '-NoRestart: no action'
+  Check (Has $o "--service-config $name --preshutdown-ms 600000") 'the preshutdown wait covers the stop timeout'
+  Check (Has $o "--service-config $name --failure-actions 86400 none/0") '-NoRestart: no action'
   Check (-not (Has $o 'keys')) 'no key, no key folder'
   Check (-not (Has $o 'MultiString')) 'no environment to set'
 
@@ -163,10 +167,23 @@ try {
   $r = Serve @($profile, '-Uninstall', '-WhatIf', '-Name', 'Brl-SvcTest-not-installed')
   Check ($r.Rc -eq 0 -and (Has $r.Out 'there is no service Brl-SvcTest-not-installed; -Uninstall would do nothing')) "-Uninstall -WhatIf, nothing installed:`n$($r.Out)"
 
-  # ---- the SCM helper compiles, and reaches the SCM (a service that is not there: 1060)
-  $r = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "& '$serve' '$profile' -Install -WhatIf -Exe '$Exe' 6>`$null | Out-Null; try { [BrlSvc]::SetPreshutdownTimeout('Brl-SvcTest-not-installed', 1000); 'no error' } catch { 'native ' + `$_.Exception.InnerException.NativeErrorCode }" 2>&1 |
-       ForEach-Object { "$_" } | Select-Object -Last 1
-  Check ("$r".Trim() -eq 'native 1060') "[BrlSvc] reaches the SCM (expected 1060, the service does not exist; got '$r')"
+  # ---- radiance --service-config reaches the SCM (a service that is not there: 1060), and refuses
+  # a command line it does not take before asking it anything
+  $ErrorActionPreference = 'Continue'
+  $r = (& $Exe --service-config Brl-SvcTest-not-installed --preshutdown-ms 1000 2>&1 | ForEach-Object { "$_" }) -join ' '
+  $rc = $LASTEXITCODE
+  $ErrorActionPreference = 'Stop'
+  Check ($rc -eq 1 -and (Has $r 'OpenService') -and (Has $r '(error 1060)')) "--service-config reaches the SCM (expected exit 1 and error 1060, the service does not exist; got $rc '$r')"
+  foreach ($bad in @(@('Brl-SvcTest-not-installed'), @('Brl-SvcTest-not-installed', '--failure-actions', '86400'),
+                     @('Brl-SvcTest-not-installed', '--failure-actions', '86400', 'reboot/1000'),
+                     @('Brl-SvcTest-not-installed', '--failure-actions-flag', 'yes'), @('Brl-SvcTest-not-installed', '--preshutdown-ms', '0'),
+                     @('Brl-SvcTest-not-installed', '--start-type', 'auto'), @('a/b', '--preshutdown-ms', '1000'))) {
+    $ErrorActionPreference = 'Continue'
+    $r = (& $Exe --service-config @bad 2>&1 | ForEach-Object { "$_" }) -join ' '
+    $rc = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    Check ($rc -eq 2 -and (Has $r 'radiance --service-config:') -and -not (Has $r 'error 1060')) "--service-config $($bad -join ' '): refused before the SCM (exit $rc '$r')"
+  }
 } finally {
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

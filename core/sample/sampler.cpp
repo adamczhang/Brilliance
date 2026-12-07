@@ -1614,11 +1614,28 @@ int64_t Sampler::write_packet(int peer, uint8_t* dst, int64_t cap, uint64_t seq,
         std::memcpy(dst, &h, sizeof h);
         return (int64_t)sizeof h;
     }
-    /* Drafter builds are refused under PPC; a packet never describes one. */
-    if (cur_stage_ != params_stage_ || any_couple_) {
-        RAD_ERR("sampler: a drafter's build cannot be sent to a follower (process-per-card "
-                "serves no drafter)");
+    /* A coupled build carries bound states each rank's sampler keeps per request, which no
+     * packet carries; process-per-card refuses --draft-coupling before it gets here. */
+    if (any_couple_) {
+        RAD_ERR("sampler: a coupled build (--draft-coupling) cannot be sent to a follower "
+                "(process-per-card does not carry the bound states)");
         return RAD_E_UNSUPPORTED;
+    }
+    /* ppcdraft-041: a drafter pass's greedy build is the header alone; the follower makes the
+     * same build itself (load_packet). Nothing of the step's staging rides it. */
+    if (cur_stage_ == greedy_stage_) {
+        h.n_seq = (int32_t)n_seq_;
+        h.greedy = 1;
+        h.payload_bytes = 0;
+        h.checksum = ppc::fnv1a(nullptr, 0);
+        if (cap < (int64_t)sizeof h) return RAD_E_FULL;
+        std::memcpy(dst, &h, sizeof h);
+        return (int64_t)sizeof h;
+    }
+    if (cur_stage_ != params_stage_) {
+        RAD_ERR("sampler: the last build is neither a step's nor a drafter's greedy build; it "
+                "cannot be sent to a follower");
+        return RAD_E_STATE;
     }
     const int64_t n = n_seq_;
     bool any_hist = any_ngram_;
@@ -1680,8 +1697,19 @@ int Sampler::load_packet(const uint8_t* src, int64_t cap, uint64_t want_seq, boo
         return RAD_OK;
     }
     const int64_t n = h.n_seq;
-    if (n < 0 || n > rows_for(cfg_) || h.max_hist != cfg_.max_hist || h.mask_words != mask_words_ ||
-        h.greedy) {
+    /* ppcdraft-041: a drafter pass's greedy build, made here as rank 0 made its own: into the
+     * greedy stage, leaving params_stage_ to the step's sampler upload still queued behind it. */
+    if (h.greedy) {
+        if (n < 0 || n > rows_for(cfg_) || h.payload_bytes != 0 || h.max_hist != cfg_.max_hist ||
+            h.mask_words != mask_words_) {
+            RAD_ERR("sampler: rank %d cannot load a greedy packet of %lld rows (%u payload bytes) "
+                    "against its %lld rows", cfg_.rank, (long long)n, (unsigned)h.payload_bytes,
+                    (long long)rows_for(cfg_));
+            return RAD_E_STATE;
+        }
+        return build_greedy(n);
+    }
+    if (n < 0 || n > rows_for(cfg_) || h.max_hist != cfg_.max_hist || h.mask_words != mask_words_) {
         RAD_ERR("sampler: rank %d cannot load a packet of %lld rows (history %lld, mask %lld "
                 "words) against its %lld rows (history %lld, mask %lld words)", cfg_.rank,
                 (long long)n, (long long)h.max_hist, (long long)h.mask_words,

@@ -3733,9 +3733,19 @@ int Engine::seam_init() {
     std::vector<std::string> no;
     if (cfg_.tp < 2 || (!ppc_ && ranks_.size() < 2))
         no.push_back("it needs two or more cards (tp 2 or more)");
-    if (cfg_.n_spec > 0 || cfg_.spec_ngram > 0 || serial_drafting() || block_drafting() ||
-        drafter_.kind == RAD_DRAFT_HISTORY)
-        no.push_back("it serves no drafter yet; set num-speculative-tokens: 0");
+    /* ppcdraft-041: a drafter's passes are released with records like the step's (a block
+     * drafter's chain, or a serial head), and prompt lookup fills in beside it; these are not. */
+    if (cfg_.spec_ngram > 0)
+        no.push_back("prompt lookup alone (--spec-ngram) is not carried; serve the model's own "
+                     "drafter (num-speculative-tokens) or set spec-ngram: 0");
+    if (drafter_.kind == RAD_DRAFT_HISTORY)
+        no.push_back("the drafter's history calibration runs one process");
+    if (cfg_.draft_coupling || cfg_.draft_verify_traversal)
+        no.push_back("--draft-coupling (and --draft-verify traversal) is not carried: its bound "
+                     "states live in each rank's sampler; set draft-coupling: off");
+    if (tree_)
+        no.push_back(fmt("'%s' proposes a tree, whose accepted path is moved on every rank from "
+                         "one process; tree drafters are not carried", drafter_.name ? drafter_.name : "the drafter"));
     if (cfg_.prefix_cache_mib > 0)
         no.push_back("the prefix cache's host tier is not carried yet; set prefix-cache-mib: 0 (the "
                      "device prefix cache stays on)");
@@ -3915,6 +3925,22 @@ int Engine::seam_packets(const RadBatch* b, int status) {
         }
     }
     return rc;
+}
+
+int Engine::seam_draft_release(const RadBatch* db) {
+    if (!seam_ || !db) return RAD_OK;
+    /* The drafter's rows may have taken blocks since the step's release (Scheduler::block_begin
+     * ensures each drafting sequence's block); the followers' pools follow rank 0's first. */
+    for (size_t g = 1; g < seam_links_.size(); ++g)
+        seam_links_[g]->pending.kv_marks(ranks_[0]->kv.loan_tokens());
+    RAD_TRY(seam_write(ppc::kCmdAll, db));
+    /* The pass's sampler build was made before the release (build_greedy), so its packet goes
+     * now, right behind the record a follower reads first. */
+    const int ps = seam_packets(db, RAD_OK);
+    if (ps < 0)
+        RAD_ERR("process-per-card: the sampler packet of drafter pass %d (step %d) could not be "
+                "written: %s", (int)db->draft_pass, (int)db->step, rad_strerror(ps));
+    return ps;
 }
 
 int Engine::seam_apply(Rank& r, int index) {
@@ -6426,6 +6452,7 @@ int Engine::run_server() {
      * declares one, else derived from the template. */
     const RadChatFormat* declared_format = rad_tools_chat_format(plugins_, meta_);
     /* An image model's template is its conditioning network's; nothing is served as chat. */
+    if (embedding_) chat_bridge.set_tools_unused(true);   /* Brilliance: it renders input only */
     const bool have_tpl = !gen_ && vocab_ && !vocab_->chat_template().empty() &&
                           chat_bridge.init(*vocab_, declared_format, plugins_.arch_plugin) >= 0 &&
                           chat_bridge.ready();
@@ -6520,9 +6547,11 @@ int Engine::run_server() {
     o.default_reasoning_effort = cfg_.reasoning_effort;
     o.reasoning_effort_map = cfg_.reasoning_effort_map;
     o.default_thinking_budget = cfg_.thinking_token_budget;
-    if (!gen_) {
+    if (!gen_ && !embedding_) {
         /* The four sampler defaults a file can state: the served value and, per field, its
-         * source. A generator samples by its own rules and serves no text requests. */
+         * source. A generator samples by its own rules and serves no text requests; a pooled
+         * model (an embedding model, a reranker, a classifier) samples nothing (Brilliance: its
+         * "states no sampling of its own" warning was noise). */
         GenSampling stated;
         std::string src;
         o.default_sampling =
@@ -7293,7 +7322,15 @@ int Engine::run_server() {
     }
     if (!cfg_.report_once) print_startup_report(RAD_OK);
     const char* const keyed = o.api_key.empty() ? "" : "; a bearer key is required";
-    if (embedding_)
+    if (embedding_ && server::is_reranker(d.embed))
+        /* Brilliance: a reranker answers /rerank and /v1/rerank; /v1/embeddings is 501 for it
+         * ("this is a reranker; use /rerank"). */
+        RAD_INFO("model %s serves  (/rerank and /v1/rerank; /v1/embeddings, completions and chat "
+                 "are 501%s)", cfg_.served_model_name.c_str(), keyed);
+    else if (embedding_ && server::is_classifier(d.embed))
+        RAD_INFO("model %s serves  (/classify, /v1/classify and /v1/embeddings; completions and "
+                 "chat are 501%s)", cfg_.served_model_name.c_str(), keyed);
+    else if (embedding_)
         RAD_INFO("model %s serves  (/v1/embeddings; completions and chat are 501%s)",
                  cfg_.served_model_name.c_str(), keyed);
     else if (aud_gen_ && o.speech_refused)

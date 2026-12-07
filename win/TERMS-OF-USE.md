@@ -9,7 +9,7 @@ server, the person or organisation that runs it, sets them and is responsible fo
 > models you do not serve, add your own terms, and set `terms-file:` under `server:` to your copy.
 > Then remove this note. Some model licences require whoever serves the model to other people to
 > pass the licence's use restrictions on to them as enforceable terms. The sections below carry
-> those restrictions for the models Brilliance 0.4.0 lists. Other licences set conditions on you,
+> those restrictions for the models Brilliance 0.4.1 lists. Other licences set conditions on you,
 > the operator, before you serve the model commercially: Qwen3.8-Flash-Next's licence is one
 > (its section below). Read those conditions before you serve the model to anyone.
 
@@ -50,6 +50,8 @@ The full text of each licence is at `/terms/licenses` on this server.
 | Hy4-flash | Tencent Hy License 1.0 | Yes, below: a separate licence for large Model-as-a-Service businesses; the licence and notices kept with copies |
 | ERNIE-5.5-Flash-Preview | Apache 2.0 | None |
 | GLM-5.3-Flash | MIT | None |
+| Mistral Medium 3.5 | Modified MIT License (Mistral AI) | Yes, below: no rights for a company whose monthly revenue exceeds US$20 million; the attribution and permission notice kept with copies |
+| Ministral 3 3B | Apache 2.0 | None |
 
 ## LTX-2.5 (video)
 
@@ -398,7 +400,8 @@ https://ai.google.dev/gemma/prohibited_use_policy
 Hy4-flash is Tencent's model, licensed under the Tencent Hy License, Version 1.0. That licence is
 derived from the Apache License 2.0, with additional commercial terms for large Model-as-a-Service
 ("MaaS") businesses in its Section 10, quoted below as the licence states it. The whole licence is
-at `/terms/licenses/tencent-hy-1.0` on this server, and in the model's repository, https://huggingface.co/keptn/hy4-flash-iqr-v4.
+at `/terms/licenses/tencent-hy-1.0` on this server, and in the model's repositories, https://huggingface.co/keptn/hy4-flash-iqr and
+https://huggingface.co/keptn/hy4-flash-exl3 (the EXL3 m410 and m300 files).
 The container served here is keptn's quantised form of tencent/Hy4-flash; its NOTICE says the
 quantisation changed the weights.
 
@@ -454,6 +457,28 @@ What it means in practice:
   attribution notices, and a readable copy of the NOTICE file's attribution notices.
 
 By using Hy4-flash here you agree to its licence.
+
+## Mistral Medium 3.5
+
+Mistral Medium 3.5 (the containers served here are quantised forms of mistralai/Mistral-Medium-3.5-128B,
+with Mistral's EAGLE draft head) is licensed under Mistral AI's Modified MIT License, attribution notice
+"2026 - Mistral AI". The whole licence is at `/terms/licenses/mistral-modified-mit` on this server, and in
+the model's repository, https://huggingface.co/mistralai/Mistral-Medium-3.5-128B. Its conditions, as the
+licence states them:
+
+```text
+1. The above attribution notice and this permission notice shall be included in all copies or substantial portions of the Model. 
+2. You are not authorized to exercise any rights under this license if the global consolidated monthly revenue of your company (or that of your employer) exceeds $20 million (or its equivalent in another currency) for the preceding month. This restriction in (b) applies to the Model and any derivatives, modifications, or combined works based on it, whether provided by Mistral AI or by a third party. You may contact Mistral AI (sales@mistral.ai) to request a commercial license, which Mistral AI may grant you at its sole discretion, or choose to use the Model on Mistral AI's hosted services available at https://mistral.ai/.
+```
+
+- **The revenue limit.** If the monthly revenue of your company, or your employer's, exceeded US$20
+  million (or its equivalent) in the preceding month, the licence gives you no rights to the model or
+  its derivatives: contact Mistral AI (sales@mistral.ai) for a commercial licence, or use Mistral AI's
+  hosted services.
+- **The notice.** Copies of the model, or of substantial portions of it, keep the attribution notice and
+  the permission notice.
+
+By using Mistral Medium 3.5 here you agree to its licence.
 
 ## Qwen3.8-Flash-Next
 

@@ -2389,7 +2389,8 @@ void Fleet::load_op(Model& m) {
     }
     front_.loading(name);
     Config cfg = m.entry.cfg;
-    cfg.card_headroom_mib = fc_.card_headroom_mib;
+    /* Brilliance: the model's own card-headroom-mib, card by card over the memory level's. */
+    cfg.card_headroom_mib = card_headroom_for(fc_, m.entry);
     if (cfg.proceed_incompatible) Engine::print_unsupported_banner();
     if (!resolve_hf_model(cfg)) {
         fail(m, "its repository could not be fetched (see the log)");
@@ -3012,7 +3013,8 @@ std::string Fleet::reload(bool warm_only, json* report) {
         }
         bool warmed = false;
         if (auto it = diffs.find(e.name); it != diffs.end() && it->second.cold.empty() &&
-            m->entry.cards == e.cards && m->engine && m->resident && !m->parked) {
+            m->entry.cards == e.cards && m->entry.card_headroom_mib == e.card_headroom_mib &&
+            m->engine && m->resident && !m->parked) {
             /* Brilliance (fast-loop): only warm keys changed: the loaded engine takes them at its
              * next idle point, its weights resident. A refusal (a value past what the load sized,
              * or no idle point within a minute) falls back to the reload below, unless warm only. */
@@ -3032,7 +3034,8 @@ std::string Fleet::reload(bool warm_only, json* report) {
                 RAD_INFO("model %s: not retuned warm (%s): %s", e.name.c_str(), keys.c_str(), why.c_str());
             }
         }
-        if (!warmed && (m->entry.args != e.args || m->entry.cards != e.cards)) {
+        if (!warmed && (m->entry.args != e.args || m->entry.cards != e.cards ||
+                        m->entry.card_headroom_mib != e.card_headroom_mib)) {
             if (!unload(*m, fc_.drain_timeout_ms, "its configuration changed"))
                 return "model " + m->entry.name + ": device fence prevents reconfiguration";
             RAD_INFO("model %s: reconfigured", e.name.c_str());
@@ -3725,6 +3728,12 @@ int Fleet::run() {
         RAD_INFO("fleet: card %d keeps %lld MiB free (memory.card-headroom-mib)", c, (long long)mib);
     }
     for (const ModelEntry& e : fc_.models) {
+        for (const auto& [c, mib] : e.card_headroom_mib)
+            if (std::find(cards_.begin(), cards_.end(), c) == cards_.end()) {
+                RAD_ERR("models.%s: card-headroom-mib names card %d, which is not a card this "
+                        "fleet uses", e.name.c_str(), c);
+                return 2;
+            }
         for (int c : e.cards)
             if (std::find(cards_.begin(), cards_.end(), c) == cards_.end()) {
                 RAD_ERR("models.%s: cards lists %d, which is not a usable card here",

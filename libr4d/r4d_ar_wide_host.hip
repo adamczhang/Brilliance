@@ -28,6 +28,7 @@
 // mailbox once): W1 retires the switch and keeps its check words and writer (design 2.3, item 5).
 #include "r4d.h"
 #include "r4d_log.h"   // Brilliance: W lines through the host's logger
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <mutex>
@@ -554,6 +555,15 @@ extern "C" int r4d_arw_inject_last(long long* out, int n) {
   return m;
 }
 
+// speed-041: BRILLIANCE_AR4_LEAN_SPIN=1, the lean kernels' flag spin without W1's sleep (A.pub bit 1).
+static bool arw_lean_spin() {
+  static const bool on = [] {
+    const char* e = std::getenv("BRILLIANCE_AR4_LEAN_SPIN");
+    return e && (!std::strcmp(e, "1") || !std::strcmp(e, "on"));
+  }();
+  return on;
+}
+
 extern "C" void r4d_arw_oneshot(const long long* ps, const long long* pf, long long my_scratch,
                                 long long my_flags, long long seq_ctrs, long long slot_stride16,
                                 long long inp, long long out, long long n_elem, long long dtype,
@@ -574,8 +584,16 @@ extern "C" void r4d_arw_oneshot(const long long* ps, const long long* pf, long l
   const int nt = arw_nt(nthreads);
   ArwArgs A = arw_args(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, rank, drain, acq, pub,
                        stage, what);
-  A.iw = inj_pick(inj, R4D_AR_OP_W_ONESHOT, (int)rank, nb, (n16 + nb - 1) / nb, rs != 0);
+  /* rs: 0 W1, 1 the resend (W2/W3), 2 the lean one-shot (r4d_ar_wide_lean.hip, BRILLIANCE_AR4_LEAN),
+   * whose injections act as W1's do. */
+  A.iw = inj_pick(inj, R4D_AR_OP_W_ONESHOT, (int)rank, nb, (n16 + nb - 1) / nb, rs == 1);
   hipStream_t st = (hipStream_t)stream;
+  if (rs == 2) {
+    if (dtype < 0 || dtype > 2) throw std::runtime_error(std::string(what) + ": bad dtype");
+    if (arw_lean_spin()) A.pub |= 2;
+    arw_lean_oneshot((int)dtype, nb, nt, st, (const int4*)inp, (int4*)out, n16, A);
+    return;
+  }
 #define ARW_L(T, LN)                                                                              \
   do {                                                                                            \
     if (A.iw) arw_oneshot_kernel<T, LN, true><<<nb, nt, 0, st>>>((const int4*)inp, (int4*)out, n16, A); \
@@ -591,6 +609,29 @@ extern "C" void r4d_arw_oneshot(const long long* ps, const long long* pf, long l
   else if (dtype == 2) ARW_L(float, 4);
   else throw std::runtime_error(std::string(what) + ": bad dtype");
 #undef ARW_L
+}
+
+// speed-041: ar_rmsnorm at four ranks over the host mailbox, the lean one-shot and the junction
+// (r4d_ar_wide_lean.hip, arw_lean_rmsnorm). `x` M rows of n bf16 (the message, unpitched), `res`
+// (optional, r_ld a row), `w` the gain (f32 when w_f32), `y` (y_ld a row; may alias x).
+extern "C" void r4d_arw_rmsnorm_lean(const long long* ps, const long long* pf, long long my_scratch,
+                                     long long my_flags, long long seq_ctrs, long long slot_stride16,
+                                     long long x, long long res, long long w, long long w_f32,
+                                     long long y, long long M, long long n, long long r_ld,
+                                     long long y_ld, double eps, double wadd, long long rank,
+                                     long long stream, long long nthreads, long long drain,
+                                     long long acq, long long pub, long long stage) {
+  const char* what = "ar_rmsnorm_bf16_4rank (host)";
+  if (n % 8) throw std::runtime_error(std::string(what) + ": n not a multiple of 8");
+  if (M < 1 || M > R4D_AR_WIDE_MAX_BLOCKS) throw std::runtime_error(std::string(what) + ": rows out of range");
+  if (M * n / 8 > slot_stride16) throw std::runtime_error(std::string(what) + ": message exceeds the slot");
+  ArwArgs A = arw_args(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, rank, drain, acq, pub,
+                       stage, what);
+  const int thr = nthreads == 1024 || nthreads == 512 ? (int)nthreads : 256;
+  if (arw_lean_spin()) A.pub |= 2;
+  arw_lean_rmsnorm((int)M, thr, (hipStream_t)stream, (unsigned short*)x, (unsigned short*)res,
+                   (const void*)w, w_f32 != 0, (unsigned short*)y, (int)n, (int)(r_ld ? r_ld : n),
+                   (int)(y_ld ? y_ld : n), (float)eps, (float)wadd, A);
 }
 
 extern "C" void r4d_arw_twoshot(const long long* ps, const long long* pf, long long my_scratch,

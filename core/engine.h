@@ -488,6 +488,13 @@ private:
      * planes. Null when none is given (open_weight_sidecar). */
     std::unique_ptr<RadFile> side_;
     int open_weight_sidecar();
+    /* Brilliance: an extension sidecar (sidecar.kind extension): adds entries and metadata. */
+    int open_extension_sidecar(std::unique_ptr<RadFile> side);
+    /* --draft-model FILE: a drafter container of its own (rad-drafter) in the sidecar's place. Its
+     * entries are all `draft.` names the model container lacks, so they add to it rather than
+     * replace; its `draft.` / `drafter.` keys join the model's metadata. side_ holds it. */
+    bool side_is_drafter_ = false;
+    int open_draft_model();
     /* The source rad_weight_encoding answers from: container entries (or a sidecar's in their
      * place) or checkpoint tensors. */
     WeightSourceFn sources() const;
@@ -799,6 +806,10 @@ private:
     int  seam_post();
     /* The sampler packets for a gate about to open (`status` < 0: rank 0's staging failed). */
     int  seam_packets(const RadBatch* b, int status);
+    /* ppcdraft-041: a drafter pass's release to the followers -- rank 0's KV mark, the record
+     * (kCmdAll with whatever is pending, the pass's SPAN already among it) and, when the pass has
+     * outputs, its greedy sampler packet. Before the barrier; nothing without the seam. */
+    int  seam_draft_release(const RadBatch* db);
     /* A follower's side of a release: decode its record and apply every section, in order. */
     int  seam_apply(Rank& r, int index);
     /* The sections of one decoded record, applied in order on `r` (seam_apply in one process,

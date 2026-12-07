@@ -798,7 +798,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--max-source-pixels", { "1000000" } },
         { "--expert-stats", { "/s/experts.json" } },
         { "--expert-profile", { "/p.json" } }, { "--expert-pin-top", { "0.2" } },
-        { "--expert-split", { "104,88,104,88" } }, { "--weight-sidecar", { "/s.rad" } },
+        { "--expert-split", { "104,88,104,88" } }, { "--weight-sidecar", { "/s.rad" } }, { "--draft-model", { "/d.rad" } },
         { "--draft-expert-placement", { "host" } },
         { "--kld-record", { "/r", "--kld-corpus", "/c.jsonl" } }, { "--kld-ref", { "/r" } },
         { "--kld-corpus", { "/c.jsonl", "--kld-record", "/r" } },
@@ -831,8 +831,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
 }  /* namespace */
 
 /* Every option the table lists parses with a legal value (a switch with none) and is reported as
- * given on the command line. --draft-model is listed to be refused by name, and --help is not a
- * setting. */
+ * given on the command line. --help is not a setting. */
 TEST(every_listed_option_parses_and_is_reported_as_given) {
     LogGuard lg;
     /* --api-key-env resolves at parse time and fails closed on an unset name, so the inventory
@@ -843,7 +842,7 @@ TEST(every_listed_option_parses_and_is_reported_as_given) {
     const std::vector<std::string> names = diag::config_option_names();
     int checked = 0;
     for (const auto& [name, arg] : opts) {
-        if (name == "--help" || name == "--draft-model") continue;
+        if (name == "--help") continue;
         CHECK(std::find(names.begin(), names.end(), name) != names.end());
         std::vector<std::string> args{ "--model", "/m/x.rad", name };
         if (!arg.empty()) {
@@ -1928,12 +1927,14 @@ TEST(the_media_flags_reach_their_fields_and_refuse_an_empty_band) {
     CHECK_EQ(parse({ "--max-source-pixels", "0" }, &c), RAD_E_INVAL);
 }
 
-/* --draft-model (familiar from vLLM) is refused by name; accepting it and serving the container's
- * own drafter, or none, would silently differ from what was asked. */
-TEST(draft_model_is_refused_by_name_rather_than_ignored) {
+/* --draft-model names a drafter container served beside the model's (rad-drafter writes one); it
+ * takes a path and is recorded, and without one it is refused rather than ignored. */
+TEST(draft_model_takes_a_drafter_container) {
     Config c;
-    CHECK_EQ(parse({ "--draft-model", "/d.rad" }, &c), RAD_E_INVAL);
-    CHECK_EQ(parse({ "--draft-model" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--draft-model", "/d.rad" }, &c), RAD_OK);
+    CHECK(c.draft_model == "/d.rad");
+    Config d;
+    CHECK_EQ(parse({ "--draft-model" }, &d), RAD_E_INVAL);
 }
 
 /* ================================================================== resolved */
