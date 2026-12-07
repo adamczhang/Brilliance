@@ -55,17 +55,21 @@ then start the profile ([step 4](#4-start-a-server)).
 | Model | Download | Profile | 1 card | 2 cards | 4 cards |
 |---|---|---|---|---|---|
 | Mistral Medium 3.5 128B | [Q4_K_M](https://huggingface.co/dad-vibes/Mistral-Medium-3.5-128B-Q4_K_M-rad) and its [EAGLE draft model](https://huggingface.co/dad-vibes/Mistral-Medium-3.5-128B-EAGLE-rad) | `mistral-medium-35-4card-b32` | — | — | 27.5 · 2 streams: 37 total |
-| ERNIE-5.5-Flash-Preview | 4 cards: [gostar77's IQ3R-S](https://huggingface.co/gostar77/ernie-5.5-flash-iq8r-dspark-radiance), `ernie55-iq3rs-iq8r-h8-dspark-experimental.rad`; 2 cards: [eniga's IQR-V4](https://huggingface.co/eniga/ernie-5.5-flash-iqr-v4) | `ernie55-4card-iq3rs-ppc-dspark-b32` (4), `ernie55-2card-iqr` (2, preview) | — | 11.8 · 2 streams: 15.5 total | 64.8 · 4 streams: 133 total (not shipped: limit 1) |
-| GLM-5.3-Flash | [animusnull's IQR-V4](https://huggingface.co/animusnull/glm-5.3-flash-iqr-v4) | `glm53-flash-4card-ppc-decode` | — | — | 37.9 · 4 streams: 53 total (not shipped: limit 1) |
-| DeepSeek-V4.1-Flash-1017 | [UD-IQ1_S](https://huggingface.co/dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad), in parts to join | `deepseek41-4card` (4), `deepseek41-2card` (2) | — | 40.0 · 4 streams: 70 total (not shipped: limit 3) | 72.7 · 4 streams: 162 total (not shipped: limit 2) |
-| Hy4-flash | [keptn's EXL3](https://huggingface.co/keptn/hy4-flash-exl3): `hy4-flash-exl3-v3-m410.rad` (4 cards), `hy4-flash-exl3-v3-m300.rad` (2 cards) | `hy4-4card-m410` (4), `hy4-2card-m300` (2) | — | 59.7 · 4 streams: 131 total (not shipped: limit 2) | 77.5 · 8 streams: 288 total |
-| Qwen3.8-Flash-Next | [IQR-V4](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4) | `flashnext-4card` (4), `flashnext-2card` (2) | — | 178 · 16 streams: 755 total (not shipped: limit 8) | 217 · 16 streams: 845 total (not shipped: limit 8) |
-| Qwen4-35B-A3B | [davetha's IQ4R-V4 + DFlash2](https://huggingface.co/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2) | `qwen4-35b-1card-df2` | 187 · 32 streams: 1,311 total (not shipped: limit 4) | — | — |
-| Qwen3.8-27B | [IQ4R-L-V4](https://huggingface.co/StillDeadcode/qwen3.8-27b-iqr-v4), `qwen3.8-27b-iq4r-l-v4.rad` | `qwen27-preview` | 66.7 · 8 streams: 307 total (not shipped: limit 5) | — | — |
+| ERNIE-5.5-Flash-Preview | 4 cards: [gostar77's IQ3R-S](https://huggingface.co/gostar77/ernie-5.5-flash-iq8r-dspark-radiance), `ernie55-iq3rs-iq8r-h8-dspark-experimental.rad` + `ernie55-chat-template.jinja`; 2 cards: [eniga's IQR-V4](https://huggingface.co/eniga/ernie-5.5-flash-iqr-v4) + `ernie55-chat-template.jinja` | `ernie55-4card-iq3rs-ppc-dspark-b32` (4), `ernie55-2card-iqr` (2, preview) | — | 11.8 · 2 streams: 15.5 total | 64.8 · 4 streams: 133 total |
+| GLM-5.3-Flash | [animusnull's IQR-V4](https://huggingface.co/animusnull/glm-5.3-flash-iqr-v4) | `glm53-flash-4card-ppc-decode` | — | — | 37.9 · 4 streams: 53 total |
+| DeepSeek-V4.1-Flash-1017 | [UD-IQ1_S](https://huggingface.co/dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad), in parts to join | `deepseek41-4card` (4), `deepseek41-2card` (2) | — | 40.0 · 4 streams: 70 total | 72.7 · 4 streams: 162 total |
+| Hy4-flash | [keptn's EXL3](https://huggingface.co/keptn/hy4-flash-exl3): `hy4-flash-exl3-v3-m410.rad` (4 cards), `hy4-flash-exl3-v3-m300.rad` (2 cards) | `hy4-4card-m410` (4), `hy4-2card-m300` (2) | — | 59.7 · 4 streams: 131 total | 77.5 · 8 streams: 288 total |
+| Qwen3.8-Flash-Next | [IQR-V4](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4) | `flashnext-4card` (4), `flashnext-2card` (2) | — | 178 · 16 streams: 755 total | 217 · 16 streams: 845 total |
+| Qwen4-35B-A3B | [davetha's IQ4R-V4 + DFlash2](https://huggingface.co/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2) | `qwen4-35b-1card-df2` | 187 · 32 streams: 1,311 total | — | — |
+| Qwen3.8-27B | [IQ4R-L-V4](https://huggingface.co/StillDeadcode/qwen3.8-27b-iqr-v4), `qwen3.8-27b-iq4r-l-v4.rad` | `qwen27-preview` | 66.7 · 8 streams: 307 total | — | — |
 
 Speeds: the 0.4.1 speed card, generation only, on one story-style prompt, 256 tokens, greedy, R9700s at -20%
-board power and -50 mV; models with a draft model run faster on code or repetitive text. "(not shipped:
-limit N)": the profile serves N requests at once; that many needs its `max-num-seqs` raised.
+board power and -50 mV; models with a draft model run faster on code or repetitive text.
+
+**ERNIE in 0.4.1: get the chat template too.** Download `ernie55-chat-template.jinja` from the same repository
+as the `.rad` and put it in the same folder. The ERNIE profiles look for it under `D:\models\hf\<owner>\<repo>\`;
+if your models are elsewhere, change the profile's `override-chat-template:` line to the file's path. `-Fetch`
+fetches only the `.rad` in 0.4.1; 0.4.2 fetches the template as well.
 
 **Alternatives.** Each is supported; the longer notes are in
 [win/SUPPORT.md, "Recommended quant"](win/SUPPORT.md#recommended-quant-one-per-model-family).
