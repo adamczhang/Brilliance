@@ -711,6 +711,19 @@ Thanks to **Roberto Franchetti** for one-to-one testing of Brilliance 0.2 on a f
 own. Those runs traced the earlier port's pinned-memory limit to the integrated GPU left visible to the
 runtime.
 
+Brilliance's public history has one commit per release, so contributors' names don't appear in it.
+Thanks to the people who contributed through GitHub:
+
+- **aresstokrat**: issue #1, which led to the 512K two-card Flash-Next profile (0.3.1); issue #4, the
+  fix for KV tier transfer staging running out of memory on two cards (0.4.0); and issue #5, which led to
+  the startup host-link check, `link-probe` (0.4.0).
+- **brianfu9**: the fallback to a newer MSVC 14.x toolset when 14.51 is not installed (PR #2, in 0.3.1).
+- **huytrang90**: measurements and two setup pitfalls for the two-card Flash-Next profile (issue #1, 0.3.1).
+- **ldissing**: the dashboard's Mean speed weighted by output tokens (PR #3, in 0.3.2).
+- **Rico1911**: PRs #9 and #10, ports of upstream Radiance fixes
+  [#917](https://codeberg.org/StillDeadcode/radiance/pulls/917) and
+  [#882](https://codeberg.org/StillDeadcode/radiance/pulls/882), which Brilliance took in from upstream.
+
 ### H.264
 
 What ships for H.264 ([THIRD-PARTY.md, "H.264"](win/licenses/THIRD-PARTY.md#h264), has the whole of it):

@@ -414,6 +414,17 @@ Parts of the DeepSeek-V4.1-Flash support are ported from mikoskinen/r9700-exact-
 (core/engine_bringup.cpp, tools/rad_sidecar.cpp), and the scheduler's depth-0 and lookup / head
 hybrid drafting (core/sched/draft.cpp, core/sched/scheduler.cpp). The commits each came from are
 named in this repository's history.
+
+Brilliance
+----------
+
+Brilliance (https://github.com/adamczhang/Brilliance) is a Windows port of radiance. Everything
+above this section is upstream radiance's NOTICE, unchanged; the sections from here on are
+Brilliance's. Brilliance's public history has one commit per release and does not carry
+upstream's commits, so where the text above says sources are named in "this repository's
+history", that history is upstream radiance's: https://codeberg.org/StillDeadcode/radiance.
+BRILLIANCE-CHANGES.txt lists which of upstream's files Brilliance changes.
+
 Hy4-flash
 ---------
 
