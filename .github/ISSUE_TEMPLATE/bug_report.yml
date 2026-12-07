@@ -1,0 +1,49 @@
+name: Bug report
+description: Something in Brilliance fails, crashes, or gives wrong output.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. For usage questions ("how do I…", "which profile…"), please use
+        [Discussions → Q&A](https://github.com/adamczhang/Brilliance/discussions/categories/q-a) instead.
+  - type: input
+    id: version
+    attributes:
+      label: Brilliance version
+      description: From the ZIP name or `radiance --version`, e.g. 0.4.1.
+      placeholder: "0.4.1"
+    validations:
+      required: true
+  - type: input
+    id: profile
+    attributes:
+      label: Profile and model
+      description: The profile you started (e.g. `qwen4-35b-1card-df2`) and the model file.
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: GPUs, host RAM and Windows build
+      description: e.g. 2x Radeon AI PRO R9700, 128 GB, Windows 11 26100, Adrenalin 26.x.
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+      description: The request you sent (or the command you ran), what came back, and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Server log
+      description: The server's log from start to the failure. Remove anything private.
+      render: text
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Does it happen every time? Did it work in an earlier version?

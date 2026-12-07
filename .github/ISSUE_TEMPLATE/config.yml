@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Ask a question
+    url: https://github.com/adamczhang/Brilliance/discussions/categories/q-a
+    about: Setup, profiles, models and usage questions go to Discussions → Q&A.
+  - name: Recommended models
+    url: https://github.com/adamczhang/Brilliance#recommended-models
+    about: Which model and profile to use for your number of cards.

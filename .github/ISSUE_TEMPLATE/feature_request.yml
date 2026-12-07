@@ -1,0 +1,25 @@
+name: Feature or model request
+description: A model, profile or feature you'd like Brilliance to support.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Open-ended ideas are welcome in [Discussions → Ideas](https://github.com/adamczhang/Brilliance/discussions/categories/ideas) too.
+  - type: textarea
+    id: what
+    attributes:
+      label: What you'd like
+      description: The model (with a link to its files), profile or feature.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it matters to you
+      description: What you'd use it for, and on what hardware (GPUs, host RAM).
+  - type: textarea
+    id: upstream
+    attributes:
+      label: Upstream or elsewhere
+      description: Does upstream Radiance, a Radiance fork, or another engine already support it? Links help.
