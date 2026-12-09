@@ -3,6 +3,7 @@ import json
 import re
 from pathlib import PurePosixPath
 
+from docs_check import PACKAGE_DOC_PATHS
 from package_audit import LICENCE_LINK_RE, MODELS, MODELS_SRC
 
 CHECK_ID = "profile-scope"
@@ -124,14 +125,22 @@ def run(ctx):
         errors.append(f"{path} is missing or empty")
         return ""
 
+    def read_shipped_doc(name):
+        source_path = f"win/{name}"
+        return read_text(PACKAGE_DOC_PATHS[source_path] if ctx.zip else source_path)
+
     profile_dir = prefix + "profiles/"
     files = {}
     for path in map(PurePosixPath, sorted(names)):
+        if ctx.zip and path.as_posix().startswith(profile_dir):
+            relative = path.relative_to("profiles")
+            if "-b32" in path.name.lower() or "red" in (part.lower() for part in relative.parts):
+                errors.append(f"{path}: keep the test machine's bus-32 variants out of the package")
         if path.parent.as_posix() + "/" == profile_dir and path.suffix in (".yaml", ".yml"):
             if path.stem in files:
                 errors.append(f"{path}: duplicate shipped profile name {path.stem}")
             files[path.stem] = path.as_posix()
-    labels = support_labels(read_text(prefix + "SUPPORT.md"))
+    labels = support_labels(read_shipped_doc("SUPPORT.md"))
     for kind, actual in (("shipped profiles", files), ("SUPPORT.md labels", labels)):
         for name in sorted(set(actual) - profiles.keys()):
             errors.append(f"{name}: in {kind}, missing from {SCOPE}")
@@ -165,7 +174,7 @@ def run(ctx):
                 errors.append(f"{files[name]}: repository gating disagrees with {SCOPE}")
 
     index = table_rows(read_text(model_dir + "/index.md"))
-    terms = sections(read_text(prefix + "TERMS-OF-USE.md"))
+    terms = sections(read_shipped_doc("TERMS-OF-USE.md"))
     terms_table = table_rows(terms.get("The models and their licences", ""))
     for model_id, model in models.items():
         if model_id not in used:

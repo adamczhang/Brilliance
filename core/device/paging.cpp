@@ -40,6 +40,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -167,7 +168,7 @@ Page* find_page(const char* lo, char** base_out = nullptr, int64_t* off_out = nu
 }
 /* Containers named by dev_page_file, opened for reading on first use. */
 std::vector<std::string>                  g_files;
-std::vector<std::unique_ptr<DirectFile>>  g_dio;
+std::vector<std::shared_ptr<DirectFile>>  g_dio;
 
 const DeviceBackend* be() { return active_backend(); }
 
@@ -294,21 +295,17 @@ void release_all(const std::vector<Gone>& g) {
     }
 }
 
-#if defined(_WIN32)
-/* Brilliance: the container's handle. A DirectFile's fd() is not a CRT descriptor on Windows. */
-const os::File* container_file(int fid);
-#else
-int container_fd(int fid);
-#endif
+std::shared_ptr<DirectFile> container_file(int fid);
 
 /* One aligned read covering every piece (all of one container, within kScratch), copied out. */
 int fill_expected_part(const std::vector<Piece>& g, uint8_t* out, uint8_t* scr) {
     constexpr int64_t A = DirectFile::alignment();
+    const auto df = container_file(g.front().fid);
+    if (!df) return RAD_E_IO;
 #if defined(_WIN32)
-    const os::File* f = container_file(g.front().fid);
-    if (!f) return RAD_E_IO;
+    const os::File& f = df->file();
 #else
-    const int fd = container_fd(g.front().fid);
+    const int fd = df->fd();
     if (fd < 0) return RAD_E_IO;
 #endif
     const int64_t lo = g.front().f0 / A * A;
@@ -318,7 +315,7 @@ int fill_expected_part(const std::vector<Piece>& g, uint8_t* out, uint8_t* scr) 
     int64_t got = 0;
     while (got < want) {
 #if defined(_WIN32)
-        const int64_t r = f->read_at(scr + got, want - got, lo + got);   /* short only at the end */
+        const int64_t r = f.read_at(scr + got, want - got, lo + got);   /* short only at the end */
         if (r < 0) return RAD_E_IO;
 #else
         const ssize_t r = ::pread(fd, scr + got, (size_t)(want - got), (off_t)(lo + got));
@@ -389,37 +386,30 @@ void scratch_give(void* p, int64_t n) {
 #endif
 }
 
-#if defined(_WIN32)
-const os::File* container_file(int fid) {
+std::shared_ptr<DirectFile> container_file(int fid) {
     std::lock_guard<std::mutex> lk(g_mu);
     if (fid < 0 || (size_t)fid >= g_files.size()) return nullptr;
     if (g_dio.size() < g_files.size()) g_dio.resize(g_files.size());
     auto& f = g_dio[(size_t)fid];
-    if (!f) {
-        f = std::make_unique<DirectFile>();
-        if (f->open(g_files[(size_t)fid].c_str(), RAD_DIO_READ | RAD_DIO_ALLOW_BUFFERED) < 0) {
-            f.reset();
-            return nullptr;
-        }
-    }
-    return &f->file();
-}
+    if (f) {
+#if defined(_WIN32)
+        const auto current = os::File::open(g_files[(size_t)fid], os::File::Read);
+        if (!current.valid() || !f->file().same_file(current)) f.reset();
 #else
-int container_fd(int fid) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (fid < 0 || (size_t)fid >= g_files.size()) return -1;
-    if (g_dio.size() < g_files.size()) g_dio.resize(g_files.size());
-    auto& f = g_dio[(size_t)fid];
-    if (!f) {
-        f = std::make_unique<DirectFile>();
-        if (f->open(g_files[(size_t)fid].c_str(), RAD_DIO_READ | RAD_DIO_ALLOW_BUFFERED) < 0) {
+        struct stat fst{}, pst{};
+        if (::fstat(f->fd(), &fst) != 0 || ::stat(g_files[(size_t)fid].c_str(), &pst) != 0 ||
+            fst.st_dev != pst.st_dev || fst.st_ino != pst.st_ino)
             f.reset();
-            return -1;
-        }
-    }
-    return f->fd();
-}
 #endif
+    }
+    if (!f) {
+        auto nf = std::make_shared<DirectFile>();
+        if (nf->open(g_files[(size_t)fid].c_str(), RAD_DIO_READ | RAD_DIO_ALLOW_BUFFERED) < 0)
+            return nullptr;
+        f = std::move(nf);
+    }
+    return f;
+}
 
 /* Fills out[0, n) with what the pieces say the chunk holds: their container bytes, zero elsewhere.
  * Nearby pieces share one aligned read through `scr` (kScratch bytes). */
@@ -671,8 +661,13 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
                 Job& j = *disk[k];
                 const int64_t n = j.p.pg->len(j.p.i);
                 if (j.patch) {
+                    std::string path;
+                    {
+                        std::lock_guard<std::mutex> lk(g_mu);
+                        path = j.p.pg->file;
+                    }
                     for (const auto& [o, m] : j.runs)
-                        if (file_io(j.p.pg->file, true, (char*)j.buf + o, j.p.pg->off(j.p.i) + o, m) < 0)
+                        if (file_io(path, true, (char*)j.buf + o, j.p.pg->off(j.p.i) + o, m) < 0)
                             err.store(RAD_E_IO);
                     continue;
                 }
@@ -685,11 +680,13 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
                         continue;
                     }
                 }
-                if (j.p.pg->file.empty()) {
+                std::string path;
+                {
                     std::lock_guard<std::mutex> lk(g_mu);
                     if (j.p.pg->file.empty()) j.p.pg->file = new_file(req.dir);
+                    path = j.p.pg->file;
                 }
-                if (file_io(j.p.pg->file, true, j.buf, j.p.pg->off(j.p.i), n) < 0)
+                if (file_io(path, true, j.buf, j.p.pg->off(j.p.i), n) < 0)
                     err.store(RAD_E_IO);
             }
             scratch_give(want, kChunk);
@@ -703,6 +700,7 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
             return undo(err.load());
         }
         bool swapped = false;
+        int fail_rc = RAD_OK;
         for (Job& j : batch) {
             char* addr = j.p.base + j.p.pg->off(j.p.i);
             const int64_t n = j.p.pg->len(j.p.i);
@@ -711,31 +709,57 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
                 /* The host copy moves to the chunk's address; the device memory, now at the
                  * shadow, is let go. */
                 char* sh = j.p.pg->shadow + j.p.pg->off(j.p.i);
-                if (const int rc = d->vmem_swap(addr, sh, n); rc < 0) return rc;
-                if (const int rc = d->vmem_decommit(sh, n); rc < 0) return rc;
+                if (const int rc = d->vmem_swap(addr, sh, n); rc < 0) { fail_rc = rc; break; }
                 swapped = true;
-            } else if (const int rc = d->vmem_decommit(addr, n); rc < 0) {
-                return rc;
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    Chunk& c = j.p.pg->ch[j.p.i];
+                    c.out = true;
+                    c.hloc = kAtBase;
+                    c.clear_dirty();
+                }
+                j.committed = false;
+                if (const int rc = d->vmem_decommit(sh, n); rc < 0) { fail_rc = rc; break; }
+                continue;
             }
+            if (const int rc = d->vmem_decommit(addr, n); rc < 0) { fail_rc = rc; break; }
             std::lock_guard<std::mutex> lk(g_mu);
             Chunk& c = j.p.pg->ch[j.p.i];
             c.out = true;
-            if (j.host) {
-                c.hloc = kAtBase;
+            if (j.patch) {
                 c.clear_dirty();
-            } else if (j.patch) {
-                c.clear_dirty();
-                if (j.staged) stage_give(j.buf);
+                if (j.staged) { stage_give(j.buf); j.staged = false; }
             } else if (j.backed) {
                 c.backed = true;
                 res.disk -= n;
                 res.file += n;
                 stage_give(j.buf);
+                j.staged = false;
             } else {
                 c.on_disk = true;
                 if (!j.pieces.empty()) c.nofile = true;   /* checked and differs: not the container's */
                 stage_give(j.buf);
+                j.staged = false;
             }
+            j.buf = nullptr;
+            j.staged = false;
+        }
+        if (fail_rc < 0) {
+            for (Job& j : batch) {
+                if (j.committed) {
+                    rad_dev_set(j.p.pg->device);
+                    host_release((char*)j.buf, j.p.pg->len(j.p.i));
+                    j.committed = false;
+                }
+                if (j.staged && j.buf) {
+                    stage_give(j.buf);
+                    j.buf = nullptr;
+                    j.staged = false;
+                }
+            }
+            batch.clear();
+            if (swapped) (void)dev_settle_maps();
+            return fail_rc;
         }
         batch.clear();
         if (swapped)
@@ -1262,14 +1286,21 @@ int64_t dev_page_promote(int owner, int64_t max_bytes, const std::function<int(c
         if (!s) return RAD_E_DEVICE;
         return rad_memcpy_async(p.pg->shadow + p.pg->off(p.i), p.base + p.pg->off(p.i), p.pg->len(p.i), s);
     };
-    for (const Pick& p : picks)
+    bool any_copy = false;
+    for (const Pick& p : picks) {
         if ((rc = copy(p)) < 0) break;
-    if (rc >= 0) rc = st.sync_all();
+        any_copy = true;
+    }
+    if (any_copy) {
+        if (st.sync_all() < 0)
+            fatal("parking: promote copy streams did not drain; refusing to unmap destinations");
+    }
     if (rc < 0) { unmap_rest(0); return rc; }
     int64_t moved = 0;
     size_t swapped = 0;
     const int qrc = quiet([&]() -> int {
         bool again = false;
+        int cr = RAD_OK;
         for (const Pick& p : picks) {
             bool stale;
             {
@@ -1277,12 +1308,15 @@ int64_t dev_page_promote(int owner, int64_t max_bytes, const std::function<int(c
                 stale = p.pg->ch[p.i].gen != p.gen;
             }
             if (stale) {
-                if (const int r = copy(p); r < 0) return r;
+                if (const int r = copy(p); r < 0) { cr = r; break; }
                 again = true;
             }
         }
-        if (again)
-            if (const int r = st.sync_all(); r < 0) return r;
+        if (again) {
+            if (st.sync_all() < 0)
+                fatal("parking: promote recopy streams did not drain; refusing to unmap destinations");
+        }
+        if (cr < 0) return cr;
         for (; swapped < picks.size(); ++swapped) {
             const Pick& p = picks[swapped];
             rad_dev_set(p.pg->device);
@@ -1482,6 +1516,11 @@ int64_t dev_page_trim_scratch() {
             std::free(p);
 #endif
         }
+    std::vector<std::shared_ptr<DirectFile>> dio;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        dio.swap(g_dio);
+    }
     return freed;
 }
 

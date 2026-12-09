@@ -14,6 +14,7 @@
 #include "util/json.h"
 
 #include "build/rad_build.h"
+#include "build/declare_meta.h"
 #include "build/startup.h"
 #include "mem/kv.h"
 #include "rad_internal.h"
@@ -2918,6 +2919,8 @@ TEST(weight_alias_shares_whole_bf16_and_validates_constraints) {
     col.shape[1] = 2048;
     CHECK_EQ(bad.weight_alias(bw, "bad_col", &col, 0), 0u);
     CHECK_EQ(bad.weight_alias(bw, "bad_oob", &ad, 3000), 0u);
+    /* A row offset whose sum with the row count wraps int64 is still outside the base. */
+    CHECK_EQ(bad.weight_alias(bw, "bad_wrap", &ad, INT64_MAX - 512), 0u);
     RadWeightDecl parts = wd;
     parts.shard = RAD_SHARD_ROW;
     parts.n_row_parts = 2;
@@ -2929,6 +2932,174 @@ TEST(weight_alias_shares_whole_bf16_and_validates_constraints) {
     REQUIRE(ok_al != 0);
     ad.shape[0] = 512;
     CHECK_EQ(bad.weight_alias(ok_al, "bad_chain", &ad, 0), 0u);
+
+    /* Fresh builder: signed overflow in row_off + shape[0] must be refused cleanly on its own. */
+    {
+        Builder ov(reg, make_meta(), make_ctx());
+        const rad_weight ow = ov.decl_weight("ow", &wd);
+        REQUIRE(ow != 0);
+        CHECK_EQ(ov.weight_alias(ow, "bad_overflow", &ad, INT64_MAX), 0u);
+        CHECK_EQ(ov.status(), (int)RAD_E_SHAPE);
+        CHECK(!ov.errors().empty());
+        CHECK(has(ov.errors().back(), "outside base"));
+    }
+
+    /* Fresh builder: aliasing a row-reordered identity base must be refused in finish_layouts(). */
+    {
+        Builder ro(reg, make_meta(), make_ctx());
+        RadWeightDecl small = wd;
+        small.shape[0] = 4;
+        small.shape[1] = 16;
+        const rad_weight rw = ro.decl_weight("rw", &small);
+        REQUIRE(rw != 0);
+        const int32_t perm[4] = { 3, 2, 1, 0 };
+        REQUIRE_OK(ro.weight_row_order(rw, perm, 4));
+        RadWeightDecl asmall = small;
+        asmall.shard = RAD_SHARD_ROW;
+        asmall.shape[0] = 2;
+        REQUIRE(ro.weight_alias(rw, "rw.alias", &asmall, 0) != 0);
+        CHECK_EQ(ro.finish(), (int)RAD_E_SHAPE);
+        CHECK(!ro.errors().empty());
+        CHECK(has(ro.errors().back(), "non-contiguous base"));
+    }
+}
+
+TEST(rad_kv_group_row_elems_handles_null) {
+    CHECK_EQ(rad_kv_group_row_elems(nullptr), 0LL);
 }
 
 RAD_TEST_MAIN()
+
+/* Brilliance (draft-042b): a block drafter inside a verify window wider than its head
+ * (the metadata key RAD_META_DRAFT_HEAD_SPEC, --draft-hybrid-max) declares the head's depth; any
+ * other depth than the window or the head's is refused, and a serial head still declares the window.
+ * The key travels in a declare-time copy of the model metadata; RadBuildCtx is unchanged. */
+TEST(a_block_drafter_declares_the_heads_depth_inside_a_wider_window) {
+    Registry reg;
+    const RadBufDecl bd = buf_2d(RAD_I32, 256, 15);
+    RadBuildCtx c = make_ctx();
+    c.max_spec = 15;
+    const RadModelMeta base = make_meta();
+    DeclareMeta dm;
+    const RadModelMeta& m7 = declare_meta_with(base, RAD_META_DRAFT_HEAD_SPEC, "7", &dm);
+    {
+        Builder b(reg, m7, c);
+        RadDrafterDecl d = block_drafter("df", 7, rad_decl_buffer(&b, "prop", &bd));
+        CHECK_OK(rad_declare_drafter(&b, &d));
+        CHECK_EQ(b.program().drafter.depth, 7);
+        CHECK_EQ(b.program().drafter.block, (int64_t)8);
+    }
+    {
+        Builder b(reg, m7, c);
+        RadDrafterDecl d = block_drafter("df", 15, rad_decl_buffer(&b, "prop", &bd));
+        CHECK_OK(rad_declare_drafter(&b, &d));        /* the window itself stays allowed */
+    }
+    {
+        Builder b(reg, m7, c);
+        RadDrafterDecl d = block_drafter("df", 9, rad_decl_buffer(&b, "prop", &bd));
+        CHECK_EQ(rad_declare_drafter(&b, &d), RAD_E_INVAL);
+    }
+    {
+        Builder b(reg, m7, c);
+        RadDrafterDecl d = serial_drafter("mtp", 7);
+        CHECK_EQ(rad_declare_drafter(&b, &d), RAD_E_INVAL);   /* a serial head: the window */
+    }
+    {
+        Builder b(reg, base, c);                              /* the key unset: as before */
+        RadDrafterDecl d = block_drafter("df", 7, rad_decl_buffer(&b, "prop", &bd));
+        CHECK_EQ(rad_declare_drafter(&b, &d), RAD_E_INVAL);
+    }
+    {
+        DeclareMeta bad;                                      /* out of range: max_spec */
+        Builder b(reg, declare_meta_with(base, RAD_META_DRAFT_HEAD_SPEC, "16", &bad), c);
+        RadDrafterDecl d = block_drafter("df", 15, rad_decl_buffer(&b, "prop", &bd));
+        CHECK_OK(rad_declare_drafter(&b, &d));
+    }
+}
+
+/* rad_head_spec: the key bounded to (0, max_spec]; unset, empty, malformed or out of range gives
+ * max_spec, and only a present bad value raises *bad (the one warning line plugins print). */
+TEST(rad_head_spec_is_bounded_to_the_window) {
+    RadBuildCtx c = make_ctx();
+    c.max_spec = 15;
+    const RadModelMeta base = make_meta();
+    int bad = -1;
+    CHECK_EQ(rad_head_spec(&base, &c, &bad), 15);
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(rad_head_spec(nullptr, &c, &bad), 15);
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(rad_head_spec(&base, nullptr, &bad), 0);
+    struct Row { const char* v; int want; int bad; };
+    const Row rows[] = { { "1", 1, 0 }, { "7", 7, 0 }, { "15", 15, 0 }, { "0", 15, 1 },
+                         { "16", 15, 1 }, { "-7", 15, 1 }, { "", 15, 1 }, { "7x", 15, 1 },
+                         { "seven", 15, 1 }, { "99999999999999999999", 15, 1 } };
+    for (const Row& r : rows) {
+        DeclareMeta dm;
+        const RadModelMeta& m = declare_meta_with(base, RAD_META_DRAFT_HEAD_SPEC, r.v, &dm);
+        bad = -1;
+        CHECK_EQ(rad_head_spec(&m, &c, &bad), r.want);
+        CHECK_EQ(bad, r.bad);
+        CHECK_EQ(rad_head_spec(&m, &c, nullptr), r.want);
+    }
+}
+
+/* declare_meta_with copies: the source metadata (the engine's meta_) and every string it points to
+ * stay byte-identical, the key is appended once, and a same-named key in the source is replaced. */
+TEST(declare_meta_with_leaves_the_source_untouched) {
+    std::vector<const char*> k = { "general.name", RAD_META_DRAFT_HEAD_SPEC, "x.y" };
+    std::vector<const char*> v = { "m", "3", "z" };
+    RadModelMeta src = make_meta();
+    src.n_kv = 3; src.kv_key = k.data(); src.kv_val = v.data();
+    unsigned char before[sizeof(RadModelMeta)];
+    std::memcpy(before, &src, sizeof src);
+    const std::vector<const char*> k0 = k, v0 = v;
+    DeclareMeta dm;
+    const RadModelMeta& m = declare_meta_with(src, RAD_META_DRAFT_HEAD_SPEC, "7", &dm);
+    CHECK_EQ(std::memcmp(before, &src, sizeof src), 0);
+    CHECK(k == k0);
+    CHECK(v == v0);
+    CHECK_EQ(std::string(v[1]), std::string("3"));
+    CHECK_EQ(m.n_kv, 3);
+    CHECK_EQ(std::string(rad_meta_gets(&m, RAD_META_DRAFT_HEAD_SPEC, "")), std::string("7"));
+    CHECK_EQ(std::string(rad_meta_gets(&m, "general.name", "")), std::string("m"));
+    CHECK_EQ(std::string(rad_meta_gets(&m, "x.y", "")), std::string("z"));
+    CHECK_EQ(std::string(m.arch_id), std::string(src.arch_id));
+    CHECK_EQ(m.n_layers, src.n_layers);
+    CHECK_EQ(std::string(rad_meta_gets(&src, RAD_META_DRAFT_HEAD_SPEC, "")), std::string("3"));
+}
+
+/* The model's identity with and without --draft-hybrid-max's key (the manager, 12-07): every field a
+ * model id, startup report, graph dump or cache key reads (the struct's named fields; the core never
+ * interprets the free-form keys) is byte-identical in the declare-time copy, and a Program declared
+ * from it dumps the same graph JSON as one declared from the source. */
+TEST(the_draft_head_spec_key_leaves_the_model_identity_byte_identical) {
+    std::vector<const char*> k = { "general.name", "general.architecture" };
+    std::vector<const char*> v = { "test_model", "test_arch" };
+    RadModelMeta src = make_meta();
+    src.n_vocab = 151936; src.n_ctx_train = 262144; src.rms_eps = 1e-6f; src.rope_theta = 1e7f;
+    src.n_kv = 2; src.kv_key = k.data(); src.kv_val = v.data();
+    DeclareMeta dm;
+    const RadModelMeta& m = declare_meta_with(src, RAD_META_DRAFT_HEAD_SPEC, "7", &dm);
+    RadModelMeta a = src, b = m;
+    a.n_kv = b.n_kv = 0;
+    a.kv_key = b.kv_key = nullptr;
+    a.kv_val = b.kv_val = nullptr;
+    CHECK_EQ(std::memcmp(&a, &b, sizeof a), 0);
+    CHECK_EQ(m.n_kv, src.n_kv + 1);
+    for (int i = 0; i < src.n_kv; ++i) {
+        CHECK_EQ(std::string(m.kv_key[i]), std::string(src.kv_key[i]));
+        CHECK_EQ(std::string(m.kv_val[i]), std::string(src.kv_val[i]));
+    }
+
+    Registry reg;
+    RadBuildCtx c = make_ctx();
+    std::string ja, jb;
+    for (int which = 0; which < 2; ++which) {
+        Builder bl(reg, which ? m : src, c);
+        decl_w(bl, "blk.0.ffn_gate.weight");
+        decl_w(bl, "blk.1.ffn_gate.weight");
+        (which ? jb : ja) = dump_graph_json(bl.program());
+    }
+    CHECK(!ja.empty());
+    CHECK_EQ(ja, jb);
+}

@@ -35,7 +35,15 @@ struct MlaLatent {
      * (bf16, fp8_e4m3 under --kv-cache-dtype fp8, or i8); `kv_dtype` is stated only for a cache that
      * is not bf16, so a bf16 build declares the op it always did. */
     static rad_op attn_op(RadBuilder* b, const Geom& g, int64_t rows, int64_t heads,
-                          int64_t blocks, double scale) {
+                          int64_t blocks, double scale, bool stable = false) {
+        if (stable)
+            return RAD_OP(b, "mla_attn",
+                          RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("latent_dim", 512),
+                                     RAD_INT("heads", heads), RAD_INT("blocks", blocks),
+                                     RAD_INT("block_size", 4), RAD_F64("scale", scale),
+                                     RAD_STR("dtype", "bf16"), RAD_STR("kv_dtype", "i8"),
+                                     RAD_INT("stable", 1)),
+                          RAD_NOWEIGHTS);
         if (g.kv_dtype && std::strcmp(g.kv_dtype, "bf16"))
             return RAD_OP(b, "mla_attn",
                           RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("latent_dim", 512),
@@ -62,10 +70,10 @@ struct MlaLatent {
     int layer = 0;
     rad_kvgroup kv = 0;
     rad_weight projection = 0;
-    rad_op op_absorb = 0, op_attn = 0, op_expand = 0;
+    rad_op op_absorb = 0, op_attn = 0, op_attn_verify = 0, op_expand = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup group,
-                const Config& cfg, const Wire& wire, const char* source) {
+                const Config& cfg, const Wire& wire, const char* source, bool verify = false) {
         g = geom;
         c = cfg;
         w = wire;
@@ -96,6 +104,13 @@ struct MlaLatent {
                              1.0 / std::sqrt((double)c.head_dim)),
                      { w.q_latent, w.selected, w.length }, { w.attn_latent });
         if (!op_attn || rad_kv_block_size(b, group) != 4) return RAD_E_INVAL;
+        if (verify && g.max_spec > 0 && g.kv_dtype && !std::strcmp(g.kv_dtype, "i8")) {
+            op_attn_verify = rw(b,
+                                attn_op(b, g, g.max_tok, c.heads, c.blocks,
+                                        1.0 / std::sqrt((double)c.head_dim), true),
+                                { w.q_latent, w.selected, w.length }, { w.attn_latent });
+            if (!op_attn_verify) return RAD_E_INVAL;
+        }
         op_expand = rw(
             b,
             RAD_OP(b, "mla_project",
@@ -106,10 +121,11 @@ struct MlaLatent {
             { w.attn_latent }, { w.out });
         return op_absorb && op_attn && op_expand ? RAD_OK : RAD_E_INVAL;
     }
-    void step(RadCtx* ctx, int64_t rows) const {
+    void step(RadCtx* ctx, int64_t rows, bool verify = false) const {
         RAD_ISSUE_N(ctx, op_absorb, rows, brows(w.q, rows), RAD_W(projection),
                     brows(w.q_latent, rows));
-        RAD_ISSUE_N(ctx, op_attn, rows, brows(w.q_latent, rows), kv_cache(kv, layer),
+        const rad_op attn = verify && op_attn_verify ? op_attn_verify : op_attn;
+        RAD_ISSUE_N(ctx, attn, rows, brows(w.q_latent, rows), kv_cache(kv, layer),
                     brows(w.selected, rows), brows(w.length, rows), brows(w.attn_latent, rows));
         RAD_ISSUE_N(ctx, op_expand, rows, brows(w.attn_latent, rows), RAD_W(projection),
                     brows(w.out, rows));
@@ -260,11 +276,13 @@ struct GlmMla {
         if (!op_store) return RAD_E_INVAL;
         return defer_finish ? RAD_OK : declare_finish(b, nm, prefix, reduce);
     }
-    int declare_finish(RadBuilder* b, Names& nm, const char* prefix, bool reduce = true) {
+    int declare_finish(RadBuilder* b, Names& nm, const char* prefix, bool reduce = true,
+                       bool verify = false) {
         MlaLatent::Config cfg;
         cfg.heads = GlmTp::heads(g.world);
         RAD_ARCH_TRY(
-            core.declare(b, nm, g, layer, kv, cfg, w.core, nm.ckpt("%s.kv_b_proj.weight", prefix)));
+            core.declare(b, nm, g, layer, kv, cfg, w.core, nm.ckpt("%s.kv_b_proj.weight", prefix),
+                         verify));
         RAD_ARCH_TRY(attn_quant.declare(b, g, w.attn, GlmTp::mla_width(g.world)));
         RAD_ARCH_TRY(output.declare(b, nm, g, nm.f("blk.%d.attn_output", layer), 4096,
                                     GlmTp::mla_width(g.world), RAD_SHARD_COL, grp_layer(layer),
@@ -413,10 +431,11 @@ struct GlmMla {
             kv_resolve_issue(ctx, op_resolve, L, brow_slice(w.core.selected, 0, T, core.c.blocks),
                              brow_slice(w.core.nsel, 0, T, 1), kv, layer, T);
         }
-        if (rows_take(T)) {
+        const bool verify = core.op_attn_verify && batch->n_spec > 0 && batch->draft_pass == 0;
+        if (!verify && rows_take(T)) {
             finish_rows(ctx, T);
         } else {
-            core.step(ctx, T);
+            core.step(ctx, T, verify);
             attn_quant.step(ctx, T);
             output.step(ctx, w.attn, w.out, T);
             if (op_ar) RAD_ISSUE_N(ctx, op_ar, T * 4096, brows(w.out, T), RAD_NONE);

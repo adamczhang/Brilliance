@@ -36,6 +36,7 @@
 #include <numeric>
 #include <set>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace rad;
@@ -2443,6 +2444,25 @@ TEST(a_parcels_entries_become_cache_entries_the_lookup_hits) {
 
     CHECK_EQ(f.pc.evict_lru(8), 5ll);
     CHECK_EQ(f.kv.free_blocks(G_FULL), free0);
+
+    /* Early-return error paths in import_entries() must release all caller-reserved blocks instead
+     * of leaking them (mismatched sizes, negative entry index, out-of-range entry index). */
+    {
+        std::vector<int32_t> bad;
+        REQUIRE_EQ(f.kv.reserve_blocks(g, 2, &bad), 2ll);
+        CHECK_EQ(f.pc.import_entries(prompt, {}, { 0 }, { { bad[0] }, { bad[1] } }), 0ll);
+        CHECK_EQ(f.kv.free_blocks(G_FULL), free0);
+
+        bad.clear();
+        REQUIRE_EQ(f.kv.reserve_blocks(g, 1, &bad), 1ll);
+        CHECK_EQ(f.pc.import_entries(prompt, {}, { -1 }, { { bad[0] } }), 0ll);
+        CHECK_EQ(f.kv.free_blocks(G_FULL), free0);
+
+        bad.clear();
+        REQUIRE_EQ(f.kv.reserve_blocks(g, 1, &bad), 1ll);
+        CHECK_EQ(f.pc.import_entries(prompt, {}, { 100 }, { { bad[0] } }), 0ll);
+        CHECK_EQ(f.kv.free_blocks(G_FULL), free0);
+    }
 }
 
 /* What the decode end asks its cache before a handoff: how far a prompt's chain runs and how many
@@ -5979,6 +5999,8 @@ struct TransferCase {
     /* The key cache at 8-token blocks: an entry is one attention block and two key blocks, and
      * the slot, the staging entry and the jobs all go by the entry's blocks. */
     bool mixed = false;
+    /* Issue restore with compute == nullptr and poll restore_state() instead of ordering compute. */
+    bool async_restore = false;
 };
 static void run_transfer(const TransferCase& tc) {
     const int world = tc.world;
@@ -6117,15 +6139,26 @@ static void run_transfer(const TransferCase& tc) {
     std::vector<char> ok(up.size(), 1);
     for (int r = 0; r < world; ++r) {
         std::vector<char> mine;
-        CHECK_OK(x[(size_t)r]->issue_restore(up, compute[(size_t)r], &mine));
+        RadStream wait_s = tc.async_restore ? nullptr : compute[(size_t)r];
+        CHECK_OK(x[(size_t)r]->issue_restore(up, wait_s, &mine));
         for (size_t i = 0; i < ok.size(); ++i) ok[i] = ok[i] && i < mine.size() && mine[i];
     }
     for (char c : ok) CHECK(c);
+    if (tc.async_restore) {
+        for (int r = 0; r < world; ++r) {
+            int st = 0;
+            for (int spin = 0; spin < 20000 && (st = x[(size_t)r]->restore_state()) == 0; ++spin)
+                usleep(100);
+            CHECK_EQ(st, 1);
+            CHECK_EQ(x[(size_t)r]->restore_state(), 1);
+        }
+    }
     x[0]->report_pass(up, ok, 0);
     for (const TierJob& j : up) CHECK_OK(f.pc.rebind(j.key, j.blocks));
     /* The reading step waits on the device, not the host: drain the compute stream as a reader
-     * would. */
-    for (int r = 0; r < world; ++r) CHECK_OK(rad_stream_sync(compute[(size_t)r]));
+     * would. For async_restore, compute was never touched. */
+    if (!tc.async_restore)
+        for (int r = 0; r < world; ++r) CHECK_OK(rad_stream_sync(compute[(size_t)r]));
 
     REQUIRE_EQ(f.pc.lookup(prompt, {}, &hit).n_attn_tokens, 320);
     const std::vector<std::vector<int32_t>> now = hit;
@@ -6151,6 +6184,16 @@ TEST(a_conversation_restored_from_host_is_byte_identical_in_new_blocks) {
 TEST(each_rank_restores_its_own_window_of_a_shared_slot) {
     run_transfer({ 2, /*fragment=*/false });
     run_transfer({ 2, /*fragment=*/true });
+}
+TEST(async_host_tier_restore_without_compute_wait_is_byte_identical) {
+    for (int world : { 1, 2 })
+        for (bool fragment : { false, true }) {
+            TransferCase tc;
+            tc.world = world;
+            tc.fragment = fragment;
+            tc.async_restore = true;
+            run_transfer(tc);
+        }
 }
 /* An entry over groups at different block sizes moves as its blocks: one attention block and two
  * key-cache blocks a slot, each through its own staging window, and every byte comes back. With a
@@ -9053,6 +9096,119 @@ TEST(a_saved_prefix_cache_loads_back_into_a_fresh_one) {
     CHECK_EQ(z.f.pc.load(path, "id-1", z.f.ck.mem_arena(), &st), RAD_E_NOTFOUND);
 }
 
+TEST(prefix_file_off_lock_save_pins_slots_and_load_hardening) {
+    const std::string path = "/tmp/rad_pcs_hardening_" + std::to_string(::getpid());
+    TierFixture x;
+    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    const auto a = tok_run(36000, 320);
+    publish_hybrid(x, 1, a, { 320 });
+    x.f.kv.free_sequence(1);
+    CHECK_EQ(copy_now(x.t).size(), 20u);
+    for (int32_t s = 0; s < x.t.arena().capacity(); ++s)
+        std::memset(x.t.arena().at(s), 0x5a, (size_t)x.t.arena().slot_bytes());
+    for (int32_t s = 0; s < x.f.ck.capacity(); ++s)
+        std::memset(x.f.ck.at(s), 0x7c, (size_t)x.f.ck.slot_bytes());
+
+    /* Two-phase save: prepare_save pins slots so a concurrent reserve_checkpoint refuses in-place
+     * overwrite of pinned snapshots and clear() defers recycling until finish_save(), keeping the
+     * bytes written by write_save() intact. */
+    PrefixCache::SaveSnapshot snap;
+    CHECK_OK(x.f.pc.prepare_save("id-pin", x.f.ck.mem_arena(), &snap));
+    {
+        int32_t dup_slot = -1;
+        CHECK_EQ(x.f.pc.reserve_checkpoint(2, 320, snap.cks[0].prefix, &dup_slot), RAD_E_FULL);
+    }
+    x.f.pc.clear();
+    /* Slots remain pinned (in use in bitmap) until finish_save() releases them, while logical
+     * in_use() reports false for deferred-free slots. */
+    CHECK_EQ(x.t.arena().used_slots(), 20ll);
+    CHECK_EQ(x.f.ck.used_slots(), 1ll);
+    CHECK(!x.f.ck.in_use(snap.cks[0].ck_slot));
+
+    PrefixCache::FileStats st;
+    CHECK_OK(PrefixCache::write_save(path, snap, &st));
+    CHECK_EQ(st.entries, 20ll);
+    CHECK_EQ(st.snapshots, 1ll);
+    x.f.pc.finish_save(&snap, x.f.ck.mem_arena());
+    /* Deferred frees completed cleanly on unpin. */
+    CHECK_EQ(x.t.arena().used_slots(), 0ll);
+    CHECK_EQ(x.f.ck.used_slots(), 0ll);
+
+    TierFixture y;
+    CHECK_OK(y.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+#if !defined(_WIN32)
+    /* A group-writable file is rejected WITHOUT being unlinked. */
+    CHECK_EQ(::chmod(path.c_str(), 0660), 0);
+    CHECK_EQ(y.f.pc.load(path, "id-pin", y.f.ck.mem_arena(), &st), RAD_E_FORMAT);
+    CHECK_EQ(::access(path.c_str(), F_OK), 0);
+
+    /* Restore mode 0600; verify loading with no host tier also leaves the file intact. */
+    CHECK_EQ(::chmod(path.c_str(), 0600), 0);
+#endif
+    /* Brilliance: on Windows chmod cannot make the file writable by others (the loader reads the
+     * DACL, rad::os::owner_only_file), so the group-writable case above is Linux's; the no-host-tier
+     * refusal below checks the same order there: validated before it is unlinked. */
+    {
+        Fixture no_host;
+        CHECK_OK(no_host.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+        CHECK_EQ(no_host.pc.load(path, "id-pin", no_host.ck.mem_arena(), &st), RAD_E_FORMAT);
+        CHECK_EQ(::access(path.c_str(), F_OK), 0);
+    }
+
+    /* Normal load succeeds and recovers the exact pinned bytes written off-lock. */
+    CHECK_OK(y.f.pc.load(path, "id-pin", y.f.ck.mem_arena(), &st));
+    CHECK_EQ(st.entries, 20ll);
+    CHECK_EQ(st.snapshots, 1ll);
+    for (int32_t s = 0; s < 20; ++s)
+        CHECK(all_bytes(y.t.arena().at(s), y.t.arena().slot_bytes(), 0x5a));
+    CHECK(all_bytes(y.f.ck.at(0), y.f.ck.slot_bytes(), 0x7c));
+
+    /* Malformed file with n_ck > 0 and ck_store == nullptr returns RAD_E_FORMAT without crashing,
+     * and a forged n_chain = (1ULL << 32) on a small file returns RAD_E_FORMAT without OOM. */
+    {
+        TierFixture z;
+        CHECK_OK(z.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+        const int64_t slot_b = z.t.arena().slot_bytes();
+        const int64_t blk = z.f.pc.block_size();
+        const std::string id_no_ck = "id-bad; slot " + std::to_string(slot_b) +
+                                     ", snapshot 0, block " + std::to_string(blk);
+        const auto write_raw = [&](const std::string& p, const std::string& id,
+                                   uint64_t n_ent, uint64_t n_ck, uint64_t n_rows,
+                                   bool add_huge_chain) {
+            std::remove(p.c_str());
+            FILE* f = std::fopen(p.c_str(), "wb");
+            REQUIRE(f != nullptr);
+            CHECK_EQ(::chmod(p.c_str(), 0600), 0);
+            const uint32_t len = (uint32_t)id.size();
+            std::fwrite(&len, sizeof len, 1, f);
+            std::fwrite(id.data(), 1, id.size(), f);
+            std::fwrite(&n_ent, sizeof n_ent, 1, f);
+            std::fwrite(&n_ck, sizeof n_ck, 1, f);
+            std::fwrite(&n_rows, sizeof n_rows, 1, f);
+            if (add_huge_chain) {
+                uint64_t sid = 1, first = 0, last = 0, n_chain = 1ull << 32;
+                int64_t n_tok = 16;
+                uint32_t label_len = 0;
+                std::fwrite(&sid, sizeof sid, 1, f);
+                std::fwrite(&n_tok, sizeof n_tok, 1, f);
+                std::fwrite(&first, sizeof first, 1, f);
+                std::fwrite(&last, sizeof last, 1, f);
+                std::fwrite(&label_len, sizeof label_len, 1, f);
+                std::fwrite(&n_chain, sizeof n_chain, 1, f);
+            }
+            uint64_t sum = 0;
+            std::fwrite(&sum, sizeof sum, 1, f);
+            std::fclose(f);
+        };
+        /* n_ck > 0 with ck_store == nullptr */
+        write_raw(path, id_no_ck, 0, 1, 0, false);
+        CHECK_EQ(z.f.pc.load(path, "id-bad", nullptr, &st), RAD_E_FORMAT);
+        /* n_chain = 2^32 in a tiny file (would allocate 64 GiB if unchecked) */
+        write_raw(path, id_no_ck, 0, 0, 1, true);
+        CHECK_EQ(z.f.pc.load(path, "id-bad", nullptr, &st), RAD_E_FORMAT);
+    }
+}
+
 TEST(sweep_dead_gives_up_a_conversation_its_lost_end_left_unusable) {
     TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/8);
     x.f.pc.set_policy(std::make_unique<KeepAll>());
@@ -9088,6 +9244,79 @@ TEST(sweep_dead_keeps_what_a_lower_snapshot_resumes_from) {
     CHECK_EQ(rows[0].n_tokens, 160);
     CHECK_EQ(x.f.pc.sweep_dead(), 0);
     CHECK_EQ(x.f.pc.size(), 10ll);
+}
+
+/* A tip snapshot the store's own LRU takes is a loss in its own right. Every block above the
+ * deepest snapshot a session still holds can be resumed by nothing, yet they stayed resident and
+ * indexed and a lookup went on advertising them: the cache promised a hit the next turn paid a
+ * prefill for. No block was lost by an eviction, so nothing armed a sweep — retiring a session's
+ * deepest snapshot arms one now, and the next begin_step runs it. */
+TEST(sweep_dead_takes_the_tail_a_retired_tip_snapshot_left) {
+    TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/1);
+    x.f.pc.set_policy(std::make_unique<KeepAll>());
+    const auto a = tok_run(32200, 320);
+    publish_hybrid(x, 1, a, { 320 });                  /* 20 blocks, one snapshot: its tip */
+    x.f.kv.free_sequence(1);
+    CHECK_EQ(x.f.pc.size(), 20ll);
+
+    /* Another session's checkpoint finds the single slot full and takes the least recently used
+     * snapshot of the store, which is this session's only one — its tip. */
+    const std::vector<BlockHash> hb = chain_of(tok_run(32300, 64));
+    BlockHash other = hb[3];
+    other.lo ^= 0x5eedull;
+    x.f.pc.begin_step();
+    int32_t s2 = -1;
+    CHECK_OK(x.f.pc.reserve_checkpoint(2, 64, other, &s2));
+    CHECK_EQ(x.f.pc.stats().ckpt_lru, 1ll);
+
+    /* No block went with it: the whole chain is still resident, still advertising its blocks, and
+     * no snapshot is left to resume from. */
+    CHECK_EQ(x.f.pc.size(), 20ll);
+    CHECK(x.f.pc.lookup(a, {}).n_attn_tokens > 0);
+    CHECK_EQ(x.f.pc.lookup(a, {}).checkpoint_slot, -1);
+
+    /* The step after it gives up what no snapshot reaches: all of it. */
+    x.f.pc.begin_step();
+    CHECK_EQ(x.f.pc.size(), 0ll);
+    CHECK_EQ(x.f.pc.stats().dead, 20ll);
+    CHECK_EQ(x.f.pc.lookup(a, {}).n_attn_tokens, 0);
+    CHECK_EQ(x.f.kv.pool_bytes_used(G_FULL), 0ll);
+}
+
+/* The same loss on the other family of snapshots. On a model whose windowed attention groups are
+ * not prefix-cached, a hit resumes only from a window snapshot; a tip snapshot the store's LRU
+ * takes leaves just as dead a tail, and the sweep has to hear about it the same way. */
+TEST(sweep_dead_takes_the_tail_a_retired_window_snapshot_left) {
+    TierFixture x;
+    x.f.cfg.checkpoint_slots = 1;
+    auto groups = hybrid_groups(/*with_linear=*/false);
+    groups.push_back(paged_group("swa", RAD_KV_WINDOW, 2, 16, { 2 }, 64));
+    CHECK_OK(x.f.build_groups(groups));
+    CHECK(x.f.kv.has_window_snapshot());
+    CHECK_OK(x.t.configure(tier_config(1 << 20, 1024)));
+    x.f.pc.set_tiers(&x.t);
+    x.f.pc.set_policy(std::make_unique<KeepAll>());
+
+    const auto a = tok_run(32400, 320);
+    publish_hybrid(x, 1, a, { 320 });                  /* 20 blocks, one snapshot: its tip */
+    x.f.kv.free_sequence(1);
+    CHECK_EQ(x.f.pc.size(), 20ll);
+
+    const std::vector<BlockHash> hb = chain_of(tok_run(32500, 64));
+    BlockHash other = hb[3];
+    other.lo ^= 0x5eedull;
+    x.f.pc.begin_step();
+    int32_t s2 = -1;
+    CHECK_OK(x.f.pc.reserve_checkpoint(2, 64, other, &s2));
+    CHECK_EQ(x.f.pc.stats().ckpt_lru, 1ll);
+
+    /* No window snapshot left means no hit at all, whatever the blocks: the step gives them up. */
+    CHECK_EQ(x.f.pc.size(), 20ll);
+    x.f.pc.begin_step();
+    CHECK_EQ(x.f.pc.size(), 0ll);
+    CHECK_EQ(x.f.pc.stats().dead, 20ll);
+    CHECK_EQ(x.f.pc.lookup(a, {}).n_attn_tokens, 0);
+    CHECK_EQ(x.f.kv.pool_bytes_used(G_FULL), 0ll);
 }
 
 /* A sound row (its end held, a snapshot right there) is left as it is: nothing past its snapshot. */
@@ -10028,6 +10257,185 @@ TEST(a_restore_plan_follows_the_requests_slot_salt) {
     CHECK(b.restore_plan(via(6, 0x3333), 0).empty());
 }
 
+/* Async restore race: if an off-device entry is forgotten/expired and republished in VRAM by
+ * another sequence while its async promote is in flight, PrefixCache::rebind() returns
+ * RAD_E_STATE without overwriting or leaking the live reborn entry's blocks. */
+TEST(prefix_cache_rebind_rejects_reborn_resident_entry_without_leaking_blocks) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    const auto prompt = tok_run(9100, 48);   /* 2 full blocks (32 tokens) + tail */
+    publish(x.f, 1, prompt, 32);
+    x.f.kv.free_sequence(1);
+    copy_now(x.t);
+    CHECK_EQ(x.f.pc.drop_clean(), 2);
+
+    const std::vector<BlockHash> ch = chain_of(prompt);
+    REQUIRE(ch.size() >= 2);
+    TierJob j;
+    REQUIRE(x.t.plan_promote(ch[0], &j));
+    std::vector<int32_t> reserved;
+    REQUIRE_EQ(x.f.kv.reserve_blocks(G_FULL, 1, &reserved), 1);
+    j.blocks = reserved;
+    j.started = true;
+
+    /* While promotion is pending, key is cleared/forgotten and republished under fresh blocks. */
+    x.f.pc.clear();
+    publish(x.f, 2, prompt, 32);
+    x.f.kv.free_sequence(2);
+    std::vector<std::vector<int32_t>> reborn_blocks;
+    CHECK_EQ(x.f.pc.lookup(prompt, {}, &reborn_blocks).n_attn_tokens, 32);
+    REQUIRE_EQ((int)reborn_blocks[0].size(), 2);
+    const int32_t reborn_blk0 = reborn_blocks[0][0];
+    const int64_t free_before = x.f.kv.free_blocks(G_FULL);
+
+    /* Promotion finishes: IdleTiers transitions record to reborn Device blocks; rebind() sees
+     * e.in_lru == true and refuses to overwrite reborn_blk0. */
+    x.t.report(j, true, 100);
+    CHECK_EQ(x.f.pc.rebind(j.key, j.blocks), RAD_E_STATE);
+
+    /* Caller releases redundant reservation without forgetting the reborn tier record. */
+    x.f.kv.release_block(G_FULL, j.blocks[0]);
+    CHECK_EQ(x.f.kv.free_blocks(G_FULL), free_before + 1);
+
+    std::vector<std::vector<int32_t>> after_blocks;
+    CHECK_EQ(x.f.pc.lookup(prompt, {}, &after_blocks).n_attn_tokens, 32);
+    CHECK_EQ(after_blocks[0][0], reborn_blk0);
+    CHECK(!x.t.doomed(ch[0]));
+
+    /* Clearing the cache now returns every block with zero leaks. */
+    x.f.pc.clear();
+    CHECK_EQ(x.f.kv.pool_bytes_used(G_FULL), 0ll);
+}
+
+/* PrefixCache::has_off_device_prefix() returns true for both idle host-tier entries AND entries
+ * whose promotion is currently in flight (!in_lru && !resident_off_device), preventing a second
+ * request sharing that prefix from bypassing the pending restore and cold-prefilling. */
+TEST(prefix_cache_has_off_device_prefix_detects_in_flight_promotion) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    const auto prompt = tok_run(9200, 48);
+    publish(x.f, 1, prompt, 32);
+    x.f.kv.free_sequence(1);
+    CHECK(!x.f.pc.has_off_device_prefix(prompt, {}));
+    copy_now(x.t);
+    CHECK_EQ(x.f.pc.drop_clean(), 2);
+    CHECK(x.f.pc.has_off_device_prefix(prompt, {}));
+
+    const std::vector<BlockHash> ch = chain_of(prompt);
+    TierJob j0, j1;
+    REQUIRE(x.t.plan_promote(ch[0], &j0));
+    REQUIRE(x.t.plan_promote(ch[1], &j1));
+    /* Both keys are now pending: restorable_from() is empty, yet has_off_device_prefix() stays true. */
+    CHECK(x.f.pc.restorable_from(prompt, {}).empty());
+    CHECK(x.f.pc.has_off_device_prefix(prompt, {}));
+}
+
+/* sweep_dead() must never erase or forget an off-device entry currently mid-promotion. */
+TEST(sweep_dead_skips_in_flight_promotion_entries) {
+    TierFixture x;
+    CHECK_OK(x.build(/*with_linear=*/true));
+    const auto prompt = tok_run(9400, 64);   /* 3 blocks (48 tokens) + tail */
+    publish(x.f, 1, prompt, 48);
+    x.f.kv.free_sequence(1);
+    copy_now(x.t);
+    CHECK_EQ(x.f.pc.drop_clean(), 3);
+
+    const auto ch = chain_of(prompt);
+    /* Put block 1 mid-promotion: sweep_dead must stop there and keep block 1 & block 0. */
+    TierJob j1;
+    REQUIRE(x.t.plan_promote(ch[1], &j1));
+    /* Drop block 2 off-device so tip is missing (reach = 2, resume = 0). */
+    x.f.pc.drop_offdevice(ch[2]);
+    CHECK_EQ(x.f.pc.sweep_dead(), 0);
+    CHECK(x.f.pc.has_off_device_prefix(prompt, {}));
+    CHECK(!x.t.doomed(ch[1]));
+}
+
+/* PrefixCache::hold() on an uncached prompt must not leave an empty non-partial entry that blocks
+ * subsequent hold_keys(); and repeated hold_keys() calls must union keys without releasing
+ * previously pinned keys (preventing drop_clean ping-pong across multi-step restores). */
+TEST(prefix_cache_hold_empty_and_hold_keys_union_prevent_drop_clean_ping_pong) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    const auto prompt = tok_run(9500, 64);   /* 3 full blocks (48 tokens) + tail */
+    const auto cold   = tok_run(9900, 64);   /* not in cache */
+    publish(x.f, 1, prompt, 48);
+    x.f.kv.free_sequence(1);
+    copy_now(x.t);
+    const auto ch = chain_of(prompt);
+    REQUIRE(ch.size() >= 3);
+
+    /* (1) Empty hold() on an uncached prompt must not shadow a later hold_keys() for req 10. */
+    x.f.pc.hold(10, cold, {});
+    x.f.pc.hold_keys(10, { ch[0] });
+    CHECK_EQ(x.f.pc.drop_clean(), 2);   /* ch[1] & ch[2] drop, ch[0] stays pinned */
+    CHECK_EQ(x.f.pc.lookup(prompt, {}).n_attn_tokens, 16);
+    x.f.pc.release(10);
+
+    /* (2) Repeated partial hold_keys() calls union keys instead of releasing earlier ones. */
+    publish(x.f, 2, prompt, 48);
+    x.f.kv.free_sequence(2);
+    copy_now(x.t);
+    x.f.pc.hold_keys(11, { ch[0] });
+    x.f.pc.hold_keys(11, { ch[1] });
+    CHECK_EQ(x.f.pc.drop_clean(), 1);   /* only ch[2] drops; both ch[0] and ch[1] stay pinned */
+    CHECK_EQ(x.f.pc.lookup(prompt, {}).n_attn_tokens, 32);
+    x.f.pc.release(11);
+    CHECK_EQ(x.f.pc.drop_clean(), 2);   /* releasing req 11 unpins both ch[0] and ch[1] */
+
+    /* (3) Pre-existing full-chain hold() over a shorter prefix [ch[0]] must still union newly
+     * restored deeper blocks via hold_keys(req, {ch[1], ch[2]}) so drop_clean() keeps all three
+     * pinned without ping-ponging. */
+    {
+        TierFixture x2;
+        CHECK_OK(x2.build());
+        const auto p3 = tok_run(9600, 64); /* 3 blocks */
+        const auto c3 = chain_of(p3);
+        REQUIRE(c3.size() >= 3);
+        publish(x2.f, 1, p3, 16);          /* only c3[0] in cache initially */
+        x2.f.kv.free_sequence(1);
+        x2.f.pc.hold(12, p3, {});          /* full-chain hold currently pins only {c3[0]} */
+
+        publish(x2.f, 2, p3, 48);          /* c3[1], c3[2] enter cache later */
+        x2.f.kv.free_sequence(2);
+        copy_now(x2.t);
+        x2.f.pc.hold_keys(12, { c3[1], c3[2] });
+        CHECK_EQ(x2.f.pc.drop_clean(), 0); /* all 3 blocks stay pinned! */
+        CHECK_EQ(x2.f.pc.lookup(p3, {}).n_attn_tokens, 48);
+        x2.f.pc.release(12);
+        CHECK_EQ(x2.f.pc.drop_clean(), 3);
+    }
+
+    /* (4) release_session() must preserve off-device held entries and mid-promotion entries (and
+     * their checkpoints) under kept_live rather than dooming an active async restore. */
+    {
+        TierFixture x3;
+        CHECK_OK(x3.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+        const auto p4 = tok_run(9700, 64); /* 3 blocks: 16, 32, 48 */
+        const auto c4 = chain_of(p4);
+        REQUIRE(c4.size() >= 3);
+        publish(x3.f, 1, p4, 48);
+        ckpt_at(x3.f, 1, c4, 32);
+        x3.f.kv.free_sequence(1);
+        copy_now(x3.t);
+        CHECK_EQ(x3.f.pc.drop_clean(), 3);
+
+        /* Hold c4[0] off-device (req 20) and put c4[1] mid-promotion; c4[2] is unheld idle. */
+        x3.f.pc.hold_keys(20, { c4[0] });
+        TierJob j1;
+        REQUIRE(x3.t.plan_promote(c4[1], &j1));
+
+        SessionRelease sr{};
+        CHECK_OK(x3.f.pc.release_session("", 1, 0, &sr));
+        CHECK_EQ(sr.entries, 1ll);      /* only unheld idle c4[2] dropped */
+        CHECK_EQ(sr.kept_live, 2ll);    /* held c4[0] and mid-promotion c4[1] kept */
+        CHECK_EQ(sr.snapshots, 0ll);    /* checkpoint at c4[1] (pos 32) preserved */
+        CHECK(!x3.t.doomed(c4[0]));
+        CHECK(!x3.t.doomed(c4[1]));
+        x3.f.pc.release(20);
+    }
+}
+
 RAD_TEST_MAIN()
 
 /* A streamed-only op exists only when the architecture's capability table says it can stream AND
@@ -10765,6 +11173,186 @@ TEST(p2p_snapshot_ring_and_sliced_save_restore) {
     rad_stream_destroy(st);
 }
 
+TEST(p2p_parcel_sliced_snapshot_narrowed_checkpoint_dtype) {
+    /* Verify narrowed --checkpoint-dtype (RAD_BF16 and RAD_F16) across heterogeneous TP=1 -> TP=2
+     * snapshot slicing: checkpoint_save_to_p2p_sliced must narrow live f32 state to ck_dtype using
+     * live source offsets, match CPU checkpoint_save_to_raw + slice_parcel_snapshot byte-for-byte,
+     * and never overflow into adjacent P2P slab slots. */
+    for (const char* ck_name : { "bf16", "f16" }) {
+        const uint32_t ck_dt = std::strcmp(ck_name, "bf16") == 0 ? (uint32_t)RAD_BF16 : (uint32_t)RAD_F16;
+        RadStream st = nullptr;
+        REQUIRE_OK(rad_stream_create(&st, 0));
+
+        std::vector<KVGroupInfo> groups;
+        groups.push_back(null_group());
+        {
+            KVGroupInfo k;
+            k.name = "lin";
+            k.decl.kind = RAD_KV_LINEAR;
+            k.decl.dtype = RAD_F32;
+            k.decl.n_head_kv = 4;
+            k.decl.state_dim[0] = 4;
+            k.decl.state_dim[1] = 4;
+            k.layers = { 0, 1 };
+            groups.push_back(k);
+        }
+        {
+            KVGroupInfo k;
+            k.name = "conv";
+            k.decl.kind = RAD_KV_CONV;
+            k.decl.dtype = RAD_F32;
+            k.decl.n_head_kv = 16;   /* [Q=4, K=4, V=8] */
+            k.decl.head_dim = 1;
+            k.decl.conv_width = 4;   /* conv_slots = 3 */
+            k.layers = { 0, 1 };
+            groups.push_back(k);
+        }
+        const int32_t id_lin = 1, id_conv = 2;
+        Config cfg = small_config();
+        cfg.max_seqs = 2;
+        cfg.max_ctx = 64;
+        cfg.n_spec = 0;
+        cfg.checkpoint_dtype = ck_name;
+        Pools pools;
+        REQUIRE_OK(configure_pools(pools, cfg));
+        KVManager pre_kv;
+        REQUIRE_OK(pre_kv.configure(groups, cfg, pools.kv()));
+        REQUIRE_OK(pre_kv.add_sequence(1));
+        REQUIRE_OK(pre_kv.ensure(1, 16));
+
+        std::vector<int32_t> slots(pre_kv.plans().size(), -1);
+        slots[(size_t)id_lin]  = pre_kv.state_slot(1, id_lin);
+        slots[(size_t)id_conv] = pre_kv.state_slot(1, id_conv);
+        REQUIRE(slots[(size_t)id_lin] >= 0 && slots[(size_t)id_conv] >= 0);
+
+        const KVGroupPlan* pl_lin  = pre_kv.plan(id_lin);
+        const KVGroupPlan* pl_conv = pre_kv.plan(id_conv);
+        const int64_t live_lin_lb  = pl_lin->layer_bytes_per_state();      /* 256 */
+        const int64_t live_conv_lb = pl_conv->layer_bytes_per_state();     /* 192 */
+        const int64_t ck_lin_lb    = pl_lin->ck_layer_bytes_per_state();   /* 128 */
+        const int64_t ck_conv_lb   = pl_conv->ck_layer_bytes_per_state();  /* 96  */
+        CHECK_EQ(live_lin_lb, 256ll);
+        CHECK_EQ(live_conv_lb, 192ll);
+        CHECK_EQ(ck_lin_lb, 128ll);
+        CHECK_EQ(ck_conv_lb, 96ll);
+
+        std::vector<float> lin_src((size_t)(2 * live_lin_lb / 4));
+        for (size_t i = 0; i < lin_src.size(); ++i)
+            lin_src[i] = (float)((int)(i % 37) - 18) * 0.25f;
+        std::vector<float> conv_src((size_t)(2 * live_conv_lb / 4));
+        for (size_t i = 0; i < conv_src.size(); ++i)
+            conv_src[i] = (float)((int)(i % 29) - 14) * 0.5f;
+        for (int l = 0; l < 2; ++l) {
+            REQUIRE_OK(rad_memcpy_async(pre_kv.state_ptr(id_lin, l, slots[(size_t)id_lin]),
+                                        lin_src.data() + l * (live_lin_lb / 4), live_lin_lb, st));
+            REQUIRE_OK(rad_memcpy_async(pre_kv.state_ptr(id_conv, l, slots[(size_t)id_conv]),
+                                        conv_src.data() + l * (live_conv_lb / 4), live_conv_lb, st));
+        }
+        REQUIRE_OK(rad_stream_sync(st));
+
+        const int64_t ck_eb       = rad_dtype_bytes(ck_dt, 1); /* 2 */
+        const int64_t dec_lin_lb  = ck_lin_lb / 2;             /* 64 */
+        const int64_t dec_conv_lb = 8 * 5 * ck_eb;             /* 80 */
+        const int64_t pre_snap_b  = 2 * ck_lin_lb + 2 * ck_conv_lb;
+        const int64_t dec_rk_b    = 2 * dec_lin_lb + 2 * dec_conv_lb;
+        CHECK_EQ(pre_kv.checkpoint_bytes(), pre_snap_b);
+
+        ParcelLayout pre;
+        pre.tp = 1;
+        pre.slot_bytes = 512;
+        pre.block_tokens = 16;
+        pre.snap_bytes = pre_snap_b;
+        pre.rank_ck_off = { 0 };
+        pre.rank_ck_bytes = { pre_snap_b };
+        pre.sig = 0x11;
+        pre.base_sig = 0x22;
+        pre.container_sig = 0x33;
+        {
+            ParcelLayout::SnapGroup sg;
+            sg.kind = RAD_KV_LINEAR;
+            sg.ck_dtype = ck_dt;
+            sg.n_layers = 2;
+            sg.total_layer_bytes = ck_lin_lb;
+            sg.rank_off = { 0 };
+            sg.rank_layer_bytes = { ck_lin_lb };
+            pre.snap_groups.push_back(sg);
+
+            ParcelLayout::SnapGroup cg;
+            cg.kind = RAD_KV_CONV;
+            cg.ck_dtype = ck_dt;
+            cg.n_layers = 2;
+            cg.conv_width = 4;
+            cg.conv_slots = 3;
+            cg.elem_bytes = ck_eb;
+            cg.total_layer_bytes = ck_conv_lb;
+            cg.rank_off = { 2 * ck_lin_lb };
+            cg.rank_layer_bytes = { ck_conv_lb };
+            pre.snap_groups.push_back(cg);
+        }
+
+        ParcelLayout dec = pre;
+        dec.tp = 2;
+        dec.snap_bytes = 2 * dec_rk_b;
+        dec.rank_ck_off = { 0, dec_rk_b };
+        dec.rank_ck_bytes = { dec_rk_b, dec_rk_b };
+        dec.snap_groups[0].rank_off = { 0, 0 };
+        dec.snap_groups[0].rank_layer_bytes = { dec_lin_lb, dec_lin_lb };
+        dec.snap_groups[1].conv_slots = 5;
+        dec.snap_groups[1].total_layer_bytes = 2 * dec_conv_lb;
+        dec.snap_groups[1].conv_parts = { 2, 2, 4 };
+        dec.snap_groups[1].rank_off = { 2 * dec_lin_lb, 2 * dec_lin_lb };
+        dec.snap_groups[1].rank_layer_bytes = { dec_conv_lb, dec_conv_lb };
+        REQUIRE(pre.can_slice_to(dec));
+        /* Mismatched ck_dtype (bf16 vs f16) must be refused even when byte widths match,
+         * both for heterogeneous slicing (can_slice_to) and same-TP exact matching (geom_matches /
+         * compatible_with). */
+        {
+            ParcelLayout bad_dt = dec;
+            bad_dt.snap_groups[0].ck_dtype = (ck_dt == RAD_BF16) ? (uint32_t)RAD_F16 : (uint32_t)RAD_BF16;
+            CHECK(!pre.can_slice_to(bad_dt));
+            CHECK(!dec.geom_matches(bad_dt));
+            CHECK(!dec.compatible_with(bad_dt));
+        }
+
+        /* CPU reference: checkpoint_save_to_raw narrows f32 -> ck_dt into pinned host memory,
+         * then slice_parcel_snapshot slices TP=1 -> TP=2. */
+        void* pre_host_p = rad_dev_alloc(pre_snap_b, RAD_MEM_HOST_PINNED);
+        REQUIRE(pre_host_p != nullptr);
+        std::memset(pre_host_p, 0xCC, (size_t)pre_snap_b);
+        REQUIRE_OK(pre_kv.checkpoint_save_to_raw(slots.data(), (int)slots.size(), pre_host_p, st));
+        REQUIRE_OK(rad_stream_sync(st));
+        std::vector<uint8_t> dec_ref((size_t)dec.snap_bytes, 0xEE);
+        slice_parcel_snapshot(dec_ref.data(), dec, pre_host_p, pre);
+        rad_dev_free(pre_host_p, RAD_MEM_HOST_PINNED);
+
+        /* P2P slab with 2 slots: fill s1 with canary 0x5A to catch any OOB overflow from s0. */
+        auto p2p = std::make_shared<P2PParcelArena>();
+        REQUIRE_OK(p2p->open({ 0, 0 }, { 256, 256 }, 1024));
+        REQUIRE_OK(p2p->open_snaps({ dec_rk_b, dec_rk_b }, 2, { st, st }));
+        const int32_t s0 = p2p->alloc_snap();
+        const int32_t s1 = p2p->alloc_snap();
+        std::vector<uint8_t> canary((size_t)dec_rk_b, 0x5A);
+        for (int r = 0; r < 2; ++r)
+            REQUIRE_OK(rad_memcpy_async(p2p->snap_at(r, s1), canary.data(), dec_rk_b, st));
+        REQUIRE_OK(rad_stream_sync(st));
+
+        REQUIRE_OK(pre_kv.checkpoint_save_to_p2p_sliced(slots.data(), (int)slots.size(), /*pre_rank=*/0,
+                                                       pre, dec, *p2p, s0, st));
+        REQUIRE_OK(rad_stream_sync(st));
+        for (int r = 0; r < 2; ++r) {
+            std::vector<uint8_t> got((size_t)dec_rk_b, 0xAA);
+            std::vector<uint8_t> got_s1((size_t)dec_rk_b, 0x00);
+            REQUIRE_OK(rad_memcpy_async(got.data(), p2p->snap_at(r, s0), dec_rk_b, st));
+            REQUIRE_OK(rad_memcpy_async(got_s1.data(), p2p->snap_at(r, s1), dec_rk_b, st));
+            REQUIRE_OK(rad_stream_sync(st));
+            CHECK_EQ(std::memcmp(got.data(), dec_ref.data() + dec.rank_ck_off[(size_t)r],
+                                 (size_t)dec_rk_b), 0);
+            CHECK_EQ(std::memcmp(got_s1.data(), canary.data(), (size_t)dec_rk_b), 0);
+        }
+        rad_stream_destroy(st);
+    }
+}
+
 TEST(parcel_general_m_to_n_heterogeneous_tp_slicing) {
     /* Verify arbitrary M -> N heterogeneous TP slicing:
      *   - TP=2 -> TP=3 (uneven 4-head split [2, 2] -> [2, 1, 1] with explicit rank_layer_off)
@@ -10931,4 +11519,112 @@ TEST(prefix_cache_drop_vram_preserves_host_tiered_entries_and_checkpoints) {
         CHECK_EQ(f.pc.size(), 0ll);
         CHECK_EQ(f.ck.used_slots(), 0);
     }
+}
+
+/* Read-only prefix probes (PCBinding::probe and null-blocks PCBinding::lookup used by
+ * Scheduler::score_waiting / recompute_room and disagg handoff routing) must return the same
+ * CacheHit as lookup() without pinning checkpoints in handed_ or mutating lookup/checkpoint stats. */
+TEST(prefix_cache_probe_does_not_pin_handed_checkpoints_or_mutate_stats) {
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/1);
+    const auto a = tok_run(6161, 16 * 9);
+    publish(f, 1, a, 16 * 8);
+    const std::vector<BlockHash> hs = chain_of(a);
+    const int32_t s1 = ckpt_at(f, 1, hs, 64);
+    REQUIRE(s1 >= 0);
+
+    PCBinding<PrefixCache> b(&f.pc);
+    const Request req = turn(2, a, {});
+
+    f.pc.begin_step();
+    const PrefixCache::Stats before = f.pc.stats();
+    int64_t off = -1;
+    const CacheHit hp = b.probe(req, &off);
+    CHECK_EQ(off, 0ll);
+    CHECK_EQ(hp.n_attn_tokens, 128);
+    CHECK_EQ(hp.n_linear_tokens, 64);
+    CHECK_EQ(hp.checkpoint_slot, s1);
+
+    /* Read-only null-out lookup (recompute_room gate) must also leave stats and handed_ untouched. */
+    const CacheHit hl = b.lookup(req, nullptr, nullptr);
+    CHECK_EQ(hl.n_attn_tokens, 128);
+    CHECK_EQ(hl.n_linear_tokens, 64);
+    CHECK_EQ(hl.checkpoint_slot, s1);
+
+    const PrefixCache::Stats after = f.pc.stats();
+    CHECK_EQ(after.lookups, before.lookups);
+    CHECK_EQ(after.block_hits, before.block_hits);
+    CHECK_EQ(after.block_misses, before.block_misses);
+    CHECK_EQ(after.ckpt_hits, before.ckpt_hits);
+    CHECK_EQ(after.ckpt_misses, before.ckpt_misses);
+
+    /* Because neither probe handed out s1, a checkpoint reservation in the same step must still
+     * be able to evict s1 rather than failing with RAD_E_FULL. */
+    int32_t s2 = -1;
+    CHECK_OK(f.pc.reserve_checkpoint(3, 64, hs[7], &s2));
+    CHECK(s2 >= 0);
+}
+
+/* A conversation larger than 3/4 of the KV pool that recomputes its head keeps pre-existing head
+ * entries in PrefixCache::insert() on old unshared block ids. The post-publish reserve trim must
+ * spare the just-published chain so those head entries are not evicted (which would drop block 0
+ * and make every subsequent turn miss completely), while still trimming unrelated idle entries. */
+TEST(trim_sparing_keeps_recomputed_head_entries_of_long_published_chain) {
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/8);
+    const int64_t total = f.kv.total_blocks(G_FULL);
+    const int64_t n = (total * 4 / 5) & ~(int64_t)3;     /* > 3/4 of pool, on 64-tok ckpt interval */
+    REQUIRE(n > total * 3 / 4 && n + 8 <= total);
+
+    const auto other = tok_run(70000, 16 * 5);           /* 4 full blocks + tail, unrelated idle */
+    const auto a = tok_run(80000, (int)(n * 16 + 16));
+    auto b = a;
+    for (size_t i = 32; i < b.size(); ++i) b[i] += 100000; /* shares 2-block head, diverges at 32 */
+
+    /* Turn 1: publish `a` and free its sequence. */
+    publish(f, 1, a, n * 16);
+    const int32_t ck_a = ckpt_at(f, 1, chain_of(a), n * 16);
+    REQUIRE(ck_a >= 0);
+    f.kv.free_sequence(1);
+    CHECK_EQ(f.pc.size(), n);
+
+    /* Turn 2 (`b`) hits only the 2-block head (no checkpoint <= 32), touching blocks 0..1 to the
+     * back of LRU, then evicts Turn 1's tail to make room to recompute from token 0. */
+    f.pc.begin_step();
+    const CacheHit h0 = f.pc.lookup(b, {});
+    CHECK_EQ(h0.n_attn_tokens, 32);
+    CHECK_EQ(h0.n_linear_tokens, 0);
+    CHECK_EQ(f.pc.evict_lru(n - 2), n - 2);
+    CHECK_EQ(f.pc.size(), 2ll);
+
+    /* Add an unrelated idle conversation that SHOULD be trimmed to restore the reserve. */
+    publish(f, 99, other, 64);
+    f.kv.free_sequence(99);
+    CHECK_EQ(f.pc.size(), 6ll);
+
+    /* Turn 2 computes all `n` blocks on fresh KV blocks, commits its checkpoint, and publishes
+     * while still holding its sequence (blocks 0..1 stay on Turn 1's unshared KV block ids). */
+    PCBinding<PrefixCache> bind(&f.pc);
+    const Request req2 = turn(2, b, {});
+    f.add_ensure(2, (int64_t)b.size());
+    int32_t ck_b = -1;
+    CHECK_OK(bind.reserve_checkpoint(req2, n * 16, &ck_b));
+    REQUIRE(ck_b >= 0);
+    bind.commit_checkpoint(req2, n * 16);
+    std::vector<std::vector<int32_t>> bt2;
+    for (int32_t g : f.pc.cached_groups()) bt2.push_back(f.kv.block_table(2, g));
+    CHECK_OK(bind.insert(req2, bt2, n * 16));
+    CHECK_EQ(f.pc.size(), n + 4);
+
+    /* Post-publish reserve trim: short_by > 4, so trim_sparing evicts only `other`'s 4 blocks and
+     * spares Turn 2's 2 unshared head blocks. */
+    const int64_t short_by = total / 4 - (total - f.kv.held_blocks(G_FULL));
+    REQUIRE(short_by > 4);
+    CHECK_EQ(bind.trim_sparing(req2, n * 16, short_by), 4ll);
+    CHECK_EQ(f.pc.size(), n);
+
+    f.kv.free_sequence(2);
+    f.pc.begin_step();
+    const CacheHit h1 = f.pc.lookup(b, {});
+    CHECK_EQ(h1.n_attn_tokens, (int32_t)(n * 16));
+    CHECK_EQ(h1.n_linear_tokens, (int32_t)(n * 16));
+    CHECK_EQ(h1.checkpoint_slot, ck_b);
 }

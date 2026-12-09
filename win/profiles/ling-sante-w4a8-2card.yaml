@@ -1,0 +1,43 @@
+# Brilliance profile: Ling 3.0 Flash Sante W4A8 on two Radeon AI PRO R9700s.
+# The stock bailing_hybrid architecture serves the W4A8 routed experts.
+# The 16 GiB pinned host pool holds the experts that exceed VRAM.
+# 65,536 tokens of context, 1 concurrent request, BF16 KV and fixed native MTP depth 3.
+# Exact BF16 tensor-parallel exchanges use the Windows host transport.
+# Peak VRAM was 29.53 GiB per card. Available host RAM fell by 20.05 GiB.
+#
+# Windows speed card, R9700 at -20% power, -50 mV and 2518 MHz VRAM:
+# 120.0 tok/s for one request, 120.0 tok/s total at 1;
+# cold prefill 5,002 tok/s at 2K and 4,108 at 8K.
+#
+# keptn/ling-3.0-flash-sante-w4a8, 64.10 GiB (68,827,367,744 bytes), SHA-256 050f60d05863e6d03811e16f9dcf808f2b9f55dcf26c9603285a524a387950e8.
+# MIT (inclusionAI), /terms/licenses/ling-sante-mit.
+# brilliance-fetch: keptn/ling-3.0-flash-sante-w4a8 6bd26bf59df74389c47b48657397e662d76006e9 ling-3.0-flash-sante-w4a8.rad
+#
+#   .\serve.ps1 ling-sante-w4a8-2card -Fetch -Bus <bus-pair>
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,libavx
+memory:
+  gpu-headroom-mib: 1536
+scheduler:
+  load-timeout: 1200s
+models:
+  ling-3.0-flash-sante:
+    model: D:/models/hf/keptn/ling-3.0-flash-sante-w4a8/ling-3.0-flash-sante-w4a8.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 16384
+    max-model-len: 65536
+    max-num-seqs: 1
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 3
+    draft-window: fixed
+    mm-max-patches: 0
+    temp: 1.0
+    top-p: 0.95
+    chat-template-kwargs: {"enable_thinking":false}
+    deterministic: true

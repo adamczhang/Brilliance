@@ -120,14 +120,16 @@ extern "C" int r4d_rad_dfly_sel(const RadArgs* a, RadStream s) {
     if (sel->rank != 2 || bt->rank != 2 || out->rank != 2) return R4D_NO(RAD_E_SHAPE);
     const long long M = out->shape[0], R = sel->shape[0], pitch = bt->shape[1];
     const long long n_seq = r4d_numel(cu) - 1;
-    if (M <= 0 || n_seq <= 0 || M > INT32_MAX || R > INT32_MAX || n_seq > INT32_MAX ||
-        pitch > INT32_MAX)
+    if (M <= 0 || R < 1 || n_seq <= 0 || pitch < 1 || M > INT32_MAX || R > INT32_MAX ||
+        n_seq > INT32_MAX || pitch > INT32_MAX)
         return R4D_NO(RAD_E_SHAPE);
     if (out->shape[1] < blocks || sel->shape[1] < blocks_in) return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(pos) < M || r4d_numel(len) < M || r4d_numel(src) < n_seq ||
         bt->shape[0] < n_seq || r4d_numel(nsel) < R || (cnt && r4d_numel(cnt) < M))
         return R4D_NO(RAD_E_SHAPE);
-    if (sel->stride[1] != 1 || bt->stride[1] != 1 || out->stride[1] != 1 || !r4d_contig(nsel) ||
+    if (sel->stride[1] != 1 || bt->stride[1] != 1 || out->stride[1] != 1 ||
+        sel->stride[0] < sel->shape[1] || bt->stride[0] < bt->shape[1] ||
+        out->stride[0] < out->shape[1] || !r4d_contig(nsel) ||
         !r4d_contig(src) || !r4d_contig(pos) || !r4d_contig(cu) || !r4d_contig(len) ||
         (cnt && !r4d_contig(cnt)))
         return R4D_NO(RAD_E_STRIDE);

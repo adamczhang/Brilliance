@@ -21,7 +21,7 @@ include_directories(${CMAKE_SOURCE_DIR}/plugin/ktqi/ktqimport/include ${CMAKE_SO
 # depending on core/build/'s builder. With the archive linked, a new ABI call missing from the fake
 # would pull in rad_builder.cpp.o and collide on every rad_decl_* symbol; without it the error is a
 # single undefined reference.
-set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test nemotronh_test qwen25_vit_test hyv4flash_arch_test hyv4flash_calib_test)
+set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test nemotronh_test qwen25_vit_test hyv4flash_arch_test hyv4flash_calib_test)
 
 # fixture_test tests tools/kfixture.cpp and tools/opshapes.cpp (the seeded draw, the reduction and
 # the on-disk recording) directly, kbench_test tools/kbench_core.cpp (rad-kbench's rules), and
@@ -232,7 +232,7 @@ if(NOT RAD_HIP_FOUND)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/deepseek41_hip_test\\.cpp$")
 endif()
 # A card test takes a plugin's path and is registered below, on the card only.
-list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|l2clip|posemb|r3d_iqr|r3dh_iqr_head)_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|l2clip|posemb|r3d_iqr|r3dh_iqr_head)_device_test\\.cpp$")
 foreach(t ${RAD_TESTS})
   get_filename_component(n ${t} NAME_WE)
   if(n IN_LIST RAD_TESTS_NO_CORE)
@@ -623,6 +623,11 @@ if(TARGET libr4d)
   add_dependencies(plugin_test libr4d)
 endif()
 
+if(TARGET plugin_options_test)
+  add_dependencies(plugin_options_test radtest_opts radtest_opts_noopen radtest_opts_arch
+                   radtest_base radtest_badopt_1 radtest_badopt_2 radtest_badopt_3 radtest_badopt_4)
+endif()
+
 # spechub_wiring_test dlopens the built spechub plugin and checks how its rows are classified: the
 # device rows must be production kernels and the host oracle rows must stay reference. It needs the
 # library path and the same RAD_SPECHUB_WITH_DEVICE answer the plugin was built with.
@@ -637,11 +642,11 @@ if(TARGET spechub)
   target_link_libraries(spechub_wiring_test PRIVATE ${CMAKE_DL_LIBS})
   target_compile_definitions(spechub_wiring_test PRIVATE
     RAD_SPECHUB_LIB="${_brl_spechub_lib}")
-  if(RAD_HIP_FOUND)
-    get_target_property(_spechub_arch spechub HIP_ARCHITECTURES)
-    if(_spechub_arch)
-      target_compile_definitions(spechub_wiring_test PRIVATE RAD_SPECHUB_WITH_DEVICE=1)
-    endif()
+  # The plugin's own answer: every target inherits HIP_ARCHITECTURES, so a HIP build whose targets
+  # spechub has no device rows for (gfx908 alone) would otherwise expect rows it never built.
+  get_target_property(_spechub_defs spechub COMPILE_DEFINITIONS)
+  if(_spechub_defs AND "RAD_SPECHUB_WITH_DEVICE=1" IN_LIST _spechub_defs)
+    target_compile_definitions(spechub_wiring_test PRIVATE RAD_SPECHUB_WITH_DEVICE=1)
   endif()
   add_dependencies(spechub_wiring_test spechub)
   # spechub_device_test runs the plugin's device verify rows against their host rows on a card
@@ -675,7 +680,7 @@ if(TARGET hyv4flash_calib_test)
   target_compile_definitions(hyv4flash_calib_test PRIVATE
     RAD_CALIB_ST2GRAM="${CMAKE_SOURCE_DIR}/tools/calib_st2gram.py")
 endif()
-foreach(t engine_e2e_test convert_test clef_decision_test laya_decision_test spark25_convert_test
+foreach(t engine_e2e_test convert_test clef_decision_test laya_decision_test readout_decision_test spark25_convert_test
           hyv4flash_convert_test)
   if(TARGET ${t})
     target_compile_definitions(${t} PRIVATE
@@ -697,6 +702,11 @@ foreach(t engine_e2e_test convert_test clef_decision_test laya_decision_test spa
       target_compile_definitions(${t} PRIVATE
         RAD_LAYA_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/data/golden/laya_tiny.json")
       add_dependencies(${t} radiance rad-convert libref libquant laya)
+    elseif(t STREQUAL "readout_decision_test")
+      # The tiny readout's golden (tests/mkreadoutgolden.py) and the plugin its container selects.
+      target_compile_definitions(${t} PRIVATE
+        RAD_READOUT_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/data/golden/readout_tiny.json")
+      add_dependencies(${t} radiance rad-convert libref libquant readout_bf16)
     else()
       add_dependencies(${t} ${RAD_E2E_DEPS})
     endif()
@@ -728,6 +738,9 @@ endif()
 if(TARGET laya_decision_test)
   set_tests_properties(laya_decision_test PROPERTIES LABELS "e2e" TIMEOUT 300)
 endif()
+if(TARGET readout_decision_test)
+  set_tests_properties(readout_decision_test PROPERTIES LABELS "e2e" TIMEOUT 300)
+endif()
 
 # abi_layout_test compares the ABI's struct layouts with a C translation unit's: abi_c_test.c
 # includes every abi/ header as strict C11, so a header only C++ accepts fails the build.
@@ -740,6 +753,11 @@ endif()
 # arch_test and nemotronh_test read libref's vocabulary from $RADIANCE_HOME/kernels to check that
 # each architecture declares on it, and glm5next_test the loaded libraries' op schemas, so libref is
 # built before them.
+# Brilliance (0.4.2): arch_test compiles qwen4exp_fp8.cpp itself, so it also takes the plugin's copy of
+# the pipeline prototype's control (arch/common/rad_pipe_link.h's OS half), as the plugin does.
+if(TARGET arch_test)
+  target_sources(arch_test PRIVATE ${CMAKE_SOURCE_DIR}/arch/qwen4exp_fp8/pipe_link_impl.cpp)
+endif()
 foreach(t arch_test breeze_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test)
   if(TARGET libref AND TARGET ${t})
     add_dependencies(${t} libref)
@@ -823,6 +841,26 @@ if(RAD_HIP_FOUND AND TARGET cdna_selftest)
     LABELS "fast;unit"
     TIMEOUT ${RAD_TEST_TIMEOUT}
     ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
+endif()
+
+# libcdna's runtime-LoRA rows on a gfx908 card (tests/cdna_lora_device_test.cpp): lora_cases.h's
+# matrix against double sums and libref's bytes, and lora_expand_mm against double sums. rad-kbench
+# never reaches these ops (no fixture records them). Skipped (77) without a gfx908 card.
+if(RAD_HIP_FOUND AND TARGET libcdna)
+  add_executable(cdna_lora_device_test ${CMAKE_CURRENT_SOURCE_DIR}/cdna_lora_device_test.cpp)
+  set_target_properties(cdna_lora_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_include_directories(cdna_lora_device_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(cdna_lora_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(cdna_lora_device_test libcdna libref)
+  add_test(NAME cdna_lora_device_test_card
+           COMMAND cdna_lora_device_test ${RAD_PLUGIN_OUT}/kernels/libcdna.so
+                   ${RAD_PLUGIN_OUT}/kernels/libref.so)
+  set_tests_properties(cdna_lora_device_test_card PROPERTIES
+    LABELS gpu
+    RUN_SERIAL TRUE
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
 endif()
 
 # ================================================================== the chained waits' scalar-cache flush

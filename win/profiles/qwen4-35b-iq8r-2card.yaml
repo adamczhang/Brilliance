@@ -16,6 +16,12 @@
 #                                 the 19.07 GiB n-gram table and the token embedding, halved).
 #   max-model-len 200000 x 8      eight requests; about 1 GiB of int8 KV a card per full-length request.
 #   num-speculative-tokens: 3     the MTP layer, three chained drafts.
+#   draft-hybrid: on              prompt copies beside the drafter (since 0.4.2, as in
+#                                 qwen4-35b-1card-df2): where a sequence's last 8+ tokens occurred
+#                                 earlier in its prompt or output, the step verifies what followed
+#                                 there instead of the drafter's proposal. The verify decides, so
+#                                 the output law is the same; edit-style prompts (a text copied back
+#                                 with a small change) gain the most.
 #   checkpoint-slots: 32          32 linear-state snapshots in pinned host memory (about 2 GiB,
 #                                 estimate), so repeated long prompts reuse their prefix; 0 (the
 #                                 README's) keeps none, so every prompt prefills in full. Not auto:
@@ -62,6 +68,7 @@ models:
     max-model-len: 200000
     kv-cache-dtype: i8
     num-speculative-tokens: 3
+    draft-hybrid: on
     checkpoint-slots: 32
     weight-prefetch: off
     ngram-placement: disk

@@ -1,0 +1,21 @@
+# GPT-OSS 120B IQ4R-V4 on four cards, with a 32K context and up to four requests.
+# OpenAI Harmony chat and tools. The model is text-only.
+# gpt-oss-120b-iq4r-v4.rad, 64.31 GiB, Apache-2.0.
+# SHA-256: 6575cac5a4e7f31818fa38a2c7e178c8cc04c99a479dda2421a374120e017182
+# brilliance-fetch: AustinM731/gpt-oss-120b-iq4r-v4 559163bf0056f2ee97a4ef066f98d7ddb2c44c45
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,libgeneric,libref
+models:
+  gpt-oss-120b:
+    model: AustinM731/gpt-oss-120b-iq4r-v4
+    model-revision: 559163bf0056f2ee97a4ef066f98d7ddb2c44c45
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: all_vram
+    max-model-len: 32768
+    max-num-seqs: 4
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: bf16

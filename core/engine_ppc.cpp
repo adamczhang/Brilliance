@@ -632,7 +632,8 @@ int Engine::follow() {
                 if (s < 0) RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
             }
         }
-        if (s >= 0 && b->draft_pass == 0 && h.kind != ppc::kCmdModel) tiering_dispatch(r, b->step);
+        if (s >= 0 && b->draft_pass == 0 && h.kind != ppc::kCmdModel)
+            tiering_dispatch(r, b->step, b->n_tok > b->n_seq);
         if (s < 0) { fail(s, h.step); break; }
     }
     /* Whatever this rank enqueued finishes before it leaves. */

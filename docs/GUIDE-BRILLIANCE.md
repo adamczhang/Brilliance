@@ -416,6 +416,86 @@ clients that send OpenAI's levels. Qwen3.8 has no `high`, so:
 | `ttft_ms` | the server's time to first token: from having the whole request body to the first generated token, covering parsing, chat template rendering, tokenising, the wait for admission and the prefill. The time the body took to arrive is not in it, so a client on a slow link can separate the server's share from the network's. Not a llama.cpp field |
 | `total_ms` | from the same moment to the last generated token: `ttft_ms + predicted_ms`. Not a llama.cpp field |
 
+### OpenAI and vLLM request fields (guide §5.2)
+
+From upstream pull request #865 (rkcth). The chat and completion endpoints take these fields beside
+the ones the guide lists. A request that sends none of them is served as before.
+
+| Field | What it does |
+|---|---|
+| `min_tokens` | the reply runs at least this many tokens: until then the model's end tokens and the request's `stop_token_ids` are masked out (never to an empty row: where a finished grammar admits only an end token, the end stays). Stop strings still apply. At most `max_tokens` |
+| `stop_token_ids` | token ids that end the reply like the model's own end token (`finish_reason: "stop"`), once `min_tokens` is met; at most 256 |
+| `structured_outputs` | vLLM's form, one of `json` (a schema), `json_object: true`, `regex`, `choice` (a list of strings) or `grammar` (GBNF) |
+| `guided_json`, `guided_regex`, `guided_choice`, `guided_grammar` | vLLM's older spellings of the same |
+| `response_format` | on `/v1/completions` too, as on chat |
+
+Only one constraint may be named in a request: `grammar`, `json_schema`, `response_format`, a
+`guided_*` field or `structured_outputs`; two give a 400 naming both. A regular expression is
+lowered to a grammar (strict Unicode, and an escape the lowering cannot read is refused rather than
+guessed); a choice list holds at most 4,096 strings and 1 MiB. On a chat model with a reasoning
+block or a message frame, the constraint applies to the answer, after the reasoning; on a plain
+format it is the whole reply.
+
+**Fields the server does not know** are ignored, as before, and now named in the response header
+`X-Radiance-Ignored-Fields` (also readable by a page on another origin when CORS is on).
+`server.strict-api: true` (`--strict-api`) refuses them with a 400 naming the field instead.
+
+### Reasoning bounds per effort (guide §4.9)
+
+From upstream pull request #922 (ominiverdi). `reasoning-effort-budgets` gives each effective effort
+(after `reasoning-effort-map`) a minimum and a maximum of reasoning tokens:
+
+```yaml
+models:
+  qwen:
+    reasoning-effort-budgets:
+      low: {min-tokens: 64, max-tokens: 1024}
+      high: {min-tokens: 512, max-tokens: 8192}
+```
+
+Before the minimum the sampler masks the reasoning block's close; at the maximum it closes the block,
+as `thinking-token-budget` does. A request overrides either bound with
+`"reasoning": {"min_tokens": 128, "max_tokens": 2048}`; `thinking_token_budget` and its spellings
+still set the maximum. Bounds need a reasoning block that ends in one token (`</think>`); a request
+that names one on another model gets a 400. `/server_info` lists the configured ranges under
+`reasoning_effort_budgets`.
+
+### Grammars that wait for the reasoning to end (`defer-think-grammar`)
+
+From upstream pull request #941 (rkcth). With `defer-think-grammar: on`, a constraint (a JSON schema,
+`tool_choice: "required"` or a named tool) stays dormant while the model reasons: no grammar mask is
+built for any token inside `<think>...</think>`, only the end tokens are masked, and the grammar
+takes over at the token after `</think>`. Upstream's tests check that every mask and every sampled
+token match the eager grammar's. It applies only where the generation prompt leaves the reply inside
+an open reasoning block whose close is known; anything else keeps the eager grammar, and a caller's
+own grammar (`grammar`, `guided_*`, `structured_outputs`) is never deferred. Brilliance also keeps the
+eager grammar for a required or named tool call on a format whose reasoning can end at the call's
+opener (Qwen's XML calls, Hermes, DeepSeek, Gemma 4). There Brilliance's eager grammar stops the
+reasoning at the opener, and the deferred form, written for upstream's grammar, does not mirror that.
+In practice the switch speeds up JSON-schema replies (`response_format`) on reasoning models.
+
+**Off by default in Brilliance** (upstream: on). It was checked on `qwen4-35b-1card-df2` (12-07):
+- **Without drafting** (`num-speculative-tokens: 0`), every greedy reply with it on matched the reply with it
+  off, token for token. Turn it on freely on such a profile.
+- **With drafting,** the grammar no longer holds the reasoning back, so the drafter also runs there. Greedy
+  replies can then differ where two tokens are nearly tied, as drafted replies already can (SUPPORT.md, known
+  issues 5 and 8). The checked tool calls came out the same. Turn it on only with that caveat stated.
+
+### Restoring from the host tier without stalling (`tier-restore`)
+
+From upstream pull request #863 (rkcth). With `prefix-cache-mib`, a finished conversation's KV moves to
+host memory and comes back when the conversation returns.
+- **`tier-restore: sync` (default):** the step that reads the returning conversation waits for its copy,
+  and the requests already decoding wait with it.
+- **`tier-restore: async`:** the returning request waits alone. Requests already in VRAM go on decoding,
+  and it is admitted on the first step after every card's copy has landed. Another request with the same
+  prefix waits behind it rather than prefilling past it, and a request cancelled mid-copy is cleaned up.
+  It is not used on a handoff prefill end (`handoff-pool-mib`, `handoff-p2p-mib`), whose export thread
+  shares the copy streams.
+
+Outputs are the same either way. Only the order in which waiting requests reach the card changes.
+It has not been measured on Windows yet.
+
 ### The dashboard: drafts by request (guide §6.1)
 
 **Drafts by request**: each row of the request table (`requests` on `/stats`) carries

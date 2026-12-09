@@ -91,7 +91,7 @@ dir_of() {
   echo "$1"
 }
 devlibs=""
-for d in libr4d libgeneric libr3d libhalo libcdna; do
+for d in libr4d libgeneric libr3d libhalo libcdna libv20; do
   [ -f "$S/$(dir_of $d)/CMakeLists.txt" ] && [ -f "$B/radiance_home/kernels/$d.$SO" ] && devlibs="$devlibs $d"
 done
 devdirs=""
@@ -111,9 +111,16 @@ for d in "$S"/arch/*/ "$S"/plugin/*/; do
   # not compared: the tree's home has no copy of it. A device library there is built with the
   # others below.
   case "$d" in
+    # The KTQ bundle also makes qwen4_ktq on host builds, where ktqi itself is absent.
+    "$S"/plugin/ktqi/)
+      in_tree_home ktqi || in_tree_home qwen4_ktq || continue ;;
     "$S"/plugin/*)
-      in_tree_home "$(basename "$d")" || continue
-      is_dev "$(basename "$d")" && continue ;;
+      name=$(basename "$d")
+      if ! in_tree_home "$name"; then
+        # The KTQ directory also builds the Qwen4 architecture on host-only configurations.
+        [ "$name" = ktqi ] && in_tree_home qwen4_ktq || continue
+      fi
+      is_dev "$name" && continue ;;
   esac
   small="$small $(basename "$(dirname "$d")")/$(basename "$d")"
 done
@@ -324,7 +331,10 @@ if [ -n "$HIPC" ]; then
     [ "$(find "$td" -name "*.hip.$OBJ" | wc -l)" = "$(find "$od" -name "*.hip.$OBJ" | wc -l)" ] ||
       fail "$lib compiles a different set of HIP sources out of tree"
     n=0
-    for o in $(find "$td" -name "*.hip.$OBJ" | sort); do
+    # One path a line, read whole: a checkout path with a space ("Brilliance 2") must not split.
+    # A here-document, not a pipe, so `n` counts in this shell.
+    while IFS= read -r o; do
+      [ -n "$o" ] || continue
       rel="${o#$td/}"
       f=$(basename "$o")
       [ -f "$od/$rel" ] || fail "$lib's $rel has no out-of-tree twin"
@@ -337,7 +347,9 @@ if [ -n "$HIPC" ]; then
           fail "$lib's $rel compiles to different device code for $t out of tree"
         n=$((n + 1))
       done
-    done
+    done <<FINDS
+$(find "$td" -name "*.hip.$OBJ" | sort)
+FINDS
     say "5. $lib's device code is the tree's: $n code objects, the same instructions and descriptors"
   done
 fi

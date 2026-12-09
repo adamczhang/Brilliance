@@ -1,0 +1,43 @@
+# Brilliance profile: Ling 3.0 Flash Sante EXL3-V3 m300 on two Radeon AI PRO R9700s.
+# The bailing_ktq architecture uses the ktqi kernels for this EXL3 container.
+# All routed experts are resident in VRAM.
+# 98,304 tokens of context, 4 concurrent requests, BF16 KV and fixed native MTP depth 3.
+# Exact BF16 tensor-parallel exchanges use the Windows host transport.
+# Peak VRAM was 29.02 GiB per card. Available host RAM fell by 5.29 GiB.
+#
+# Windows speed card, R9700 at -20% power, -50 mV and 2518 MHz VRAM:
+# 169.1 tok/s for one request, 372.6 tok/s total at 4;
+# cold prefill 5,425 tok/s at 2K and 4,308 at 8K.
+#
+# keptn/ling-3.0-flash-sante-exl3, 47.70 GiB (51,219,756,032 bytes), SHA-256 346f47be0b375ebcea245371b18f0b862108c66a1166ca7b0374a20ff0e26dab.
+# MIT (inclusionAI), /terms/licenses/ling-sante-mit.
+# brilliance-fetch: keptn/ling-3.0-flash-sante-exl3 c9dea325a01067f48c0dfb976fccee93a09f2fb2 ling-3.0-flash-sante-exl3-v3-m300.rad
+#
+#   .\serve.ps1 ling-sante-exl3-m300-2card -Fetch -Bus <bus-pair>
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,libavx,ktqi
+memory:
+  gpu-headroom-mib: 1536
+scheduler:
+  load-timeout: 1200s
+models:
+  ling-3.0-flash-sante:
+    model: D:/models/hf/keptn/ling-3.0-flash-sante-exl3/ling-3.0-flash-sante-exl3-v3-m300.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: all_vram
+    host-pool-mib: 0
+    max-model-len: 98304
+    max-num-seqs: 4
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 3
+    draft-window: fixed
+    mm-max-patches: 0
+    temp: 1.0
+    top-p: 0.95
+    chat-template-kwargs: {"enable_thinking":false}
+    deterministic: true

@@ -1,0 +1,76 @@
+# Brilliance profile: mistral-medium-35-4card-eagle, the same as mistral-medium-35-4card since
+# 0.4.1, whose default is now EAGLE on (the two files serve the same model, drafter and settings). This is
+# the explicitly named EAGLE profile. The rest of this comment is the default's.
+#
+# Brilliance profile: mistral-medium-35-4card, Mistral Medium 3.5 128B (bartowski's Q4_K_M, imported
+# bit for bit into a .rad) on four Radeon AI PRO R9700s, tensor parallel (TP4), served by the mistral3
+# plugin, drafting with Mistral's EAGLE head (mistralai/Mistral-Medium-3.5-128B-EAGLE) from a drafter
+# container of its own.
+#
+#   .\serve.ps1 mistral-medium-35-4card-eagle
+#   .\serve.ps1 mistral-medium-35-4card-eagle -Draft off      plain decoding, no drafter
+#
+# The model: dad-vibes/Mistral-Medium-3.5-128B-Q4_K_M-rad (73.02 GiB in eight parts; -Fetch fetches,
+# checks and joins them, and serves the joined file). Licence: Mistral AI's Modified MIT (no rights
+# for a company whose monthly revenue exceeds US$20 million; PREVIEW.md, "Model licences").
+#
+# A container you converted yourself from the same GGUF (rad-convert, on the CPU) serves the same way:
+# pass it with -Model <its path>, or point model: at it.
+#
+# The model file: rad-convert of mistralai_Mistral-Medium-3.5-128B-Q4_K_M-00001-of-00002.gguf (both
+# shards), host only, with Mistral's tokenizer.json (ids 34-37 named [THINK], [/THINK], [MODEL_SETTINGS],
+# [/MODEL_SETTINGS]) and the GGUF's chat template; 78,407,712,768 bytes. Q4_K / Q5_K / Q6_K per tensor as
+# the GGUF holds them, the norms f32. The published file keeps q and v apart; a conversion by this
+# release fuses [q | v] where they share a block type. The mistral3 plugin serves either, with the same
+# answers.
+#
+# The drafter (on by default since 0.4.1): dad-vibes/Mistral-Medium-3.5-128B-EAGLE-rad, a file of its
+# own (3.04 GiB), written by rad-drafter from the EAGLE release (FP8 with one scale a tensor, as q8_0
+# llama.cpp blocks; every entry under draft.):
+#
+#   rad-drafter mistral-medium-3.5-q4km.rad Mistral-Medium-3.5-128B-EAGLE -o medium-eagle-q8_0.rad
+#
+# When it is not there, the launcher warns with the brilliance-draft-note lines below and asks whether to
+# download it (with no console to ask, it serves without it); -Fetch fetches it with the model; -Draft
+# FILE serves another copy and -Draft off none. radiance itself refuses a draft-model: that is not there.
+# The head: fc over concat(embedding, the trunk's normed hidden state), two decoder layers like the
+# trunk's with their own KV, a norm, and the trunk's lm_head (arch/mistral3, struct Eagle). Each step
+# drafts num-speculative-tokens tokens (3, vLLM's setting for this head) and the trunk verifies them in
+# one pass; greedy output is byte-identical to plain decoding.
+#
+# Memory a card (measured on the test machine):
+#   weights  18.26 GiB (libr4d reads Q4_K natively), and about 1.0 GiB of drafter
+#   KV cache 88 KiB a token a card in bf16 (88 layers x 2 KV heads x 128 x 2 x 2 bytes), and the head's 2
+#            layers: two sequences of 32K tokens are about 5.6 GiB
+#   total    about 26.05 GiB on every card with the drafter (about 24.8 without it)
+# Host: one process; available host RAM fell by about 5 GiB while it served.
+#
+# Speed (four R9700s at -20% board power, -50 mV, VRAM 2518 MHz): about 30 tok/s of single-stream
+# decode with the drafter (29.8-31.2), about 22 plain (22.0-22.4); on an earlier 0.4.1 build, plain,
+# about 74 tok/s in all at eight streams and prefill about 510 tok/s at 2K and 8K. The GEMV sums with
+# fused multiply-adds (RADIANCE_MISTRAL3_FMA=0 turns that off).
+#
+# Chat: Mistral's tekken v15 template; replies parse [THINK]...[/THINK] reasoning and
+# [TOOL_CALLS]name[ARGS]{json} calls. reasoning_effort "high" reaches [MODEL_SETTINGS] through
+# chat-template-kwargs, e.g. {"reasoning_effort": "high"}.
+# brilliance-fetch: dad-vibes/Mistral-Medium-3.5-128B-Q4_K_M-rad f131672f1ae17b3bbb21c235c12d8597de61f530 mistral-medium-3.5-128b-q4_k_m.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+scheduler:
+  load-timeout: 900s
+models:
+  mistral-medium-3.5:
+    model: D:/models/hf/dad-vibes/Mistral-Medium-3.5-128B-Q4_K_M-rad/mistral-medium-3.5-128b-q4_k_m.rad
+    draft-model: D:/models/hf/dad-vibes/Mistral-Medium-3.5-128B-EAGLE-rad/medium-eagle-q8_0.rad
+    # brilliance-fetch-draft: dad-vibes/Mistral-Medium-3.5-128B-EAGLE-rad af64657a630958e56277f1b0f311a3c9d484e714 medium-eagle-q8_0.rad
+    # brilliance-draft-note: With the EAGLE drafter about 30 tok/s of single-stream decode on four cards, about 22 without it (measured 2026-12-06).
+    # brilliance-draft-note: Or make it yourself from mistralai/Mistral-Medium-3.5-128B-EAGLE (2.9 GiB): bin\rad-drafter.exe <the model's .rad> <that folder> -o medium-eagle-q8_0.rad
+    # brilliance-draft-note: Or serve mistral-medium-35-4card-q4ks-eagle, whose one file carries the drafter.
+    num-speculative-tokens: 3
+    tp: 4
+    placement: all_vram
+    max-num-seqs: 2
+    max-model-len: 32768
+    kv-cache-dtype: bf16
+    max-num-batched-tokens: 2048

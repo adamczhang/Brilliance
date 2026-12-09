@@ -1,0 +1,36 @@
+{
+  "issue_number": 14,
+  "consent": {
+    "policy_version": "1",
+    "include_conversation": false
+  },
+  "environment": {
+    "brilliance_version": "0.4.0",
+    "resolved_settings": [
+      "model qwen4 = D:/models/Qwen4-35B-IQ4R-V4.rad, tp 1"
+    ],
+    "gpu": [
+      {
+        "name": "AMD Radeon AI PRO R9700",
+        "driver": "unknown"
+      }
+    ],
+    "ram_gib": "unknown",
+    "windows_build": "26100"
+  },
+  "artifacts": [
+    {
+      "kind": "server_log",
+      "content": "Brilliance 0.4.0\nI rank 0: AMD Radeon AI PRO R9700\nI model Qwen4-35B-IQ4R-V4.rad, DFlash2, tp 1\nD server.cpp:530  req chatcmpl-fixture last user: [redacted]\nE DFlash2 fixture: inference stopped\n"
+    },
+    {
+      "kind": "profile",
+      "content": "models:\n  qwen4:\n    model: D:\\models\\Qwen4-35B-IQ4R-V4.rad\n    tp: 1\n    num-speculative-tokens: auto\n"
+    },
+    {
+      "kind": "betterbench",
+      "content": "{\n  \"schema\": 2,\n  \"config\": {},\n  \"env\": {},\n  \"single_stream\": {\n    \"general\": [\n      {\n        \"error\": \"HTTP 500: [redacted]\",\n        \"completion_tokens\": 0\n      }\n    ]\n  }\n}\n"
+    }
+  ],
+  "schema_version": 1
+}

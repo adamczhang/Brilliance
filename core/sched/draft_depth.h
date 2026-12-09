@@ -93,7 +93,7 @@ struct DraftDepthCfg {
      * each is consumed once), so given the past the rule is one with constants. Never x_j, never
      * a target output of the step. (Two requests served with one seed share those coordinates;
      * the same caveat as --draft-calib online.) */
-    enum { kLoadSeqs = 8, kCalKnots = 8, kCalRounds = 8, kJumps = 4 };
+    enum { kLoadSeqs = 8, kCalKnots = 8, kCalRounds = RAD_MTP_COUPLE_MAX_ROUNDS, kJumps = 4 };
     bool   load      = false;
     int    load_from = 5;        /* the fewest drafting rows of a load-aware step */
     int    load_min  = 2;        /* rounds a load-aware step always runs and drafts it never cuts */
@@ -176,7 +176,7 @@ inline void draft_depth_observe(DraftDepthRow* r, int round, double s) {
     r->seen = round;
     if (s < 0.0) { r->lawless = true; return; }
     r->conf *= s;
-    if (round >= 1 && round <= 8) r->s[round - 1] = (float)s;
+    if (round >= 1 && round <= RAD_MTP_COUPLE_MAX_ROUNDS) r->s[round - 1] = (float)s;
 }
 
 /* Whether round `j` (>= 2) runs for this row, given every statistic up to round
@@ -203,7 +203,7 @@ inline bool draft_depth_go(const DraftDepthCfg& c, DraftDepthRow* r, int j) {
 /* conf(m) of a row whose first `m` rounds were observed. */
 inline double draft_depth_conf(const DraftDepthRow& r, int m) {
     double c = 1.0;
-    for (int i = 0; i < m && i < 8 && i < r.seen; ++i) c *= (double)r.s[i];
+    for (int i = 0; i < m && i < RAD_MTP_COUPLE_MAX_ROUNDS && i < r.seen; ++i) c *= (double)r.s[i];
     return c;
 }
 
@@ -488,7 +488,8 @@ inline void draft_depth_online_chain(const DraftDepthCfg& c, DraftDepthOnline* o
         const double y = verified && accepted >= j ? 1.0 : 0.0;
         for (int t = 0; t < 3; ++t) {
             const int m = j - 2 + t;
-            if (m > n_s || m > 8) continue;                 /* that round's statistic was not kept */
+            /* that round's statistic was not kept */
+            if (m > n_s || m > RAD_MTP_COUPLE_MAX_ROUNDS) continue;
             if (t == 0 && rule_cut ? rule_depth < j : !verified) continue;
             double conf = 1.0;
             for (int i = 0; i < m; ++i) conf *= (double)s[i];
@@ -640,6 +641,42 @@ inline int draft_depth_block_stop(const DraftDepthCfg& c, const DraftDepthRow& r
     return d;
 }
 
+/* draft_depth_block_stop under RADIANCE_DF2_LAWLESS=<law> (vick2djax, upstream #898, ported onto
+ * this rule): a row with no law verifies at least `law` drafts rather than the block's whole length.
+ *
+ *  - A greedy row (no law at any position: seen == 0) verifies max(min, min(law, hi)). The verify
+ *    emits the target's argmax whatever the cut, so any count is exact.
+ *  - A sampled row whose law ends at position R (draft_depth_observe saw a negative statistic there:
+ *    seen == R) walks the stop rule over positions 1 .. R - 1 exactly as draft_depth_block_stop
+ *    does. If the rule ends the walk before it needs position R's statistic, that is the answer;
+ *    the missing law is never read. If the walk reaches a decision that would read position R or
+ *    later, it ends there with max(kept, min(law, hi)): it never cuts below what the rule kept
+ *    (each kept position was decided from the positions before it), and the extension past that
+ *    depends on R's lawlessness, a function of x_1 .. x_{R-1}, the kept path's own tokens. This is
+ *    draft_depth_block_cut's argument (below) on this rule's statistics.
+ *  - A row with a law throughout is draft_depth_block_stop's answer.
+ *
+ * With law >= hi it is draft_depth_block_stop with lawless = hi (the default for a block drafter). */
+inline int draft_depth_block_stop_capped(const DraftDepthCfg& c, const DraftDepthRow& r, int steps, int law) {
+    const int hi = c.max < steps ? c.max : steps;
+    if (hi < 1) return 1;
+    const int lo  = c.min < 1 ? 1 : (c.min < hi ? c.min : hi);
+    const int cap = law < 1 ? 1 : (law < hi ? law : hi);
+    if (!r.lawless) return draft_depth_block_stop(c, r, steps);
+    if (r.seen == 0) return cap > lo ? cap : lo;
+    const int R = r.seen;   /* the first position with no law */
+    int d = 1;
+    for (int j = 2; j <= hi; ++j) {
+        if (j > c.min) {
+            const int m = c.stat == DRAFT_DEPTH_PATH ? j - 1 : j;
+            if (m >= R) return d > cap ? d : cap;
+            if (draft_depth_conf(r, m) < c.stop) break;
+        }
+        d = j;
+    }
+    return d;
+}
+
 /* The load-aware rule over a block: the same choice the serial chain's late choice makes once its
  * rounds have run (draft_depth_select), with every law of the block read -- draft j by
  * conf(j) = prod_{i <= j} max Q_i (table 2), which never reads past j. The `top` statistic only
@@ -670,6 +707,42 @@ inline int draft_depth_of(const DraftDepthCfg& c, const double* s, int n) {
         if (!draft_depth_go(c, &r, j)) break;
     }
     return r.depth < 1 ? 1 : r.depth;
+}
+
+/* A coupled block drafter's verify cut for one row under --draft-depth-lawless
+ * (Engine::issue_block_drafter): the block made `mx` drafts in one pass, and the row verifies the
+ * prefix the stop rule keeps -- rounds 1 .. mn always, round r > mn while the product of rounds
+ * 1 .. r - 1's statistic is at least `stop` (draft_depth_of at lag 0). `st` is the row's round-1
+ * state, round r's at st[(r - 1) * pitch].
+ *
+ * A round with no law (draft_depth_stat < 0: a greedy row's every round, or a shortlist the
+ * proposer could not make Q of) ends the walk, and the row verifies max(k, min(lawless, mx)), k the
+ * rounds kept before it (at least mn). For a greedy row the verify emits the target's argmax
+ * whatever the cut. Taking the max keeps a sampled row exact: round r's law is a function of
+ * x_1 .. x_{r-1}, so cutting below r - 1 there would drop x_{r-1} by its own token; keeping r - 1
+ * (or more) decides only x_{r-1}'s children from x_{r-1}'s own path. */
+inline int draft_depth_block_cut(const RadMtpCoupleState* st, int64_t pitch, int mn, int mx,
+                                 int stat, double stop, int lawless) {
+    if (mx < 1) return 0;
+    if (mn > mx) mn = mx;
+    if (mn < 1) mn = 1;
+    const int law = lawless < mx ? lawless : mx;
+    double conf = 1.0;
+    int    k    = mn;
+    for (int r = 1; r <= mx; ++r) {
+        const double q = draft_depth_stat(st[(int64_t)(r - 1) * pitch], r, stat);
+        if (q < 0.0) {
+            const int kept = r - 1 > mn ? r - 1 : mn;   /* == k once r > mn */
+            return kept > law ? kept : law;
+        }
+        if (r <= mn || conf >= stop) {
+            k = r;
+            conf *= q;
+        } else {
+            break;
+        }
+    }
+    return k;
 }
 
 }  /* namespace rad */

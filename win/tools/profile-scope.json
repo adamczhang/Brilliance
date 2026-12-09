@@ -1,6 +1,27 @@
 {
   "schema": "brilliance-profile-scope/1",
   "models": {
+    "gpt-oss-120b-iq4r-v4": {
+      "file": "AustinM731/gpt-oss-120b-iq4r-v4",
+      "licence": "apache-2.0",
+      "gated": false,
+      "index_row": "GPT-OSS 120B",
+      "use_restrictions": []
+    },
+    "ling-sante-w4a8": {
+      "file": "keptn/ling-3.0-flash-sante-w4a8/ling-3.0-flash-sante-w4a8.rad",
+      "licence": "ling-sante-mit",
+      "gated": false,
+      "index_row": "Ling 3.0 Flash Sante",
+      "use_restrictions": []
+    },
+    "ling-sante-exl3-m300": {
+      "file": "keptn/ling-3.0-flash-sante-exl3/ling-3.0-flash-sante-exl3-v3-m300.rad",
+      "licence": "ling-sante-mit",
+      "gated": false,
+      "index_row": "Ling 3.0 Flash Sante",
+      "use_restrictions": []
+    },
       "muse-glimmer-30b": {
         "file": "StillDeadcode/muse-glimmer-30b-iq8r-dflash/muse-glimmer-30b-iq8r-dflash.rad",
         "licence": "apache-2.0",
@@ -110,6 +131,13 @@
       "index_row": "Qwen4-35B-A3B",
       "use_restrictions": []
     },
+    "qwen4-35b-iq6r-mtp": {
+      "file": "gostar77/qwen4-35b-a3b-iq6r-radiance/qwen4-35b-a3b-iq6r-mtp.rad",
+      "licence": "apache-2.0",
+      "gated": false,
+      "index_row": "Qwen4-35B-A3B",
+      "use_restrictions": []
+    },
     "qwen4-35b-iq8r-df2": {
       "file": "StillDeadcode/qwen4-35b-a3b-iq8r-rtn/qwen4-35b-a3b-iq8r-df2.rad",
       "licence": "apache-2.0",
@@ -155,6 +183,14 @@
     },
     "glm53-flash-iqr-v4": {
       "file": "animusnull/glm-5.3-flash-iqr-v4/glm53-flash-iqr-v4.rad",
+      "licence": "glm-5.3-flash-mit",
+      "gated": false,
+      "index_row": "GLM-5.3-Flash",
+      "terms_row": "GLM-5.3-Flash",
+      "use_restrictions": []
+    },
+    "glm53-flash-iqr-v4-mtp": {
+      "file": "AustinM731/glm-5.3-flash-iqr-v4-mtp/glm53-flash-iqr-v4-mtp.rad",
       "licence": "glm-5.3-flash-mit",
       "gated": false,
       "index_row": "GLM-5.3-Flash",
@@ -274,6 +310,28 @@
         "quoted_licence_sections": [["10. Additional Commercial Terms.", "END OF TERMS AND CONDITIONS"]]
       }
     },
+    "ornith-1.5-9b": {
+      "file": "keptn/ornith-1.5-9b-iq8r/ornith-1.5-9b-iq8r.rad",
+      "licence": "ornith-mit",
+      "gated": false,
+      "index_row": "Ornith 1.5",
+      "use_restrictions": []
+    },
+    "ornith-1.5-35b-a3b": {
+      "file": "keptn/ornith-1.5-35b-a3b-w4a8/ornith-1.5-35b-a3b-w4a8.rad",
+      "licence": "ornith-mit",
+      "gated": false,
+      "index_row": "Ornith 1.5",
+      "use_restrictions": []
+    },
+    "ornith-1.5-122b": {
+      "file": "keptn/ornith-1.5-122b-w4a8-dflash2/ornith-1.5-122b-w4a8-dflash2.rad",
+      "licence": "ornith-mit",
+      "notices": ["apache-2.0"],
+      "gated": false,
+      "index_row": "Ornith 1.5",
+      "use_restrictions": []
+    },
     "gemma4-12b": {
       "file": "keptn/gemma4-12b-i8g/gemma4-12b-i8g.rad",
       "licence": "apache-2.0",
@@ -364,6 +422,29 @@
       "index_row": "Nemotron 3.5 Rerank 8B (rerank)",
       "use_restrictions": []
     },
+    "nemotron-3.5-bolt-e4b-i8g": {
+      "file": "keptn/nemotron-3.5-bolt-e4b-i8g/nemotron-3.5-bolt-e4b-i8g.rad",
+      "licence": "openmdw-1.1",
+      "notices": ["apache-2.0", "nemotron-bolt-e4b-i8g-notice"],
+      "gated": false,
+      "index_row": "Nemotron 3.5 Bolt E4B",
+      "use_restrictions": []
+    },
+    "nemotron-3.5-bolt-e4b-a4": {
+      "file": "keptn/nemotron-3.5-bolt-e4b-a4/nemotron-3.5-bolt-e4b-a4.rad",
+      "licence": "openmdw-1.1",
+      "notices": ["apache-2.0", "nemotron-bolt-e4b-a4-notice"],
+      "gated": false,
+      "index_row": "Nemotron 3.5 Bolt E4B",
+      "use_restrictions": []
+    },
+    "nemotron-3.5-bolt-74b-a9b-w4a8": {
+      "file": "keptn/nemotron-3.5-bolt-74b-a9b-w4a8/nemotron-3.5-bolt-74b-a9b-w4a8.rad",
+      "licence": "openmdw-1.1",
+      "gated": false,
+      "index_row": "Nemotron 3.5 Bolt 74B-A9B",
+      "use_restrictions": []
+    },
     "minicpm5-2b": {
       "file": "StillDeadcode/minicpm5-2b-iq8r/minicpm5-2b-iq8r.rad",
       "licence": "apache-2.0",
@@ -445,6 +526,30 @@
     }
   },
   "profiles": {
+    "ling-sante-w4a8-2card": {
+      "support": "Preview",
+      "models": {
+        "ling-3.0-flash-sante": "ling-sante-w4a8"
+      }
+    },
+    "ling-sante-w4a8-4card": {
+      "support": "Preview",
+      "models": {
+        "ling-3.0-flash-sante": "ling-sante-w4a8"
+      }
+    },
+    "ling-sante-exl3-m300-2card": {
+      "support": "Preview",
+      "models": {
+        "ling-3.0-flash-sante": "ling-sante-exl3-m300"
+      }
+    },
+    "ling-sante-exl3-m300-4card": {
+      "support": "Preview",
+      "models": {
+        "ling-3.0-flash-sante": "ling-sante-exl3-m300"
+      }
+    },
     "muse-glimmer-30b-2card": {
       "support": "Preview",
       "models": {
@@ -487,6 +592,12 @@
         "qwen4-35b-a3b": "qwen4-35b-iq8r"
       }
     },
+    "qwen4-35b-iq6r-2card-mtp": {
+      "support": "Preview",
+      "models": {
+        "qwen4-35b-a3b": "qwen4-35b-iq6r-mtp"
+      }
+    },
     "qwen4-35b-iq8r-df2-2card": {
       "support": "Preview",
       "models": {
@@ -497,24 +608,6 @@
       "support": "Preview",
       "models": {
         "qwen4-35b-a3b": "qwen4-35b-iq4r-v4-rkcth"
-      }
-    },
-    "flashnext-4card-b32": {
-      "support": "Supported",
-      "models": {
-        "qwen3.8-next-flash": "qwen3.8-next-flash"
-      }
-    },
-    "hy4-4card-dfly-u4-b32": {
-      "support": "Preview",
-      "models": {
-        "hy4-flash": "hy4-flash-iqr-v4-u4"
-      }
-    },
-    "ernie55-4card-b32": {
-      "support": "Preview",
-      "models": {
-        "ernie-5.5-flash": "ernie55-iq8r-dspark"
       }
     },
     "ernie55-4card-iq3rs-dspark": {
@@ -529,28 +622,10 @@
         "ernie-5.5-flash-iqr": "ernie55-iqr-v4-u3"
       }
     },
-    "ernie55-4card-iq3rs-ppc-dspark-b32": {
+    "ernie55-4card-iq3rs-ppc-dspark": {
       "support": "Preview",
       "models": {
         "ernie-5.5-flash": "ernie55-iq3rs"
-      }
-    },
-    "ernie55-4card-ppc-b32": {
-      "support": "Preview",
-      "models": {
-        "ernie-5.5-flash": "ernie55-iq8r-dspark"
-      }
-    },
-    "glm53-flash-4card-b32": {
-      "support": "Preview",
-      "models": {
-        "glm-5.3-flash": "glm53-flash-iqr-v4"
-      }
-    },
-    "glm53-flash-4card-ppc-b32": {
-      "support": "Preview",
-      "models": {
-        "glm-5.3-flash": "glm53-flash-iqr-v4"
       }
     },
     "glm53-flash-4card-ppc-decode": {
@@ -559,10 +634,16 @@
         "glm-5.3-flash": "glm53-flash-iqr-v4"
       }
     },
-    "glm53-flash-4card-ppc-decode-b32": {
+    "glm53-flash-4card-ppc-decode-mtp": {
       "support": "Preview",
       "models": {
-        "glm-5.3-flash": "glm53-flash-iqr-v4"
+        "glm-5.3-flash": "glm53-flash-iqr-v4-mtp"
+      }
+    },
+    "gpt-oss-120b-iq4r-v4-4card": {
+      "support": "Preview",
+      "models": {
+        "gpt-oss-120b": "gpt-oss-120b-iq4r-v4"
       }
     },
     "embeddinggemma2-1card": {
@@ -607,12 +688,6 @@
         "deepseek-v4.1-flash": "deepseek-v4.1-flash"
       }
     },
-    "deepseek41-4card-b32": {
-      "support": "Runs, not yet qualified",
-      "models": {
-        "deepseek-v4.1-flash": "deepseek-v4.1-flash"
-      }
-    },
     "hy4-2card": {
       "support": "Preview",
       "models": {
@@ -626,12 +701,6 @@
       }
     },
     "hy4-4card-m410": {
-      "support": "Preview",
-      "models": {
-        "hy4-flash": "hy4-flash-exl3-m410"
-      }
-    },
-    "hy4-4card-m410-b32": {
       "support": "Preview",
       "models": {
         "hy4-flash": "hy4-flash-exl3-m410"
@@ -751,25 +820,25 @@
         "qwen3.6-35b-a3b": "qwen3.6-35b-a3b"
       }
     },
-    "mistral-medium-35-4card-b32": {
+    "mistral-medium-35-4card": {
       "support": "Preview",
       "models": {
         "mistral-medium-3.5": "mistral-medium-3.5-q4km"
       }
     },
-    "mistral-medium-35-4card-b32-eagle": {
+    "mistral-medium-35-4card-eagle": {
       "support": "Preview",
       "models": {
         "mistral-medium-3.5": "mistral-medium-3.5-q4km"
       }
     },
-    "mistral-medium-35-4card-b32-vision": {
+    "mistral-medium-35-4card-vision": {
       "support": "Preview",
       "models": {
         "mistral-medium-3.5": "mistral-medium-3.5-q4km"
       }
     },
-    "mistral-medium-35-4card-b32-q4ks-eagle": {
+    "mistral-medium-35-4card-q4ks-eagle": {
       "support": "Preview",
       "models": {
         "mistral-medium-3.5": "mistral-medium-3.5-q4ks-eagle"
@@ -781,29 +850,72 @@
         "ministral3-3b": "ministral3-3b-vision-bf16"
       }
     },
+    "ornith-1.5-9b-1card": {
+      "support": "Preview",
+      "models": {
+        "ornith-1.5-9b": "ornith-1.5-9b"
+      }
+    },
+    "ornith-1.5-35b-1card": {
+      "support": "Preview",
+      "models": {
+        "ornith-1.5-35b-a3b": "ornith-1.5-35b-a3b"
+      }
+    },
+    "ornith-1.5-122b-4card": {
+      "support": "Preview",
+      "models": {
+        "ornith-1.5-122b": "ornith-1.5-122b"
+      }
+    },
+    "nemotron-bolt-e4b-i8g-1card": {
+      "support": "Preview",
+      "models": {
+        "nemotron-3.5-bolt-e4b-i8g": "nemotron-3.5-bolt-e4b-i8g"
+      }
+    },
+    "nemotron-bolt-e4b-a4-1card": {
+      "support": "Preview",
+      "models": {
+        "nemotron-3.5-bolt-e4b-a4": "nemotron-3.5-bolt-e4b-a4"
+      }
+    },
+    "nemotron-bolt-74b-2card": {
+      "support": "Preview",
+      "models": {
+        "nemotron-3.5-bolt-74b-a9b-w4a8": "nemotron-3.5-bolt-74b-a9b-w4a8"
+      }
+    },
     "sandbox": {
       "support": "Preview",
       "models": {
+        "ling-sante-w4a8-2card": "ling-sante-w4a8",
+        "ling-sante-w4a8-4card": "ling-sante-w4a8",
+        "ling-sante-exl3-m300-2card": "ling-sante-exl3-m300",
+        "ling-sante-exl3-m300-4card": "ling-sante-exl3-m300",
+        "nemotron-bolt-e4b-i8g-1card": "nemotron-3.5-bolt-e4b-i8g",
+        "nemotron-bolt-e4b-a4-1card": "nemotron-3.5-bolt-e4b-a4",
+        "nemotron-bolt-74b-2card": "nemotron-3.5-bolt-74b-a9b-w4a8",
+        "ornith-1.5-9b-1card": "ornith-1.5-9b",
+        "ornith-1.5-35b-1card": "ornith-1.5-35b-a3b",
+        "ornith-1.5-122b-4card": "ornith-1.5-122b",
         "muse-glimmer-30b-2card": "muse-glimmer-30b",
-        "mistral-medium-35-4card-b32": "mistral-medium-3.5-q4km",
-        "mistral-medium-35-4card-b32-eagle": "mistral-medium-3.5-q4km",
-        "mistral-medium-35-4card-b32-vision": "mistral-medium-3.5-q4km",
-        "mistral-medium-35-4card-b32-q4ks-eagle": "mistral-medium-3.5-q4ks-eagle",
+        "mistral-medium-35-4card": "mistral-medium-3.5-q4km",
+        "mistral-medium-35-4card-eagle": "mistral-medium-3.5-q4km",
+        "mistral-medium-35-4card-vision": "mistral-medium-3.5-q4km",
+        "mistral-medium-35-4card-q4ks-eagle": "mistral-medium-3.5-q4ks-eagle",
         "ministral3-3b-1card": "ministral3-3b-vision-bf16",
         "flux3-klein-1card": "flux-3-klein",
         "krea2-turbo-1card": "krea-2-turbo",
         "qwen4-35b-1card-df2": "qwen4-35b-iq4r-v4-df2",
         "qwen4-35b-1card-df2-fixed": "qwen4-35b-iq4r-v4-df2",
         "qwen4-35b-1card-mtp": "qwen4-35b-iq4r-v4-mtp",
+        "qwen4-35b-iq6r-2card-mtp": "qwen4-35b-iq6r-mtp",
         "qwen4-35b-iq8r-2card": "qwen4-35b-iq8r",
         "qwen4-35b-iq8r-df2-2card": "qwen4-35b-iq8r-df2",
         "qwen4-35b-iq4r-2card": "qwen4-35b-iq4r-v4-rkcth",
-        "flashnext-4card-b32": "qwen3.8-next-flash",
-        "hy4-4card-dfly-u4-b32": "hy4-flash-iqr-v4-u4",
-        "ernie55-4card-b32": "ernie55-iq8r-dspark",
         "ernie55-4card-iq3rs-dspark": "ernie55-iq3rs",
         "ernie55-2card-iqr": "ernie55-iqr-v4-u3",
-        "glm53-flash-4card-b32": "glm53-flash-iqr-v4",
         "deepseek41-2card-oneproc": "deepseek-v4.1-flash",
         "embeddinggemma2-1card": "embeddinggemma2",
         "nemotron-rerank-1card": "nemotron-3.5-rerank-8b",
@@ -811,8 +923,8 @@
         "sdxl-1card": "sdxl-base-1.0",
         "ernie55-4card": "ernie55-iq8r-dspark",
         "glm53-flash-4card": "glm53-flash-iqr-v4",
+        "gpt-oss-120b-iq4r-v4-4card": "gpt-oss-120b-iq4r-v4",
         "deepseek41-4card": "deepseek-v4.1-flash",
-        "deepseek41-4card-b32": "deepseek-v4.1-flash",
         "flashnext-1card": "qwen3.8-next-flash",
         "flashnext-2card": "qwen3.8-next-flash",
         "flashnext-2card-512k": "qwen3.8-next-flash",
@@ -822,7 +934,6 @@
         "hy4-2card": "hy4-flash-iqr-v4-u3",
         "hy4-2card-m300": "hy4-flash-exl3-m300",
         "hy4-4card-m410": "hy4-flash-exl3-m410",
-        "hy4-4card-m410-b32": "hy4-flash-exl3-m410",
         "hy4-4card-dfly-u4": "hy4-flash-iqr-v4-u4",
         "inkling2-mini-iqr-v4-1card": "inkling2-mini-iq4r-v4",
         "ltx-2.5-1card": "ltx-2.5",

@@ -120,8 +120,8 @@ try {
     'qwen27-8k-plain' = 'qwen27-preview'; 'qwen4-35b-1card-df2-nodraft' = 'qwen4-35b-1card-df2'
     'qwen4-35b-1card-df2-ngram-ram' = 'qwen4-35b-1card-df2'; 'flashnext-2card-fast' = 'flashnext-2card'
     'hy4-4card-dfly' = 'hy4-4card-m410'; 'hy4-2card-u4' = 'hy4-2card-m300'; 'hy4-2card-dfly' = 'hy4-2card-m300'
-    'ernie55-4card-iq3rs' = 'ernie55-4card-iq3rs-ppc-dspark-b32'; 'ernie55-4card-iq3rs-b32' = 'ernie55-4card-iq3rs-ppc-dspark-b32'
-    'ernie55-4card-iq3rs-dspark-b32' = 'ernie55-4card-iq3rs-ppc-dspark-b32'; 'ernie55-4card-b32-dspark' = 'ernie55-4card-b32'
+    'ernie55-4card-iq3rs' = 'ernie55-4card-iq3rs-ppc-dspark'; 'ernie55-4card-iq3rs-b32' = 'ernie55-4card-iq3rs-ppc-dspark'
+    'ernie55-4card-iq3rs-dspark-b32' = 'ernie55-4card-iq3rs-ppc-dspark'; 'ernie55-4card-b32-dspark' = 'ernie55-4card'
     'ministral3-3b-1card-vision' = 'ministral3-3b-1card'
   }
   foreach ($n in $removed041.Keys) {

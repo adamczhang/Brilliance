@@ -12,12 +12,11 @@ include_guard(GLOBAL)
 
 # Brilliance's own release: what the package name carries. The project() version stays radiance's,
 # the release this tree was taken from.
-set(BRILLIANCE_VERSION "0.4.1" CACHE INTERNAL "Brilliance's release")
+set(BRILLIANCE_VERSION "0.4.2" CACHE INTERNAL "Brilliance's release")
 # The upstream revision the port is on, as `git describe --tags` names it, and its commit; an upstream
 # merge moves it. Since the merge of upstream's main at 855c1b07 (2026-11-28) it is past v2.3.0.
-# Since the 2.6.0 merge: v2.6.0 plus upstream's docs-only commit on top of it (9daa52a9), which
-# the merge took, so RADIANCE-README.md and docs/ are that commit's.
-set(BRILLIANCE_UPSTREAM "v2.6.0-1-g9daa52a9 9daa52a91e309dd98982d2e9cb3209eae2bbc734" CACHE INTERNAL
+# The upstream release and exact commit integrated by the Windows build.
+set(BRILLIANCE_UPSTREAM "v2.7.0 d6be929d0909c6ef37e20951bf8b53e0c6a8d6b4" CACHE INTERNAL
     "the upstream tag and commit Brilliance is pinned to")
 
 # An install goes to Program Files\Brilliance unless the configure named a prefix; CMake's own
@@ -410,6 +409,14 @@ function(brl_windows_finalize)
   configure_file("${CMAKE_SOURCE_DIR}/win/libexec/hfget.ps1"
                  "${CMAKE_BINARY_DIR}/libexec/brilliance/hfget.ps1" COPYONLY)
   install(FILES "${CMAKE_SOURCE_DIR}/win/libexec/hfget.ps1" DESTINATION libexec/brilliance)
+  # THE UPDATER: serve.ps1 -Update and the launch notice (win/libexec/update.ps1), beside the fetcher.
+  configure_file("${CMAKE_SOURCE_DIR}/win/libexec/update.ps1"
+                 "${CMAKE_BINARY_DIR}/libexec/brilliance/update.ps1" COPYONLY)
+  install(FILES "${CMAKE_SOURCE_DIR}/win/libexec/update.ps1" DESTINATION libexec/brilliance)
+  # THE SETTINGS: user\settings.json, read by serve.ps1 and written by serve.ps1 -Setup.
+  configure_file("${CMAKE_SOURCE_DIR}/win/libexec/settings.ps1"
+                 "${CMAKE_BINARY_DIR}/libexec/brilliance/settings.ps1" COPYONLY)
+  install(FILES "${CMAKE_SOURCE_DIR}/win/libexec/settings.ps1" DESTINATION libexec/brilliance)
 
   # THE GPU TELEMETRY's own test (win/os/gpu_win32.cpp): reads adapter data only, starts no device
   # work, holds trivially on a machine without a hardware adapter.

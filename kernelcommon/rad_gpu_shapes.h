@@ -491,10 +491,12 @@ extern "C" int RAD_SHAPES_FN(shape_hc_write)(const RadParam* p, int n_p, int ope
  * per-row switch. The switch is an index domain: 0 or 1. */
 extern "C" int RAD_SHAPES_FN(shape_hc_project)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t vsep = pi(p, n_p, "vsep", 0);
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = {
         opd(D, M, hc * n),                                  /* h, in place */
-        opd((uint32_t) RAD_F32, n),                         /* v */
+        vsep != 0 ? opd((uint32_t) RAD_F32, hc, n)
+                  : opd((uint32_t) RAD_F32, n),             /* v */
         opd_idx(M, 1, 1, 0),                                /* on: 0 or 1 */
     };
     RAD_SHAPE_PICK(l);
@@ -1954,17 +1956,12 @@ static int moe_gemm_q_shape(const RadParam* p, int n_p, int operand, RadOpdDesc*
         opd(C, ne1, N1, K1),           /* w_odd -- the odd experts */
         opd((uint32_t)RAD_BF16, ne1, srows(N1), (K1 + g - 1) / g),   /* w_odd_scale */
         opd(D, M * k, N),                                 /* y, in sorted order */
-#if RAD_SHAPES_IS_R4D
         opd_none(),                                       /* split -- optional */
+        opd_none(),                                       /* verify_cu_seqlens -- absent */
     };
     RAD_SHAPE_PICK(l);
 }
-
-#else
-        opd_none(),                                       /* split -- optional, none here */
-    };
-    RAD_SHAPE_PICK(l);
-}
+#if !RAD_SHAPES_IS_R4D
 
 extern "C" int RAD_SHAPES_FN(shape_moe_gemm_q)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     return moe_gemm_q_shape(p, n_p, operand, out, false);
@@ -2016,20 +2013,17 @@ static int moe_gemm_q_mod4_shape(const RadParam* p, int n_p, int operand, RadOpd
         opd_idx(ne + 1, 0, M * k + 1, -1),                /* expert_offset */
         wq(1), sq(1), wq(2), sq(2), wq(3), sq(3),         /* classes 1, 2, 3 */
         opd(D, M * k, N),                                 /* y -- in SORTED order */
-#if RAD_SHAPES_IS_R4D
         opd_none(),                                       /* split -- optional */
-    };
-    RAD_SHAPE_PICK(l);
-#else
-        opd_none(),                                       /* split -- optional, none here */
+        opd_none(),                                       /* verify_cu_seqlens -- absent */
     };
     RAD_SHAPE_PICK(l);
 }
+#if !RAD_SHAPES_IS_R4D
 extern "C" int RAD_SHAPES_FN(shape_moe_gemm_q_mod4)(const RadParam* p, int n_p, int operand,
                                          RadOpdDesc* out) {
     return moe_gemm_q_mod4_shape(p, n_p, operand, out, false);
-#endif
 }
+#endif
 extern "C" int RAD_SHAPES_FN(shape_moe_gemm_i8_mod4)(const RadParam* p, int n_p, int operand,
                                           RadOpdDesc* out) {
     return moe_gemm_q_mod4_shape(p, n_p, operand, out, true);

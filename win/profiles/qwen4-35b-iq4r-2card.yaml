@@ -14,9 +14,20 @@
 #
 # What the settings do:
 #   tp: 2                         each card holds about 10.8 GiB of weights (README; estimate).
-#   max-model-len 200000 x 8      eight requests; about 1 GiB of int8 KV a card for one full-length
+#   max-model-len 200000 x 12     twelve requests; about 1 GiB of int8 KV a card for one full-length
 #   kv-cache-dtype: i8            request (estimate).
+#   max-num-seqs 8 -> 12 (0.4.2; pending: kept only if the release's speed pass measures at least 10%
+#                                 more in all at 12 than at 8): the 0.4.1 speed card (2026-12-06, buses
+#                                 3 and 9) measured 866.8 tok/s at 8 requests and 1,283.4 at 16, with
+#                                 no refusal; the KV cache held 12.2 full-length (200K) sessions when
+#                                 the most was asked of it, so twelve is the most that fits.
 #   num-speculative-tokens: 3     the MTP layer, three chained drafts (the README's RDNA4 setting).
+#   draft-hybrid: on              prompt copies beside the drafter (since 0.4.2, as in
+#                                 qwen4-35b-1card-df2): where a sequence's last 8+ tokens occurred
+#                                 earlier in its prompt or output, the step verifies what followed
+#                                 there instead of the drafter's proposal. The verify decides, so
+#                                 the output law is the same; edit-style prompts (a text copied back
+#                                 with a small change) gain the most.
 #   checkpoint-slots: 32          32 linear-state snapshots in pinned host memory (about 2 GiB,
 #                                 estimate), so repeated long prompts reuse their prefix; 0 (the
 #                                 README's) keeps none, so every prompt prefills in full. Not auto:
@@ -61,10 +72,11 @@ models:
   qwen4-35b-a3b:
     model: D:/models/hf/rkcth/Qwen4-35B-A3B-Radiance-IQ4R-v4/qwen4-35b-a3b-iq4r-v4.rad
     tp: 2
-    max-num-seqs: 8
+    max-num-seqs: 12
     max-model-len: 200000
     kv-cache-dtype: i8
     num-speculative-tokens: 3
+    draft-hybrid: on
     checkpoint-slots: 32
     weight-prefetch: off
     ngram-placement: disk

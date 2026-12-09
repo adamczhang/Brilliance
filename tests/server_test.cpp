@@ -9,6 +9,9 @@
 #include "rad_plugin.h"
 
 #include "lora/slots.h"
+#include "sample/grammar.h"
+#include "sample/vocab_view.h"
+#include "server/adapters.h"
 #include "server/liveview.h"
 #include "server/metrics.h"
 #include "text/chat.h"
@@ -16,6 +19,8 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <random>
 #include <thread>
@@ -1446,6 +1451,7 @@ TEST(a_mapped_effort_reaches_the_template_as_the_deployments_word) {
         d.chat = &f.tmpl;
         ServerOptions o;
         o.reasoning_effort_map = m;
+        o.reasoning_effort_budgets["xhigh"] = ThinkingTokenRange{ 8, 64 };
         Server srv(d, o);
         const json j = json::parse(srv.router().call("GET", "/server_info").body);
         CHECK_EQ(j["request_defaults"]["reasoning_effort_map"].size(), m.size());
@@ -2234,6 +2240,48 @@ TEST(a_thinking_budget_reaches_the_engine_or_is_refused_by_name) {
 /* The deployment's budget applies to a request that names none, loses to one that does, and is
  * not applied where the block cannot be counted (it could not be held there). The startup check
  * says why a model cannot take it at all. */
+TEST(effort_ranges_follow_the_mapped_effort_and_requests_override_each_bound) {
+    Fixture f;
+    f.tmpl.think_close = "|";
+    f.tmpl.think_starts_open = true;
+    OaiLimits lim = f.limits();
+    lim.default_max_tokens = 1024;
+    lim.reasoning_effort_map = { { "medium", "high" } };
+    lim.reasoning_effort_budgets["high"] = ThinkingTokenRange{ 64, 512 };
+
+    OaiRequest mapped = chat_with(f, lim, R"("reasoning_effort":"medium")");
+    CHECK_EQ(mapped.sp.thinking_min_tokens, 64);
+    CHECK_EQ(mapped.sp.thinking_budget, 512);
+
+    OaiRequest each = chat_with(f, lim,
+        R"("reasoning_effort":"medium","reasoning":{"min_tokens":96,"max_tokens":384})");
+    CHECK_EQ(each.sp.thinking_min_tokens, 96);
+    CHECK_EQ(each.sp.thinking_budget, 384);
+
+    OaiRequest max_only = chat_with(f, lim,
+        R"("reasoning_effort":"medium","thinking_token_budget":256)");
+    CHECK_EQ(max_only.sp.thinking_min_tokens, 64);
+    CHECK_EQ(max_only.sp.thinking_budget, 256);
+
+    OaiRequest unlimited = chat_with(f, lim,
+        R"("reasoning_effort":"medium","reasoning":{"max_tokens":-1})");
+    CHECK_EQ(unlimited.sp.thinking_min_tokens, 64);
+    CHECK_EQ(unlimited.sp.thinking_budget, -1);
+
+    OaiRequest r;
+    ApiError e;
+    const std::string bad = R"({"messages":[{"role":"user","content":"hi"}],
+                                  "reasoning_effort":"medium",
+                                  "reasoning":{"min_tokens":513}})";
+    CHECK_EQ(parse_chat_request(bad, f.odeps(), lim, &r, &e), RAD_E_INVAL);
+    CHECK_EQ(e.param, std::string("reasoning.min_tokens"));
+
+    const std::string short_output =
+        R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium","max_tokens":65})";
+    CHECK_EQ(parse_chat_request(short_output, f.odeps(), lim, &r, &e), RAD_E_INVAL);
+    CHECK_EQ(e.param, std::string("reasoning.min_tokens"));
+}
+
 TEST(the_deployment_s_thinking_budget_is_a_default_a_request_can_override) {
     Fixture f;
     f.tmpl.think_close = "|";
@@ -2263,6 +2311,16 @@ TEST(the_deployment_s_thinking_budget_is_a_default_a_request_can_override) {
     g.tmpl.think_close = "|";
     g.tmpl.think_starts_open = true;
     CHECK(s.check_thinking_budget().empty());
+
+    o.default_thinking_budget = -1;
+    o.reasoning_effort_budgets["high"] = ThinkingTokenRange{ 8, 64 };
+    Server ranged(d, o);
+    CHECK(ranged.check_thinking_budget().empty());
+    const json info = json::parse(ranged.router().call("GET", "/server_info").body);
+    CHECK_EQ(info["request_defaults"]["reasoning_effort_budgets"]["high"]["min_tokens"], 8);
+    CHECK_EQ(info["request_defaults"]["reasoning_effort_budgets"]["high"]["max_tokens"], 64);
+    g.tmpl.think_close.clear();
+    CHECK(ranged.check_thinking_budget().find("effort 'high'") != std::string::npos);
 }
 
 /* ================================================================== timings */
@@ -3261,13 +3319,15 @@ TEST(local_operator_reads_all_three_legs) {
     CHECK(!ask("192.168.1.20:50122", "localhost:8000", nullptr, "0.0.0.0"));
 }
 
-/* The keyless remote switch (a trusted LAN, no key) drops the socket and Host legs at the one
- * predicate every guard reads, and keeps the Origin leg: a page in a LAN user's browser is still
- * refused, curl and the same-origin dashboard are not. */
+/* The keyless remote switch (a trusted LAN, no key) drops the socket and Host legs for read-only
+ * (GET/HEAD) dashboard and status routes only, keeps the Origin leg on every route, and keeps
+ * mutating methods (POST/PUT/DELETE) restricted to loopback. */
 TEST(local_operator_with_keyless_remote_access_drops_socket_and_host_but_keeps_origin) {
     const std::vector<std::string> pinned = {};
-    auto ask = [&](const char* peer, const char* host, const char* origin, bool remote_ok) {
+    auto ask = [&](const char* peer, const char* host, const char* origin, bool remote_ok,
+                   const char* method = "GET") {
         HttpRequest q;
+        q.method = method;
         q.peer = q.raw_peer = peer;
         if (host) q.headers["Host"] = host;
         if (origin) q.headers["Origin"] = origin;
@@ -3279,28 +3339,48 @@ TEST(local_operator_with_keyless_remote_access_drops_socket_and_host_but_keeps_o
     CHECK(ask("127.0.0.1:50122", "localhost:8000", nullptr, false));
     CHECK(!ask("127.0.0.1:50122", "box.lan:8000", nullptr, false));
     /* On: a LAN client with no Origin (curl, a script) and one whose Origin is its own Host (the
-     * dashboard served by this server) pass, under any Host. */
-    CHECK(ask("192.168.1.20:50122", "box.lan:8000", nullptr, true));
-    CHECK(ask("192.168.1.20:50122", "192.168.1.5:8000", "http://192.168.1.5:8000", true));
-    CHECK(ask("127.0.0.1:50122", "public.example:8000", nullptr, true));   /* the localhost proxy */
+     * dashboard served by this server) pass on GET/HEAD, under any Host. */
+    CHECK(ask("192.168.1.20:50122", "box.lan:8000", nullptr, true, "GET"));
+    CHECK(ask("192.168.1.20:50122", "box.lan:8000", nullptr, true, "HEAD"));
+    CHECK(ask("192.168.1.20:50122", "192.168.1.5:8000", "http://192.168.1.5:8000", true, "GET"));
+    CHECK(ask("127.0.0.1:50122", "public.example:8000", nullptr, true, "GET"));
+    /* On: mutating methods from remote peers (or through a non-loopback Host) remain refused;
+     * loopback callers on localhost still pass. */
+    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", nullptr, true, "POST"));
+    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", nullptr, true, "DELETE"));
+    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", nullptr, true, "PUT"));
+    CHECK(!ask("127.0.0.1:50122", "public.example:8000", nullptr, true, "POST"));
+    CHECK(ask("127.0.0.1:50122", "localhost:8000", nullptr, true, "POST"));
+    CHECK(ask("127.0.0.1:50122", "localhost:8000", nullptr, true, "DELETE"));
     /* On: a foreign Origin is still refused, from the LAN and from loopback alike. */
-    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", "http://evil.test", true));
-    CHECK(!ask("127.0.0.1:50122", "localhost:8000", "http://evil.test", true));
+    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", "http://evil.test", true, "GET"));
+    CHECK(!ask("127.0.0.1:50122", "localhost:8000", "http://evil.test", true, "GET"));
 }
 
-/* The same switch through a real guarded route: /diagnostics, off and on. */
+/* The same switch through real routes: read-only dashboard/status routes open to the LAN, while
+ * mutating admin routes stay restricted to loopback even when keyless_remote_access is on. */
 TEST(diagnostics_opens_to_the_lan_only_with_keyless_remote_access) {
     FakeScheduler sched;
     FakeTokenizer tok;
     Deps d;
     d.sched = &sched;
     d.tok = &tok;
+    d.save_prefix_cache = [](const std::string&, Deps::PrefixCacheSaveResult*, std::string* err) {
+        if (err) err->clear();
+        return RAD_OK;
+    };
     ServerOptions o;
     o.model_id = "test-model";
+    o.max_seqs = 8;
     o.diagnostics_json = [] { return std::string(R"({"findings":[]})"); };
-    auto from = [](Server& s, const char* peer, const char* host, const char* origin = nullptr) {
+    o.lora_load = [](const std::string&, const std::string&, std::string*) { return RAD_OK; };
+    o.lora_unload = [](const std::string&, std::string*, int*) { return RAD_OK; };
+    auto call = [](Server& s, const char* method, const char* path, const char* peer,
+                   const char* host, const char* body = "", const char* origin = nullptr) {
         HttpRequest q;
-        q.path = "/diagnostics";
+        q.method = method;
+        q.path = path;
+        q.body = body;
         q.peer = peer;
         q.raw_peer = peer;
         q.headers["Host"] = host;
@@ -3308,13 +3388,31 @@ TEST(diagnostics_opens_to_the_lan_only_with_keyless_remote_access) {
         return s.router().dispatch(q).status;
     };
     Server off(d, o);
-    CHECK_EQ(from(off, "192.168.1.20:50122", "box.lan:8000"), 403);
-    CHECK_EQ(from(off, "127.0.0.1:50122", "localhost:8000"), 200);
+    CHECK_EQ(call(off, "GET", "/diagnostics", "192.168.1.20:50122", "box.lan:8000"), 403);
+    CHECK_EQ(call(off, "GET", "/diagnostics", "127.0.0.1:50122", "localhost:8000"), 200);
     o.keyless_remote_access = true;
     Server on(d, o);
-    CHECK_EQ(from(on, "192.168.1.20:50122", "box.lan:8000"), 200);
-    CHECK_EQ(from(on, "192.168.1.20:50122", "box.lan:8000", "http://box.lan:8000"), 200);
-    CHECK_EQ(from(on, "192.168.1.20:50122", "box.lan:8000", "http://evil.test"), 403);
+    CHECK_EQ(call(on, "GET", "/diagnostics", "192.168.1.20:50122", "box.lan:8000"), 200);
+    CHECK_EQ(call(on, "GET", "/diagnostics", "192.168.1.20:50122", "box.lan:8000", "",
+                  "http://box.lan:8000"), 200);
+    CHECK_EQ(call(on, "GET", "/diagnostics", "192.168.1.20:50122", "box.lan:8000", "",
+                  "http://evil.test"), 403);
+    /* Mutating admin routes stay 403 for remote callers even with keyless_remote_access on. */
+    CHECK_EQ(call(on, "POST", "/admin/prefix-cache/save", "192.168.1.20:50122", "box.lan:8000",
+                  "{}"), 403);
+    CHECK_EQ(call(on, "POST", "/admin/max-in-flight", "192.168.1.20:50122", "box.lan:8000",
+                  R"({"max_in_flight":2})"), 403);
+    CHECK_EQ(call(on, "POST", "/reset_prefix_cache", "192.168.1.20:50122", "box.lan:8000"), 403);
+    CHECK_EQ(call(on, "POST", "/admin/control-vector", "192.168.1.20:50122", "box.lan:8000",
+                  R"({"enabled":true})"), 403);
+    CHECK_EQ(call(on, "DELETE", "/sessions/s1", "192.168.1.20:50122", "box.lan:8000"), 403);
+    CHECK_EQ(call(on, "POST", "/v1/load_lora_adapter", "192.168.1.20:50122", "box.lan:8000",
+                  R"({"lora_name":"a","lora_path":"/tmp/a"})"), 403);
+    /* Loopback without an API key still reaches mutating admin routes. */
+    CHECK_EQ(call(on, "POST", "/admin/max-in-flight", "127.0.0.1:50122", "localhost:8000",
+                  R"({"max_in_flight":2})"), 200);
+    CHECK_EQ(call(on, "POST", "/admin/prefix-cache/save", "127.0.0.1:50122", "localhost:8000",
+                  "{}"), 200);
 }
 
 /* The warning names the switch, the bind address and each concrete risk, and is logged at warn
@@ -3330,10 +3428,8 @@ TEST(the_keyless_remote_access_warning_names_the_risks_and_the_bind_address) {
     CHECK(has(wide, "port 8000"));
     CHECK(has(wide, "listens on 0.0.0.0"));
     CHECK(has(wide, "NEVER face the public internet"));
-    CHECK(has(wide, "load LoRA adapters and switch the control vector"));
-    CHECK(has(wide, "malicious adapter file"));
     CHECK(has(wide, "kernel, boot parameters, PCI layout, memory limits"));
-    CHECK(has(wide, "delete other clients' sessions and the prefix cache"));
+    CHECK(has(wide, "restricted to loopback"));
     CHECK(has(wide, "foreign Origin"));
     CHECK(has(one, "listens on 192.168.1.5"));
 }
@@ -5006,8 +5102,7 @@ TEST(a_responses_request_becomes_the_chat_request_it_means) {
         "model":"m","instructions":"Be terse.","max_output_tokens":7,
         "reasoning":{"effort":"low"},"top_k":5,
         "text":{"format":{"type":"json_schema","name":"a","schema":{"type":"object"}}},
-        "tools":[{"type":"function","name":"get","parameters":{"type":"object"}},
-                 {"type":"web_search"}],
+        "tools":[{"type":"function","name":"get","parameters":{"type":"object"}}],
         "input":[
           {"role":"user","content":"weather?"},
           {"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"think"}]},
@@ -5020,7 +5115,7 @@ TEST(a_responses_request_becomes_the_chat_request_it_means) {
     CHECK_EQ(c["messages"][2].value("reasoning_content", ""), std::string("think"));
     CHECK_EQ(c["messages"][2]["tool_calls"][0].value("id", ""), std::string("c1"));
     CHECK_EQ(c["messages"][3].value("role", ""), std::string("tool"));
-    CHECK_EQ(c["tools"].size(), (size_t)1);                       /* web_search left out */
+    CHECK_EQ(c["tools"].size(), (size_t)1);
     CHECK_EQ(c.value("max_tokens", 0), 7);
     CHECK_EQ(c.value("reasoning_effort", ""), std::string("low"));
     CHECK_EQ(c.value("top_k", 0), 5);                             /* passed through */
@@ -5039,6 +5134,32 @@ TEST(a_responses_request_becomes_the_chat_request_it_means) {
 
     CHECK(responses_to_chat(R"({"input":"x","previous_response_id":"resp_1"})", lim, &chat,
                             &echo, &e) < 0);
+
+    /* Unsupported tool types (tool_search, web_search, non-function inside a namespace) are
+     * refused with 400 rather than silently dropped. */
+    CHECK_EQ(responses_to_chat(R"({"input":"x","tools":[{"type":"tool_search"}]})",
+                               lim, &chat, &echo, &e), RAD_E_UNSUPPORTED);
+    CHECK_EQ(e.status, 400);
+    CHECK_EQ(e.param, std::string("tools"));
+    CHECK(has(e.message, "tool_search"));
+
+    CHECK_EQ(responses_to_chat(R"({"input":"x","tools":[{"type":"web_search"}]})",
+                               lim, &chat, &echo, &e), RAD_E_UNSUPPORTED);
+    CHECK_EQ(e.status, 400);
+
+    CHECK_EQ(responses_to_chat(
+                 R"({"input":"x","tools":[{"type":"namespace","name":"crm","tools":[{"type":"custom","name":"raw"}]}]})",
+                 lim, &chat, &echo, &e), RAD_E_UNSUPPORTED);
+    CHECK_EQ(e.status, 400);
+    CHECK_EQ(e.param, std::string("tools[].tools"));
+
+    Fixture f;
+    const HttpResponse r = f.post("/v1/responses",
+                                  R"({"model":"m","input":"x","tools":[{"type":"tool_search"}]})");
+    CHECK_EQ(r.status, 400);
+    const json err = json::parse(r.body)["error"];
+    CHECK_EQ(str_at(err, "param"), std::string("tools"));
+    CHECK(has(str_at(err, "message"), "tool_search"));
 }
 
 /* A namespace groups function tools (Codex sends every MCP server's tools that way). They reach
@@ -5052,15 +5173,14 @@ TEST(a_namespaces_tools_are_offered_flat_and_answered_apart) {
     CHECK_OK(responses_to_chat(R"({
         "tools":[{"type":"function","name":"plain","parameters":{"type":"object"}},
                  {"type":"namespace","name":"crm","description":"d","tools":[
-                    {"type":"function","name":"find","parameters":{"type":"object"}},
-                    {"type":"custom","name":"raw"}]}],
+                    {"type":"function","name":"find","parameters":{"type":"object"}}]}],
         "tool_choice":{"type":"function","namespace":"crm","name":"find"},
         "input":[{"role":"user","content":"x"},
                  {"type":"function_call","call_id":"c1","namespace":"crm","name":"find","arguments":"{}"},
                  {"type":"function_call_output","call_id":"c1","output":"y"}]})",
         lim, &chat, &echo, &e, &ns));
     const json c = json::parse(chat);
-    CHECK_EQ(c["tools"].size(), (size_t)2);                       /* the custom tool left out */
+    CHECK_EQ(c["tools"].size(), (size_t)2);
     CHECK_EQ(c["tools"][1]["function"].value("name", ""), std::string("crm__find"));
     CHECK_EQ(c["messages"][1]["tool_calls"][0]["function"].value("name", ""), std::string("crm__find"));
     CHECK_EQ(c["tool_choice"]["function"].value("name", ""), std::string("crm__find"));
@@ -5845,6 +5965,7 @@ TEST(every_request_key_is_served_refused_or_ignored_as_its_list_says) {
         { "n", { 2, none } }, { "seed", { 1, none } }, { "stop", { json::parse(R"(["zz"])"), none } },
         { "max_tokens", { 4, none } }, { "max_output_tokens", { 4, none } },
         { "max_new_tokens", { 4, none } }, { "n_predict", { 4, none } },
+        { "min_tokens", { 2, none } }, { "stop_token_ids", { json::parse(R"([10,11])"), none } },
         { "temperature", { 0.5, none } },
         { "top_p", { 0.9, none } }, { "top_k", { 5, none } }, { "min_p", { 0.1, none } },
         { "typical_p", { 0.9, none } }, { "typ_p", { 0.9, none } },
@@ -5857,6 +5978,11 @@ TEST(every_request_key_is_served_refused_or_ignored_as_its_list_says) {
         { "dry_sequence_breakers", { json::parse(R"(["\n"])"), none } },
         { "samplers", { json::parse(R"(["top_k","temperature"])"), none } },
         { "grammar", { "root ::= \"a\"", none } }, { "json_schema", { json::parse(R"({"type":"object"})"), none } },
+        { "structured_outputs", { json::parse(R"({"choice":["a","b"]})"), none } },
+        { "guided_json", { json::parse(R"({"type":"object"})"), none } },
+        { "guided_regex", { "[a-z]+", none } },
+        { "guided_choice", { json::parse(R"(["a","b"])"), none } },
+        { "guided_grammar", { "root ::= \"a\"", none } },
         { "priority", { 1, none } }, { "ignore_eos", { false, none } },
         { "timings_per_token", { true, json::parse(R"({"stream":true})") } },
         { "return_progress", { true, json::parse(R"({"stream":true})") } },
@@ -8057,23 +8183,25 @@ TEST(admin_prefix_cache_save) {
         CHECK_EQ(j["bytes"].get<int64_t>(), 65536);
     }
 
-    /* Explicit path (and optional model field) passes through. */
+    /* Optional model field (and explicit null path) saves to the configured path. */
     {
         const HttpResponse r = f.post("/admin/prefix-cache/save",
-                                      R"({"model":"test","path":"/tmp/on-demand.pcs"})");
+                                      R"({"model":"test","path":null})");
         CHECK_EQ(r.status, 200);
-        CHECK_EQ(last_path, "/tmp/on-demand.pcs");
+        CHECK_EQ(last_path, "");
         const json j = json::parse(r.body);
-        CHECK_EQ(j["path"].get<std::string>(), "/tmp/on-demand.pcs");
+        CHECK_EQ(j["path"].get<std::string>(), "/var/cache/default.pcs");
     }
 
-    /* Bad body and non-string path return 400. */
+    /* Client-supplied path is rejected with 400 so HTTP callers cannot overwrite arbitrary files. */
     {
+        CHECK_EQ(f.post("/admin/prefix-cache/save",
+                        R"({"model":"test","path":"/tmp/on-demand.pcs"})").status, 400);
         CHECK_EQ(f.post("/admin/prefix-cache/save", "not-json").status, 400);
         CHECK_EQ(f.post("/admin/prefix-cache/save", R"({"path":123})").status, 400);
     }
 
-    /* Error code mapping: RAD_E_INVAL -> 400, RAD_E_UNSUPPORTED -> 501, RAD_E_IO -> 500. */
+    /* Error code mapping: RAD_E_INVAL -> 400, RAD_E_UNSUPPORTED -> 501, RAD_E_STATE -> 429, RAD_E_IO -> 500. */
     {
         next_rc = RAD_E_INVAL;
         next_why = "no path given";
@@ -8081,6 +8209,9 @@ TEST(admin_prefix_cache_save) {
         next_rc = RAD_E_UNSUPPORTED;
         next_why = "no host tier";
         CHECK_EQ(f.post("/admin/prefix-cache/save", "{}").status, 501);
+        next_rc = RAD_E_STATE;
+        next_why = "already saving";
+        CHECK_EQ(f.post("/admin/prefix-cache/save", "{}").status, 429);
         next_rc = RAD_E_IO;
         next_why = "disk full";
         CHECK_EQ(f.post("/admin/prefix-cache/save", "{}").status, 500);
@@ -8096,6 +8227,1098 @@ TEST(admin_prefix_cache_save) {
         q.peer = "192.0.2.10";
         const HttpResponse r = f.srv->router().dispatch(q);
         CHECK_EQ(r.status, 403);
+    }
+}
+
+TEST(oai_lenient_default_emits_ignored_fields_header_and_strict_api_rejects) {
+    auto hdr = [](const HttpResponse& r, const std::string& name) -> std::string {
+        for (const auto& h : r.headers)
+            if (h.first == name) return h.second;
+        return std::string();
+    };
+
+    /* Default (lenient) mode: unknown fields are accepted with HTTP 200 and listed sanitized in
+     * X-Radiance-Ignored-Fields on both non-streaming and streaming responses. */
+    {
+        Fixture f;
+        f.sched.reply = "hello";
+
+        /* Known fields only -> no X-Radiance-Ignored-Fields header emitted. */
+        const HttpResponse clean = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"hi"}],
+            "max_tokens":16
+        })");
+        CHECK_EQ(clean.status, 200);
+        CHECK_EQ(hdr(clean, "X-Radiance-Ignored-Fields"), std::string(""));
+
+        /* Unknown fields -> HTTP 200 + sanitized comma-separated header (CRLF/control chars scrubbed). */
+        const HttpResponse r = f.post("/v1/chat/completions",
+            "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+            "\"custom_client_flag\":true,\"bad\\r\\nkey,1\":42}");
+        CHECK_EQ(r.status, 200);
+        const std::string ig = hdr(r, "X-Radiance-Ignored-Fields");
+        CHECK(ig.find("custom_client_flag") != std::string::npos);
+        CHECK(ig.find("bad__key_1") != std::string::npos);
+        CHECK(ig.find('\r') == std::string::npos);
+        CHECK(ig.find('\n') == std::string::npos);
+
+        /* Streaming response also emits X-Radiance-Ignored-Fields. */
+        const HttpResponse rs = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "stream":true,
+            "messages":[{"role":"user","content":"hi"}],
+            "client_trace_id":"abc"
+        })");
+        CHECK_EQ(rs.status, 200);
+        CHECK(rs.streaming());
+        CHECK_EQ(hdr(rs, "X-Radiance-Ignored-Fields"), std::string("client_trace_id"));
+        std::string chunk;
+        while (rs.next(chunk)) {}
+        if (rs.on_close) rs.on_close(true);
+
+        /* /v1/completions also emits X-Radiance-Ignored-Fields in lenient mode. */
+        const HttpResponse rc = f.post("/v1/completions", R"({
+            "model":"test-model",
+            "prompt":"hi",
+            "extra_vendor_knob":123
+        })");
+        CHECK_EQ(rc.status, 200);
+        CHECK_EQ(hdr(rc, "X-Radiance-Ignored-Fields"), std::string("extra_vendor_knob"));
+    }
+
+    /* Opt-in --strict-api: unrecognized fields return HTTP 400 naming the field(s). */
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) { o.strict_api = true; } });
+        f.sched.reply = "hello";
+
+        const HttpResponse ok = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"hi"}],
+            "max_tokens":16
+        })");
+        CHECK_EQ(ok.status, 200);
+
+        const HttpResponse bad_chat = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"hi"}],
+            "mystery_param":true
+        })");
+        CHECK_EQ(bad_chat.status, 400);
+        CHECK(bad_chat.body.find("mystery_param") != std::string::npos);
+        CHECK(bad_chat.body.find("--strict-api") != std::string::npos);
+
+        const HttpResponse bad_cmpl = f.post("/v1/completions", R"({
+            "model":"test-model",
+            "prompt":"hi",
+            "unknown_completion_opt":7
+        })");
+        CHECK_EQ(bad_cmpl.status, 400);
+        CHECK(bad_cmpl.body.find("unknown_completion_opt") != std::string::npos);
+    }
+}
+
+TEST(oai_min_tokens_and_stop_token_ids) {
+    Fixture f;
+    /* FakeTokenizer maps each ASCII byte directly to its byte value as token id. */
+    f.sched.reply = "abcXYZ";
+
+    /* 1. min_tokens and stop_token_ids are parsed and forwarded on Request::sp. */
+    {
+        const HttpResponse r = f.post("/v1/completions", R"({
+            "model":"test-model",
+            "prompt":"hi",
+            "max_tokens":16,
+            "min_tokens":2,
+            "stop_token_ids":[88, 89]
+        })");
+        CHECK_EQ(r.status, 200);
+        REQUIRE(!f.sched.seen.empty());
+        const Request& rq = f.sched.seen.back();
+        CHECK_EQ(rq.sp.min_tokens, 2);
+        CHECK_EQ(rq.sp.stop_token_ids.size(), 2u);
+        CHECK_EQ(rq.sp.stop_token_ids[0], 88);
+        CHECK_EQ(rq.sp.stop_token_ids[1], 89);
+
+        /* Token 88 is 'X' (at output index 3 >= min_tokens=2), so output stops at "abc"! */
+        const json j = json::parse(r.body);
+        CHECK_EQ(j["choices"][0]["text"].get<std::string>(), std::string("abc"));
+        CHECK_EQ(j["choices"][0]["finish_reason"].get<std::string>(), std::string("stop"));
+    }
+
+    /* 2. stop_token_ids does NOT fire while output index < min_tokens. */
+    {
+        f.sched.reply = "XabcXdef";
+        const HttpResponse r = f.post("/v1/completions", R"({
+            "model":"test-model",
+            "prompt":"hi",
+            "max_tokens":16,
+            "min_tokens":2,
+            "stop_token_ids":[88]
+        })");
+        CHECK_EQ(r.status, 200);
+        const json j = json::parse(r.body);
+        /* First 'X' (idx 0 < 2) ignored; second 'X' (idx 4 >= 2) stops -> "Xabc". */
+        CHECK_EQ(j["choices"][0]["text"].get<std::string>(), std::string("Xabc"));
+    }
+
+    /* 3. Validation refusals: negative min_tokens, overflow min_tokens, min_tokens > max_tokens,
+     * bad stop_token_ids. */
+    CHECK_EQ(f.post("/v1/completions", R"({"prompt":"hi","min_tokens":-1})").status, 400);
+    CHECK_EQ(f.post("/v1/completions", R"({"prompt":"hi","min_tokens":5000000000})").status, 400);
+    CHECK_EQ(f.post("/v1/completions", R"({"prompt":"hi","max_tokens":4,"min_tokens":5})").status, 400);
+    CHECK_EQ(f.post("/v1/completions", R"({"prompt":"hi","stop_token_ids":"bad"})").status, 400);
+    CHECK_EQ(f.post("/v1/completions", R"({"prompt":"hi","stop_token_ids":[-1]})").status, 400);
+    CHECK_EQ(f.post("/v1/completions", R"({"prompt":"hi","stop_token_ids":["a"]})").status, 400);
+}
+
+TEST(oai_structured_outputs_and_guided_fields) {
+    Fixture f;
+    f.sched.reply = "yes";
+
+    /* guided_choice -> GBNF alternation */
+    {
+        const HttpResponse r = f.post("/v1/completions", R"({
+            "model":"test-model",
+            "prompt":"pick:",
+            "guided_choice":["yes","no","maybe"]
+        })");
+        CHECK_EQ(r.status, 200);
+        REQUIRE(!f.sched.seen.empty());
+        const std::string& g = f.sched.seen.back().sp.grammar;
+        CHECK(g.find("\"yes\"") != std::string::npos);
+        CHECK(g.find("\"no\"") != std::string::npos);
+        CHECK(g.find("\"maybe\"") != std::string::npos);
+    }
+
+    /* guided_regex -> GBNF grammar */
+    {
+        const HttpResponse r = f.post("/v1/completions", R"({
+            "model":"test-model",
+            "prompt":"code:",
+            "guided_regex":"^[A-Z]{2}-[0-9]+$"
+        })");
+        CHECK_EQ(r.status, 200);
+        REQUIRE(!f.sched.seen.empty());
+        const std::string& g = f.sched.seen.back().sp.grammar;
+        CHECK(g.find("root ::=") != std::string::npos);
+        CHECK(g.find("[A-Z]{2}") != std::string::npos);
+        CHECK(g.find("[0-9]+") != std::string::npos);
+    }
+
+    /* guided_json (object AND JSON-encoded string) -> JSON Schema grammar */
+    {
+        const HttpResponse r1 = f.post("/v1/completions", R"({
+            "model":"test-model",
+            "prompt":"json:",
+            "guided_json":{"type":"object","properties":{"k":{"type":"string"}}}
+        })");
+        CHECK_EQ(r1.status, 200);
+        CHECK(!f.sched.seen.back().sp.grammar.empty());
+
+        const HttpResponse r2 = f.post("/v1/completions", R"({
+            "model":"test-model",
+            "prompt":"json:",
+            "guided_json":"{\"type\":\"object\"}"
+        })");
+        CHECK_EQ(r2.status, 200);
+        CHECK(!f.sched.seen.back().sp.grammar.empty());
+    }
+
+    /* guided_grammar -> direct GBNF */
+    {
+        const HttpResponse r = f.post("/v1/completions", R"({
+            "model":"test-model",
+            "prompt":"g:",
+            "guided_grammar":"root ::= \"ok\"\n"
+        })");
+        CHECK_EQ(r.status, 200);
+        CHECK_EQ(f.sched.seen.back().sp.grammar, std::string("root ::= \"ok\"\n"));
+    }
+
+    /* structured_outputs container: json, json_object, regex, choice, grammar */
+    {
+        CHECK_EQ(f.post("/v1/completions", R"({
+            "prompt":"a","structured_outputs":{"choice":["red","blue"]}
+        })").status, 200);
+        CHECK(f.sched.seen.back().sp.grammar.find("\"red\"") != std::string::npos);
+
+        CHECK_EQ(f.post("/v1/completions", R"({
+            "prompt":"a","structured_outputs":{"regex":"\\d{4}"}
+        })").status, 200);
+        CHECK(f.sched.seen.back().sp.grammar.find("[0-9]{4}") != std::string::npos);
+
+        CHECK_EQ(f.post("/v1/completions", R"({
+            "prompt":"a","structured_outputs":{"json_object":true}
+        })").status, 200);
+        CHECK(!f.sched.seen.back().sp.grammar.empty());
+
+        CHECK_EQ(f.post("/v1/completions", R"({
+            "prompt":"a","structured_outputs":{"json":{"type":"object"}}
+        })").status, 200);
+        CHECK(!f.sched.seen.back().sp.grammar.empty());
+
+        CHECK_EQ(f.post("/v1/completions", R"({
+            "prompt":"a","structured_outputs":{"grammar":"root ::= \"hi\"\n"}
+        })").status, 200);
+        CHECK_EQ(f.sched.seen.back().sp.grammar, std::string("root ::= \"hi\"\n"));
+    }
+
+    /* Also works on /v1/chat/completions. */
+    {
+        const HttpResponse r = f.post("/v1/chat/completions", R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"yes or no?"}],
+            "guided_choice":["yes","no"]
+        })");
+        CHECK_EQ(r.status, 200);
+        CHECK(f.sched.seen.back().sp.grammar.find("\"yes\"") != std::string::npos);
+    }
+
+    /* Conflict & invalid input refusals */
+    CHECK_EQ(f.post("/v1/completions", R"({
+        "prompt":"a","guided_choice":["a"],"guided_regex":"a"
+    })").status, 400);
+    CHECK_EQ(f.post("/v1/completions", R"({
+        "prompt":"a","structured_outputs":{"choice":["a"],"regex":"a"}
+    })").status, 400);
+    CHECK_EQ(f.post("/v1/completions", R"({
+        "prompt":"a","guided_choice":[]
+    })").status, 400);
+    CHECK_EQ(f.post("/v1/completions", R"({
+        "prompt":"a","guided_regex":"(unclosed"
+    })").status, 400);
+    CHECK_EQ(f.post("/v1/completions", R"({
+        "prompt":"a","structured_outputs":{"unknown_constraint":"x"}
+    })").status, 400);
+
+    /* Huge guided_choice array refused before copying. */
+    {
+        std::string body = R"({"prompt":"a","guided_choice":[)";
+        for (int i = 0; i < 4097; ++i) {
+            if (i) body += ",";
+            body += "\"x\"";
+        }
+        body += "]}";
+        CHECK_EQ(f.post("/v1/completions", body).status, 400);
+    }
+
+    /* clamp_max_tokens enforces min_tokens <= max_tokens_cap even when max_ctx == 0. */
+    {
+        OaiLimits lim = f.limits();
+        lim.max_ctx = 0;
+        lim.max_tokens_cap = 10;
+        OaiRequest req;
+        ApiError err;
+        const int rc = parse_completion_request(
+            R"({"prompt":"hi","min_tokens":20,"max_tokens":50})", f.odeps(), lim, &req, &err);
+        CHECK_EQ(rc, RAD_E_INVAL);
+        CHECK_EQ(err.param, std::string("min_tokens"));
+    }
+
+    /* stop_token_ids stays hard-capped at 256 even when lim.max_stops == INT64_MAX (precheck). */
+    {
+        OaiLimits lim = f.limits();
+        lim.max_stops = INT64_MAX;
+        std::string body = R"({"prompt":"hi","stop_token_ids":[)";
+        for (int i = 0; i < 257; ++i) {
+            if (i) body += ",";
+            body += std::to_string(i);
+        }
+        body += "]}";
+        OaiRequest req;
+        ApiError err;
+        CHECK_EQ(parse_completion_request(body, f.odeps(), lim, &req, &err), RAD_E_INVAL);
+        CHECK_EQ(err.param, std::string("stop_token_ids"));
+    }
+
+    /* response_format on /v1/completions is accepted (not reported as ignored, passes strict). */
+    {
+        Fixture fs(Fixture::Tweak{ [](ServerOptions& o, Deps&) { o.strict_api = true; } });
+        fs.sched.reply = "{}";
+        const HttpResponse r = fs.post("/v1/completions", R"({
+            "model":"test-model","prompt":"hi","response_format":{"type":"json_object"}
+        })");
+        CHECK_EQ(r.status, 200);
+        for (const auto& kv : r.headers)
+            CHECK(kv.first != "X-Radiance-Ignored-Fields");
+    }
+}
+
+/* End-to-end production path: real ChatTemplateBridge with non-empty generation_prompt
+ * (`<|im_start|>assistant\n`) + parse_chat_request + GrammarBridge + grammar_create for
+ * guided_choice, guided_regex, guided_grammar, and structured_outputs, plus reasoning wrap. */
+TEST(oai_chat_guided_fields_work_with_real_chat_template_bridge) {
+    /* Minimal ChatML Jinja template whose generation_prompt is `<|im_start|>assistant\n`. */
+    const std::string tmpl =
+        "{%- for m in messages -%}"
+        "<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}"
+        "<|im_start|>assistant\n"
+        "{%- endif -%}";
+
+    VocabBuild vb;
+    vb.tokens = { "<unk>", "<|im_end|>", "<|im_start|>" };
+    vb.types  = { RAD_TT_UNKNOWN, RAD_TT_CONTROL, RAD_TT_CONTROL };
+    for (int c = 1; c < 128; ++c) {
+        vb.tokens.push_back(std::string(1, (char)c));
+        vb.types.push_back(RAD_TT_NORMAL);
+    }
+    vb.bos = -1;
+    vb.eos = 1;
+    vb.chat_template = tmpl;
+    Vocab vocab;
+    REQUIRE_EQ(vocab.load(std::move(vb)), RAD_OK);
+
+    SimpleVocab vv;
+    vv.add("<unk>");
+    vv.add("<|im_end|>", /*eog=*/true);
+    vv.add("<|im_start|>");
+    for (int c = 1; c < 128; ++c) vv.add(std::string(1, (char)c));
+
+    server::ChatTemplateBridge chat_bridge;
+    REQUIRE_EQ(chat_bridge.init(vocab), RAD_OK);
+    server::GrammarBridge gram_bridge(&vv);
+
+    Fixture f;
+    OaiDeps deps = f.odeps();
+    deps.chat    = &chat_bridge;
+    deps.grammar = &gram_bridge;
+
+    auto run_chat_case = [&](const std::string& extra_json, const std::string& good_reply,
+                             const std::string& bad_reply) {
+        const std::string body =
+            R"({"model":"test-model","messages":[{"role":"user","content":"go"}],)" +
+            extra_json + "}";
+        OaiRequest req;
+        ApiError err;
+        REQUIRE_EQ(parse_chat_request(body, deps, f.limits(), &req, &err), RAD_OK);
+        CHECK(!req.sp.grammar.empty());
+        CHECK(req.sp.grammar_prefix.empty()); /* raw caller grammar must NOT replay generation_prompt */
+        REQUIRE(req.sp.grammar_program != nullptr);
+
+        GrammarSpec spec;
+        spec.kind   = GrammarKind::Gbnf;
+        spec.text   = req.sp.grammar;
+        spec.prefix = req.sp.grammar_prefix;
+        std::unique_ptr<GrammarBackend> gb;
+        std::string gerr;
+        REQUIRE_EQ(grammar_create(spec, vv, &gb, &gerr), RAD_OK);
+
+        /* Advance byte-tokens for good_reply -> must succeed and reach complete(). */
+        for (unsigned char ch : good_reply) {
+            const int32_t tid = 2 + (int32_t)ch;
+            CHECK_OK(gb->accept_token(tid));
+        }
+        CHECK(gb->complete());
+
+        /* Advance byte-tokens for bad_reply on a fresh walker -> must fail or be incomplete. */
+        std::unique_ptr<GrammarBackend> gb2;
+        REQUIRE_EQ(grammar_create(spec, vv, &gb2, &gerr), RAD_OK);
+        bool accepted_all = true;
+        for (unsigned char ch : bad_reply) {
+            const int32_t tid = 2 + (int32_t)ch;
+            if (gb2->accept_token(tid) < 0) { accepted_all = false; break; }
+        }
+        CHECK(!accepted_all || !gb2->complete());
+    };
+
+    run_chat_case(R"("guided_choice":["yes","no"])", "yes", "maybe");
+    run_chat_case(R"("guided_regex":"^[A-Z]{2}-[0-9]{2}$")", "AB-42", "ab-42");
+    run_chat_case(R"("guided_grammar":"root ::= \"ok\"\n")", "ok", "no");
+    run_chat_case(R"("structured_outputs":{"choice":["red","blue"]})", "red", "green");
+    run_chat_case(R"("structured_outputs":{"regex":"[0-9]{3}"})", "123", "12a");
+
+    /* Combining tools with a raw caller grammar must be refused cleanly. */
+    {
+        const std::string body = R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"go"}],
+            "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],
+            "guided_choice":["yes","no"]
+        })";
+        OaiRequest req;
+        ApiError err;
+        CHECK(parse_chat_request(body, deps, f.limits(), &req, &err) < 0);
+    }
+
+    /* Reasoning template (generation_prompt opens `<think>\n`, `starts_open == true`): raw
+     * caller grammars must be wrapped behind the reasoning block so the model thinks inside
+     * `<think>...</think>` and emits the constrained answer into `content`. */
+    {
+        const std::string think_tmpl =
+            "{%- for m in messages -%}"
+            "<|im_start|>{{ m['role'] }}\n"
+            "{%- if m['role'] == 'assistant' and m.get('reasoning_content') -%}"
+            "<think>\n{{ m['reasoning_content'] }}\n</think>\n"
+            "{%- endif -%}"
+            "{{ m['content'] }}<|im_end|>\n"
+            "{%- endfor -%}"
+            "{%- if add_generation_prompt -%}"
+            "{{- '<|im_start|>assistant\n<think>\n' }}"
+            "{%- endif -%}";
+
+        VocabBuild tvb;
+        tvb.tokens = { "<unk>", "<|im_end|>", "<|im_start|>", "<think>", "</think>" };
+        tvb.types  = { RAD_TT_UNKNOWN, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL };
+        for (int c = 1; c < 128; ++c) {
+            tvb.tokens.push_back(std::string(1, (char)c));
+            tvb.types.push_back(RAD_TT_NORMAL);
+        }
+        tvb.bos = -1;
+        tvb.eos = 1;
+        tvb.chat_template = think_tmpl;
+        Vocab tvocab;
+        REQUIRE_EQ(tvocab.load(std::move(tvb)), RAD_OK);
+
+        SimpleVocab tvv;
+        tvv.add("<unk>");
+        tvv.add("<|im_end|>", /*eog=*/true);
+        tvv.add("<|im_start|>");
+        tvv.add("<think>");
+        tvv.add("</think>");
+        for (int c = 1; c < 128; ++c) tvv.add(std::string(1, (char)c));
+
+        server::ChatTemplateBridge tchat;
+        REQUIRE_EQ(tchat.init(tvocab), RAD_OK);
+        server::GrammarBridge tgram(&tvv);
+
+        OaiDeps tdeps = f.odeps();
+        tdeps.chat    = &tchat;
+        tdeps.grammar = &tgram;
+
+        const std::string body = R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"pick"}],
+            "guided_choice":["yes","no"]
+        })";
+        OaiRequest req;
+        ApiError err;
+        REQUIRE_EQ(parse_chat_request(body, tdeps, f.limits(), &req, &err), RAD_OK);
+        CHECK(!req.sp.grammar.empty());
+        /* Wrapped grammar MUST carry generation_prompt as grammar_prefix (not cleared!). */
+        CHECK(req.sp.grammar_prefix.find("<think>") != std::string::npos);
+        REQUIRE(req.sp.grammar_program != nullptr);
+
+        GrammarSpec spec;
+        spec.kind   = GrammarKind::Gbnf;
+        spec.text   = req.sp.grammar;
+        spec.prefix = req.sp.grammar_prefix;
+        std::unique_ptr<GrammarBackend> gb;
+        std::string gerr;
+        REQUIRE_EQ(grammar_create(spec, tvv, &gb, &gerr), RAD_OK);
+
+        auto feed_reply = [&](GrammarBackend& g, const std::string& thought, const std::string& sep,
+                              const std::string& ans) -> bool {
+            for (unsigned char ch : thought)
+                if (g.accept_token(4 + (int32_t)ch) < 0) return false;
+            if (g.accept_token(4 + (int32_t)'\n') < 0) return false;
+            if (g.accept_token(4) < 0) return false; /* </think> */
+            for (unsigned char ch : sep)
+                if (g.accept_token(4 + (int32_t)ch) < 0) return false;
+            for (unsigned char ch : ans)
+                if (g.accept_token(4 + (int32_t)ch) < 0) return false;
+            return g.complete();
+        };
+        /* Constrained answer directly after </think> or after the template's newline separator
+         * is accepted, while an invalid choice is rejected. */
+        CHECK(feed_reply(*gb, "considering options", "", "yes"));
+
+        std::unique_ptr<GrammarBackend> gb_nl;
+        REQUIRE_EQ(grammar_create(spec, tvv, &gb_nl, &gerr), RAD_OK);
+        CHECK(feed_reply(*gb_nl, "considering options", "\n", "yes"));
+
+        std::unique_ptr<GrammarBackend> gb_bad;
+        REQUIRE_EQ(grammar_create(spec, tvv, &gb_bad, &gerr), RAD_OK);
+        CHECK(!feed_reply(*gb_bad, "considering options", "", "maybe"));
+
+        /* ReplyParser must split reasoning and exact constrained answer cleanly. */
+        REQUIRE(req.reply_parser != nullptr);
+        auto rd = req.reply_parser->open();
+        rd->feed("considering options\n</think>yes", nullptr);
+        rd->finish(nullptr);
+        const server::ParsedMessage pm = rd->message();
+        CHECK_EQ(pm.reasoning, std::string("considering options\n"));
+        CHECK_EQ(pm.content, std::string("yes"));
+
+        /* Qwen3-style enable_thinking=false template whose generation_prompt already closes
+         * `<think>\n\n</think>\n\n`: prefix replay must succeed and enforce exact `"yes"`|`no`
+         * without injecting leading whitespace. */
+        {
+            const std::string nothink_tmpl =
+                "{%- for m in messages -%}"
+                "<|im_start|>{{ m['role'] }}\n"
+                "{%- if m['role'] == 'assistant' and m.get('reasoning_content') -%}"
+                "<think>\n{{ m['reasoning_content'] }}\n</think>\n"
+                "{%- endif -%}"
+                "{{ m['content'] }}<|im_end|>\n"
+                "{%- endfor -%}"
+                "{%- if add_generation_prompt -%}"
+                "{%- if enable_thinking is defined and enable_thinking is false -%}"
+                "{{- '<|im_start|>assistant\n<think>\n\n</think>\n\n' }}"
+                "{%- else -%}"
+                "{{- '<|im_start|>assistant\n<think>\n' }}"
+                "{%- endif -%}"
+                "{%- endif -%}";
+            VocabBuild ntvb;
+            ntvb.tokens = { "<unk>", "<|im_end|>", "<|im_start|>", "<think>", "</think>" };
+            ntvb.types  = { RAD_TT_UNKNOWN, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL };
+            for (int c = 1; c < 128; ++c) {
+                ntvb.tokens.push_back(std::string(1, (char)c));
+                ntvb.types.push_back(RAD_TT_NORMAL);
+            }
+            ntvb.bos = -1;
+            ntvb.eos = 1;
+            ntvb.chat_template = nothink_tmpl;
+            Vocab ntvocab;
+            REQUIRE_EQ(ntvocab.load(std::move(ntvb)), RAD_OK);
+            server::ChatTemplateBridge ntchat;
+            REQUIRE_EQ(ntchat.init(ntvocab), RAD_OK);
+            OaiDeps ntdeps = tdeps;
+            ntdeps.chat = &ntchat;
+
+            const std::string nt_body = R"({
+                "model":"test-model",
+                "messages":[{"role":"user","content":"pick"}],
+                "chat_template_kwargs":{"enable_thinking":false},
+                "guided_choice":["yes","no"]
+            })";
+            OaiRequest nt_req;
+            ApiError nt_err;
+            REQUIRE_EQ(parse_chat_request(nt_body, ntdeps, f.limits(), &nt_req, &nt_err), RAD_OK);
+            CHECK(nt_req.sp.grammar_prefix.find("</think>\n\n") != std::string::npos);
+
+            GrammarSpec nts;
+            nts.kind   = GrammarKind::Gbnf;
+            nts.text   = nt_req.sp.grammar;
+            nts.prefix = nt_req.sp.grammar_prefix;
+            std::unique_ptr<GrammarBackend> ntgb;
+            REQUIRE_EQ(grammar_create(nts, tvv, &ntgb, &gerr), RAD_OK);
+            for (unsigned char ch : std::string("yes"))
+                CHECK_OK(ntgb->accept_token(4 + (int32_t)ch));
+            CHECK(ntgb->complete());
+
+            std::unique_ptr<GrammarBackend> ntgb_ws;
+            REQUIRE_EQ(grammar_create(nts, tvv, &ntgb_ws, &gerr), RAD_OK);
+            CHECK(ntgb_ws->accept_token(4 + (int32_t)' ') < 0);
+        }
+
+        /* Security/lexer parity: CR-terminated # comment cannot bypass prefix_gbnf_rules to
+         * overwrite wrapper `root`, and # comment containing `}` inside `{...}` quantifiers
+         * must not corrupt the repetition bound. */
+        {
+            const std::string cr_body =
+                "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],"
+                "\"guided_grammar\":\"#\\rroot ::= \\\"override\\\"\\ruser-grammar-root ::= \\\"override\\\"\\n\"}";
+            OaiRequest cr_req;
+            ApiError cr_err;
+            REQUIRE_EQ(parse_chat_request(cr_body, tdeps, f.limits(), &cr_req, &cr_err), RAD_OK);
+            /* Wrapper's `root ::= ... user-grammar-root` must remain intact (no second `root ::=`). */
+            const size_t first_root = cr_req.sp.grammar.find("root ::=");
+            REQUIRE(first_root != std::string::npos);
+            CHECK(cr_req.sp.grammar.find("\rroot ::=") == std::string::npos);
+            CHECK(cr_req.sp.grammar.find("\nroot ::=", first_root + 1) == std::string::npos);
+            CHECK(cr_req.sp.grammar.find("user-grammar-root ::=") != std::string::npos);
+        }
+        {
+            const std::string q_body =
+                "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],"
+                "\"guided_grammar\":\"root ::= (\\\"a\\\"{ # }\\n 2})\\n\"}";
+            OaiRequest q_req;
+            ApiError q_err;
+            REQUIRE_EQ(parse_chat_request(q_body, tdeps, f.limits(), &q_req, &q_err), RAD_OK);
+            CHECK(q_req.sp.grammar.find("user-grammar-2") == std::string::npos);
+            GrammarSpec qs;
+            qs.kind = GrammarKind::Gbnf;
+            qs.text = q_req.sp.grammar;
+            qs.prefix = q_req.sp.grammar_prefix;
+            std::unique_ptr<GrammarBackend> qgb;
+            REQUIRE_EQ(grammar_create(qs, tvv, &qgb, &gerr), RAD_OK);
+            CHECK(feed_reply(*qgb, "ok", "", "aa"));
+        }
+        {
+            /* Oversized raw grammar (> 4 MiB) is rejected before prefix amplification. */
+            std::string huge = "root ::= \"a\"";
+            huge.append((4u << 20) + 16u, ' ');
+            json hb = {
+                {"model", "test-model"},
+                {"messages", json::array({ {{"role", "user"}, {"content", "x"}} })},
+                {"guided_grammar", huge},
+            };
+            OaiRequest h_req;
+            ApiError h_err;
+            CHECK_EQ(parse_chat_request(hb.dump(), tdeps, f.limits(), &h_req, &h_err), RAD_E_INVAL);
+        }
+    }
+}
+
+/* Server::pump must flush detokenizer-held tail bytes (e.g. a partial stop-string prefix) when
+ * stop_token_ids terminates a generation, in both non-streaming and streaming modes. */
+TEST(oai_stop_token_ids_flushes_detokenizer_held_tail_bytes) {
+    Fixture f;
+    /* Tokenize pieces so we know exact IDs for 'h', 'i', '\n', and a stop token '!'. */
+    const std::vector<int32_t> toks = f.tok.encode("hi\n!after", false, false);
+    REQUIRE(toks.size() >= 5);
+    const int32_t stop_id = toks[3]; /* '!' */
+    f.sched.reply = "hi\n!after";
+
+    /* Non-streaming: stop string "\n\n" causes detokenizer to buffer the single '\n' before '!'. */
+    {
+        const std::string body =
+            R"({"model":"test-model","prompt":"p","stop":["\n\n"],"stop_token_ids":[)" +
+            std::to_string(stop_id) + R"(]})";
+        const HttpResponse r = f.post("/v1/completions", body);
+        REQUIRE_EQ(r.status, 200);
+        const json j = json::parse(r.body);
+        CHECK_EQ(j["choices"][0]["text"].get<std::string>(), std::string("hi\n"));
+        CHECK_EQ(j["choices"][0]["finish_reason"].get<std::string>(), std::string("stop"));
+    }
+
+    /* Streaming: same held '\n' must also arrive before [DONE]. */
+    {
+        const std::string body =
+            R"({"model":"test-model","prompt":"p","stream":true,"stop":["\n\n"],"stop_token_ids":[)" +
+            std::to_string(stop_id) + R"(]})";
+        HttpResponse r = f.post("/v1/completions", body);
+        REQUIRE_EQ(r.status, 200);
+        REQUIRE(r.streaming());
+        int bad = 0;
+        const std::vector<std::string> payloads = sse_payloads(drain(r), &bad);
+        CHECK_EQ(bad, 0);
+        std::string assembled;
+        for (const std::string& payload : payloads) {
+            if (payload == "[DONE]") break;
+            const json j = json::parse(payload);
+            if (j.contains("choices") && !j["choices"].empty() && j["choices"][0].contains("text"))
+                assembled += j["choices"][0]["text"].get<std::string>();
+        }
+        CHECK_EQ(assembled, std::string("hi\n"));
+    }
+}
+
+TEST(oai_reasoner_deferred_grammar_chat_and_fallback) {
+    const std::string qwen_think_tmpl =
+        "{%- for m in messages -%}"
+        "<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}"
+        "<|im_start|>assistant\n"
+        "{%- if enable_thinking is defined and not enable_thinking -%}"
+        "<think>\n\n</think>\n\n"
+        "{%- else -%}"
+        "<think>\n"
+        "{%- endif -%}"
+        "{%- endif -%}";
+
+    VocabBuild vb;
+    vb.tokens = { "<unk>", "<|im_end|>", "<|im_start|>", "<think>", "</think>" };
+    vb.types  = { RAD_TT_UNKNOWN, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL };
+    for (int c = 1; c < 128; ++c) {
+        vb.tokens.push_back(std::string(1, (char)c));
+        vb.types.push_back(RAD_TT_NORMAL);
+    }
+    vb.bos = -1;
+    vb.eos = 1;
+    vb.chat_template = qwen_think_tmpl;
+    Vocab vocab;
+    REQUIRE_EQ(vocab.load(std::move(vb)), RAD_OK);
+
+    SimpleVocab vv;
+    vv.add("<unk>");
+    vv.add("<|im_end|>", /*eog=*/true);
+    vv.add("<|im_start|>");
+    vv.add("<think>");
+    vv.add("</think>");
+    for (int c = 1; c < 128; ++c) vv.add(std::string(1, (char)c));
+
+    struct SingleThinkTok : ITokenizer {
+        int32_t eos() const override { return 1; }
+        int32_t bos() const override { return -1; }
+        std::vector<int32_t> encode(const std::string& text, bool, bool) const override {
+            std::vector<int32_t> out;
+            for (size_t i = 0; i < text.size();) {
+                if (text.compare(i, 7, "<think>") == 0)  { out.push_back(3); i += 7; continue; }
+                if (text.compare(i, 8, "</think>") == 0) { out.push_back(4); i += 8; continue; }
+                out.push_back(4 + (int32_t)(unsigned char)text[i]);
+                ++i;
+            }
+            return out;
+        }
+        std::string decode(const std::vector<int32_t>& ids) const override {
+            std::string s;
+            for (int32_t id : ids) {
+                if (id == 3) s += "<think>";
+                else if (id == 4) s += "</think>";
+                else if (id > 4 && id < 4 + 128) s.push_back((char)(id - 4));
+            }
+            return s;
+        }
+        std::string token_bytes(int32_t id) const override { return decode({ id }); }
+        std::string reply_bytes(int32_t id) const override { return id <= 4 ? "" : decode({ id }); }
+        VocabInfo vocab_info() const override {
+            VocabInfo i;
+            i.n_tokens = 4 + 127;
+            i.bos = -1;
+            i.eos = 1;
+            i.add_bos = false;
+            return i;
+        }
+        std::unique_ptr<IDetokenizer> detokenizer(const std::vector<std::string>&,
+                                                  const std::vector<std::string>&) const override {
+            return std::unique_ptr<IDetokenizer>(new FakeDetok());
+        }
+    };
+
+    Fixture f;
+    server::ChatTemplateBridge chat;
+    REQUIRE_EQ(chat.init(vocab), RAD_OK);
+    server::GrammarBridge gram(&vv);
+    SingleThinkTok stok;
+
+    OaiDeps deps = f.odeps();
+    deps.chat    = &chat;
+    deps.grammar = &gram;
+    deps.tok     = &stok;
+
+    /* 1. Single-token </think> with response_format: json_schema + program cache reuse. */
+    const std::string rf_body = R"({
+        "model":"test-model",
+        "messages":[{"role":"user","content":"Return JSON"}],
+        "response_format":{"type":"json_schema","json_schema":{
+            "name":"ans","schema":{"type":"object","properties":{"v":{"type":"integer"}},"required":["v"]}
+        }}
+    })";
+    OaiRequest r1, r2;
+    ApiError err;
+    REQUIRE_EQ(parse_chat_request(rf_body, deps, f.limits(), &r1, &err), RAD_OK);
+    CHECK(r1.sp.grammar_defer_think);
+    CHECK(r1.sp.grammar_prefix.empty());
+    CHECK_EQ(r1.sp.reasoning.close, 4);
+    CHECK(r1.sp.reasoning.starts_open);
+    REQUIRE(r1.sp.grammar_program != nullptr);
+
+    REQUIRE_EQ(parse_chat_request(rf_body, deps, f.limits(), &r2, &err), RAD_OK);
+    CHECK(r2.sp.grammar_defer_think);
+    CHECK(r2.sp.grammar_program.get() == r1.sp.grammar_program.get());
+
+    /* --defer-think-grammar off forces eager mode cleanly. */
+    {
+        OaiLimits lim_off = f.limits();
+        lim_off.defer_think_grammar = false;
+        OaiRequest r_off;
+        REQUIRE_EQ(parse_chat_request(rf_body, deps, lim_off, &r_off, &err), RAD_OK);
+        CHECK(!r_off.sp.grammar_defer_think);
+        CHECK(!r_off.sp.grammar_prefix.empty());
+    }
+
+    for (const std::string& good_ans : { std::string(R"({"v":7})"),
+                                         std::string("\n\n" R"({"v":7})"),
+                                         std::string("\n```json\n{\"v\":7}\n```") }) {
+        GrammarSpec sp;
+        sp.kind        = GrammarKind::Gbnf;
+        sp.text        = r1.sp.grammar;
+        sp.defer_think = r1.sp.grammar_defer_think;
+        sp.think_span  = r1.sp.reasoning;
+        std::unique_ptr<GrammarBackend> gb;
+        std::string gerr;
+        REQUIRE_EQ(grammar_create(sp, vv, &gb, &gerr), RAD_OK);
+        const uint64_t w0 = gb->masks_walked();
+        CHECK(!gb->constrains());
+        for (int32_t t : stok.encode("long arbitrary thought {not json}\n", false, true)) {
+            CHECK(!gb->constrains());
+            REQUIRE_EQ(gb->accept_token(t), RAD_OK);
+        }
+        CHECK_EQ(gb->masks_walked(), w0);
+        REQUIRE_EQ(gb->accept_token(4), RAD_OK);
+        CHECK(gb->constrains());
+        for (int32_t t : stok.encode(good_ans, false, true))
+            REQUIRE_EQ(gb->accept_token(t), RAD_OK);
+        CHECK(gb->complete());
+    }
+
+    /* 2. Multi-token BPE </think> (FakeTokenizer encodes "</think>" into 8 byte tokens). */
+    {
+        OaiDeps mt_deps = deps;
+        mt_deps.tok     = &f.tok;
+        OaiRequest rmt;
+        REQUIRE_EQ(parse_chat_request(rf_body, mt_deps, f.limits(), &rmt, &err), RAD_OK);
+        CHECK(rmt.sp.grammar_defer_think);
+        CHECK_EQ(rmt.sp.reasoning.close, -1);
+        CHECK_EQ((int)rmt.sp.reasoning.close_len, 8);
+        CHECK(rmt.sp.reasoning.has_close_seq());
+        CHECK(rmt.sp.reasoning.starts_open);
+    }
+
+    /* 3. enable_thinking: false -> immediate activation at token 0, ZERO deferral. */
+    {
+        const std::string nothink_body = R"({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"Return JSON"}],
+            "enable_thinking":false,
+            "response_format":{"type":"json_object"}
+        })";
+        OaiRequest rnt;
+        REQUIRE_EQ(parse_chat_request(nothink_body, deps, f.limits(), &rnt, &err), RAD_OK);
+        CHECK(!rnt.sp.grammar_defer_think);
+        CHECK(!rnt.sp.reasoning.starts_open);
+    }
+
+    /* 4. Fallback when think_close exceeds 16 tokens re-renders eager safely. */
+    {
+        Fixture f_fb;
+        struct DeferFakeChat : FakeChatTemplate {
+            mutable int calls = 0;
+            int apply(const json& messages, const json& tools, const ChatRenderOptions& opt,
+                      ChatRender* out, std::string* why) const override {
+                ++calls;
+                const int st = FakeChatTemplate::apply(messages, tools, opt, out, why);
+                if (st < 0) return st;
+                out->grammar_defer_think = opt.allow_defer_think && !out->grammar.empty();
+                return RAD_OK;
+            }
+        } dfc;
+        dfc.think_open                = "<think>";
+        dfc.think_close               = "01234567890123456789";
+        dfc.think_starts_open         = true;
+        dfc.reports_generation_prompt = true;
+
+        OaiDeps fb_deps = f_fb.odeps();
+        fb_deps.chat    = &dfc;
+        OaiRequest rfb;
+        REQUIRE_EQ(parse_chat_request(
+            R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}})",
+            fb_deps, f_fb.limits(), &rfb, &err), RAD_OK);
+        CHECK_EQ(dfc.calls, 2);
+        CHECK(!dfc.last_opt.allow_defer_think);
+        CHECK(!rfb.sp.grammar_defer_think);
+        CHECK(!rfb.sp.reasoning.has_close_seq());
+    }
+}
+
+TEST(oai_defer_think_tool_required_qwen_xml) {
+    const std::string tmpl_path = std::string(RAD_CHAT_FIXTURES) + "/qwen3.8/chat_template.jinja";
+    std::ifstream ifs(tmpl_path);
+    REQUIRE(ifs.good());
+    const std::string qwen_jinja((std::istreambuf_iterator<char>(ifs)),
+                                 std::istreambuf_iterator<char>());
+    REQUIRE(!qwen_jinja.empty());
+
+    VocabBuild vb;
+    vb.tokens = { "<unk>", "<|im_end|>", "<|im_start|>", "<think>", "</think>",
+                  "<tool_call>", "</tool_call>" };
+    vb.types  = { RAD_TT_UNKNOWN, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL,
+                  RAD_TT_CONTROL, RAD_TT_CONTROL };
+    for (int c = 1; c < 128; ++c) {
+        vb.tokens.push_back(std::string(1, (char)c));
+        vb.types.push_back(RAD_TT_NORMAL);
+    }
+    vb.bos = -1;
+    vb.eos = 1;
+    vb.chat_template = qwen_jinja;
+    Vocab vocab;
+    REQUIRE_EQ(vocab.load(std::move(vb)), RAD_OK);
+
+    SimpleVocab vv;
+    vv.add("<unk>");
+    vv.add("<|im_end|>", /*eog=*/true);
+    vv.add("<|im_start|>");
+    vv.add("<think>");
+    vv.add("</think>");
+    vv.add("<tool_call>");
+    vv.add("</tool_call>");
+    for (int c = 1; c < 128; ++c) vv.add(std::string(1, (char)c));
+
+    struct QwenTok : ITokenizer {
+        int32_t eos() const override { return 1; }
+        int32_t bos() const override { return -1; }
+        std::vector<int32_t> encode(const std::string& text, bool, bool) const override {
+            std::vector<int32_t> out;
+            for (size_t i = 0; i < text.size();) {
+                if (text.compare(i, 7, "<think>") == 0)       { out.push_back(3); i += 7;  continue; }
+                if (text.compare(i, 8, "</think>") == 0)      { out.push_back(4); i += 8;  continue; }
+                if (text.compare(i, 11, "<tool_call>") == 0)  { out.push_back(5); i += 11; continue; }
+                if (text.compare(i, 12, "</tool_call>") == 0) { out.push_back(6); i += 12; continue; }
+                out.push_back(6 + (int32_t)(unsigned char)text[i]);
+                ++i;
+            }
+            return out;
+        }
+        std::string decode(const std::vector<int32_t>& ids) const override {
+            std::string s;
+            for (int32_t id : ids) {
+                if (id == 3) s += "<think>";
+                else if (id == 4) s += "</think>";
+                else if (id == 5) s += "<tool_call>";
+                else if (id == 6) s += "</tool_call>";
+                else if (id > 6 && id < 6 + 128) s.push_back((char)(id - 6));
+            }
+            return s;
+        }
+        std::string token_bytes(int32_t id) const override { return decode({ id }); }
+        std::string reply_bytes(int32_t id) const override { return id <= 6 ? "" : decode({ id }); }
+        VocabInfo vocab_info() const override {
+            VocabInfo i;
+            i.n_tokens = 6 + 127;
+            i.bos = -1;
+            i.eos = 1;
+            i.add_bos = false;
+            return i;
+        }
+        std::unique_ptr<IDetokenizer> detokenizer(const std::vector<std::string>&,
+                                                  const std::vector<std::string>&) const override {
+            return std::unique_ptr<IDetokenizer>(new FakeDetok());
+        }
+    };
+
+    Fixture f;
+    server::ChatTemplateBridge chat;
+    REQUIRE_EQ(chat.init(vocab), RAD_OK);
+    REQUIRE(chat.supports_tools());
+    server::GrammarBridge gram(&vv);
+    QwenTok qtok;
+
+    OaiDeps deps = f.odeps();
+    deps.chat    = &chat;
+    deps.grammar = &gram;
+    deps.tok     = &qtok;
+
+    const std::string tools_json = R"([
+        {"type":"function","function":{"name":"get_weather","description":"Weather",
+         "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
+        {"type":"function","function":{"name":"get_time","description":"Time",
+         "parameters":{"type":"object","properties":{}}}}
+    ])";
+
+    const std::string req_body =
+        R"({"model":"test-model","messages":[{"role":"user","content":"Weather in Paris?"}],)"
+        R"("tools":)" + tools_json + R"(,"tool_choice":"required"})";
+    OaiRequest r1, r2;
+    ApiError err;
+    REQUIRE_EQ(parse_chat_request(req_body, deps, f.limits(), &r1, &err), RAD_OK);
+    /* Brilliance: Qwen's XML calls are a reasoning break, so the required call keeps the eager
+     * grammar even with --defer-think-grammar on (chatfmt.cpp, breaks_deferrable); the prefix is
+     * replayed as for any eager whole-reply grammar. Upstream's deferred-path checks below are
+     * left as they are, unreached. */
+    {
+        CHECK(!r1.sp.grammar_defer_think);
+        CHECK(r1.sp.grammar_defer_think_breaks.empty());
+        CHECK(!r1.sp.grammar_lazy);
+        CHECK(!r1.sp.grammar_prefix.empty());
+        REQUIRE(r1.sp.grammar_program != nullptr);
+        return;
+    }
+    CHECK(r1.sp.grammar_defer_think);
+    CHECK(!r1.sp.grammar_lazy);
+    CHECK(r1.sp.grammar_prefix.empty());
+    CHECK(r1.sp.grammar_defer_think_breaks == (std::vector<std::string>{ "<tool_call>\n" }));
+    CHECK_EQ(r1.sp.reasoning.close, 4);
+    CHECK(r1.sp.reasoning.starts_open);
+    REQUIRE(r1.sp.grammar_program != nullptr);
+
+    REQUIRE_EQ(parse_chat_request(req_body, deps, f.limits(), &r2, &err), RAD_OK);
+    CHECK(r2.sp.grammar_defer_think);
+    CHECK(r2.sp.grammar_defer_think_breaks == r1.sp.grammar_defer_think_breaks);
+    CHECK(r2.sp.grammar_program.get() == r1.sp.grammar_program.get());
+
+    /* Differential bit-identical mask parity vs eager render */
+    {
+        ChatRenderOptions opt_eag;
+        opt_eag.allow_defer_think = false;
+        opt_eag.tool_choice       = "required";
+        ChatRender eager_render;
+        std::string rwhy;
+        const json msgs = json::array({ json{ { "role", "user" }, { "content", "Weather in Paris?" } } });
+        const json tools = json::parse(tools_json);
+        REQUIRE_EQ(chat.apply(msgs, tools, opt_eag, &eager_render, &rwhy), RAD_OK);
+        CHECK(!eager_render.grammar_defer_think);
+        CHECK(eager_render.grammar_defer_think_breaks.empty());
+
+        const int64_t n_words = grammar_mask_words(vv.n_tokens());
+        auto diff_check = [&](const std::string& reply, bool expect_eog, bool check_zero_all) {
+            GrammarSpec sd, se;
+            sd.kind         = GrammarKind::Gbnf;
+            sd.text         = r1.sp.grammar;
+            sd.defer_think  = true;
+            sd.think_span   = r1.sp.reasoning;
+            sd.think_breaks = r1.sp.grammar_defer_think_breaks;
+            se.kind         = GrammarKind::Gbnf;
+            se.text         = eager_render.grammar;
+            se.prefix       = eager_render.generation_prompt;
+            std::unique_ptr<GrammarBackend> gd, ge;
+            std::string gerr;
+            REQUIRE_EQ(grammar_create(sd, vv, &gd, &gerr), RAD_OK);
+            REQUIRE_EQ(grammar_create(se, vv, &ge, &gerr), RAD_OK);
+
+            const uint64_t w0 = gd->masks_walked();
+            uint64_t think_steps_skipped = 0;
+            std::vector<int32_t> toks = qtok.encode(reply, false, true);
+            std::vector<uint32_t> md((size_t)n_words, 0u), me((size_t)n_words, 0u);
+            for (size_t i = 0; i <= toks.size(); ++i) {
+                CHECK_EQ(gd->complete(), ge->complete());
+                if (gd->deferring_think()) {
+                    CHECK(!gd->constrains());
+                    ++think_steps_skipped;
+                }
+                REQUIRE_EQ(gd->fill_mask(md.data(), n_words), RAD_OK);
+                REQUIRE_EQ(ge->fill_mask(me.data(), n_words), RAD_OK);
+                if (gd->deferring_think() || check_zero_all) CHECK_EQ(gd->masks_walked(), w0);
+                if (gd->deferring_think() && !gd->complete()) {
+                    md[(size_t)(1 >> 5)] &= ~(1u << (uint32_t)(1 & 31));
+                }
+                CHECK(md == me);
+                if (i < toks.size()) {
+                    REQUIRE_EQ(gd->accept_token(toks[i]), RAD_OK);
+                    REQUIRE_EQ(ge->accept_token(toks[i]), RAD_OK);
+                }
+            }
+            CHECK(think_steps_skipped > 10);
+            CHECK_EQ(gd->accept_token(1) == RAD_OK, expect_eog);
+            CHECK_EQ(ge->accept_token(1) == RAD_OK, expect_eog);
+        };
+
+        diff_check("Long chain of thought before calling weather tool.\n</think>\n\n"
+                   "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+                   "</function>\n</tool_call>", true, false);
+        diff_check("Direct break without closing think.<tool_call>\n<function=get_weather>\n"
+                   "<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>", true, true);
+        diff_check("Prose <tool_call>\n mention inside thought.\n</think>\n\n"
+                   "<tool_call>\n<function=get_time>\n</function>\n</tool_call>", true, false);
+    }
+
+    /* Named tool_choice */
+    {
+        const std::string named_body =
+            R"({"model":"test-model","messages":[{"role":"user","content":"Weather?"}],)"
+            R"("tools":)" + tools_json +
+            R"(,"tool_choice":{"type":"function","function":{"name":"get_weather"}}})";
+        OaiRequest rn;
+        REQUIRE_EQ(parse_chat_request(named_body, deps, f.limits(), &rn, &err), RAD_OK);
+        CHECK(rn.sp.grammar_defer_think);
+        CHECK(rn.sp.grammar_defer_think_breaks == (std::vector<std::string>{ "<tool_call>\n" }));
+    }
+
+    /* tool_choice: "auto" stays lazy; enable_thinking: false & reasoning_effort: "none" stay eager */
+    {
+        const std::string auto_body =
+            R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],)"
+            R"("tools":)" + tools_json + R"(,"tool_choice":"auto"})";
+        OaiRequest ra;
+        REQUIRE_EQ(parse_chat_request(auto_body, deps, f.limits(), &ra, &err), RAD_OK);
+        CHECK(ra.sp.grammar_lazy);
+        CHECK(!ra.sp.grammar_defer_think);
+        CHECK(ra.sp.grammar_defer_think_breaks.empty());
+    }
+    for (const std::string& extra : { std::string(R"(,"enable_thinking":false)"),
+                                      std::string(R"(,"reasoning_effort":"none")") }) {
+        const std::string body =
+            R"({"model":"test-model","messages":[{"role":"user","content":"hi"}],)"
+            R"("tools":)" + tools_json + R"(,"tool_choice":"required")" + extra + "}";
+        OaiRequest rnt;
+        REQUIRE_EQ(parse_chat_request(body, deps, f.limits(), &rnt, &err), RAD_OK);
+        CHECK(!rnt.sp.grammar_defer_think);
+        CHECK(rnt.sp.grammar_defer_think_breaks.empty());
+        CHECK(!rnt.sp.reasoning.starts_open);
     }
 }
 

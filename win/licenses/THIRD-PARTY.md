@@ -29,6 +29,7 @@ contain and the files that carry their licence terms and notices.
 | `amd_comgr.dll` | AMD's code-object manager | the same wheel, ROCm LLVM `bdc35841c97ff51400273b91d7bc05c96e19c2d9` | Apache-2.0 WITH LLVM-exception, legacy NCSA and linked component terms | `amd_comgr.LICENSE.txt` and the files below |
 | `avcodec-62.dll`, `avformat-62.dll`, `avutil-60.dll`, `swresample-6.dll`, `swscale-9.dll` | FFmpeg 8.1.3, Brilliance's own build: decoding, the picture encoders, and H.264 only through the `h264_amf` and `h264_mf` wrappers (see "H.264") | `n8.1.3` (https://github.com/ffmpeg/ffmpeg/archive/n8.1.3.tar.gz) with vcpkg's `ffmpeg` port patches, built by `win\ffmpeg` (vcpkg registry tag 2026.07.29, MSVC 14.51.36231): `brilliance-ffmpeg-8.1.3-win64-lgpl-20261118.zip` | LGPL-2.1-or-later (configured without `--enable-gpl`, `--enable-nonfree` or `--enable-version3`; each DLL reports "LGPL version 2.1 or later") | `ffmpeg.LICENSE.txt`, `ffmpeg.SOURCE`, and the libraries below |
 | `libomp.dll` | LLVM's OpenMP runtime | Visual Studio Build Tools 18 (`VC\Tools\Llvm\x64\bin`) | Apache-2.0 WITH LLVM-exception AND NCSA | `llvm-openmp.LICENSE` |
+| `WebView2Loader.dll` | Microsoft WebView2 loader | Microsoft.Web.WebView2 1.0.2903.40, Windows x64 | BSD-3-Clause | `WebView2.LICENSE.txt`, `WebView2.NOTICE.txt` |
 | `vcruntime140*.dll`, `msvcp140*.dll`, `concrt140.dll`, `vccorlib140.dll` | Microsoft's Visual C++ runtime | Visual Studio Build Tools 18 (`Microsoft.VC145.CRT`) | Visual Studio licence terms, Distributable Code | `msvc-runtime.NOTICE` |
 
 The FFmpeg DLLs link no GCC, MinGW or winpthreads runtime. They import Windows system DLLs, the
@@ -37,6 +38,26 @@ time, and the package ships none of them: Media Foundation's `mfplat.dll` and `d
 come with Windows, and AMD's AMF runtime, `amfrt64.dll`, from the AMD driver. FFmpeg loads them
 for the media paths built to use them: the two H.264 encoders and the AMF and D3D11 device
 contexts those encoders open. Hardware decoding is configured out (`--disable-hwaccels`).
+
+## Dashboard runtimes
+
+The private CPython 3.13.18 runtime comes from Astral's python-build-standalone
+20261026 Windows x64 install-only distribution. See `runtime/python/LICENSE.txt`
+for the Python Software Foundation License and bundled component terms, including
+Microsoft Distributable Code, and the notices under `runtime/python/tcl/` for Tk.
+Goose ACP 1.62.0 for Windows x64 is covered by Apache-2.0 in `tools/goose/LICENSE.txt`.
+The bundled WebView2 loader uses the installed Evergreen runtime or a private
+Fixed Version runtime supplied by the user.
+
+BetterBench 0.6.1 is bundled in private Python from commit
+`f72bb9011a830fd98e82ab89d01e549efa76e9c5` under Apache-2.0. Its notice is
+`betterbench.LICENSE`. NumPy 2.5.5 is the Windows x64 CPython 3.13 build.
+Its BSD-3-Clause license and bundled notices are in `numpy.LICENSE.txt` and
+the NumPy distribution metadata. The Windows NumPy binary includes BSD-licensed
+OpenBLAS and LAPACK, GCC libgfortran under GPL-3.0-or-later with the GCC Runtime
+Library Exception 3.1, and Microsoft Visual C++ Distributable Code.
+The package manifest records the local wheel installation's RECORD hash.
+[BetterBench source](https://github.com/GGZ14/BetterBench/tree/f72bb9011a830fd98e82ab89d01e549efa76e9c5) · [NumPy 2.5.5](https://pypi.org/project/numpy/2.5.5/) · [OpenBLAS](https://github.com/OpenMathLib/OpenBLAS/) · [GCC libgfortran](https://gcc.gnu.org/git/?p=gcc.git;a=tree;f=libgfortran)
 
 ## H.264
 
@@ -250,6 +271,13 @@ and its notice `radiance-ktq.NOTICE` (Copyright 2026 keptn42 and the radiance co
 routed-expert rows derive from radiance-exl3, Copyright 2026 Dylan Johnston; its decode is a
 clean-room transcription of exllamav3's EXL3 format), with exllamav3's MIT text as
 `radiance-ktq-exllamav3.LICENSE`.
+
+Since 0.4.2 the package also ships `qwen4_ktq` (`share\radiance\architectures\qwen4_ktq.dll`), keptn's
+Qwen4 KTQ architecture plugin from the same radiance-ktq tag, under the same licence and notice.
+`bailing_ktq.dll` in the same directory comes from `ktq-2.6.0-r0.6.1`
+(`53da394ab78cd1ae3ab0383e3a45cbe5e4981b77`). It serves the legacy Ling EXL3 containers made for
+`bailing_exl3` at `exl3-2.4.1-r3.1` (`09d77fc18ff38d6928e073b4c6503e548e6fc92a`) under ABI 48.
+Its Apache-2.0 licence and notices are in the same packaged files.
 
 ## Attribution these licences ask for in the documentation
 

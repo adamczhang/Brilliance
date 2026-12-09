@@ -17,11 +17,16 @@ operator has replaced them).
 | Inkling 2 Mini | Apache 2.0 | `/terms/licenses/apache-2.0`; Thinking Machines' Model Acceptable Use Policy: https://thinkingmachines.ai/model-acceptable-use-policy/ |
 | Hy4-flash | Tencent Hy License 1.0, Tencent (a separate licence for large MaaS businesses, Section 10) | `/terms/licenses/tencent-hy-1.0` |
 | ERNIE-5.5-Flash-Preview | Apache 2.0 (Baidu's release; gostar77's container is a quantised derivative under the same terms) | `/terms/licenses/apache-2.0` |
-| GLM-5.3-Flash | MIT License, Copyright (c) 2026 Z.AI Co., Ltd (Z.AI's release; animusnull's container states MIT, as the base model) | `/terms/licenses/glm-5.3-flash-mit` (from `animusnull/glm-5.3-flash-iqr-v4`) |
+| GLM-5.3-Flash | MIT License, Copyright (c) 2026 Z.AI Co., Ltd | `/terms/licenses/glm-5.3-flash-mit` (from `animusnull/glm-5.3-flash-iqr-v4`, also used by `AustinM731/glm-5.3-flash-iqr-v4-mtp`) |
 | Qwen3-ASR 1.7B (transcription) | Apache 2.0 | `/terms/licenses/apache-2.0` |
+| GPT-OSS 120B | Apache 2.0 | `/terms/licenses/apache-2.0` |
 | Nemotron 3.5 Rerank 8B (rerank) | OpenMDW 1.1 | `/terms/licenses/openmdw-1.1`; NVIDIA's notice: `/terms/licenses/nemotron-3.5-rerank-notice` |
+| Nemotron 3.5 Bolt E4B | OpenMDW 1.1. Its Google Gemma 4 base is Apache 2.0 | `/terms/licenses/openmdw-1.1`, `/terms/licenses/apache-2.0`, `/terms/licenses/nemotron-bolt-e4b-i8g-notice`, `/terms/licenses/nemotron-bolt-e4b-a4-notice` |
+| Nemotron 3.5 Bolt 74B-A9B | OpenMDW 1.1 for the NVIDIA model and LiLiCorr drafter | `/terms/licenses/openmdw-1.1` |
 | Gemma 4 31B and 12B | Apache 2.0 | `/terms/licenses/apache-2.0`; Google's licence page for Gemma: https://ai.google.dev/gemma/docs/gemma_4_license |
 | Qwen3.6-35B-A3B | Apache 2.0 | `/terms/licenses/apache-2.0` |
+| Ornith 1.5 | MIT License, Copyright (c) 2026 deepreinforce.ai. The 122B DFlash2 drafter is Apache 2.0 | `/terms/licenses/ornith-mit`; `/terms/licenses/apache-2.0` (122B drafter) |
+| Ling 3.0 Flash Sante | MIT License, Copyright (c) inclusionAI | `/terms/licenses/ling-sante-mit` (from `keptn/ling-3.0-flash-sante-w4a8`) |
 | Muse Glimmer 30B | Apache 2.0, with Meta's Muse Glimmer Usage Policy | `/terms/licenses/apache-2.0`; the usage policy: `/terms/licenses/muse-glimmer-usage-policy` |
 | FLUX.3 [klein] (pictures) | FLUX Kommunity License, Black Forest Labs Inc. (non-commercial, with a commercial-output exception for Qualifying Users); its text encoder Qwen3-VL-4B-Instruct under Apache 2.0 | `/terms/licenses/flux-kommunity-license`; the container's notice: `/terms/licenses/flux-3-klein-iq8r-notice`; `/terms/licenses/apache-2.0` |
 | Krea 2 Turbo (pictures) | Krea 2 Community License Agreement, Krea.ai, Inc. (commercial use under US$1M a year in revenue), with Krea's Acceptable Use Policy; its text encoder Qwen3-VL-4B under Apache 2.0. The text here is transcribed from the repository's LICENSE.pdf | `/terms/licenses/krea-2-community-license`; the container's notice: `/terms/licenses/krea-2-turbo-iq8r-notice`; the Acceptable Use Policy: https://www.krea.ai/krea-2-use-policy; `/terms/licenses/apache-2.0` |

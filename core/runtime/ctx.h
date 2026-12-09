@@ -306,6 +306,8 @@ public:
     /* The lane subsequent issues launch on, and its stream. Lane 0 is `stream_`. See lane1_ for
      * the constraints on a second lane. */
     RadStream       cur_stream() const { return lane_ ? lane1_ : stream_; }
+    /* Where the second lane's stream is kept: null until an architecture first asks for it. */
+    RadStream const* lane1_slot() const { return &lane1_; }
     /* Brilliance: the second lane's stream, null until a lane is asked for (the stop journal's
      * stream probe, Engine::~Engine). */
     RadStream       lane1_stream() const { return lane1_; }

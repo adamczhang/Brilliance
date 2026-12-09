@@ -778,6 +778,67 @@ void* n_map_file(int fd, int64_t foff, int64_t bytes) {
     return p;
 }
 
+/* ------------------------------------------------------------------ map_shared
+ *
+ * rad_dev_map_shared (Brilliance 0.4.2, the 2xTP2 pipeline prototype's row hand-off): the named
+ * pagefile-backed section `name`, created at `bytes` when no process holds it, mapped and then
+ * registered with HIP exactly as map_file registers a file's view (portable, mapped; the pages are
+ * locked in place and count against the pin limit). Two processes that map one name each register
+ * their own view, so each card copies straight into and out of the memory both see. The section
+ * goes away with its last view. Freed by rad_dev_free(p, RAD_MEM_HOST_MAPPED) through unmap_file. */
+void* n_map_shared(const char* name, int64_t bytes, int* created) {
+    if (created) *created = 0;
+    if (!name || !*name || bytes <= 0) {
+        device_set_error("rad_dev_map_shared: a name and a positive size are needed");
+        return nullptr;
+    }
+    const int64_t len = (bytes + 4095) / 4096 * 4096;
+    const int wn = MultiByteToWideChar(CP_UTF8, 0, name, -1, nullptr, 0);
+    std::wstring w((size_t)(wn > 0 ? wn : 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, name, -1, &w[0], wn);
+    const HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                          (DWORD)((uint64_t)len >> 32), (DWORD)((uint64_t)len & 0xffffffffu),
+                                          w.c_str());
+    const DWORD made = GetLastError();
+    if (!sec) {
+        device_set_error("rad_dev_map_shared(%s, %s): CreateFileMapping failed (error %lu)", name,
+                         humanb(bytes).c_str(), made);
+        return nullptr;
+    }
+    void* p = MapViewOfFile(sec, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, (SIZE_T)len);
+    if (!p) {
+        device_set_error("rad_dev_map_shared(%s, %s): MapViewOfFile failed (error %lu): another "
+                         "process may have made it smaller", name, humanb(bytes).c_str(), GetLastError());
+        CloseHandle(sec);
+        return nullptr;
+    }
+    auto undo = [&] {
+        UnmapViewOfFile(p);
+        CloseHandle(sec);
+    };
+    if (!pin_reserve(len)) {
+        undo();
+        return nullptr;
+    }
+    hipError_t e = hipHostRegister(p, (size_t)len, hipHostRegisterPortable | hipHostRegisterMapped);
+    if (e != hipSuccess) {
+        clear_sticky();
+        device_set_error("rad_dev_map_shared(%s, %s): hipHostRegister of the section's view: %s",
+                         name, humanb(bytes).c_str(), hipGetErrorString(e));
+        unpin(len);
+        undo();
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_fmap_mu);
+        g_fmaps[(uintptr_t)p] = FileMap{ sec };
+    }
+    rec_add(p, len, RAD_MEM_HOST_MAPPED);
+    capture::note_alloc(p);
+    if (created) *created = made != ERROR_ALREADY_EXISTS ? 1 : 0;
+    return p;
+}
+
 /* hip.cpp's queries can fail harmlessly (a pointer HIP never saw); their answers are final, so
  * the sticky error they leave is cleared. */
 void* n_host_ptr(void* p) {
@@ -2972,6 +3033,7 @@ const DeviceBackend* hipnative_backend_if_present(void) {
         g_nat.gate_room = nullptr;
         g_nat.event_dma = nullptr;
         g_nat.map_file = n_map_file;   /* a file view registered with HIP, above */
+        g_nat.map_shared = n_map_shared;   /* a named section registered with HIP, above */
         g_nat.stuck_ms = n_stuck_ms;   /* the stall watch, above: reported, never fatal here */
         g_nat.vmem_commit_host = nullptr;
         g_nat.vmem_swap = nullptr;
@@ -3018,6 +3080,8 @@ int chains(void*) { return 0; }
  * the AQL backend's queues, which the native backend has none of; --profile's own timings still
  * run through the stream events. */
 void set_profiling_enabled(bool) {}
+bool profiling_enabled() { return false; }
+int64_t signals_made() { return 0; }
 }  /* namespace aql */
 
 }  /* namespace rad */

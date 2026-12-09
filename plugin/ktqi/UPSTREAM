@@ -5,10 +5,34 @@ Taken unchanged:
   plugins/ktqi/                  -> ktqi/
   common/ktqimport/              -> ktqimport/
   common/ktq_arch/ktqi_moe_bank.h -> ktq_arch/ktqi_moe_bank.h
+  (0.4.2, hy4ktq-042, K1, the same tag:)
+  plugins/qwen4_ktq/             -> qwen4_ktq/
+  common/ktq_arch/*.h (the rest)  -> ktq_arch/
+  common/tests/                  -> ktq_tests/
+  (0.4.2, ling-042, the same tag:)
+  plugins/bailing_ktq/           -> bailing_ktq/
+  bailing_ktq is the ABI 48 successor to bailing_exl3 at exl3-2.4.1-r3.1,
+  09d77fc18ff38d6928e073b4c6503e548e6fc92a. It retains the (bailinghybrid, exl3) claim.
+Not taken: plugins/libr4d_qwen4moe (deferred: an LLP64 pass of about 700 `long` sites, a peer-IPC HC
+  junction with no path on the test machine, and gains that are mostly chained launches), and keptn's other
+  remaining architecture plugins.
   LICENSE, NOTICE, LICENSES/MIT-exllamav3.txt
 Brilliance's own: CMakeLists.txt (stands in for keptn's root CMakeLists.txt), this file.
 Brilliance changes to the vendored files are listed below, one line each.
+  bailing_ktq/rad_block_bailing_mtp_ktq.h: bound the serial history gather by max_tok, as stock Bailing does.
+  bailing_ktq/tests/bailing_ktq_test.cpp: cover a TP2 serial history pass with 41 rows and a 16-row logits limit.
   ktqi/tests/ktqi_twopass_host_test.c: amalloc over _aligned_malloc on Windows (the UCRT has no
     posix_memalign), every later free mapped to _aligned_free; as Brilliance's exl3i copy did.
   ktqi/tests/test_twopass.hip, ktqi_gpu_test.hip: a RAD_* ternary inside a Run{} initialiser cast to
     uint32_t (enums are int on Windows; clang refuses the narrowing).
+  ktq_tests/rad_test.h: cpu_seconds from GetProcessTimes on Windows (the UCRT has no clock_gettime),
+    declared as tests/rad_test.h declares it.
+  CMakeLists.txt (Brilliance's): ktq_arch_common, ktq_test_headers and ktq_add_claim_test, as keptn's root
+    CMakeLists.txt and cmake/KtqOotHelpers.cmake define them; the claim test is skipped on Windows (it
+    needs an executable's exported symbols seen by a loaded module).
+  qwen4_ktq/tests/qwen4_ktq_test.cpp (3b, the KTQ_FUSE_* A/B): qsa_work_bkey_tail also marked undeclared,
+    since this tree's stock QsaIndexer fuses it itself (Radiance #892/#893) and the env switch reverts only
+    the plugin's copy.
+  qwen4_ktq/rad_qsa_ktq.h: no second qsa_work_bkey_tail when the stock QsaIndexer declared one (Radiance
+    #892/#893), and no `block_size` parameter (the upstream schema has none; keptn's libr4d_qwen4moe
+    schema did). K1a 8:02 AM: "no parameter 'block_size' in this op's schema".

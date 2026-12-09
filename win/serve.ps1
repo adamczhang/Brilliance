@@ -19,13 +19,16 @@
     .\serve.ps1 minicpm5-2b-1card -Cpu                  on the CPU: no GPU touched, the host kernels
     .\serve.ps1 minicpm5-2b-1card -Fetch -Bus 3         fetch the profile's model if it is not whole, serve it
     .\serve.ps1 qwen27-preview -Model D:\m\q.rad -Bus 3 serve this file in place of the profile's model:
-    .\serve.ps1 mistral-medium-35-4card-b32-eagle -NoPrompt   a missing drafter: warn, serve without it
-    .\serve.ps1 mistral-medium-35-4card-b32 -Draft off       the model without its drafter (plain decoding)
-    .\serve.ps1 mistral-medium-35-4card-b32 -Draft D:\d.rad  this drafter file in place of the profile's
-    .\serve.ps1 mistral-medium-35-4card-b32-vision -Sidecar D:\s.rad  this picture sidecar in place of the profile's
+    .\serve.ps1 mistral-medium-35-4card-eagle -NoPrompt   a missing drafter: warn, serve without it
+    .\serve.ps1 mistral-medium-35-4card -Draft off       the model without its drafter (plain decoding)
+    .\serve.ps1 mistral-medium-35-4card -Draft D:\d.rad  this drafter file in place of the profile's
+    .\serve.ps1 mistral-medium-35-4card-vision -Sidecar D:\s.rad  this picture sidecar in place of the profile's
     .\serve.ps1 qwen27-preview -Bus 3 -Install          register it as a service (elevated)
     .\serve.ps1 qwen27-preview -Install -WhatIf         print what -Install would run; change nothing
     .\serve.ps1 qwen27-preview -Uninstall               stop it (the drain) and remove it (elevated)
+    .\serve.ps1 -Setup                                  save the model folder, cards, port, key policy
+    .\serve.ps1 -Setup -Show                            what applies now, and where each value came from
+    .\serve.ps1 -Update                                 update to the newest release (-Rollback: back)
 
   A thin selector over radiance's own YAML: radiance runs on the profile (profiles\<name>.yaml, or a
   path) itself, so a reload (tools\reload-server.ps1, or POST /admin/reload) rereads the file you
@@ -120,7 +123,19 @@
   -Fetch fetches it with the model, a copy a complete fetch left is served, and a missing one is offered
   for download in a console. Without it the profile cannot serve pictures, so a start with no console
   to ask (or a no) stops, naming the repository; -Sidecar FILE serves another copy and -Sidecar off
-  serves the model without it (BRILLIANCE_MODEL_SIDECAR).
+  serves the model without it (BRILLIANCE_MODEL_SIDECAR). A sidecar that is not at the profile's path
+  but has a file of its name beside the model (a fetched repository's folder) is served from there.
+
+  THE CHAT TEMPLATE: a model whose container carries no chat template names one with
+  override-chat-template: (ERNIE-5.5's ernie55-chat-template.jinja), declared inside the model's
+  entry with
+      # brilliance-fetch-template: <owner/repo> <revision> <file>
+  The profile's path is used when it is there; else a file of that name beside the model (the folder
+  -Fetch fetched the model into, or -Model's); else, with -Fetch, the line's file, fetched and checked
+  like the model; else a copy a complete fetch left in the store. Each substitution prints which file
+  it used (BRILLIANCE_MODEL_TEMPLATE for radiance's reader). A missing one is offered for download in
+  a console; otherwise the start stops, naming the line that fetches it (-Check and -WhatIf warn).
+  To use a template file of your own, point override-chat-template: at it; there is no switch.
 
   DEPRECATED MODELS: a profile name this release removed (0.3.1's inkling2-mini-1card and
   inkling2-mini-dspark-1card, 0.2.2's .psd1 names) is answered with the profile that replaces it.
@@ -142,7 +157,7 @@
   They are set for radiance only (this shell's own values come back when it exits) and, with
   -Install, go into the service's environment beside the cards.
 
-  AS A SERVICE (win\SERVICE.md has the whole story and the qualification steps). -Install copies the
+  AS A SERVICE (docs/SERVICE.md in the ZIP has the whole story and the qualification steps). -Install copies the
   profile as it is to %ProgramData%\Brilliance\<Name>\<Name>.yaml (the file to edit before a
   reload; the profile itself is not read again) and registers the service <Name>
   (default Brilliance-<profile>) to run, as LocalSystem,
@@ -163,11 +178,38 @@
   -Uninstall, -WhatIf prints what a start would set (the cards, the ENVIRONMENT) and the command
   line it would run, and starts nothing.
 
+  SETTINGS (-Setup, -Show). user\settings.json holds what a user would otherwise type every time:
+  model_dir, cards (PCI buses by card count), port, listen (local, lan or an address), api_key
+  (off, env:NAME or file:PATH, never the key itself), update_channel, update_check,
+  profile_default and log_dir (libexec\brilliance\settings.ps1 has the format). user\ is beside
+  versions\ in an install -Update manages, else beside this script; user\profiles\ is searched
+  before profiles\. Every value: a switch first, then the environment (BRILLIANCE_HF_CACHE,
+  HIP_VISIBLE_DEVICES, BRILLIANCE_NO_UPDATE_CHECK), then settings.json, then the default; the
+  listener and the key take no environment layer (BRILLIANCE_SERVER_* left in a shell never apply).
+  A start names in one line what settings.json or the environment decided; -Install puts the same
+  values in the service's environment. -Setup asks in a console (the cards listed, the model
+  folder checked, the current values offered) and writes the file; -Setup -NoPrompt takes them from
+  -ModelDir, -Bus, -Port, -Listen, -ApiKey, -Channel, -UpdateCheck, -LogDir and the profile (the
+  default profile); -Setup -Show prints what applies and where it came from. With no settings.json,
+  a start in a console offers -Setup in one line (Enter goes on, and it is not asked again).
+
+  UPDATING (-Update). -Update fetches the newest release on the channel (stable, or with
+  -Prerelease or a saved -Channel prerelease, pre-releases too) from GitHub's release list, checks
+  its ZIP against the .sha256 published beside it, unpacks it into versions\<version> beside the
+  running one and switches the current link to it; -Update -Rollback switches back. The first
+  update of an unzipped folder makes it the install root and keeps the user's files. Refused while
+  a server from the install runs, never ending one; -WhatIf says what it would do.
+  libexec\brilliance\update.ps1 has the whole story. At each start a notice line says when a newer
+  release is on the channel, from a cache a once-a-day check writes in the background during a
+  foreground start; it never downloads, is silent offline, and BRILLIANCE_NO_UPDATE_CHECK=1 or
+  update_check false turns it off.
+
   Windows PowerShell 5.1 compatible; ASCII only.
 #>
 [CmdletBinding()]
 param(
-  [Parameter(Position = 0, Mandatory)][string]$Profile,
+  # Required, except with -Update (UPDATING above).
+  [Parameter(Position = 0)][string]$Profile = '',
   # Comma-separated PCI bus numbers (decimal, as Windows shows them) and HIP indices. Typed in a
   # PowerShell window, -Bus 3,9 arrives as an array; through powershell -File, as one string "3,9".
   # Both are taken, and joined below.
@@ -211,11 +253,103 @@ param(
   [string]$Sidecar = '',
   # PROCESS PER CARD (above): plan the profile both ways and print the advice; start nothing.
   [switch]$Advise,
-  [string]$AdviseDir = ''
+  [string]$AdviseDir = '',
+  # UPDATING (above): the newest release, or with -Rollback the previous version.
+  [switch]$Update,
+  [switch]$Rollback,
+  [switch]$Prerelease,
+  [string]$Channel = '',
+  [string]$ExpectedUpdate = '',
+  # SETTINGS (above): write user\settings.json, asking in a console; -Show prints what applies.
+  [switch]$Setup,
+  [switch]$Show,
+  [string]$UpdateCheck = '',
+  [string]$LogDir = ''
 )
 $Bus = $Bus -join ','
 $Device = $Device -join ','
 $ErrorActionPreference = 'Stop'
+
+# ===================================================================================== -Update
+# libexec\brilliance\update.ps1 in a package (win\libexec\update.ps1 in a checkout, which it refuses
+# to update). It also prints the launch notice, below.
+$updScript = @((Join-Path $PSScriptRoot 'libexec\brilliance\update.ps1'), (Join-Path $PSScriptRoot 'libexec\update.ps1')) |
+  Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if ($Update) {
+  $other = @($PSBoundParameters.Keys | Where-Object { $_ -notin 'Update', 'Rollback', 'Prerelease', 'Channel', 'WhatIf', 'ExpectedUpdate' })
+  if ($other.Count) { throw "-Update takes only -Rollback, -Prerelease, -Channel and -WhatIf, not -$($other -join ', -')" }
+  if ($Rollback -and ($Prerelease -or $Channel)) { throw '-Rollback switches back to the previous version: not with -Prerelease or -Channel' }
+  if (-not $updScript) { throw "-Update: no libexec\brilliance\update.ps1 beside this script ($PSScriptRoot)" }
+  $confirm = @{}
+  if ($ExpectedUpdate) {
+    if ($ExpectedUpdate -cnotmatch '^[0-9a-f]{64}$' -or $Rollback -or $Prerelease -or $Channel -or $WhatIf) {
+      throw 'invalid Dashboard update confirmation'
+    }
+    $confirm.ExpectedUpdate = $ExpectedUpdate
+  }
+  & $updScript -PackageDir $PSScriptRoot -Rollback:$Rollback -Prerelease:$Prerelease -Channel $Channel -WhatIf:$WhatIf @confirm
+  exit $LASTEXITCODE
+}
+if ($Rollback -or $Prerelease -or $ExpectedUpdate) { throw '-Rollback, -Prerelease and -ExpectedUpdate go with -Update' }
+
+# ===================================================================================== settings
+# user\settings.json (SETTINGS above; libexec\brilliance\settings.ps1 reads and writes it). user\ is
+# in the install root when this package is one of the versions -Update keeps (beside versions\),
+# else beside this script (an unzipped package, Scoop's persisted folder, a checkout's win\).
+$settingsLib = @((Join-Path $PSScriptRoot 'libexec\brilliance\settings.ps1'), (Join-Path $PSScriptRoot 'libexec\settings.ps1')) |
+  Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (-not $settingsLib) { throw "no libexec\brilliance\settings.ps1 beside this script ($PSScriptRoot)" }
+. $settingsLib
+function Get-UserDir {
+  $leaf = Split-Path -Leaf $PSScriptRoot
+  $parent = Split-Path -Parent $PSScriptRoot
+  if (($leaf -eq 'current' -or $leaf -eq 'current.old') -and (Test-Path -LiteralPath (Join-Path $parent 'versions') -PathType Container)) { return (Join-Path $parent 'user') }
+  if ((Split-Path -Leaf $parent) -eq 'versions' -and (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $parent) 'update-state.json'))) { return (Join-Path (Split-Path -Parent $parent) 'user') }
+  return (Join-Path $PSScriptRoot 'user')
+}
+$userDir = Get-UserDir
+$settingsFile = Join-Path $userDir 'settings.json'
+if ($Setup -or $Show) {
+  $other = @($PSBoundParameters.Keys | Where-Object { $_ -notin 'Setup', 'Show', 'Profile', 'ModelDir', 'Bus', 'Port', 'Listen', 'ApiKey', 'Channel', 'UpdateCheck', 'LogDir', 'NoPrompt', 'Exe' })
+  if ($other.Count) { throw "-Setup takes only a default profile, -ModelDir, -Bus, -Port, -Listen, -ApiKey, -Channel, -UpdateCheck, -LogDir, -NoPrompt and -Show, not -$($other -join ', -')" }
+  if ($Show -and $PSBoundParameters.Keys.Count -gt 2) { throw '-Setup -Show prints the settings; it takes nothing else' }
+  $setupExe = $(if ($Exe) { $Exe } elseif (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'bin\radiance.exe')) { Join-Path $PSScriptRoot 'bin\radiance.exe' } else { Join-Path $PSScriptRoot '..\build-win\hip\bin\radiance.exe' })
+  $rc = Invoke-BrlSetup @{ Profile = $Profile; ModelDir = $ModelDir; Bus = $Bus; Port = $Port; Listen = $Listen; ApiKey = $ApiKey; Channel = $Channel
+                           UpdateCheck = $UpdateCheck; LogDir = $LogDir; NoPrompt = [bool]$NoPrompt; Show = [bool]$Show; Exe = $setupExe
+                           PackageDir = $PSScriptRoot; UserDir = $userDir }
+  exit $rc
+}
+if ($Channel -or $UpdateCheck -or $LogDir) { throw '-Channel goes with -Update or -Setup; -UpdateCheck and -LogDir with -Setup' }
+$settings = Read-BrlSettings $settingsFile
+foreach ($n in $settings.Notes) { Write-Host "serve: note: $n" }
+# Switch > environment > settings.json > default. What settings.json or the environment decided, not
+# a default and not a switch, is listed in one line once the cards are known ($fromSettings).
+$eff = Get-BrlEffective $settings @{ ModelDir = $ModelDir; Port = $(if ($Port -gt 0) { $Port } else { $null }); Listen = $Listen; ApiKey = $ApiKey }
+$fromSettings = New-Object System.Collections.Generic.List[string]
+$settingsFrom = @{}
+$secretEnv = @{}
+if (-not $Profile -and $eff.profile_default.Value) { $Profile = $eff.profile_default.Value; $fromSettings.Add("profile $Profile (settings.json)") }
+if ($Port -le 0 -and $eff.port.Source -eq 'settings.json') { $Port = [int]$eff.port.Value; $settingsFrom['BRILLIANCE_SERVER_PORT'] = 'settings.json'; $fromSettings.Add("port $Port (settings.json)") }
+if (-not $Listen -and $eff.listen.Source -eq 'settings.json') { $Listen = $eff.listen.Value; $settingsFrom['BRILLIANCE_SERVER_HOST'] = 'settings.json'; $fromSettings.Add("listen $Listen (settings.json)") }
+if ($Listen) { $Listen = ConvertTo-BrlListen $Listen }
+if (-not $ApiKey -and $eff.api_key.Source -eq 'settings.json') {
+  $ApiKey = "$($eff.api_key.Value)"
+  $settingsFrom['BRILLIANCE_SERVER_API_KEY'] = 'settings.json'
+  $fromSettings.Add("API key $ApiKey (settings.json)")
+}
+if ($ApiKey -like 'file:*') {
+  # A key file (-ApiKey file:PATH or settings.json): the key reaches radiance in a variable of its
+  # own environment only (and a service's key file), never printed or written elsewhere.
+  $secretEnv['BRILLIANCE_SETTINGS_API_KEY'] = Read-BrlKeyFile $ApiKey.Substring(5)
+  $ApiKey = 'env:BRILLIANCE_SETTINGS_API_KEY'
+}
+# The model folder: -Fetch's store, and radiance's own for a repo-id model (BRILLIANCE_HF_CACHE).
+$settingsHfCache = ''
+if (-not $ModelDir) {
+  if ($eff.model_dir.Source -eq 'settings.json') { $settingsHfCache = $eff.model_dir.Value; $fromSettings.Add("model folder $settingsHfCache (settings.json)") }
+  elseif ($eff.model_dir.Source -eq 'BRILLIANCE_HF_CACHE') { $fromSettings.Add("model folder $($eff.model_dir.Value) (BRILLIANCE_HF_CACHE)") }
+}
+if (-not $Profile) { throw 'name a profile: .\serve.ps1 <profile> (the names are in profiles\), or -Update, or -Setup (which can save a default profile)' }
 
 $service = $Install -or $Uninstall
 if ($Install -and $Uninstall) { throw '-Install and -Uninstall: one at a time' }
@@ -235,6 +369,20 @@ if ($Sidecar -and $Uninstall) { throw '-Sidecar goes with a start or -Install, n
 if ($Draft -and ($Uninstall -or $Cpu)) { throw '-Draft goes with a start or -Install on cards: -Cpu serves no drafter, and -Uninstall starts nothing' }
 if ($ModelDir -and -not $Fetch) { throw '-ModelDir is where -Fetch stores a model; give -Fetch' }
 if ($KeepParts -and -not $Fetch) { throw '-KeepParts keeps the parts -Fetch joins; give -Fetch' }
+
+# THE NOTICE (UPDATING above): one line when a newer release is on this install's channel, read
+# from the cache the once-a-day check writes; never a network request here.
+if (-not $service -and $updScript) { & $updScript -Notice -PackageDir $PSScriptRoot }
+# FIRST RUN: no settings.json yet, a package (not a checkout), a start in this console that a person
+# can answer: one line offers -Setup. Enter goes on with the defaults and writes a settings.json with
+# no values, so it is not asked again. Never under -Background, -Install, -Check, -WhatIf, -Advise or
+# with no console.
+if (-not $settings.Exists -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'MANIFEST.json')) -and
+    -not ($service -or $Background -or $Check -or $WhatIf -or $Advise) -and (Test-BrlCanAsk ([bool]$NoPrompt))) {
+  Write-Host -NoNewline 'serve: Run serve.ps1 -Setup to save your model folder and cards; press Enter to continue with defaults '
+  if ($null -eq [Console]::In.ReadLine()) { Write-Host '' }
+  try { Write-BrlSettings $settingsFile ([ordered]@{ schema = $BrlSettingsSchema }); Write-Host "serve: (not asked again; $settingsFile holds no settings yet)" } catch { }
+}
 
 # The service's name: the profile's, unless one is given. Letters, digits, '.', '_' and '-' only, so
 # it is the same word in sc.exe, the registry and the file names below.
@@ -463,7 +611,7 @@ if ($Exe) {
 # and what replaces it, before a byte is fetched or loaded. A supported file never matches: an
 # entry is an exact file or repository name of a container this release does not serve, or a
 # header field only those containers carry.
-$deprecatedSee = 'See SUPPORT.md (beside serve.ps1), "Deprecated and unsupported models".'
+$deprecatedSee = 'See docs/SUPPORT.md (win/SUPPORT.md in a checkout), "Deprecated and unsupported models".'
 $inklingInstead = "StillDeadcode/inkling-2-mini-iq4r-v4 (the file inkling-2-mini-iq4r-v4.rad, 14.43 GiB) with the profile inkling2-mini-iqr-v4-1card: .\serve.ps1 inkling2-mini-iqr-v4-1card -Fetch -Bus <bus> fetches and serves it"
 $q27Instead = "StillDeadcode/qwen3.8-27b-iqr-v4: qwen3.8-27b-iq4r-l-v4.rad (17.42 GiB) with the profile qwen27-preview (.\serve.ps1 qwen27-preview -Fetch -Bus <bus>), or qwen3.8-27b-iq8r-v4.rad (27.58 GiB) with qwen27-iq8r-1card or qwen27-iq8r-2card"
 $fnInstead = "StillDeadcode/qwen3.8-next-flash-iqr-v4 (qwen3.8-next-flash-iqr-v4.rad, 113.32 GiB) with the profile flashnext-2card or flashnext-4card"
@@ -510,7 +658,7 @@ $removedProfiles['glm53-flash-tp4'] = "it $old022 GLM-5.3-Flash is served from g
 $removedProfiles['gemma4-26b-a4b-fp8'] = "it $old022 There is no Gemma 4 26B-A4B profile; the profiled Gemma 4 models are gemma4-31b-1card and gemma4-12b-1card."
 # The profiles removed in 0.4.1, measurement variants and duplicates whose models still load: name =
 # (what replaces it, why it went). SUPPORT.md's "Profiles removed in 0.4.1" table lists the same.
-$removed041See = 'See SUPPORT.md (beside serve.ps1), "Profiles removed in 0.4.1".'
+$removed041See = 'See docs/SUPPORT.md (win/SUPPORT.md in a checkout), "Profiles removed in 0.4.1".'
 $removed041 = [ordered]@{
   'qwen27-8k-plain'               = @('qwen27-preview with -Draft off', 'it was a bring-up baseline, plain decoding at 8K')
   'qwen4-35b-1card-df2-nodraft'   = @('qwen4-35b-1card-df2 with -Draft off', 'it was a comparison copy with the drafter off')
@@ -519,10 +667,10 @@ $removed041 = [ordered]@{
   'hy4-4card-dfly'                = @('hy4-4card-m410, or hy4-4card-dfly-u4 with -Model naming the u3 file', "it was hy4-4card-dfly-u4's settings with the u3 file")
   'hy4-2card-u4'                  = @('hy4-2card-m300, or hy4-2card (u3, faster than u4 on two cards)', 'u4 on two cards was the slowest Hy4 layout')
   'hy4-2card-dfly'                = @('hy4-2card-m300 (the EXL3 m300 file with the DFly2 drafter, faster), or hy4-2card (u3, drafting off)', 'the m300 profile replaced u3 with DFly2 on two cards')
-  'ernie55-4card-iq3rs'           = @('ernie55-4card-iq3rs-ppc-dspark-b32 or ernie55-4card-iq3rs-dspark, with -Draft off for no drafting', 'it was a drafting-off measurement copy')
-  'ernie55-4card-iq3rs-b32'       = @('ernie55-4card-iq3rs-ppc-dspark-b32 or ernie55-4card-iq3rs-dspark, with -Draft off for no drafting', 'it was a drafting-off measurement copy')
-  'ernie55-4card-iq3rs-dspark-b32' = @('ernie55-4card-iq3rs-ppc-dspark-b32 (faster) or ernie55-4card-iq3rs-dspark', 'it was a one-process measurement copy')
-  'ernie55-4card-b32-dspark'      = @('ernie55-4card-b32 (DSpark was slower on this container)', 'it was a measurement copy')
+  'ernie55-4card-iq3rs'           = @('ernie55-4card-iq3rs-ppc-dspark or ernie55-4card-iq3rs-dspark, with -Draft off for no drafting', 'it was a drafting-off measurement copy')
+  'ernie55-4card-iq3rs-b32'       = @('ernie55-4card-iq3rs-ppc-dspark or ernie55-4card-iq3rs-dspark, with -Draft off for no drafting', 'it was a drafting-off measurement copy')
+  'ernie55-4card-iq3rs-dspark-b32' = @('ernie55-4card-iq3rs-ppc-dspark (faster) or ernie55-4card-iq3rs-dspark', 'it was a one-process measurement copy')
+  'ernie55-4card-b32-dspark'      = @('ernie55-4card (DSpark was slower on this container)', 'it was a measurement copy')
   'ministral3-3b-1card-vision'    = @('ministral3-3b-1card, which reads pictures too', 'it was a duplicate of ministral3-3b-1card')
 }
 foreach ($n in $removed041.Keys) {
@@ -624,9 +772,37 @@ function Get-ProfileModels([string[]]$text) {
   return $out
 }
 
-$yaml = $Profile
-if (-not (Test-Path $yaml)) { $yaml = Join-Path $PSScriptRoot "profiles\$Profile.yaml" }
-if (-not (Test-Path $yaml)) {
+# The user's own profiles (user\profiles) come before the distributed profiles. A private checkout
+# may also hold the test machine's bus-32 variants, which stay out of the package.
+function Find-BrlProfile([string]$Name) {
+  $mine = Join-Path $userDir "profiles\$Name.yaml"
+  $packaged = Join-Path $PSScriptRoot "profiles\$Name.yaml"
+  if (Test-Path -LiteralPath $mine -PathType Leaf) {
+    if (Test-Path -LiteralPath $packaged -PathType Leaf) { Write-Host "serve: profile $Name is your copy, $mine; the packaged one of that name is not used" }
+    return $mine
+  }
+  if (Test-Path -LiteralPath $packaged -PathType Leaf) { return $packaged }
+  $red = Join-Path $PSScriptRoot "profiles\red\$Name.yaml"
+  if (Test-Path -LiteralPath $red -PathType Leaf) { return $red }
+}
+
+$yaml = if (Test-Path -LiteralPath $Profile -PathType Leaf) { $Profile } else { Find-BrlProfile $Profile }
+if (-not $yaml -and $Profile -eq [IO.Path]::GetFileName($Profile)) {
+  # Use the current names for Mistral profiles published under the earlier names.
+  $renamedProfiles = @{
+    'mistral-medium-35-4card-b32'            = 'mistral-medium-35-4card'
+    'mistral-medium-35-4card-b32-eagle'      = 'mistral-medium-35-4card-eagle'
+    'mistral-medium-35-4card-b32-q4ks-eagle' = 'mistral-medium-35-4card-q4ks-eagle'
+    'mistral-medium-35-4card-b32-vision'     = 'mistral-medium-35-4card-vision'
+  }
+  $renamed = $renamedProfiles[$stem]
+  if ($renamed) {
+    $yaml = Find-BrlProfile $renamed
+    if (-not $yaml) { throw "no profile '$Profile': it was renamed to '$renamed'" }
+    Write-Host "serve: profile '$Profile' was renamed to '$renamed'; using $yaml"
+  }
+}
+if (-not $yaml) {
   $goneKey = $stem -replace '\.psd1$', ''
   $gone = $removedProfiles[$goneKey]
   if ($gone) { throw "no profile '$Profile': $gone`n  $(if ($removed041.Contains($goneKey)) { $removed041See } else { $deprecatedSee })" }
@@ -643,12 +819,13 @@ $lines = [IO.File]::ReadAllLines($yaml)
 $serverEnv = [ordered]@{ BRILLIANCE_SERVER_HOST = $null; BRILLIANCE_SERVER_PORT = $null; BRILLIANCE_SERVER_API_KEY = $null
                          BRILLIANCE_DEVICE = $null; BRILLIANCE_SERVER_KERNELS = $null; BRILLIANCE_MODEL_SPECULATION = $null
                          BRILLIANCE_MODEL_PATH = $null; BRILLIANCE_MODEL_NAME = $null; BRILLIANCE_PPC = $null
-                         BRILLIANCE_MODEL_DRAFT = $null; BRILLIANCE_MODEL_SIDECAR = $null }
+                         BRILLIANCE_MODEL_DRAFT = $null; BRILLIANCE_MODEL_SIDECAR = $null; BRILLIANCE_MODEL_TEMPLATE = $null }
 $serverFrom = @{ BRILLIANCE_SERVER_HOST = '-Listen'; BRILLIANCE_SERVER_PORT = '-Port'; BRILLIANCE_SERVER_API_KEY = '-ApiKey'
                  BRILLIANCE_DEVICE = '-Cpu'; BRILLIANCE_SERVER_KERNELS = '-Cpu'; BRILLIANCE_MODEL_SPECULATION = '-Cpu'
                  BRILLIANCE_MODEL_PATH = $(if ($Fetch) { '-Fetch' } else { '-Model' }); BRILLIANCE_MODEL_NAME = '-ModelName'
                  BRILLIANCE_PPC = '-Ppc'; BRILLIANCE_MODEL_DRAFT = $(if ($Draft) { '-Draft and the drafter check' } else { 'the drafter check' })
-                 BRILLIANCE_MODEL_SIDECAR = $(if ($Sidecar) { '-Sidecar and the sidecar check' } else { 'the sidecar check' }) }
+                 BRILLIANCE_MODEL_SIDECAR = $(if ($Sidecar) { '-Sidecar and the sidecar check' } else { 'the sidecar check' })
+                 BRILLIANCE_MODEL_TEMPLATE = 'the chat template check' }
 if ($Ppc) {
   if ($Cpu) { throw '-Ppc and -Cpu: one process a card needs cards' }
   $serverEnv['BRILLIANCE_PPC'] = '1'
@@ -657,10 +834,13 @@ if ($Listen) { $serverEnv['BRILLIANCE_SERVER_HOST'] = $Listen }
 if ($Port -gt 0) { $serverEnv['BRILLIANCE_SERVER_PORT'] = "$Port" }
 if ($ApiKey) {
   if ($ApiKey -ne 'off' -and $ApiKey -notmatch '^env:[A-Za-z_][A-Za-z0-9_]*$') {
-    throw "-ApiKey takes 'off' or 'env:NAME' (a key itself does not belong on a command line)"
+    throw "-ApiKey takes 'off', 'env:NAME' or 'file:PATH' (a key itself does not belong on a command line)"
   }
   $serverEnv['BRILLIANCE_SERVER_API_KEY'] = $ApiKey
 }
+# What settings.json gave (SETTINGS above) is named as its source in radiance's startup report.
+foreach ($n in $settingsFrom.Keys) { $serverFrom[$n] = $settingsFrom[$n] }
+if ($settingsHfCache) { $serverEnv['BRILLIANCE_HF_CACHE'] = $settingsHfCache; $serverFrom['BRILLIANCE_HF_CACHE'] = 'settings.json model_dir' }
 if ($Cpu) {
   $serverEnv['BRILLIANCE_DEVICE'] = 'host'
   $serverEnv['BRILLIANCE_SERVER_KERNELS'] = 'libavx,libref'
@@ -789,6 +969,20 @@ function Format-Bus($d) {
 $busList = @($Bus -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { ConvertTo-Bus $_ })
 $devList = @($Device -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { [int]$_ })
 $callerMask = [Environment]::GetEnvironmentVariable('HIP_VISIBLE_DEVICES', 'Process')
+# No -Bus, -Device or HIP_VISIBLE_DEVICES: settings.json's cards for the profile's card count (its
+# largest tp), as -Bus would name them. Not for -Check, which asks no card unless -Bus is given.
+$busFromSettings = $false
+if (-not $Cpu -and -not $Check -and -not $busList.Count -and -not $devList.Count -and -not $callerMask) {
+  $needCards = 1
+  foreach ($l in $lines) { if ($l -match '^\s+tp\s*:\s*(\d+)') { $needCards = [Math]::Max($needCards, [int]$Matches[1]) } }
+  $sb = Get-BrlCardsFor $settings $needCards
+  if ($sb) {
+    $busList = @($sb)
+    $busFromSettings = $true
+    $fromSettings.Add("cards $($busList -join ',') for $needCards card$(if ($needCards -gt 1) { 's' }) (settings.json)")
+  }
+}
+if ($fromSettings.Count) { Write-Host "serve: settings: $($fromSettings -join '; ')" }
 # -Bus and -Device need HIP's whole numbering; with neither, the caller's mask (if any) stands and
 # only what it shows is asked about. -Check uses no card: the HIP runtime is asked only for -Bus.
 $whole = ($busList.Count -gt 0) -or ($devList.Count -gt 0) -or -not $callerMask
@@ -812,7 +1006,7 @@ if ($Cpu) {
     }
     $d[0].Index
   }
-  $mask = ($idx -join ','); $how = "-Bus $($busList -join ',')"
+  $mask = ($idx -join ','); $how = $(if ($busFromSettings) { "settings.json cards $($busList -join ',')" } else { "-Bus $($busList -join ',')" })
 } elseif ($devList.Count -gt 0) {
   $mask = ($devList -join ','); $how = "-Device $($devList -join ',')"
 } elseif ($callerMask) {
@@ -959,6 +1153,7 @@ function Add-EnvSpec([string]$spec, [string]$from) {
     if ($n -match '^BRILLIANCE_(DEVICE|MODEL_PATH|MODEL_NAME|MODEL_SPECULATION)$') { throw "${from}: ${n}: -Cpu, -Model, -Fetch and -ModelName set it" }
     if ($n -eq 'BRILLIANCE_MODEL_DRAFT') { throw "${from}: ${n}: the drafter check sets it (THE DRAFTER: -NoPrompt, -Fetch)" }
     if ($n -eq 'BRILLIANCE_MODEL_SIDECAR') { throw "${from}: ${n}: -Sidecar and the sidecar check set it (THE SIDECAR: -Fetch)" }
+    if ($n -eq 'BRILLIANCE_MODEL_TEMPLATE') { throw "${from}: ${n}: the chat template check sets it (THE CHAT TEMPLATE: -Fetch); point override-chat-template: at your file instead" }
     if ($n -match 'KEY|TOKEN|SECRET|PASSWORD') { throw "${from}: $n looks like a secret, and these values are printed and (with -Install) readable by local users. A key goes through -ApiKey env:NAME" }
     if (-not $v) { throw "${from}: $n has no value" }
     if ($v -match "[`r`n`0]") { throw "${from}: the value of $n is more than one line" }
@@ -988,6 +1183,7 @@ function Get-FetchSpec([string]$mark, [string]$key, [string]$who) {
 function Get-FetchStore {
   $store = $ModelDir
   if (-not $store) { $store = $env:BRILLIANCE_HF_CACHE }
+  if (-not $store) { $store = $settingsHfCache }
   if (-not $store -and $env:XDG_CACHE_HOME) { $store = Join-Path $env:XDG_CACHE_HOME 'radiance\hf' }
   if (-not $store -and $env:LOCALAPPDATA) { $store = Join-Path $env:LOCALAPPDATA 'radiance\hf' }
   if (-not $store) { throw '-Fetch: no store to fetch into: give -ModelDir' }
@@ -1017,6 +1213,10 @@ function Invoke-HfGet($spec, [switch]$Plan, [switch]$Capture) {
   & $self @fargs 2>&1 | ForEach-Object { $t = "$_"; if ($Capture) { $seen.Add($t) }; Write-Host "  $t" }
   $rc = $LASTEXITCODE
   $ErrorActionPreference = 'Stop'
+  if ($env:BRILLIANCE_FETCH_GATE -and $rc -eq 130) {
+    Write-Host 'serve: download cancelled before Radiance started'
+    exit 130
+  }
   return [pscustomobject]@{ Rc = $rc; Lines = $seen.ToArray() }
 }
 # The path a fetch leaves for radiance: the named file, or a whole repo's lone container (as radiance
@@ -1048,8 +1248,8 @@ function Invoke-Fetch {
   $marks = @($lines | Where-Object { $_ -match '^\s*#\s*brilliance-fetch\s*:' })
   if (-not $marks.Count) {
     # A profile that declares only its drafter's source: -Fetch fetches that (THE DRAFTER below).
-    if (@($companions | Where-Object { $_.Source }).Count -or @($sidecars | Where-Object { $_.Source }).Count) {
-      Write-Host "serve: -Fetch: the profile $profileLeaf names no source for its model (no brilliance-fetch line), so its model: is served as written; its drafter or weight sidecar is fetched below"
+    if (@($companions | Where-Object { $_.Source }).Count -or @($sidecars | Where-Object { $_.Source }).Count -or @($templates | Where-Object { $_.Source }).Count) {
+      Write-Host "serve: -Fetch: the profile $profileLeaf names no source for its model (no brilliance-fetch line), so its model: is served as written; its drafter, weight sidecar or chat template is fetched below"
       return
     }
     throw "-Fetch: the profile $profileLeaf has no '# brilliance-fetch: <owner/repo> <revision> [<file>]' line saying what to fetch. Fetch it yourself (libexec\brilliance\hfget.ps1) and pass -Model <the file>"
@@ -1280,6 +1480,12 @@ function Resolve-Sidecars {
         continue
       }
     }
+    $beside = Find-BesideModel $c.Name $c.File
+    if ($beside) {
+      Write-Host "serve: $who, $($c.File), is not there; using $beside, beside the model"
+      $set[$c.Name] = $beside
+      continue
+    }
     $from = if ($c.Source) { "$($c.Source.Repo) at $($c.Source.Rev)$(if ($c.Source.File) { ", the file $($c.Source.File)" })" } else { '' }
     $how = if ($c.Source) { ".\serve.ps1 $Profile -Fetch fetches it from $from" } else { 'the profile names no download for it' }
     Write-Host "serve: WARNING: $who is missing: $($c.File) is not there. It is a file of its own (such as a picture tower); $how. -Sidecar FILE serves another copy, -Sidecar off serves the model without it."
@@ -1301,14 +1507,115 @@ function Resolve-Sidecars {
     $serverEnv['BRILLIANCE_MODEL_SIDECAR'] = (@($set.Keys | ForEach-Object { "$_=$($set[$_])" }) -join '|')
   }
 }
+# THE CHAT TEMPLATE (above): each model's override-chat-template: and its
+# `# brilliance-fetch-template:` line, which names a file (<owner/repo> <revision> <file>).
+function Get-Templates([string[]]$text) {
+  $out = @(); $inModels = $false; $cur = $null
+  foreach ($l in $text) {
+    if ($l -match '^([A-Za-z_][\w-]*)\s*:') { $inModels = ($Matches[1] -eq 'models'); $cur = $null; continue }
+    if (-not $inModels) { continue }
+    if ($l -match '^  ([^\s#][^:]*?)\s*:') { $cur = [pscustomobject]@{ Name = $Matches[1]; File = ''; Source = $null }; $out += $cur; continue }
+    if (-not $cur) { continue }
+    if ($l -match '^\s{3,}override-chat-template\s*:\s*(.*?)\s*(\s#.*)?$') {
+      $v = $Matches[1].Trim().Trim('"', "'")
+      if ($v) { $cur.File = $v }
+    } elseif ($l -match '^\s+#\s*brilliance-fetch-template\s*:') {
+      if ($cur.Source) { throw "the profile $profileLeaf's model $($cur.Name) has two brilliance-fetch-template lines; it takes one" }
+      $cur.Source = Get-FetchSpec $l 'brilliance-fetch-template' "the profile $profileLeaf's model $($cur.Name)"
+      if (-not $cur.Source.File) { throw "the profile $profileLeaf's model $($cur.Name): its brilliance-fetch-template line names no file ('# brilliance-fetch-template: <owner/repo> <revision> <file>')" }
+    }
+  }
+  foreach ($c in $out) {
+    if ($c.Source -and -not $c.File) { Write-Host "serve: note: the profile's model $($c.Name) declares a chat template source (brilliance-fetch-template) and has no override-chat-template: line; the line is not used" }
+  }
+  return @($out | Where-Object { $_.File })
+}
+# The model file an entry serves (-Model's or -Fetch's over the profile's model:), $null for a repo id.
+function Get-EntryModelPath([string]$name) {
+  $all = @(Get-ProfileModels $lines)
+  if ($serverEnv['BRILLIANCE_MODEL_PATH']) {
+    $over = $(if ($ModelName) { $ModelName } elseif ($all.Count -eq 1) { $all[0].Name } else { '' })
+    if ($name -eq $over) { return $serverEnv['BRILLIANCE_MODEL_PATH'] }
+  }
+  $e = @($all | Where-Object { $_.Name -eq $name }) | Select-Object -First 1
+  if (-not $e) { return $null }
+  $v = $e.Model.Trim().Trim('"', "'")
+  if ($v -match '^[A-Za-z0-9][\w.-]*/[\w.-]+$' -and -not (Test-Path -LiteralPath $v)) { return $null }
+  return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($v)
+}
+# A file of that name in the folder of the entry's model (a fetched repository brings its files there).
+function Find-BesideModel([string]$name, [string]$file) {
+  $mp = Get-EntryModelPath $name
+  if (-not $mp) { return $null }
+  $dir = $(if (Test-Path -LiteralPath $mp -PathType Container) { $mp } else { Split-Path -Parent $mp })
+  if (-not $dir) { return $null }
+  $c = Join-Path $dir ([IO.Path]::GetFileName($file.Replace('/', '\')))
+  if (Test-Path -LiteralPath $c -PathType Leaf) { return $c }
+  return $null
+}
+# The profile's path when it is there; else the copy beside the model; else, with -Fetch, the one its
+# brilliance-fetch-template line fetches (checked against its SHA-256); else one a complete fetch left
+# in the store. Each substitution says which file it used (BRILLIANCE_MODEL_TEMPLATE for radiance).
+function Resolve-Templates {
+  $set = [ordered]@{}
+  $ask = (Test-CanAsk) -and -not ($WhatIf -or $Install -or $Advise -or $Check)
+  foreach ($c in $templates) {
+    $want = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($c.File)
+    if (Test-Path -LiteralPath $want -PathType Leaf) { continue }
+    $who = "the chat template of '$($c.Name)'"
+    $leaf = [IO.Path]::GetFileName($c.File.Replace('/', '\'))
+    $beside = Find-BesideModel $c.Name $c.File
+    if ($beside) {
+      Write-Host "serve: $who, $($c.File), is not there; using $beside, beside the model"
+      $set[$c.Name] = $beside
+      continue
+    }
+    if ($Fetch -and $c.Source) {
+      $d = Get-FetchDest $c.Source
+      Write-Host "serve: -Fetch: $who, $($c.Source.Repo) at $($c.Source.Rev), the file $($c.Source.File) into $($d.Dest) (its brilliance-fetch-template line)"
+      $r = Invoke-HfGet $c.Source -Plan:$WhatIf
+      $got = Complete-Fetch $c.Source $r.Rc "-Fetch, $who"
+      Write-Host "serve: $who, $($c.File), is not there; using $got (its brilliance-fetch-template line)"
+      $set[$c.Name] = $got
+      continue
+    }
+    if ($c.Source) {
+      $d = Get-FetchDest $c.Source
+      if ((Test-Path -LiteralPath $d.Manifest) -and (Test-Path -LiteralPath $d.Path -PathType Leaf)) {
+        Write-Host "serve: $who, $($c.File), is not there; using the copy a complete fetch left, $($d.Path) (verified then: $($d.Manifest))"
+        $set[$c.Name] = $d.Path
+        continue
+      }
+    }
+    $how = $(if ($c.Source) { ".\serve.ps1 $Profile -Fetch fetches it from $($c.Source.Repo) at $($c.Source.Rev), the file $($c.Source.File) (the profile's brilliance-fetch-template line)" }
+             else { 'the profile names no download for it (no brilliance-fetch-template line)' })
+    Write-Host "serve: WARNING: $who is missing: $($c.File) is not there, and no $leaf is beside the model. The model needs it to read chat requests; $how."
+    if ($Check -or $WhatIf -or $Advise) { continue }
+    if ($ask -and $c.Source) {
+      if (Read-YesNo "Download $who ($($c.Source.File)) from $($c.Source.Repo) now?" $true) {
+        $r = Invoke-HfGet $c.Source
+        $set[$c.Name] = Complete-Fetch $c.Source $r.Rc "the download of $who"
+        continue
+      }
+    }
+    throw "stopped: $who is missing ($($c.File)); $how, or put $leaf beside the model, or point override-chat-template: at your copy"
+  }
+  if ($set.Count) {
+    foreach ($k in $set.Keys) { if ($set[$k] -match '\|') { throw "the chat template path $($set[$k]) holds a '|'" } }
+    $serverEnv['BRILLIANCE_MODEL_TEMPLATE'] = (@($set.Keys | ForEach-Object { "$_=$($set[$_])" }) -join '|')
+  }
+}
 $sidecars = @(Get-Sidecars $lines)
 $companions = @(Get-Companions $lines)
+$templates = @(Get-Templates $lines)
 # -Fetch: the profile's model, fetched (or found whole) and verified, then served as -Model would.
 if ($Fetch) { Invoke-Fetch }
 # The drafters (THE DRAFTER above). -Cpu turns drafting off for every model, the drafter files too.
 if (-not $Cpu -and ($companions.Count -or $Draft)) { Resolve-Companions }
 # The weight sidecars (THE SIDECAR above), for -Cpu too.
 if ($sidecars.Count -or $Sidecar) { Resolve-Sidecars }
+# The chat templates (THE CHAT TEMPLATE above), for -Cpu too.
+if ($templates.Count) { Resolve-Templates }
 # BRILLIANCE_SERVE_TEST_NO_START=1 (win\tests only): a start decides everything above (the cards, the
 # drafter answers, the variables), then prints it as -WhatIf does and starts nothing.
 if ($env:BRILLIANCE_SERVE_TEST_NO_START -eq '1' -and -not ($Check -or $Install -or $Advise)) { $WhatIf = $true }
@@ -1346,6 +1653,7 @@ function Set-RunEnv([hashtable]$extra = @{}) {
   foreach ($n in $envOrder) { $all[$n] = $envSet[$n] }
   foreach ($n in $serverEnv.Keys) { $all[$n] = $serverEnv[$n] }
   $all['HIP_VISIBLE_DEVICES'] = $(if ($mask) { $mask } else { $null })
+  foreach ($n in $secretEnv.Keys) { $all[$n] = $secretEnv[$n] }
   foreach ($n in $extra.Keys) { $all[$n] = $extra[$n] }
   foreach ($n in $all.Keys) {
     if (-not $envSaved.ContainsKey($n)) { $envSaved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process') }
@@ -1388,7 +1696,7 @@ if ($Install) {
   $keyValue = ''
   if ($ApiKey -like 'env:*') {
     $keyVar = $ApiKey.Substring(4)
-    $keyValue = [Environment]::GetEnvironmentVariable($keyVar)
+    $keyValue = $(if ($secretEnv.ContainsKey($keyVar)) { $secretEnv[$keyVar] } else { [Environment]::GetEnvironmentVariable($keyVar) })
     if (-not $keyValue) { throw "-ApiKey env:${keyVar}: $keyVar is not set in this shell, so there is no key to give the service. Set it (`$env:$keyVar = '...') and run again" }
     if ($keyValue -match "[`r`n]") { throw "-ApiKey env:${keyVar}: the key is more than one line" }
   }
@@ -1412,6 +1720,7 @@ if ($Install) {
     Write-Host "serve: the service will listen on $($view.Host) with no API key: whatever reaches that port can use it"
   }
   $srv = @{ host = $view.Host; port = $view.Port }
+  if ($fromSettings.Count) { Write-Host "serve: the service takes these as this start would ($settingsFile and the environment), into its own environment: $($fromSettings -join '; ')" }
 
   # The service's own environment: the cards, and where a repo-id model is fetched to (a LocalSystem
   # service has none of this user's variables, and its own %LOCALAPPDATA% is on C:).
@@ -1443,7 +1752,7 @@ if ($Install) {
     Add-ProtectDir $keyDir $false
   }
   $profileText = [IO.File]::ReadAllText($yaml, [Text.Encoding]::UTF8)
-  Add-Note "the YAML the service runs: a copy of the profile $yaml as it is. Edit this copy and reload (win\SERVICE.md) to change a model"
+  Add-Note "the YAML the service runs: a copy of the profile $yaml as it is. Edit this copy and reload (docs/SERVICE.md in the ZIP) to change a model"
   Add-ReplaceFile $svcYaml $profileText '<the profile below>' $profileText
   if ($keyVar) {
     Add-Note "the key: this shell's `$env:$keyVar, never printed; the service sets $keyVar from this file"
@@ -1454,7 +1763,7 @@ if ($Install) {
   Add-Note "the service: LocalSystem, its own process, $(if ($Manual) { 'started on demand' } else { 'a delayed automatic start at boot' })"
   $startType = if ($Manual) { 'demand' } else { 'delayed-auto' }
   Add-Native $scExe "create $Name binPath= $(Quote-Arg $cmd) start= $startType DisplayName= $(Quote-Arg "Brilliance ($stem)")"
-  Add-Native $scExe "description $Name $(Quote-Arg "Brilliance (radiance) local inference server: $stem. win\SERVICE.md")"
+  Add-Native $scExe "description $Name $(Quote-Arg "Brilliance (radiance) local inference server: $stem. docs/SERVICE.md")"
   if ($NoRestart) {
     Add-Note "recovery: none, ever (-NoRestart)"
     Add-Native $exePath "--service-config $(Quote-Arg $Name) --failure-actions 86400 none/0"
@@ -1554,7 +1863,10 @@ if ($Advise) {
 # radiance reads the profile itself, and rereads it on a reload.
 $reloadHint = "radiance reads $yaml itself: to change a model while it runs, edit that file and run tools\reload-server.ps1 -ProcessId <radiance's pid> (or POST /admin/reload). server: and cards: changes need a restart"
 if ($Background) {
-  if (-not $Log) { $Log = "radiance-" + [IO.Path]::GetFileNameWithoutExtension($yaml) + ".log" }
+  if (-not $Log) {
+    $Log = "radiance-" + [IO.Path]::GetFileNameWithoutExtension($yaml) + ".log"
+    if ($eff.log_dir.Value) { $Log = Join-Path $eff.log_dir.Value $Log }
+  }
   # A full path against this shell's location, so the helper (another PowerShell) and the message
   # below name the same file.
   $Log = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Log)
@@ -1589,6 +1901,18 @@ if ($WhatIf) {
   exit 0
 }
 Write-Host "serve: $reloadHint"
+function Enter-FetchLaunch {
+  # The dashboard's cancellation and this final launch step compete to create
+  # the same file. If the cancellation won, never start a server from this run.
+  try {
+    $gate = [IO.File]::Open($env:BRILLIANCE_FETCH_GATE, 'CreateNew', 'Write', 'None')
+    $gate.Dispose()
+  } catch [IO.IOException] {
+    if (-not [IO.File]::Exists($env:BRILLIANCE_FETCH_GATE)) { throw }
+    Write-Host 'serve: download cancelled before Radiance started'
+    exit 130
+  }
+}
 if ($Background) {
   # The helper appends radiance's output, including the actual rank lines, to the launch preamble.
   Write-Host "serve: radiance startup report will be in $Log"
@@ -1600,6 +1924,7 @@ if ($Background) {
   $head.Add("serve: $reloadHint")
   New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName($Log)) | Out-Null
   [IO.File]::WriteAllText($Log, (($head -join "`r`n") + "`r`n"))
+  if ($env:BRILLIANCE_FETCH_GATE) { Enter-FetchLaunch }
   Set-RunEnv
   try {
     $ErrorActionPreference = 'Continue'
@@ -1608,10 +1933,13 @@ if ($Background) {
   } finally { Restore-RunEnv; $ErrorActionPreference = 'Stop' }
   exit $rc
 }
+# The once-a-day release check, in a runspace of this process while the server runs (UPDATING).
+if ($updScript) { & $updScript -StartRefresh -PackageDir $PSScriptRoot }
 Write-Host "serve: $exe --config $yaml"
 # 'Continue' for the server's run: with a caller's 2>&1 (serve.ps1 ... 2>&1 | Tee-Object) its stderr
 # lines arrive as ErrorRecords, and 'Stop' would end this script at the first one while radiance
 # runs on. Without a redirect radiance writes to the console directly, as before.
+if ($env:BRILLIANCE_FETCH_GATE) { Enter-FetchLaunch }
 Set-RunEnv
 try {
   $ErrorActionPreference = 'Continue'

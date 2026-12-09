@@ -99,13 +99,13 @@ int64_t size(const View& view) {
 
 extern "C" int r3dh_moe_iqr_shape(const RadParam* params, int count, int operand,
                                  RadOpdDesc* output) {
-    if (!output || operand < 0 || operand > 9) return RAD_E_INVAL;
+    if (!output || operand < 0 || operand > 10) return RAD_E_INVAL;
     Config geometry;
     const int status = config(params, count, &geometry, true);
     if (status != RAD_OK) return status;
     *output = RadOpdDesc{};
     output->idx_const = -1;
-    if (operand == 9) {
+    if (operand >= 9) {  /* optional split and verify_cu_seqlens */
         output->flags = RAD_OPD_F_ABSENT;
         return RAD_OK;
     }

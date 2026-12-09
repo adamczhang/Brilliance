@@ -309,6 +309,7 @@ struct MoeQ {
          * reads it against the rotated int8 activations (dtype `i8a8h`, libr4d's moe_gemm_iqr).
          * Set with `expert_rot`. */
         int     expert_iqr   = 0;
+        bool    iqr_verify   = false; /* use one-token arithmetic in target verification */
         /* KTQ / EXL3-V3 trellis experts (Brilliance; the `ktqi` encoding, or keptn's legacy
          * `exl3i`): gate_up stacked with suh.1, down plain, whole experts or an even width shard of
          * every expert, read by plugin/ktqi's moe_ktq_gate_up / moe_ktq_down, which take the bf16
@@ -343,6 +344,17 @@ struct MoeQ {
          * It taps the quantiser's output, the operand the expert GEMM contracts; under
          * `expert_rot` that is rotated, the same basis the packer quantises in. */
         int     calib        = 0;
+        /* Where the tap writes and after how many tokens: the plugin's --calib-dir and the
+         * --calib-corpus token count (RadBuildCtx::calib_dir, calib_tokens). Empty and 0 fall
+         * back to RADIANCE_CALIB_DIR and RADIANCE_CALIB_TOKENS (calib_dir(), calib_target()). */
+        std::string calib_out;
+        long long   calib_rows_target = 0;
+        const char* calib_out_dir() const {
+            return calib_out.empty() ? calib_dir() : calib_out.c_str();
+        }
+        long long   calib_rows_goal() const {
+            return calib_rows_target > 0 ? calib_rows_target : calib_target();
+        }
         int64_t rows         = 0;   /* tokens per pass; 0 means the whole step */
         /* The caller routes (ERNIE-5.5's split-feature router, rad_block_ernie_moe.h): it writes
          * Wire::ids (i32) and Wire::ew (f32) for the whole step before step(), and this block
@@ -710,19 +722,19 @@ struct MoeQ {
     /* The block over the first `T` rows of its buffers, for passes that need fewer rows than the
      * batch (the MTP head's history pass reads its output only at drafting rows). */
     void step_rows(RadCtx* c, int64_t T, const Beside* beside = nullptr,
-                   bool ext_scatter = false) const;
+                   bool ext_scatter = false, const int32_t* verify_cu = nullptr) const;
     /* One pass of at most `c.rows` tokens. `own_ar` false: the caller issues the pass's
      * all-reduce itself (issue_ar), as GdnQ::step describes. `beside`: step()'s Beside, issued in
      * the first pass. Brilliance: with fused_gather=false the pass must gather into its output
      * even if the following residual write could fuse it (the Flash-Next TP2 host-link pipeline). */
     void pass(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar = true,
               const Beside* beside = nullptr, bool fused_gather = true,
-              bool ext_scatter = false) const;
+              bool ext_scatter = false, const int32_t* verify_cu = nullptr) const;
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
-    bool issues_ar(int64_t T, int64_t rows) const {
+    bool issues_ar(int64_t T, int64_t /*rows*/) const {
         if (ar_out && T <= ar_out_rows) return false;
-        return op_ar && !ar_taken(g, ar_out_take != kArOutNorm ? T : rows, ar_out, ar_out_take);
+        return op_ar && !ar_taken(g, T, ar_out, ar_out_take);
     }
     /* `beside` false: the collective runs on its own (a pass that owns it), so it takes the
      * size-chosen block count and not the overlap cap, which only pays beside other work. */
@@ -904,6 +916,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                            int ar_in, bool ar_out_) {
     g = geom; c = src.cfg; w = wire; layer = l;
     ar_out = ar_out_;
+    if (!w.h.cq() && !w.h.cs() && ar_out && ar_out_take == kArOutNorm) ar_out_take = kArOutExact;
     if (c.n_group > 1) c.router_fuse = 0;
     const double sh_limit = c.shared_swiglu_limit < 0 ? c.swiglu_limit : c.shared_swiglu_limit;
     /* 0 means not expert-parallel: this rank owns every expert. */
@@ -1372,8 +1385,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         a8 ? kMoeFmts[fmt[0]].served8 : kMoeFmts[fmt[0]].served,
         a8 && !down_codebook_fp8 ? kMoeFmts[fmt[1]].served8 : kMoeFmts[fmt[1]].served
     };
-    ct_ok = a8 && edtype[0] && edtype[1] && !std::strcmp(edtype[0], "i8a8h") &&
-            !std::strcmp(edtype[1], "i8a8h");
+    /* Only plain rotated int8 (fmt == 10) for BOTH gate_up and down is served by the CPU tail;
+     * IQR trellis (fmt == 11) also uses served8 = "i8a8h" and must never bind to CPU tail. */
+    ct_ok = a8 && fmt[0] == 10 && fmt[1] == 10;
     /* This class's slice of each expert: gate and up rows [lo, hi), down columns [lo, hi), scale
      * planes the same in their own units. */
     auto span = [&](rad_weight h, int q, int64_t unit) -> int {
@@ -1763,9 +1777,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                             "every expert's width, and its Hessians would be of the slice\n");
             return RAD_E_INVAL;
         }
-        if (!calib_dir()) {
-            fprintf(stderr, "radiance: calibration is configured but RADIANCE_CALIB_DIR is not "
-                            "set; there is nowhere to write the Hessians\n");
+        if (!c.calib_out_dir()) {
+            fprintf(stderr, "radiance: calibration is configured but neither --calib-dir nor "
+                            "RADIANCE_CALIB_DIR is set; there is nowhere to write the Hessians\n");
             return RAD_E_INVAL;
         }
         /* Both K must be multiples of 128 (as `expert_rot` also requires). gram_accum needs only a
@@ -2232,7 +2246,7 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
  * pass-relative. Only step-tall operands (residual stream, normed input) carry the offset. */
 inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar,
                        const Beside* beside, bool fused_gather,
-                       bool ext_scatter) const {
+                       bool ext_scatter, const int32_t* verify_cu) const {
     /* `ne` is this rank's expert count, `ne_all` the model's: logits and top-k are model-wide,
      * everything after the scatter is this rank's slice. */
     const int64_t ne = c.n_expert, ne_all = c.n_expert_all, k = c.top_k;
@@ -2363,6 +2377,10 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         d.sorted = w.sorted; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
         ct_posted = rad_cpu_tail_post(c_, &d) > 0;
     }
+    /* The verify operand requests the dot dispatch on the same op and the same expert
+     * pointer tables used by prefill and decode. Tiering patches those tables in place. */
+    const RadOperand verify = verify_cu ? RAD_P_T(verify_cu, RAD_I32) : RAD_NONE;
+    const int omit = verify_cu ? 0 : split_on ? 1 : 2;
     if (c.expert_ktqi)
         issue_ktqi(c_, op_gu, c.ungated ? KTQI_MOE_UP : KTQI_MOE_GATE_UP, rows,
                    brow_slice(w.h.x, r0, rows, g.n_embd), brows(b_xih, rows * k));
@@ -2371,7 +2389,6 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
                     brows(w.egu, rows * k));
     else if (ncls == 4) {
-        /* `split` only where set, so every other step's operand list carries none. */
         const RadOperand o_[] = {
             brow_slice(gin_q, r0, rows, g.n_embd),
             brow_slice(gin_s, r0, rows, g.n_embd / gin_g),
@@ -2380,18 +2397,17 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             RAD_WTAB(w_gu[1], n4[1]), RAD_WTAB(w_gus[1], n4[1]),
             RAD_WTAB(w_gu[2], n4[2]), RAD_WTAB(w_gus[2], n4[2]),
             RAD_WTAB(w_gu[3], n4[3]), RAD_WTAB(w_gus[3], n4[3]),
-            brows(w.egu, rows * k), sp };
-        rad_issue(c_, op_gu, o_, (int)(sizeof o_ / sizeof *o_) - (split_on ? 0 : 1), rows);
+            brows(w.egu, rows * k), sp, verify };
+        rad_issue(c_, op_gu, o_, (int)(sizeof o_ / sizeof *o_) - omit, rows);
     } else {
-        /* `split` only where set, so every other step's operand list carries none. */
         const RadOperand o_[] = {
             brow_slice(gin_q, r0, rows, g.n_embd),
             brow_slice(gin_s, r0, rows, g.n_embd / gin_g),
             RAD_WTAB(w_gu[0], n_reg / 2), RAD_WTAB(w_gus[0], n_reg / 2),
             brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
             RAD_WTAB(w_gu[1], n_reg / 2), RAD_WTAB(w_gus[1], n_reg / 2),
-            brows(w.egu, rows * k), sp };
-        rad_issue(c_, op_gu, o_, (int)(sizeof o_ / sizeof *o_) - (split_on ? 0 : 1), rows);
+            brows(w.egu, rows * k), sp, verify };
+        rad_issue(c_, op_gu, o_, (int)(sizeof o_ / sizeof *o_) - omit, rows);
     }
     if (op_gu_bias)
         RAD_ISSUE_N(c_, op_gu_bias, rows, brows(w.egu, rows * k), RAD_W(w_gu_bias),
@@ -2421,7 +2437,6 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         RAD_ISSUE_N(c_, op_dn, rows, brows(w.eff.x, rows * k), RAD_WTAB(w_dn[0], ne),
                     brows(w.sorted, rows * k), brows(w.eoff, ne + 1), brows(w.edn, rows * k));
     else if (ncls == 4) {
-        /* `split` only where set, so every other step's operand list carries none. */
         const RadOperand o_[] = {
             brows(gq_exp.a.cq(), rows * k), brows(gq_exp.a.cs(), rows * k),
             RAD_WTAB(w_dn[0], n4[0]), RAD_WTAB(w_dns[0], n4[0]),
@@ -2429,17 +2444,16 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             RAD_WTAB(w_dn[1], n4[1]), RAD_WTAB(w_dns[1], n4[1]),
             RAD_WTAB(w_dn[2], n4[2]), RAD_WTAB(w_dns[2], n4[2]),
             RAD_WTAB(w_dn[3], n4[3]), RAD_WTAB(w_dns[3], n4[3]),
-            brows(w.edn, rows * k), sp };
-        rad_issue(c_, op_dn, o_, (int)(sizeof o_ / sizeof *o_) - (split_on ? 0 : 1), rows);
+            brows(w.edn, rows * k), sp, verify };
+        rad_issue(c_, op_dn, o_, (int)(sizeof o_ / sizeof *o_) - omit, rows);
     } else {
-        /* `split` only where set, so every other step's operand list carries none. */
         const RadOperand o_[] = {
             brows(gq_exp.a.cq(), rows * k), brows(gq_exp.a.cs(), rows * k),
             RAD_WTAB(w_dn[0], n_reg / 2), RAD_WTAB(w_dns[0], n_reg / 2),
             brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
             RAD_WTAB(w_dn[1], n_reg / 2), RAD_WTAB(w_dns[1], n_reg / 2),
-            brows(w.edn, rows * k), sp };
-        rad_issue(c_, op_dn, o_, (int)(sizeof o_ / sizeof *o_) - (split_on ? 0 : 1), rows);
+            brows(w.edn, rows * k), sp, verify };
+        rad_issue(c_, op_dn, o_, (int)(sizeof o_ / sizeof *o_) - omit, rows);
     }
     if (ct_posted) (void)rad_cpu_tail_merge(c_, w.edn, g.n_embd);
     if (op_dn_bias)
@@ -2488,14 +2502,15 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         }
         if (op_gram_dne) calib_experts_pass(c_, rows * k);
         calib_rows += rows;
-        if (calib_rows >= calib_target()) {
-            const bool a = calib_write(c_, b_gram_gu, g.n_embd, calib_rows, gram_gu_stem,
-                                       gram_domain);
-            const bool bb = calib_write(c_, b_gram_dn, c.n_ff_exp, calib_rows * k,
-                                        gram_dn_stem, gram_domain);
+        if (calib_rows >= c.calib_rows_goal()) {
+            const char* dir = c.calib_out_dir();
+            const bool a = calib_write_to(c_, b_gram_gu, g.n_embd, calib_rows, gram_gu_stem,
+                                          gram_domain, dir);
+            const bool bb = calib_write_to(c_, b_gram_dn, c.n_ff_exp, calib_rows * k,
+                                           gram_dn_stem, gram_domain, dir);
             const bool ce = !op_gram_dne ||
                             (!calib_dne_failed &&
-                             calib_dne.write(gram_dn_stem, c.expert_base, gram_domain,
+                             calib_dne.write(dir, gram_dn_stem, c.expert_base, gram_domain,
                                              rad_rank(c_)));
             /* Written: the host sums are done with (a layer's can be gigabytes). */
             calib_dne.acc = {};
@@ -2503,7 +2518,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             calib_done = true;
             if (layer == 0)
                 std::fprintf(stderr, "radiance: calibration wrote layer Hessians after %lld "
-                                     "tokens to %s%s\n", calib_rows, calib_dir(),
+                                     "tokens to %s%s\n", calib_rows, dir,
                              (a && bb && ce) ? "" : ", with errors");
         }
     }
@@ -2588,6 +2603,8 @@ inline void MoeQ::calib_experts_pass(RadCtx* c_, int64_t slots) const {
 inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, bool ext_scatter) const {
     vl_mask_ = batch->vl_mask;
     const int64_t T = batch->n_tok, ck = batch->ckpt_cut;
+    const int32_t* verify_cu = c.iqr_verify && c.expert_iqr && batch->n_spec > 0
+                                   ? batch->cu_seqlens : nullptr;
     const bool cut = ck > 0 && ck < T && batch->ckpt_cu;
     if (cut && T > c.rows) {
         /* A checkpoint inside a step wider than a pass: the passes start again at the checkpoint
@@ -2596,7 +2613,8 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, bool ext_scatter) cons
         for (int64_t a = 0; a < T; a = ck > a ? ck : T) {
             const int64_t b = ck > a ? ck : T;
             for (int64_t r0 = a; r0 < b; r0 += c.rows)
-                pass(c_, T, r0, b - r0 < c.rows ? b - r0 : c.rows);
+                pass(c_, T, r0, b - r0 < c.rows ? b - r0 : c.rows, true, nullptr, true,
+                     false, verify_cu);
         }
         route_report(c_);
         return;
@@ -2604,7 +2622,7 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, bool ext_scatter) cons
     /* One pass over the whole step: `split` gives the rows before the checkpoint runs of their
      * own (split_tok). */
     split_tok = cut ? batch->ckpt_cu + 1 : nullptr;
-    step_rows(c_, T, nullptr, ext_scatter);
+    step_rows(c_, T, nullptr, ext_scatter, verify_cu);
     split_tok = nullptr;
 }
 
@@ -2613,10 +2631,11 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, const Beside& beside) 
     step_rows(c_, batch->n_tok, &beside);
 }
 
-inline void MoeQ::step_rows(RadCtx* c_, int64_t T, const Beside* beside, bool ext_scatter) const {
+inline void MoeQ::step_rows(RadCtx* c_, int64_t T, const Beside* beside, bool ext_scatter,
+                            const int32_t* verify_cu) const {
     for (int64_t r0 = 0; r0 < T; r0 += c.rows) {
         const int64_t n = (T - r0 < c.rows) ? (T - r0) : c.rows;
-        pass(c_, T, r0, n, true, beside, /*fused_gather=*/true, ext_scatter);
+        pass(c_, T, r0, n, true, beside, /*fused_gather=*/true, ext_scatter, verify_cu);
     }
     route_report(c_);
 }

@@ -113,7 +113,8 @@ int table(const RadTensor& tensor, bool weight, int rows, int entries, Table& re
 }
 
 extern "C" int r3dh_moe_iqr_launch(const RadArgs* args, RadStream stream) {
-    if (!args || (args->n_t != 9 && args->n_t != 10) || !args->t) return RAD_E_INVAL;
+    /* The runtime pads absent trailing operands. This row reads only the first nine. */
+    if (!args || !args->t || args->n_t < 9 || args->n_t > 11) return RAD_E_INVAL;
     Call call{};
     int status = config(args->p, args->n_p, &call.geometry);
     if (status != RAD_OK) return status;

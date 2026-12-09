@@ -9,7 +9,7 @@
  *     rad-schemas libr4d.so libref.so          diff them, in hierarchy order
  */
 #include "rad_abi.h"
-#include "rad_abi_layout.h"
+#include "../core/plugin/abi_layout_compat.h"
 
 #include <dlfcn.h>
 #include <cstdio>
@@ -76,7 +76,7 @@ int load(const char* path, Loaded* out) {
     /* One version can name two layouts; the engine refuses a mismatched fingerprint, and so does
      * this tool, which reads the same structs. */
     auto layout = (uint64_t (*)(void))dlsym(out->h, "rad_plugin_abi_layout");
-    if (!layout || layout() != rad_abi_layout()) {
+    if (!layout || !rad::plugin_abi_layout_matches(layout())) {
         fprintf(stderr, "%s: built against another layout of ABI %u, or exports no "
                         "rad_plugin_abi_layout\n", path, RAD_ABI_VERSION);
         return -1;

@@ -1,0 +1,201 @@
+{
+  "CPython 3.13.18+20261026": {
+    "runtime/python/DLLs/_asyncio.pyd": {
+      "sha256": "81c4de96821ef7a290aaa8f60e9506439c1849f8675dbc42fc00b980d14b6722",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/_bz2.pyd": {
+      "sha256": "c178374edf3df7efe4aaf27f14e04484f0f380e7fabd80e6e030f5caa82f467a",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/_ctypes.pyd": {
+      "sha256": "0e46aa1efa6ae45af2fb48bd81d921484d1da16ace053c5be6566d9133e0012d",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/_ctypes_test.pyd": {
+      "sha256": "2b11221037a77359b9deefea738fa7c03a28e89deee06625ae6df0ad5cfeae94",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/_decimal.pyd": {
+      "sha256": "ae201a09f429a86248227018658e6cd49a68e302b889c500850681765416e64d",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/_elementtree.pyd": {
+      "sha256": "03f0a72998140768e408afd3be7768fcc631710aee4655d0b34888febef0e9db",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/_hashlib.pyd": {
+      "sha256": "61630caadf9fe834247f059198b5c00c702252676a78fed5bfa588c9930a3d97",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/_lzma.pyd": {
+      "sha256": "546efd20edd5c614ad1729b7ab2a1ca662496fb666894470b10b12e51a4df89f",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/_multiprocessing.pyd": {
+      "sha256": "396d8182592d7da69498b23e8cfc376c05559b19aedc6424f213539336d64b98",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/_overlapped.pyd": {
+      "sha256": "b4ba52c275f76412e277fd3ec6818b0fbecdcacb770c3d7dd9c79b703e34add8",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/_queue.pyd": {
+      "sha256": "972243ab9a13587e0ebc612a7afdacf219f794445b2ddcd5e8f112cf3ace1f2f",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/_socket.pyd": {
+      "sha256": "be23ab29e873e3d4aa1e41b911db5876272113e3c57a4491c36d81251dcda2c7",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/_sqlite3.pyd": {
+      "sha256": "b7af56950ead96bdeab99e23138547850c0b402f54f6047627edd6152b6396d1",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/_ssl.pyd": {
+      "sha256": "fa05f51e2bbee47f5a121a4229aab84b9404fc6b436f2ff8938449319e0712fb",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/_tkinter.pyd": {
+      "sha256": "684e752a8de1524c8fb79b666c3c467161665ffbf7613cd74b3b98e78b0b7701",
+      "accounts": [
+        "administrator",
+        "admini~1"
+      ]
+    },
+    "runtime/python/DLLs/_uuid.pyd": {
+      "sha256": "ee1ecb47dba8c039e3f3711536ea0763623217cbed0f58dda9b82d95197257dc",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/_wmi.pyd": {
+      "sha256": "78cc35af5b3db7861b4be5d9d306d3bebcb4710432e2cf289bbb6401ecf22405",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/_zoneinfo.pyd": {
+      "sha256": "bebfc53c139b17a136d14f1f7367e627abe8526720d864a64b77574b21730d73",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/libcrypto-3-x64.dll": {
+      "sha256": "79fa3ae0db53362e56db2fd5fa4722f02eddeb3d01c37c49747404e6608fffe6",
+      "accounts": [
+        "administrator",
+        "admini~1"
+      ]
+    },
+    "runtime/python/DLLs/libffi-8.dll": {
+      "sha256": "ede74b0eff139755aedcd229056b307d48a07d2a0459683befbe351eebd28b72",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/libssl-3-x64.dll": {
+      "sha256": "c978a2f2d85389c9a56b899b33bea0b6ee16da4e90e4913726354e0e0a42ddeb",
+      "accounts": [
+        "admini~1"
+      ]
+    },
+    "runtime/python/DLLs/pyexpat.pyd": {
+      "sha256": "ab4d7097714078e9fd7082ea7ea99d55615c1f023c7f9e79f7c1d9e50e0d969f",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/select.pyd": {
+      "sha256": "21e4b164f1c6dc45b5a1af54b235a68e2bf7f82c894f4a31c5e474aa1925c932",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/sqlite3.dll": {
+      "sha256": "4a257018abdcbe04a7137d6949cce7bf279a69681c491c73e2104599ac41f26b",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/unicodedata.pyd": {
+      "sha256": "a1231f38a995ac4ceeebc83102958b8e76a60b6391b672ee30d09d0ed2c27181",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/DLLs/winsound.pyd": {
+      "sha256": "5879498bc3f0f37d5f96e26d02df7afaeeeecec2e074552080610a8813e03fe2",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/Lib/venv/scripts/nt/venvlauncher.exe": {
+      "sha256": "66df37d54f3ec77735a68fc72f56bfb85d83e964e6964c587fdb75a4646e38d1",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/Lib/venv/scripts/nt/venvwlauncher.exe": {
+      "sha256": "a9855eff8ce7552da647dba2e8aedbd9dde9e6e5953479ecee821027165e1181",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/python.exe": {
+      "sha256": "b175f5ce25c3ef02777ccd1fee387d76fdcebdf6629133b8f5864b1d4033c2aa",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/python3.dll": {
+      "sha256": "61d709a3e2f2305d6c209aaf69a6f53dd236a03a23f559168df948ea116faa5c",
+      "accounts": [
+        "administrator"
+      ]
+    },
+    "runtime/python/python313.dll": {
+      "sha256": "b3c789d23bfa414e5791a8fdd442ceb0aa76e40352a320e62d2bc02e2bb3ef4e",
+      "accounts": [
+        "administrator"
+      ]
+    }
+  },
+  "Goose ACP 1.62.0": {
+    "tools/goose/goose-acp.exe": {
+      "sha256": "453eacd3b61f49ab3734d4e0c69a92912ab75a26984a077536be52d53415ebfc",
+      "accounts": [
+        "runneradmin",
+        "runner~1"
+      ]
+    }
+  }
+}

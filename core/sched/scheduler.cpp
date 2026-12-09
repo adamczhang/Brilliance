@@ -523,6 +523,8 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         dp.backoff = std::clamp(cfg.draft_probe_backoff, 0, DraftController::kBackoffMax);
         hybrid_ = cfg.draft_hybrid;
         hybrid_match_ = std::clamp(cfg.draft_hybrid_match, 1, 256);
+        /* the engine widened n_spec (the window) to --draft-hybrid-max when it is past the head */
+        hybrid_max_ = cfg.draft_hybrid_max > 0 ? std::min(cfg.draft_hybrid_max, cfg.n_spec) : 0;
         if (dp.depth0 && !dp.adapt)
             RAD_WARN("--draft-depth0 on: depth 0 acts only under the adaptive window, which is off "
                      "(--draft-window)");
@@ -537,8 +539,11 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         }
         if (hybrid_)
             RAD_INFO("--draft-hybrid on: a sequence whose prompt lookup matches %d or more tokens back "
-                     "verifies the lookup's proposal instead of the head's, and its next step is "
-                     "planned after the commit", hybrid_match_);
+                     "verifies the lookup's proposal (up to %d draft(s)) instead of the head's, and "
+                     "its next step is planned after the commit", hybrid_match_,
+                     hybrid_max_ > 0 ? std::max(hybrid_max_, cfg.n_spec_head > 0 ? cfg.n_spec_head
+                                                                                 : cfg.n_spec)
+                                     : (cfg.n_spec_head > 0 ? cfg.n_spec_head : cfg.n_spec));
         hybrid_lookup_ = hybrid_head_ = hybrid_unahead_ = 0;
     }
     RAD_TRY(draft_.configure(dp));
@@ -582,11 +587,14 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                             (long long)pool_tokens_);
     }
     n_deferred_ = 0;
+    n_restoring_ = 0;
+    restore_done_ids_.reserve((size_t)cfg.max_seqs * 4 + 64);
     closed_ = false;
     closed_status_ = RAD_E_STATE;
 
     /* Everything the step path touches is reserved here, so a step never calls the allocator. */
     plan_.e.reserve((size_t)cfg.max_seqs);
+    plan_next_.e.reserve((size_t)cfg.max_seqs);
     part_.reserve((size_t)cfg.max_seqs);
     running_.reserve((size_t)cfg.max_seqs);
     waiting_.reserve((size_t)cfg.max_seqs * 4 + 64);
@@ -802,6 +810,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.adapt.held  = 0;
     s.look.started = false;
     s.sched_tokens = 0;
+    s.grp = -1;
     s.entry = -1;
     s.entry_next = -1;
     s.pending_free = false;
@@ -811,6 +820,8 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.hit_owed = false;
     /* The slot's chain belonged to whatever request held it: drop it rather than trust it. */
     s.chain.reset();
+    s.hit_cut = SchedReq::HitCut::None;
+    s.restoring = false;
     /* Slots are reused: a request that inherited `restore_waited` would never wait for a deferred
      * release and its restore would be cut. */
     s.restore_waited = false;
@@ -909,6 +920,17 @@ int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_
     return RAD_OK;
 }
 
+int Scheduler::copy_draft_chain(uint64_t id, int32_t* tokens, int capacity) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto it = by_id_.find(id);
+    if (it == by_id_.end()) return 0;
+    const SchedReq& s = *reqs_[(size_t)it->second];
+    if (s.req->state != ReqState::Running || s.n_draft == 0) return 0;
+    if (s.draft_tree || s.n_draft > capacity) return RAD_E_UNSUPPORTED;
+    std::copy_n(s.draft, s.n_draft, tokens);
+    return s.n_draft;
+}
+
 /* ------------------------------------------------------------------ cancellation */
 /* ------------------------------------------------------------------ the sink
  *
@@ -986,7 +1008,7 @@ int Scheduler::preempt_until(const std::function<bool()>& enough) {
     while (!running_.empty() && !enough()) {
         size_t victim = running_.size();
         for (size_t k = running_.size(); k-- > 0; ) {
-            if (!reqs_[(size_t)running_[k]]->export_copy) { victim = k; break; }
+            if (!reqs_[(size_t)running_[k]]->export_busy()) { victim = k; break; }
         }
         if (victim == running_.size()) break;   /* every running sequence has an export copy in flight */
         if (victim + 1 < running_.size()) {
@@ -994,7 +1016,7 @@ int Scheduler::preempt_until(const std::function<bool()>& enough) {
             running_.erase(running_.begin() + (ptrdiff_t)victim);
             running_.push_back(vslot);
         }
-        if (!preempt_back()) break;
+        if (preempt_back() == PreemptResult::Skipped) break;
         ++n;
     }
     return n;
@@ -1034,7 +1056,7 @@ int Scheduler::release_session(const std::string& label, uint64_t id, int64_t ke
     return rc;
 }
 
-void Scheduler::trim_prefix_cache() {
+void Scheduler::trim_prefix_cache(const Request* spare, int64_t spare_tokens) {
     if (!pc_ || !cfg_.prefix_cache) return;
     const std::vector<int32_t>& cg = pc_->cached_groups();
     if (cg.empty()) return;
@@ -1058,7 +1080,10 @@ void Scheduler::trim_prefix_cache() {
         const int64_t per = std::max<int64_t>(entry / bs, 1);
         if (blocks > 0) short_by = std::max(short_by, (blocks + per - 1) / per);
     }
-    if (short_by > 0) (void)pc_->trim(short_by);
+    if (short_by > 0) {
+        if (spare && spare_tokens > 0) (void)pc_->trim_sparing(*spare, spare_tokens, short_by);
+        else (void)pc_->trim(short_by);
+    }
 }
 
 /* What a request computed, into the prefix cache, while it still owns the blocks: at its close,
@@ -1104,7 +1129,7 @@ bool Scheduler::publish_prefix(SchedReq& s) {
             if (rc < 0)
                 RAD_DEBUG("prefix cache: request %llu not published: %s",
                           (unsigned long long)s.req->id, rad_strerror(rc));
-            trim_prefix_cache();
+            trim_prefix_cache(rc >= 0 ? s.req.get() : nullptr, rc >= 0 ? n_pub : 0);
             return rc >= 0;
         }
     }
@@ -1140,6 +1165,14 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
      * up mid-answer is likely to ask for that prefix again. */
     if (publish) (void)publish_prefix(s);
 
+    if (s.restoring) {
+        s.restoring = false;
+        if (n_restoring_ > 0) --n_restoring_;
+        ++m_.prefix_restores_cancelled;
+    }
+    /* Always cancel any pending or completed restore state (even if poll_restores() already
+     * cleared s.restoring before cancel arrived). */
+    if (cfg_.prefix_cache && pc_) pc_->cancel_restore(s.req->id);
     if (cfg_.prefix_cache && pc_) pc_->release(*s.req);
     /* The control-vector slot may be written again once no request can reach a step: this one is
      * done with it. A step already issued keeps reading the block, and a write waits for the
@@ -1253,7 +1286,7 @@ int Scheduler::fail_prefilling(const char* why) {
             return;
         /* The next step or an in-flight handoff copy may still read these blocks, so defer
          * freeing until commit or finish_export, as for cancel(). */
-        const bool in_flight = in_step(s) || block_holds(s.req->id) || s.export_copy;
+        const bool in_flight = in_step(s) || block_holds(s.req->id) || s.export_busy();
         /* RAD_E_FULL: the ring ran out (RAD_E_STATE would read "called in the wrong phase"). */
         close_request(s, ReqState::Failed, "kv_stream_overflow", in_flight,
                       /*publish=*/false, RAD_E_FULL, why);
@@ -1288,7 +1321,7 @@ int Scheduler::cancel(uint64_t id) {
     /* Blocks go back now (spec §14), unless a step in flight, a drafter snapshot, or an in-flight
      * handoff copy out still names the request; then commit, sweep_deferred, or finish_export
      * releases them (SchedReq::pending_free). */
-    const bool in_flight = in_step(s) || block_holds(id) || s.export_copy;
+    const bool in_flight = in_step(s) || block_holds(id) || s.export_busy();
     close_request(s, ReqState::Cancelled, "cancelled", in_flight);
     /* The idle loop drains what a cancel releases. */
     wake();
@@ -1328,7 +1361,31 @@ bool Scheduler::begin_export_locked(uint64_t id, uint32_t gen, bool is_final) {
     if (!export_live_locked(id, gen, is_final)) return false;
     SchedReq& s = *reqs_[(size_t)by_id_.find(id)->second];
     s.export_copy = true;
+    s.export_copy_gen = gen;
     return true;
+}
+
+bool Scheduler::begin_export_snap_locked(uint64_t id, uint32_t gen) {
+    if (!export_live_locked(id, gen, /*is_final=*/true)) return false;
+    SchedReq& s = *reqs_[(size_t)by_id_.find(id)->second];
+    s.export_snap_copy = true;
+    s.export_snap_gen = gen;
+    return true;
+}
+
+void Scheduler::finish_export_snap(uint64_t id, uint32_t gen, bool fenced) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(id);
+    if (it == by_id_.end()) return;
+    SchedReq& s = *reqs_[(size_t)it->second];
+    if (!s.req) return;
+    if (fenced && s.export_snap_copy && s.export_snap_gen == gen) {
+        s.export_snap_copy = false;
+        if (!s.export_busy()) {
+            sweep_deferred();
+            wake();
+        }
+    }
 }
 
 void Scheduler::finish_export(uint64_t id, uint32_t gen, int status, bool fenced, bool is_final) {
@@ -1339,24 +1396,33 @@ void Scheduler::finish_export(uint64_t id, uint32_t gen, int status, bool fenced
     if (!s.req) return;
     if (!export_live_locked(id, gen, is_final)) {
         /* Cancelled or failed while the copy was in flight: once the copy has landed or been
-         * fenced, release the deferred blocks and slot. Behind a failed fence they stay held. */
-        if (fenced && s.export_copy) {
-            s.export_copy = false;
-            sweep_deferred();
-            wake();
+         * fenced, release only the pins owned by `gen`. Behind a failed fence they stay held. */
+        if (fenced && s.export_busy()) {
+            if (s.export_copy && s.export_copy_gen == gen) s.export_copy = false;
+            if (is_final && s.export_snap_copy && s.export_snap_gen == gen)
+                s.export_snap_copy = false;
+            if (!s.export_busy()) {
+                sweep_deferred();
+                wake();
+            }
         }
         return;
     }
-    if (fenced) s.export_copy = false;
+    if (fenced) {
+        if (s.export_copy && s.export_copy_gen == gen) s.export_copy = false;
+        if (is_final && s.export_snap_copy && s.export_snap_gen == gen) s.export_snap_copy = false;
+    }
     if (!is_final) {
         /* Intermediate streaming chunk: on success the request keeps prefilling subsequent chunks;
-         * on failure mark the parcel failed and close the prefill request cleanly. */
+         * on failure mark the parcel failed and close the prefill request cleanly (deferring free
+         * if a step, drafter hold, failed fence, or final snapshot copy is still in flight). */
         if (status < 0) {
             if (s.req->parcel_out) {
                 s.req->parcel_out->stream_failed.store(true, std::memory_order_release);
                 s.req->parcel_out->state.store(status, std::memory_order_release);
             }
-            close_request(s, ReqState::Failed, "handoff", /*defer_free=*/!fenced, /*publish=*/true,
+            const bool defer = !fenced || in_step(s) || block_holds(id) || s.export_busy();
+            close_request(s, ReqState::Failed, "handoff", defer, /*publish=*/true,
                           status, "a streamed prefill chunk could not be copied out for the handoff");
             wake();
         }
@@ -1429,7 +1495,7 @@ void Scheduler::sweep_deferred() {
         if (!s.req || (!s.reap_pending && !s.pending_free)) continue;
         if (in_step(s)) continue;
         if (block_holds(s.req->id)) continue;
-        if (s.export_copy) continue;
+        if (s.export_busy()) continue;
         if (s.reap_pending) { release_locked(s); continue; }
         /* A free deferred on a drafter snapshot, for a request not yet reaped: only the blocks
          * go back. */
@@ -1466,7 +1532,7 @@ void Scheduler::shutdown(const char* reason, int status) {
     /* Nothing will commit again, so no entry of the last step still owns its slot. */
     step_open_ = false;
     next_open_ = false;
-    for (auto& up : reqs_) if (up) { up->entry = -1; up->entry_next = -1; up->export_copy = false; }
+    for (auto& up : reqs_) if (up) { up->entry = -1; up->entry_next = -1; up->export_copy = false; up->export_snap_copy = false; }
     block_.clear();
     serial_.clear();
     sweep_deferred();
@@ -1484,7 +1550,7 @@ int Scheduler::reap(uint64_t id) {
     /* Not while a step in flight, a drafter snapshot, or an in-flight handoff copy still points at
      * the slot (SchedReq::reap_pending). For a drafter snapshot, keeping the Request alive rather
      * than dropping the row also preserves the row mapping the engine sized its readback from. */
-    if (in_step(s) || block_holds(id) || s.export_copy) {
+    if (in_step(s) || block_holds(id) || s.export_busy()) {
         if (!s.reap_pending) ++n_deferred_;
         s.reap_pending = true;
         return RAD_OK;
@@ -2323,10 +2389,10 @@ bool Scheduler::start_group() {
 }
 
 /* ------------------------------------------------------------------ preemption */
-bool Scheduler::preempt_back() {
+Scheduler::PreemptResult Scheduler::preempt_back() {
     int32_t slot = running_.back();
     SchedReq& s = *reqs_[(size_t)slot];
-    if (s.export_copy) return false;   /* GPU gather/snapshot in flight: blocks must stay held */
+    if (s.export_busy()) return PreemptResult::Skipped;   /* GPU gather/snapshot in flight: blocks must stay held */
     Request& r = *s.req;
 
     /* Preemption by recompute: the blocks go back and the request restarts from zero. Its output
@@ -2359,7 +2425,7 @@ bool Scheduler::preempt_back() {
     running_.pop_back();
     queue_insert(waiting_, slot);   /* original arrival -> the front of its priority class */
     ++m_.preemptions;
-    return published;
+    return published ? PreemptResult::PreemptedPublished : PreemptResult::Preempted;
 }
 
 /* ------------------------------------------------------------------ admission */
@@ -2369,6 +2435,12 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                          int64_t mixed_target_shares) {
     idle_refuse_ = false;
     room_wait_ = false;
+    if (s.restoring) {
+        /* Async host-tier KV restore is still in flight (poll_restores() at step start did not
+         * report completion yet): do not run overdue eviction or block ready peers behind it. */
+        admit_next_step_ = true;
+        return kAdmitWait;
+    }
     Request& r = *s.req;
 
     /* A REQUEST THAT WAS PREEMPTED WAITS FOR ROOM FOR THE WHOLE RECOMPUTE, plus one block of
@@ -2387,12 +2459,13 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
              * Put leaked slots back, then admit. A recompute the empty pool cannot hold is
              * failed below (spec §17) rather than left in kAdmitWait, which parks the engine.
              * A request this pass has just admitted is not in running_ yet, and it runs. */
-            if (!preempted_can_prefill(s) && running_.empty() && took_.empty())
+            if (!preempted_can_prefill(s) && running_.empty() && took_.empty() &&
+                !restore_busy())
                 (void)kv_->release_idle_states();
         }
         if (!preempted_can_prefill(s)) {
-            if (!(running_.empty() && took_.empty() && preempt_wait_overdue(s) &&
-                  kv_->can_ever_fit(s.seq_len())))
+            if (!(running_.empty() && took_.empty() && !restore_busy() &&
+                  preempt_wait_overdue(s) && kv_->can_ever_fit(s.seq_len())))
                 return kAdmitWait;
         }
     }
@@ -2461,6 +2534,25 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
          * soon as Engine::import_hold_ drains (one step), rather than staying pinned for the
          * entire decode generation. */
         if (r.parcel_in && r.parcel_in->imported) r.parcel_in.reset();
+        if (rr == RestoreResult::Pending) {
+            if (!s.restoring) {
+                s.restoring = true;
+                ++n_restoring_;
+                ++m_.prefix_restores_async;
+            }
+            /* Pin the full known prefix chain (both already-resident blocks and off-device /
+             * mid-promotion keys) so lending drop_clean cannot evict the resident prefix while
+             * the tail restores — or evict newly restored keys before admission runs. */
+            pc_->hold(r);
+            admit_next_step_ = true;
+            RAD_DEBUG("admit %llu: waiting for async host-tier KV restore",
+                      (unsigned long long)r.id);
+            return kAdmitWait;
+        }
+        if (s.restoring) {
+            s.restoring = false;
+            if (n_restoring_ > 0) --n_restoring_;
+        }
         if (rr == RestoreResult::Declined) {
             s.restore_waited = true;
             admit_next_step_ = true;
@@ -2622,7 +2714,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
              * (spec §17) like the preempted path, rather than waiting forever. */
             if (!kv_->can_ever_fit(s.seq_len() + 1))
                 ;   /* fall through: ensure_from() reports the shortfall */
-            else if (running_.empty() && took_.empty()) {
+            else if (running_.empty() && took_.empty() && !restore_busy()) {
                 /* Nothing is running, so the next step will not free a block or a slot. The
                  * rounds above reclaim at most kEvictRounds x kEvictBlocks entries, less than a
                  * long prompt needs from a cache that fills a large pool (a 370K-token prompt is
@@ -2669,7 +2761,11 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         /* An admission shares the step the same way: otherwise a cold prompt with requests
          * queued behind it takes every token left. The hit is known by now, so the cap applies
          * to what really has to run. */
-        const int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !plan_.e.empty(),
+        const int64_t cap = busy_cap(r.n_computed, target, budget, reserve,
+                                     /* rows already ahead of it in this plan: the one step_impl
+                                      * builds, else (step_next_locked, issue-ahead) plan_, as before
+                                      * the pipeline port */
+                                     !(planning_ ? planning_ : &plan_)->e.empty(),
                                      false, mixed_target_shares, 0);
         const int64_t end = chunk_end(r, target);
         want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r);
@@ -2747,6 +2843,10 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
     server::sink_prompt_progress(r.sink, r.n_computed, (int32_t)r.prompt.size(), r.n_cached);
     s.sched_tokens = (int32_t)want;
     s.pending_ckpt = ckpt;
+    /* Sequence now owns its adopted KV references; drop any temporary restore/refusal hold
+     * (--tier-restore async, upstream #863; the sync path keeps its hold until the request ends,
+     * as before). */
+    if (cfg_.prefix_cache && pc_ && cfg_.tier_restore_async) pc_->release(r);
     ++m_.admitted;
     return RAD_OK;
 }
@@ -2929,23 +3029,214 @@ bool Scheduler::preempt_wait_overdue(const SchedReq& s) const {
 const RadBatch* Scheduler::step(int* status) {
     if (status) *status = RAD_OK;
     std::lock_guard<std::mutex> lk(mu_);
-    /* A cycle opens here, so its head depth is chosen here (scheduler.h, draft_cycle). */
-    draft_cycle();
+    /* The mirror of a pipeline's last stage (Engine::pipe_plan_step) builds the step the
+     * planner already decided: its group, and every request the plan admitted. */
+    if (forced_group_ >= 0) {
+        const int32_t g = forced_group_;
+        forced_group_  = -1;
+        admit_all_     = true;
+        const RadBatch* b = step_impl(plan_, false, g, status);
+        admit_all_     = false;
+        return b;
+    }
+    if (!split_) return step_impl(plan_, false, -1, status);
+    /* The split (scheduler.h): the group whose turn it is, else the one that ran last; one group
+     * with nothing to run is skipped, so a single sequence runs as without the split. */
+    int32_t g = 1 - last_group_;
+    if (!group_has_work(g)) g = last_group_;
+    if (!group_has_work(g)) return nullptr;
+    const RadBatch* b = step_impl(plan_, false, g, status);
+    /* It had work on paper and nothing could be planned for it (a request that cannot be admitted
+     * yet): the other group's turn now, not after an idle loop that would starve its decoders. */
+    if (!b && status && *status == RAD_OK && g != last_group_ && group_has_work(last_group_))
+        b = step_impl(plan_, false, last_group_, status);
+    return b;
+}
+
+/* ------------------------------------------------------------------ the batch split */
+bool Scheduler::set_split(bool on) {
+    std::lock_guard<std::mutex> lk(mu_);
+    split_     = on && split_allowed();
+    last_group_ = 0;
+    return split_;
+}
+
+/* The per-step policies a step planned before the previous commit cannot run with (scheduler.h,
+ * the batch split). Read once, at set_split; stage_rows_ is fixed by then (Engine::serve sets it
+ * before the step loop). */
+bool Scheduler::split_allowed() const {
+    /* A spanned step is planned alone (span_now_, span_slot); a mixed-step target is a count
+     * over the whole running set, which the mirror sees one commit later, and so is the
+     * long-prefill fair share, over the queue too; the adaptive window's
+     * depth is chosen per cycle over every decoding sequence; the lookup gate, the hybrid and the
+     * suffix lookup score proposals against the step that verifies them. The expert stager stages
+     * a chunk's first layers at the end of the step before it (Engine::arena_step), which a step
+     * of another group in between would misuse. The busy-prefill reserve and --prefill-interleave
+     * run: a group's step counts its own rows and holds nothing for a request that only waits, and
+     * a hold is armed over a group's own decoders, from the planner's count (step_impl). */
+    if (cfg_.prefill_span > 1 || cfg_.mixed_step_target_ms > 0 ||
+        cfg_.long_prefill_token_threshold > 0 || cfg_.draft_suffix != 0 || stage_rows_ != 0)
+        return false;
+    if (draft_.adaptive() || hybrid_on() || lookup_gate_on_ || tree_) return false;
+    return true;
+}
+
+/* How many sequences group `g` may hold after this step's admissions. Level with the other group
+ * within one (a group never grows past a smaller one by two); no more than an even share of what
+ * is running or waiting, so that a burst fills both groups in two steps and a pair of requests
+ * lands one in each; never more than the slots left beside the other group. */
+int64_t Scheduler::admit_target(int32_t g, int64_t n_g, int64_t n_other, int64_t waiting_fresh) const {
+    (void)g;
+    const int64_t cap  = max_in_flight();
+    const int64_t half = (cap + 1) / 2;
+    int64_t even = (n_g + n_other + waiting_fresh + 1) / 2;
+    if (even > half) even = half;
+    int64_t t = n_other + 1;
+    if (even > t) t = even;
+    const int64_t room = cap - n_other;
+    if (t > room) t = room;
+    return t < 0 ? 0 : t;
+}
+
+bool Scheduler::group_has_work(int32_t g) const {
+    int64_t n_g = 0, n_other = 0, waiting_fresh = 0;
+    bool waiting_own = false;
+    for (int32_t slot : running_) {
+        const SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.req || !s.running) continue;
+        if (s.grp != g) { ++n_other; continue; }
+        ++n_g;
+        /* A row it can take now: running, not stepping already, not waiting on a copy out. */
+        if (s.req->state == ReqState::Running && !s.exporting && !in_step(s)) return true;
+    }
+    for (int32_t slot : waiting_) {
+        const SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.req) continue;
+        /* A request never admitted goes to either group; a preempted one back to its own. */
+        if (s.grp < 0) ++waiting_fresh;
+        else if (s.grp == g) waiting_own = true;
+    }
+    if (waiting_own || waiting_fresh == 0) return waiting_own;
+    return n_g + n_other < max_in_flight() && n_g < admit_target(g, n_g, n_other, waiting_fresh);
+}
+
+/* The other group's next step, planned while the open one is in flight (scheduler.h). Nothing is
+ * preempted here: a sequence the pool cannot serve now sits this step out, and the full step()
+ * after the commit makes the room for it. */
+const RadBatch* Scheduler::step_sibling(int* status) {
+    if (status) *status = RAD_OK;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!split_ || !step_open_ || next_open_ || plan_.e.empty()) return nullptr;
+    const int32_t g = 1 - cur_group_;
+    if (g < 0 || !group_has_work(g)) return nullptr;
+    size_t h0 = 0, r0 = 0;
+    if (pc_) pc_->step_holds(&h0, &r0);
+    const RadBatch* b = step_impl(plan_next_, true, g, status);
+    if (pc_) {
+        /* What this planning made the cache hold stays protected past the next step_boundary:
+         * the step restores from it and saves into it while the open step is still uncommitted. */
+        size_t h1 = 0, r1 = 0;
+        pc_->step_holds(&h1, &r1);
+        keep_handed_   = h1 > h0 ? h1 - h0 : 0;
+        keep_reserved_ = r1 > r0 ? r1 - r0 : 0;
+    }
+    if (!b) {
+        plan_next_.reset();
+        next_open_ = false;
+        return nullptr;
+    }
+    next_open_  = true;
+    next_split_ = true;
+    next_group_ = g;
+    return b;
+}
+
+/* The open step has committed and the one planned behind it is in flight (Engine::issue_ahead):
+ * the step boundary of the prefix cache, for everything but what that step still restores from
+ * and saves into. */
+void Scheduler::step_boundary() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!pc_) return;
+    pc_->begin_step_keep(next_split_ ? keep_handed_ : 0, next_split_ ? keep_reserved_ : 0);
+}
+
+/* The mirror of a pipeline's last stage: the group the planner's next step carries, and whether
+ * that step held its prefill rows (--prefill-interleave: the planner's count is its own). */
+void Scheduler::mirror_group(int group, bool hold) {
+    std::lock_guard<std::mutex> lk(mu_);
+    forced_group_ = group;
+    mirror_hold_  = hold;
+}
+
+/* Whether a planned step leaves a prompt to prefill (a chunk that is not its last: the hold is
+ * armed over it), and whether it carried a chunk at all. Not for the last chunk of a prompt: then
+ * nothing is left to interleave. Nor after a chunk cut at a chat prompt's history end
+ * (plan_chunk): what is left is the generation prompt and, under a quantum of history, a last
+ * chunk in all but name, which runs in the next step. */
+bool Scheduler::interleave_continues(const StepPlan& P, bool* any_prefill) const {
+    bool continues = false, any_pf = false;
+    for (const StepEntry& e : P.e) {
+        if (!e.is_prefill) continue;
+        any_pf = true;
+        if (e.produces_token) continue;
+        if (e.req && e.req->history_end > 0 && e.req->output.empty() &&
+            (int64_t)e.ctx_len + e.n_tokens == e.req->history_end / geo_.quantum * geo_.quantum)
+            continue;
+        continues = true;
+    }
+    if (any_prefill) *any_prefill = any_pf;
+    return continues;
+}
+
+/* One planner for step() and step_sibling(), the scheduler's lock held: the step into `P` (plan_,
+ * or plan_next_ when `next`), of the sequences of `group` (-1: every sequence). A step planned
+ * behind an open one (`next`) opens no cycle, clears no drafter snapshot and touches none of the
+ * per-step state the open step's commit and timing still read; its entries are the requests'
+ * entry_next, which promote_next turns into entry. */
+const RadBatch* Scheduler::step_impl(StepPlan& P, bool next, int32_t group, int* status) {
+    if (status) *status = RAD_OK;
+    /* What admit_one reads of the plan being built (busy_cap's `shared`): not always plan_. */
+    StepPlan* const was_planning = planning_;
+    struct Planning { StepPlan*& into; StepPlan* was; ~Planning() { into = was; } } planning{planning_, was_planning};
+    planning_ = &P;
+    /* A cycle opens here, so its head depth is chosen here (scheduler.h, draft_cycle); for a step
+     * planned behind an open one it opens at promote_next. */
+    if (!next) draft_cycle();
 
     /* The drafter's snapshots describe the previous step and nothing reads them now. block_end()
      * and serial_end() normally clear them; this covers a drafter that stopped part way, so a
      * stale snapshot cannot keep deferring a release. */
-    block_.clear();
-    serial_.clear();
-    /* The last step's admissions have read their snapshots: its forward committed before this. */
-    if (pc_) pc_->begin_step();
+    if (!next) {
+        block_.clear();
+        serial_.clear();
+        /* The last step's admissions have read their snapshots: its forward committed before this. */
+        if (pc_) pc_->begin_step();
+    }
 
-    plan_.reset();
-    plan_.spec_is_tree = tree_;
-    step_prefill_tok_ = 0;
-    step_decode_tok_ = 0;
-    mixed_target_prefill_planned_ = 0;
-    mixed_target_prefill_continues_ = false;
+    P.reset();
+    P.spec_is_tree = tree_;
+    P.group        = group;
+    if (!next) {
+        step_prefill_tok_ = 0;
+        step_decode_tok_ = 0;
+        mixed_target_prefill_planned_ = 0;
+        mixed_target_prefill_continues_ = false;
+    }
+    /* U32 (main): the prefix cache's finished tier restores, polled at every planning pass -- the
+     * batch split's sibling too, which admits against the same queue. */
+    if (cfg_.prefix_cache && pc_) {
+        restore_done_ids_.clear();
+        (void)pc_->poll_restores(&restore_done_ids_);
+        for (uint64_t done_id : restore_done_ids_) {
+            auto it = by_id_.find(done_id);
+            if (it == by_id_.end()) continue;
+            SchedReq& sr = *reqs_[(size_t)it->second];
+            if (sr.restoring) {
+                sr.restoring = false;
+                if (n_restoring_ > 0) --n_restoring_;
+            }
+        }
+    }
 
     /* S-02: an open chunk group's next sub-step is planned from its frozen set, ahead of every
      * gate below: the group's rows and their base may not move, so nothing is admitted, preempted
@@ -2984,13 +3275,15 @@ const RadBatch* Scheduler::step(int* status) {
      * pool that fits two is exactly when that reset repeats. Past this gate a decoder can still
      * be preempted after its prompt is built. */
     bool overdue = false;
-    for (int32_t slot : waiting_) {
-        const SchedReq& s = *reqs_[(size_t)slot];
-        if (s.req && s.req->state == ReqState::Preempted && preempt_wait_overdue(s)) {
-            overdue = true;
-            break;
+    if (!next)
+        for (int32_t slot : waiting_) {
+            const SchedReq& s = *reqs_[(size_t)slot];
+            if (s.req && s.req->state == ReqState::Preempted && !s.restoring &&
+                preempt_wait_overdue(s)) {
+                overdue = true;
+                break;
+            }
         }
-    }
     if (overdue) {
         int evict_rounds = 0;
         bool released_states = false;
@@ -2998,7 +3291,8 @@ const RadBatch* Scheduler::step(int* status) {
             bool fit = false;
             for (int32_t slot : waiting_) {
                 SchedReq& s = *reqs_[(size_t)slot];
-                if (!s.req || s.req->state != ReqState::Preempted || !preempt_wait_overdue(s))
+                if (!s.req || s.req->state != ReqState::Preempted || s.restoring ||
+                    !preempt_wait_overdue(s))
                     continue;
                 if (preempted_can_prefill(s)) { fit = true; break; }
             }
@@ -3023,7 +3317,8 @@ const RadBatch* Scheduler::step(int* status) {
             int32_t waiter = -1;
             for (int32_t slot : waiting_) {
                 const SchedReq& s = *reqs_[(size_t)slot];
-                if (s.req && s.req->state == ReqState::Preempted && preempt_wait_overdue(s)) {
+                if (s.req && s.req->state == ReqState::Preempted && !s.restoring &&
+                    preempt_wait_overdue(s)) {
                     waiter = slot;           /* waiting_ is sorted: the first is the one ahead */
                     break;
                 }
@@ -3032,7 +3327,7 @@ const RadBatch* Scheduler::step(int* status) {
             for (int32_t slot : running_) {
                 const SchedReq& sr = *reqs_[(size_t)slot];
                 const Request& r = *sr.req;
-                if (sr.export_copy || r.n_computed < (int64_t)r.prompt.size()) continue;
+                if (sr.export_busy() || r.n_computed < (int64_t)r.prompt.size()) continue;
                 if (waiter >= 0 && ahead_of(waiter, slot)) victim = slot;
             }
             if (victim < 0) break;
@@ -3048,7 +3343,7 @@ const RadBatch* Scheduler::step(int* status) {
                 running_.erase(std::find(running_.begin(), running_.end(), victim));
                 running_.push_back(victim);
             }
-            if (preempt_back()) evict_rounds = 0;   /* its blocks stay in the cache: evict them first */
+            if (preempt_back() == PreemptResult::PreemptedPublished) evict_rounds = 0;   /* its blocks stay in the cache: evict them first */
         }
     }
 
@@ -3059,11 +3354,15 @@ const RadBatch* Scheduler::step(int* status) {
      * decoding there is nothing to give steps to, and the hold is dropped. */
     bool any_decoding = false;
     bool hold_prefill = false;
-    held_prefill_ = 0;
+    int64_t held_here = 0;
+    if (!next) held_prefill_ = 0;
     if (cfg_.prefill_interleave != 0 || cfg_.mixed_step_target_ms > 0) {
         for (int32_t slot : running_) {
             const SchedReq& s = *reqs_[(size_t)slot];
             if (!s.req || !s.running) continue;
+            /* The batch split: the decoders a chunk step holds the next steps for are its own
+             * group's; the other group's decode in their own steps, beside it. */
+            if (group >= 0 && s.grp != group) continue;
             const Request& r = *s.req;
             if (r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < s.seq_len()) continue;
             any_decoding = true;
@@ -3072,6 +3371,8 @@ const RadBatch* Scheduler::step(int* status) {
         if (!any_decoding) interleave_left_ = 0;
         hold_prefill = cfg_.prefill_interleave != 0 && interleave_left_ > 0;
     }
+    /* The mirror keeps no count of its own: the plan says whether its step held. */
+    if (admit_all_) hold_prefill = mirror_hold_;
     mixed_target_active_ = cfg_.mixed_step_target_ms > 0 && any_decoding;
 
     /* A span is for a prefill alone in its step (ChunkGeometry::span). A spanned step takes as
@@ -3154,6 +3455,13 @@ const RadBatch* Scheduler::step(int* status) {
         for (int32_t slot : running_) {
             /* Those a spanned step leaves out take no share of it. */
             if (span_slot >= 0 && slot != span_slot) continue;
+            /* The batch split (a group's step, the mirror's too): only this group's rows are
+             * behind the chunk in this step, and the step is planned before the other group's
+             * step before it commits, so its rows are neither counted here. */
+            if (group >= 0) {
+                const SchedReq& gs = *reqs_[(size_t)slot];
+                if (!gs.req || gs.grp != group || in_step(gs)) continue;
+            }
             const Request& rr = *reqs_[(size_t)slot]->req;
             const int64_t tg = reqs_[(size_t)slot]->seq_len();
             const bool pf = (rr.n_computed < (int64_t)rr.prompt.size()) || (rr.n_computed + 1 < tg);
@@ -3164,9 +3472,12 @@ const RadBatch* Scheduler::step(int* status) {
         (int64_t)free_cards_.size(), std::max<int64_t>(0, admit_cap - (int64_t)running_.size()));
     const int64_t mixed_target_waits = mixed_target_active_
         ? std::min<int64_t>((int64_t)waiting_.size(), admit_room) : 0;
-    const bool admit_waits = share_step && !waiting_.empty() && !free_cards_.empty() &&
-                             (int64_t)running_.size() < admit_cap;
-    /* The first prefill chunk held back this step (its index in plan_.e before the sort) and what
+    /* A waiting request's share is not held in a group's step (the batch split): the planner
+     * queues more than the mirror ever sees, and a step's entries must not depend on how many
+     * wait behind the one it admits -- the plan would differ between the two. */
+    const bool admit_waits = group < 0 && share_step && !waiting_.empty() &&
+                             !free_cards_.empty() && (int64_t)running_.size() < admit_cap;
+    /* The first prefill chunk held back this step (its index in P.e before the sort) and what
      * it would have taken: whatever the work it made room for did not use goes back to it. */
     int32_t capped_at = -1;
     int64_t capped_full = 0;
@@ -3188,13 +3499,16 @@ const RadBatch* Scheduler::step(int* status) {
     /* Continuous batching: requests already holding blocks are served before new ones are
      * admitted, so new work never preempts work half done. */
     for (size_t i = 0; i < running_.size(); ) {
-        if ((int64_t)plan_.e.size() >= cfg_.max_seqs || budget <= 0) break;
+        if ((int64_t)P.e.size() >= cfg_.max_seqs || budget <= 0) break;
         /* A spanned step holds one sequence (RadBuildCtx::max_mixed_tok): the one chosen above. */
-        if (cfg_.prefill_span > 1 && span_now_ && !plan_.e.empty()) break;
+        if (cfg_.prefill_span > 1 && span_now_ && !P.e.empty()) break;
         if (span_slot >= 0 && running_[i] != span_slot) { ++i; continue; }
 
         int32_t slot = running_[i];
         SchedReq& s = *reqs_[(size_t)slot];
+        /* The split: a step carries one group's rows, and one planned behind an open step
+         * carries none of the sequences that step already holds. */
+        if (group >= 0 && (s.grp != group || in_step(s))) { ++i; continue; }
         Request& r = *s.req;
         /* Its prompt is computed and the engine is copying it out: no row until that ends. */
         if (s.exporting) { ++i; continue; }
@@ -3209,12 +3523,12 @@ const RadBatch* Scheduler::step(int* status) {
 
         int64_t ckpt = -1;
         int64_t want;
-        if (prefill && hold_prefill) { ++held_prefill_; ++i; continue; }
+        if (prefill && hold_prefill) { ++held_here; ++i; continue; }
         if (prefill) {
             const int64_t shares = share_step ? behind_pf + (admit_waits ? 1 : 0) : 0;
             const int64_t mixed_target_shares = mixed_target_active_ ? behind_pf + mixed_target_waits : 0;
             const int64_t reserve = share_step ? behind_dec + share_tok * shares : 0;
-            const int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !plan_.e.empty(),
+            const int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !P.e.empty(),
                                          /*rows_only=*/shares == 0, mixed_target_shares, behind_dec);
             const int64_t end = chunk_end(r, target);
             want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r);
@@ -3225,7 +3539,7 @@ const RadBatch* Scheduler::step(int* status) {
             else if (cap < budget && want > 0 && capped_at < 0) {
                 const int64_t full = plan_chunk(r.n_computed, end, budget, nullptr,
                                                 r.checkpoint_at, &r);
-                if (want < full) { capped_at = (int32_t)plan_.e.size(); capped_full = full; }
+                if (want < full) { capped_at = (int32_t)P.e.size(); capped_full = full; }
             }
             /* A prefill with no room left does not end the walk: it takes nothing this step, but
              * a decode row behind it needs only 1 + its window. With --busy-prefill-chunk off the
@@ -3292,7 +3606,7 @@ const RadBatch* Scheduler::step(int* status) {
                  * window instead, the whole of it. */
                 int32_t look[RAD_SCHED_MAX_SPEC];
                 int match = 0;
-                const int k = lookup_into(s, draft_.next_depth(), look, &match, hybrid_match_);
+                const int k = lookup_into(s, hybrid_depth(), look, &match, hybrid_match_);
                 if (k > 0 && match >= hybrid_match_) {
                     for (int j = 0; j < k; ++j) s.draft[j] = look[j];
                     s.n_draft = k;
@@ -3315,6 +3629,14 @@ const RadBatch* Scheduler::step(int* status) {
         }
         if (want <= 0) break;   /* the budget is spent; the rest of running_ waits a step */
 
+        /* A step planned behind an open one preempts nothing (step_sibling): a row the pool cannot
+         * serve now sits this step out, and the full step after the commit makes the room for it. */
+        if (next && kv_->ensure_from(r.id, r.n_computed + want, r.n_computed) < 0) {
+            if (capped_at == (int32_t)P.e.size()) capped_at = -1;
+            ++i;
+            continue;
+        }
+
         /* KV first; on refusal preempt from the back (lowest priority, latest arrival), the one
          * that would be re-admitted last anyway. Reclaiming from the cache is tried first, but
          * only kEvictRounds times; past that the shortfall is preemption's to fix. */
@@ -3334,14 +3656,14 @@ const RadBatch* Scheduler::step(int* status) {
              * its blocks rather than failing or self-preempting `i`. */
             size_t victim_idx = running_.size();
             for (size_t k = running_.size(); k-- > i; ) {
-                if (!reqs_[(size_t)running_[k]]->export_copy) { victim_idx = k; break; }
+                if (!reqs_[(size_t)running_[k]]->export_busy()) { victim_idx = k; break; }
             }
             const bool no_victim = (victim_idx == running_.size());
             const bool last = victim_idx == i;
             bool other_export_copy = false;
             if (last) {
                 for (size_t k = 0; k < running_.size(); ++k) {
-                    if (k != i && reqs_[(size_t)running_[k]]->export_copy) {
+                    if (k != i && reqs_[(size_t)running_[k]]->export_busy()) {
                         other_export_copy = true;
                         break;
                     }
@@ -3357,7 +3679,7 @@ const RadBatch* Scheduler::step(int* status) {
                          kv_->can_ever_fit(r.n_computed + want)
                              ? " and nothing else is left to preempt"
                              : " at any occupancy");
-                close_request(s, ReqState::Failed, "kv_exhausted", s.export_copy, true, RAD_E_FULL,
+                close_request(s, ReqState::Failed, "kv_exhausted", s.export_busy(), true, RAD_E_FULL,
                               "the KV pool cannot hold it");
                 failed = true;
                 break;
@@ -3373,7 +3695,7 @@ const RadBatch* Scheduler::step(int* status) {
              * them, rather than failed. */
             /* A victim that published keeps its blocks in the cache: eviction gets its rounds
              * back, so they are reclaimed before anyone else is preempted. */
-            if (preempt_back()) evict_rounds = 0;
+            if (preempt_back() == PreemptResult::PreemptedPublished) evict_rounds = 0;
             preempted_here = true;
             if (last) { yielded = true; break; }
         }
@@ -3381,11 +3703,11 @@ const RadBatch* Scheduler::step(int* status) {
          * marked as held back has no entry after all, and the mark would name whichever comes next
          * or none. */
         if (failed || yielded) {
-            if (capped_at == (int32_t)plan_.e.size()) capped_at = -1;
+            if (capped_at == (int32_t)P.e.size()) capped_at = -1;
             continue;
         }
         if (wait_export) {
-            if (capped_at == (int32_t)plan_.e.size()) capped_at = -1;
+            if (capped_at == (int32_t)P.e.size()) capped_at = -1;
             ++i;
             continue;
         }
@@ -3432,14 +3754,15 @@ const RadBatch* Scheduler::step(int* status) {
         /* The checkpoint is the state after the chunk's token at `ckpt`: its last, where the split
          * put the interval boundary there, or inside it for a window snapshot (plan_chunk). */
         if (ckpt > 0) reserve_ckpt(e, r, ckpt, (int32_t)(ckpt - r.n_computed - 1));
-        s.entry = (int32_t)plan_.e.size();
+        if (next) s.entry_next = (int32_t)P.e.size();
+        else      s.entry      = (int32_t)P.e.size();
         s.sched_tokens = (int32_t)want;
-        plan_.e.push_back(e);
-        plan_.n_tok += want;
+        P.e.push_back(e);
+        P.n_tok += want;
         if (prefill && mixed_target_active_) {
             mixed_target_prefill_planned_ += want;
         }
-        if (!prefill && s.n_draft > plan_.n_spec) plan_.n_spec = s.n_draft;
+        if (!prefill && s.n_draft > P.n_spec) P.n_spec = s.n_draft;
         budget -= want;
         ++i;
     }
@@ -3458,13 +3781,36 @@ const RadBatch* Scheduler::step(int* status) {
         took_.clear();
         size_t at = 0;
         bool reclaimed_idle_states = false;
+        /* The split: this step admits into its group until the group holds what admit_target
+         * allows (the same count group_has_work made); the mirror admits all the plan admitted. */
+        int64_t n_adm = 0, adm_room = INT64_MAX;
+        if (group >= 0 && !admit_all_) {
+            int64_t n_g = 0, n_other = 0, waiting_fresh = 0;
+            for (int32_t slot : running_) {
+                const SchedReq& rs = *reqs_[(size_t)slot];
+                if (!rs.req || !rs.running) continue;
+                if (rs.grp == group) ++n_g; else ++n_other;
+            }
+            for (int32_t slot : waiting_) {
+                const SchedReq& ws = *reqs_[(size_t)slot];
+                if (ws.req && ws.grp < 0) ++waiting_fresh;
+            }
+            adm_room = admit_target(group, n_g, n_other, waiting_fresh) - n_g;
+            if (adm_room < 0) adm_room = 0;
+        }
         while (at < waiting_.size() &&
                (int64_t)running_.size() < admit_cap &&
-               (int64_t)plan_.e.size() < admit_cap && budget > 0) {
+               (int64_t)P.e.size() < admit_cap && budget > 0) {
             /* A step planned for one prefill holds that one (span_now_ above). */
-            if (cfg_.prefill_span > 1 && span_now_ && !plan_.e.empty()) break;
+            if (cfg_.prefill_span > 1 && span_now_ && !P.e.empty()) break;
             int32_t slot = waiting_[at];
             SchedReq& s = *reqs_[(size_t)slot];
+            /* The split: a request never admitted joins the group of the step that admits it, a
+             * preempted one goes back to its own; and no more of them than the group's target. */
+            if (group >= 0) {
+                if (s.req && s.grp >= 0 && s.grp != group) { ++at; continue; }
+                if (n_adm >= adm_room) break;
+            }
             /* Generation reserves one position after the prompt. An embedding consumes just
              * the prompt, so its exact context boundary fits without a generation slot.
              * close_request removes a refused input from waiting_, so `at` names the next one. */
@@ -3484,9 +3830,9 @@ const RadBatch* Scheduler::step(int* status) {
              * (busy_cap). Embed inputs are whole-or-nothing, so a share could only turn their
              * admission into a refusal. */
             const int64_t areserve =
-                share_step && !s.req->embed && at + 1 < waiting_.size() &&
+                group < 0 && share_step && !s.req->embed && at + 1 < waiting_.size() &&
                 (int64_t)running_.size() + 1 < admit_cap &&
-                (int64_t)plan_.e.size() + 1 < admit_cap && free_cards_.size() > 1
+                (int64_t)P.e.size() + 1 < admit_cap && free_cards_.size() > 1
                     ? share_tok : 0;
             admit_full_ = 0;
             admit_next_step_ = false;
@@ -3496,7 +3842,7 @@ const RadBatch* Scheduler::step(int* status) {
                 ? std::min<int64_t>(
                     (int64_t)waiting_.size() - (int64_t)at - 1,
                     std::min<int64_t>(
-                        admit_cap - (int64_t)plan_.e.size() - 1,
+                        admit_cap - (int64_t)P.e.size() - 1,
                         (int64_t)free_cards_.size() - 1))
                 : 0;
             const int as = admit_one(s, budget, areserve,
@@ -3506,8 +3852,8 @@ const RadBatch* Scheduler::step(int* status) {
              * next, instead of returning an empty plan forever (every waiter stays Waiting,
              * the GPU idles). A refusal that is only a wait for a deferred restore
              * (admit_next_step_) still waits. */
-            if (idle_refuse_ && as < 0 && running_.empty() && took_.empty() && plan_.e.empty() &&
-                !admit_next_step_ && s.req) {
+            if (idle_refuse_ && as < 0 && running_.empty() && took_.empty() && P.e.empty() &&
+                !restore_busy() && !admit_next_step_ && s.req) {
                 idle_refuse_ = false;
                 RAD_WARN("request %llu failed: its prompt of %zu tokens does not fit the KV "
                          "cache with nothing running (%s); a larger cache (gpu memory, "
@@ -3524,7 +3870,9 @@ const RadBatch* Scheduler::step(int* status) {
              * same victim was forced off and re-admitted 26 times in 16 s while the overdue request
              * waited. */
             if (as == kAdmitWait) {
-                if (s.req->state == ReqState::Preempted && preempt_wait_overdue(s)) break;
+                if (!s.restoring && s.req->state == ReqState::Preempted &&
+                    preempt_wait_overdue(s))
+                    break;
                 /* A fresh prompt waiting for room holds the queue behind it: shorter requests
                  * admitted past it would keep taking the room it waits for, and nothing ages a
                  * waiting fresh request the way an overdue preempted one is aged. */
@@ -3543,7 +3891,8 @@ const RadBatch* Scheduler::step(int* status) {
              * Eviction that reached its work bound while progressing gets another pass. */
             if (as < 0 && admission_failure_ == AdmissionFailure::Capacity &&
                 s.req && s.req->state != ReqState::Preempted && running_.empty() &&
-                took_.empty() && plan_.e.empty() && !admit_next_step_ && n_deferred_ == 0) {
+                took_.empty() && P.e.empty() && !restore_busy() && !admit_next_step_ &&
+                n_deferred_ == 0) {
                 if (!reclaimed_idle_states) {
                     reclaimed_idle_states = true;
                     if (kv_->release_idle_states() > 0) continue;
@@ -3561,8 +3910,9 @@ const RadBatch* Scheduler::step(int* status) {
              * the refusal is a restore waiting a step for deferred releases: both clear by the
              * next step, and failing them lost two of ten preempted requests under KV pressure
              * once their prompts were published at the preemption (1. 11. 2026). */
-            if (as < 0 && running_.empty() && took_.empty() && plan_.e.empty() &&
-                !admit_next_step_ && admission_failure_ != AdmissionFailure::ExternalCapacity &&
+            if (as < 0 && running_.empty() && took_.empty() && P.e.empty() &&
+                !restore_busy() && !admit_next_step_ &&
+                admission_failure_ != AdmissionFailure::ExternalCapacity &&
                 s.req && s.req->state == ReqState::Preempted &&
                 preempt_wait_overdue(s)) {
                 RAD_WARN("request %llu failed: overdue preempted prefill could not be admitted "
@@ -3574,7 +3924,7 @@ const RadBatch* Scheduler::step(int* status) {
             }
             if (as < 0) break;                     /* head of line: do not admit behind it */
             if (admit_full_ > s.sched_tokens && capped_at < 0) {
-                capped_at = (int32_t)plan_.e.size();
+                capped_at = (int32_t)P.e.size();
                 capped_full = admit_full_;
             }
 
@@ -3604,9 +3954,12 @@ const RadBatch* Scheduler::step(int* status) {
             s.ckpt_src = -1;
             if (s.pending_ckpt > 0)
                 reserve_ckpt(e, r, s.pending_ckpt, (int32_t)(s.pending_ckpt - r.n_computed - 1));
-            s.entry = (int32_t)plan_.e.size();
-            plan_.e.push_back(e);
-            plan_.n_tok += s.sched_tokens;
+            if (next) s.entry_next = (int32_t)P.e.size();
+            else      s.entry      = (int32_t)P.e.size();
+            if (group >= 0 && s.grp < 0) s.grp = group;   /* the split: the step's group, from its first admission */
+            ++n_adm;
+            P.e.push_back(e);
+            P.n_tok += s.sched_tokens;
             if (mixed_target_active_) {
                 mixed_target_prefill_planned_ += s.sched_tokens;
             }
@@ -3631,7 +3984,7 @@ const RadBatch* Scheduler::step(int* status) {
      * nothing else is the slow pass the floor exists to avoid, so the unused budget is returned,
      * as far as plan_chunk allows and only if the pool grants the blocks without preempting. */
     if (capped_at >= 0) {
-        StepEntry& e = plan_.e[(size_t)capped_at];
+        StepEntry& e = P.e[(size_t)capped_at];
         const Request& r = *e.req;
         SchedReq& s = *reqs_[(size_t)e.slot];
         const int64_t had = e.n_tokens;
@@ -3653,14 +4006,17 @@ const RadBatch* Scheduler::step(int* status) {
             e.produces_token = (r.n_computed + grown >= s.seq_len());
             if (ckpt > 0) reserve_ckpt(e, r, ckpt, (int32_t)(ckpt - r.n_computed - 1));
             s.sched_tokens = (int32_t)grown;
-            plan_.n_tok += grown - had;
+            P.n_tok += grown - had;
             if (mixed_target_active_) mixed_target_prefill_planned_ += grown - had;
             budget -= grown - had;
         }
         if (e.n_tokens < capped_full) ++m_.prefill_chunks_capped;
     }
 
-    if (plan_.e.empty()) { interleave_left_ = 0; held_prefill_ = 0; return nullptr; }
+    if (P.e.empty()) {
+        if (!next) { interleave_left_ = 0; held_prefill_ = 0; }
+        return nullptr;
+    }
 
     /* Decode rows first, so each half is contiguous. The running loop walks `running_` in
      * priority order, interleaving the two kinds; sorted, a block can issue the recurrent path
@@ -3673,34 +4029,36 @@ const RadBatch* Scheduler::step(int* status) {
     {
         part_.clear();
         size_t w = 0;
-        for (size_t i = 0; i < plan_.e.size(); ++i) {
-            if (plan_.e[i].is_prefill) part_.push_back(plan_.e[i]);
-            else plan_.e[w++] = plan_.e[i];
+        for (size_t i = 0; i < P.e.size(); ++i) {
+            if (P.e[i].is_prefill) part_.push_back(P.e[i]);
+            else P.e[w++] = P.e[i];
         }
-        for (const StepEntry& e : part_) plan_.e[w++] = e;
+        for (const StepEntry& e : part_) P.e[w++] = e;
     }
-    for (size_t i = 0; i < plan_.e.size(); ++i) {
-        StepEntry& e = plan_.e[i];
-        if (e.slot >= 0 && (size_t)e.slot < reqs_.size()) reqs_[(size_t)e.slot]->entry = (int32_t)i;
+    for (size_t i = 0; i < P.e.size(); ++i) {
+        StepEntry& e = P.e[i];
+        if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
+        if (next) reqs_[(size_t)e.slot]->entry_next = (int32_t)i;
+        else      reqs_[(size_t)e.slot]->entry      = (int32_t)i;
     }
 
     /* Phase from what was scheduled; the run phase indexes bucket tables by it. A step with one
      * prefill chunk is MIXED, not DECODE, or it would pick the skinny-GEMM band for a large
      * GEMM. */
     bool any_pf = false; int64_t n_dec = 0;
-    for (const StepEntry& e : plan_.e) { if (e.is_prefill) any_pf = true; else ++n_dec; }
-    plan_.phase = any_pf && n_dec ? RAD_PHASE_MIXED
+    for (const StepEntry& e : P.e) { if (e.is_prefill) any_pf = true; else ++n_dec; }
+    P.phase = any_pf && n_dec ? RAD_PHASE_MIXED
                 : any_pf         ? RAD_PHASE_PREFILL
                                  : RAD_PHASE_DECODE;
     if (mixed_target_active_) {
         mixed_target_prefill_continues_ = false;
-        for (const StepEntry& e : plan_.e)
+        for (const StepEntry& e : P.e)
             if (e.is_prefill && !e.produces_token) mixed_target_prefill_continues_ = true;
     }
 
-    plan_.n_seq_decode = n_dec;
-    plan_.n_tok_decode = 0;
-    for (int64_t i = 0; i < n_dec; ++i) plan_.n_tok_decode += plan_.e[(size_t)i].n_tokens;
+    P.n_seq_decode = n_dec;
+    P.n_tok_decode = 0;
+    for (int64_t i = 0; i < n_dec; ++i) P.n_tok_decode += P.e[(size_t)i].n_tokens;
     /* The rows the card's acceptance reads (advance.h), in final order: each entry's token row of
      * its first verified position, its first sampled row, and its draft count. Entries that
      * produce a token get 1 + n_spec sampled rows each, in the order the builder writes out_ids
@@ -3708,7 +4066,7 @@ const RadBatch* Scheduler::step(int* status) {
     {
         int64_t k = 0;
         int32_t row = 0;
-        for (StepEntry& e : plan_.e) {
+        for (StepEntry& e : P.e) {
             e.dev_tok = (int32_t)(k + e.n_tokens - 1 - e.n_spec);
             e.dev_out = e.produces_token ? row : -1;
             e.dev_aux = e.n_spec;
@@ -3726,7 +4084,7 @@ const RadBatch* Scheduler::step(int* status) {
      * session's state. A step that fails it is abandoned like a failed staging (below): the
      * request gives its hit back and is prefilled again. */
     bool lost_restore = false;
-    for (const StepEntry& e : plan_.e) {
+    for (const StepEntry& e : P.e) {
         if (e.ckpt_restore < 0 || kv_->checkpoint_held(e.ckpt_restore)) continue;
         RAD_ERR("sequence %llu was to resume from checkpoint slot %d, which the store no longer "
                 "holds; its hit is given back and its prompt prefilled again",
@@ -3735,9 +4093,10 @@ const RadBatch* Scheduler::step(int* status) {
         lost_restore = true;
     }
 
-    step_start_ = std::chrono::steady_clock::now();
+    /* A step planned behind an open one is timed from promote_next, not from here. */
+    if (!next) step_start_ = std::chrono::steady_clock::now();
     BatchBuilder::BuildFault fault;
-    const RadBatch* b = lost_restore ? nullptr : builder_.build(plan_, *kv_, step_, &fault);
+    const RadBatch* b = lost_restore ? nullptr : builder_.build(P, *kv_, step_, &fault);
     if (!b) {
         /* Staging failed. Nothing was computed, so nothing is committed and n_computed did not
          * advance. If the failure belongs to one request (fault.seq != 0), close only that
@@ -3749,9 +4108,10 @@ const RadBatch* Scheduler::step(int* status) {
          * step would run on as if the recurrent state were in place. Such a request gives its
          * hit back and returns to the queue for a fresh lookup. */
         bool closed_offender = false;
-        for (StepEntry& e : plan_.e) {
+        for (StepEntry& e : P.e) {
             SchedReq& s = *reqs_[(size_t)e.slot];
-            s.entry = -1;
+            if (next) s.entry_next = -1;
+            else      s.entry      = -1;
             if (!lost_restore && fault.status < 0 && fault.seq != 0 &&
                 e.seq == fault.seq && s.req) {
                 close_request(s, ReqState::Failed, "batch_build_failed",
@@ -3768,45 +4128,55 @@ const RadBatch* Scheduler::step(int* status) {
             queue_erase(running_, s.slot);
             queue_insert(waiting_, s.slot);
         }
-        plan_.reset();
-        step_open_ = false;
+        P.reset();
+        if (!next) step_open_ = false;
+        else       next_open_ = false;
         if (!lost_restore && fault.status < 0 && !closed_offender && status)
             *status = fault.status;
         return nullptr;
     }
 
+    /* --prefill-interleave's bookkeeping of this step: held with the plan (StepPlan::hold), since
+     * a step planned behind an open one arms or spends the hold when it opens (promote_next), and
+     * the mirror of a pipeline's last stage keeps no count (it takes the hold from the plan). The
+     * open step's own count is not touched for a step planned behind it. */
+    P.hold     = hold_prefill;
+    P.decoding = any_decoding;
+    P.held_n   = (int32_t)held_here;
+    held_prefill_ = next ? held_prefill_ : held_here;
+
+    /* A step planned behind an open one is counted, and opens, when promote_next makes it the open
+     * one: until then the open step's counters and phase are the ones its commit and timing read. */
+    if (next) return b;
+
     /* Step-shape counters, updated only once the batch exists so failed builds never inflate
      * them. `steps_mixed` / `steps` shows how often a step carries both kinds of row.
      * `decode_rows_unspeculated` counts every decode row that took no draft, whatever the reason
      * (depth 0, an ineligible request, nothing to propose). */
-    switch (plan_.phase) {
+    switch (P.phase) {
         case RAD_PHASE_PREFILL: ++m_.steps_prefill; break;
         case RAD_PHASE_MIXED:   ++m_.steps_mixed;   break;
         default:                ++m_.steps_decode;  break;
     }
-    if (cfg_.prefill_interleave != 0) {
+    if (cfg_.prefill_interleave != 0 && !admit_all_) {
         /* Armed only while a prompt continues past this step: after a last chunk nothing is left
          * to interleave, and holding would only keep the next request out. Nor after a chunk cut
          * at a chat prompt's history end (plan_chunk): what is left is the generation prompt and
          * under a quantum of history, a last chunk in all but name, which runs in the next step. */
-        bool continues = false;
-        for (const StepEntry& e : plan_.e) {
-            if (!e.is_prefill || e.produces_token) continue;
-            if (e.req && e.req->history_end > 0 && e.req->output.empty() &&
-                (int64_t)e.ctx_len + e.n_tokens == e.req->history_end / geo_.quantum * geo_.quantum)
-                continue;
-            continues = true;
-        }
-        if (any_pf) interleave_left_ = any_decoding && continues ? interleave_steps() : 0;
+        bool any_pf_i = false;
+        const bool continues = interleave_continues(P, &any_pf_i);
+        if (any_pf_i) interleave_left_ = any_decoding && continues ? interleave_steps() : 0;
         else if (interleave_left_ > 0) --interleave_left_;
         if (held_prefill_ > 0) ++m_.steps_held;
     }
-    for (const StepEntry& e : plan_.e)
+    for (const StepEntry& e : P.e)
         if (!e.is_prefill && e.n_spec == 0) ++m_.decode_rows_unspeculated;
     ++step_;
     step_open_ = true;
+    cur_group_ = group;
+    if (group >= 0) last_group_ = group;
     open_start_ns_.store(step_start_.time_since_epoch().count(), std::memory_order_relaxed);
-    open_phase_.store(plan_.phase, std::memory_order_release);
+    open_phase_.store(P.phase, std::memory_order_release);
     return b;
 }
 
@@ -3952,12 +4322,18 @@ bool Scheduler::is_eog(int32_t id) const {
     return std::binary_search(eog_.begin(), eog_.end(), id);
 }
 
+static bool req_has_stop_token_id(const Request& r, int32_t id) {
+    for (int32_t s : r.sp.stop_token_ids)
+        if (s == id) return true;
+    return false;
+}
+
 /* Whether the step just issued likely ends every request it carries: its token and accepted drafts
  * can reach each request's max_tokens, or its drafts hold an end-of-generation id (unless
- * ignore_eos). A step issued ahead behind it would verify nothing, yet the card would run its
- * forward pass and drafter passes, and a request arriving as the reply ends (a client's next turn)
- * would wait behind them, about a decode step of TTFT. A wrong guess costs one step built after
- * the commit instead of before it. */
+ * ignore_eos) or a per-request stop token id (once min_tokens is met). A step issued ahead behind
+ * it would verify nothing, yet the card would run its forward pass and drafter passes, and a
+ * request arriving as the reply ends (a client's next turn) would wait behind them, about a decode
+ * step of TTFT. A wrong guess costs one step built after the commit instead of before it. */
 bool Scheduler::ends_every_request() const {
     for (const StepEntry& e : plan_.e) {
         if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) return false;
@@ -3966,9 +4342,12 @@ bool Scheduler::ends_every_request() const {
         const Request& r = *s.req;
         const int32_t n_drafts = e.draft ? std::min(e.n_spec, e.n_draft) : 0;
         if (r.max_tokens > 0 && (int64_t)r.output.size() + 1 + n_drafts >= r.max_tokens) continue;
-        if (r.ignore_eos || n_drafts == 0) return false;
+        if (n_drafts == 0) return false;
         bool end = false;
-        for (int32_t k = 0; k < n_drafts && !end; ++k) end = is_eog(e.draft[k]);
+        for (int32_t k = 0; k < n_drafts && !end; ++k) {
+            if ((int64_t)r.output.size() + k < (int64_t)r.sp.min_tokens) continue;
+            end = (!r.ignore_eos && is_eog(e.draft[k])) || req_has_stop_token_id(r, e.draft[k]);
+        }
         if (!end) return false;
     }
     return !plan_.e.empty();
@@ -4052,7 +4431,7 @@ const RadBatch* Scheduler::step_next_locked() {
             if (!s.req || !s.req->may_speculate) continue;
             int32_t look[RAD_SCHED_MAX_SPEC];
             int match = 0;
-            if (lookup_into(s, draft_.next_depth(), look, &match, hybrid_match_) > 0 &&
+            if (lookup_into(s, hybrid_depth(), look, &match, hybrid_match_) > 0 &&
                 match >= hybrid_match_) {
                 ++hybrid_unahead_;
                 return nullptr;
@@ -4120,6 +4499,12 @@ const RadBatch* Scheduler::step_next_locked() {
         /* A grammar that cannot rewind decides at commit whether the next step may speculate; one
          * that can, or no grammar, keeps its answer. */
         if (!r.speculation_fixed) return refuse_ahead(AheadRefused::Grammar);
+        /* Only pause issue-ahead on the single boundary step where an active `min_tokens` gate
+         * transitions to inactive so the sampler stages the exact post-commit count without
+         * disabling pipelining on every earlier or later decode step (upstream #865, rkcth). */
+        if (r.sp.min_tokens > 0 && (int64_t)r.output.size() < (int64_t)r.sp.min_tokens &&
+            (int64_t)r.output.size() + 1 + e.n_spec >= (int64_t)r.sp.min_tokens)
+            return nullptr;
         /* --draft-suffix: a sequence whose history ended in a recurring pattern at the last commit
          * is likely to continue it; its next step is built after the commit, where the lookup can
          * read the committed end (a step issued ahead is made on the card from the head's drafts). */
@@ -4373,6 +4758,9 @@ void Scheduler::promote_next() {
     plan_next_.reset();
     step_prefill_tok_ = 0;
     step_decode_tok_  = 0;
+    const bool split = next_split_;
+    next_split_      = false;
+    cur_group_       = next_group_;
     for (size_t i = 0; i < plan_.e.size(); ++i) {
         SchedReq& s = *reqs_[(size_t)plan_.e[i].slot];
         s.entry      = (int32_t)i;
@@ -4381,33 +4769,54 @@ void Scheduler::promote_next() {
         s.sched_tokens = plan_.e[i].n_tokens;
         if (s.req) {
             s.req->n_draft = plan_.e[i].n_spec;
-            s.req->draft = s.draft;
+            /* A split sibling may carry prefill rows (step() leaves a prefill entry's window
+             * empty); step_next's rows all verify. */
+            s.req->draft = !split || plan_.e[i].n_spec ? s.draft : nullptr;
             s.req->draft_parent = tree_ && plan_.e[i].n_spec ? s.draft_par : nullptr;
         }
     }
-    /* The step was planned by step_next_locked, so its shape and its effect on the next hold are
-     * counted here the way step() counts them when it plans the step itself. */
-    switch (plan_.phase) {
-        case RAD_PHASE_PREFILL: ++m_.steps_prefill; break;
-        case RAD_PHASE_MIXED:   ++m_.steps_mixed;   break;
-        default:                ++m_.steps_decode;  break;
-    }
-    if (cfg_.prefill_interleave != 0) {
-        if (plan_.phase == RAD_PHASE_DECODE) {
-            /* A step issued ahead during a hold is one of its decode-only steps. */
-            if (interleave_left_ > 0) {
-                --interleave_left_;
-                if (held_prefill_ > 0) ++m_.steps_held;
+    if (split) {
+        /* The batch split (pipeline prototype, Scheduler::set_split): a sibling is shaped like any
+         * step() planned it (a prefill chunk, a mixed step), and --prefill-interleave's bookkeeping
+         * of the step that opens here is kept as step_impl keeps it for a step that opens at its
+         * planning: armed over its group's decoders when it leaves a prompt to prefill, spent by
+         * one otherwise. Sized now, from the step times measured up to the step before this one. */
+        if (plan_.phase == RAD_PHASE_PREFILL)      ++m_.steps_prefill;
+        else if (plan_.phase == RAD_PHASE_MIXED)   ++m_.steps_mixed;
+        else                                       ++m_.steps_decode;
+        held_prefill_ = plan_.held_n;
+        if (cfg_.prefill_interleave != 0) {
+            bool any_pf = false;
+            const bool continues = interleave_continues(plan_, &any_pf);
+            if (any_pf) interleave_left_ = plan_.decoding && continues ? interleave_steps() : 0;
+            else if (interleave_left_ > 0) --interleave_left_;
+            if (held_prefill_ > 0) ++m_.steps_held;
+        }
+    } else {
+        /* The step was planned by step_next_locked, so its shape and its effect on the next hold are
+         * counted here the way step() counts them when it plans the step itself. */
+        switch (plan_.phase) {
+            case RAD_PHASE_PREFILL: ++m_.steps_prefill; break;
+            case RAD_PHASE_MIXED:   ++m_.steps_mixed;   break;
+            default:                ++m_.steps_decode;  break;
+        }
+        if (cfg_.prefill_interleave != 0) {
+            if (plan_.phase == RAD_PHASE_DECODE) {
+                /* A step issued ahead during a hold is one of its decode-only steps. */
+                if (interleave_left_ > 0) {
+                    --interleave_left_;
+                    if (held_prefill_ > 0) ++m_.steps_held;
+                }
+            } else {
+                held_prefill_ = 0;   /* the chunk this step carries is not one the hold left over */
+                bool continues = false;
+                int64_t n_dec = 0;
+                for (const StepEntry& e : plan_.e) {
+                    if (e.is_prefill) { if (!e.produces_token) continues = true; }
+                    else ++n_dec;
+                }
+                interleave_left_ = n_dec && continues ? interleave_steps() : 0;
             }
-        } else {
-            held_prefill_ = 0;   /* the chunk this step carries is not one the hold left over */
-            bool continues = false;
-            int64_t n_dec = 0;
-            for (const StepEntry& e : plan_.e) {
-                if (e.is_prefill) { if (!e.produces_token) continues = true; }
-                else ++n_dec;
-            }
-            interleave_left_ = n_dec && continues ? interleave_steps() : 0;
         }
     }
     ++m_.steps_ahead;
@@ -4417,8 +4826,9 @@ void Scheduler::promote_next() {
     ++step_;
     step_open_ = true;
     next_open_ = false;
+    next_group_ = -1;
     open_start_ns_.store(step_start_.time_since_epoch().count(), std::memory_order_relaxed);
-    open_phase_.store(RAD_PHASE_DECODE, std::memory_order_release);
+    open_phase_.store(plan_.phase, std::memory_order_release);
 }
 
 /* ------------------------------------------------------------------ commit */
@@ -4502,9 +4912,11 @@ int Scheduler::commit(StepResult& res) {
             continue;
         }
 
-        /* `ignore_eos` drops the token's termination and nothing else: max_tokens and the stop
-         * strings below still end the request. See Request::ignore_eos. */
+        /* `ignore_eos` drops the token's termination and nothing else: max_tokens, stop_token_ids
+         * and the stop strings below still end the request. See Request::ignore_eos. */
+        const int64_t out_before = (int64_t)r.output.size();
         bool eos = res.eos && res.eos[i] && !r.ignore_eos;
+        bool stop_tok_hit = false;
 
         bool overflowed = false;
         /* A token whose requested logprobs could not be computed (TokenLogprobs::token -1) fails
@@ -4554,7 +4966,10 @@ int Scheduler::commit(StepResult& res) {
                      * that generates computes the prompt's last tokens itself and samples there. */
                 } else if (e.produces_token && res.token) {
                     if (!s.first_tok_us) s.first_tok_us = mono_us();
+                    const int64_t pos_idx = (int64_t)r.output.size();
                     r.output.push_back(res.token[i]);
+                    if (pos_idx >= (int64_t)r.sp.min_tokens && req_has_stop_token_id(r, res.token[i]))
+                        stop_tok_hit = true;
                     const TokenLogprobs* lp =
                         res.lp && res.first_row[i] >= 0 && r.sp.n_probs >= 0
                             ? &res.lp[res.first_row[i]] : nullptr;
@@ -4607,10 +5022,13 @@ int Scheduler::commit(StepResult& res) {
             /* `j` is the token's place in the step's emission: its logprobs row is the entry's
              * j-th, when the request asked for them. */
             auto emit = [&](int32_t t, int32_t j) {
-                if (room <= 0) return;
+                if (room <= 0 || stop_tok_hit) return;
                 --room;
                 if (!s.first_tok_us) s.first_tok_us = mono_us();
+                const int64_t pos_idx = (int64_t)r.output.size();
                 r.output.push_back(t);
+                if (pos_idx >= (int64_t)r.sp.min_tokens && req_has_stop_token_id(r, t))
+                    stop_tok_hit = true;
                 const TokenLogprobs* lp =
                     res.lp && res.first_row[i] >= 0 && r.sp.n_probs >= 0
                         ? &res.lp[res.first_row[i] + j] : nullptr;
@@ -4721,6 +5139,11 @@ int Scheduler::commit(StepResult& res) {
         const bool carried = (next_open_ && s.entry_next >= 0) ||
                              (slice_more && group_.holds(s.slot));
 
+        if (r.sp.min_tokens > 0 && out_before < (int64_t)r.sp.min_tokens &&
+            (int64_t)r.output.size() <= (int64_t)r.sp.min_tokens && r.sp.grammar.empty())
+            eos = false;
+        if (stop_tok_hit) eos = true;
+
         /* Finish. emit() already stops at max_tokens, so the resize below is a backstop: a >=
          * test that can only be == is easy to break quietly later. */
         if (overflowed) {
@@ -4760,7 +5183,7 @@ int Scheduler::commit(StepResult& res) {
                      * computing the rest of a prompt whose parcel can no longer succeed. */
                     p.state.store(RAD_E_FULL, std::memory_order_release);
                     close_request(s, ReqState::Failed, "handoff_stream_failed",
-                                  carried || s.export_copy, true, RAD_E_FULL,
+                                  carried || s.export_busy(), true, RAD_E_FULL,
                                   "streaming P2P handoff failed on decode");
                 } else {
                     /* Intermediate prefill chunk finished: enqueue its newly completed immutable KV
@@ -5606,6 +6029,7 @@ SchedMetrics Scheduler::metrics_locked() const {
             if (sl >= 0 && sl < SchedMetrics::MAX_LORA_SLOTS) ++m.loras[sl].running;
         }
     m.queue_depth = (int64_t)waiting_.size();
+    m.restoring = n_restoring_;
     m.preempted_waiting = 0;
     /* Items asked for and not yet encoded, the ones being encoded now among them. */
     m.encode_pending = (int64_t)enc_want_.size() + enc_active_;
@@ -5677,8 +6101,12 @@ SchedMetrics Scheduler::metrics_locked() const {
                        m.kv_dropped[f][w] = pc_->dropped(f, w) * pc_->entry_tokens();
                m.prefix_ckpt_dead = pc_->ckpt_dead();
                m.prefix_held_tokens = pc_->held_tokens(); }
+    /* What the cache served, not what it advertised: a hit the admission could only resume below
+     * is a prefill, and hit_cut_tokens counts exactly that difference. */
+    const int64_t served = m.attn_cached_tokens > m.hit_cut_tokens
+        ? m.attn_cached_tokens - m.hit_cut_tokens : 0;
     m.attn_hit_rate = m.prompt_tokens
-        ? (float)((double)m.attn_cached_tokens / (double)m.prompt_tokens) : 0.0f;
+        ? (float)((double)served / (double)m.prompt_tokens) : 0.0f;
     m.linear_hit_rate = m.prompt_tokens
         ? (float)((double)m.linear_cached_tokens / (double)m.prompt_tokens) : 0.0f;
     m.draft_acceptance = draft_.acceptance();

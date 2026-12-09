@@ -50,6 +50,13 @@
 #                                 every rank and held once).
 #   num-speculative-tokens: 0     the container has no MTP layer (converted with --max-spec 0).
 #   deterministic: true           placement is fixed at load.
+#   prefill-stage: on             runs the prefill stager on this fixed placement (since 0.4.2): a ring
+#                                 of two layers' pooled experts, out of the experts' VRAM, into which a
+#                                 prompt step longer than the largest arena level copies each routed
+#                                 layer's pooled experts ahead of it instead of the GEMMs reading them
+#                                 in place over the link. Output is bit-identical with it off; with the
+#                                 file tier on, the pool holds the experts the ring displaces. As in
+#                                 ernie55-4card (one process), where it sped up prefill by about 60%.
 #   tp-wire: exact, p2p: off      the collectives carry exact bf16 through pinned host memory (no
 #                                 peer-to-peer on Windows).
 #   The vision tower (1.05 GiB a card) stays on the cards: the pin limit leaves no room to pin it
@@ -106,6 +113,7 @@ models:
     prefix-cache-mib: 2048
     num-speculative-tokens: 0
     deterministic: true
+    prefill-stage: on
     expert-profile: glm53-expert-profile.json
     # weight-prefetch off: the setting this profile was checked with, as the other host-tiered profiles; not measured for this model.
     weight-prefetch: off

@@ -310,6 +310,81 @@ TEST(the_int8_latent_reader_agrees_with_the_host_reader) {
     rad_stream_destroy(s);
 }
 
+TEST(int8_mla_verify_matches_single_row_logits_bit_for_bit) {
+    if (!have_card()) SKIP("no card");
+    Plugin glm, r4d;
+    const char* pg = lib("RAD_GLM_LIB_OVERRIDE", RAD_GLM_LIB);
+    const char* pr = lib("RAD_R4D_LIB_OVERRIDE", RAD_R4D_LIB);
+    if (!glm.open(pg) || !r4d.open(pr))
+        ARTIFACT_MISSING(std::string(pg) + " or " + pr);
+    const RadKernelInfo* attn = glm.row("glm_mla_attn_i8kv");
+    const RadKernelInfo* head = r4d.row("logits_gemm_bf16");
+    REQUIRE(attn && head);
+
+    constexpr int64_t rows = 3, heads = 16, latent = 512, block_size = 4, blocks = 300;
+    constexpr int64_t cache_width = 516, hidden = heads * latent, vocab = 64;
+    RadStreamGuard stream;
+    Buf kv(RAD_I8, { blocks, 1, block_size, cache_width }, 1);
+    Buf q(RAD_BF16, { rows, heads, latent }, 2);
+    Buf table(RAD_I32, rows, blocks, 4), lengths(RAD_I32, { rows }, 4);
+    Buf activation(RAD_BF16, { rows, heads, latent }, 2);
+    Buf weight(RAD_BF16, vocab, hidden, 2), logits(RAD_F32, rows, vocab, 4);
+    const uint32_t saved_seed = g_seed;
+    g_seed = 20261208;
+    for (int64_t t = 0; t < blocks * block_size; ++t) {
+        uint8_t* entry = kv.host.data() + t * cache_width;
+        for (int64_t j = 0; j < latent; ++j) entry[j] = (uint8_t)((int)(rnd() % 255) - 127);
+        for (int h = 0; h < 2; ++h) {
+            const uint16_t scale = f32_to_f16(0.002f + (rnd() % 1000) * 0.00004f);
+            std::memcpy(entry + latent + h * sizeof(scale), &scale, sizeof(scale));
+        }
+    }
+    for (int64_t j = 0; j < rows * hidden; ++j) ((uint16_t*)q.host.data())[j] = draw(0.5f);
+    for (int64_t j = 0; j < vocab * hidden; ++j) ((uint16_t*)weight.host.data())[j] = draw(0.1f);
+    g_seed = saved_seed;
+    for (int64_t r = 0; r < rows; ++r) {
+        ((int32_t*)lengths.host.data())[r] = (int32_t)(blocks * block_size - rows + r + 1);
+        for (int64_t p = 0; p < blocks; ++p)
+            ((int32_t*)table.host.data())[r * blocks + p] = (int32_t)((p * 7 + r) % blocks);
+    }
+    RadTensor cache = kv.up(stream), w = weight.up(stream), act = activation.up(stream);
+    RadTensor query = q.up(stream), bt = table.up(stream), len = lengths.up(stream);
+    RadTensor y = logits.up(stream);
+    RadArgs args{};
+    const RadDevScratch scratch(attn->scratch(&args));
+    args.scratch = scratch.data;
+    args.scratch_bytes = scratch.bytes;
+    /* The partition counts differ at M=1 and M=3 in the ordinary MLA launch. The
+     * length and table slices below give the one-row and verify paths identical inputs. */
+    const auto run = [&](int64_t first, int64_t count, bool verify) {
+        RadTensor t[] = { query, cache, bt, len, act };
+        for (int i : { 0, 2, 3, 4 }) t[i].shape[0] = count;
+        t[0].data = (uint16_t*)query.data + first * hidden;
+        t[2].data = (int32_t*)bt.data + first * blocks;
+        t[3].data = (int32_t*)len.data + first;
+        const RadParam p[] = { RAD_INT("M", count), RAD_INT("latent_dim", latent),
+                               RAD_INT("heads", heads), RAD_INT("blocks", blocks),
+                               RAD_INT("block_size", block_size), RAD_F64("scale", 1.0 / 16.0),
+                               RAD_STR("dtype", "bf16"), RAD_STR("kv_dtype", "i8"),
+                               RAD_INT("stable", verify) };
+        args.t = t; args.n_t = 5; args.p = p; args.n_p = (int)(sizeof p / sizeof *p);
+        REQUIRE_EQ(attn->launch(&args, stream), RAD_OK);
+        y.shape[0] = count;
+        REQUIRE_EQ(launch(head, { rad_tensor(act.data, RAD_BF16, { count, hidden }), w, y },
+                          { RAD_INT("M", count), RAD_INT("n_vocab", vocab),
+                            RAD_INT("n_embd", hidden), RAD_STR("dtype", "bf16") }, stream), RAD_OK);
+        logits.down(stream);
+        REQUIRE_EQ(rad_stream_sync(stream), RAD_OK);
+    };
+    run(0, rows, true);
+    const auto verified = logits.host;
+    for (int64_t r = 0; r < rows; ++r) {
+        run(r, 1, false);
+        const size_t row_bytes = vocab * sizeof(float);
+        CHECK_EQ(std::memcmp(logits.host.data(), verified.data() + r * row_bytes, row_bytes), 0);
+    }
+}
+
 /* mla_attn at kv_dtype i6r: the plugin's rotated-int6 reader against libref's. The cache is written
  * by the host codec (rad_kvr_put): each 388-byte row is two 256-wide halves, rotated and coded at 6
  * bits against a f16 scale each. The two readers apply the rotation differently -- libref moves the

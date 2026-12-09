@@ -129,6 +129,11 @@ struct SchedReq {
     LookupSeq  look;
 
     int32_t  sched_tokens = 0;   /* tokens given to this request in the current step */
+    /* The batch split (Scheduler::set_split): which group of sequences the request belongs to, 0
+     * or 1, fixed at its first admission -- the group of the step that admitted it -- and kept
+     * through a preemption, so that it is re-admitted by a step of its own group. -1 while it has
+     * none: never admitted, or the split is off. */
+    int32_t  grp = -1;
     int32_t  entry = -1;         /* its index in the current StepPlan, or -1 */
     /* Its index in the next step, already issued while this one runs (step_next), or -1; and the
      * drafts the drafter issued for it, which that step verifies. */
@@ -175,6 +180,8 @@ struct SchedReq {
     /* That attempt's restore came back cut (SchedMetrics::prefix_restore_cuts, counted once the
      * admission happens). */
     bool     restore_cut = false;
+    /* Parked while an async host-tier KV restore runs on the transfer stream. */
+    bool     restoring = false;
 
     /* --sched-policy throughput: the waiting queue's sort keys (Scheduler::score_waiting). `cost`
      * is the prefill left after the cache, a restored token counted at a fraction of a computed
@@ -199,7 +206,11 @@ struct SchedReq {
      * preemption skips the sequence until finish_export() reports the copy landed or fenced. */
     bool     exporting = false;
     bool     export_copy = false;
+    bool     export_snap_copy = false; /* final GPU snapshot copy queued in tier_tick() */
+    bool     export_busy() const { return export_copy || export_snap_copy; }
     uint32_t export_gen = 0;
+    uint32_t export_copy_gen = 0;      /* generation that owns export_copy */
+    uint32_t export_snap_gen = 0;      /* generation that owns export_snap_copy */
     int64_t  export_cursor = -1;     /* next entry index to stream out (-1 -> parcel.first_entry()) */
 
     /* The whole sequence is prompt ++ output; n_computed indexes into it. */
@@ -321,6 +332,12 @@ public:
      * by an in-flight copy until finish_export() lands (so a concurrent cancel defers freeing them
      * and preemption leaves the sequence alone). */
     bool begin_export_locked(uint64_t id, uint32_t gen, bool is_final = true);
+    /* Under hold(): pins a live exporting sequence's state/window slots before queuing its final
+     * GPU snapshot copy on ctx.stream() (cleared only when finish_export(..., is_final=true)
+     * lands or fences, independent of intermediate streaming chunk completions). */
+    bool begin_export_snap_locked(uint64_t id, uint32_t gen);
+    /* Release only the final snapshot pin (when an export aborts before begin_export_locked). */
+    void finish_export_snap(uint64_t id, uint32_t gen, bool fenced = true);
     void finish_export(uint64_t id, uint32_t gen, int status, bool fenced = true,
                        bool is_final = true);
     /* Requests waiting in that state, for the idle loop: it keeps turning while there are any. */
@@ -423,6 +440,8 @@ public:
      * (draft_cap): the controller's depth, or what the adaptive policy gives the sequence. */
     /* `parents`: a tree drafter's (rad_drafter_tree), node j + 1's parent node, null for a chain. */
     int      set_draft(uint64_t id, const int32_t* tokens, int n, const int32_t* parents = nullptr);
+    /* The chain actually published for the next step, after the scheduler's per-request caps. */
+    int      copy_draft_chain(uint64_t id, int32_t* tokens, int capacity) const;
 
     /* ---------------------------------------------------------- media the encoder owes
      * A request carrying media is admitted only once every item is encoded; until then it keeps
@@ -531,6 +550,42 @@ public:
      * issues nothing behind it. */
     bool            ends_every_request() const;
     void            promote_next();
+
+    /* ---------------------------------------------------- the batch split
+     *
+     * For an engine that cannot issue the same sequences' next step ahead (a pipeline's first
+     * stage, core/pipe_tokens.h: its rows' tokens are the last stage's, which its host reads back
+     * and commits), but whose card can run the OTHER sequences' next step while the current one
+     * is in flight. The sequences form two groups; every step carries one group's rows -- its
+     * decode rows, its prefill chunks and the requests it admits -- and a group's step needs only
+     * what the commit of that group's last step left, so the other group's next step is built and
+     * issued while the current step runs:
+     *
+     *   set_split       on, from then on step() plans one group's step and chooses the group
+     *               itself: the two alternate, and a group with nothing to run is skipped (one
+     *               sequence runs as without the split). A request joins the group of the step
+     *               that admits it. A step admits into its group as many requests as keep the
+     *               groups level (admit_target), so neither starves the other.
+     *   step_sibling    while a step is open: the other group's next step, planned from committed
+     *               state like any step() (host rows, its drafts), into the plan promote_next
+     *               makes the open one. Null when that group has nothing to run; then step()
+     *               plans the next step after the commit, as without the split.
+     *   step_boundary   once that step has committed and before the next is planned: the prefix
+     *               cache's step begins for everything but what the step in flight still restores
+     *               from or saves into.
+     *   mirror_group    the last stage's engine: the group the planner's step carries, read from
+     *               its plan, for the step() about to build that step; -1 for none. With it the
+     *               plan's hold (--prefill-interleave): the planner sizes the hold from its own
+     *               step times, which the mirror does not share, so the mirror keeps no count.
+     *
+     * step_next (above) is not this: it continues the SAME rows on the card, at the furthest the
+     * acceptance can reach. Both use plan_next_, entry_next and promote_next. The split runs only
+     * where no per-step policy of this scheduler is on (split_allowed): each would be planned one
+     * step ahead of the commit it was written for. */
+    bool            set_split(bool on);
+    const RadBatch* step_sibling(int* status = nullptr);
+    void            step_boundary();
+    void            mirror_group(int group, bool hold = false);
     /* Fold the step's outcome back in: append tokens, roll back rejected speculation, retire
      * finished requests, feed the draft controller, and fill `r`'s report counts
      * (n_prefill_done, n_finished). */
@@ -642,6 +697,9 @@ public:
     /* The step step_next() planned, from its return until promote_next() makes it plan(): the step
      * released ahead of its commit, whose entries the engine must set up before that release. */
     const StepPlan&      next_plan() const { return plan_next_; }
+    /* The next step's plan while one is planned ahead (step_next, or the batch split's
+     * step_sibling): what that step restores from and what group it carries. */
+    const StepPlan&      plan_next() const { return plan_next_; }
     const ChunkGeometry& geometry() const { return geo_; }
     DraftController&     draft() { return draft_; }
     /* Depth 0 and the hybrid (draft.h; hybrid_ below) are set at load from the configuration
@@ -657,6 +715,7 @@ public:
      * steps not issued ahead because of a long match. */
     bool     hybrid_enabled() const { return hybrid_on(); }
     int      hybrid_match() const { return hybrid_match_; }
+    int      hybrid_max() const { return hybrid_max_; }
     int64_t  hybrid_lookups() const { return hybrid_lookup_; }
     int64_t  hybrid_heads() const { return hybrid_head_; }
     int64_t  hybrid_unahead() const { return hybrid_unahead_; }
@@ -713,6 +772,7 @@ public:
      * inside the step (RadArchProbe::ckpt_snap_ok) and the engine holds a stage for it. Set once
      * by the engine after init; false keeps every checkpoint at a chunk's end. */
     void    set_ckpt_inside(bool on) { ckpt_inside_ = on; builder_.set_ckpt_cut(on); }
+    void    set_cvec_cast(CvecCastState* st) { builder_.set_cvec_cast(st); }
     /* Whether the step just planned leaves a prompt with at least the stager's smallest pass still
      * to prefill, so the next step most likely carries a chunk the stager arms for -- and that next
      * step is not a held one (--prefill-interleave), which would drop what was staged. With
@@ -759,6 +819,9 @@ private:
     bool          ckpt_inside_ = false;
     /* Set by admit_one when it held the admitted chunk back: what it would have taken. */
     int64_t       admit_full_ = 0;
+    /* The plan step_impl is building, for what admit_one reads of it (busy_cap's `shared`):
+     * plan_, or plan_next_ for a step planned behind an open one. Null outside a planning pass. */
+    StepPlan*     planning_ = nullptr;
     bool          admit_next_step_ = false;   /* admit_one's refusal is a wait for the next step */
     enum class AdmissionFailure { None, Capacity, ExternalCapacity, Allocator };
     AdmissionFailure admission_failure_ = AdmissionFailure::None;
@@ -893,6 +956,13 @@ private:
      * of this runs: hybrid_on() is false at both sites. */
     bool    hybrid_ = false;
     int     hybrid_match_ = LookupGate::kLongMatch;
+    /* --draft-hybrid-max (draft-042b): the drafts a hybrid copy may propose, past the head's depth
+     * up to the verify window; 0 keeps the head's depth. hybrid_depth() is the one to use. */
+    int     hybrid_max_ = 0;
+    int     hybrid_depth() const {
+        const int d = draft_.next_depth();
+        return hybrid_max_ > d ? hybrid_max_ : d;
+    }
     int64_t hybrid_lookup_ = 0, hybrid_head_ = 0, hybrid_unahead_ = 0;
     bool    hybrid_on() const { return hybrid_ && draft_head_ && debug_oracle_.empty(); }
     /* The deployment declares a draft head (serial or block) that drafts chains. Not a tree head:
@@ -1001,6 +1071,13 @@ private:
     /* Requests whose release waits on something that still refers to them (a deferred reap or a
      * deferred free). A count, so the sweeps cost nothing on the steps where there are none. */
     int      n_deferred_ = 0;
+    int32_t  n_restoring_ = 0;
+    std::vector<uint64_t> restore_done_ids_;
+    /* True when any waiting request is parked on an async restore OR the tier executor still has
+     * an in-flight restore DMA holding reserved blocks (e.g. after mid-restore cancellation). */
+    bool restore_busy() const {
+        return n_restoring_ > 0 || (cfg_.prefix_cache && pc_ && pc_->restore_active());
+    }
     /* Items a waiting request needs encoded, in the order its requests reached the queue's head;
      * each at most once (Item::queued). mu_ held. */
     std::vector<std::shared_ptr<mm::Item>> enc_want_;
@@ -1039,6 +1116,35 @@ private:
         return (step_open_ && s.entry >= 0) || (next_open_ && s.entry_next >= 0) ||
                group_.holds(s.slot);
     }
+
+    /* ---- the batch split (set_split, scheduler.h's public part) */
+    bool    split_ = false;             /* set_split: on, and every per-step policy it cannot run with is off */
+    int32_t last_group_ = 0;            /* the group of the last step planned; the other one's turn is next */
+    int32_t cur_group_  = -1;           /* the open step's group, -1 when it carries whatever runs */
+    int32_t next_group_ = -1;           /* the step in flight behind the open one (step_sibling) */
+    bool    next_split_ = false;        /* that step is a split sibling, not step_next's continuation of the same rows */
+    int32_t forced_group_ = -1;         /* mirror_group: the group the next step() carries */
+    bool    admit_all_ = false;         /* with it: the planner already chose the admissions; the mirror admits all that fit */
+    bool    mirror_hold_ = false;       /* mirror_group: the plan's step held its prefill rows (--prefill-interleave) */
+    /* What the step planned behind the open one (step_sibling) has made the prefix cache hold
+     * since step_holds() counted before its planning: its lookups' snapshots and its save targets,
+     * which stay protected past step_boundary. Everything the cache held before is released there,
+     * as begin_step() would release it: the open step has committed, so its forward has read them. */
+    size_t  keep_handed_ = 0, keep_reserved_ = 0;
+    /* The one planner of step() and step_sibling(): the plan into `P` -- plan_, or plan_next_ for
+     * `next` -- for `group` (-1: every sequence), with the preamble and the per-step state of a
+     * step that opens a cycle only when !next. */
+    const RadBatch* step_impl(StepPlan& P, bool next, int32_t group, int* status);
+    /* Whether the split can run: no per-step policy is on that a step planned before the previous
+     * commit would read or write out of turn. */
+    bool split_allowed() const;
+    /* Whether group `g` has a row to run or a request it may admit now (a cheap test: nothing is
+     * planned, admitted or preempted). */
+    bool group_has_work(int32_t g) const;
+    /* How many sequences group `g` may hold after this step's admissions: level with the other
+     * group within one, an even share of what is running or waiting at most, and never more than
+     * the slots left beside the other group. */
+    int64_t admit_target(int32_t g, int64_t n_g, int64_t n_other, int64_t waiting_fresh) const;
 
     /* The serial drafter's rows, valid between serial_begin() and serial_end(). */
     struct SerialSeq {
@@ -1158,6 +1264,9 @@ private:
      * chunk is planned while the card runs rather than in the waiters' time to first token. */
     int64_t interleave_left_ = 0;
     int64_t held_prefill_ = 0;
+    /* Whether a planned step leaves a prompt to prefill with the step not its last chunk (so a
+     * hold is armed over the decoders of its group), and whether it carried a chunk at all. */
+    bool interleave_continues(const StepPlan& P, bool* any_prefill) const;
     /* --prefill-interleave auto: the decode-only steps after a chunk (interleave_steps), sized by
      * the running means of a step that carried a chunk and of a decode step, in seconds, fed by
      * step_finished. */
@@ -1241,7 +1350,8 @@ private:
     static void    init_draft_plan(StepPlan& p, int draft_pass, int tok_shift, int n_spec, size_t reserve);
     static StepEntry make_draft_entry(const Request* rq, uint64_t seq, int32_t slot, int32_t card,
                                       int32_t n_tokens, int32_t ctx_len);
-    bool preempt_back();                                      /* true: the victim published its prefix */
+    enum class PreemptResult { Skipped, Preempted, PreemptedPublished };
+    PreemptResult preempt_back();
     bool publish_prefix(SchedReq& s);
     /* A preempted request waits until the pool can hold its WHOLE remaining recompute, the rest
      * of every running prefill, and one block of headroom per runner. Admitting it against only
@@ -1262,8 +1372,9 @@ private:
      * false means no eviction can make the room, so the gate would refuse whatever it reclaims. */
     bool fresh_prefill_could_fit(const SchedReq& s) const;
     bool preempt_wait_overdue(const SchedReq& s) const;
-    /* Give blocks back from the prefix cache until the pool has headroom again. */
-    void trim_prefix_cache();
+    /* Give blocks back from the prefix cache until the pool has headroom again, sparing
+     * `spare`'s first `spare_tokens` when provided (post-publish reserve trim). */
+    void trim_prefix_cache(const Request* spare = nullptr, int64_t spare_tokens = 0);
     /* RAD_OK, or a negative status when the request cannot be admitted now, nor anything behind
      * it. `reserve`: tokens of the step to leave for the requests queued behind this one
      * (--busy-prefill-chunk; busy_cap); 0 plans the chunk on the whole budget. */

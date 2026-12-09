@@ -14,7 +14,7 @@ the selected model until Stop. This file is derived from the single-model profil
 Process-per-card profiles (server: process-per-card: true) get no entry: they need a process a card.
 A profile's memory keys go into its own entry (Brilliance, 2026-12-06): gpu-headroom-mib,
 gpu-memory-mib and host-headroom-mib are model keys, and card-headroom-mib a model's own reserve
-over the memory level's, so a -b32 variant keeps bus 32 lighter in the Sandbox as it does alone.
+over the memory level's. The generated fleet uses the shipped profiles at the top level.
 The fleet's memory.gpu-headroom-mib (the placement headroom) takes the smallest any profile sets,
 scheduler.load-timeout the longest. A process-wide memory key no entry can carry is refused.
 Reads and writes files only; standard library only.
@@ -51,8 +51,8 @@ HEADER = """\
 # HIP virtual memory is off, so a one-card entry's KV cache is sized whole at load, and the pin limit
 # is the one for the visible cards (SUPPORT.md, known issue 3); a load the limit refuses fails with
 # the reason on the page. Each entry keeps its profile's memory keys (gpu-headroom-mib,
-# card-headroom-mib, ...), so a -b32 entry keeps bus 32 lighter as its profile does; the fleet's
-# placement headroom is the smallest any profile sets and its load timeout the longest.
+# card-headroom-mib, ...). The fleet uses the smallest placement headroom and the longest
+# load timeout set by the shipped profiles.
 #
 # Loopback only and no key: Start and Stop answer a browser on this machine only.
 """

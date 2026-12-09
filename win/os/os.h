@@ -182,8 +182,8 @@ std::string program_data();         /* %ProgramData% */
 std::string temp_dir();             /* GetTempPathW, no trailing separator */
 std::string system_dir();           /* %SystemRoot%\System32: where a system tool is started from */
 constexpr char kPathListSep = ';';
-/* The plugin home when nothing names one: <exe>\..\share\brilliance in an install, else
- * <exe>\..\radiance_home in a build tree, else the configured RAD_DEFAULT_HOME. */
+/* Discover the plugin home beside the executable using the supported install or build
+ * layouts. Fall back to the configured RAD_DEFAULT_HOME. */
 std::string default_home();
 /* The part after the last '/' or '\\'. */
 std::string path_basename(const std::string& p);

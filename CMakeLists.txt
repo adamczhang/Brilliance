@@ -1,9 +1,37 @@
 cmake_minimum_required(VERSION 3.21)
 # VERSION is the server release that /version reports. The plugin ABI version is separate and is
 # read from abi/rad_abi.h below.
-project(radiance VERSION 2.6.0 LANGUAGES C CXX)
+project(radiance VERSION 2.7.0 LANGUAGES C CXX)
 # Brilliance: everything the Windows build does differently lives in win/.
 if(WIN32)
+  # Clang's prefix maps cover debug locations and source macros, including HIP device
+  # compilation. Apply them before RadWindows creates targets. Clang can see either
+  # spelling of a Windows path, so supply both. Map nested roots after the source root.
+  function(brl_build_path_map root destination)
+    if(root)
+      file(TO_CMAKE_PATH "${root}" _path)
+      string(REGEX REPLACE "/+$" "" _path "${_path}")
+      string(REPLACE "/" "\\" _native "${_path}")
+      set(_compile "$<COMPILE_LANGUAGE:C,CXX,HIP>")
+      set(_test_source "$<BOOL:$<TARGET_PROPERTY:BRL_TEST_SOURCE_PATH>>")
+      foreach(_spelling "${_path}" "${_native}")
+        add_compile_options(
+          "$<$<AND:${_compile},$<NOT:${_test_source}>>:-ffile-prefix-map=${_spelling}=${destination}>"
+          "$<$<AND:${_compile},${_test_source}>:-fdebug-prefix-map=${_spelling}=${destination}>")
+      endforeach()
+    endif()
+  endfunction()
+  brl_build_path_map("${CMAKE_CURRENT_SOURCE_DIR}" "/brilliance/src")
+  brl_build_path_map("${CMAKE_CURRENT_BINARY_DIR}" "/brilliance/build")
+  brl_build_path_map("$ENV{HIP_PATH}" "/brilliance/rocm")
+  brl_build_path_map("$ENV{BRILLIANCE_FFMPEG_ROOT}" "/brilliance/ffmpeg")
+  brl_build_path_map("$ENV{VCToolsInstallDir}" "/brilliance/msvc")
+  add_compile_options(
+    "$<$<COMPILE_LANGUAGE:C,CXX,HIP>:-fdebug-compilation-dir=/brilliance/build>"
+    "$<$<COMPILE_LANGUAGE:C,CXX,HIP>:-gno-codeview-command-line>")
+  # Keep the PDB beside the binary for local debugging and record only its filename
+  # in the PE. The portable package uses its link map for stack resolution.
+  add_link_options("LINKER:/PDBALTPATH:%_PDB%")
   include(${CMAKE_CURRENT_SOURCE_DIR}/win/cmake/RadWindows.cmake)
 endif()
 
@@ -124,6 +152,17 @@ if(RAD_TSAN)
 endif()
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+
+# A GNU build-id on every binary: rad-kbench names its reference cache by the build-ids of a kernel
+# library and what it links, and caches nothing for a library that has none. GCC and most distros'
+# clang pass --build-id by default; a clang configured without ENABLE_LINKER_BUILD_ID does not.
+if(NOT WIN32)
+  include(CheckLinkerFlag)
+  check_linker_flag(CXX "-Wl,--build-id=sha1" RAD_LINKER_BUILD_ID)
+  if(RAD_LINKER_BUILD_ID)
+    add_link_options(-Wl,--build-id=sha1)
+  endif()
+endif()
 
 # Before the ABI: its INSTALL_INTERFACE path uses CMAKE_INSTALL_INCLUDEDIR, which would otherwise
 # expand to nothing and silently export the wrong include directory.
@@ -391,6 +430,11 @@ add_subdirectory(tools)
 if(RAD_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
+  if(WIN32)
+    # These uninstalled tests use __FILE__ as an actual path to source-tree fixtures.
+    set_property(TARGET checkpoint_test engine_e2e_test quant_test recipe_test text_test
+                 PROPERTY BRL_TEST_SOURCE_PATH ON)
+  endif()
 endif()
 
 # ---------------------------------------------------------------- the installed package

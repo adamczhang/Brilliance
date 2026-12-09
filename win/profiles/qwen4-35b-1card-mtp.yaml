@@ -18,6 +18,12 @@
 #   draft-window: adaptive        2 is the ceiling; acceptance and the measured step cost set each
 #                                 request's depth, so greedy text can vary where two tokens nearly tie;
 #                                 copy this file with draft-window: fixed for a repeatable greedy check.
+#   draft-hybrid: on              prompt copies beside the drafter (since 0.4.2, as in
+#                                 qwen4-35b-1card-df2): where a sequence's last 8+ tokens occurred
+#                                 earlier in its prompt or output, the step verifies what followed
+#                                 there instead of the drafter's proposal. The verify decides, so
+#                                 the output law is the same; edit-style prompts (a text copied back
+#                                 with a small change) gain the most.
 #   max-model-len 200000 x 4      as qwen4-35b-1card-df2: about 2 GiB of int8 KV a full-length request.
 #   checkpoint-slots: 32          32 linear-state snapshots in pinned host memory (about 2 GiB).
 #   ngram-placement: disk         the 19.07 GiB n-gram table is read from the file mapping (the default
@@ -58,4 +64,5 @@ models:
     checkpoint-slots: 32
     num-speculative-tokens: 2
     draft-window: adaptive
+    draft-hybrid: on
     ngram-placement: disk

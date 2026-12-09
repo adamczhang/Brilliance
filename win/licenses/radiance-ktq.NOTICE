@@ -7,6 +7,10 @@ This repository packages out-of-tree KTQ (and legacy EXL3-V3 compatible)
 plugins targeting the Radiance Plugin ABI 48 SDK. It builds on software from
 the following projects:
 
+Brilliance ships bailing_ktq from ktq-2.6.0-r0.6.1
+(53da394ab78cd1ae3ab0383e3a45cbe5e4981b77), the ABI 48 successor to
+bailing_exl3 at exl3-2.4.1-r3.1 (09d77fc18ff38d6928e073b4c6503e548e6fc92a).
+
 Radiance
 --------
 

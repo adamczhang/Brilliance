@@ -1,0 +1,164 @@
+{
+  "boundaries": [
+    {
+      "case": "artifact cap",
+      "generate": "Repeat ASCII x to each max_bytes.",
+      "expect": "201 at cap and 413 one byte above"
+    },
+    {
+      "case": "encoded request cap",
+      "generate": "Pad a valid JSON envelope with ASCII spaces to max_envelope_bytes.",
+      "expect": "201 at cap and 413 one byte above"
+    },
+    {
+      "case": "escape overhead",
+      "generate": "Fill log with backslashes and JSON-encode it so the decoded log fits but the request exceeds max_envelope_bytes.",
+      "expect": 413
+    },
+    {
+      "case": "absent or inaccurate length",
+      "generate": "Stream the valid boundary and oversize bodies with no length and with a false, smaller declared length when the runtime allows it.",
+      "expect": "Apply the actual byte cap in both cases"
+    },
+    {
+      "case": "invalid UTF-8",
+      "generate": "Replace one ASCII content byte with hex FF.",
+      "expect": 400
+    },
+    {
+      "case": "UTF-8 BOM",
+      "generate": "Prefix a valid envelope with hex EF BB BF.",
+      "expect": 400
+    },
+    {
+      "case": "escaped NUL",
+      "generate": "Replace an artifact's content with a JSON string containing a \\u0000 escape.",
+      "expect": 400
+    },
+    {
+      "case": "unpaired surrogate",
+      "generate": "Replace an artifact's content with a JSON string containing a \\uD800 escape.",
+      "expect": 400
+    },
+    {
+      "case": "BetterBench shapes",
+      "generate": "Send concurrency-only.report.json and multi-phase.report.json with new tickets.",
+      "expect": 201
+    },
+    {
+      "case": "BetterBench rows",
+      "generate": "Use 20000 then 20001 empty records in each phase separately.",
+      "expect": "201 at the bound and 400 one over"
+    },
+    {
+      "case": "BetterBench categories",
+      "generate": "Use 256 then 257 distinct empty categories.",
+      "expect": "201 at the bound and 400 one over"
+    },
+    {
+      "case": "BetterBench category name",
+      "generate": "Use a category name of 128 then 129 ASCII characters.",
+      "expect": "201 at the bound and 400 one over"
+    },
+    {
+      "case": "BetterBench series",
+      "generate": "Use a supported series with 100000 then 100001 zero values.",
+      "expect": "201 at the bound and 400 one over"
+    },
+    {
+      "case": "BetterBench numbers",
+      "generate": "Use ttft_ms of 1000000000000 then 1000000000001; also check 0 and -1.",
+      "expect": "201 at the bound and 400 one over"
+    },
+    {
+      "case": "BetterBench counts",
+      "generate": "Use completion_tokens of 2147483647 then 2147483648.",
+      "expect": "201 at the bound and 400 one over"
+    },
+    {
+      "case": "BetterBench string",
+      "generate": "For each phase string, use a string of the configured length then add one character.",
+      "expect": "201 at the bound and 400 one over"
+    },
+    {
+      "case": "BetterBench metadata string",
+      "generate": "Use a config or env string of 8192 then 8193 ASCII characters.",
+      "expect": "201 at the bound and 400 one over"
+    },
+    {
+      "case": "BetterBench depth",
+      "generate": "Use nested config objects to reach total JSON depth 40, then 41.",
+      "expect": "201 at the bound and 400 one over"
+    }
+  ],
+  "service": [
+    {
+      "case": "concurrent identical submissions",
+      "generate": "Submit retry.report.json twice concurrently on a fresh ticket.",
+      "expect": "201 and 200 with the same receipt"
+    },
+    {
+      "case": "changed bytes",
+      "generate": "Submit retry-changed.report.json after retry.report.json on the same valid ticket.",
+      "expect": 409
+    },
+    {
+      "case": "expired ticket",
+      "generate": "Replay retry.report.json after the signed expiry.",
+      "expect": 401
+    },
+    {
+      "case": "tombstone",
+      "generate": "Delete the accepted report while the ticket is valid, then replay it.",
+      "expect": 410
+    },
+    {
+      "case": "read authority",
+      "generate": "Request owner lookup and artifact reads with the receipt alone.",
+      "expect": "Access or service denies both"
+    },
+    {
+      "case": "paused intake",
+      "generate": "Turn off intake, request a ticket and submit a report, then read an existing receipt as owner.",
+      "expect": "Both intake endpoints return 503; the authorized read succeeds"
+    }
+  ],
+  "status_codes": {
+    "200": [
+      "already_received"
+    ],
+    "201": [
+      "received"
+    ],
+    "400": [
+      "invalid_report",
+      "invalid_challenge"
+    ],
+    "401": [
+      "invalid_ticket"
+    ],
+    "405": [
+      "method_not_allowed"
+    ],
+    "409": [
+      "ticket_conflict"
+    ],
+    "410": [
+      "receipt_removed"
+    ],
+    "413": [
+      "report_too_large"
+    ],
+    "415": [
+      "unsupported_media_type"
+    ],
+    "429": [
+      "rate_limited"
+    ],
+    "503": [
+      "intake_disabled",
+      "service_unavailable"
+    ]
+  },
+  "consent_reference": "../policy.json#/consent_text"
+}

@@ -186,8 +186,10 @@ set(R4D_UNITS
   "r4d_logits_vocab|"
   "r4d_quant_act_fp8|"
   "r4d_fused_quant|"
+  "r4d_dflash_conv_fused|"
   "r4d_gram_accum|"
   "r4d_qsa_score_bf16|"
+  "r4d_qsa_work_bkey_tail_bf16|"
   "r4d_model_bf16|"
   # The windowed no-repeat-ngram ban: one block a row over the row's history.
   "r4d_rmsnorm_quant_i8|"
@@ -226,22 +228,17 @@ set(R4D_UNITS
   # The DSpark Markov walk over the whole vocabulary, a step on a vocabulary shard (dspark_walk_step); declared by
   # deepseek41 only with the `dspark-walk` setting on.
   "r4d_ds41_walk|"
-  # Brilliance: Hy4-flash's non-absorbed prefill: dense attention over kv_b-expanded keys and values
-  # at head_dim 256, a window and a sink logit a head (attn_kv_sink).
-  "r4d_attn_kv_sink_h256|"
-  # Brilliance: Hy4-flash's independent hyper-connections and gate_mul, its kv_b projections and
-  # split, and Engram (kernels/ihc.md, kernels/engram.md).
-  "r4d_ihc_bf16|"
+  # Hy4Flash RDNA4 kernels
+  "r4d_mla_row_front|"
   "r4d_mla_kv_bf16|"
-  "r4d_engram_bf16|"
-  # Brilliance: DFly2's draft page table (kernels/dfly2.md §4).
-  "r4d_dfly|"
-  # Brilliance: the Hy4-flash compressed indexer's pool and score.
+  "r4d_attn_kv_sink_h256|"
   "r4d_idx_pool_gated_f32|"
   "r4d_idx_score_bf16|"
-  # Brilliance: Hy4-flash's latent cache row front (mla_row_norm_rope_store), with libr4d's own
-  # copies of the norm, rotary and store bodies that 2.5.0 moved to libgeneric.
-  "r4d_mla_row_front|"
+  "r4d_qsa_work_pool_tail_bf16|"
+  "r4d_engram_bf16|"
+  "r4d_ihc_bf16|"
+  "r4d_dfly|"
+  "r4d_idx_util|"
 )
 
 set(R4D_SRC "")

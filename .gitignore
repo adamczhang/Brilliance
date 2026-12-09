@@ -11,3 +11,5 @@ __pycache__/
 /artifacts/
 # Brilliance: packages win/package.ps1 writes
 /dist/
+# Brilliance: a checkout's own user\ folder (serve.ps1 reads user\settings.json and user\profiles beside it)
+/win/user/

@@ -1,0 +1,47 @@
+# Qwen4-35B-A3B IQ8R + DFlash2 as a 2xTP2 PIPELINE (EXPERIMENTAL, Brilliance 0.4.2 track 5): layers
+# 0..19 on one pair of cards, 20..39 with the head and the drafter on the other, one copy of the
+# weights. The prototype is hugypufy's pp2xtp2 (https://codeberg.org/hugypufy/radiance, branch
+# pp2xtp2, Apache-2.0), ported to Windows.
+#
+# START IT WITH THE LAUNCHER, never with serve.ps1 alone (the engine refuses: RADIANCE_PIPE_REQUIRED):
+#   .\tools\serve-pipe.ps1 -Profile experimental\qwen4-35b-pp2tp2.yaml -First 6,32 -Last 3,9
+#   .\tools\serve-pipe.ps1 -Stop
+# It starts stage 0 (layers 0..cut-1; plans every step) on the -First pair at port+1, stage 1 (the
+# rest, the head, the DFlash2 drafter) on the -Last pair at port+2, one after the other, and the
+# proxy (tools\pipe_proxy.py, Python 3) on the port clients use, loopback only. The stages talk
+# through named shared memory and doorbells (BRILLIANCE_PIPE_JOB, one per start).
+#
+# This profile can claim nearly all of each card. The test machine's bus-32 variant, kept out of the
+# package, keeps the fourth card's total below 30.5 GiB.
+#
+# Why these settings:
+#   draft-window: fixed           the batch split (two groups of sequences alternating between the
+#                                 pairs) runs only with no per-step policy on; adaptive depth is one.
+#   max-num-seqs 16 x 140000      each stage holds KV for its own layers only (about half of the
+#                                 whole model's a card), and covers every sequence at full length,
+#                                 so neither stage ever refuses what the other admitted.
+#   ngram-placement: disk         the n-gram table belongs to the stage that owns its layer.
+#   RADIANCE_PIPE_CUT=20          the first layer of stage 1; the drafter taps layer 19 at layer
+#                                 20's input, so the cut can move down, never above 20.
+#
+# brilliance-env: RADIANCE_PIPE_REQUIRED=1,RADIANCE_PIPE_CUT=20
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-headroom-mib: 768
+scheduler:
+  load-timeout: 600s
+models:
+  qwen4-35b-a3b:
+    model: D:/models/hf/StillDeadcode/qwen4-35b-a3b-iq8r-rtn/qwen4-35b-a3b-iq8r-df2.rad
+    tp: 2
+    max-num-seqs: 16
+    max-model-len: 140000
+    kv-cache-dtype: i8
+    checkpoint-slots: 32
+    num-speculative-tokens: auto
+    draft-window: fixed
+    checkpoint-draft-window: true
+    weight-prefetch: off
+    ngram-placement: disk

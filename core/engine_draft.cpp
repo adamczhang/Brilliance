@@ -158,6 +158,7 @@ int Engine::depth_rule_setup(const Config& c, int64_t n_slot, bool alloc) {
     depth_logged_ = 0;
     depth_last_ = 0;
     depth_block_ = false;
+    df2_lawless_ = 0;
     if (!c.draft_depth_adaptive) return RAD_OK;
     /* A serial head's chain, or a block drafter's (DFlash2's coupled walk): the block is one
      * pass, so its depth is the prefix of the block the next verify carries, chosen from all
@@ -197,6 +198,28 @@ int Engine::depth_rule_setup(const Config& c, int64_t n_slot, bool alloc) {
     /* A row with no law (a greedy request): a serial head drafts three rounds; a block drafter
      * has drafted its whole block already, and verifies it as the fixed chain does. */
     depth_cfg_.lawless = depth_block_ ? depth_cfg_.max : std::min(3, depth_cfg_.max);
+    /* RADIANCE_DF2_LAWLESS=<n>, n in 1 .. RAD_MTP_COUPLE_MAX_ROUNDS (vick2djax, upstream #898): a
+     * coupled block drafter's row with no law (every greedy row) verifies n of its drafts, not all
+     * of them (block_depth_decide, draft_depth_block_stop_capped). Unset: `lawless` above. */
+    if (c.draft_depth_lawless > 0) {
+        if (depth_block_) df2_lawless_ = std::min(c.draft_depth_lawless, depth_cfg_.max);
+        else RAD_WARN("--draft-depth-lawless is for a coupled block drafter with no tree; "
+                      "this drafter ignores it");
+    } else if (const char* e = std::getenv("RADIANCE_DF2_LAWLESS"); e && *e) {
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        if (!end || *end || v < 1 || v > (long)RAD_MTP_COUPLE_MAX_ROUNDS) {
+            RAD_ERR("RADIANCE_DF2_LAWLESS='%s': give the drafts a row with no law verifies, "
+                    "1..%d", e, (int)RAD_MTP_COUPLE_MAX_ROUNDS);
+            return RAD_E_INVAL;
+        }
+        if (depth_block_) {
+            df2_lawless_ = std::min((int)v, depth_cfg_.max);
+        } else {
+            RAD_WARN("RADIANCE_DF2_LAWLESS is for a coupled block drafter with no tree; "
+                     "this drafter ignores it");
+        }
+    }
     /* --draft-depth-load: the rule's tables (built in, or the configured lists) and the online
      * calibration that keeps them. */
     if (c.draft_depth_load) {
@@ -251,8 +274,12 @@ int Engine::depth_rule_setup(const Config& c, int64_t n_slot, bool alloc) {
                  ">= %.3f (%d always); a row with no law verifies %d",
                  depth_cfg_.max, depth_cfg_.stat == DRAFT_DEPTH_PATH ? "drawn-token" : "top",
                  depth_cfg_.stat == DRAFT_DEPTH_PATH ? "before j" : "up to j", depth_cfg_.stop,
-                 depth_cfg_.min, depth_cfg_.lawless);
-    else
+                 depth_cfg_.min, df2_lawless_ > 0 ? df2_lawless_ : depth_cfg_.lawless);
+    if (depth_block_ && df2_lawless_ > 0)
+        RAD_INFO("RADIANCE_DF2_LAWLESS=%d: a greedy row verifies %d draft(s) (at least %d); a row "
+                 "whose law ends mid-block keeps what the rule kept before it, and at least %d",
+                 df2_lawless_, df2_lawless_, depth_cfg_.min, df2_lawless_);
+    if (!depth_block_)
     RAD_INFO("draft depth adaptive: 1..%d draft(s) a step, the chain goes on while the product of "
              "the head's %s probabilities is >= %.3f (decided %d round(s) behind, %d round(s) "
              "always run); a row with no law drafts %d",
@@ -980,11 +1007,11 @@ int Engine::finish_serial_drafter(const StepOut& so) {
             const StepEntry& e = plan.e[i];
             if (so.first_row[i] < 0) continue;
             const StepSlot& S = slots_host_[e.card];   /* in range: the builder refuses others */
-            if (S.acc != so.accepted[i] || S.tok[0] != so.token[i]) {
+            if (S.acc != so.card_acc[i] || S.tok[0] != so.card_token[i]) {
                 RAD_ERR("drafter '%s': the card accepted %d draft(s) ending in token %d for "
                         "sequence %llu and the host %d ending in %d; the draft passes ran from "
                         "the card's", drafter_.name, S.acc, S.tok[0],
-                        (unsigned long long)e.seq, so.accepted[i], so.token[i]);
+                        (unsigned long long)e.seq, so.card_acc[i], so.card_token[i]);
                 return RAD_E_STATE;
             }
         }
@@ -1384,6 +1411,17 @@ int Engine::block_depth_decide() {
     if (load) {
         draft_depth_block_load(depth_cfg_, depth_row_.data(), n, steps, depth_other_rows_);
         for (int i = 0; i < n; ++i) depth_of_[(size_t)i] = std::max(1, std::min(depth_row_[(size_t)i].depth, steps));
+        /* RADIANCE_DF2_LAWLESS under the load rule: a greedy row's count only (a row whose law
+         * ended mid-block keeps the load rule's choice). */
+        if (df2_lawless_ > 0)
+            for (int i = 0; i < n; ++i)
+                if (depth_row_[(size_t)i].lawless && depth_row_[(size_t)i].seen == 0)
+                    depth_of_[(size_t)i] =
+                        draft_depth_block_stop_capped(depth_cfg_, depth_row_[(size_t)i], steps, df2_lawless_);
+    } else if (df2_lawless_ > 0) {
+        for (int i = 0; i < n; ++i)
+            depth_of_[(size_t)i] =
+                draft_depth_block_stop_capped(depth_cfg_, depth_row_[(size_t)i], steps, df2_lawless_);
     } else {
         for (int i = 0; i < n; ++i)
             depth_of_[(size_t)i] = draft_depth_block_stop(depth_cfg_, depth_row_[(size_t)i], steps);
@@ -1415,11 +1453,11 @@ int Engine::finish_block_drafter(const StepOut& so) {
             const StepEntry& e = plan.e[i];
             if (so.first_row[i] < 0) continue;
             const StepSlot& S = slots_host_[e.card];   /* in range: the builder refuses others */
-            if (S.acc != so.accepted[i] || S.tok[0] != so.token[i]) {
+            if (S.acc != so.card_acc[i] || S.tok[0] != so.card_token[i]) {
                 RAD_ERR("drafter '%s': the card accepted %d draft(s) ending in token %d for "
                         "sequence %llu and the host %d ending in %d; the query pass ran from the "
                         "card's", drafter_.name, S.acc, S.tok[0], (unsigned long long)e.seq,
-                        so.accepted[i], so.token[i]);
+                        so.card_acc[i], so.card_token[i]);
                 sched_.block_end();
                 return RAD_E_STATE;
             }

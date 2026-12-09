@@ -88,7 +88,9 @@ try {
   $wide = Join-Path $tmp 'wide.yaml'
   [IO.File]::WriteAllText($wide, "models:`n  a:`n    model: $m`n    tp: 2`n  b:`n    model: $m`n    tp: 4`n")
   $r = Serve @($wide, '-Bus', '3', '-WhatIf', '-Exe', $Exe)
-  Check ($r.Rc -ne 0 -and (Has $r.Out 'needs more than the 1 card(s) radiance will see')) "all too wide: refused:`n$($r.Out)"
+  # PowerShell wraps the error at whitespace when the fixture path is long.
+  $reason = $r.Out -replace '\s+', ' '
+  Check ($r.Rc -ne 0 -and (Has $reason 'needs more than the 1 card(s) radiance will see')) "all too wide: refused:`n$($r.Out)"
 
   # Left to radiance: a one-model profile, a file with groups:, a file with per-model cards:.
   $one = Join-Path $tmp 'one.yaml'
@@ -127,25 +129,32 @@ try {
   $dropped = @([regex]::Matches($r.Out, 'dropped (\S+):') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
   Check ($r.Rc -eq 0 -and $wider.Count -gt 0 -and ($dropped -join ',') -eq $want) "sandbox on buses 3 and 9: only the entries wider than two dropped (want '$want', got '$($dropped -join ',')'):`n$($r.Out)"
 
-  # Brilliance (2026-12-06): each Sandbox entry keeps its profile's memory keys. Every -b32 profile's
-  # card-headroom-mib is in its own entry, the default entries carry none, and radiance accepts the
-  # whole sandbox on four cards.
-  $entries = @{}; $entry = $null
-  foreach ($line in [IO.File]::ReadAllLines((Join-Path $PSScriptRoot '..\profiles\sandbox.yaml'))) {
-    if ($line -match '^  ([\w.-]+):') { $entry = $Matches[1]; $entries[$entry] = @() }
-    elseif ($entry -and $line -match '^    (\S.*)$') { $entries[$entry] += $Matches[1] }
-  }
-  foreach ($f in Get-ChildItem (Join-Path $PSScriptRoot '..\profiles') -Filter '*-b32.yaml') {
-    $name = $f.BaseName
-    if (-not $entries.ContainsKey($name)) { continue }   # a process-per-card profile has no entry
-    $want = @([IO.File]::ReadAllLines($f.FullName) | Where-Object { $_ -match '^  card-headroom-mib:' } | ForEach-Object { $_.Trim() })
-    if (-not $want.Count) { continue }   # a -b32 profile that needs no reserve (it fits as it is)
-    Check ($want.Count -eq 1 -and ($entries[$name] -contains $want[0])) "sandbox: $name keeps its profile's $want (has: $($entries[$name] -join '; '))"
-    $base = $name -replace '-b32$', ''
-    if ($entries.ContainsKey($base)) {
-      Check (-not @($entries[$base] | Where-Object { $_ -match '^card-headroom-mib:' }).Count) "sandbox: $base, the default, carries no card-headroom-mib ($($entries[$base] -join '; '))"
+  # The packaged Sandbox exposes the shipped defaults and leaves out the test machine's bus-32 variants.
+  $lines = [IO.File]::ReadAllLines((Join-Path $PSScriptRoot '..\profiles\sandbox.yaml'))
+  $entries = @($lines | ForEach-Object { if ($_ -match '^  ([\w.-]+):.*# profiles/') { $Matches[1] } })
+  Check (-not @($entries -like '*-b32*').Count) 'sandbox excludes the test machine variants'
+  Check (-not @($lines -like '*mistral-medium-35-4card-b32*').Count) 'sandbox fallback messages use the current Mistral names'
+  foreach ($suffix in '', '-eagle', '-q4ks-eagle', '-vision') {
+    $name = "mistral-medium-35-4card$suffix"
+    Check ($entries -contains $name) "sandbox includes $name"
+    $r = Serve @("mistral-medium-35-4card-b32$suffix", '-WhatIf', '-NoPrompt', '-Exe', $Exe)
+    $localMistral = Join-Path $PSScriptRoot '..\profiles\red\mistral-medium-35-4card-b32.yaml'
+    if (-not $suffix -and (Test-Path -LiteralPath $localMistral -PathType Leaf)) {
+      Check ($r.Rc -eq 0 -and (Has $r.Out '\profiles\red\mistral-medium-35-4card-b32.yaml')) "the private Mistral variant resolves without starting. $($r.Out)"
+    } else {
+      Check ($r.Rc -eq 0 -and (Has $r.Out "\profiles\$name.yaml") -and (Has $r.Out "was renamed to '$name'")) "old Mistral name resolves to $name without starting. $($r.Out)"
     }
   }
+  $r = Serve @('flashnext-4card-b32', '-WhatIf', '-NoPrompt', '-Exe', $Exe)
+  $variant = Join-Path $PSScriptRoot '..\profiles\red\flashnext-4card-b32.yaml'
+  if (Test-Path -LiteralPath $variant -PathType Leaf) {
+    Check ($r.Rc -eq 0 -and (Has $r.Out '\profiles\red\flashnext-4card-b32.yaml')) "the private variant resolves without starting. $($r.Out)"
+  } else {
+    $reason = $r.Out -replace '\s+', ' '
+    Check ($r.Rc -ne 0 -and (Has $reason "no profile 'flashnext-4card-b32'")) "the public tree refuses a missing test machine variant. $($r.Out)"
+  }
+  $r = Serve @('ernie55-4card-iq3rs-ppc-dspark', '-WhatIf', '-NoPrompt', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out '\profiles\ernie55-4card-iq3rs-ppc-dspark.yaml')) "default ERNIE profile resolves without starting. $($r.Out)"
   $r = Serve @('sandbox', '-Check', '-Exe', $Exe)
   Check ($r.Rc -eq 0) "sandbox on four cards: radiance --check accepts the entries' memory keys:`n$($r.Out)"
 } finally {

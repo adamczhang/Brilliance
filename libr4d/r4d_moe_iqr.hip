@@ -281,7 +281,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
     /* `mode`: bit 0 `a_sorted`, bits 1-2 the class shift, bit 3 the activation's scale per 256 of
      * K, bit 4 the short token-order parity grid, bits 8+ `parts` (r4d_moe.hip's). */
     const uint32_t a_sorted = mode & 1u, cshift = (mode >> 1) & 3u, ash = (mode >> 3) & 1u;
-    const uint32_t parts = mode >> 8;
+    (void)(mode >> 8);
     /* the waves' transpose tiles, then their partials (8 x 32 floats a wave, in its own tile) */
     __shared__ __attribute__((aligned(16))) uint8_t s_tr[NW * kTrBytes];
     static_assert(8u * kWave * 4u <= kTrBytes, "a wave's partials in its transpose tile");
@@ -829,6 +829,18 @@ static uint32_t map_tiles_pin() {
  * 11.9 (too few waves to fill the card), 20 rows level, 30 rows 21.1 -> 20.3, 80 rows 48.0 -> 44.1,
  * 160 rows 88.1 -> 78.4, 240 rows 134.8 -> 129.2, and 320 to 480 rows 4-6 % slower again. */
 constexpr uint32_t kTwoTileMinRows = 24, kTwoTileMaxRows = 256;
+/* Brilliance (draft-042b): the two-tile band holds for a narrow K of two or three 128-K units only,
+ * the shapes it was measured on (Flash-Next's down, 384:256). At four units (Qwen4-35B-A3B's down,
+ * 2048 x 512) one tile a wave is faster at every height in the band, cold weights, 256 experts,
+ * top 8, us a launch at one tile -> the two-tile rule's: 32 rows 35.7 -> 42.6, 64 rows 70.1 -> 78.3,
+ * 128 rows 123.8 -> 134.5 (r4d_selftest --perfmoeiqr, R4D_PERF_IQR_SHAPE=qwen4,
+ * R4D_PERF_IQR_TPW=0,1,2,4; artifacts/draft042/runs/m-20261207-0859). Every tile's arithmetic is
+ * its own, so the output is the same bytes either way. */
+constexpr uint32_t kTwoTileMaxUnits = 3;
+/* Brilliance (draft-042): the decode grid's weight tiles a narrow-K wave takes, pinnable for
+ * timing (r4d_moe_iqr_pin_tpw: 1, 2 or 4; 0 the rule above). Every tile's arithmetic is its own,
+ * so the output is the same bytes at any count; r4d_selftest's --perfmoeiqr compares them. */
+static std::atomic<int> g_moe_iqr_tpw{0};
 /* The routed rows from which a wide-K tile is one wave's instead of four waves' share: fewer waves
  * pay the run search and the partial sum through LDS, once enough runs fill the card. Flash-Next's
  * gate_up (768:512 x 2560), us a launch at four waves -> one: 10 rows 15.5 -> 16.3, 20 rows 24.8 ->
@@ -849,6 +861,7 @@ struct Launch {
     uint32_t* map;
     uint32_t T, N, n_expert, inv_k, x_ld, xs_ld, y_ld, mode, run_tiles, inv_ft;
     uint32_t gx, nkb;
+    uint32_t dispatch_rows; /* one-token routed-row count for stable verification */
     bool packed;  /* the map is the packed one, at kPackTiles token tiles a block */
     bool chain;   /* the chained form (r4d_chain.h) */
     bool dot_wide; /* deterministic: the one-token accumulation at every decode length */
@@ -883,18 +896,23 @@ int launch_form(const Launch& g, RadStream stream) {
     /* The run map's grid (prefill): a wave a weight tile down all of its K, four tiles a block,
      * kMapTiles token tiles a decode. The decode grid: a wave a tile and a block four, except that
      * a wide K (eight 128-K blocks and up) under kOneWaveMinRows routed rows is shared between
-     * four waves a tile, and a narrow one between kTwoTileMinRows and kTwoTileMaxRows rows gives a
-     * wave two tiles in turn and a block eight.
+     * four waves a tile, and a narrow one of two or three 128-K units (kTwoTileMaxUnits) between
+     * kTwoTileMinRows and kTwoTileMaxRows rows gives a wave two tiles in turn and a block eight.
      *
      * A longer decode-band step of a wide K would take KW=1, and a run of three or more rows the
      * WMMA tile. The int8 dots of a 128-K block agree; the float accumulation across blocks, and
      * the tile's reduction, do not. That step uses the one-token accumulation instead (KW=4,
      * dot_run a pair of rows at a time). The one-token launch below is unchanged. */
     const bool wide_k = g.nkb >= 8u &&
-                        ((g.mode & 16u) || g.T < kOneWaveMinRows || (g.N / 16u) % 4u);
-    const bool two = !wide_k && g.nkb < 8u && g.N % (16u * 8u) == 0u &&
-                     g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
-    const bool dot_wide = g.dot_wide && !g.map && g.nkb >= 8u && g.T >= kOneWaveMinRows;
+                        (g.dispatch_rows < kOneWaveMinRows || (g.N / 16u) % 4u);
+    const bool two = !wide_k && g.nkb <= kTwoTileMaxUnits && g.N % (16u * 8u) == 0u &&
+                     g.dispatch_rows >= kTwoTileMinRows && g.dispatch_rows <= kTwoTileMaxRows;
+    const bool dot_wide = g.dot_wide && !g.map && g.nkb >= 8u &&
+                          g.dispatch_rows >= kOneWaveMinRows;
+    /* the pinned count (timing only), where a narrow-K tile is one wave's and the grid divides */
+    const uint32_t tpw_pin = (uint32_t)g_moe_iqr_tpw.load(std::memory_order_relaxed);
+    const bool pin_ok = tpw_pin && !g.map && !wide_k && !dot_wide && g.nkb < 8u &&
+                        g.N % (16u * 4u * tpw_pin) == 0u;
     const bool rtb2 = (g.N % 32u) == 0u;
     if (g.map && g.packed) {
         /* the packed map's grid, the one form built with it (see moe_iqr_launch) */
@@ -911,6 +929,9 @@ int launch_form(const Launch& g, RadStream stream) {
     else if (dot_wide)             R4D_MOEIQR_PAIRS(4u, 1u);
     else if (wide_k && rtb2)       R4D_MOEIQR_GO(4u, 2u, false, 1u, 1u);
     else if (wide_k)               R4D_MOEIQR_GO(4u, 1u, false, 1u, 1u);
+    else if (pin_ok && tpw_pin == 4u) R4D_MOEIQR_GO(1u, 4u, false, 1u, 4u);
+    else if (pin_ok && tpw_pin == 2u) R4D_MOEIQR_GO(1u, 4u, false, 1u, 2u);
+    else if (pin_ok)               R4D_MOEIQR_GO(1u, 4u, false, 1u, 1u);
     else if (!two)                 R4D_MOEIQR_GO(1u, 4u, false, 1u, 1u);
     else                           R4D_MOEIQR_GO(1u, 4u, false, 1u, 2u);
 #undef R4D_MOEIQR_PAIRS
@@ -1013,13 +1034,14 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     if (M < (a_sorted ? T : (T + top_k - 1) / top_k)) return R4D_NO(RAD_E_SHAPE);
 
     g.nkb = (uint32_t)(K / kBlock);
-    /* The common short verification shape uses the same wide-K dot reduction as a one-token
-     * gate/up. Limit this to geometries whose one-token step takes that decode path; larger batches
-     * retain the throughput-oriented run/map kernels. Only under BRILLIANCE_EXACT_VERIFY; off, the
-     * default, mode bit 4 is never set and every batch takes upstream v2.2.0's grid. */
-    const bool parity_rows = !a_sorted && top_k < (long long)kOneWaveMinRows &&
-                             T > top_k && T <= 8 * top_k && g.nkb >= 8u &&
-                             r4d_moe_in_decode_band(top_k, n_expert) && r4d_exact_verify_on();
+    /* Verification uses the one-token dispatch and one dot per sorted slot. The legacy
+     * exact-verify switch only requests this for short, wide-K gate/up launches. */
+    const bool stable = T > top_k && r4d_opt(a, ncls == 4 ? 14 : 10) != nullptr;
+    const bool legacy_parity = !a_sorted && top_k < (long long)kOneWaveMinRows &&
+                               T > top_k && T <= 8 * top_k && g.nkb >= 8u &&
+                               r4d_moe_in_decode_band(top_k, n_expert) && r4d_exact_verify_on();
+    const bool parity_rows = stable || legacy_parity;
+    g.dispatch_rows = (uint32_t)(parity_rows ? top_k : T);
     const bool band = parity_rows || r4d_moe_in_decode_band(T, n_expert);
     /* a narrow-K projection and the run map's grid take four weight tiles a block */
     if (((!band || g.nkb < 8u) && (N / 16) % 4) || (N / parts) % 16) return R4D_NO(RAD_E_SHAPE);
@@ -1050,9 +1072,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
          * r rows is ceil(r / 16) tiles, and a run of one row is one, so the T rows over at most
          * min(T, n_expert) experts make at most (T + 15 * min(T, n_expert)) / 16 tiles. One block
          * past them zeroes the dropped slots' rows. */
-        g.gx = (uint32_t)((((uint64_t)T + (uint64_t)(kRows - 1) * (T < n_expert ? T : n_expert)) /
-                           kRows) +
-                          1u);
+        g.gx = parity_rows ? g.T : (uint32_t)((T + (kRows - 1) * std::min(T, n_expert)) / kRows + 1);
         /* The band's one launch has a chained form; the run map's two launches stay plain. */
         g.chain = r4d_geti_or(a, "chain", 0) != 0;
         g.dot_wide = r4d_geti_or(a, "dot_wide", 0) != 0;
@@ -1125,6 +1145,11 @@ extern "C" int r4d_rad_moe_gemm_iqr_mod4(const RadArgs* a, RadStream s) {
 extern "C" int64_t r4d_rad_moe_gemm_iqr_scratch(const RadArgs* a) { return moe_iqr_scratch(a); }
 /* Pins the prefill map's token tiles of moe_gemm_iqr for tests: 4 the run map, 8 the packed map,
  * anything else the rule (see g_moe_iqr_map_tiles). */
+/* Brilliance (draft-042): pins the decode grid's weight tiles a narrow-K wave takes, for timing:
+ * 1, 2 or 4; anything else the rule (see g_moe_iqr_tpw). */
+extern "C" void r4d_moe_iqr_pin_tpw(int t) {
+    g_moe_iqr_tpw.store(t == 1 || t == 2 || t == 4 ? t : 0, std::memory_order_relaxed);
+}
 extern "C" void r4d_moe_iqr_pin_map_tiles(int nt) {
     g_moe_iqr_map_tiles.store(nt == (int)kMapTiles || nt == (int)kPackTiles ? nt : 0,
                               std::memory_order_relaxed);

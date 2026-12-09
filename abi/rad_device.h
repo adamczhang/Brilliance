@@ -59,6 +59,15 @@ void  rad_dev_free(void* p, int kind);
  * hand the same allocation to both sides (spec §5.1). Null if the kind has no such view. */
 void* rad_dev_host_ptr(void* p);
 void* rad_dev_device_ptr(void* p);
+/* Brilliance (0.4.2): the named shared section `name` (a pagefile-backed section on Windows,
+ * created at `bytes` when no process holds it yet; `created` says which), mapped into this process
+ * and pinned for every card as a RAD_MEM_HOST_MAPPED allocation is, so copies to and from it are
+ * the cards' own DMA. Another process mapping the same name sees the same bytes. For the 2xTP2
+ * pipeline prototype's row hand-off between two processes (arch/common/rad_pipe_relay.h). Freed
+ * with rad_dev_free(p, RAD_MEM_HOST_MAPPED): unpinned and unmapped. Null, with the reason in
+ * rad_dev_last_error(), on a backend without it (the host backend, AQL) or a failure. Additive
+ * export: RAD_ABI_VERSION does not move. */
+void* rad_dev_map_shared(const char* name, int64_t bytes, int* created);
 
 int  rad_stream_create(RadStream* out, int high_priority);
 void rad_stream_destroy(RadStream s);

@@ -1,0 +1,35 @@
+# Brilliance profile: NVIDIA Nemotron 3.5 Bolt E4B A4 on one Radeon AI PRO R9700.
+# 65,536 tokens of context, four requests, bf16 KV and DFlash at its trained depth of seven.
+# The Windows screen on an R9700 backed all four sessions (262,160 KV tokens), peaked at 14.38 GiB
+# VRAM and pinned 8.07 GiB of host memory. It measured 183.0 tok/s at one stream and 476.1 tok/s
+# total at four on 128-token story requests. I8G is the recommended quant for fidelity and
+# higher total throughput. Both passed fixed greedy repeats, a tool round trip, pictures,
+# video and an audio input.
+# Thinking is off by default. A request can turn it on with "chat_template_kwargs":
+# {"enable_thinking": true}.
+#
+#   .\serve.ps1 nemotron-bolt-e4b-a4-1card
+#
+# On systems with multiple GPUs, use -Bus to select one card.
+#
+# keptn/nemotron-3.5-bolt-e4b-a4, nemotron-3.5-bolt-e4b-a4.rad, 11.52 GiB.
+# SHA-256 c7580afdfdba64632127570c9d67fe851e94059ee6202b20c791f132350d8087. OpenMDW License Agreement 1.1.
+# brilliance-fetch: keptn/nemotron-3.5-bolt-e4b-a4 11795243a27a9ce62d9daaef64ef631fac3a8d33 nemotron-3.5-bolt-e4b-a4.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+models:
+  nemotron-3.5-bolt-e4b-a4:
+    model: D:/models/hf/keptn/nemotron-3.5-bolt-e4b-a4/nemotron-3.5-bolt-e4b-a4.rad
+    tp: 1
+    max-model-len: 65536
+    max-num-seqs: 4
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 7
+    draft-window: fixed
+    mm-max-patches: 2520
+    vision-tower-placement: ram
+    temp: 1.0
+    top-p: 0.95
+    top-k: 64
+    chat-template-kwargs: {"enable_thinking": false}

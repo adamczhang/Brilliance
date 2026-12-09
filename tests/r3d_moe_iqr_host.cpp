@@ -50,7 +50,10 @@ int main() {
         }
         IQR_CHECK(r3dh_moe_iqr_shape(geometry.data(), geometry.size(), 5, &desc) == RAD_OK
             && desc.flags == RAD_OPD_F_IDX_PREFIX && desc.idx_max == 21);
-        IQR_CHECK(r3dh_moe_iqr_shape(geometry.data(), geometry.size(), 9, &desc) == RAD_OK && desc.flags == RAD_OPD_F_ABSENT);
+        for (int port : {9, 10}) {
+            IQR_CHECK(r3dh_moe_iqr_shape(geometry.data(), geometry.size(), port, &desc) == RAD_OK);
+            IQR_CHECK(desc.flags == RAD_OPD_F_ABSENT);
+        }
         roundtrip(geometry, 0);
         roundtrip(geometry, 1);
     }

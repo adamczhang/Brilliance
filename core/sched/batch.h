@@ -18,6 +18,8 @@ namespace rad {
 
 /* One sequence's participation in one step. The scheduler fills these; the builder turns them
  * into device arrays. */
+struct CvecCastState;
+
 struct StepEntry {
     const Request* req = nullptr;
     uint64_t seq = 0;             /* the KV manager's key (the request id) */
@@ -103,12 +105,24 @@ struct StepPlan {
     int32_t layer_lo = 0, layer_hi = 0;
     int32_t slice_j = 0, slice_m = 0;
     bool    slice_last = false;
+    /* The batch split (Scheduler::set_split, scheduler.h): the group of sequences whose rows the
+     * step carries, 0 or 1; -1 when the step carries whatever is running (the split off, and
+     * every drafter pass). */
+    int32_t group = -1;
+    /* --prefill-interleave, as the step was planned (Scheduler::step_impl): whether its rows were
+     * held to decode (and how many prefill rows sat it out), and whether sequences decoded in its
+     * group. A step planned behind an open one arms or spends the hold when it opens
+     * (promote_next), and the mirror of a pipeline's last stage takes the hold from the plan. */
+    bool     hold = false;
+    bool     decoding = false;
+    int32_t  held_n = 0;
 
     void reset() {
         e.clear();
         n_tok = 0; phase = RAD_PHASE_DECODE; draft_pass = 0; tok_shift = 0; n_spec = 0;
         spec_is_tree = false; max_q_len = 0; max_ctx_len = 0; n_seq_decode = 0; n_tok_decode = 0;
         layer_lo = 0; layer_hi = 0; slice_j = 0; slice_m = 0; slice_last = false;
+        group = -1; hold = false; decoding = false; held_n = 0;
     }
 };
 
@@ -164,6 +178,8 @@ public:
     /* Whether a checkpoint inside a lone prefill's chunk is handed to the plugin as
      * RadBatch::ckpt_cut (Scheduler::set_ckpt_inside). Off: ckpt_cut is always 0. */
     void set_ckpt_cut(bool on) { ckpt_cut_on_ = on; }
+    /* Attach per-engine CAST routing state (null for non-CAST deployments). */
+    void set_cvec_cast(CvecCastState* st) { cvec_cast_ = st; }
 
     /* The last build's slab and offsets on one rank, for the advance. The caller supplies mode,
      * round, slot state and inputs (advance.h). */
@@ -295,6 +311,8 @@ private:
         int32_t   *h_pwcu = nullptr, *d_pwcu = nullptr;
         /* [n_kv_groups][max_seqs]: every conv group's state slot per sequence (see init()). */
         int32_t*   h_convslot = nullptr;
+        /* [max_seqs] AdvCvecInit for host-staged rows when CAST is active. */
+        int32_t   *h_cvec_init = nullptr, *d_cvec_init = nullptr;
 
         std::vector<Group>           groups;
     };
@@ -436,6 +454,8 @@ private:
     int32_t                bidi_grp_ = -1;
     /* Program::plugin_words: the words a sequence may carry, 0 for none. */
     int64_t                pw_cap_ = 0;
+    rad_buf                proj_on_handle_ = RAD_NULL_HANDLE;
+    CvecCastState*         cvec_cast_ = nullptr;
     int64_t                n_embd_ = 0;
     std::vector<void*>     mm_dev_;
     uint16_t*              mm_host_ = nullptr;
@@ -473,7 +493,7 @@ private:
     void carve(Set& s, char* base);
     /* Reserve `need` bytes of the ring, waiting for old uploads when it is full. */
     int  reserve(int64_t need, int64_t* off);
-    int  run_derivations(const StepPlan& plan, Set& s, int64_t n_out, const int32_t*& tail);
+    int  run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out, const int32_t*& tail);
     int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o,
                       uint64_t* bad_seq = nullptr);
 };

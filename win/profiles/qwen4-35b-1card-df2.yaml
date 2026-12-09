@@ -70,8 +70,8 @@
 #   .\serve.ps1 qwen4-35b-1card-df2 -Bus 3
 #
 # Variants: qwen4-35b-1card-df2-fixed (DFlash2 at a fixed depth 7) and qwen4-35b-1card-mtp (the same
-# base weights with the MTP head instead of DFlash2); -Draft off serves this file with the drafter off. They differ only in the drafter; draft-hybrid is set in this
-# file only (the variants run without prompt copies).
+# base weights with the MTP head instead of DFlash2); -Draft off serves this file with the drafter off. They differ only in the drafter; all three
+# set draft-hybrid (the variants since 0.4.2).
 #
 # The model file: davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2 on Hugging Face (revision 7cec5d62),
 # qwen4-35b-a3b-iq4r-v4-df2.rad, 39.85 GiB (42,790,420,480 bytes), SHA-256

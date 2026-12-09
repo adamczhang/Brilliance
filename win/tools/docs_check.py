@@ -12,7 +12,7 @@ repository's README.md. For each one this checks:
   - every backticked package path (bin/, profiles/, tools/, libexec/, share/, the root files)
     names something the package carries, and every backticked source path (win/..., docs/...)
     exists;
-  - every profile a `serve.ps1 <profile>` or `profiles/<name>.yaml` names exists in win/profiles;
+  - every profile a launcher example or `profiles/<name>.yaml` names exists in win/profiles;
   - every BRILLIANCE_* variable it names is read somewhere in the code;
   - no internal material: PLAN.md, spec.md, artifacts/, win/investigations/, the ledger,
     UPSTREAM-UPDATE.md, the build machine's name, run or stage keys;
@@ -40,12 +40,17 @@ BS = chr(92)
 # (path in the repository, path in the package or None for the repository only, links checked)
 RELEASE_DOCS = [
     ("README.md", None),
-    ("REFERENCE.md", "REFERENCE.md"),
-    ("win/PREVIEW.md", "PREVIEW.md"),
-    ("win/MEMORY.md", "MEMORY.md"),
-    ("win/SUPPORT.md", "SUPPORT.md"),
-    ("win/SERVICE.md", "SERVICE.md"),
-    ("win/TERMS-OF-USE.md", "TERMS-OF-USE.md"),
+    ("win/app/README.txt", "README.txt"),
+    ("REFERENCE.md", "docs/REFERENCE.md"),
+    ("win/PREVIEW.md", "docs/PREVIEW.md"),
+    ("win/MEMORY.md", "docs/MEMORY.md"),
+    ("win/SUPPORT.md", "docs/SUPPORT.md"),
+    ("win/SUPPORT-UPLOADS.md", "docs/SUPPORT-UPLOADS.md"),
+    ("win/SERVICE.md", "docs/SERVICE.md"),
+    ("win/DASHBOARD.md", "docs/DASHBOARD.md"),
+    ("win/AGENT-INSTRUCTIONS.md", "docs/AGENT-INSTRUCTIONS.md"),
+    ("win/SERVER.md", "docs/SERVER.md"),
+    ("win/TERMS-OF-USE.md", "docs/TERMS-OF-USE.md"),
     ("win/model-licenses/index.md", "share/doc/radiance/model-licenses/index.md"),
     ("win/tools/stacks/README.md", "tools/STACKS.md"),
     ("win/licenses/THIRD-PARTY.md", "share/doc/radiance/third_party/THIRD-PARTY.md"),
@@ -58,22 +63,26 @@ PROFILE_DIR = "win/profiles"          # shipped as profiles/; their comments are
 # bin/ and share/radiance/ come from the build and are listed by name only.
 PACKAGE_FILES = {
     "serve.ps1": "win/serve.ps1",
-    "PREVIEW.md": "win/PREVIEW.md",
-    "MEMORY.md": "win/MEMORY.md",
-    "REFERENCE.md": "REFERENCE.md",
-    "SUPPORT.md": "win/SUPPORT.md",
-    "SERVICE.md": "win/SERVICE.md",
-    "TERMS-OF-USE.md": "win/TERMS-OF-USE.md",
+    "Brilliance Desktop.exe": None,
+    "Brilliance Server.cmd": "win/app/Brilliance Server.cmd",
+    "tools/dashboard.ps1": "win/dashboard.ps1",
+    **{pkg: source for source, pkg in RELEASE_DOCS if pkg},
     "MANIFEST.json": None,
     "tools/serve-bg.ps1": "win/tools/serve-bg.ps1",
     "tools/stop-server.ps1": "win/tools/stop-server.ps1",
+    "tools/serve-pipe.ps1": "win/tools/serve-pipe.ps1",
+    "tools/pipe_proxy.py": "win/tools/pipe_proxy.py",
     "tools/reload-server.ps1": "win/tools/reload-server.ps1",
-    "tools/STACKS.md": "win/tools/stacks/README.md",
+    "tools/support-report.ps1": "win/tools/support-report.ps1",
+    "tools/goose/LICENSE.txt": None,
+    "libexec/brilliance/support-v1.json": "win/support/contract/v1/policy.json",
     "libexec/brilliance/hfget.ps1": "win/libexec/hfget.ps1",
+    "libexec/brilliance/update.ps1": "win/libexec/update.ps1",
+    "libexec/brilliance/settings.ps1": "win/libexec/settings.ps1",
+    "libexec/brilliance/recommended.json": None,
     "libexec/brilliance/resolve-stacks.py": "win/tools/stacks/resolve-stacks.py",
     "share/doc/radiance": None,
     "share/doc/radiance/LICENSE": "LICENSE",
-    "share/doc/radiance/NOTICE": "NOTICE",
     "share/doc/radiance/third_party": "win/licenses",
     "share/doc/radiance/model-licenses": "win/model-licenses",
     "share/radiance": None,
@@ -121,7 +130,7 @@ LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)\)")
 TICK_RE = re.compile(r"`([^`\n]+)`")
 VAR_RE = re.compile(r"\bBRILLIANCE_[A-Z0-9_]+\b")
 # A profile name may hold a dot (ltx-2.5-1card) but not end in one: "serve.ps1 x." ends a sentence.
-PROFILE_RE = re.compile(r"serve\.ps1\s+([a-z0-9](?:[a-z0-9-]|\.(?=[a-z0-9]))*)"
+PROFILE_RE = re.compile(r'(?:serve\.ps1|Brilliance Server\.cmd")\s+([a-z0-9](?:[a-z0-9-]|\.(?=[a-z0-9]))*)'
                         r"|profiles[/\x5c]([a-z0-9][a-z0-9.-]*)\.yaml")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 KNOWN_ISSUES_DOC = "win/SUPPORT.md"
@@ -295,7 +304,7 @@ REFERENCE_DOC = "REFERENCE.md"
 # the tools are built from), less the test and repro trees, which configure tests, not the product.
 ENV_C_TREES = ("core", "libr4d", "libhalo", "libr3d", "libquant", "libavx", "libref", "arch", "plugin",
                "win/device", "win/os", "win/compat", "win/diag", "tools")
-ENV_C_SKIP_DIRS = ("repro", "tests", "investigations", "fixtures")
+ENV_C_SKIP_DIRS = ("repro", "tests", "ktq_tests", "investigations", "fixtures")  # ktq_tests: radiance-ktq's vendored test harness (RAD_TEST_*)
 ENV_TEST_TREES = ("tests", "win/tests")
 # The Windows scripts a user, an operator or a developer runs; the CMake files the build reads;
 # the shipped Python tools.
@@ -306,10 +315,13 @@ SCRIPTS = {
     "build.ps1": "win/build.ps1",
     "serve-bg.ps1": "win/tools/serve-bg.ps1",
     "stop-server.ps1": "win/tools/stop-server.ps1",
+    "serve-pipe.ps1": "win/tools/serve-pipe.ps1",
     "reload-server.ps1": "win/tools/reload-server.ps1",
     "hfget.ps1": "win/libexec/hfget.ps1",
 }
-ENV_PS_FILES = tuple(SCRIPTS.values()) + ("win/env.ps1",)
+# serve.ps1's own libraries (-Update and the notice; user/settings.json and -Setup): their parameters
+# are serve.ps1's, but the variables they read are listed like the scripts'.
+ENV_PS_FILES = tuple(SCRIPTS.values()) + ("win/env.ps1", "win/libexec/update.ps1", "win/libexec/settings.ps1")
 ENV_CMAKE = ("CMakeLists.txt", "cmake", "win/cmake")
 ENV_PY_FILES = ("tools/rad-export", "win/tools/stacks/resolve-stacks.py")
 
@@ -810,8 +822,7 @@ def main():
     check_reference(root, rep, fix_lines=a.fix_reference_lines)
 
     # The release's step-4 loads are README's recommended quants (win/tools/recommended_quants.py; the owner,
-    # 2026-12-06): every family row must name an existing profile in profile-scope, with a -b32
-    # variant where it uses four cards, so the next release can load it.
+    # 2026-12-06): every family row must name an existing profile in the shipped profile-scope and directory.
     rq_path = os.path.join(root, "win", "tools", "recommended_quants.py")
     if os.path.isfile(rq_path):
         spec = importlib.util.spec_from_file_location("recommended_quants", rq_path)

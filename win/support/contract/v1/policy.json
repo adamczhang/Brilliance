@@ -1,0 +1,167 @@
+{
+  "endpoint": "https://brilliance.azhang.me/api/support/v1/",
+  "github_bug_form": "https://github.com/adamczhang/Brilliance/issues/new?template=bug_report.yml",
+  "max_envelope_bytes": 20971520,
+  "max_github_attachment_bytes": 25000000,
+  "artifacts": {
+    "server_log": {
+      "extensions": [
+        ".log",
+        ".txt"
+      ],
+      "max_bytes": 15728640,
+      "wire_name": "server.log"
+    },
+    "profile": {
+      "extensions": [
+        ".yaml",
+        ".yml"
+      ],
+      "max_bytes": 262144,
+      "wire_name": "profile.yaml"
+    },
+    "betterbench": {
+      "name": "results.json",
+      "schema": 2,
+      "max_bytes": 4194304,
+      "wire_name": "results.json"
+    }
+  },
+  "status_codes": {
+    "200": [
+      "already_received"
+    ],
+    "201": [
+      "received"
+    ],
+    "400": [
+      "invalid_report",
+      "invalid_challenge"
+    ],
+    "401": [
+      "invalid_ticket"
+    ],
+    "405": [
+      "method_not_allowed"
+    ],
+    "409": [
+      "ticket_conflict"
+    ],
+    "410": [
+      "receipt_removed"
+    ],
+    "413": [
+      "report_too_large"
+    ],
+    "415": [
+      "unsupported_media_type"
+    ],
+    "429": [
+      "rate_limited"
+    ],
+    "503": [
+      "intake_disabled",
+      "service_unavailable"
+    ]
+  },
+  "policy_version": "1",
+  "betterbench": {
+    "max_phase_rows": 20000,
+    "max_series_items": 100000,
+    "max_depth": 40,
+    "max_categories": 256,
+    "max_category_chars": 128,
+    "max_metadata_string_chars": 8192,
+    "numeric_min": 0,
+    "numeric_max": 1000000000000.0,
+    "max_count": 2147483647,
+    "phases": {
+      "single_stream": {
+        "booleans": [
+          "ok",
+          "chunk_token_mismatch",
+          "truncated_in_reasoning"
+        ],
+        "strings": {
+          "category": 128,
+          "prompt_id": 512,
+          "chunking": 64,
+          "finish_reason": 128,
+          "reasoning_source": 64,
+          "error": 2048
+        },
+        "counts": [
+          "prompt_tokens",
+          "completion_tokens",
+          "cached_tokens",
+          "n_chunks",
+          "reasoning_chars",
+          "answer_chars",
+          "reasoning_chunks",
+          "answer_chunks",
+          "reasoning_tokens_est",
+          "answer_tokens_est"
+        ],
+        "numbers": [
+          "ttft_ms",
+          "tokens_per_update",
+          "decode_tps",
+          "total_tps",
+          "pp_tps",
+          "ttfa_ms",
+          "wall_ms"
+        ],
+        "count_series": [],
+        "number_series": [
+          "update_gaps_ms"
+        ]
+      },
+      "prefill": {
+        "booleans": [
+          "skipped"
+        ],
+        "strings": {
+          "reason": 1024
+        },
+        "counts": [
+          "target_depth",
+          "batched_runs"
+        ],
+        "numbers": [],
+        "count_series": [
+          "prompt_tokens",
+          "cached_tokens"
+        ],
+        "number_series": [
+          "ttft_ms",
+          "pp_tps",
+          "tokens_per_update"
+        ]
+      },
+      "concurrency": {
+        "booleans": [],
+        "strings": {},
+        "counts": [
+          "level",
+          "requests",
+          "ok",
+          "batched_runs"
+        ],
+        "numbers": [
+          "wall_s",
+          "aggregate_tps"
+        ],
+        "count_series": [
+          "cached_tokens"
+        ],
+        "number_series": [
+          "ttft_ms",
+          "decode_tps",
+          "tokens_per_update"
+        ]
+      }
+    }
+  },
+  "schema_version": 1,
+  "consent_text": "I\u2019ve reviewed the files and details below and agree to send them to Brilliance support. The site owner can view them to investigate my report. Prompt text from DEBUG logs and response snippets from BetterBench errors are removed by default. Only turn on \u2018Include reviewed prompt and response excerpts\u2019 if you want to share those excerpts. Uploads expire after 30 days. To ask for earlier deletion, email the site owner privately with your receipt. GitHub issues and attachments are public. Post your receipt in the issue and keep the uploaded files private."
+}

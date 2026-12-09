@@ -10,19 +10,19 @@ only; lowers its own priority to below normal on Windows. Errors exit 1, warning
   1. licences: every DLL in bin/ has a row in THIRD-PARTY.md's "The DLLs" table; every text that
      index names is in share/doc/radiance/third_party; every text there is named by the index or
      installed by an upstream rule (CMakeLists.txt, win/cmake/RadWindows.cmake); FFmpeg's text is
-     the LGPL-2.1, and no GPL-3.0 or OpenH264 text ships; the models' licence texts in
+     the LGPL-2.1, and no excluded encoder's licence ships; the models' licence texts in
      share/doc/radiance/model-licenses are exactly win/model-licenses, byte for byte, none missing
      or extra, and each .txt is one index.md links (/terms/licenses/<id>), each link one that ships;
   2. encoders: no shipped .dll or .exe carries OpenH264's or x264's code (their API and version
      strings; the H.264 decoder's "x264 - core" SEI check is FFmpeg's own and is not matched);
-  3. documents: the Markdown files at the package root, tools/STACKS.md, NOTICE and THIRD-PARTY.md
+  3. documents: the guides in docs/, tools/STACKS.md, NOTICE and THIRD-PARTY.md
      are exactly the shipped release documents win/tools/docs_check.py covers, byte for byte their
      sources in the repository;
   4. nothing internal: no file whose path names the plan, the ledger, an investigation, artifacts,
      the port spec or the upstream-update procedure, and no text file (outside the third-party
-     texts and the recipes, which are upstream's) that cites them; a warning for build-machine
-     paths under a user profile, which a package built from a checkout under C:\\Users carries in
-     its binaries and link map;
+     texts and the recipes, which are upstream's) that cites them; no builder paths in native
+     Brilliance artifacts, including plugins and link maps. Approved upstream build accounts
+     are recorded as notes for matching vendor binaries. Other vendor user-profile paths warn;
   5. MANIFEST.json, when present: every file listed with its SHA-256, and none unlisted.
 """
 import argparse
@@ -74,6 +74,30 @@ INTERNAL_TEXT = [
 ]
 TEXT_EXT = {".md", ".ps1", ".py", ".yaml", ".yml", ".cmd", ".txt", ".json"}
 USER_PATH = re.compile(rb"[A-Za-z]:[\\/]+Users[\\/]+[^\\/\x00\"]+", re.I)
+NATIVE_EXT = {".exe", ".dll", ".pyd", ".map", ".pdb", ".lib", ".obj", ".a", ".o", ".co", ".hsaco"}
+VENDOR_BIN = HIP_DLLS | {"libomp.dll", "webview2loader.dll", "concrt140.dll", "vccorlib140.dll"}
+VENDOR_DLL = re.compile(r"(?:avcodec-\d+|avformat-\d+|avutil-\d+|swresample-\d+|swscale-\d+"
+                        r"|msvcp140\w*|vcruntime140\w*)\.dll")
+# A path has a drive or a UNC share, and ends at a string delimiter. Match its start in
+# native bytes first, so decoding also works on unaligned UTF-16 PE data. Restricting
+# the following text to path components avoids treating arbitrary instruction bytes as paths.
+PATH_STARTS = (
+    (re.compile(rb"(?<!\w)[A-Za-z]:[\\/]|(?<![^\x00\s\"'(=])(?:\\\\[\w?]|//\w)"),
+     "utf-8", 1),
+    (re.compile(rb"(?<!\w\x00)[A-Za-z]\x00:\x00[\\/]\x00|"
+                rb"(?<![^\x00\s\"'(=]\x00)(?:\\\x00\\\x00[\w?]\x00|/\x00/\x00\w\x00)"),
+     "utf-16-le", 2),
+)
+PATH_COMPONENT = r"[\w.~@$%&+,(!#={\['][\w. ~@$%&+,()!#={}\[\]'-]*"
+PATH_SEP = r"[\\/]+"
+PATH_END = r"(?=[\x00\r\n\t\"<>:;|]|$)"
+BUILDER_PATH = re.compile(
+    rf"(?:[a-z]:{PATH_SEP}(?![\\/])(?:{PATH_COMPONENT}{PATH_SEP})+{PATH_COMPONENT}|"
+    rf"[a-z]:{PATH_SEP}(?![\\/])\w[\w. -]{{2,}}|"
+    rf"(?:\\{{2}}(?:\?\\UNC\\)?\w[\w.-]*\\[\w.$-]+\\|"
+    rf"//\w[\w.-]*/[\w.$-]+/){PATH_COMPONENT}(?:{PATH_SEP}{PATH_COMPONENT})*){PATH_END}", re.I)
+# The engine uses this literal as a runtime system-directory fallback.
+RUNTIME_PATHS = {"c:/windows/system32"}
 
 
 def lower_priority():
@@ -181,7 +205,7 @@ def check_licences(pkg, root, rep):
     for n in sorted(have - named - upstream - {"THIRD-PARTY.md"}):
         rep.err("licences", "%s/%s is named by no index and installed by no rule" % (THIRD, n))
     for n in sorted(have & FORBIDDEN_TEXTS):
-        rep.err("licences", "%s ships; the package carries no GPL-3.0 or OpenH264 code" % n)
+        rep.err("licences", "%s is an excluded encoder or FFmpeg licence" % n)
     ff = os.path.join(pkg, THIRD, FFMPEG_LICENCE)
     if FFMPEG_LICENCE in available and any(d.lower().startswith("avcodec-") for d in dlls):
         with open(ff, encoding="utf-8", errors="replace") as f:
@@ -244,16 +268,47 @@ def check_docs(pkg, root, rep):
         elif sha256(p) != sha256(os.path.join(root, src)):
             rep.err("docs", "%s differs from %s" % (pk, src))
     extra = [f for f in os.listdir(pkg) if f.lower().endswith(".md") and f not in shipped]
-    tools = os.path.join(pkg, "tools")
-    if os.path.isdir(tools):
-        extra += ["tools/" + f for f in os.listdir(tools) if f.lower().endswith(".md") and "tools/" + f not in shipped]
+    for folder in ("docs", "tools"):
+        directory = os.path.join(pkg, folder)
+        if os.path.isdir(directory):
+            extra.extend(folder + "/" + f for f in os.listdir(directory)
+                         if f.lower().endswith(".md") and folder + "/" + f not in shipped)
     for f in sorted(extra):
         rep.err("docs", "%s ships but is not a release document docs_check.py covers" % f)
     rep.ok("docs", "%d release documents, as docs_check.py lists them" % len(shipped))
 
 
+def vendor_native(rel):
+    if rel.startswith(("runtime/python/", "tools/goose/")):
+        return True
+    folder, _, name = rel.rpartition("/")
+    return folder == "bin" and (name in VENDOR_BIN or VENDOR_DLL.fullmatch(name))
+
+
+def accepted_vendor_paths():
+    with open(os.path.join(HERE, "accepted-vendor-paths.json"), encoding="utf-8") as f:
+        vendors = json.load(f)
+    return {path: record for vendor in vendors.values() for path, record in vendor.items()}
+
+
+def native_builder_paths(data):
+    paths = set()
+    for prefix, encoding, width in PATH_STARTS:
+        for start in prefix.finditer(data):
+            # Windows extended-length paths are at most 32,767 UTF-16 code units.
+            offset = start.start()
+            candidate = data[offset:offset + width * 32768].decode(encoding, "replace")
+            if match := BUILDER_PATH.match(candidate):
+                path = match.group().rstrip()
+                if re.sub(PATH_SEP, "/", path).casefold() not in RUNTIME_PATHS:
+                    paths.add(path)
+    return sorted(paths)
+
+
 def check_internal(pkg, rep):
     users = {}
+    accepted = {}
+    vendor_paths = accepted_vendor_paths()
     for rel, full in walk(pkg):
         if INTERNAL_PATH.search(rel):
             rep.err("internal", "%s ships" % rel)
@@ -265,11 +320,32 @@ def check_internal(pkg, rep):
                     for rx, what in INTERNAL_TEXT:
                         if rx.search(line):
                             rep.err("internal", "%s:%d cites %s" % (rel, n, what))
-        if ext in (".dll", ".exe", ".map", ".json"):
-            for m in set(USER_PATH.findall(open(full, "rb").read())):
-                users.setdefault(m.decode("latin-1"), []).append(rel)
+        if ext not in NATIVE_EXT and ext != ".json":
+            continue
+        with open(full, "rb") as f:
+            data = f.read()
+        if ext in NATIVE_EXT and not vendor_native(rel.lower()):
+            paths = native_builder_paths(data)
+            if paths:
+                rep.err("native paths", "%s contains %d absolute builder path(s), including %.200r"
+                        % (rel, len(paths), paths[0]))
+        else:
+            paths = set(USER_PATH.findall(data))
+            if not paths:
+                continue
+            record = vendor_paths.get(rel)
+            accounts = (record["accounts"] if record and hashlib.sha256(data).hexdigest() == record["sha256"]
+                        else ())
+            for match in paths:
+                path = match.decode("latin-1")
+                parent, _, account = path.replace("\\", "/").casefold().rpartition("/")
+                findings = accepted if parent == "c:/users" and account in accounts else users
+                findings.setdefault(path, []).append(rel)
+    for path, files in sorted(accepted.items()):
+        rep.ok("accepted vendor path", "%s appears in %d hash-pinned files (%s)"
+               % (path, len(files), ", ".join(sorted(files))))
     for u, files in sorted(users.items()):
-        rep.warn("internal", "%s appears in %d files (%s); build from a checkout outside the user profile"
+        rep.warn("internal", "%s appears in %d files (%s)"
                  % (u, len(files), ", ".join(sorted(files)[:3]) + (", ..." if len(files) > 3 else "")))
     rep.ok("internal", "paths and text files scanned")
 
@@ -282,12 +358,21 @@ def check_manifest(pkg, rep):
     if raw.startswith(b"\xef\xbb\xbf"):
         rep.warn("manifest", "MANIFEST.json starts with a byte-order mark")
     m = json.loads(raw.decode("utf-8-sig"))
+    short_commit = str(m.get("source_commit", ""))[:7]
+    prefix = "Brilliance-%s-%s%s-win64" % (
+        m.get("brilliance"), short_commit, "-dirty" if m.get("source_dirty") else "")
+    if m.get("package") not in (prefix, prefix + "-cpu"):
+        rep.err("manifest", "package name does not match the version, commit and Windows target")
+    if os.path.isabs(m.get("build_tree", "")):
+        rep.err("manifest", "build_tree exposes an absolute build-machine path")
     files = m.get("files", {})
     seen = set()
     for rel, full in walk(pkg):
         if rel == "MANIFEST.json":
             continue
         seen.add(rel)
+        if len(rel.encode("utf-16-le")) // 2 > 112:
+            rep.err("manifest", "%s exceeds the portable folder's MAX_PATH budget" % rel)
         if rel not in files:
             rep.err("manifest", "%s is not listed" % rel)
         elif files[rel] != sha256(full):

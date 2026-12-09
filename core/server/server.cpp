@@ -40,6 +40,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
     lim_.max_n = opt_.max_n;
     lim_.max_stops = opt_.max_stops;
     lim_.max_stop_bytes = opt_.max_stop_bytes;
+    lim_.strict_api = opt_.strict_api;
     lim_.control_vector_names = (bool)deps_.control_vector.acquire;
     lim_.allow_image = opt_.allow_image;
     lim_.allow_video = opt_.allow_video;
@@ -51,6 +52,8 @@ Server::Server(const Deps& d, const ServerOptions& o)
     lim_.supports_logprobs = opt_.supports_logprobs;
     lim_.default_reasoning_effort = opt_.default_reasoning_effort;
     lim_.default_thinking_budget = opt_.default_thinking_budget;
+    lim_.reasoning_effort_budgets = opt_.reasoning_effort_budgets;
+    lim_.defer_think_grammar = opt_.defer_think_grammar;
     lim_.default_sampling = opt_.default_sampling;
     lim_.default_dry_breakers_set = opt_.default_dry_breakers_set;
     lim_.default_template_kwargs = opt_.default_template_kwargs;
@@ -378,6 +381,7 @@ std::string Server::check_reasoning_effort_map() const {
     l.default_template_kwargs.clear();
     l.default_reasoning_effort.clear();
     l.reasoning_effort_map.clear();
+    l.reasoning_effort_budgets.clear();
     l.probe = true;
     for (const auto& [from, to] : lim_.reasoning_effort_map) {
         const std::string body = R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":1,)"
@@ -391,13 +395,34 @@ std::string Server::check_reasoning_effort_map() const {
 }
 
 std::string Server::check_thinking_budget() const {
-    if (!deps_.chat || lim_.default_thinking_budget < 0) return std::string();
-    const std::string body = R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":1,)"
-                             R"("thinking_token_budget":)" +
-                             std::to_string(lim_.default_thinking_budget) + "}";
-    OaiRequest r;
-    ApiError e;
-    return parse_chat_request(body, odeps_, lim_, &r, &e) < 0 ? e.message : std::string();
+    if (!deps_.chat) return std::string();
+    auto check = [&](const std::string& body, const OaiLimits& l) {
+        OaiRequest r;
+        ApiError e;
+        return parse_chat_request(body, odeps_, l, &r, &e) < 0 ? e.message : std::string();
+    };
+    if (lim_.default_thinking_budget >= 0) {
+        const std::string body =
+            R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":1,)"
+            R"("thinking_token_budget":)" + std::to_string(lim_.default_thinking_budget) + "}";
+        if (std::string why = check(body, lim_); !why.empty()) return why;
+    }
+    OaiLimits l = lim_;
+    l.default_reasoning_effort.clear();
+    l.reasoning_effort_map.clear();
+    l.reasoning_effort_budgets.clear();
+    for (const auto& [effort, range] : lim_.reasoning_effort_budgets) {
+        /* Enough for a possible frame, opener, closer and answer around the body. */
+        const int64_t output = (int64_t)range.min_tokens + 4;
+        const std::string body =
+            R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":)" +
+            std::to_string(output) + R"(,"reasoning_effort":)" + json(effort).dump() +
+            R"(,"reasoning":{"min_tokens":)" + std::to_string(range.min_tokens) +
+            R"(,"max_tokens":)" + std::to_string(range.max_tokens) + "}}";
+        if (std::string why = check(body, l); !why.empty())
+            return "effort '" + effort + "': " + why;
+    }
+    return std::string();
 }
 
 void Server::stop() {
@@ -987,9 +1012,18 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
         const bool finished = g.sink->done();
 
         size_t n;
-        while ((n = g.sink->read(buf, 128, r.want_logprobs ? alts.data() : nullptr)) > 0) {
+        bool stopped_by_token_id = false;
+        while (!stopped_by_token_id &&
+               (n = g.sink->read(buf, 128, r.want_logprobs ? alts.data() : nullptr)) > 0) {
             progress = true;
             for (size_t i = 0; i < n; ++i) {
+                if (!r.sp.stop_token_ids.empty() && g.n_tokens_seen >= (int64_t)r.sp.min_tokens &&
+                    std::find(r.sp.stop_token_ids.begin(), r.sp.stop_token_ids.end(),
+                              buf[i].token) != r.sp.stop_token_ids.end()) {
+                    stopped_by_token_id = true;
+                    break;
+                }
+                ++g.n_tokens_seen;
                 g.think.push(r.sp.reasoning, buf[i].token);
                 if (r.shape == ApiShape::LlamaNative || r.return_tokens)
                     g.tokens.push_back(buf[i].token);
@@ -1033,47 +1067,61 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
          *
          * Stop strings deferred past the reasoning block match only after its closer, which is
          * searched incrementally from (closer length - 1) bytes behind the previous end. */
-        size_t floor = 0;
-        if (!r.stops_after.empty()) {
-            if (g.stops_floor == std::string::npos) {
-                const size_t n = r.stops_after.size();
-                const size_t from = g.closer_scanned >= n ? g.closer_scanned - n + 1 : 0;
-                const size_t m = g.text.find(r.stops_after, from);
-                g.closer_scanned = g.text.size();
-                if (m != std::string::npos) g.stops_floor = m + n;
+        auto scan_stops = [&]() -> bool {
+            size_t floor = 0;
+            if (!r.stops_after.empty()) {
+                if (g.stops_floor == std::string::npos) {
+                    const size_t cn = r.stops_after.size();
+                    const size_t from = g.closer_scanned >= cn ? g.closer_scanned - cn + 1 : 0;
+                    const size_t m = g.text.find(r.stops_after, from);
+                    g.closer_scanned = g.text.size();
+                    if (m != std::string::npos) g.stops_floor = m + cn;
+                }
+                floor = g.stops_floor;
             }
-            floor = g.stops_floor;
-        }
-        if (maxstop && floor != std::string::npos && g.stop_cut == std::string::npos &&
-            !g.text.empty()) {
-            size_t start = g.scanned >= maxstop ? g.scanned - maxstop + 1 : 0;
-            if (start < floor) start = floor;
-            for (const auto& s : r.stop) {
-                if (s.empty()) continue;
-                size_t at = g.text.find(s, start);
-                if (at != std::string::npos && (g.stop_cut == std::string::npos || at < g.stop_cut)) {
-                    g.stop_cut = at;
-                    g.stop_word = s;
+            if (maxstop && floor != std::string::npos && g.stop_cut == std::string::npos &&
+                !g.text.empty()) {
+                size_t start = g.scanned >= maxstop ? g.scanned - maxstop + 1 : 0;
+                if (start < floor) start = floor;
+                for (const auto& s : r.stop) {
+                    if (s.empty()) continue;
+                    size_t at = g.text.find(s, start);
+                    if (at != std::string::npos && (g.stop_cut == std::string::npos || at < g.stop_cut)) {
+                        g.stop_cut = at;
+                        g.stop_word = s;
+                    }
+                }
+                g.scanned = g.text.size();
+                if (g.stop_cut != std::string::npos) {
+                    g.text.resize(g.stop_cut);
+                    g.finish = Finish::StopString;
+                    g.closed = true;
+                    progress = true;
+                    /* No further token reaches the client, so free its blocks now (spec §14). */
+                    g.sink->request_cancel();
+                    deps_.sched->cancel(g.id);
+                    return true;
                 }
             }
-            g.scanned = g.text.size();
-            if (g.stop_cut != std::string::npos) {
-                g.text.resize(g.stop_cut);
-                g.finish = Finish::StopString;
-                g.closed = true;
+            return false;
+        };
+        if (scan_stops()) continue;
+
+        if (finished || stopped_by_token_id) {
+            std::string tail = g.detok->flush();
+            if (!tail.empty()) {
+                g.text += tail;
                 progress = true;
-                /* No further token reaches the client, so free its blocks now (spec §14). */
+                if (scan_stops()) continue;
+            }
+            if (stopped_by_token_id) {
+                g.finish = Finish::Stop;
                 g.sink->request_cancel();
                 deps_.sched->cancel(g.id);
-                continue;
+            } else {
+                g.finish = g.sink->finish_reason();
+                if (g.sink->overflowed()) metrics_.observe_overflow();
             }
-        }
-
-        if (finished) {
-            std::string tail = g.detok->flush();
-            if (!tail.empty()) { g.text += tail; progress = true; }
-            g.finish = g.sink->finish_reason();
-            if (g.sink->overflowed()) metrics_.observe_overflow();
             g.closed = true;
             progress = true;
         }
@@ -1313,12 +1361,18 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r) 
     release(r.n_choices());
 
     const TimingsOut timings = timings_of(gens, r.t_received_ns);
+    auto with_ignored = [&](HttpResponse resp) {
+        if (!r.ignored_fields.empty())
+            resp.set_header("X-Radiance-Ignored-Fields",
+                            format_ignored_fields_header(r.ignored_fields));
+        return resp;
+    };
     if (r.shape == ApiShape::LlamaNative) {
         /* llama-server answers one result, and an array of them for several prompts. */
         json res = json::array();
         for (const auto& g : gens) res.push_back(native_result(r, g, g.text));
         metrics_.observe_http(200);
-        return HttpResponse::json_body(200, json_dump(res.size() == 1 ? res[0] : res));
+        return with_ignored(HttpResponse::json_body(200, json_dump(res.size() == 1 ? res[0] : res)));
     }
     std::string body = r.shape == ApiShape::Anthropic
                            ? anthropic_message_body(r, choices.front(), usage)
@@ -1328,7 +1382,7 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r) 
                            ? chat_completion_body(r, choices, usage, timings)
                            : text_completion_body(r, choices, usage, timings);
     metrics_.observe_http(200);
-    return HttpResponse::json_body(200, std::move(body));
+    return with_ignored(HttpResponse::json_body(200, std::move(body)));
 }
 
 /* ------------------------------------------------------------------ llama-server's native shape */
@@ -1506,6 +1560,8 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
     res.content_type = "text/event-stream; charset=utf-8";
     res.set_header("Cache-Control", "no-cache");
     res.set_header("Connection", "keep-alive");
+    if (!r.ignored_fields.empty())
+        res.set_header("X-Radiance-Ignored-Fields", format_ignored_fields_header(r.ignored_fields));
     /* nginx buffers proxied responses by default; this header is its documented opt-out. */
     res.set_header("X-Accel-Buffering", "no");
 
@@ -1760,6 +1816,8 @@ std::optional<HttpResponse> Server::refuse_text(const std::string& peer, ApiShap
                                      "no text"
         : opt_.shape_model         ? "this is a 3-D shape model: it serves /generate and generates "
                                      "no text"
+        : opt_.filter_model        ? "this is an image upscaler: it serves /v1/images/edits and "
+                                     "generates no text"
                                    : nullptr;
     if (!why) return std::nullopt;
     return error_response(err_not_implemented(why), peer, shape);
@@ -1788,7 +1846,10 @@ HttpResponse Server::handle_apply_template(const HttpRequest& req) {
     json o;
     o["prompt"] = r.prompts.empty() ? std::string() : r.prompts[0].text;
     metrics_.observe_http(200);
-    return HttpResponse::json_body(200, json_dump(o));
+    HttpResponse resp = HttpResponse::json_body(200, json_dump(o));
+    if (!r.ignored_fields.empty())
+        resp.set_header("X-Radiance-Ignored-Fields", format_ignored_fields_header(r.ignored_fields));
+    return resp;
 }
 
 /* The token count of the prompt a request would run, parsed as a chat request and not queued.
@@ -1810,7 +1871,10 @@ HttpResponse Server::count_tokens(const HttpRequest& req, ToChat to_chat, ApiSha
     if (object) o["object"] = object;
     o["input_tokens"] = r.prompts.empty() ? 0 : (int64_t)r.prompts[0].tokens.size();
     metrics_.observe_http(200);
-    return HttpResponse::json_body(200, json_dump(o));
+    HttpResponse resp = HttpResponse::json_body(200, json_dump(o));
+    if (!r.ignored_fields.empty())
+        resp.set_header("X-Radiance-Ignored-Fields", format_ignored_fields_header(r.ignored_fields));
+    return resp;
 }
 
 /* Anthropic's Messages API: translated into the equivalent chat request and parsed by the chat
@@ -2045,10 +2109,12 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
     if (classify && !is_classifier(deps_.embed))
         return error_response(err_not_implemented(
             "/classify requires a sequence classification model"), req.peer);
-    /* Laya runs on the embedding path, but its pooled row is option logits, not a vector. */
-    if (opt_.decision_type == "laya")
+    /* Laya and the readout models run on the embedding path, but their pooled rows are option
+     * logits, not vectors. */
+    if (opt_.decision_type == "laya" || opt_.decision_type == "readout")
         return error_response(err_not_implemented("/v1/embeddings requires an embedding model; "
-                                                  "this one is Laya, which answers /v1/systemone"),
+                                                  "this one is a decision model, which answers "
+                                                  "/v1/systemone"),
                               req.peer);
     if (rerank && (!is_reranker(deps_.embed) || deps_.embed->dim() != 1))
         return error_response(err_not_implemented("/rerank requires a reranking model"), req.peer);
@@ -2060,6 +2126,8 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
             : opt_.audio_model ? "/v1/embeddings requires an embedding model; this one makes audio"
             : opt_.video_model ? "/v1/embeddings requires an embedding model; this one makes video"
             : opt_.shape_model ? "/v1/embeddings requires an embedding model; this one makes shapes"
+            : opt_.filter_model ? "/v1/embeddings requires an embedding model; this one upscales "
+                                  "pictures"
                                : "/v1/embeddings requires an embedding model; this one generates "
                                  "text"), req.peer);
 
@@ -2189,9 +2257,12 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
     retire(gens);
     release(n_in);
     metrics_.observe_http(200);
-    return HttpResponse::json_body(200, rerank     ? rerank_body(r, vecs, u)
-                                        : classify ? classify_body(r, deps_.embed, vecs, u)
-                                                   : embeddings_body(r, vecs, u));
+    HttpResponse resp = HttpResponse::json_body(200, rerank     ? rerank_body(r, vecs, u)
+                                                    : classify ? classify_body(r, deps_.embed, vecs, u)
+                                                               : embeddings_body(r, vecs, u));
+    if (!r.ignored_fields.empty())
+        resp.set_header("X-Radiance-Ignored-Fields", format_ignored_fields_header(r.ignored_fields));
+    return resp;
 }
 
 /* /v1/systemone (systemone.h): one engine request per question, each reading its answer
@@ -2207,13 +2278,15 @@ HttpResponse Server::handle_systemone(const HttpRequest& req) {
         return error_response(err_not_implemented("the server has no engine attached"), req.peer);
     if (opt_.decision_type == "clef") return handle_clef(req);
     if (opt_.decision_type == "laya") return handle_laya(req);
+    if (opt_.decision_type == "readout") return handle_readout(req);
     if (opt_.decision_type == "mica") return handle_mica(req);
     if (opt_.decision_type != "d1")
         return error_response(err_not_implemented(
             "/v1/systemone serves a decision model; this container does not declare one "
             "(convert d1 with --set decision.type=d1, clef with --set decision.type=clef; "
             "rad-convert sets laya for a Laya checkpoint directory, mica with --set "
-            "decision.type=mica)"),
+            "decision.type=mica, the readout models with --arch readout --set "
+            "decision.type=readout)"),
             req.peer);
 
     DecisionRequest r;
@@ -2544,6 +2617,70 @@ HttpResponse Server::handle_laya(const HttpRequest& req) {
     return HttpResponse::json_body(200, json_dump(json{ { "model", opt_.model_id },
                                                         { "answers", std::move(answers) },
                                                         { "usage", laya_usage(r) } }));
+}
+
+/* The readout models (readout.h): one engine request a question, each its own prompt with the
+ * state in it, submitted together. The readout plugins (arch/readout_bf16, readout_w8a8) declare a
+ * pooled output, so each request runs whole on the embedding path and comes back as its pooled
+ * row, the 255 readout values of its last token. */
+HttpResponse Server::handle_readout(const HttpRequest& req) {
+    if (!opt_.readout.ok() || !deps_.embed || deps_.embed->dim() < 255)
+        return error_response(err_internal("this container declares the readout but carries no "
+                                           "complete decision.readout.* settings or no readout "
+                                           "plugin; convert it again with rad-convert --arch "
+                                           "readout --set decision.type=readout"), req.peer);
+    ReadoutRequest r;
+    ApiError err;
+    if (parse_readout_request(req.body, odeps_, lim_, opt_.model_id, opt_.readout,
+                              deps_.embed->max_input(), &r, &err) < 0)
+        return error_response(err, req.peer);
+    const int n = (int)r.questions.size();
+    if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
+    RAD_INFO("systemone (readout) admitted%s questions=%d prompt=%lld tok",
+             from_peer(req.peer).c_str(), n, (long long)r.input_tokens);
+    /* Which prompt each question read, comparable with the release's own tokenisation: FNV-1a
+     * over the ids' little-endian int32 bytes. */
+    if (log_level() >= Log::Debug)
+        for (const ReadoutQuestion& q : r.questions) {
+            uint64_t h = 1469598103934665603ull;
+            for (int32_t id : q.tokens)
+                for (int k = 0; k < 4; ++k) {
+                    h ^= (uint64_t)(((uint32_t)id >> (8 * k)) & 0xff);
+                    h *= 1099511628211ull;
+                }
+            RAD_DEBUG("systemone (readout) question %s: %zu prompt tokens, ids fnv1a %016llx",
+                      q.name.c_str(), q.tokens.size(), (unsigned long long)h);
+        }
+
+    std::vector<Request> rqs((size_t)n);
+    std::vector<std::string> names((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        rqs[(size_t)i].prompt = r.questions[(size_t)i].tokens;
+        rqs[(size_t)i].media = r.questions[(size_t)i].media;
+        rqs[(size_t)i].embed = true;
+        names[(size_t)i] = r.questions[(size_t)i].name;
+    }
+    std::vector<std::vector<float>> embs((size_t)n);
+    if (auto no = run_scoring_requests(req, rqs, names, /*two_stage=*/false,
+                                       [&](const std::vector<Generation>& gens) {
+                                           for (int i = 0; i < n; ++i)
+                                               embs[(size_t)i] = gens[(size_t)i].sink->embedding();
+                                       }))
+        return std::move(*no);
+
+    json answers = json::object();
+    for (int i = 0; i < n; ++i) {
+        const ReadoutQuestion& q = r.questions[(size_t)i];
+        json a;
+        if (readout_answer(q, embs[(size_t)i], opt_.readout, &a, &err) < 0)
+            return error_response(err, req.peer);
+        answers[q.name] = std::move(a);
+    }
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(json{
+        { "model", opt_.model_id },
+        { "answers", std::move(answers) },
+        { "usage", { { "input_tokens", r.input_tokens }, { "output_tokens", 0 } } } }));
 }
 
 HttpResponse Server::handle_models(const HttpRequest& req) {

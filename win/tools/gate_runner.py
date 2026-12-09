@@ -244,12 +244,13 @@ SMOKE_LAYOUT = re.compile(r"\blayout (\S+): (\S+) on bus\(es\) ([0-9][0-9,]*)")
 
 
 def readme_smokes(repo):
-    """win/tools/recommended_quants.py's list for `repo` (loaded by path: the runner runs with -I)."""
+    """Derive the profile names from the candidate source's README and profile layout."""
     spec = importlib.util.spec_from_file_location(
         "recommended_quants", os.path.join(os.path.dirname(os.path.abspath(__file__)), "recommended_quants.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod.readme_smokes(repo)
+    private_variants = os.path.isdir(os.path.join(repo, "win", "profiles", "red"))
+    return mod.readme_smokes(repo, red=private_variants)
 
 
 def smoke_coverage(smokes, paths, texts):

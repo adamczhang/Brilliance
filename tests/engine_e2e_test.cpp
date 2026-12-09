@@ -5424,7 +5424,8 @@ TEST(undersized_guidance_is_rejected_without_blocking_the_image_server) {
  * the int8 rule llama_i8head.rad was converted with must give exactly that container's numbers: the same quantiser
  * over the same values writes the same planes, and the loader reads them from the sidecar into the same stored form.
  * Refused: a rule over a quantised entry (rad-sidecar), a sidecar written from another container, an entry the
- * container does not hold, one of another shape. */
+ * container does not hold, one of another shape. A sidecar stating sidecar.added_entries (rad-sidecar --add)
+ * serves an entry the container lacks as an addition, and replacing nothing is bound to no container size. */
 TEST(a_weight_sidecar_serves_its_entries_in_place_of_the_containers) {
     World& w = world();
     REQUIRE(w.ok);
@@ -5473,11 +5474,13 @@ TEST(a_weight_sidecar_serves_its_entries_in_place_of_the_containers) {
     REQUIRE_EQ(f.open(w.llama_rad.c_str()), 0);
     const RadFileEntry* head = f.find("output.weight");
     REQUIRE(head != nullptr);
-    auto handmade = [&](const std::string& path, const std::string& name, int64_t rows, int64_t of_bytes = -1) {
+    auto handmade = [&](const std::string& path, const std::string& name, int64_t rows, int64_t of_bytes = -1,
+                        int64_t adds = 0) {
         rad::RadWriter wr;
         if (wr.begin(path.c_str()) != 0) return false;
         wr.set_arch(f.str(f.header().arch_id));
         wr.meta_i("sidecar.container_bytes", of_bytes >= 0 ? of_bytes : f.size());
+        if (adds) wr.meta_i("sidecar.added_entries", adds);
         rad::RadWriter::Weight ww;
         ww.name = name;
         ww.enc = rad_enc_plain(RAD_BF16);
@@ -5504,6 +5507,11 @@ TEST(a_weight_sidecar_serves_its_entries_in_place_of_the_containers) {
     Ran s4 = radiance(w.llama_rad, with_side(d / "reshape.rad"));
     CHECK(s4.status != 0);
     CHECK(has(s4.log, "it does not reshape it"));
+    REQUIRE(handmade(d / "added.rad", "no.such.weight", head->shape[0], f.size() + 4096, 1));
+    a[1] = d / "s5";
+    Ran s5 = radiance(w.llama_rad, with_side(d / "added.rad"));
+    REQUIRE_RAN(s5);
+    CHECK(has(s5.log, "1 entries the container lacks"));
 
     /* Brilliance: an extension sidecar (sidecar.kind extension, rad-sidecar --mmproj) adds entries and metadata
      * instead. Refused: one naming an entry the container holds, one whose metadata changes a value the container
@@ -5526,10 +5534,10 @@ TEST(a_weight_sidecar_serves_its_entries_in_place_of_the_containers) {
         return wr.finish() == 0;
     };
     REQUIRE(extension(d / "ext_replace.rad", "output.weight", nullptr, nullptr));
-    a[1] = d / "s5";
-    Ran s5 = radiance(w.llama_rad, with_side(d / "ext_replace.rad"));
-    CHECK(s5.status != 0);
-    CHECK(has(s5.log, "replaces none"));
+    a[1] = d / "s-ext-replace";
+    Ran rejected_extension = radiance(w.llama_rad, with_side(d / "ext_replace.rad"));
+    CHECK(rejected_extension.status != 0);
+    CHECK(has(rejected_extension.log, "replaces none"));
     REQUIRE(extension(d / "ext_meta.rad", "v.extra.weight", "n_embd", "12345"));
     a[1] = d / "s6";
     Ran s6 = radiance(w.llama_rad, with_side(d / "ext_meta.rad"));
@@ -5544,6 +5552,68 @@ TEST(a_weight_sidecar_serves_its_entries_in_place_of_the_containers) {
     const bool same0 = same_recording(ref0, d / "s7", &why);
     if (!same0) fprintf(stderr, "    extension sidecar vs llama.rad: %s\n", why.c_str());
     CHECK(same0);
+
+    /* Brilliance (slot2-042): a second container slot. An extension sidecar serves beside a draft
+     * model (Mistral Medium 3.5's picture tower beside its EAGLE head): the drafter keeps its slot,
+     * the extension has its own. Here a hand-made drafter container (one entry no plugin declares,
+     * its target and a `drafter.` key, no `draft.` key a plugin would read) beside ext_ok.rad leaves
+     * llama.rad's numbers as they are. Refused beside a drafter: a sidecar that replaces entries, an
+     * extension naming one of the drafter's entries, an extension carrying a drafter's key. */
+    int64_t n_embd = 0, n_vocab = 0;
+    REQUIRE(f.get_i("n_embd", &n_embd));
+    REQUIRE(f.get_i("n_vocab", &n_vocab));
+    auto drafter = [&](const std::string& path, const std::string& name) {
+        rad::RadWriter wr;
+        if (wr.begin(path.c_str()) != 0) return false;
+        wr.set_arch(f.str(f.header().arch_id));
+        wr.meta_i("drafter.target_n_embd", n_embd);
+        wr.meta_i("drafter.target_n_vocab", n_vocab);
+        wr.meta_s("drafter.note", "a test drafter");
+        rad::RadWriter::Weight ww;
+        ww.name = name;
+        ww.enc = rad_enc_plain(RAD_BF16);
+        ww.rank = 1;
+        ww.shape[0] = 64;
+        std::vector<uint8_t> zeros(128, 0);
+        const void* pl[1] = { zeros.data() };
+        if (wr.add_weight(ww, pl) < 0) { wr.abort(); return false; }
+        return wr.finish() == 0;
+    };
+    REQUIRE(drafter(d / "drafter.rad", "draft.extra.weight"));
+    /* The arguments with --draft-model drafter.rad and --weight-sidecar `file`. */
+    auto with_both = [&](const std::string& file) {
+        std::vector<std::string> v = with_side(file);
+        v.push_back("--draft-model");
+        v.push_back(d / "drafter.rad");
+        return v;
+    };
+    a[1] = d / "s8";
+    Ran s8 = radiance(w.llama_rad, with_both(d / "ext_ok.rad"));
+    REQUIRE_RAN(s8);
+    CHECK(has(s8.log, "draft model: 1 entries"));
+    CHECK(has(s8.log, "weight sidecar (extension): 1 entries"));
+    CHECK(has(s8.log, "beside the draft model"));
+    CHECK(!has(s8.log, "same second container slot"));
+    const bool same8 = same_recording(ref0, d / "s8", &why);
+    if (!same8) fprintf(stderr, "    extension sidecar + draft model vs llama.rad: %s\n", why.c_str());
+    CHECK(same8);
+    /* a replacing sidecar shares the drafter's slot */
+    a[1] = d / "s9";
+    Ran s9 = radiance(w.llama_rad, with_both(d / "head_i8.rad"));
+    CHECK(s9.status != 0);
+    CHECK(has(s9.log, "same second container slot"));
+    /* an extension naming the drafter's entry */
+    REQUIRE(extension(d / "ext_draftname.rad", "draft.extra.weight", nullptr, nullptr));
+    a[1] = d / "s10";
+    Ran s10 = radiance(w.llama_rad, with_both(d / "ext_draftname.rad"));
+    CHECK(s10.status != 0);
+    CHECK(has(s10.log, "shares no weight name with it"));
+    /* an extension with a drafter's key */
+    REQUIRE(extension(d / "ext_draftkey.rad", "v.extra.weight", "draft.method", "eagle"));
+    a[1] = d / "s11";
+    Ran s11 = radiance(w.llama_rad, with_both(d / "ext_draftkey.rad"));
+    CHECK(s11.status != 0);
+    CHECK(has(s11.log, "is a drafter's key"));
 }
 
 RAD_TEST_MAIN()

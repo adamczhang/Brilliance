@@ -2,7 +2,8 @@
 # trunk) on FOUR Radeon AI PRO R9700s, tensor parallel (TP4), ONE PROCESS A CARD (process-per-card),
 # every off-card expert pinned, the decode-hot experts on the cards. Text and tools; a request with a
 # picture is refused under process-per-card (HTTP 400 naming it): for pictures use glm53-flash-4card.
-# About 1.7 times glm53-flash-4card's decode and 1.7 times its prefill.
+# Faster than glm53-flash-4card in decode and prefill; for long answers to short prompts,
+# glm53-flash-4card-ppc-decode decodes faster. Speeds: README and SUPPORT.md.
 #
 # Under one process Windows charges every pin to every card the process sees, so one process at four
 # cards may pin only about 22.9 GiB, and glm53-flash-4card keeps about 8 GiB of experts a rank in
@@ -66,11 +67,9 @@
 #   Thinking: as glm53-flash-4card (the template always thinks; reasoning_effort: low is the
 #   nearest to off).
 #
-# On the test machine (2026-12-01, each R9700 at -20% power / -50 mV / VRAM 2518 MHz; indications
-# from the server's own timings, not benchmarks; 8 greedy chat prompts, raw prompts of 2K and 8K
-# tokens, each arm twice): decode about 18.1 tok/s (glm53-flash-4card: 10.5), prefill about 920 tok/s
-# at 2K and 910 at 8K (glm53-flash-4card: about 525). The cards drew about 155-166 W on average while
-# busy (up to about 214 W). Listening about 72 s after the start from a warm file cache. Available
+# Speeds: README's "Recommended models" (the others column) and SUPPORT.md, which name the
+# measurements. On the test machine (2026-12-01): listening about 72 s after the start from a warm
+# file cache. Available
 # host memory fell from about 106 GiB to about 48 GiB while it served; the job is refused before
 # anything is pinned if its peak (about 63 GiB) would leave less than 6 GiB available.
 #

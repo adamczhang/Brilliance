@@ -13,7 +13,7 @@
 //
 // ihc_pre: one workgroup of 512 threads a token row, the order r4d_ihc.h states (16-byte pieces of
 // the flattened row, rows + 1 f32 sums a thread, r4d_xor_sum over the lanes, the 16 waves in order).
-// It replaced (WP16.2) a kernel whose 256 threads strided single columns with 2-byte loads, 18.7 us
+// It replaced a kernel whose 256 threads strided single columns with 2-byte loads, 18.7 us
 // a row at n = 3072; that changed the sums' order once, inside the bound below. One thread forms r,
 // the gates and `post`; every thread then forms x for its 8-column groups. libref sums in ascending
 // order (the sum of squares in double), so the kernel agrees with it to rounding and not in bytes:
@@ -283,7 +283,8 @@ extern "C" int r4d_rad_ihc_pre(const RadArgs* a, RadStream s) {
         if (pp < 0) return R4D_NO(RAD_E_STRIDE);
     }
     if (M < 1 || M > 65535 || Mx != M || (has_post && Mp != M)) return R4D_NO(RAD_E_SHAPE);
-    if (fn->rank != 2 || fn->shape[0] != rows || fn->shape[1] != W || fn->stride[1] != 1)
+    if (fn->rank != 2 || fn->shape[0] != rows || fn->shape[1] != W || fn->stride[1] != 1 ||
+        fn->stride[0] < W)
         return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(sc) != (has_post ? 2 : 1) || r4d_numel(bs) != rows) return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(sc) || !r4d_contig(bs)) return R4D_NO(RAD_E_STRIDE);
@@ -390,7 +391,7 @@ int r4d_ihc_junction_args(const RadArgs* a, r4d_ihc::R4dIhcJunction* o) {
     for (int i : { IJ_WPOST, IJ_POST, IJ_FN, IJ_SCALE, IJ_BASE, IJ_WNEXT })
         if (t[i] && !ihc_f32(t[i])) return RAD_E_DTYPE;
     if (n < 8 || n > 16384 || n % 8 || hc < 2 || hc > 8) return RAD_E_SHAPE;
-    /* G-3b: the next norm's rotated int8 codes, 128-column groups (xq [M, n] i8, xs [M, n / 128] f32) */
+    /* the next norm's rotated int8 codes, 128-column groups (xq [M, n] i8, xs [M, n / 128] f32) */
     const bool codes = t[IJ_XQ] != nullptr;
     if (codes) {
         if (!t[IJ_XS] || !tail || n % 128 || r4d_geti_or(a, "group", 128) != 128) return RAD_E_SHAPE;
@@ -446,7 +447,7 @@ int r4d_ihc_junction_args(const RadArgs* a, r4d_ihc::R4dIhcJunction* o) {
     if (tail) {
         const RadTensor* fn = t[IJ_FN];
         if (fn->rank != 2 || fn->shape[0] != rows || fn->shape[1] != W || fn->stride[1] != 1 ||
-            fn->stride[0] % 4 || ((uintptr_t)fn->data & 15))
+            fn->stride[0] < W || fn->stride[0] % 4 || ((uintptr_t)fn->data & 15))
             return RAD_E_SHAPE;
         if (r4d_numel(t[IJ_SCALE]) != (post ? 2 : 1) || r4d_numel(t[IJ_BASE]) != rows ||
             !r4d_contig(t[IJ_SCALE]) || !r4d_contig(t[IJ_BASE]))

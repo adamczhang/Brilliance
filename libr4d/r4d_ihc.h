@@ -3,7 +3,7 @@
 // ar_rmsnorm_ihc_junction (r4d_ar_ihc_junction.hip). One summation order for all of them, so the
 // fused rows are ihc_pre's bytes.
 //
-// ihc_pre's order (WP16.2; the scalar kernel it replaced strided single columns by 256 threads):
+// ihc_pre's order:
 // a workgroup of kIhcThreads = 512 a token row. The row's W = hc * n values are pieces of eight
 // consecutive values (the last one shorter when W % 8 != 0); thread t owns pieces t, t + 512, ...
 // and keeps rows + 1 f32 sums: for each projection j, fn[j][c] * f[c], and f[c]^2, each product
@@ -16,7 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include "r4d_common.h"
-#include "r4d_q8.h"   // q8_row_had_i8g: the next norm's rotated int8 codes (G-3b)
+#include "r4d_q8.h"   // q8_row_had_i8g: the next norm's rotated int8 codes
 
 namespace r4d_ihc {
 
@@ -63,6 +63,28 @@ __device__ __forceinline__ void acc_piece(float (&acc)[R + 1], const float (&f)[
     } else {
         for (uint32_t e = 0; e < cnt; ++e) acc[R] += f[e] * f[e];
     }
+}
+
+// multi-row piece accumulation sharing each float4 load of `fn` across `B` rows.
+// Exact same per-row summation order as `acc_piece<R, true>`.
+template <int R, int B>
+__device__ __forceinline__ void acc_piece_batch(float (&acc)[B][R + 1], const float (&f)[B][8],
+                                                const float* __restrict__ fn, uint64_t fp,
+                                                uint32_t c0) {
+#pragma unroll
+    for (int j = 0; j < R; ++j) {
+        const float* __restrict__ fr = fn + (uint64_t)j * fp + c0;
+        const float4 a = *(const float4*)fr, b = *(const float4*)(fr + 4);
+        const float w[8] = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w };
+#pragma unroll
+        for (int r = 0; r < B; ++r)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[r][j] += w[e] * f[r][e];
+    }
+#pragma unroll
+    for (int r = 0; r < B; ++r)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[r][R] += f[r][e] * f[r][e];
 }
 
 // The lanes' sums of `acc` into `put(wave, k, sum)`: the waves [wlo, whi) this block owns (all of
@@ -281,7 +303,7 @@ __device__ __forceinline__ void junction_tail(JuncLds<HC, POST>& L, uint16_t* yb
         *(uint4*)(r.xnr + 8u * q) = w;
         if (r.cq) *(uint4*)(ybuf + 8u * q) = w;   // each thread its own words, read before
     });
-    // G-3b: had_quant_act_i8g's codes over the bf16 row just stored (q8_row_had_i8g, a wave a
+    // had_quant_act_i8g's codes over the bf16 row just stored (q8_row_had_i8g, a wave a
     // 128-column group), so the consumers of xn read them and no quantiser follows.
     if (r.cq) {
         __syncthreads();
@@ -303,7 +325,7 @@ __device__ __forceinline__ void junction_row(JuncLds<HC, POST>& L, uint16_t* ybu
     }
 }
 
-// ------------------------------------------------- K-13: the row's waves over several blocks
+// ------------------------------------------------- the row's waves over several blocks
 // The piece sums are per wave (finish_sums: a wave's 32 lanes, then the waves ascending), so a row
 // divides over blocks by whole waves without moving a bit: block `part` of `parts` owns the waves
 // [part * kWaves / parts, (part + 1) * kWaves / parts) and, through junction_pieces, exactly the

@@ -1,0 +1,36 @@
+# Ornith 1.5 122B W4A8 with embedded DFlash2 on four Radeon AI PRO R9700s.
+# Text and pictures. TP4 reduces the query heads per local KV head to eight.
+# Eight requests share an int8 KV cache, with a 229,376-token limit per request.
+# The embedded DFlash2 head runs at fixed depth 7. Its trained depth is 15.
+# The Windows test system ran the 2026-12-07 speed card (Brilliance 4ce884aa)
+# with ornith-1.5-122b-4card-b32:
+# 120.2 tok/s for one request and 456.8 tok/s total at eight. Peak VRAM 28.91 GiB
+# on three cards and 28.93 GiB on bus 32. Pinned host RAM 13.52 GiB. The
+# 11.22 GiB KV and state pool per card backed eight full-length sessions.
+# Hub: keptn/ornith-1.5-122b-w4a8-dflash2 (e9c34e99), 64.02 GiB,
+# SHA-256 5c6e923c23e8d6c1176760a4f7ded8df28ce77358e823420acb76bba99d265de.
+# Start from win: .\serve.ps1 ornith-1.5-122b-4card
+# The test machine uses the source-only ornith-1.5-122b-4card-b32 variant for extra VRAM headroom.
+# brilliance-fetch: keptn/ornith-1.5-122b-w4a8-dflash2 e9c34e999b21797bb6182189958edf9e46fbd995 ornith-1.5-122b-w4a8-dflash2.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-headroom-mib: 768
+scheduler:
+  load-timeout: 600s
+models:
+  ornith-1.5-122b:
+    model: D:/models/hf/keptn/ornith-1.5-122b-w4a8-dflash2/ornith-1.5-122b-w4a8-dflash2.rad
+    tp: 4
+    placement: all_vram
+    max-model-len: 229376
+    max-num-seqs: 8
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    num-speculative-tokens: 7
+    draft-window: fixed
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    presence-penalty: 1.5

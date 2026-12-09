@@ -5,7 +5,8 @@
 # identity checks (DFlash2 on against this profile with -Draft off) and as the fixed-depth arm of a
 # speed comparison (upstream, Linux, one R9700: 255-260 tok/s mean single-stream decode against 272
 # adaptive).
-# Every other setting is qwen4-35b-1card-df2's (checkpoint-draft-window included: a prefix hit
+# Every other setting is qwen4-35b-1card-df2's (draft-hybrid since 0.4.2, so the two arms differ only
+# in the window; checkpoint-draft-window included: a prefix hit
 # restores the drafter's window; greedy output bit-identical with it on and off, 2026-12-05).
 # Checked on Windows (2026-12-05, Brilliance 0.4.0): loads, every greedy check answers, repeats
 # bit-identical, the same on two different cards; DFlash2 acceptance about 30% on the checked prompts.
@@ -42,5 +43,6 @@ models:
     checkpoint-slots: 32
     num-speculative-tokens: 7
     draft-window: fixed
+    draft-hybrid: on
     checkpoint-draft-window: true
     ngram-placement: disk

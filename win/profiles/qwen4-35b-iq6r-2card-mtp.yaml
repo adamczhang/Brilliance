@@ -1,0 +1,75 @@
+# Brilliance profile (Preview, new in 0.4.2): Qwen4-35B-A3B IQ6R with its native MTP head on two Radeon AI
+# PRO R9700s, tensor parallel (TP2). gostar77's container: about 6-bit GPTQ trellis routed experts (38 outlier
+# experts kept BF16), a rotated int8 trunk, BF16 hyper-connections and router, the full BF16 n-gram (PLE) table,
+# the vision tower and Qwen's updated (12-07) MTP weights. The same file on one card:
+# qwen4-35b-iq6r-1card-mtp. This is the two-card recommendation. On one card use qwen4-35b-1card-df2.
+#
+# Measured on Windows 2026-12-07, buses 3 and 9, 240 W, Brilliance 0.4.1's engine:
+#   accuracy  KL against davetha's Qwen4-35B-A3B-Radiance-IQ8R (bf16 KV), 12 documents, 28,241 positions:
+#             mean 0.0189 (davetha's IQ4R-V4, the recommended file: 0.0303), top-1 agreement 94.4%
+#             (measured on one card; the weights are the same).
+#   speed     greedy, 256 tokens. Code prompts: 318-319 tok/s for one request, 668-682 in all at four.
+#             Story prompts: 216-226 for one, 843 at eight, 1,364 at sixteen; with 32 requests at 8K (not
+#             this profile's setting) 1,835. Prefill about 9,700-10,000 tok/s at 8K and 32K. Against
+#             qwen4-35b-1card-df2 on one card: 26% faster for one request on code, 13% on stories, prefill
+#             17-23% faster, and 1,364 in all at sixteen against its 1,015 (1,351 at 32) -- on twice the cards.
+#   memory    each card peaked at 30.0 GiB (14.4 GiB of weights, 13.4 GiB of KV), under 30.5 GiB, so the
+#             profile also fits a pair that includes the fourth card (bus 32). Private bytes read about 63 GiB:
+#             with two cards visible Windows charges both cards' VRAM to the process's commit (RAM plus page
+#             file, not RAM); Windows' Available fell about 8 GiB at start.
+#   checks    loads in about 10 s; every greedy check answered correctly (tool call, arithmetic, Chinese,
+#             code); a repeated 3,900-token prompt took 2,048 tokens from the cache.
+#
+# What the settings do:
+#   max-model-len 131072 x 16     sixteen requests of 128K each, fully backed at int8 KV (13.4 GiB a card):
+#   kv-cache-dtype: i8            1,364 tok/s in all at sixteen against 917 with 262144 x 8 (the same KV
+#                                 cache, measured). For the model's 262K context, set 262144 x 8 in a copy
+#                                 (fully backed; each card peaked at 30.3 GiB). A bf16 KV cache scored the
+#                                 same KL and backs only 262144 x 4 (4.2 full-length sessions at eight).
+#   max-num-batched-tokens: 6144  prefill steps of 6,144 tokens. The model's sparse-attention score plane
+#                                 grows with steps x context and is refused above 512M entries (8192 tokens
+#                                 at 262K); 4096 measured the same prefill.
+#   num-speculative-tokens: 4     MTP up to four chained drafts, the window adaptive, coupled drafting (see
+#   draft-window: adaptive        qwen4-35b-iq6r-1card-mtp: of the settings measured this was the fastest).
+#   draft-coupling: on            Greedy text can differ run to run where two tokens nearly tie; for
+#                                 repeatable greedy output use num-speculative-tokens: 2 and draft-window:
+#                                 fixed in a copy (checked: identical on every repeat).
+#   weight-prefetch: off          as the other TP2 profiles on Windows; not measured on this model.
+#   ngram-placement: disk         the 38.15 GiB BF16 n-gram table is read from the file mapping.
+#   prefix-cache-mib: 2048        a 2 GiB prefix cache in host memory.
+#   checkpoint-slots: 32          32 linear-state snapshots in host memory.
+#
+#   .\serve.ps1 qwen4-35b-iq6r-2card-mtp -Bus 3,9 -Advise   the plan only; loads nothing
+#   .\serve.ps1 qwen4-35b-iq6r-2card-mtp -Bus 3,9
+#
+# The model file: gostar77/qwen4-35b-a3b-iq6r-radiance on Hugging Face (revision 48c810d6),
+# qwen4-35b-a3b-iq6r-mtp.rad, 67.53 GiB (72,504,414,208 bytes), SHA-256
+# 05385d23836ab68a84d0080220f75d97ae85a163be2744a7dbe33dce181f868a. Apache 2.0. Point `model:` at where it is.
+#
+# The cards: name TWO with -Bus. Cards talk through pinned host memory (no peer-to-peer on Windows).
+#
+# Loopback only and no key. To serve the local network, add -Listen 0.0.0.0 -ApiKey env:NAME (or -ApiKey off)
+# and allow the port for the private network only.
+# brilliance-fetch: gostar77/qwen4-35b-a3b-iq6r-radiance 48c810d6b293a72aceadc0b87b8a2788d9845103 qwen4-35b-a3b-iq6r-mtp.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-headroom-mib: 768
+scheduler:
+  load-timeout: 600s
+models:
+  qwen4-35b-a3b:
+    model: D:/models/hf/gostar77/qwen4-35b-a3b-iq6r-radiance/qwen4-35b-a3b-iq6r-mtp.rad
+    tp: 2
+    max-num-seqs: 16
+    max-model-len: 131072
+    max-num-batched-tokens: 6144
+    kv-cache-dtype: i8
+    prefix-cache-mib: 2048
+    checkpoint-slots: 32
+    num-speculative-tokens: 4
+    draft-window: adaptive
+    draft-coupling: on
+    weight-prefetch: off
+    ngram-placement: disk

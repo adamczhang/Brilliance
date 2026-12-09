@@ -159,8 +159,8 @@ public:
     int declare(RadBuilder* b, const SamplerConfig& cfg);
 
     /* The vocabulary the grammar backends walk. Set after the tokeniser loads, before the first
-     * request. */
-    void attach_vocab(const VocabView* v) { vocab_ = v; }
+     * request. Caches the vocabulary's end-of-generation ids once for `min_tokens` suppression. */
+    void attach_vocab(const VocabView* v);
 
     /* ---------------------------------------------------------- admission */
 
@@ -171,8 +171,11 @@ public:
     /* Build the request's grammar state, if it has a grammar. Runs on the scheduler thread, so it
      * should not compile: a server request carries its grammar compiled
      * (SamplingParams::grammar_program) and this only positions a grammar in it. A request
-     * without one is compiled here, at the cost of its mask plan. */
-    int begin_request(uint64_t req_id, const SamplingParams& sp, std::string* err);
+     * without one is compiled here, at the cost of its mask plan. Optional `prompt` allows
+     * `<think>`-deferred grammars to inspect the prompt tail when `sp.reasoning.starts_open` was
+     * not pre-resolved. */
+    int begin_request(uint64_t req_id, const SamplingParams& sp, std::string* err,
+                      const std::vector<int32_t>* prompt = nullptr);
     void end_request(uint64_t req_id);
     /* begin_request is not idempotent: a second call rebuilds the automaton and discards what it
      * accepted, unconstraining the rest of the generation. The step loop checks this first. */
@@ -296,6 +299,11 @@ public:
     /* The engine step whose build run() last issued the verify op for, or -1. */
     int64_t staged_couple_issued_step() const { return couple_issued_step_; }
 
+    /* Diagnostic counter: non-deferred GBNF fill_mask() invocations executed across build_step()
+     * calls on this Sampler instance (monotonic). Zero while a `<think>`-deferred grammar stays
+     * dormant (O(1) glued-tail masking does not walk GBNF and does not increment this counter). */
+    uint64_t grammar_mask_fills() const { return grammar_mask_fills_; }
+
 private:
     /* Whether the vocabulary is split, judged by this rank's logit width rather than the rank
      * count: with `output.weight` replicated every rank holds the whole vocabulary, and a merge
@@ -308,6 +316,10 @@ private:
      * not mean DRY is off; DRY runs whenever its multiplier is set. */
     struct SeqState {
         std::unique_ptr<GrammarBackend> grammar;
+        /* True iff `grammar` was actually armed in a dormant `<think>`-deferred state at
+         * `begin_request()` (false for lazy/eager/fallback grammars even if
+         * `sp.grammar_defer_think` was requested). */
+        bool                            grammar_deferred = false;
         DryBreakers                     dry;
         /* Reasoning-block state over `output[0, think_seen)`. build_step advances it over the
          * newly committed tokens only. Read only when the request carries a thinking budget. */
@@ -324,12 +336,21 @@ private:
      * inside the block. A grammar mask on the row wins: the close is forced only where the
      * grammar admits it, otherwise at a later position. */
     void force_close(DeviceSampleParams& p, int64_t row, int32_t close);
-    /* Take `ids` out of the row: from the grammar's mask where it has one, from a full row where
-     * not. */
+    /* Take one or several ids out of the row: from the grammar's mask where it has one, from a
+     * full row where not. */
+    void suppress_token(DeviceSampleParams& p, int64_t row, int32_t id);
+    void suppress_ids(DeviceSampleParams& p, int64_t row, const int32_t* ids, size_t n);
+    /* PPC-1: mirror a suppression into each follower's window (`fresh`: the row had no mask). */
+    void peers_suppress(int64_t row, bool fresh, const int32_t* ids, size_t n);
     void suppress(DeviceSampleParams& p, int64_t row, const std::vector<int32_t>& ids);
+    /* Suppress `ids` unless doing so would leave zero admissible tokens in the row (e.g. when a
+     * completed grammar admits only EOG while `min_tokens` is still active). */
+    void suppress_unless_empty(DeviceSampleParams& p, int64_t row, const std::vector<int32_t>& ids);
 
     SamplerConfig    cfg_{};
     const VocabView* vocab_ = nullptr;
+    std::vector<int32_t> eog_ids_;
+    std::vector<int32_t> min_tok_scratch_;
     bool             declared_ = false;
 
     /* Declared op handles; RAD_NULL_HANDLE means unresolved, which admission refuses by name. */
@@ -416,6 +437,10 @@ private:
     /* The whole-vocabulary mask the grammar fills, from which this rank's shard is cut. Used
      * only when the head is sharded; see declare(). */
     std::vector<uint32_t> mask_full_;
+    /* Reusable rollback scratch for suppress_unless_empty() so min_tokens masking allocates
+     * nothing on the step path. */
+    std::vector<int32_t>  cleared_local_;
+    std::vector<int32_t>  cleared_full_;
 
     /* Debug-level timing of the grammar mask, build_step and accept_token. The mask walk is
        scheduler-thread work that can set the step time of a constrained request. */
@@ -429,6 +454,7 @@ private:
     int64_t build_n_       = 0;
     double  accept_us_     = 0.0;
     int64_t accept_n_      = 0;
+    uint64_t grammar_mask_fills_ = 0;
     void shard_mask(uint32_t* dst) const { shard_mask_to(window(), dst); }
     /* `mask_full_` cut to window `w` (shard_mask for any rank's window). */
     void shard_mask_to(const VocabWindow& w, uint32_t* dst) const;

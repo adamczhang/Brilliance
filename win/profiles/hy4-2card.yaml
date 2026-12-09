@@ -14,6 +14,12 @@
 #                                 on the card and 3.8 GiB in the pool, 30.5 GiB of the card in all.
 #                                 One process seeing two cards may pin about 46.8 GiB; the pool, its
 #                                 read windows and the mailboxes fit under it.
+#   expert-profile:               hottest first (since 0.4.2), by keptn's decode routing profile
+#     hy4-expert-profile.json     beside this file (the same file for keptn/hy4-flash-iqr and
+#                                 keptn/hy4-flash-exl3; hy4-2card-m300 uses it too), so the experts a
+#                                 decode step routes to most stay on the cards and fewer are read
+#                                 across the link. Placement only: greedy output is bit-identical
+#                                 to index order.
 #   max-model-len 8192 x 1        8,192 tokens of context, one request at a time, a bf16 KV cache:
 #                                 the cards are nearly full at TP2.
 #   num-speculative-tokens: 0     no drafting: on two cards the drafter's verify reads more of the
@@ -62,3 +68,4 @@ models:
     ngram-placement: disk
     mm-max-patches: 0
     deterministic: true
+    expert-profile: hy4-expert-profile.json

@@ -125,6 +125,23 @@ set_tests_properties(msvc_toolset_test PROPERTIES LABELS unit TIMEOUT 60
 
 # profiles\sandbox.yaml is generated from the other profiles (win\tools\sandbox_profile.py): it
 # fails while a profile changed and the sandbox was not regenerated.
+find_program(RAD_SUPPORT_PYTHON NAMES python3 python)
+if(RAD_SUPPORT_PYTHON)
+  add_test(NAME support_report_test
+           COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+                   -File "${CMAKE_CURRENT_SOURCE_DIR}/support_report_test.ps1" -Python "${RAD_SUPPORT_PYTHON}")
+  set_tests_properties(support_report_test PROPERTIES LABELS unit TIMEOUT 180
+    ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+  find_program(RAD_PWSH NAMES pwsh HINTS "$ENV{ProgramFiles}/PowerShell/7")
+  if(RAD_PWSH)
+    add_test(NAME support_report_pwsh_test
+             COMMAND "${RAD_PWSH}" -NoProfile -NonInteractive -ExecutionPolicy Bypass
+                     -File "${CMAKE_CURRENT_SOURCE_DIR}/support_report_test.ps1" -Python "${RAD_SUPPORT_PYTHON}")
+    set_tests_properties(support_report_pwsh_test PROPERTIES LABELS unit TIMEOUT 180
+      ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+  endif()
+endif()
+
 find_program(RAD_PYTHON3 NAMES python3)
 if(RAD_PYTHON3)
   add_test(NAME sandbox_profile_test
@@ -188,7 +205,41 @@ if(RAD_PYTHON3)
            COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/licence_checks_test.py)
   set_tests_properties(licence_checks_test PROPERTIES LABELS unit TIMEOUT 60
     ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+  # What serve.ps1 -Setup suggests (win\tools\recommended_quants.py --setup, the package's
+  # libexec\brilliance\recommended.json): README's tables give a size and a speed to every recommended
+  # profile and a suggestion for each card count; and the Scoop manifest generator
+  # (win\tools\scoop_manifest.py) on a fixture assets folder.
+  add_test(NAME install_tools_test
+           COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/install_tools_test.py ${CMAKE_SOURCE_DIR})
+  set_tests_properties(install_tools_test PROPERTIES LABELS unit TIMEOUT 60
+    ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+  # win\tools\pipe_proxy.py, the 2xTP2 pipeline prototype's front (0.4.2), against two fake stages:
+  # every POST reaches both, the client gets stage 1's answer (streamed or whole), health needs both.
+  # Loopback only, no radiance.
+  add_test(NAME pipe_proxy_test
+           COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/pipe_proxy_test.py)
+  set_tests_properties(pipe_proxy_test PROPERTIES LABELS unit TIMEOUT 60)
 endif()
+
+# serve.ps1 -Update and the launch notice (win\libexec\update.ps1) against fake releases served from
+# files (BRILLIANCE_UPDATE_API): a fresh package, its first update into versions\ + current, refusals
+# that change nothing, a running server by any path, pruning, -Rollback, an interrupted switch, the
+# channel, a Scoop-style layout, and the notice's daily cache, opt-outs and offline silence. No card,
+# no network; junctions only unlinked.
+add_test(NAME update_test
+         COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+                 -File "${CMAKE_CURRENT_SOURCE_DIR}/update_test.ps1")
+set_tests_properties(update_test PROPERTIES LABELS unit TIMEOUT 300
+  ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+# user\settings.json and serve.ps1 -Setup (win\libexec\settings.ps1): -NoPrompt, a console's answers,
+# -Show, switch > environment > settings.json > default at a start and in -Install -WhatIf, a key file
+# never printed, unknown keys, a newer schema, the first-run line in a console only. A radiance.cmd
+# stub; no card.
+add_test(NAME settings_test
+         COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+                 -File "${CMAKE_CURRENT_SOURCE_DIR}/settings_test.ps1")
+set_tests_properties(settings_test PROPERTIES LABELS unit TIMEOUT 300
+  ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
 
 # bin\rad-export.cmd in an unpacked package runs the rad-convert beside it with bin\ off PATH, and
 # returns rad-export's exit status. A stub rad-convert; no conversion. Skipped (77) with no Python.

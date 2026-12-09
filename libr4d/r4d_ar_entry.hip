@@ -810,7 +810,7 @@ static const std::string& mbsec_job() {
             r4d_log(1, "r4d: BRILLIANCE_PPC_JOB=%s is not 1-64 of [A-Za-z0-9_.-]; the section "
                     "mailboxes are named for this process instead", e);
         }
-        return "p" + std::to_string((unsigned long)GetCurrentProcessId());
+        return "p" + std::to_string((unsigned long long)GetCurrentProcessId());
     }();
     return job;
 }
@@ -5919,7 +5919,7 @@ extern "C" int r4d_rad_ar_gather_hc_write_4rank(const RadArgs* a, RadStream s) {
             (long long)g.ew_ld, (long long)g.sh_ld, (long long)g.sg_ld, (long long)g.top_k, (long long)g.sig,
             (long long)in->rank, (long long)(uintptr_t)s, nblocks, cfgv.nthreads, cfgv.drain, cfgv.acq,
             cfgv.pub, g.has_inv ? (long long)(uintptr_t)a->scratch : 0LL, early,
-            early ? in->gate_ctr : 0LL));
+            early ? in->gate_ctr : 0LL, 0LL, 0LL));
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
@@ -6088,7 +6088,7 @@ extern "C" int r4d_rad_ar_hc_write_4rank(const RadArgs* a, RadStream s) {
                               (long long)w.M, (long long)w.n, (long long)w.hc, (long long)w.irow, (long long)w.hrow,
                               (long long)in->rank, (long long)(uintptr_t)s, nblocks, cfgv.nthreads,
                               cfgv.drain, cfgv.acq, cfgv.pub, early,
-                              early ? in->gate_ctr : 0LL));
+                              early ? in->gate_ctr : 0LL, 0LL, 0LL));
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 

@@ -521,10 +521,10 @@ def main():
           "# x\n\n## Recommended models\n\nIntro.\n\n| Model | Download | Profile | 1 card |\n|---|---|---|---|\n"
           "| One | [`owner/repo`](https://x) | `one-1card` | 1 |\n| Four | [`four-file.rad`](https://x) | `four-4card` (4) | 2 |\n\n"
           "| Other table | `not-a-smoke` |\n|---|---|\n")
-    for name, tp in (("one-1card", 1), ("four-4card", 4), ("four-4card-b32", 4), ("not-a-smoke", 1)):
+    for name, tp in (("one-1card", 1), ("four-4card", 4), ("not-a-smoke", 1)):
         write(os.path.join(src, "win", "profiles", name + ".yaml"), "server:\n  tp: %d\n" % tp)
     wjson(os.path.join(src, "win", "tools", "profile-scope.json"),
-          {"profiles": {"one-1card": {}, "four-4card": {}, "four-4card-b32": {}, "not-a-smoke": {}}})
+          {"profiles": {"one-1card": {}, "four-4card": {}, "not-a-smoke": {}}})
 
     def src_commit(msg):
         """Commit the fixture source tree; a candidate at that commit (identity checks --source's HEAD)."""
@@ -538,11 +538,28 @@ def main():
         return z
 
     rplan = base_plan([{"id": "smoke", "kind": "log", "class": "F", "judge": sjudge, "smokes": "readme", "needs": ["source"]}])
-    rz = src_commit("readme1")
-    p, rec = run(tmp, "smokes-readme", rplan, {"evidence": {"smoke": {"logs": [a, b]}}}, rz,
+    published = slog("four-published", "four-4card", "3,6,9,32")
+    rz = src_commit("readme-public")
+    p, rec = run(tmp, "smokes-readme-public", rplan, {"evidence": {"smoke": {"logs": [a, published]}}}, rz,
                  extra=["--allow-cards", "3,6,9,32", "--source", src])
-    check("smokes from README: one-1card and four-4card's -b32 variant, both smoked: pass",
+    check("public source: the canonical four-card summary passes without local variants",
           gate(rec, "smoke")["verdict"] == "pass", gate(rec, "smoke")["reason"])
+    p, rec = run(tmp, "smokes-readme-public-variant", rplan, {"evidence": {"smoke": {"logs": [a, b]}}}, rz,
+                 extra=["--allow-cards", "3,6,9,32", "--source", src])
+    check("public source: a local variant name cannot replace the canonical summary",
+          gate(rec, "smoke")["verdict"] == "fail" and "no smoke for four-4card " in gate(rec, "smoke")["reason"],
+          gate(rec, "smoke")["reason"])
+    write(os.path.join(src, "win", "profiles", "red", "four-4card-b32.yaml"), "server:\n  tp: 4\n")
+    rz = src_commit("readme-private")
+    p, rec = run(tmp, "smokes-readme-private", rplan, {"evidence": {"smoke": {"logs": [a, b]}}}, rz,
+                 extra=["--allow-cards", "3,6,9,32", "--source", src])
+    check("private source: the four-card local variant summary passes",
+          gate(rec, "smoke")["verdict"] == "pass", gate(rec, "smoke")["reason"])
+    p, rec = run(tmp, "smokes-readme-private-default", rplan, {"evidence": {"smoke": {"logs": [a, published]}}}, rz,
+                 extra=["--allow-cards", "3,6,9,32", "--source", src])
+    check("private source: a canonical summary cannot replace the required variant",
+          gate(rec, "smoke")["verdict"] == "fail" and "no smoke for four-4card-b32 " in gate(rec, "smoke")["reason"],
+          gate(rec, "smoke")["reason"])
     write(os.path.join(src, "README.md"), open(os.path.join(src, "README.md"), encoding="utf-8").read()
           .replace("| Four | [`four-file.rad`](https://x) | `four-4card` (4) | 2 |\n",
                    "| Four | [`four-file.rad`](https://x) | `four-4card` (4) | 2 |\n| Two | [x](https://x) | `two-2card` | 3 |\n"))

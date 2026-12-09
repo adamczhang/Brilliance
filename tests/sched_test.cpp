@@ -9,6 +9,7 @@
 #include "sched/scheduler.h"
 #include "sched/advance_impl.h"
 #include "sched/derive.h"
+#include "sample/grammar.h"
 #include "server/sink.h"
 
 #include <algorithm>
@@ -3749,6 +3750,25 @@ int acc_rows(Fixture& f, bool on_card = false) {
     return n;
 }
 }  /* namespace */
+
+TEST(the_pipeline_copies_the_published_draft_chain) {
+    Fixture f;
+    f.start_block_drafter(7);
+    uint64_t id = 0;
+    acc_first_token(f, id);
+    int32_t tokens[4]{};
+    CHECK_EQ(f.sch.copy_draft_chain(id, tokens, 4), 0);
+    CHECK_OK(f.set_draft(id, {21, 22, 23}));
+    CHECK_EQ(f.sch.copy_draft_chain(id, tokens, 4), 3);
+    CHECK_EQ(tokens[0], 21);
+    CHECK_EQ(tokens[1], 22);
+    CHECK_EQ(tokens[2], 23);
+    CHECK_EQ(f.sch.copy_draft_chain(id, tokens, 2), RAD_E_UNSUPPORTED);
+    CHECK_EQ(f.sch.copy_draft_chain(id + 1, tokens, 4), 0);
+    const int32_t parents[] = {0, 0, 1};
+    CHECK_OK(f.sch.set_draft(id, tokens, 3, parents));
+    CHECK_EQ(f.sch.copy_draft_chain(id, tokens, 4), RAD_E_UNSUPPORTED);
+}
 
 TEST(draft_min_accept_stops_a_low_acceptance_sequence_probes_it_and_resumes) {
     Fixture f;
@@ -8989,6 +9009,72 @@ TEST(a_copying_export_is_not_preempted_under_kv_pressure) {
     CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Finished);
 }
 
+/* preempt_until() must keep preempting until enough() returns true even when victims do not
+ * publish to the prefix cache (--no-prefix-cache or 0 full blocks). */
+TEST(preempt_until_preempts_multiple_victims_without_prefix_cache) {
+    Fixture f;
+    f.cfg.prefix_cache = false;
+    f.build(/*n_blocks=*/64, /*max_tok=*/256);
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(32, 4);
+    const uint64_t b = f.submit(32, 4);
+    const uint64_t c = f.submit(32, 4);
+    REQUIRE(a != 0 && b != 0 && c != 0);
+    /* Admit all three into running_. */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().running, 3ll);
+
+    const int n = f.sch.preempt_until([&]() {
+        return !f.kv.has_sequence(a) && !f.kv.has_sequence(b) && !f.kv.has_sequence(c);
+    });
+    CHECK_EQ(n, 3);
+    CHECK_EQ(f.sch.metrics().running, 0ll);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Preempted);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+    CHECK_EQ((int)f.sch.find(c)->state, (int)ReqState::Preempted);
+}
+
+/* A final GPU snapshot copy pinned via begin_export_snap_locked() stays held across intermediate
+ * chunk completions and defers cancel/free until finish_export(..., is_final=true) lands. */
+TEST(begin_export_snap_holds_blocks_across_intermediate_chunks_and_cancel) {
+    Fixture f;
+    f.cfg.prefix_cache = false;
+    f.build(/*n_blocks=*/64, /*max_tok=*/256);
+    CHECK_OK(f.start());
+
+    auto parcel = parcel_for(64);
+    auto ra = f.request(64, 1);
+    ra->parcel_out = parcel;
+    const uint64_t a = f.add(std::move(ra));
+    REQUIRE(a != 0);
+    while (f.sch.exporting() == 0) {
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    std::vector<Scheduler::ExportDue> due;
+    f.sch.take_exports(&due);
+    REQUIRE_EQ(due.size(), 1u);
+    {
+        const auto lk = f.sch.hold();
+        REQUIRE(f.sch.begin_export_snap_locked(a, due[0].gen));
+        REQUIRE(f.sch.begin_export_locked(a, due[0].gen, /*is_final=*/false));
+    }
+    /* Cancel arrives while both intermediate KV copy and final GPU snapshot are active. */
+    CHECK_OK(f.sch.cancel(a));
+    CHECK(f.kv.has_sequence(a));
+    /* Intermediate chunk completes: snapshot copy is still in flight, so blocks stay held. */
+    f.sch.finish_export(a, due[0].gen, RAD_OK, /*fenced=*/true, /*is_final=*/false);
+    CHECK(f.kv.has_sequence(a));
+    /* A stale-generation finish_export_snap must not release the live snapshot pin. */
+    f.sch.finish_export_snap(a, due[0].gen + 99, /*fenced=*/true);
+    CHECK(f.kv.has_sequence(a));
+    /* Final snapshot fences: deferred blocks are now released cleanly. */
+    f.sch.finish_export_snap(a, due[0].gen, /*fenced=*/true);
+    CHECK(!f.kv.has_sequence(a));
+}
+
 /* The context bounds a sequence whatever max_tokens says, "no limit" included. Positions past the
  * last one the deployment can address have no rotary row or block-table column; a sequence
  * running into them would corrupt memory instead of stopping. */
@@ -11686,6 +11772,416 @@ TEST(a_failed_prefill_and_a_shutdown_drop_slot_claims) {
     CHECK_EQ(late.use_count(), 1L);
 }
 
+/* ================================================================== the batch split */
+/* Two requests land in two groups: the first step is one group's, and while it is open the
+ * other group's step -- the second request's prefill -- is planned ahead (Scheduler::step_sibling);
+ * once the first has committed the planned one is the open step (promote_next), and so on, the
+ * groups alternating. A second step ahead of the open one is refused. */
+TEST(split_two_requests_land_in_two_groups_and_the_other_groups_step_is_planned_ahead) {
+    Fixture f;
+    CHECK_OK(f.start());
+    CHECK(f.sch.set_split(true));
+    const uint64_t a = f.submit(8, 64);
+    const uint64_t b = f.submit(8, 64);
+    /* admit_target: an even share of the demand, so a pair lands one in each group. */
+    const RadBatch* s0 = f.step_req();
+    CHECK_EQ(f.sch.plan().group, 1);
+    CHECK_EQ((int)f.sch.plan().e.size(), 1);
+    CHECK_EQ(f.sch.plan().e[0].seq, a);
+    CHECK(f.sch.step_sibling() != nullptr);
+    CHECK_EQ(f.sch.plan_next().group, 0);
+    CHECK_EQ((int)f.sch.plan_next().e.size(), 1);
+    CHECK_EQ(f.sch.plan_next().e[0].seq, b);
+    CHECK(f.sch.plan_next().e[0].is_prefill);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+    CHECK(f.sch.step_sibling() == nullptr);          /* one step ahead of the open one */
+    /* The open step is untouched by the planning behind it. */
+    CHECK_EQ((int)f.sch.plan().e.size(), 1);
+    CHECK_EQ(f.sch.plan().e[0].seq, a);
+
+    f.commit_plain(11);
+    CHECK_EQ(f.sch.find(a)->output.size(), 1u);
+    CHECK_EQ(f.sch.find(b)->output.size(), 0u);
+    f.sch.step_boundary();
+    f.sch.promote_next();
+    CHECK_EQ(f.sch.plan().group, 0);
+    CHECK_EQ((int)f.sch.plan().e.size(), 1);
+    CHECK_EQ(f.sch.plan().e[0].seq, b);
+    /* While b's prefill is open, a's decode row is planned ahead: committed state, one token. */
+    CHECK(f.sch.step_sibling() != nullptr);
+    CHECK_EQ(f.sch.plan_next().group, 1);
+    CHECK_EQ((int)f.sch.plan_next().e.size(), 1);
+    CHECK_EQ(f.sch.plan_next().e[0].seq, a);
+    CHECK(!f.sch.plan_next().e[0].is_prefill);
+    CHECK_EQ(f.sch.plan_next().e[0].n_tokens, 1);
+    CHECK_EQ(f.sch.plan_next().e[0].ctx_len, 8);      /* the prompt's eight tokens are the context */
+    f.commit_plain(12);
+    f.sch.step_boundary();
+    f.sch.promote_next();
+    CHECK_EQ(f.sch.plan().group, 1);
+    CHECK_EQ(f.sch.find(b)->output.size(), 1u);
+    /* And on: each group one step in two, so each sequence a token in two steps. */
+    for (int round = 0; round < 4; ++round) {
+        CHECK(f.sch.step_sibling() != nullptr);
+        CHECK_EQ(f.sch.plan_next().group, 1 - f.sch.plan().group);
+        CHECK_EQ((int)f.sch.plan_next().e.size(), 1);
+        CHECK_EQ(f.sch.plan_next().e[0].seq, f.sch.plan().group == 1 ? b : a);
+        const size_t before_a = f.sch.find(a)->output.size(), before_b = f.sch.find(b)->output.size();
+        f.commit_plain(13);
+        CHECK_EQ(f.sch.find(a)->output.size(), before_a + (f.sch.plan().group == 1 ? 1u : 0u));
+        CHECK_EQ(f.sch.find(b)->output.size(), before_b + (f.sch.plan().group == 0 ? 1u : 0u));
+        f.sch.step_boundary();
+        f.sch.promote_next();
+    }
+    CHECK_EQ(f.sch.find(a)->output.size(), 3u);
+    CHECK_EQ(f.sch.find(b)->output.size(), 3u);
+    /* Counted like any step: six steps, the five planned behind an open one among them, and the
+     * first one's sibling makes six promotions. */
+    CHECK_EQ(f.sch.metrics().steps, 6);
+    CHECK_EQ(f.sch.metrics().steps_ahead, 6);
+}
+
+/* One sequence runs as without the split: a group with nothing to run is skipped, so every step
+ * is its group's, planned after the commit, and nothing is planned ahead. */
+TEST(split_one_sequence_runs_every_step_and_plans_nothing_ahead) {
+    Fixture f;
+    CHECK_OK(f.start());
+    CHECK(f.sch.set_split(true));
+    const uint64_t a = f.submit(8, 64);
+    for (int i = 0; i < 5; ++i) {
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.plan().group, 1);
+        CHECK_EQ((int)f.sch.plan().e.size(), 1);
+        CHECK_EQ(f.sch.plan().e[0].seq, a);
+        CHECK(f.sch.step_sibling() == nullptr);
+        f.commit_plain(7);
+        f.sch.step_boundary();
+    }
+    CHECK_EQ(f.sch.find(a)->output.size(), 5u);
+    CHECK_EQ(f.sch.metrics().steps_ahead, 0);
+}
+
+/* A burst fills both groups in two steps: the first step admits an even share into its group,
+ * the step planned behind it the rest into the other. */
+TEST(split_a_burst_fills_both_groups_in_two_steps) {
+    Fixture f;
+    CHECK_OK(f.start());
+    CHECK(f.sch.set_split(true));
+    uint64_t ids[16];
+    for (int i = 0; i < 16; ++i) ids[i] = f.submit(8, 64);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.plan().e.size(), 8);
+    CHECK(f.sch.step_sibling() != nullptr);
+    CHECK_EQ((int)f.sch.plan_next().e.size(), 8);
+    CHECK_EQ((int)f.sch.metrics().queue_depth, 0);
+    f.commit_plain(7);
+    f.sch.step_boundary();
+    f.sch.promote_next();
+    CHECK_EQ((int)f.sch.plan().e.size(), 8);
+    /* Level: each group's step carries its eight sequences' rows. */
+    for (int round = 0; round < 3; ++round) {
+        CHECK(f.sch.step_sibling() != nullptr);
+        CHECK_EQ((int)f.sch.plan_next().e.size(), 8);
+        CHECK_EQ(f.sch.plan_next().group, 1 - f.sch.plan().group);
+        for (const StepEntry& e : f.sch.plan_next().e) CHECK(!e.is_prefill);
+        f.commit_plain(7);
+        f.sch.step_boundary();
+        f.sch.promote_next();
+    }
+    for (int i = 0; i < 16; ++i) CHECK_EQ(f.sch.find(ids[i])->output.size(), 2u);
+}
+
+/* A long prompt's chunks run in its group's steps, each planned behind the other group's; the
+ * other sequence decodes in the steps between. */
+TEST(split_a_long_prompt_chunks_through_its_own_groups_steps) {
+    Fixture f;
+    CHECK_OK(f.start());
+    CHECK(f.sch.set_split(true));
+    const uint64_t d = f.submit(8, 512);
+    const uint64_t p = f.submit(1500, 8);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.plan().e.size(), 1);            /* d: an even share of two is one */
+    const int64_t dp = f.sch.plan().group;
+    CHECK(f.sch.step_sibling() != nullptr);             /* p's first chunk */
+    CHECK_EQ(f.sch.plan_next().group, 1 - dp);
+    REQUIRE_EQ((int)f.sch.plan_next().e.size(), 1);
+    CHECK(f.sch.plan_next().e[0].is_prefill);
+    int64_t ctx = 0;
+    int chunks = 0;
+    for (int guard = 0; guard < 40; ++guard) {
+        if (f.sch.plan().group != dp) {
+            const StepEntry& e = f.sch.plan().e[0];
+            CHECK(e.is_prefill);
+            CHECK_EQ((int64_t)e.ctx_len, ctx);
+            ctx += e.n_tokens;
+            ++chunks;
+        } else {
+            CHECK_EQ((int)f.sch.plan().e.size(), 1);
+            CHECK_EQ(f.sch.plan().e[0].seq, d);
+        }
+        f.commit_plain(7);
+        f.sch.step_boundary();
+        if (f.sch.find(p)->n_computed >= 1500) break;
+        f.sch.promote_next();
+        REQUIRE(f.sch.step_sibling() != nullptr);
+    }
+    CHECK(chunks >= 3);
+    CHECK_EQ(ctx, 1500);
+    CHECK_EQ(f.sch.find(p)->n_computed, 1500);
+    CHECK_EQ(f.sch.find(p)->output.size(), 1u);
+    /* With the prompt placed, both decode: the groups alternate, a row a sequence every two steps. */
+    f.sch.promote_next();                     /* the step planned before the last chunk's commit */
+    for (int round = 0; round < 4; ++round) {
+        CHECK(f.sch.step_sibling() != nullptr);
+        f.commit_plain(7);
+        f.sch.step_boundary();
+        f.sch.promote_next();
+    }
+    CHECK(f.sch.find(d)->output.size() >= 3u);
+    CHECK(f.sch.find(p)->output.size() >= 2u);
+}
+
+/* A request the step planned behind the open one carries, cancelled before it runs: its blocks
+ * wait for that step's commit, and the step after is planned without it. */
+TEST(split_a_sibling_request_cancelled_before_its_step_keeps_its_blocks_until_that_commits) {
+    Fixture f;
+    CHECK_OK(f.start());
+    CHECK(f.sch.set_split(true));
+    const uint64_t a = f.submit(8, 64);
+    const uint64_t b = f.submit(8, 64);
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE(f.sch.step_sibling() != nullptr);
+    CHECK(f.sch.running(b));
+    CHECK_EQ(f.sch.cancel(b), RAD_OK);
+    CHECK(f.kv.has_sequence(b));                     /* the planned step still addresses it */
+    f.commit_plain(7);
+    f.sch.step_boundary();
+    f.sch.promote_next();
+    /* The promoted step still carries b's row (the card runs it); its commit retires b. While it
+     * is open, a's next row is planned ahead as for any step. */
+    CHECK_EQ((int)f.sch.plan().e.size(), 1);
+    CHECK(f.sch.step_sibling() != nullptr);
+    CHECK_EQ((int)f.sch.plan_next().e.size(), 1);
+    CHECK_EQ(f.sch.plan_next().e[0].seq, a);
+    f.commit_plain(7);
+    CHECK(!f.kv.has_sequence(b));
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Cancelled);
+    f.sch.step_boundary();
+    f.sch.promote_next();
+    CHECK_EQ(f.sch.plan().e[0].seq, a);
+    f.commit_plain(7);
+    CHECK_EQ(f.sch.find(a)->output.size(), 2u);
+}
+
+/* The mirror of a pipeline's last stage builds the group the planner's step carries and admits
+ * every request the plan admitted (no target of its own); with the group of a step that has
+ * nothing to run it plans nothing. */
+TEST(split_mirror_plans_the_planners_group_and_admits_all_of_its_requests) {
+    Fixture f;
+    CHECK_OK(f.start());
+    uint64_t ids[5];
+    for (int i = 0; i < 5; ++i) ids[i] = f.submit(8, 64);
+    f.sch.mirror_group(1);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().group, 1);
+    CHECK_EQ((int)f.sch.plan().e.size(), 5);
+    bool bs = false;
+    for (const StepEntry& e : f.sch.plan().e) bs = bs || e.seq == ids[1];
+    CHECK(bs);
+    f.commit_plain(7);
+    f.sch.mirror_group(0);
+    int st = RAD_OK;
+    CHECK(f.sch.step(&st) == nullptr);               /* group 0 holds nothing */
+    CHECK_EQ(st, RAD_OK);
+    f.sch.mirror_group(1);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().group, 1);
+    CHECK_EQ((int)f.sch.plan().e.size(), 5);
+    for (const StepEntry& e : f.sch.plan().e) CHECK(!e.is_prefill);
+    f.commit_plain(7);
+    /* Without a group asked for: every sequence, as before the split. */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().group, -1);
+    CHECK_EQ((int)f.sch.plan().e.size(), 5);
+}
+
+/* The split runs only where no per-step policy of the scheduler is on. */
+TEST(split_is_refused_beside_a_per_step_policy) {
+    {
+        Fixture f;
+        f.cfg.mixed_step_target_ms = 2;
+        CHECK_OK(f.start());
+        CHECK(!f.sch.set_split(true));
+        const uint64_t a = f.submit(8, 64);
+        const uint64_t b = f.submit(8, 64);
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.plan().group, -1);
+        CHECK_EQ((int)f.sch.plan().e.size(), 2);
+        CHECK(f.sch.plan().e[0].seq == a || f.sch.plan().e[1].seq == a);
+        CHECK(f.sch.plan().e[0].seq == b || f.sch.plan().e[1].seq == b);
+        CHECK(f.sch.step_sibling() == nullptr);
+    }
+    {
+        Fixture f;
+        f.cfg.prefill_span = 2;
+        CHECK_OK(f.start());
+        CHECK(!f.sch.set_split(true));
+    }
+}
+
+/* One group's request ends: a request that arrived meanwhile was admitted into whichever group's
+ * step had room (level within one), and the two groups go on alternating. */
+TEST(split_a_freed_slot_is_refilled_and_the_groups_go_on_alternating) {
+    Fixture f;
+    CHECK_OK(f.start());
+    CHECK(f.sch.set_split(true));
+    const uint64_t a = f.submit(8, 3);
+    const uint64_t b = f.submit(8, 64);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().e[0].seq, a);
+    REQUIRE(f.sch.step_sibling() != nullptr);
+    uint64_t c = 0;
+    for (int i = 0; i < 6; ++i) {
+        if (i == 0) c = f.submit(8, 64);
+        f.commit_plain(7);
+        f.sch.step_boundary();
+        f.sch.promote_next();
+        REQUIRE(f.sch.step_sibling() != nullptr);
+        CHECK_EQ(f.sch.plan_next().group, 1 - f.sch.plan().group);
+    }
+    f.commit_plain(7);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    CHECK_EQ(f.sch.find(a)->output.size(), 3u);
+    CHECK(f.sch.running(b));
+    CHECK(f.sch.running(c));
+    f.sch.step_boundary();
+    f.sch.promote_next();
+    REQUIRE(f.sch.step_sibling() != nullptr);
+    CHECK_EQ(f.sch.plan_next().group, 1 - f.sch.plan().group);
+    /* One sequence a group: a's group is c's now. */
+    CHECK((f.sch.plan().e.size() == 1) && (f.sch.plan_next().e.size() == 1));
+    CHECK(f.sch.plan().e[0].seq != f.sch.plan_next().e[0].seq);
+}
+
+/* --prefill-interleave beside the split. A chunk step that leaves its prompt unfinished arms the
+ * hold over the decoders of ITS group (the other group's decode in their own steps, beside it);
+ * every step that opens spends one, whichever group's; the step planned behind an open one arms
+ * or spends when it opens (promote_next), from the plan; and it holds what it was planned to
+ * hold. Explicit N = 2: after the prompt's second chunk, one more step of its group runs decode
+ * rows only before the third chunk. */
+TEST(split_the_interleaving_hold_is_kept_by_the_planner_and_spent_as_steps_open) {
+    Fixture f;
+    f.cfg.prefill_interleave = 2;
+    CHECK_OK(f.start());
+    /* The groups are set up through the mirror's steps, which admit all they are given: the
+     * prompt and a decoder d1 in one group, a second decoder d2 in the other. */
+    const uint64_t d1 = f.submit(8, 64);
+    const uint64_t p = f.submit(1500, 8);
+    f.sch.mirror_group(1);
+    REQUIRE(f.sch.step() != nullptr);            /* d1's prefill beside the prompt's first chunk */
+    CHECK_EQ((int)f.sch.plan().e.size(), 2);
+    f.commit_plain(7);
+    CHECK_EQ(f.sch.find(p)->n_computed, 256);
+    const uint64_t d2 = f.submit(8, 64);
+    f.sch.mirror_group(0);
+    REQUIRE(f.sch.step() != nullptr);            /* d2's prefill */
+    CHECK_EQ((int)f.sch.plan().e.size(), 1);
+    f.commit_plain(7);
+    CHECK(f.sch.set_split(true));                /* the other group's turn: group 1 */
+    /* The prompt's second chunk beside d1's decode row: not held (nothing is armed before it);
+     * when it opens -- d1 decodes, the prompt continues -- two steps are held. */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().group, 1);
+    CHECK_EQ((int)f.sch.plan().e.size(), 2);
+    CHECK(!f.sch.plan().hold);
+    REQUIRE(f.sch.step_sibling() != nullptr);    /* d2's row: a held step with nothing to hold */
+    CHECK(f.sch.plan_next().hold);
+    CHECK_EQ(f.sch.plan_next().held_n, 0);
+    CHECK_EQ((int)f.sch.plan_next().e.size(), 1);
+    f.commit_plain(7);
+    CHECK_EQ(f.sch.find(p)->n_computed, 512);
+    f.sch.step_boundary();
+    f.sch.promote_next();                        /* it opens and spends one: one left */
+    REQUIRE(f.sch.step_sibling() != nullptr);    /* the prompt's group: the chunk sits it out, d1's row runs */
+    CHECK(f.sch.plan_next().hold);
+    CHECK_EQ(f.sch.plan_next().held_n, 1);
+    CHECK_EQ((int)f.sch.plan_next().e.size(), 1);
+    CHECK_EQ(f.sch.plan_next().e[0].seq, d1);
+    f.commit_plain(7);
+    f.sch.step_boundary();
+    f.sch.promote_next();                        /* it opens and spends the last: the hold is over */
+    REQUIRE(f.sch.step_sibling() != nullptr);    /* d2's row, not held */
+    CHECK(!f.sch.plan_next().hold);
+    f.commit_plain(7);
+    f.sch.step_boundary();
+    f.sch.promote_next();
+    REQUIRE(f.sch.step_sibling() != nullptr);    /* chunk 3 runs beside d1's row */
+    CHECK(!f.sch.plan_next().hold);
+    bool chunk = false;
+    for (const StepEntry& e : f.sch.plan_next().e) chunk = chunk || (e.seq == p && e.is_prefill);
+    CHECK(chunk);
+    f.commit_plain(7);
+    CHECK_EQ(f.sch.find(p)->n_computed, 512);   /* still: that step is open, not committed */
+    f.sch.step_boundary();
+    f.sch.promote_next();
+    f.commit_plain(7);
+    CHECK_EQ(f.sch.find(p)->n_computed, 768);
+    CHECK_EQ(f.sch.metrics().steps_held, 1);     /* the one step that held a row */
+}
+
+/* The decoders in the OTHER group: a chunk step holds nothing, since they decode in their own
+ * steps beside it. */
+TEST(split_no_hold_is_armed_over_the_other_groups_decoders) {
+    Fixture f;
+    f.cfg.prefill_interleave = 2;
+    CHECK_OK(f.start());
+    CHECK(f.sch.set_split(true));
+    const uint64_t d = f.submit(8, 64);
+    const uint64_t p = f.submit(1500, 8);
+    REQUIRE(f.sch.step() != nullptr);           /* d's prefill (one group) */
+    REQUIRE(f.sch.step_sibling() != nullptr);   /* the prompt's first chunk (the other) */
+    int64_t ctx = 0;
+    for (int guard = 0; guard < 40; ++guard) {
+        if (f.sch.find(p)->n_computed >= 1500) break;
+        f.commit_plain(7);
+        f.sch.step_boundary();
+        f.sch.promote_next();
+        for (const StepEntry& e : f.sch.plan().e)
+            if (e.seq == p && e.is_prefill) { CHECK_EQ((int64_t)e.ctx_len, ctx); ctx += e.n_tokens; }
+        REQUIRE(f.sch.step_sibling() != nullptr);
+        CHECK(!f.sch.plan_next().hold);
+    }
+    CHECK_EQ(ctx, 1500);
+    CHECK_EQ(f.sch.metrics().steps_held, 0);
+}
+
+/* The mirror takes the hold from the plan: told that the planner's step held its prefill rows, it
+ * plans the group's decode rows and none of its prefill, and admits nothing. */
+TEST(split_the_mirror_holds_what_the_plan_says) {
+    Fixture f;
+    CHECK_OK(f.start());
+    const uint64_t d = f.submit(8, 64);
+    const uint64_t p = f.submit(1500, 8);
+    f.sch.mirror_group(1);
+    REQUIRE(f.sch.step() != nullptr);            /* both prefills in one step */
+    CHECK_EQ((int)f.sch.plan().e.size(), 2);
+    f.commit_plain(7);
+    f.sch.mirror_group(1, /*hold=*/true);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK(f.sch.plan().hold);
+    CHECK_EQ(f.sch.plan().held_n, 1);
+    CHECK_EQ((int)f.sch.plan().e.size(), 1);
+    CHECK_EQ(f.sch.plan().e[0].seq, d);
+    CHECK_EQ(f.sch.find(p)->n_computed, 256);
+    f.commit_plain(7);
+    f.sch.mirror_group(1, /*hold=*/false);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK(!f.sch.plan().hold);
+    CHECK_EQ((int)f.sch.plan().e.size(), 2);
+    f.commit_plain(7);
+    CHECK_EQ(f.sch.find(p)->n_computed, 512);
+}
+
 RAD_TEST_MAIN()
 
 /* ================================================================== the plan without a span */
@@ -13350,4 +13846,604 @@ TEST(a_media_staging_failure_fails_only_the_bad_request_and_logs_it) {
     CHECK_EQ((int)f.sch.find(good)->state, (int)ReqState::Running);
     f.commit_plain(7);
     CHECK_EQ(f.sch.find(good)->output.size(), 2u);
+}
+
+/* step_next() must keep issue-ahead active for stop_token_ids and for steps strictly below the
+ * min_tokens boundary, pausing only on the single transition step where min_tokens becomes met. */
+TEST(step_next_keeps_pipelining_with_stop_token_ids_and_pauses_only_at_min_tokens_boundary) {
+    Fixture f;
+    CHECK_OK(f.start());
+
+    auto req = f.request(16, 16);
+    req->sp.stop_token_ids = { 99 };
+    req->sp.min_tokens = 3;
+    const uint64_t id = f.add(std::move(req));
+
+    /* Prefill (output.size() == 0, produces token 0 -> 1 < 3): issue-ahead allowed! */
+    REQUIRE(f.sch.step() != nullptr);
+    f.sch.find(id)->speculation_fixed = true;
+    CHECK(f.sch.step_next() != nullptr);
+    f.commit_plain(5);
+    f.sch.promote_next();
+
+    /* Step 1 (output.size() == 1, produces token 1 -> 2 < 3): issue-ahead allowed! */
+    CHECK(f.sch.step_next() != nullptr);
+    f.commit_plain(5);
+    f.sch.promote_next();
+
+    /* Step 2 (output.size() == 2, produces token 2 -> 3 == min_tokens): single boundary pause! */
+    CHECK(f.sch.step_next() == nullptr);
+    f.commit_plain(5);
+
+    /* Step 3 (output.size() == 3 >= min_tokens, stop_token_ids still non-empty): pipelining
+     * resumes immediately! */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK(f.sch.step_next() != nullptr);
+    f.commit_plain(5);
+    f.sch.promote_next();
+    f.commit_plain(99);   /* stop_token_id terminates cleanly at commit */
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Finished);
+    CHECK_EQ(f.sch.find(id)->finish_reason, std::string("stop"));
+}
+
+/* When a grammar forces a per-request stop_token_id before min_tokens, Engine::collect_step does
+ * not set eos=1 and Scheduler::commit must keep generating until min_tokens is reached, then stop
+ * once the stop_token_id appears at pos >= min_tokens. */
+TEST(min_tokens_with_grammar_and_stop_token_ids_does_not_stop_early) {
+    Fixture f;
+    CHECK_OK(f.start());
+
+    auto req = f.request(16, 16);
+    req->sp.min_tokens = 3;
+    req->sp.stop_token_ids = { 42 };
+    req->sp.grammar = "root ::= \"x\"+\n";
+    const uint64_t id = f.add(std::move(req));
+
+    /* Output index 0 (< 3): stop_token_id 42 emitted with eos=0 -> must keep Running. */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_OK(f.commit(42, 0));
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.find(id)->output.size(), 1u);
+
+    /* Output index 1, 2: normal tokens keep Running. */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_OK(f.commit(7, 0));
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_OK(f.commit(7, 0));
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.find(id)->output.size(), 3u);
+
+    /* Output index 3 (>= 3): stop_token_id 42 terminates cleanly with finish_reason="stop". */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_OK(f.commit(42, 1));
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Finished);
+    CHECK_EQ(f.sch.find(id)->finish_reason, std::string("stop"));
+    CHECK_EQ(f.sch.find(id)->output.size(), 4u);
+    CHECK_EQ(f.sch.find(id)->output.back(), 42);
+}
+
+
+/* A <think>-deferred reasoner grammar keeps speculation enabled across the </think> boundary
+ * (speculation_fixed == true) and preserves its phase + trigger state across preemption-by-recompute. */
+TEST(deferred_think_grammar_preserves_speculation_and_survives_preemption_recompute) {
+    SimpleVocab v;
+    const int32_t t_eos    = v.add("<eos>", /*eog=*/true);
+    const int32_t t_open   = v.add("<think>");
+    const int32_t t_close  = v.add("</think>");
+    const int32_t t_prose  = v.add("step");
+    const int32_t t_lbrace = v.add("{");
+    const int32_t t_rbrace = v.add("}");
+    (void)t_eos;
+
+    const std::string gbnf = "root ::= \"{\" \"}\"\n";
+    GrammarSpec spec;
+    spec.kind                   = GrammarKind::Gbnf;
+    spec.text                   = gbnf;
+    spec.defer_think            = true;
+    spec.think_span.open        = t_open;
+    spec.think_span.close       = t_close;
+    spec.think_span.starts_open = true;
+    spec.think_span.set_close_seq(&t_close, 1);
+
+    std::unique_ptr<GrammarBackend> gr;
+    std::string gerr;
+    REQUIRE_EQ(grammar_create(spec, v, &gr, &gerr), RAD_OK);
+    CHECK(!gr->constrains());
+    CHECK(gr->can_speculate());
+
+    Fixture f;
+    f.build(/*blocks=*/26, /*states=*/64, /*max_tok=*/512);
+    f.cfg.preempt_wait_ms = 0;
+    f.cfg.n_spec          = 3;
+    f.cfg.max_seqs        = 2;
+    CHECK_OK(f.start());
+
+    auto rb = f.request(128, 32);
+    rb->priority               = 0;
+    rb->sp.grammar             = gbnf;
+    rb->sp.grammar_defer_think = true;
+    rb->sp.reasoning           = spec.think_span;
+    rb->may_speculate          = true;
+    rb->speculation_fixed      = gr->can_speculate();
+    const uint64_t bid = f.add(std::move(rb));
+    const uint64_t aid = f.submit(287, 8, /*priority=*/5);
+
+    REQUIRE(f.sch.step() != nullptr);
+    {
+        const auto& pl = f.sch.plan().e;
+        std::vector<int32_t> toks(pl.size(), t_prose);
+        std::vector<int32_t> acc(pl.size(), 0);
+        std::vector<uint8_t> eos(pl.size(), 0);
+        Scheduler::StepResult res{};
+        res.n_seq      = (int)pl.size();
+        res.n_accepted = acc.data();
+        res.token      = toks.data();
+        res.eos        = eos.data();
+        CHECK_OK(f.sch.commit(res));
+        CHECK_OK(gr->accept_token(t_prose));
+    }
+    CHECK(!gr->constrains());
+
+    bool preempted = false;
+    for (int i = 0; i < 12; ++i) {
+        if (!f.sch.step()) break;
+        f.commit_plain(t_prose);
+        if (f.sch.find(bid)->state == ReqState::Preempted) preempted = true;
+        if (f.sch.find(aid)->state == ReqState::Finished &&
+            f.sch.find(bid)->state == ReqState::Running)
+            break;
+    }
+    CHECK(preempted);
+    REQUIRE_EQ((int)f.sch.find(bid)->state, (int)ReqState::Running);
+
+    const Request* rb_after = f.sch.find(bid);
+    REQUIRE(rb_after != nullptr);
+    CHECK(rb_after->sp.grammar_defer_think);
+    CHECK(rb_after->sp.reasoning.starts_open);
+    CHECK(rb_after->sp.reasoning.has_close_seq());
+    CHECK(rb_after->may_speculate);
+    CHECK(rb_after->speculation_fixed);
+
+    int32_t drafts[3] = { t_prose, t_close, t_lbrace };
+    CHECK_OK(f.sch.set_draft(bid, drafts, 3));
+    const RadBatch* b_spec = f.sch.step();
+    REQUIRE(b_spec != nullptr);
+    const auto& pl = f.sch.plan().e;
+    REQUIRE_EQ(pl.size(), (size_t)1);
+    CHECK_EQ(pl[0].seq, bid);
+    CHECK_EQ(pl[0].n_spec, 3);
+
+    const uint64_t w0 = gr->masks_walked();
+    REQUIRE_EQ(gr->push_state(), RAD_OK);
+    CHECK(!gr->constrains());
+    REQUIRE_EQ(gr->accept_token(drafts[0]), RAD_OK);
+    CHECK(!gr->constrains());
+    REQUIRE_EQ(gr->accept_token(drafts[1]), RAD_OK);
+    CHECK(gr->constrains());
+    REQUIRE_EQ(gr->accept_token(drafts[2]), RAD_OK);
+    REQUIRE_EQ(gr->rollback(), RAD_OK);
+    CHECK(!gr->constrains());
+    CHECK_EQ(gr->masks_walked(), w0);
+
+    int32_t acc = 3;
+    int32_t tok = t_rbrace;
+    uint8_t eos = 0;
+    Scheduler::StepResult res{};
+    res.n_seq      = 1;
+    res.n_accepted = &acc;
+    res.token      = &tok;
+    res.eos        = &eos;
+    CHECK_OK(f.sch.commit(res));
+    for (int32_t t : { t_prose, t_close, t_lbrace, t_rbrace })
+        CHECK_OK(gr->accept_token(t));
+    CHECK(gr->constrains());
+    CHECK(gr->complete());
+}
+
+/* ================================================================== async host-tier restores */
+/* Non-blocking async host-tier KV restore: a parked restoring request does not stall already-
+ * resident decoding requests, and is admitted on the first step after DMA signals completion. */
+TEST(async_host_tier_restore_does_not_block_running_decodes) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+
+    const uint64_t dec = f.submit(32, 16);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ((int)f.sch.find(dec)->state, (int)ReqState::Running);
+
+    const uint64_t warm = f.submit(64, 8);
+    f.pc.pending_restore_ids.insert(warm);
+
+    /* Two decode steps run while `warm` is parked awaiting host-tier DMA. */
+    for (int s = 0; s < 2; ++s) {
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(f.sch.plan().e.size(), 1u);
+        CHECK_EQ(f.sch.plan().e[0].req->id, dec);
+        CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Waiting);
+        const SchedMetrics m = f.sch.metrics();
+        CHECK_EQ(m.restoring, 1);
+        CHECK_EQ(m.prefix_restores_async, 1);
+        f.commit_plain();
+    }
+    CHECK(f.pc.poll_calls >= 2);
+
+    /* DMA signals completion: `warm` admits immediately on the very next step alongside `dec`. */
+    f.pc.complete_async_restore(warm, RestoreResult::Whole);
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), 2u);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Running);
+    const SchedMetrics m = f.sch.metrics();
+    CHECK_EQ(m.restoring, 0);
+    CHECK_EQ(m.prefix_restores_async, 1);
+    f.commit_plain();
+}
+
+/* A parked restoring request does not head-of-line block cold or resident requests behind it. */
+TEST(async_host_tier_restore_does_not_hol_block_resident_requests) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+
+    const uint64_t warm = f.submit(64, 8);
+    const uint64_t cold = f.submit(32, 8);
+    f.pc.pending_restore_ids.insert(warm);
+
+    const RadBatch* b1 = f.sch.step();
+    REQUIRE(b1 != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), 1u);
+    CHECK_EQ(f.sch.plan().e[0].req->id, cold);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Waiting);
+    CHECK_EQ((int)f.sch.find(cold)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+    f.commit_plain();
+
+    f.pc.complete_async_restore(warm, RestoreResult::Cut);
+    const RadBatch* b2 = f.sch.step();
+    REQUIRE(b2 != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), 2u);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.metrics().restoring, 0);
+    CHECK_EQ(f.sch.metrics().prefix_restore_cuts, 1);
+    f.commit_plain();
+}
+
+/* Cancelling a request mid-restore cleans up scheduler state, notifies the tier executor, and
+ * never admits the request later. */
+TEST(async_host_tier_restore_cancellation_cleans_up_state_and_metrics) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+
+    const uint64_t warm = f.submit(64, 8);
+    f.pc.pending_restore_ids.insert(warm);
+
+    /* Step 1 parks `warm` on an idle engine without failing idle admission. */
+    CHECK(f.sch.step() == nullptr);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+    CHECK_EQ(f.sch.metrics().prefix_restores_async, 1);
+
+    /* Cancel mid-restore. */
+    f.sch.cancel(warm);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Cancelled);
+    const SchedMetrics m = f.sch.metrics();
+    CHECK_EQ(m.restoring, 0);
+    CHECK_EQ(m.prefix_restores_cancelled, 1);
+    REQUIRE_EQ(f.pc.cancelled_restores.size(), 1u);
+    CHECK_EQ(f.pc.cancelled_restores[0], warm);
+    CHECK(f.sch.step() == nullptr);
+}
+
+/* On an idle engine, waiting for an async host-tier restore does not trigger idle-admission
+ * failure; once DMA completes, the request admits cleanly. */
+TEST(async_host_tier_restore_on_idle_engine_admits_on_completion) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+
+    const uint64_t warm = f.submit(64, 8);
+    f.pc.pending_restore_ids.insert(warm);
+
+    CHECK(f.sch.step() == nullptr);
+    CHECK(f.sch.step() == nullptr);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+    CHECK_EQ(f.sch.metrics().prefix_restores_async, 1);
+
+    f.pc.complete_async_restore(warm, RestoreResult::Whole);
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), 1u);
+    CHECK_EQ(f.sch.plan().e[0].req->id, warm);
+    CHECK_EQ((int)f.sch.find(warm)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.metrics().restoring, 0);
+    f.commit_plain();
+}
+
+/* Even when max_in_flight blocks a newly-restored request from being admitted on the step its
+ * DMA finishes, poll_restores() clears its restoring state and metrics().restoring immediately. */
+TEST(async_host_tier_restore_clears_restoring_metric_even_when_admission_is_capped) {
+    Fixture f;
+    f.build();
+    f.cfg.max_seqs = 2;
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(16, 8);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().running, 1);
+
+    const uint64_t b = f.submit(64, 4);
+    f.pc.pending_restore_ids.insert(b);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+
+    /* Cap admission to 1 (a is already running), then complete b's restore: b stays Waiting,
+     * yet metrics().restoring drops to 0 on the very step poll_restores() reports completion. */
+    CHECK_OK(f.sch.set_max_in_flight(1));
+    f.pc.complete_async_restore(b);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().restoring, 0);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+
+    /* Raising the cap admits b immediately on the next step. */
+    CHECK_OK(f.sch.set_max_in_flight(2));
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.metrics().running, 2);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+    (void)a;
+}
+
+/* On an idle engine, a cold request queued behind a parked async host-tier restore (whose
+ * reserved blocks temporarily leave no room) must stay Waiting rather than failing with
+ * admission_capacity / idle_admission. */
+TEST(cold_request_behind_in_flight_async_restore_waits_instead_of_failing_idle_capacity) {
+    for (int gate = 0; gate < 2; ++gate) {
+        Fixture f;
+        f.build(/*blocks=*/10, /*states=*/64);
+        f.cfg.prefill_room_gate = (gate != 0);
+        CHECK_OK(f.start());
+
+        /* Warm request A parks on async restore; simulate its restore reserving 8 of 10 blocks. */
+        const uint64_t a = f.submit(64, 4);
+        const uint64_t b = f.submit(64, 4);   /* needs 4 blocks, only 2 free while A restores */
+        f.pc.pending_restore_ids.insert(a);
+        std::vector<int32_t> held;
+        for (int i = 0; i < 8; ++i) held.push_back(f.kv.grab(0));
+
+        CHECK(f.sch.step() == nullptr);
+        CHECK_EQ(f.sch.metrics().restoring, 1);
+        CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Waiting);
+        CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+
+        /* Release simulated restore reservation and complete A; both requests run cleanly. */
+        for (int32_t blk : held) f.kv.release(0, blk);
+        f.pc.complete_async_restore(a);
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+        CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+        f.commit_plain();
+    }
+}
+
+/* Secondary warm waiters parked behind an active restore clear their restoring bit when the
+ * primary restore finishes or is cancelled, even if admission capacity prevents immediate entry. */
+TEST(secondary_warm_waiter_clears_restoring_when_primary_restore_finishes_or_cancels) {
+    Fixture f;
+    f.build();
+    f.cfg.max_seqs = 2;
+    CHECK_OK(f.start());
+
+    const uint64_t r0 = f.submit(16, 8);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+
+    const uint64_t a = f.submit(64, 4);
+    const uint64_t b = f.submit(64, 4);
+    f.pc.pending_restore_ids.insert(a);
+    f.pc.pending_restore_ids.insert(b);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().restoring, 2);
+
+    /* Cap admission to 1 (r0 is running), cancel A, and report secondary waiter B released by
+     * poll_restores (as Engine::poll_restore_locked does via PendingRestore::waiters). */
+    CHECK_OK(f.sch.set_max_in_flight(1));
+    CHECK_OK(f.sch.cancel(a));
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+    f.pc.pending_restore_ids.erase(b);
+    f.pc.newly_completed_ids.push_back(b);
+
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.metrics().restoring, 0);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+    /* Cancelling B now must NOT falsely increment prefix_restores_cancelled. */
+    const int64_t cancel_before = f.sch.metrics().prefix_restores_cancelled;
+    CHECK_OK(f.sch.cancel(b));
+    CHECK_EQ(f.sch.metrics().prefix_restores_cancelled, cancel_before);
+    (void)r0;
+}
+
+TEST(overdue_preempted_restoring_does_not_preempt_decoders_or_block_peers) {
+    /* Small pool: 20 blocks (320 tokens) so a 160-token overdue preempted request A (earlier
+     * arrival -> ahead_of(A, V)) and a 160-token decoder V cannot both fit at once without
+     * A's prefix hit. While A is parked on an async host-tier restore (s.restoring == true), V
+     * must admit without head-of-line blocking and keep decoding with zero forced preemptions. */
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+            /*windowed=*/false, /*linear=*/false);
+    f.cfg.preempt_wait_ms = 0;   /* overdue immediately once preempted */
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(160, 8);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.sch.preempt_until([] { return false; }), 1);
+    REQUIRE_EQ((int)f.sch.find(a)->state, (int)ReqState::Preempted);
+
+    /* Step once so overdue preempted A starts an async host-tier restore and parks (restoring=1). */
+    f.pc.pending_restore_ids.insert(a);
+    CHECK(f.sch.step() == nullptr);
+    REQUIRE_EQ(f.sch.metrics().restoring, 1);
+
+    /* Submit younger 160-token decoder V behind overdue restoring A: A must NOT head-of-line
+     * block V, and V must admit immediately. */
+    const uint64_t v = f.submit(160, 16);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(v)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Preempted);
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+    f.commit_plain();
+
+    /* Step again while V is actively decoding and overdue A (ahead_of(A, V)) is still restoring
+     * with no lookup credit yet: zero forced preemptions, V keeps decoding! */
+    const RadBatch* s2 = f.sch.step();
+    REQUIRE(s2 != nullptr);
+    CHECK_EQ((int)f.sch.find(v)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.metrics().preempt_forced, (int64_t)0);
+    CHECK_EQ(f.sch.metrics().restoring, 1);
+    f.commit_plain();
+
+    /* Completing A's async restore clears restoring metric immediately on the next step. */
+    f.pc.complete_async_restore(a);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.metrics().restoring, 0);
+    f.commit_plain();
+}
+
+/* When a primary restoring request cancels mid-flight, its transfer-stream DMA may still hold
+ * reserved KV blocks until the stream drains (pc->restore_active() == true while n_restoring_ ==
+ * 0). On an otherwise idle engine, a cold request waiting behind it must park rather than fail
+ * with RAD_E_NOMEM, and admit cleanly once the cancelled restore drains and frees its blocks. */
+TEST(cancelled_in_flight_restore_does_not_fail_cold_waiter_on_idle_engine) {
+    Fixture f;
+    f.build(/*blocks=*/16, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+            /*windowed=*/false, /*linear=*/false);
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(160, 4);
+    f.pc.pending_restore_ids.insert(a);
+    f.pc.restore_in_flight = true;
+    /* Simulate A's in-flight restore DMA holding 10 reserved blocks out of 16. */
+    std::vector<int32_t> reserved;
+    for (int i = 0; i < 10; ++i) reserved.push_back(f.kv.grab(0));
+
+    CHECK(f.sch.step() == nullptr);
+    REQUIRE_EQ(f.sch.metrics().restoring, 1);
+
+    /* Cancel A while its DMA is still draining (n_restoring_ drops to 0, restore_in_flight stays
+     * true), and submit a 160-token cold request B (needs 11 blocks; fits the 16-block pool once
+     * the 10 reserved blocks return, does not fit the 6 currently free blocks). */
+    CHECK_OK(f.sch.cancel(a));
+    CHECK_EQ(f.sch.metrics().restoring, 0);
+    const uint64_t b = f.submit(160, 4);
+
+    /* Step while engine is idle and restore_active() is still true: B must stay Waiting (not
+     * Failed!). */
+    CHECK(f.sch.step() == nullptr);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+
+    /* Now A's cancelled DMA drains and returns its 10 reserved blocks. */
+    for (int32_t blk : reserved) f.kv.release(0, blk);
+    f.pc.restore_in_flight = false;
+
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+    f.commit_plain();
+}
+
+/* --draft-hybrid-max (draft-042b): the engine widens the window (n_spec) past the head's depth
+ * (n_spec_head) under the fixed window; the hybrid's long-match copy then proposes up to the
+ * window, the head still its own depth. Without it the copy stays at the head's depth. */
+TEST(the_hybrid_max_lets_a_copy_fill_a_window_wider_than_the_head) {
+    for (const int hmax : { 0, 12 }) {
+        Fixture f;
+        f.build(/*blocks=*/4096, /*states=*/64);
+        f.cfg.draft_window = DraftWindow::Fixed;
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.prog.drafter.depth = 4;
+        f.cfg.n_spec = hmax > 0 ? hmax : 4;          /* what the engine leaves after widening */
+        f.cfg.n_spec_head = hmax > 0 ? 4 : 0;
+        f.cfg.draft_hybrid = true;
+        f.cfg.draft_hybrid_match = 8;
+        f.cfg.draft_hybrid_max = hmax;
+        CHECK_OK(f.start());
+        REQUIRE(f.sch.hybrid_enabled());
+        CHECK_EQ(f.sch.hybrid_max(), hmax);
+
+        const uint64_t rep = f.submit_periodic(160, 2000, 100, 8);
+        const uint64_t other = f.submit(160, 2000);
+        auto len = [&](uint64_t id) {
+            const Request* q = f.sch.find(id);
+            return (int64_t)(q->prompt.size() + q->output.size());
+        };
+        auto commit_next = [&]() {
+            const StepPlan& p = f.sch.plan();
+            std::vector<int32_t> a(p.e.size(), 0), t(p.e.size(), 0);
+            std::vector<uint8_t> e(p.e.size(), 0);
+            for (size_t i = 0; i < p.e.size(); ++i)
+                t[i] = p.e[i].seq == rep ? (int32_t)(100 + len(rep) % 8)
+                                         : (int32_t)(2000 + len(other));
+            Scheduler::StepResult res;
+            res.n_seq = (int)p.e.size();
+            res.n_accepted = a.data();
+            res.token = t.data();
+            res.eos = e.data();
+            CHECK_OK(f.sch.commit(res));
+        };
+        for (int t = 0;
+             t < 8 && (f.sch.find(rep)->output.empty() || f.sch.find(other)->output.empty()); ++t) {
+            REQUIRE(f.sch.step() != nullptr);
+            commit_next();
+        }
+        auto entry = [&](uint64_t id) -> const StepEntry* {
+            for (const StepEntry& e : f.sch.plan().e)
+                if (e.seq == id) return &e;
+            return nullptr;
+        };
+        CHECK_OK(f.set_draft(rep, { 21, 22, 23, 24 }));
+        CHECK_OK(f.set_draft(other, { 21, 22, 23, 24 }));
+        const int64_t L = len(rep);
+        REQUIRE(f.sch.step() != nullptr);
+        const StepEntry* er = entry(rep);
+        const StepEntry* eo = entry(other);
+        REQUIRE(er != nullptr);
+        REQUIRE(eo != nullptr);
+        /* the copy: the window when widened, the head's depth otherwise */
+        CHECK(er->ngram);
+        CHECK_EQ(er->n_spec, hmax > 0 ? hmax : 4);
+        CHECK_EQ(er->draft[0], (int32_t)(100 + L % 8));
+        CHECK_EQ(er->draft[er->n_spec - 1], (int32_t)(100 + (L + er->n_spec - 1) % 8));
+        /* the head keeps its four */
+        CHECK(!eo->ngram);
+        CHECK_EQ(eo->n_spec, 4);
+        CHECK_EQ(eo->draft[0], 21);
+        commit_next();
+    }
+}
+
+/* Post-publish reserve trimming must spare the chain just published so a conversation > 3/4 of
+ * the KV pool that recomputed its head never has its own head entries trimmed away. */
+TEST(publish_prefix_trims_sparing_the_just_published_chain) {
+    Fixture f(/*blocks=*/32, /*states=*/32);
+    CHECK_OK(f.start());
+
+    const uint64_t id = f.submit(28 * 16, /*max_tokens=*/1);
+    REQUIRE(id != 0);
+    while (f.sch.find(id)->state != ReqState::Finished) {
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+    }
+    REQUIRE_EQ(f.pc.published.size(), 1u);
+    REQUIRE_EQ(f.pc.spared_trims.size(), 1u);
+    CHECK_EQ(f.pc.spared_trims[0].id, id);
+    CHECK_EQ(f.pc.spared_trims[0].n_tokens, f.pc.published[0].n_tokens);
+    CHECK_EQ(f.pc.spared_trims[0].n_entries, 4ll);
 }

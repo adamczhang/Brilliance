@@ -15,11 +15,13 @@
 #include "gen/audio_driver.h"
 #include "gen/video_driver.h"
 #include "gen/shape_driver.h"
+#include "gen/filter_driver.h"
 
 #include "build/startup.h"
 #include "format/tunecache.h"
 #include "build/rad_build.h"
 #include "device/device.h"
+#include "device/aql.h"
 #include "device/directio.h"
 #include "format/radfile.h"
 #include "format/rope_override.h"
@@ -1166,16 +1168,41 @@ bool is_container(const std::string& path) {
 }  /* namespace */
 
 WeightSourceFn Engine::sources() const {
-    /* --weight-sidecar: a sidecar's entry answers before the container's of the same name. */
-    if (file_ && side_) {
-        const WeightSourceFn side = rad_container_sources(*side_), main = rad_container_sources(*file_);
-        return [side, main](const std::string& name, const Program& prog, WeightSource* out) {
-            const int st = side(name, prog, out);
-            return st == RAD_E_NOTFOUND ? main(name, prog, out) : st;
+    /* --weight-sidecar: a sidecar's entry answers before the container's of the same name.
+     * Brilliance: side_ (a replacing sidecar or the drafter) first, then ext_ (an extension
+     * sidecar), then the container; the names of the three never overlap except where a
+     * replacing sidecar stands in for the container's. */
+    if (file_ && (side_ || ext_)) {
+        const WeightSourceFn main = rad_container_sources(*file_);
+        const WeightSourceFn side = side_ ? rad_container_sources(*side_) : WeightSourceFn{};
+        const WeightSourceFn ext = ext_ ? rad_container_sources(*ext_) : WeightSourceFn{};
+        return [side, ext, main](const std::string& name, const Program& prog, WeightSource* out) {
+            if (side) {
+                const int st = side(name, prog, out);
+                if (st != RAD_E_NOTFOUND) return st;
+            }
+            if (ext) {
+                const int st = ext(name, prog, out);
+                if (st != RAD_E_NOTFOUND) return st;
+            }
+            return main(name, prog, out);
         };
     }
     if (file_) return rad_container_sources(*file_);
     return ckpt_src_ ? ckpt_src_->fn() : WeightSourceFn{};
+}
+
+/* Brilliance: see engine.h. side_ before ext_, the order sources() answers in. */
+const RadFileEntry* Engine::side_entry(const std::string& name, const RadFile** from) const {
+    *from = nullptr;
+    for (const RadFile* f : { side_.get(), ext_.get() }) {
+        if (!f) continue;
+        if (const RadFileEntry* e = f->find(name)) {
+            *from = f;
+            return e;
+        }
+    }
+    return nullptr;
 }
 
 /* --weight-sidecar FILE, a container rad-sidecar wrote from the model's container: each of its
@@ -1187,6 +1214,9 @@ WeightSourceFn Engine::sources() const {
  * another size or architecture, an entry the container does not hold or holds at another rank or
  * shape, a routed expert's entry (experts sit at a fixed stride the container's own expert
  * directory addresses). Empty (the default): no second file, the container answers alone.
+ * A sidecar that states sidecar.added_entries (rad-sidecar --add) also serves entries the container
+ * lacks, as weights a plugin declares beyond it; one that replaces nothing is not bound to the
+ * container's size.
  *
  * Brilliance: an extension sidecar (`sidecar.kind` = extension; rad-sidecar --mmproj writes one
  * from llama.cpp's mmproj) adds what the container lacks instead: every entry is a name the
@@ -1194,15 +1224,11 @@ WeightSourceFn Engine::sources() const {
  * processor.*, radiance.encoder, ...) joins the model's, refused where it would change a value the
  * container states. The text container stays as it is (Mistral Medium 3.5's 78 GB). */
 int Engine::open_weight_sidecar() {
-    if (side_is_drafter_) {
-        if (!cfg_.weight_sidecar.empty()) {
-            RAD_ERR("--weight-sidecar %s and --draft-model %s are served from the same second "
-                    "container slot; give one", cfg_.weight_sidecar.c_str(), cfg_.draft_model.c_str());
-            return RAD_E_INVAL;
-        }
-        return RAD_OK;
-    }
-    side_.reset();
+    /* Brilliance: an extension sidecar has a slot of its own (ext_) and serves beside a drafter;
+     * a replacing sidecar shares side_ with the drafter and is refused beside one, below, once
+     * the file says which it is. */
+    ext_.reset();
+    if (!side_is_drafter_) side_.reset();
     if (cfg_.weight_sidecar.empty()) return RAD_OK;
     const char* path = cfg_.weight_sidecar.c_str();
     if (!file_) {
@@ -1221,13 +1247,9 @@ int Engine::open_weight_sidecar() {
     }
     auto side = std::make_unique<RadFile>();
     RAD_TRY(side->open(path));
-    int64_t of_bytes = -1;
-    if (!side->get_i("sidecar.container_bytes", &of_bytes) || of_bytes != file_->size()) {
-        RAD_ERR("--weight-sidecar %s: it was written from a container of %lld bytes, and %s holds %lld; "
-                "a sidecar serves only the container rad-sidecar read", path, (long long)of_bytes,
-                cfg_.model.c_str(), (long long)file_->size());
-        return RAD_E_FORMAT;
-    }
+    int64_t of_bytes = -1, adds = 0;
+    const bool bound = side->get_i("sidecar.container_bytes", &of_bytes) && of_bytes == file_->size();
+    side->get_i("sidecar.added_entries", &adds);
     const std::string a_side = side->str(side->header().arch_id), a_main = file_->str(file_->header().arch_id);
     if (a_side != a_main) {
         RAD_ERR("--weight-sidecar %s: its architecture is '%s', the container's '%s'", path,
@@ -1240,16 +1262,40 @@ int Engine::open_weight_sidecar() {
     }
     const bool extension = !std::strcmp(side->get_s("sidecar.kind", ""), "extension");
     if (extension) return open_extension_sidecar(std::move(side));
-    int64_t bytes = 0, replaced = 0;
+    if (side_is_drafter_) {
+        RAD_ERR("--weight-sidecar %s replaces entries of %s, and --draft-model %s is served from the "
+                "same second container slot; give one (an extension sidecar, such as a picture tower "
+                "rad-sidecar --mmproj writes, serves beside a drafter)", path, cfg_.model.c_str(),
+                cfg_.draft_model.c_str());
+        return RAD_E_INVAL;
+    }
+    int64_t bytes = 0, replaced = 0, added = 0, added_bytes = 0, n_replaced = 0;
     std::map<std::string, int> forms;
     for (int64_t i = 0; i < side->entry_count(); ++i) {
         const RadFileEntry& s = side->entry(i);
         const std::string name = side->str(s.name);
         const RadFileEntry* m = file_->find(name);
+        if (!m && adds > 0) {
+            if (s.expert >= 0 || !rad_enc_valid(&side->encoding(s))) {
+                RAD_ERR("--weight-sidecar %s: added '%s' is an expert's or carries a malformed encoding", path,
+                        name.c_str());
+                return RAD_E_FORMAT;
+            }
+            ++added;
+            added_bytes += (int64_t)s.bytes;
+            continue;
+        }
         if (!m) {
             RAD_ERR("--weight-sidecar %s: '%s' is not an entry of %s", path, name.c_str(), cfg_.model.c_str());
             return RAD_E_NOTFOUND;
         }
+        if (!bound) {
+            RAD_ERR("--weight-sidecar %s: it was written from a container of %lld bytes, and %s holds %lld; "
+                    "a sidecar serves only the container rad-sidecar read", path, (long long)of_bytes,
+                    cfg_.model.c_str(), (long long)file_->size());
+            return RAD_E_FORMAT;
+        }
+        ++n_replaced;
         bool same = s.rank == m->rank;
         for (uint32_t k = 0; same && k < s.rank && k < RAD_MAX_RANK; ++k) same = s.shape[k] == m->shape[k];
         if (!same) {
@@ -1277,8 +1323,11 @@ int Engine::open_weight_sidecar() {
     std::string fl;
     for (const auto& [f, n] : forms) fl += fmt("%s%d x %s", fl.empty() ? "" : ", ", n, f.c_str());
     RAD_INFO("weight sidecar: %lld entries, %s in place of the container's %s, read from %s "
-             "(--weight-sidecar): %s", (long long)side->entry_count(), humanb(bytes).c_str(),
+             "(--weight-sidecar): %s", (long long)n_replaced, humanb(bytes).c_str(),
              humanb(replaced).c_str(), path, fl.c_str());
+    if (added)
+        RAD_INFO("weight sidecar: %lld entries the container lacks, %s, added (sidecar.added_entries)",
+                 (long long)added, humanb(added_bytes).c_str());
     side_ = std::move(side);
     return RAD_OK;
 }
@@ -1295,6 +1344,14 @@ int Engine::open_extension_sidecar(std::unique_ptr<RadFile> side) {
             RAD_ERR("--weight-sidecar %s: '%s' is already an entry of %s; an extension sidecar adds "
                     "weights the container lacks and replaces none", path, name.c_str(),
                     cfg_.model.c_str());
+            return RAD_E_INVAL;
+        }
+        /* Brilliance: beside a drafter (side_), the tower and the head never resolve to each other's
+         * weights: no name of one is a name of the other. */
+        if (side_is_drafter_ && side_ && side_->find(name)) {
+            RAD_ERR("--weight-sidecar %s: '%s' is an entry of the draft model %s too; an extension "
+                    "sidecar served beside a drafter shares no weight name with it", path,
+                    name.c_str(), cfg_.draft_model.c_str());
             return RAD_E_INVAL;
         }
         if (s.expert >= 0) {
@@ -1315,6 +1372,14 @@ int Engine::open_extension_sidecar(std::unique_ptr<RadFile> side) {
         const RadFileKV& kv = side->meta_at(i);
         const std::string key = side->str(kv.key);
         if (key.rfind("sidecar.", 0) == 0) continue;
+        /* Brilliance: the drafter's configuration is its own file's; an extension beside it adds
+         * nothing under `draft.` or `drafter.`. */
+        if (side_is_drafter_ && (key.rfind("draft.", 0) == 0 || key.rfind("drafter.", 0) == 0)) {
+            RAD_ERR("--weight-sidecar %s: its metadata '%s' is a drafter's key, and the draft model %s "
+                    "states the drafter; an extension sidecar served beside a drafter adds none",
+                    path, key.c_str(), cfg_.draft_model.c_str());
+            return RAD_E_INVAL;
+        }
         std::string val;
         switch (kv.type) {
             case RAD_P_INT:  val = fmt("%lld", (long long)kv.v.i); break;
@@ -1344,9 +1409,10 @@ int Engine::open_extension_sidecar(std::unique_ptr<RadFile> side) {
     meta_.kv_key = meta_kv_kp_.data();
     meta_.kv_val = meta_kv_vp_.data();
     RAD_INFO("weight sidecar (extension): %lld entries, %s added to %s, and %lld metadata keys, "
-             "read from %s (--weight-sidecar)", (long long)side->entry_count(),
-             humanb(bytes).c_str(), cfg_.model.c_str(), (long long)added, path);
-    side_ = std::move(side);
+             "read from %s (--weight-sidecar)%s", (long long)side->entry_count(),
+             humanb(bytes).c_str(), cfg_.model.c_str(), (long long)added, path,
+             side_is_drafter_ ? ", beside the draft model" : "");
+    ext_ = std::move(side);   /* Brilliance: its own slot (ext_), so a drafter keeps side_ */
     return RAD_OK;
 }
 
@@ -1641,6 +1707,32 @@ int Engine::load_plugins() {
         /* Brilliance (ppcfast-041): a job's rank fails its declare at the first refused instance. */
         reg_->set_init_fail_fast(cfg_.ppc_rank >= 0);
     }
+    /* This model's plugin options (rad_abi.h): checked against what the loaded plugins declare
+     * (the fleet has done so from the file, before loading; an engine started on its own has not),
+     * each plugin getting its own. An architecture plugin reads them from the meta, a kernel's
+     * init from its parameters (Registry::init_instance). */
+    {
+        std::vector<PluginOptionSchema> declared;
+        for (const Plugin& pl : reg_->plugins()) declared.push_back({ pl.name, pl.options });
+        /* A plugin the file names that this machine does not load (it declined the card at open)
+         * passed the fleet's check, which reads declarations without opening anything; it has
+         * nothing here to receive its options, so they are set aside rather than refused. */
+        PluginOptionSettings mine;
+        for (const auto& [plugin, keys] : cfg_.plugin_options) {
+            if (reg_->plugin(plugin)) mine[plugin] = keys;
+            else RAD_WARN("plugin-options for '%s' are not applied: that plugin is not loaded here",
+                          plugin.c_str());
+        }
+        auto resolved = std::make_shared<ResolvedPluginOptions>();
+        RAD_TRY(resolve_plugin_options(declared, mine, resolved.get()));
+        for (const std::string& l : describe_plugin_options(*resolved))
+            RAD_INFO("plugin options: %s", l.c_str());
+        reg_->set_plugin_options(resolved);
+        plugin_options_ = resolved;
+        const Geometry* own = resolved->params(plugins_.arch_plugin);
+        meta_.options   = own ? own->params() : nullptr;
+        meta_.n_options = own ? own->n_params() : 0;
+    }
     /* Whether this engine serves bounded all-reduce scratch is the model's answer, not a key: the
      * block that builds the rows knows whether its pool is worth bounding
      * (RadArchProbe::ar_slots_bounded), and a model that says nothing - every model whose rows have
@@ -1665,6 +1757,21 @@ int Engine::load_plugins() {
     return RAD_OK;
 }
 
+/* The metadata a declare sees (core/build/declare_meta.h): meta_ itself, unless --draft-hybrid-max
+ * widened the verify window past the head, when a copy also states the head's depth
+ * (RAD_META_DRAFT_HEAD_SPEC, read by rad_head_spec()). meta_ is never changed. */
+const RadModelMeta& Engine::declare_meta() {
+    const bool widened = cfg_.draft_hybrid && !cfg_.draft_suffix && cfg_.n_spec_head > 0 &&
+                         cfg_.n_spec_head < cfg_.n_spec;
+    if (!widened) return meta_;
+    /* Built once and kept: every rank's Program (and a later probe declare) holds pointers into
+     * it, so it is never rebuilt under them. */
+    const std::string head = std::to_string(cfg_.n_spec_head);
+    if (decl_meta_.k.empty() || decl_meta_.v.back() != head)
+        return declare_meta_with(meta_, RAD_META_DRAFT_HEAD_SPEC, head, &decl_meta_);
+    return decl_meta_.meta;
+}
+
 RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     RadBuildCtx bc{};
     bc.rank       = rank;
@@ -1674,7 +1781,9 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.max_seqs   = cfg_.max_seqs;
     bc.max_ctx    = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
     bc.max_spec   = cfg_.n_spec;
-    bc.draft_head_off = cfg_.spec_ngram > 0 ? 1 : 0;
+    /* 2: the verify-cost harness (--debug-draft-oracle with --spec-ngram) also leaves out a
+     * DFlash2 drafter (rad_ctx_dflash_head), which the plugins declare at any max_spec. */
+    bc.draft_head_off = cfg_.spec_ngram <= 0 ? 0 : cfg_.debug_draft_oracle.empty() ? 1 : 2;
     bc.expert_split = cfg_.expert_split.empty() ? nullptr : cfg_.expert_split.c_str();
     bc.dspark_walk = cfg_.dspark_walk ? 1 : 0;
     bc.draft_tree = draft_tree_ ? 1 : 0;
@@ -1733,7 +1842,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
      * declare only (the direction table never changes); the per-request switch rides the derived
      * mask, not this struct. */
     if (cvec_.loaded() && rank >= 0 && rank < (int) cvec_views_.size() &&
-        cvec_views_[(size_t) rank].dir)
+        (cvec_views_[(size_t) rank].dir || cvec_views_[(size_t) rank].tgate_tbl))
         bc.cvec = &cvec_views_[(size_t) rank];
     return bc;
 }
@@ -1762,6 +1871,11 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
         control_vector_load(file, arch, meta_.n_embd, meta_.n_layers, &cv, &why) != RAD_OK) {
         RAD_ERR("--control-vector-slots: %s", why.c_str());
         return RAD_E_INVAL;
+    }
+    if (!file.empty() && (cv.is_cast() || cv.has_token_gates() || cv.per_stream || cv.rank > 1)) {
+        RAD_ERR("--control-vector-slots: %s: CAST, per-stream, and multi-rank packages are not "
+                "supported with --control-vector-slots", file.c_str());
+        return RAD_E_UNSUPPORTED;
     }
     /* The whole table, each layer above 0 declared with the found file's scale where it steers and
      * 1 elsewhere: what a slot holds is folded into its rows against these
@@ -1796,7 +1910,10 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
     return RAD_OK;
 }
 
-/* Timed 256 MiB D2D copy for load-time sharding decisions (driver clock reads idle). */
+/* Timed 256 MiB D2D copy for load-time sharding decisions (driver clock reads idle). The best of
+ * kTimed copies: an idle card's memory clock ramps over the first few, and one copy finishes
+ * before it does. A headless 7900 XTX idling at 96 MHz times 315, then 382, then 703 GB/s on
+ * three back-to-back copies; the display card, already at its top state, times ~717 on each. */
 static int64_t measure_mem_bw(int device) {
     const int64_t bytes = 256LL << 20;
     if (rad_dev_set(device) < 0) return 0;
@@ -1805,21 +1922,30 @@ static int64_t measure_mem_bw(int device) {
     RadStream s = 0;
     RadEvent e0 = 0, e1 = 0;
     int64_t bw = 0;
+    /* The two events' timestamps need CP profiling, which is off by default; on just for this copy. */
+    const bool was_profiling = aql::profiling_enabled();
+    aql::set_profiling_enabled(true);
     if (src && dst && rad_stream_create(&s, 0) >= 0 && rad_event_create(&e0) >= 0 &&
         rad_event_create(&e1) >= 0) {
         rad_memcpy_async(dst, src, bytes, s);       /* fault the pages in before timing them */
         if (rad_stream_sync(s) >= 0) {
-            rad_event_record(e0, s);
-            rad_memcpy_async(dst, src, bytes, s);
-            rad_event_record(e1, s);
-            float ms = 0.f;
-            if (rad_event_sync(e1) >= 0 && rad_event_elapsed_ms(e0, e1, &ms) >= 0 && ms > 0.f)
-                bw = (int64_t)(2.0 * (double)bytes * 1000.0 / (double)ms);
+            constexpr int kTimed = 5;
+            for (int i = 0; i < kTimed; ++i) {
+                rad_event_record(e0, s);
+                rad_memcpy_async(dst, src, bytes, s);
+                rad_event_record(e1, s);
+                float ms = 0.f;
+                if (rad_event_sync(e1) < 0 || rad_event_elapsed_ms(e0, e1, &ms) < 0 || ms <= 0.f)
+                    break;
+                const int64_t b = (int64_t)(2.0 * (double)bytes * 1000.0 / (double)ms);
+                if (b > bw) bw = b;
+            }
         }
     }
     if (e1) rad_event_destroy(e1);
     if (e0) rad_event_destroy(e0);
     if (s) rad_stream_destroy(s);
+    aql::set_profiling_enabled(was_profiling);
     if (dst) rad_dev_free(dst, RAD_MEM_DEVICE);
     if (src) rad_dev_free(src, RAD_MEM_DEVICE);
     return bw;
@@ -1965,6 +2091,23 @@ int Engine::declare() {
                 decide("--max-model-len", std::to_string(cfg_.max_ctx),
                        "an audio generator: the longest prompt and every frame of the longest "
                        "piece");
+            }
+            if (cfg_.mm_max_patches < 0) cfg_.mm_max_patches = 0;
+            if (cfg_.n_spec < 0) cfg_.n_spec = 0;
+            cfg_.prefix_cache = false;
+        } else if (pb.gen_rows > 0 && pb.gen_filter) {
+            if (!cfg_.given.count("--max-num-batched-tokens")) {
+                cfg_.max_tok = pb.gen_rows;
+                decide("--max-num-batched-tokens", std::to_string(cfg_.max_tok),
+                       "an image filter: a tile's pixels");
+            }
+            if (!cfg_.given.count("--max-num-seqs")) {
+                cfg_.max_seqs = 1;
+                decide("--max-num-seqs", "1", "an image filter: a pass is one tile of one picture");
+            }
+            if (!cfg_.given.count("--max-model-len") && cfg_.max_ctx == 0) {
+                cfg_.max_ctx = pb.gen_rows;
+                decide("--max-model-len", std::to_string(cfg_.max_ctx), "an image filter: a tile's pixels");
             }
             if (cfg_.mm_max_patches < 0) cfg_.mm_max_patches = 0;
             if (cfg_.n_spec < 0) cfg_.n_spec = 0;
@@ -2283,6 +2426,34 @@ int Engine::declare() {
                  (double)cfg_.draft_suffix_min_score, cfg_.n_spec_head, window);
         decide("draft suffix", "on", "--draft-suffix on");
     }
+    /* --draft-hybrid-max N (draft-042b): the hybrid's prompt-lookup copy may verify up to N drafts,
+     * past the head's own depth. As --draft-suffix does for a serial head, the verify window every
+     * consumer of `n_spec` sees becomes N, and the head keeps its depth in `n_spec_head`; a block
+     * drafter (DFlash2) keeps its trained block through the metadata key RAD_META_DRAFT_HEAD_SPEC
+     * (Engine::declare_meta, rad_head_spec), which the
+     * plugin must honour (checked after declare). A chain only, and the fixed window: the
+     * adaptive window and the draft-depth rule choose a head's depth, not a copy's. */
+    if (cfg_.draft_hybrid_max > 0 && cfg_.n_spec > 0 && cfg_.draft_hybrid_max > cfg_.n_spec) {
+        const char* bad = nullptr;
+        if (!cfg_.draft_hybrid)                            bad = "it widens --draft-hybrid's copies; turn --draft-hybrid on";
+        else if (cfg_.draft_suffix)                        bad = "it cannot be combined with --draft-suffix (both widen the window)";
+        else if (draft_tree_)                              bad = "it needs a drafter's chain, not a tree";
+        else if (cfg_.draft_window == DraftWindow::Adaptive) bad = "it needs the fixed window (--draft-window fixed)";
+        else if (cfg_.draft_depth_adaptive)                bad = "it cannot be combined with --draft-depth adaptive";
+        else if (cfg_.spec_ngram > 0)                      bad = "prompt lookup alone (--spec-ngram) has no head to keep apart";
+        if (bad) {
+            RAD_ERR("--draft-hybrid-max %d: %s", cfg_.draft_hybrid_max, bad);
+            return RAD_E_UNSUPPORTED;
+        }
+        cfg_.n_spec_head = cfg_.n_spec;
+        cfg_.n_spec      = cfg_.draft_hybrid_max;
+        RAD_INFO("draft hybrid max: a prompt-lookup copy verifies up to %d draft(s); the head drafts %d, "
+                 "the verify window is %d row(s)", cfg_.n_spec, cfg_.n_spec_head, cfg_.n_spec + 1);
+        decide("draft hybrid max", std::to_string(cfg_.n_spec), "--draft-hybrid-max");
+    } else if (cfg_.draft_hybrid_max > 0 && cfg_.n_spec > 0 && cfg_.draft_hybrid_max < cfg_.n_spec) {
+        RAD_WARN("--draft-hybrid-max %d is under the head's depth %d; the copies stay at the head's depth",
+                 cfg_.draft_hybrid_max, cfg_.n_spec);
+    }
     /* The audio encoder's pass: the plugin's longest clip, when the model file carries an audio
      * encoder (`radiance.encoder` names one) and the deployment is not text-only. */
     if (cfg_.mm_audio_frames < 0) {
@@ -2359,7 +2530,9 @@ int Engine::declare() {
 
     /* Control vectors are resolved before any rank declares, because the plugin reads the
      * direction table from RadBuildCtx. Only `--control-vector off|on` loads one; without it
-     * nothing is looked for and the graph declares no projection op. With it, a plugin that does
+     * nothing is looked for and the graph declares no projection op. An explicit
+     * `--control-vector-file` names the file instead of discovery, and a named file that does
+     * not load is refused rather than fallen back from. With the feature on, a plugin that does
      * not apply control vectors (RadArchProbe::control_vector_ok), no file found, or a file that
      * does not fit this model is refused: the operator asked for the feature. The operation's
      * parameters come from the package's own JSON. The flag's value is the request default. */
@@ -2376,7 +2549,11 @@ int Engine::declare() {
         }
         const std::string arch = meta_.arch_id ? meta_.arch_id : "";
         std::string proj_path, tried;
-        (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home, &proj_path, &tried);
+        if (!cfg_.control_vector_file.empty()) {
+            proj_path = cfg_.control_vector_file;
+        } else {
+            (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home, &proj_path, &tried);
+        }
         std::string why;
         if (cfg_.control_vector_slots > 0) {
             /* A table of slots, uploaded to while serving. */
@@ -2400,6 +2577,12 @@ int Engine::declare() {
          * request that could carry the field. */
         const bool default_on = cfg_.control_vector == "on";
         cvec_default_.store(default_on);
+        if (cvec_.is_cast() || cvec_.has_token_gates()) {
+            cvec_set_cast_mode(&cvec_cast_, true, cvec_.cast_think_after, cvec_.is_cast(),
+                               control_vector_cast_trace_enabled());
+        } else {
+            cvec_set_cast_mode(&cvec_cast_, false);
+        }
         if (cvec_slots_) {
             const bool filled = cvec_slots_->has(kCvecDefaultSlot);
             RAD_INFO("control vectors: %d slots of %lld x %lld; slot '%s' %s%s -- default %s",
@@ -2424,6 +2607,7 @@ int Engine::declare() {
         }
     } else {
         cvec_default_.store(false);
+        cvec_set_cast_mode(&cvec_cast_, false);
     }
 
     /* --expert-profile, read before the declare: the planner ranks residency by it, and a plugin
@@ -2471,7 +2655,7 @@ int Engine::declare() {
             ld.cfg = &cfg_.lora;
             ld.targets = lora_targets_;
             ld.sites_out = &r->lora_sites;
-            st[pos] = rad_tools_declare(plugins_, meta_, bc, &r->program,
+            st[pos] = rad_tools_declare(plugins_, declare_meta(), bc, &r->program,
                                                [this, ri](RadBuilder* bb, int64_t lw) {
                                                    return declare_sampler(ri, bb, lw);
                                                },
@@ -2620,6 +2804,18 @@ int Engine::declare() {
                 "num-speculative-tokens)", drafter_.name, cfg_.draft_suffix_max, cfg_.n_spec_head);
         return RAD_E_UNSUPPORTED;
     }
+    /* --draft-hybrid-max widened the window past the head: the drafter the plugin declared must be
+     * the head's depth. A plugin that sizes its block from max_spec alone (built before
+     * the metadata key RAD_META_DRAFT_HEAD_SPEC) would run a block the drafter was not trained at. */
+    if (cfg_.draft_hybrid && cfg_.n_spec_head > 0 && cfg_.n_spec_head < cfg_.n_spec &&
+        !cfg_.draft_suffix && drafter_.kind != RAD_DRAFT_NONE &&
+        (int)drafter_.depth != cfg_.n_spec_head) {
+        RAD_ERR("--draft-hybrid-max %d: '%s' declared %d draft(s), not the head's %d -- this "
+                "architecture plugin sizes its drafter from the verify window "
+                "(it does not read " RAD_META_DRAFT_HEAD_SPEC "); serve it without --draft-hybrid-max",
+                cfg_.n_spec, drafter_.name, (int)drafter_.depth, cfg_.n_spec_head);
+        return RAD_E_UNSUPPORTED;
+    }
     if (cfg_.draft_suffix && drafter_.kind == RAD_DRAFT_BLOCK && tree_) {
         RAD_ERR("--draft-suffix on: '%s' proposes a tree; the suffix selector replaces a chain "
                 "(--draft-tree off)", drafter_.name);
@@ -2764,7 +2960,7 @@ void Engine::probe_arena_levels() {
                     LoraDeclare ld;
                     ld.cfg = &cfg_.lora;
                     ld.targets = lora_targets_;
-                    const int st = rad_tools_declare(plugins_, meta_, bc, &probe,
+                    const int st = rad_tools_declare(plugins_, declare_meta(), bc, &probe,
                                                      [this, &r](RadBuilder* bb, int64_t lw) {
                                                          return declare_sampler(r.index, bb, lw,
                                                                                 true);
@@ -3024,14 +3220,25 @@ int Engine::plan() {
                 const int64_t MiB = 1ll << 20;
                 /* A generator's one request holds every branch at once, each up to the whole
                  * length (guided speech holds two pieces for the whole piece, so nothing in flight
-                 * waits for KV). Short of that, on cards other models fill, the cache cannot grow
-                 * and such a request could never start. */
-                const int64_t one =
+                 * waits for KV). Cap at max_seqs * ctx (what f.kv_ceiling covers) so max-num-seqs 1
+                 * does not ask pool_mib_for_tokens for 2 * ctx inside a 1 * ctx ceiling and drop
+                 * kv_one to 0. */
+                int64_t one =
                     r->program.is_audio_generator() ? ctx * (r->program.audio_gen.branches == 1 ? 1 : 2)
                     : r->program.is_generator()     ? ctx * 2
                                                     : ctx;
-                const int64_t need = probe.pool_mib_for_tokens(one, (f.kv_ceiling + MiB - 1) / MiB);
+                const int64_t cap_tok = (int64_t)cfg_.max_seqs * ctx;
+                if (cap_tok > 0 && one > cap_tok) one = cap_tok;
+                const int64_t cap_mib =
+                    f.kv_ceiling > 0 ? (f.kv_ceiling + MiB - 1) / MiB : (f.capacity / MiB);
+                const int64_t floor_tok = one > 0 ? one : std::max<int64_t>(cfg_.max_tok, 1);
+                int64_t need = probe.pool_mib_for_tokens(floor_tok, cap_mib);
+                if (need < 0 && floor_tok > 1) need = probe.pool_mib_for_tokens(1, cap_mib);
                 if (need >= 0) f.kv_one = need * MiB;
+                /* Even if pool_mib_for_tokens fails, vram_kv must still cover fixed per-sequence
+                 * recurrent/conv state so configure_kv() never fails on fixed costs in fleet mode. */
+                const int64_t fixed_up = ((f.kv_fixed + MiB - 1) / MiB) * MiB;
+                if (f.kv_one < fixed_up) f.kv_one = fixed_up;
                 kv_floor = std::max(kv_floor, f.kv_one);
             }
             /* The step batch's device staging, reserved by the scheduler after this split: block
@@ -3046,6 +3253,7 @@ int Engine::plan() {
             f.staging = r->program.is_generator()       ? gen::Driver::device_bytes(r->program)
                       : r->program.is_audio_generator() ? gen::AudioDriver::device_bytes(r->program)
                       : r->program.is_video_generator() ? gen::VideoDriver::device_bytes(r->program)
+                      : r->program.is_image_filter() ? gen::FilterDriver::device_bytes(r->program)
                       : r->program.is_shape_generator() ? gen::ShapeDriver::device_bytes(r->program)
                                                         : BatchBuilder::device_bytes(r->program, cfg_, kg);
             if (f.staging < 0) return RAD_E_INVAL;
@@ -3133,7 +3341,7 @@ int Engine::plan() {
         /* The direction table was allocated in declare(); it is not part of the program, and
          * claiming its bytes back keeps a deployment that offers a vector planning against the
          * same card as one that does not (VramFacts::held_out). */
-        const int64_t cvec_bytes = cvec_.loaded() ? (int64_t) cvec_.dir.size() * 4 : 0;
+        const int64_t cvec_bytes = control_vector_device_bytes(cvec_);
         for (VramFacts& f : facts) f.held_out = cvec_bytes;
         /* In a fleet of several models the fleet grants this engine its part of each card
          * (fleet/broker.h); everything after splits the grant as it would the card. The free
@@ -5633,7 +5841,8 @@ int Engine::load_weights() {
              * giving the encoding and logical shape the share is cut in. With --weight-sidecar, a weight
              * sidecar's entry stands in for the container's of the same name (open_weight_sidecar);
              * its planes are staged like a checkpoint's, read by the workers, not the sweep. */
-            const RadFileEntry* se = side_ ? side_->find(w.source) : nullptr;
+            const RadFile* sf_of = nullptr;   /* Brilliance: side_ or ext_, whichever holds it */
+            const RadFileEntry* se = side_entry(w.source, &sf_of);
             const RadFileEntry* e = se ? nullptr : file_ ? file_->find(w.source) : nullptr;
             const CkptWeight* cw = ckpt_src_ ? ckpt_src_->find(w.source) : nullptr;
             if (!e && !cw && !se) {
@@ -5648,7 +5857,7 @@ int Engine::load_weights() {
                 ++n_missing;
                 continue;
             }
-            const RadEncoding& src_enc = se ? side_->encoding(*se) : e ? file_->encoding(*e) : cw->enc;
+            const RadEncoding& src_enc = se ? sf_of->encoding(*se) : e ? file_->encoding(*e) : cw->enc;
             const uint32_t src_rank = se ? se->rank : e ? e->rank : cw->rank;
             const int64_t* src_shape = se ? se->shape : e ? e->shape : cw->shape;
 
@@ -5660,7 +5869,7 @@ int Engine::load_weights() {
                 rad_enc_format(&src_enc, have, sizeof have);
                 RAD_ERR("rank %d: '%s' was declared against '%s' as %s, and %s holds it as %s",
                         r->index, w.name.c_str(), w.source.c_str(), want,
-                        se ? side_->path() : cfg_.model.c_str(), have);
+                        se ? sf_of->path() : cfg_.model.c_str(), have);
                 return RAD_E_FORMAT;
             }
 
@@ -5686,7 +5895,7 @@ int Engine::load_weights() {
             if (se && (w.tier == Tier::Mapped || w.tier == Tier::SSD)) {
                 RAD_ERR("rank %d: '%s' comes from the weight sidecar %s (--weight-sidecar) and was "
                         "placed on the %s tier, which reads the container where it lies; a sidecar's "
-                        "weight is loaded into a pool", r->index, w.name.c_str(), side_->path(),
+                        "weight is loaded into a pool", r->index, w.name.c_str(), sf_of->path(),
                         tier_name(w.tier));
                 return RAD_E_STATE;
             }
@@ -5885,7 +6094,7 @@ int Engine::load_weights() {
                 std::vector<int64_t> offs(sw.plane_off, sw.plane_off + w.n_sel);
                 const std::string name = w.name;
                 if (se) {
-                    const RadFile* sf = side_.get();
+                    const RadFile* sf = sf_of;
                     sw.fill = [sf, se, shares, sel, offs, name](uint8_t* in) -> int {
                         return fill_from_sidecar(*sf, *se, shares, sel, offs, name, in);
                     };
@@ -5980,10 +6189,12 @@ int Engine::load_weights() {
     RAD_INFO("load: %lld weights, %s placed from %s of %s read", (long long)n_loaded,
              humanb(total).c_str(), humanb(read_bytes).c_str(),
              file_ ? "container" : "checkpoint");
-    if (side_)
-        RAD_INFO("load: %lld weight share(s), %s, read from the weight sidecar %s instead of the container "
+    /* Brilliance: both second files are named (a drafter in side_, an extension sidecar in ext_). */
+    if (side_ || ext_)
+        RAD_INFO("load: %lld weight share(s), %s, read from the weight sidecar %s%s%s instead of the container "
                  "(--weight-sidecar; summed over ranks)", (long long)n_side, humanb(side_bytes).c_str(),
-                 side_->path());
+                 side_ ? side_->path() : ext_->path(), side_ && ext_ ? " and " : "",
+                 side_ && ext_ ? ext_->path() : "");
     if (n_mapped)
         /* Summed over ranks, which map the same file, so under TP the resident bytes are this
          * divided by --tp; the message says so. */
@@ -6123,7 +6334,8 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
             const uint8_t* at = slot ? (const uint8_t*)slot->ptr : nullptr;
             if (!at || !touches(at, w.stored_bytes)) continue;
             /* --weight-sidecar: a weight the sidecar stood in for at load is refilled from the sidecar too. */
-            const RadFileEntry* se = side_ ? side_->find(w.source) : nullptr;
+            const RadFile* sf_of = nullptr;   /* Brilliance: side_ or ext_, whichever holds it */
+            const RadFileEntry* se = side_entry(w.source, &sf_of);
             const RadFileEntry* e = se ? nullptr : file_->find(w.source);
             if (!e && !se) {
                 RAD_ERR("restore: '%s' is in memory paged back empty and its source '%s' is not in %s",
@@ -6132,7 +6344,7 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
             }
             PlaneShare sh[RAD_ENC_MAX_PLANES];
             std::string why;
-            if (weight_share(w, se ? side_->encoding(*se) : file_->encoding(*e), se ? se->rank : e->rank,
+            if (weight_share(w, se ? sf_of->encoding(*se) : file_->encoding(*e), se ? se->rank : e->rank,
                              se ? se->shape : e->shape, cfg_.tp, r->index, sh, &why) != RAD_OK) {
                 RAD_ERR("restore: rank %d: '%s' at --tp %d: %s", r->index, w.name.c_str(), cfg_.tp,
                         why.c_str());
@@ -6154,7 +6366,7 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
                 std::vector<int> sel(w.sel, w.sel + w.n_sel);
                 std::vector<int64_t> offs(sw.plane_off, sw.plane_off + w.n_sel);
                 const std::string name = w.name;
-                const RadFile* sf = side_.get();
+                const RadFile* sf = sf_of;
                 sw.fill = [sf, se, shares, sel, offs, name](uint8_t* in) -> int {
                     return fill_from_sidecar(*sf, *se, shares, sel, offs, name, in);
                 };
@@ -6801,16 +7013,19 @@ int Engine::configure_kv() {
                 bool all = true;
                 for (auto& r : ranks_) {
                     /* Configure on the rank's own device (rad_dev_alloc uses the current one; a
-                     * cross-card pointer fails as an opaque device error). The stream is the
-                     * mover's: a fourth hardware queue costs an RDNA4 card 65% of its decode
-                     * step (Mover::transfer_stream). */
+                     * cross-card pointer fails as an opaque device error). When the card has a
+                     * prefetch DMA queue, the mover drops its own compute stream when start()
+                     * binds it to the compute stream, so the tier opens its own in the queue
+                     * slot the mover gives up. */
                     RAD_TRY(rad_dev_set(r->device));
                     if (r->tierx.configure(reg_.get(), &r->kv, &T, cg,
                                            max_batch, max_copy, max_chain,
                                            /*leader=*/&r == &ranks_[0],
                                            r->device,
                                            entry_off[(size_t)(&r - &ranks_[0])],
-                                           /*shared=*/r->mover.transfer_stream())
+                                           /*shared=*/rad_xp_supported(r->device)
+                                               ? nullptr
+                                               : r->mover.transfer_stream())
                             != RAD_OK) {
                         all = false;
                         break;
@@ -6893,7 +7108,9 @@ int Engine::configure_kv() {
                     }
                     mix_s(cfg_.kv_cache_dtype);
                     mix_s(cfg_.state_cache_dtype);
-                    const RopeResolved rope = rope_resolve(meta_kv_k_, meta_kv_v_, "");
+                    mix_s(cfg_.checkpoint_dtype);
+                    const RopeResolved rope = rope_resolve(meta_kv_k_, meta_kv_v_,
+                                                           cfg_.rope_scaling.c_str());
                     mix_s(rope.type);
                     mix_d(rope.factor);
                     mix_d(rope.orig);
@@ -6912,6 +7129,8 @@ int Engine::configure_kv() {
                         for (const KVGroupPlan& p : ranks_[i]->kv.plans()) {
                             if (!p.stateful() && !p.win_snap) continue;
                             mix_i((int64_t)p.kind);
+                            mix_i((int64_t)p.dtype);
+                            mix_i((int64_t)p.ck_dtype);
                             mix_i(p.n_layers);
                             mix_i(p.conv_slots);
                             mix_i(p.bytes_per_state);
@@ -7044,6 +7263,7 @@ int Engine::configure_kv() {
                             if (!p0.stateful()) continue;
                             ParcelLayout::SnapGroup sg;
                             sg.kind = p0.kind;
+                            sg.ck_dtype = p0.ck_dtype;
                             sg.n_layers = p0.n_layers;
                             sg.conv_slots = p0.conv_slots;
                             sg.drafter = p0.drafter;
@@ -7052,7 +7272,7 @@ int Engine::configure_kv() {
                             int64_t sum_lb = 0;
                             for (size_t r = 0; r < ranks_.size(); ++r) {
                                 const KVGroupPlan& pr = ranks_[r]->kv.plans()[g];
-                                const int64_t lb = pr.layer_bytes_per_state();
+                                const int64_t lb = pr.ck_layer_bytes_per_state();
                                 sg.rank_off[r] = rk_off[r];
                                 sg.rank_layer_bytes[r] = lb;
                                 rk_off[r] += pr.n_layers * lb;
@@ -7062,7 +7282,8 @@ int Engine::configure_kv() {
                                 g < ranks_[0]->program.kv_groups.size()) {
                                 const KVGroupInfo& ki0 = ranks_[0]->program.kv_groups[g];
                                 sg.conv_width = ki0.decl.conv_width;
-                                sg.elem_bytes = rad_dtype_bytes(ki0.decl.dtype, 1);
+                                sg.elem_bytes = rad_dtype_bytes(
+                                    p0.ck_dtype ? p0.ck_dtype : ki0.decl.dtype, 1);
                                 const int layer0 = ki0.layers.empty() ? -1 : ki0.layers[0];
                                 std::vector<std::vector<int64_t>> rk_parts(ranks_.size());
                                 bool all_parts_ok = (layer0 >= 0 && sg.conv_width > 0);
@@ -7119,6 +7340,7 @@ int Engine::configure_kv() {
                                     sg.total_layer_bytes = sum_lb;
                             }
                             mix_bi((int64_t)sg.kind);
+                            mix_bi((int64_t)sg.ck_dtype);
                             mix_bi(sg.n_layers);
                             mix_bi(sg.conv_width);
                             mix_bi(sg.elem_bytes);
@@ -7138,6 +7360,7 @@ int Engine::configure_kv() {
                             ParcelLayout::SnapGroup sg;
                             sg.kind = RAD_KV_WINDOW;
                             sg.group_idx = (int32_t)g;
+                            sg.ck_dtype = p0.ck_dtype;
                             sg.n_layers = p0.n_layers;
                             sg.window_blocks = p0.window_blocks;
                             sg.drafter = p0.drafter;
@@ -7158,6 +7381,7 @@ int Engine::configure_kv() {
                                                    &sg.total_layer_bytes))
                                 sg.total_layer_bytes = sg.replicated ? sg.rank_layer_bytes[0] : sum_lb;
                             mix_bi((int64_t)sg.kind);
+                            mix_bi((int64_t)sg.ck_dtype);
                             mix_bi(sg.n_layers);
                             mix_bi(sg.window_blocks);
                             mix_bi(sg.total_layer_bytes);
@@ -7362,6 +7586,29 @@ std::string Engine::at_now() const { return startup_at(startup_begin_ns_, rad_mo
 
 int Engine::start() {
     EngineScope es(owner_, cfg_.served_model_name.c_str());
+    /* Brilliance (0.4.2): the 2xTP2 pipeline prototype's refusals that need nothing loaded, before
+     * anything is (Engine::pipe_role repeats them and opens the link once serving). */
+    {
+        const char* st = std::getenv("RADIANCE_PIPE_STAGE");
+        const char* rq = std::getenv("RADIANCE_PIPE_REQUIRED");
+        const char* pc = std::getenv("BRILLIANCE_PPC");
+        if ((!st || !*st) && rq && *rq && std::strcmp(rq, "0") != 0) {
+            RAD_ERR("pipeline prototype: this profile is a pipeline's (RADIANCE_PIPE_REQUIRED) and no "
+                    "stage was given: start it with win\\tools\\serve-pipe.ps1");
+            return RAD_E_INVAL;
+        }
+        if (st && *st && ((pc && std::strcmp(pc, "1") == 0) || cfg_.process_per_card || cfg_.chunk_slices != 0 ||
+                          cfg_.prefix_cache_mib > 0)) {
+            /* prefix-cache-mib: a host-tier restore finishes on its own clock (Scheduler's
+             * poll_restores), so the two stages could admit the restored request at different
+             * steps, and the last stage's step would then differ from the first's plan. */
+            RAD_ERR("pipeline prototype: RADIANCE_PIPE_STAGE=%s is refused with %s", st,
+                    cfg_.chunk_slices != 0     ? "--chunk-slices"
+                    : cfg_.prefix_cache_mib > 0 ? "prefix-cache-mib (the host tier's restores finish on each stage's own clock)"
+                                                : "one process a card (process-per-card)");
+            return RAD_E_INVAL;
+        }
+    }
     std::unique_lock<std::mutex> bringup(g_bringup_mu);
     bringup_lk_ = &bringup;
     struct Forget { std::unique_lock<std::mutex>*& p; ~Forget() { p = nullptr; } } forget{ bringup_lk_ };
@@ -7652,6 +7899,10 @@ int Engine::start() {
         d.slot        = slot_base_ + r->index;
         d.world_size  = cfg_.tp;
         d.device      = r->device;
+        /* The pipeline-parallel prototype (RADIANCE_PIPE_STAGE, arch/common/rad_pipe_relay.h)
+         * copies and waits from inside the architecture's step, so its passes are issued live:
+         * a recorded pass is replayed without one. */
+        if (std::getenv("RADIANCE_PIPE_STAGE")) d.record_passes = false;
         /* Null for all-in-VRAM: the mover never runs and lookup uses WeightInfo::ptr. */
         d.residency   = r->plan.strategy == Strategy::AllVram ? nullptr : r->mover.residency();
         d.arch_step   = arch_step_;
@@ -7664,7 +7915,8 @@ int Engine::start() {
         /* The mover orders every transfer against the kernels reading its slot via an event on the
          * compute stream (Mover::record_gate), which exists only after Ctx::init. Bound even for a
          * static plan, which may still stage file-tier weights on demand. */
-        RAD_TRY(r->mover.bind_compute_stream(r->ctx.stream()));
+        RAD_TRY(r->mover.bind_compute_stream(r->ctx.stream(), r->ctx.device()));
+        r->mover.bind_lane1(r->ctx.lane1_slot());
 
         /* Seed every resident movable unit's host copy from its slab, so its first demotion is a
          * copyless drop rather than a D2H (all movable experts have a pool slot). After load and

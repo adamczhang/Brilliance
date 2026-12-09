@@ -324,7 +324,15 @@ struct Attn {
         /* The cache row as one KV head of (L + R) / 2, its first half in the K slot and the rest in
          * the V slot (bailing_hybrid's arrangement). The first op after the group to carry a
          * block size claims it. */
-        op_store = mk(b, "kv_store",
+        /* X-07: a sparse layer's row is the rotated int8 row under --kv-cache-dtype i8. */
+        const bool ki8 = s.kv_i8 && !sliding;
+        op_store = ki8
+            ? mk(b, "kv_store",
+                 { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
+                   RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
+                   RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", R) },
+                 {}, { w.row }, {})
+            : mk(b, "kv_store",
                       { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
                         RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
                         RAD_STR("kv_dtype", "bf16") },
@@ -354,7 +362,13 @@ struct Attn {
          * row, added at issue. Declared only when the architecture can stream and --kv-resident
          * asks for a ring (rad_op_declared); the sliding window never streams. */
         if (!sliding && rad_op_declared(b, "kv_store_streamed"))
-            op_store_stream = mk(b, "kv_store_streamed",
+            op_store_stream = ki8
+                ? mk(b, "kv_store_streamed",
+                     { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
+                       RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
+                       RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", R) },
+                     {}, { w.row }, {})
+                : mk(b, "kv_store_streamed",
                                  { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
                                    RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
                                    RAD_STR("kv_dtype", "bf16") },
@@ -425,10 +439,28 @@ struct Attn {
                         RAD_STR("dtype", "bf16") },
                       { kv_b }, { in_ }, { out_ });
         };
-        op_absorb = proj("absorb", w.q_nope, w.q_lat);
+        /* X-07 (D6, RadianceHy4Flash): the absorb folds the rotation into q_lat for a sparse
+         * layer's int8 cache. */
+        op_absorb = s.kv_i8 && !sliding
+            ? mk(b, "mla_project_kv",
+                 { RAD_RANGE("M", 1, T), RAD_INT("heads", H), RAD_INT("k_dim", N),
+                   RAD_INT("v_dim", a.v), RAD_INT("latent_dim", L), RAD_STR("mode", "absorb"),
+                   RAD_STR("dtype", "bf16"), RAD_STR("kv_rot", "wht128") },
+                 { kv_b }, { w.q_nope }, { w.q_lat })
+            : proj("absorb", w.q_nope, w.q_lat);
         /* Decode-class rows: one a stream and its speculation rows. */
         const int64_t DTmax = std::max<int64_t>(1, std::min<int64_t>(T, g.max_logit_rows));
         auto paged_op = [&](int64_t rows, int stable, std::initializer_list<rad_buf> in) {
+            /* X-07 (RadianceHy4Flash): a sparse layer's int8 row in, the output un-rotated (D15).
+             * The bf16 declaration is unchanged, so existing profiles plan the same op. */
+            if (s.kv_i8 && !sliding)
+                return mk(b, "mla_attn_paged_sink",
+                          { RAD_RANGE("M", 1, rows), RAD_INT("heads", H), RAD_INT("latent_dim", L),
+                            RAD_INT("rope_dim", R), RAD_INT("block_size", bs),
+                            RAD_INT("window", window), RAD_F64("scale", scale),
+                            RAD_STR("dtype", "bf16"), RAD_INT("stable", stable),
+                            RAD_STR("kv_dtype", "i8"), RAD_STR("kv_rot", "wht128") },
+                          { sinks }, in, { w.lat });
             return mk(b, "mla_attn_paged_sink",
                       { RAD_RANGE("M", 1, rows), RAD_INT("heads", H), RAD_INT("latent_dim", L),
                         RAD_INT("rope_dim", R), RAD_INT("block_size", bs),
@@ -457,6 +489,15 @@ struct Attn {
         HY4_NEED(op_paged && op_paged_pf, "mla_attn_paged_sink");
         if (!sliding) {
             auto sel_op = [&](int64_t rows, int stable) {
+                if (s.kv_i8 && !sliding)   /* X-07: as paged_op */
+                    return mk(b, "mla_attn_sel_sink",
+                              { RAD_RANGE("M", 1, rows), RAD_INT("heads", H),
+                                RAD_INT("latent_dim", L), RAD_INT("rope_dim", R),
+                                RAD_INT("blocks", s.ix_group_topk), RAD_INT("block_size", bs),
+                                RAD_F64("scale", scale), RAD_STR("dtype", "bf16"),
+                                RAD_INT("stable", stable), RAD_STR("kv_dtype", "i8"),
+                                RAD_STR("kv_rot", "wht128") },
+                              { sinks }, { w.q_lat, w.q_rope, sel, len }, { w.lat });
                 return mk(b, "mla_attn_sel_sink",
                           { RAD_RANGE("M", 1, rows), RAD_INT("heads", H), RAD_INT("latent_dim", L),
                             RAD_INT("rope_dim", R), RAD_INT("blocks", s.ix_group_topk),

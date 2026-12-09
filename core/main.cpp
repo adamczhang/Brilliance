@@ -120,6 +120,9 @@ int main(int argc, char** argv) {
         RAD_ERR("%s: this build does not act on %s yet; remove them", path.c_str(), u.c_str());
         return 2;
     }
+    /* plugin-options are checked against what the plugins declare before anything is served or
+     * loaded, so a misspelt key stops the process here, as it does at --check. */
+    if (rad::fleet::check_plugin_options(fleet, check) != RAD_OK) return 2;
     /* Brilliance, PPC-1 ppc6: the advisor's profile half reads the plan-only figures in DIR
      * (win\serve.ps1 -Advise wrote them) with the machine and this configuration; no card. */
     if (!advise_dir.empty()) {
@@ -237,16 +240,18 @@ int main(int argc, char** argv) {
                 const auto g = m.cfg.given.find(flag);
                 return g != m.cfg.given.end() ? g->second : std::string("default");
             };
-            /* A separate drafter (draft-model:, or BRILLIANCE_MODEL_DRAFT) is named with its
-             * source; a model without one keeps the line as it was. */
-            std::string draft = m.cfg.draft_model.empty() ? std::string()
+            /* Name each configured companion file and its source in the model summary. */
+            std::string companions = m.cfg.draft_model.empty() ? std::string()
                 : ", draft-model " + m.cfg.draft_model + " (" + msrc("--draft-model") + ")";
             if (!m.cfg.weight_sidecar.empty())
-                draft += ", weight-sidecar " + m.cfg.weight_sidecar + " (" + msrc("--weight-sidecar") + ")";
+                companions += ", weight-sidecar " + m.cfg.weight_sidecar + " (" + msrc("--weight-sidecar") + ")";
+            if (!m.cfg.override_chat_template.empty())
+                companions += ", override-chat-template " + m.cfg.override_chat_template + " (" +
+                              msrc("--override-chat-template") + ")";
             RAD_INFO("%s: model %s: model from %s, num-speculative-tokens %s (%s)%s", path.c_str(),
                      m.name.c_str(), msrc("--model").c_str(),
                      m.cfg.n_spec < 0 ? "auto" : std::to_string(m.cfg.n_spec).c_str(),
-                     msrc("--num-speculative-tokens").c_str(), draft.c_str());
+                     msrc("--num-speculative-tokens").c_str(), companions.c_str());
         }
         return 0;
     }

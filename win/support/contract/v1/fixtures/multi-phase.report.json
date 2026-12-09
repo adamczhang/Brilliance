@@ -1,0 +1,28 @@
+{
+  "issue_number": 14,
+  "consent": {
+    "policy_version": "1",
+    "include_conversation": false
+  },
+  "environment": {
+    "brilliance_version": "0.4.0",
+    "resolved_settings": [
+      "model qwen4 = D:/models/Qwen4-35B-IQ4R-V4.rad, tp 1"
+    ],
+    "gpu": [
+      {
+        "name": "AMD Radeon AI PRO R9700",
+        "driver": "unknown"
+      }
+    ],
+    "ram_gib": "unknown",
+    "windows_build": "26100"
+  },
+  "artifacts": [
+    {
+      "kind": "betterbench",
+      "content": "{\"schema\": 2, \"config\": {}, \"env\": {}, \"concurrency\": [{\"level\": 2, \"requests\": 4, \"ok\": 4, \"wall_s\": 1.2, \"aggregate_tps\": 10, \"ttft_ms\": [5, 6], \"decode_tps\": [1.2, 1.4], \"tokens_per_update\": [1, 1], \"cached_tokens\": [2, 2], \"batched_runs\": 0}], \"single_stream\": {\"general\": [{\"error\": \"HTTP 500: [redacted]\", \"update_gaps_ms\": [1, 2]}]}, \"prefill\": [{\"target_depth\": 2048, \"ttft_ms\": [5], \"pp_tps\": [400], \"prompt_tokens\": [2048], \"tokens_per_update\": [1], \"cached_tokens\": []}]}"
+    }
+  ],
+  "schema_version": 1
+}

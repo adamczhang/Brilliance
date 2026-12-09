@@ -177,6 +177,9 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
     couple_ = cfg.draft_coupling;
     trav_ = cfg.draft_coupling && cfg.draft_verify_traversal;
     if (cfg_.n_vocab_local <= 0) cfg_.n_vocab_local = cfg_.n_vocab / cfg_.world_size;
+    min_tok_scratch_.reserve(256);
+    cleared_local_.reserve(256);
+    cleared_full_.reserve(256);
 
     /* The staged mask covers this rank's shard; the grammar's covers the whole vocabulary.
      * `sample_mask` indexes its bitmask from bit zero over `n_vocab_local`, so handing rank 1 the
@@ -495,6 +498,19 @@ static bool ngram_ban_on(const SamplingParams& sp) {
     return sp.ngram_ban_n > 0;
 }
 
+void Sampler::attach_vocab(const VocabView* v) {
+    vocab_ = v;
+    eog_ids_.clear();
+    if (!v) return;
+    const int32_t n = v->n_tokens();
+    for (int32_t id = 0; id < n; ++id)
+        if (v->is_eog(id)) eog_ids_.push_back(id);
+    const size_t min_cap = 256 + eog_ids_.size();
+    min_tok_scratch_.reserve(min_cap);
+    cleared_local_.reserve(min_cap);
+    cleared_full_.reserve(min_cap);
+}
+
 int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
     auto refuse = [&](const char* what, int st) {
         if (why) *why = what;
@@ -534,6 +550,12 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
     if (sp.ngram_ban_n < 0)  return refuse("ngram_ban_n is negative", RAD_E_INVAL);
     if (sp.ngram_window < 0)
         return refuse("ngram_window is negative (0 searches the whole history)", RAD_E_INVAL);
+    if (sp.thinking_min_tokens < 0)
+        return refuse("thinking_min_tokens is negative", RAD_E_INVAL);
+    if (sp.thinking_budget < -1)
+        return refuse("thinking_budget is below -1", RAD_E_INVAL);
+    if (sp.thinking_budget >= 0 && sp.thinking_min_tokens > sp.thinking_budget)
+        return refuse("thinking_min_tokens is above thinking_budget", RAD_E_INVAL);
     if (sp.n_probs > RAD_MAX_LOGPROBS) {
         if (why) *why = "at most " + std::to_string(RAD_MAX_LOGPROBS) +
                         " logprobs alternatives may be asked for";
@@ -574,7 +596,8 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
                                  "sample_temp (over the candidates, for temperature last)");
     if (!missing) missing = need(dry_on(sp), op_dry_, "sample_dry");
     if (!missing) missing = need(ngram_ban_on(sp), op_ngram_ban_, "sample_ngram_ban");
-    if (!missing) missing = need(!sp.grammar.empty() || sp.thinking_budget >= 0, op_mask_,
+    if (!missing) missing = need(!sp.grammar.empty() || sp.thinking_min_tokens > 0 ||
+                                 sp.thinking_budget >= 0 || sp.min_tokens > 0, op_mask_,
                                  "sample_mask");
     if (!missing) missing = need(penalties_on(sp), op_penalties_, "sample_penalties");
     if (missing) {
@@ -603,7 +626,8 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
     return RAD_OK;
 }
 
-int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::string* err) {
+int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::string* err,
+                           const std::vector<int32_t>* prompt) {
     SeqState st;
 
     if (!sp.grammar.empty()) {
@@ -616,14 +640,33 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
         spec.text = sp.grammar;
         spec.root = "root";
         spec.lazy = sp.grammar_lazy;
-        /* Only an eager grammar replays the generation prompt prefix: its root describes the
-         * whole assistant turn, which opens with text already in the prompt. A lazy grammar's
-         * root starts at its trigger (e.g. `<tool_call>`) and would fail on that prefix. */
-        spec.prefix = sp.grammar_lazy ? std::string() : sp.grammar_prefix;
+        /* Only an eager non-deferred grammar replays the generation prompt prefix: its root
+         * describes the whole assistant turn, which opens with text already in the prompt. A lazy
+         * grammar's root starts at its trigger (e.g. `<tool_call>`), and an active `<think>`-
+         * deferred grammar's root starts immediately after `</think>`. */
+        if (sp.grammar_defer_think && !sp.grammar_lazy) {
+            ReasoningSpan eff_span = sp.reasoning;
+            bool start_active = !eff_span.has_close_seq();
+            if (!start_active && prompt && !prompt->empty()) {
+                if (reasoning_prompt_closed_think(*prompt, eff_span)) {
+                    start_active = true;
+                } else if (!eff_span.starts_open &&
+                           reasoning_prompt_starts_open(*prompt, eff_span)) {
+                    eff_span.starts_open = true;
+                }
+            }
+            if (!eff_span.starts_open) start_active = true;
+            spec.defer_think        = !start_active;
+            spec.think_start_active = start_active;
+            spec.think_span         = eff_span;
+            spec.think_breaks       = sp.grammar_defer_think_breaks;
+        }
+        spec.prefix = (sp.grammar_lazy || sp.grammar_defer_think) ? std::string() : sp.grammar_prefix;
         spec.program = sp.grammar_program;
         RAD_TRY(resolve_triggers(*vocab_, sp.grammar_triggers, &spec.trigger_words,
                                  &spec.trigger_tokens, err));
         RAD_TRY(grammar_create(spec, *vocab_, &st.grammar, err));
+        st.grammar_deferred = (st.grammar && st.grammar->deferring_think());
     }
 
     /* Breakers are optional; DRY runs without them, as llama.cpp's does. They only cap how far
@@ -802,14 +845,15 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         const int32_t* tpar = r->draft_parent;
         const bool walk = gr && n_pos > 1 && !tpar;
         const bool walk_tree = gr && n_pos > 1 && tpar;
-        if (walk) gr->push_state();
+        if (walk) RAD_TRY(gr->push_state());
         bool dead = false;
 
         /* The reasoning budget is walked over the window like the grammar: position k is
          * judged by the committed reply plus drafts 0..k-1. */
-        const bool budget = st && sp.thinking_budget >= 0 && sp.reasoning.known();
+        const bool bounded = st && (sp.thinking_min_tokens > 0 || sp.thinking_budget >= 0) &&
+                             sp.reasoning.known();
         ReasoningCount think;
-        if (budget) {
+        if (bounded) {
             if (st->think_seen > (size_t)n_out) {
                 st->think.start(sp.reasoning);
                 st->think_seen = 0;
@@ -849,10 +893,10 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 for (int32_t t = 0; t < dk && !row_dead; ++t)
                     row_dead = gr->accept_token(anc[t]) < 0;
             }
-            if (budget && tpar) {
+            if (bounded && tpar) {
                 think = think0;
                 for (int32_t t = 0; t < dk; ++t) think.push(sp.reasoning, anc[t]);
-            } else if (budget && k > 0) {
+            } else if (bounded && k > 0) {
                 think.push(sp.reasoning, r->draft[k - 1]);
             }
             const int64_t row = n_seq_++;
@@ -883,6 +927,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                     if (rad_mtp_couple_binds(c, r->id, sp.seed, (uint64_t)n_out, k, r->draft[k],
                                              cfg_.n_vocab)) {
                         couple_stage_[row] = c;
+                        couple_stage_[row].blk = 0;
+                        couple_stage_[row].pad_ = 0;
                         if (cfg_.draft_verify_block && !tpar) {
                             if (k == 0) { blk_row0 = row; blk_len = 0; }
                             if (blk_row0 >= 0 && k == blk_len) {
@@ -1025,6 +1071,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             }
 
             if (gr && !dead && !row_dead && gr->constrains()) {
+                if (!gr->deferring_think()) ++grammar_mask_fills_;
                 uint32_t* dst = mask_stage_ + row * mask_words_;
                 int s;
                 /* Mask cost, reported at Debug per 256 masks (mean and worst). It runs on the
@@ -1100,11 +1147,53 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                     }
                 }
             }
+            /* Capture row-level deferred state BEFORE rolling back tree-speculative push_state(),
+             * so rows past `</think>` in a speculative window do NOT inherit the committed dormant
+             * state (which would wrongly suppress EOG or allow late force_close). Also lift O(1)
+             * EOG suppression once a direct reasoning-break branch has completed its required call
+             * (`gr->complete()`), preserving exact bit-identical EOG parity with eager grammar. */
+            const bool defer_think_row    = gr && !dead && !row_dead && gr->deferring_think();
+            const bool defer_suppress_eog = defer_think_row && !gr->complete();
             if (pushed) RAD_TRY(gr->rollback());   /* back to the committed state for the next row */
 
-            if (budget && think.inside() && think.body >= sp.thinking_budget)
-                force_close(p, row, sp.reasoning.close);
+            /* While a `<think>`-deferred grammar waits inside `<think>` with no completed direct
+             * break call, suppress EOG tokens in O(1) (without calling `fill_mask()`), matching
+             * eager grammar's guarantee that constrained requests (`json_schema`,
+             * `tool_choice=required`) cannot terminate prematurely with empty content inside
+             * `<think>`. */
+            if (defer_suppress_eog && !eog_ids_.empty())
+                suppress_unless_empty(p, row, eog_ids_);
+
+            /* Apply request-level suppressions BEFORE force_close so force_close checks the
+             * combined grammar+suppression mask and can never produce an all-`-inf` row. */
             if (!sp.suppress_tokens.empty()) suppress(p, row, sp.suppress_tokens);
+
+            /* `min_tokens`: suppress EOG and per-request `stop_token_ids` while fewer than
+             * `min_tokens` tokens have been generated. Preserves the row if a grammar mask leaves
+             * only EOG admissible so the row never becomes all `-inf`. */
+            if (sp.min_tokens > 0 && (n_out + dk) < (int64_t)sp.min_tokens) {
+                if (sp.stop_token_ids.empty()) {
+                    if (!eog_ids_.empty()) suppress_unless_empty(p, row, eog_ids_);
+                } else if (eog_ids_.empty()) {
+                    suppress_unless_empty(p, row, sp.stop_token_ids);
+                } else {
+                    min_tok_scratch_.clear();
+                    min_tok_scratch_.reserve(eog_ids_.size() + sp.stop_token_ids.size());
+                    min_tok_scratch_.insert(min_tok_scratch_.end(), eog_ids_.begin(), eog_ids_.end());
+                    min_tok_scratch_.insert(min_tok_scratch_.end(), sp.stop_token_ids.begin(),
+                                            sp.stop_token_ids.end());
+                    suppress_unless_empty(p, row, min_tok_scratch_);
+                }
+            }
+
+            const bool defer_still_thinking = !(st && st->grammar_deferred) || defer_think_row;
+            if (bounded && think.inside()) {
+                if (think.body < sp.thinking_min_tokens)
+                    suppress_token(p, row, sp.reasoning.close);
+                else if (sp.thinking_budget >= 0 && think.body >= sp.thinking_budget &&
+                         defer_still_thinking)
+                    force_close(p, row, sp.reasoning.close);
+            }
 
             if (want_lp) {
                 /* Temperature the candidate value carries: early and late, each counted only
@@ -1142,6 +1231,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
 }
 
 void Sampler::force_close(DeviceSampleParams& p, int64_t row, int32_t close) {
+    if (close < 0) return;
     uint32_t* dst = mask_stage_ + row * mask_words_;
     const int64_t at = (int64_t)close - cfg_.vocab_off;
     const bool local = at >= 0 && at < cfg_.n_vocab_local;
@@ -1150,15 +1240,21 @@ void Sampler::force_close(DeviceSampleParams& p, int64_t row, int32_t close) {
          * be another rank's column. */
         const bool admitted =
             vocab_parallel()
-                ? close < (int64_t)mask_full_.size() * 32 &&
+                ? close >= 0 && close < (int64_t)mask_full_.size() * 32 &&
                       (mask_full_[(size_t)(close >> 5)] >> (uint32_t)(close & 31)) & 1u
                 : local && (dst[at >> 5] >> (uint32_t)(at & 31)) & 1u;
         if (!admitted) return;
     }
     /* One admissible token, on the rank that holds its column. Other ranks mask the whole row,
-     * which the candidate merge reads as no candidates from them. */
+     * which the candidate merge reads as no candidates from them. Keep mask_full_ coherent under
+     * vocab_parallel() in case another mask consumer checks this row. */
     std::memset(dst, 0, (size_t)mask_words_ * 4);
     if (local) dst[at >> 5] |= 1u << (uint32_t)(at & 31);
+    if (vocab_parallel() && !mask_full_.empty()) {
+        std::fill(mask_full_.begin(), mask_full_.end(), 0u);
+        if (close >= 0 && (size_t)(close >> 5) < mask_full_.size())
+            mask_full_[(size_t)(close >> 5)] = 1u << (uint32_t)(close & 31);
+    }
     p.mask_row = (int32_t)row;
     p.flags |= RAD_SP_MASK;
     /* PPC-1: the same in each follower's window. */
@@ -1170,27 +1266,120 @@ void Sampler::force_close(DeviceSampleParams& p, int64_t row, int32_t close) {
     }
 }
 
-void Sampler::suppress(DeviceSampleParams& p, int64_t row, const std::vector<int32_t>& ids) {
+void Sampler::suppress_ids(DeviceSampleParams& p, int64_t row, const int32_t* ids, size_t n) {
     uint32_t* dst = mask_stage_ + row * mask_words_;
     const bool fresh = !(p.flags & RAD_SP_MASK);
     if (fresh) {
         std::memset(dst, 0xff, (size_t)mask_words_ * 4);
+        if (vocab_parallel() && !mask_full_.empty())
+            std::fill(mask_full_.begin(), mask_full_.end(), ~0u);
         p.mask_row = (int32_t)row;
         p.flags |= RAD_SP_MASK;
     }
-    for (int32_t id : ids) {
+    for (size_t k = 0; k < n; ++k) {
+        const int32_t id = ids[k];
+        if (id < 0 || id >= cfg_.n_vocab) continue;
         const int64_t at = (int64_t)id - cfg_.vocab_off;
         if (at >= 0 && at < cfg_.n_vocab_local) dst[at >> 5] &= ~(1u << (uint32_t)(at & 31));
+        if (vocab_parallel() && (size_t)(id >> 5) < mask_full_.size())
+            mask_full_[(size_t)(id >> 5)] &= ~(1u << (uint32_t)(id & 31));
     }
-    /* PPC-1: the same in each follower's window. */
+    peers_suppress(row, fresh, ids, n);
+}
+
+/* PPC-1: the same in each follower's window. */
+void Sampler::peers_suppress(int64_t row, bool fresh, const int32_t* ids, size_t n) {
     for (Peer& pe : peers_) {
         uint32_t* pd = pe.mask.data() + row * pe.w.words;
         if (fresh) std::memset(pd, 0xff, (size_t)pe.w.words * 4);
-        for (int32_t id : ids) {
-            const int64_t at = (int64_t)id - pe.w.off;
+        for (size_t k = 0; k < n; ++k) {
+            const int64_t at = (int64_t)ids[k] - pe.w.off;
             if (at >= 0 && at < pe.w.n_local) pd[at >> 5] &= ~(1u << (uint32_t)(at & 31));
         }
     }
+}
+
+void Sampler::suppress_token(DeviceSampleParams& p, int64_t row, int32_t id) {
+    suppress_ids(p, row, &id, 1);
+}
+
+void Sampler::suppress(DeviceSampleParams& p, int64_t row, const std::vector<int32_t>& ids) {
+    suppress_ids(p, row, ids.data(), ids.size());
+}
+
+void Sampler::suppress_unless_empty(DeviceSampleParams& p, int64_t row,
+                                    const std::vector<int32_t>& ids) {
+    if (ids.empty() || cfg_.n_vocab <= 0) return;
+
+    const bool had_mask = (p.flags & RAD_SP_MASK) != 0;
+    uint32_t* dst = mask_stage_ + row * mask_words_;
+
+    auto has_any_bit = [](const uint32_t* words, int64_t n_bits) -> bool {
+        if (n_bits <= 0) return false;
+        const int64_t full = n_bits >> 5;
+        for (int64_t w = 0; w < full; ++w)
+            if (words[w] != 0u) return true;
+        const uint32_t rem = (uint32_t)(n_bits & 31);
+        if (rem) {
+            const uint32_t tail_mask = (1u << rem) - 1u;
+            if ((words[full] & tail_mask) != 0u) return true;
+        }
+        return false;
+    };
+
+    /* The full-vocabulary mask decides only where it covers the vocabulary (upstream #941). */
+    const bool use_full = vocab_parallel() &&
+                          mask_full_.size() >= (size_t)bitmask_words(cfg_.n_vocab);
+
+    if (!had_mask) {
+        /* When unmasked, check if suppressing `ids` would mask every token in the vocabulary.
+         * Followers (PPC-1) are written by suppress(); clearing the flag below disables the row's
+         * mask on every rank alike. */
+        suppress(p, row, ids);
+        const bool ok = use_full
+            ? has_any_bit(mask_full_.data(), cfg_.n_vocab)
+            : has_any_bit(dst, cfg_.n_vocab_local);
+        if (!ok) {
+            p.flags &= ~RAD_SP_MASK;
+            p.mask_row = -1;
+        }
+        return;
+    }
+
+    /* Existing mask (grammar / suppress_tokens): test whether clearing `ids` leaves at least one
+     * admissible token; if not, restore the masked bits so the row stays valid. */
+    cleared_local_.clear();
+    cleared_full_.clear();
+
+    for (int32_t id : ids) {
+        if (id < 0 || id >= cfg_.n_vocab) continue;
+        const int64_t at = (int64_t)id - cfg_.vocab_off;
+        if (at >= 0 && at < cfg_.n_vocab_local) {
+            const uint32_t bit = 1u << (uint32_t)(at & 31);
+            if (dst[at >> 5] & bit) {
+                dst[at >> 5] &= ~bit;
+                cleared_local_.push_back((int32_t)at);
+            }
+        }
+        if (use_full && (size_t)(id >> 5) < mask_full_.size()) {
+            const uint32_t bit = 1u << (uint32_t)(id & 31);
+            if (mask_full_[(size_t)(id >> 5)] & bit) {
+                mask_full_[(size_t)(id >> 5)] &= ~bit;
+                cleared_full_.push_back(id);
+            }
+        }
+    }
+
+    const bool ok = use_full
+        ? has_any_bit(mask_full_.data(), cfg_.n_vocab)
+        : has_any_bit(dst, cfg_.n_vocab_local);
+    if (!ok) {
+        for (int32_t at : cleared_local_) dst[at >> 5] |= 1u << (uint32_t)(at & 31);
+        for (int32_t id : cleared_full_)  mask_full_[(size_t)(id >> 5)] |= 1u << (uint32_t)(id & 31);
+        return;
+    }
+    /* Brilliance (PPC-1): the kept suppression in each follower's window as well. */
+    peers_suppress(row, /*fresh=*/false, ids.data(), ids.size());
 }
 
 int Sampler::build_greedy(int64_t n) {

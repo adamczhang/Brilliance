@@ -1,0 +1,31 @@
+# Ornith 1.5 9B IQ8R on one Radeon AI PRO R9700. Text and pictures.
+# The built-in MTP head proposes up to three tokens at a fixed depth. Eight requests
+# share an int8 KV cache, with a 131,072-token limit per request.
+# Windows speed card (2026-12-07, Brilliance 4ce884aa): 98.9 tok/s for one request,
+# 624.5 tok/s total at eight. Peak VRAM 28.83 GiB, pinned host RAM 5.56 GiB.
+# The 18.91 GiB KV and state pool backed eight full-length sessions.
+# Hub: keptn/ornith-1.5-9b-iq8r (40b413d4), 10.71 GiB,
+# SHA-256 c5d8c10eb4820e20cfd60daba3e4d370c27092dd201ce6b250c52804491b1a47.
+# Start from win: .\serve.ps1 ornith-1.5-9b-1card -Bus 3
+# brilliance-fetch: keptn/ornith-1.5-9b-iq8r 40b413d454d254c9ee8747bb3e6ec3e3d74af52f ornith-1.5-9b-iq8r.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-headroom-mib: 768
+scheduler:
+  load-timeout: 600s
+models:
+  ornith-1.5-9b:
+    model: D:/models/hf/keptn/ornith-1.5-9b-iq8r/ornith-1.5-9b-iq8r.rad
+    tp: 1
+    max-model-len: 131072
+    max-num-seqs: 8
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    num-speculative-tokens: 3
+    draft-window: fixed
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    presence-penalty: 1.5

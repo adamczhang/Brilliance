@@ -436,5 +436,48 @@ static inline float q8_group(const V& v, int64_t n, float top, const RadTensor* 
     return sc;
 }
 
+static inline bool mul2_ok(int64_t a, int64_t b, int64_t* out) {
+    return a > 0 && b > 0 && !__builtin_mul_overflow(a, b, out);
+}
+static inline bool mul3_ok(int64_t a, int64_t b, int64_t c, int64_t* out) {
+    int64_t ab = 0;
+    return mul2_ok(a, b, &ab) && c > 0 && !__builtin_mul_overflow(ab, c, out);
+}
+static inline bool numel_ok(const RadTensor* t, int64_t* out) {
+    if (!t || !t->data || t->rank == 0 || t->rank > RAD_MAX_RANK) return false;
+    int64_t n = 1;
+    for (uint32_t i = 0; i < t->rank; ++i) {
+        if (t->shape[i] <= 0 || __builtin_mul_overflow(n, t->shape[i], &n)) return false;
+    }
+    *out = n;
+    return true;
+}
+
+/* Rotated int8 latent KV row helpers. */
+constexpr float kRowRotScale = 0.08838834764831845f;   /* 1 / sqrt(128) */
+struct RowRot {
+    double m[128 * 128];
+    RowRot() {
+        const double k = (double)kRowRotScale;
+        for (int i = 0; i < 128; ++i)
+            for (int j = 0; j < 128; ++j)
+                m[i * 128 + j] = (__builtin_popcount((unsigned)(i & j)) & 1) ? -k : k;
+    }
+};
+static inline const RowRot& row_rot() {
+    static const RowRot r;
+    return r;
+}
+template <class X, class O>
+static inline void row_rot_block(const X& x, const O& out) {
+    const RowRot& rot = row_rot();
+    for (int64_t i = 0; i < 128; ++i) {
+        double y = 0.0;
+        for (int64_t j = 0; j < 128; ++j) y += rot.m[i * 128 + j] * (double)x(j);
+        out(i, (float)y);
+    }
+}
+
+
 }  /* namespace ref */
 #endif /* RAD_REF_COMMON_H */

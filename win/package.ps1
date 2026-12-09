@@ -19,20 +19,25 @@
                       rad-export use (bin\rad-export.cmd runs rad-export with the machine's Python)
     share\doc\radiance\  LICENSE, NOTICE and the third-party licenses NOTICE names
     profiles\         the qualified YAML profiles (win\profiles)
-    libexec\brilliance\  hfget.ps1, the Hugging Face fetcher a repo-id --model runs, and
-                      resolve-stacks.py, which names brl-stacks' frames from radiance.map
+    libexec\brilliance\  hfget.ps1, the Hugging Face fetcher a repo-id --model runs,
+                      resolve-stacks.py, which names brl-stacks' frames from radiance.map, and
+                      update.ps1, serve.ps1 -Update and the launch notice, and settings.ps1,
+                      user\settings.json and serve.ps1 -Setup
+    libexec\brilliance\recommended.json  what -Setup suggests, from README's tables
+                      (win\tools\recommended_quants.py --setup)
     tools\            serve-bg.ps1 and stop-server.ps1: start a server in a console of its own and
-                      stop it with Ctrl-Break, never a kill; STACKS.md: reading a hung server
+                      stop it with Ctrl-Break; serve-pipe.ps1 and pipe_proxy.py: the experimental
+                      two-stage pipeline; STACKS.md: reading a hung server
     serve.ps1         start a profile, choosing cards by PCI bus (win\serve.ps1)
-    PREVIEW.md        quick start and known limits (win\PREVIEW.md)
-    MEMORY.md         pinned memory, RAM and cards on Windows: the limits and how to size a machine
+    docs\PREVIEW.md        quick start and known limits (win\PREVIEW.md)
+    docs\MEMORY.md         pinned memory, RAM and cards on Windows: the limits and how to size a machine
                       (win\MEMORY.md)
-    REFERENCE.md      every setting: profile keys, the scripts' parameters, the tools' flags and the
+    docs\REFERENCE.md      every setting: profile keys, the scripts' parameters, the tools' flags and the
                       environment variables, with defaults (REFERENCE.md at the repository root)
-    SERVICE.md        running radiance as a Windows service (win\SERVICE.md; serve.ps1 -Install)
-    SUPPORT.md        models and card counts, upstream features on Windows, known issues, and what
+    docs\SERVICE.md        running radiance as a Windows service (win\SERVICE.md; serve.ps1 -Install)
+    docs\SUPPORT.md        models and card counts, upstream features on Windows, known issues, and what
                       changes from Brilliance 0.2.2 (win\SUPPORT.md)
-    TERMS-OF-USE.md   the terms-of-use template the server shows at /terms, for operators to adopt
+    docs\TERMS-OF-USE.md   the terms-of-use template the server shows at /terms, for operators to adopt
                       (win\TERMS-OF-USE.md); the models' full licence texts it points to, which the
                       server shows at /terms/licenses, are in share\doc\radiance\model-licenses\
                       (win\model-licenses)
@@ -56,13 +61,34 @@
 [CmdletBinding()]
 param(
   [string]$BuildDir = '',
-  [string]$Out = ''
+  [string]$Out = '',
+  [string]$WebView2Sdk = '',
+  [string]$GooseAcp = '',
+  [string]$GooseLicense = '',
+  [string]$BetterBenchDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 if (-not $BuildDir) { $BuildDir = Join-Path $repo 'build-win\hip' }
 if (-not $Out) { $Out = Join-Path $repo 'dist' }
+$toolchain = Join-Path $repo '.toolchain\toolchain.json'
+if (-not $WebView2Sdk) { $WebView2Sdk = Join-Path $repo '.toolchain\webview2' }
+if (-not $GooseAcp) { $GooseAcp = Join-Path $repo '.toolchain\goose\goose-acp.exe' }
+if (-not $GooseLicense) { $GooseLicense = Join-Path (Split-Path -Parent $GooseAcp) 'LICENSE.txt' }
+if (-not $BetterBenchDir) { $BetterBenchDir = Join-Path (Split-Path -Parent $repo) 'BetterBench' }
+$BetterBenchDir = (Resolve-Path -LiteralPath $BetterBenchDir).Path
+foreach ($inputPath in $GooseAcp, $GooseLicense, (Join-Path $WebView2Sdk 'LICENSE.txt'), (Join-Path $WebView2Sdk 'NOTICE.txt')) {
+  if (-not (Test-Path -LiteralPath $inputPath -PathType Leaf)) {
+    throw "Dashboard packaging input is missing: $inputPath. See win/app/README.md for the pinned local inputs."
+  }
+}
+$gooseHash = (Get-FileHash -LiteralPath $GooseAcp -Algorithm SHA256).Hash
+$licenseHash = (Get-FileHash -LiteralPath $GooseLicense -Algorithm SHA256).Hash
+if ($gooseHash -ne '453eacd3b61f49ab3734d4e0c69a92912ab75a26984a077536be52d53415ebfc' -or
+    $licenseHash -ne '44459b86c2e96fdbfd8a6b5c33d30d4b04b5293fcb2ec96fe4dcc4e0f90b8962') {
+  throw 'The Goose ACP executable or license is not the pinned v1.62.0 Windows x64 input.'
+}
 $BuildDir = (Resolve-Path $BuildDir).Path
 $cache = Join-Path $BuildDir 'CMakeCache.txt'
 if (-not (Test-Path $cache)) { throw "$BuildDir is not a configured build tree" }
@@ -72,7 +98,7 @@ $version = 'dev'
 $m = Select-String -Path $cache -Pattern '^BRILLIANCE_VERSION:INTERNAL=(.+)$' | Select-Object -First 1
 if ($m) { $version = $m.Matches[0].Groups[1].Value }
 # The upstream pin, as the binaries report it (win/cmake/RadWindows.cmake, BRILLIANCE_UPSTREAM).
-$upstreamPin = 'v2.6.0-1-g9daa52a9 9daa52a91e309dd98982d2e9cb3209eae2bbc734'
+$upstreamPin = 'v2.7.0 d6be929d0909c6ef37e20951bf8b53e0c6a8d6b4'
 $m = Select-String -Path $cache -Pattern '^BRILLIANCE_UPSTREAM:INTERNAL=(.+)$' | Select-Object -First 1
 if ($m) { $upstreamPin = $m.Matches[0].Groups[1].Value }
 $sha = (& git -C $repo rev-parse HEAD).Trim()
@@ -164,7 +190,7 @@ Write-Host "== imports: every DLL the $($mods.Count) modules import is in the pa
 # against another BRILLIANCE_FFMPEG_ROOT) would ship whatever that was. The staged DLLs must be
 # byte-identical to the ones in the toolchain's FFmpeg, and that tree's stamp must be the archive
 # win\setup.ps1 pins.
-$tc = Get-Content (Join-Path $repo '.toolchain\toolchain.json') -Raw | ConvertFrom-Json
+$tc = Get-Content -LiteralPath $toolchain -Raw | ConvertFrom-Json
 $ffRoot = $(if ($tc.PSObject.Properties['ffmpeg_root'] -and $tc.ffmpeg_root) { $tc.ffmpeg_root } else { Join-Path $repo '.toolchain\ffmpeg' })
 $setupText = Get-Content (Join-Path $PSScriptRoot 'setup.ps1') -Raw
 $pin = [regex]::Match($setupText, "key='ffmpeg'; file='([^']+)'[\s\S]*?sha='([0-9a-f]{64})'")
@@ -186,9 +212,16 @@ foreach ($d in $ffDlls) {
 }
 Write-Host "== ffmpeg: the five DLLs are $ffFile's"
 
-Copy-Item -Recurse (Join-Path $PSScriptRoot 'profiles') (Join-Path $stage 'profiles')
+$stageProfiles = Join-Path $stage 'profiles'
+New-Item -ItemType Directory -Force $stageProfiles | Out-Null
+Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'profiles') |
+  Where-Object { $_.Name -ne 'red' } |
+  Copy-Item -Recurse -Destination $stageProfiles
 New-Item -ItemType Directory -Force (Join-Path $stage 'tools') | Out-Null
 Copy-Item (Join-Path $PSScriptRoot 'tools\serve-bg.ps1'), (Join-Path $PSScriptRoot 'tools\stop-server.ps1') (Join-Path $stage 'tools')
+Copy-Item (Join-Path $PSScriptRoot 'tools\serve-pipe.ps1'), (Join-Path $PSScriptRoot 'tools\pipe_proxy.py') (Join-Path $stage 'tools')
+Copy-Item (Join-Path $PSScriptRoot 'tools\support-report.ps1') (Join-Path $stage 'tools')
+Copy-Item (Join-Path $PSScriptRoot 'support\contract\v1\policy.json') (Join-Path $stage 'libexec\brilliance\support-v1.json')
 Copy-Item (Join-Path $PSScriptRoot 'tools\stacks\README.md') (Join-Path $stage 'tools\STACKS.md')
 
 # A hung server's stacks are read from outside (bin\brl-stacks.exe) and named from radiance's link
@@ -201,19 +234,82 @@ if ((Get-Item $map).LastWriteTimeUtc -lt (Get-Item (Join-Path $BuildDir 'bin\rad
 }
 Copy-Item $map $bin
 foreach ($need in 'bin\brl-stacks.exe', 'libexec\brilliance\resolve-stacks.py', 'libexec\brilliance\hfget.ps1',
-                  'bin\rad-export', 'bin\rad-export.cmd', 'share\radiance\recipes') {
+                  'libexec\brilliance\update.ps1', 'libexec\brilliance\settings.ps1', 'bin\rad-export', 'bin\rad-export.cmd', 'share\radiance\recipes') {
   if (-not (Test-Path (Join-Path $stage $need))) { throw "the install did not produce $need" }
 }
-Copy-Item (Join-Path $PSScriptRoot 'PREVIEW.md') $stage
-Copy-Item (Join-Path $PSScriptRoot 'MEMORY.md') $stage
-Copy-Item (Join-Path $PSScriptRoot '..\REFERENCE.md') $stage
-Copy-Item (Join-Path $PSScriptRoot 'SERVICE.md') $stage
-Copy-Item (Join-Path $PSScriptRoot 'SUPPORT.md') $stage
-Copy-Item (Join-Path $PSScriptRoot 'TERMS-OF-USE.md') $stage
+$docs = New-Item -ItemType Directory -Force (Join-Path $stage 'docs')
+Copy-Item (Join-Path $PSScriptRoot 'DASHBOARD.md') $docs.FullName
+Copy-Item (Join-Path $PSScriptRoot 'AGENT-INSTRUCTIONS.md') $docs.FullName
+Copy-Item (Join-Path $PSScriptRoot 'SERVER.md') $docs.FullName
+Copy-Item (Join-Path $PSScriptRoot 'PREVIEW.md') $docs.FullName
+Copy-Item (Join-Path $PSScriptRoot 'MEMORY.md') $docs.FullName
+Copy-Item (Join-Path $PSScriptRoot 'SERVICE.md') $docs.FullName
+Copy-Item (Join-Path $PSScriptRoot 'SUPPORT.md') $docs.FullName
+Copy-Item (Join-Path $PSScriptRoot 'SUPPORT-UPLOADS.md') $docs.FullName
+Copy-Item (Join-Path $PSScriptRoot 'TERMS-OF-USE.md') $docs.FullName
+Copy-Item (Join-Path $PSScriptRoot '..\REFERENCE.md') $docs.FullName
+Copy-Item (Join-Path $PSScriptRoot 'app\README.txt') $stage
 Copy-Item -Recurse (Join-Path $PSScriptRoot 'model-licenses') (Join-Path $stage 'share\doc\radiance\model-licenses')
 Copy-Item (Join-Path $PSScriptRoot 'tools\reload-server.ps1') (Join-Path $stage 'tools')
 Copy-Item (Join-Path $PSScriptRoot 'serve.ps1') $stage
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'app\Brilliance Server.cmd') -Destination $stage
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dashboard.ps1') -Destination (Join-Path $stage 'tools')
+$dashboardDir = Join-Path $stage 'dashboard'
+New-Item -ItemType Directory -Force $dashboardDir | Out-Null
+foreach ($file in 'dashboard.py', 'catalog.py', 'model_scan.py', 'goose_chat.py', 'goose_settings.py', 'goose_keyring.py', 'attachments.py',
+                  'history.py', 'user_data.py', 'updates.py',
+                  'benchmarks.py', 'benchmark_runner.py', 'benchmark_cli.py', 'index.html',
+                  'dashboard.css', 'dashboard.js', 'goose.js', 'updates.js', 'benchmarks.js', 'markdown.js') {
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot "dashboard\$file") -Destination $dashboardDir
+}
+
+$desktopBuild = Join-Path $BuildDir 'dashboard-app'
+& (Join-Path $PSScriptRoot 'app\build.ps1') -Toolchain $toolchain -WebView2Sdk $WebView2Sdk -OutDir $desktopBuild
+Copy-Item -LiteralPath (Join-Path $desktopBuild 'Brilliance Desktop.exe') -Destination $stage
+Copy-Item -LiteralPath (Join-Path $desktopBuild 'bin\BrillianceDashboard.exe'), (Join-Path $desktopBuild 'bin\WebView2Loader.dll') -Destination $bin
+$thirdParty = Join-Path $stage 'share\doc\radiance\third_party'
+Copy-Item -LiteralPath (Join-Path $WebView2Sdk 'LICENSE.txt') -Destination (Join-Path $thirdParty 'WebView2.LICENSE.txt')
+Copy-Item -LiteralPath (Join-Path $WebView2Sdk 'NOTICE.txt') -Destination (Join-Path $thirdParty 'WebView2.NOTICE.txt')
+
+$privatePython = Join-Path $stage 'runtime\python'
+$pythonSource = Split-Path -Parent $tc.python
+New-Item -ItemType Directory -Force $privatePython | Out-Null
+foreach ($runtimeFile in 'python.exe', 'python313.dll', 'python3.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'LICENSE.txt') {
+  Copy-Item -LiteralPath (Join-Path $pythonSource $runtimeFile) -Destination $privatePython
+}
+# Omit installed packages, caches, development artefacts and CPython's extension test modules.
+$copyRuntime = @('/E', '/R:0', '/W:0', '/XJ', '/XD', 'site-packages', '__pycache__', 'nmake',
+                 '/XF', '*.pdb', '*.pyc', '*.lib', '*Config.sh', '_test*.pyd', '/NJH', '/NJS', '/NDL', '/NFL')
+foreach ($dir in 'DLLs', 'Lib', 'tcl') {
+  & robocopy.exe (Join-Path $pythonSource $dir) (Join-Path $privatePython $dir) @copyRuntime | Out-Null
+  if ($LASTEXITCODE -ge 8) { throw "Could not stage the Python runtime's $dir folder (robocopy exit $LASTEXITCODE)" }
+}
+$betterbench = & (Join-Path $PSScriptRoot 'app\stage-betterbench.ps1') -Repo $BetterBenchDir -BuildDir $desktopBuild -PythonDir $privatePython -Notices $thirdParty
+$gooseDir = Join-Path $stage 'tools\goose'
+New-Item -ItemType Directory -Force $gooseDir | Out-Null
+Copy-Item -LiteralPath $GooseAcp -Destination (Join-Path $gooseDir 'goose-acp.exe')
+Copy-Item -LiteralPath $GooseLicense -Destination (Join-Path $gooseDir 'LICENSE.txt')
+New-Item -ItemType Directory -Force (Join-Path $stage 'user') | Out-Null
+
 Get-ChildItem -Path $stage -Recurse -Filter *.pdb | Remove-Item -Force
+# What serve.ps1 -Setup suggests (a first test, then README's recommended profile for the card
+# count with its download), derived from README now, never copied by hand.
+$recDir = Join-Path $stage 'libexec\brilliance'
+$pyRec = $(if ($tc.python -and (Test-Path $tc.python)) { $tc.python } else { 'python' })
+& $pyRec -I (Join-Path $PSScriptRoot 'tools\recommended_quants.py') $repo --setup --out (Join-Path $recDir 'recommended.json')
+if ($LASTEXITCODE -ne 0) { throw "win\tools\recommended_quants.py --setup found problems in README's tables (above); the package was not made" }
+
+# Keep the package's plugin home unambiguous for the Windows loader.
+$shareDir = Join-Path $stage 'share'
+foreach ($path in (Join-Path $shareDir 'brilliance'), (Join-Path $shareDir 'radiance_home'), (Join-Path $stage 'radiance_home')) {
+  if (Test-Path -LiteralPath $path) { throw "package plugin layout: unexpected '$path'; use share\radiance for plugins" }
+}
+
+foreach ($item in Get-ChildItem -LiteralPath $stageProfiles -Recurse -Force) {
+  if ($item.Name -like '*-b32*' -or ($item.PSIsContainer -and $item.Name -eq 'red')) {
+    throw "package profile layout: unexpected '$($item.FullName)'; keep the test machine's bus-32 variants out of the package"
+  }
+}
 
 # The manifest: what this was built from and with, and every file's hash.
 $clangv = ((& clang++ --version) | Select-Object -First 1)
@@ -231,10 +327,10 @@ $manifest = [ordered]@{
   source_dirty   = $dirty
   upstream       = "radiance $upstreamPin"
   built          = (Get-Date).ToString('s')
-  build_tree     = $BuildDir
   toolchain      = [ordered]@{ rocm = $tc.rocm_version; gpu_target = $tc.gpu_target; clang = $clangv;
                                msvc = $tc.msvc_toolset; windows_sdk = $tc.windows_sdk; archives = $tc.archives }
   ffmpeg         = [ordered]@{ archive = $ffFile; sha256 = $ffSha }
+  betterbench    = $betterbench
   hip_runtime    = $hipv
   driver_on_build_machine = $drv
   files          = $files

@@ -4,8 +4,6 @@
 #include <cmath>
 using namespace avx;
 
-/* `i8`: dsa_query_i8 (RADIANCE_HY4_INDEXER=int8): the Hadamard kept in f32, symmetric int8 codes at
- * an f32 scale max(amax, 1e-4) / 127 (libref's ref_dsa_query_i8). */
 static int query_impl(const RadArgs* a, bool i8) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const auto &x = a->t[0], &q = a->t[1], &s = a->t[2];

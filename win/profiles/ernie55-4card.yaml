@@ -67,14 +67,11 @@
 # and 32): each card held about 30.6 GiB; available host memory fell from about 110 GiB to about
 # 40 GiB while it served (the 18 GiB pool, about 46 GiB of RAM store); the start needs about 80 GiB
 # available and refuses before allocating anything if its peak would leave less than 6 GiB. The
-# load took about 32 s from a warm file cache. Indications from the server's own timings, not
-# benchmarks (2026-11-30, 8 greedy prompts not in the profile's set): about 18.6 tok/s decode (9.5
-# in index order), about 460-470 tok/s prefill at 2K, 8K and 16K prompts. With prefill-stage on
-# (2026-12-01, one boot, three runs each, alternated with the profile without it): prefill about
-# 753 tok/s at 2K and 761 at 8K (464 and 468 without), decode about the same, 18.45-18.53 tok/s
-# (18.31-18.63 without); greedy text and log-probabilities bit-identical on the 8 prompts; each card
-# held 18.1 GiB of experts, the pool 4.3 GiB a rank and the RAM store 11.1 GiB a rank, drive 0 B;
-# available host memory fell to about 37-42 GiB at its lowest.
+# load took about 32 s from a warm file cache. With prefill-stage on (2026-12-01): greedy text and
+# log-probabilities bit-identical to it off on 8 prompts; each card held 18.1 GiB of experts, the
+# pool 4.3 GiB a rank and the RAM store 11.1 GiB a rank, drive 0 B; available host memory fell to
+# about 37-42 GiB at its lowest. Speeds: README's "Recommended models" (the others column) and
+# SUPPORT.md, which name the measurements.
 #
 #   .\serve.ps1 ernie55-4card
 #   .\serve.ps1 ernie55-4card -Fetch    fetch the repository if it is not whole, then serve
@@ -113,6 +110,7 @@ models:
     max-num-batched-tokens: 2048
     prefix-cache-mib: 2048
     override-chat-template: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-chat-template.jinja
+    # brilliance-fetch-template: gostar77/ernie-5.5-flash-iq8r-dspark-radiance fa3a97b1a3ee093a904118d3a0632a1bac165f2e ernie55-chat-template.jinja
     num-speculative-tokens: 0
     deterministic: true
     prefill-stage: on

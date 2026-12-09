@@ -475,39 +475,20 @@ struct BigVganLayout {
     const char* up_src_fmt  = "%s.upsamplers.%zu";
     const char* res_src_fmt = "%s.resnets.%d";
     bool        interleaved_acts = false;  /* true: activations.(2*d / 2*d+1); false: acts1/acts2 */
-    /* Brilliance: a container converted before radiance 2.5.0 holds LTX-2's vocoders under the
-     * names ltx2.cpp declared then, before this block took them over: <dn>.upsamplers.S.*,
-     * <dn>.resnets.R.acts{1,2}.D.{act.alpha,act.beta,upsample.filter,downsample.filter},
-     * <dn>.resnets.R.convs{1,2}.D.{weight,bias} and <dn>.act_out.{act.alpha,...} (R = 3 S + J;
-     * conv_in and conv_out kept their names). true: each weight is declared under this block's
-     * name as a view of the whole of its old entry (RadWeightDecl::source), so such a container
-     * loads unchanged and computes what it did. The caller sets it after probing the container. */
-    bool        pre250_names = false;
+    bool        src_names   = false;   /* true: each weight is declared under its checkpoint name, `src`
+                                         * replaced by `dn`; false: the block's names */
 };
-
-/* Brilliance: a weight declared under `dn` over the container entry `old` (pre250_names). */
-inline rad_weight bigvgan_old_view(RadBuilder* b, const char* dn, const char* old,
-                                   std::initializer_list<int64_t> shape, int grp) {
-    return decl_view(b, dn, old, nullptr, RAD_F32, shape, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
-                     grp_layer(grp));
-}
 
 inline int declare_bigvgan_conv(RadBuilder* b, Names& nm, BigVganConv& K, const char* dn,
                                 const char* src, int64_t ci, int64_t co, int64_t k, int64_t dil,
                                 bool wnorm, bool bias, int64_t rows, rad_buf x, rad_buf cu,
-                                rad_buf res, rad_buf y, int grp, const char* act = "none",
-                                const char* old = nullptr) {
+                                rad_buf res, rad_buf y, int grp, const char* act = "none") {
     const char* wn = nm.f("%s.weight", dn);
-    if (old) {   /* Brilliance: pre250_names */
-        K.w = bigvgan_old_view(b, wn, nm.f("%s.weight", old), { co, ci, k }, grp);
-        if (bias) K.b = bigvgan_old_view(b, nm.f("%s.bias", dn), nm.f("%s.bias", old), { co }, grp);
-    } else {
-        if (wnorm) RAD_ARCH_TRY(map_wnorm(b, wn, nm.ckpt("%s.weight_g", src), nm.ckpt("%s.weight_v", src)));
-        else       RAD_ARCH_TRY(map_copy(b, wn, nm.ckpt("%s.weight", src)));
-        K.w = decl_w(b, wn, RAD_F32, { co, ci, k }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(grp));
-        if (bias)
-            K.b = ac_wcopy(b, nm.f("%s.bias", dn), nm.ckpt("%s.bias", src), RAD_F32, { co }, grp);
-    }
+    if (wnorm) RAD_ARCH_TRY(map_wnorm(b, wn, nm.ckpt("%s.weight_g", src), nm.ckpt("%s.weight_v", src)));
+    else       RAD_ARCH_TRY(map_copy(b, wn, nm.ckpt("%s.weight", src)));
+    K.w = decl_w(b, wn, RAD_F32, { co, ci, k }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(grp));
+    if (bias)
+        K.b = ac_wcopy(b, nm.f("%s.bias", dn), nm.ckpt("%s.bias", src), RAD_F32, { co }, grp);
     if (!K.w || (bias && !K.b)) return RAD_E_INVAL;
     rad_op op = bias ? RAD_OP(b, "conv1d",
                               RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("cin", ci),
@@ -525,23 +506,18 @@ inline int declare_bigvgan_conv(RadBuilder* b, Names& nm, BigVganConv& K, const 
 
 inline int declare_bigvgan_act(RadBuilder* b, Names& nm, BigVganAct& a, const char* dn,
                                const char* src, const char* down_filter, int64_t ch, int64_t rows,
-                               rad_buf x, rad_buf cu, rad_buf y, int grp,
-                               const char* old = nullptr) {
-    if (old) {   /* Brilliance: pre250_names */
-        a.alpha = bigvgan_old_view(b, nm.f("%s.alpha", dn), nm.f("%s.act.alpha", old), { ch }, grp);
-        a.beta  = bigvgan_old_view(b, nm.f("%s.beta",  dn), nm.f("%s.act.beta",  old), { ch }, grp);
-        a.up    = bigvgan_old_view(b, nm.f("%s.up",    dn), nm.f("%s.upsample.filter", old),
-                                   { 1, 1, 12 }, grp);
-        a.down  = bigvgan_old_view(b, nm.f("%s.down",  dn), nm.f("%s.downsample.filter", old),
-                                   { 1, 1, 12 }, grp);
-    } else {
-    a.alpha = ac_wcopy(b, nm.f("%s.alpha", dn), nm.ckpt("%s.act.alpha", src), RAD_F32, { ch }, grp);
-    a.beta  = ac_wcopy(b, nm.f("%s.beta",  dn), nm.ckpt("%s.act.beta",  src), RAD_F32, { ch }, grp);
-    a.up    = ac_wcopy(b, nm.f("%s.up",    dn), nm.ckpt("%s.upsample.filter", src), RAD_F32,
+                               rad_buf x, rad_buf cu, rad_buf y, int grp, bool src_names = false) {
+    /* An activation's declared leaves: the block's, or under src_names the checkpoint's own. */
+    const char* alpha = src_names ? "act.alpha" : "alpha";
+    const char* beta  = src_names ? "act.beta"  : "beta";
+    const char* up    = src_names ? "upsample.filter" : "up";
+    const char* down  = src_names ? down_filter : "down";
+    a.alpha = ac_wcopy(b, nm.f("%s.%s", dn, alpha), nm.ckpt("%s.act.alpha", src), RAD_F32, { ch }, grp);
+    a.beta  = ac_wcopy(b, nm.f("%s.%s", dn, beta),  nm.ckpt("%s.act.beta",  src), RAD_F32, { ch }, grp);
+    a.up    = ac_wcopy(b, nm.f("%s.%s", dn, up),    nm.ckpt("%s.upsample.filter", src), RAD_F32,
                        { 1, 1, 12 }, grp);
-    a.down  = ac_wcopy(b, nm.f("%s.down",  dn), nm.ckpt("%s.%s", src, down_filter), RAD_F32,
+    a.down  = ac_wcopy(b, nm.f("%s.%s", dn, down),  nm.ckpt("%s.%s", src, down_filter), RAD_F32,
                        { 1, 1, 12 }, grp);
-    }
     if (!a.alpha || !a.beta || !a.up || !a.down) return RAD_E_INVAL;
     a.op = rw(b, RAD_OP(b, "snake_aa",
                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", ch), RAD_INT("ratio", 2),
@@ -604,14 +580,12 @@ struct BigVgan {
             for (int j = 0; j < 3; ++j)
                 amp[j][s + 1] = decl_b(b, nm.f("%s.s%zu.amp%d", dn, s, j), RAD_F32, { R, co });
 
-            const char* uwn  = nm.f("%s.s%zu.up.weight", dn, s);
+            /* The upsampler's declared name: the block's own, or under src_names the checkpoint's
+             * path from `dn`. */
+            const char* udn  = lay.src_names ? nm.f(lay.up_src_fmt, dn, s)
+                                              : nm.f("%s.s%zu.up", dn, s);
+            const char* uwn  = nm.f("%s.weight", udn);
             const char* usrc = nm.ckpt(lay.up_src_fmt, src, s);
-            if (lay.pre250_names) {   /* Brilliance: <dn>.upsamplers.S */
-                St.up.w = bigvgan_old_view(b, uwn, nm.f("%s.upsamplers.%zu.weight", dn, s),
-                                           { ci, co, St.k }, grp);
-                St.up.b = bigvgan_old_view(b, nm.f("%s.s%zu.up.bias", dn, s),
-                                           nm.f("%s.upsamplers.%zu.bias", dn, s), { co }, grp);
-            } else {
             if (lay.wnorm)
                 RAD_ARCH_TRY(map_wnorm(b, uwn, nm.ckpt("%s.weight_g", usrc),
                                        nm.ckpt("%s.weight_v", usrc)));
@@ -619,9 +593,8 @@ struct BigVgan {
                 RAD_ARCH_TRY(map_copy(b, uwn, nm.ckpt("%s.weight", usrc)));
             St.up.w = decl_w(b, uwn, RAD_F32, { ci, co, St.k }, RAD_ACCESS_PER_TOKEN,
                              RAD_SHARD_NONE, grp_layer(grp));
-            St.up.b = ac_wcopy(b, nm.f("%s.s%zu.up.bias", dn, s), nm.ckpt("%s.bias", usrc),
+            St.up.b = ac_wcopy(b, nm.f("%s.bias", udn), nm.ckpt("%s.bias", usrc),
                                RAD_F32, { co }, grp);
-            }
             if (!St.up.w || !St.up.b) return RAD_E_INVAL;
             St.up.op = rw(b, RAD_OP(b, "conv_t1d",
                                     RAD_PARAMS(RAD_RANGE("M", 1, rows[s]), RAD_INT("cin", ci),
@@ -636,36 +609,36 @@ struct BigVgan {
             for (int j = 0; j < 3; ++j) {
                 const int ri = (int)(s * 3) + j;
                 const char* rs = nm.ckpt(lay.res_src_fmt, src, ri);
+                /* Under src_names a unit's weights are declared as the checkpoint's paths from the
+                 * resnet's own name from `dn` (`rd`); else as the block's from the unit's (`bn`). */
+                const char* rd = lay.src_names ? nm.f(lay.res_src_fmt, dn, ri) : nullptr;
                 for (int d = 0; d < 3; ++d) {
                     BigVganUnit& U = St.u[j][d];
-                    const char* bn = nm.f("%s.s%zu.amp%d.d%d", dn, s, j, d);
                     const rad_buf x = d == 0 ? h[s + 1] : amp[j][s + 1];
-                    const char* a1s = lay.interleaved_acts
-                        ? nm.ckpt("%s.activations.%d", rs, 2 * d)
-                        : nm.ckpt("%s.acts1.%d", rs, d);
-                    const char* a2s = lay.interleaved_acts
-                        ? nm.ckpt("%s.activations.%d", rs, 2 * d + 1)
-                        : nm.ckpt("%s.acts2.%d", rs, d);
-                    /* Brilliance: the pre-2.5 names, <dn>.resnets.R.{acts,convs}{1,2}.D */
-                    const bool o = lay.pre250_names;
-                    RAD_ARCH_TRY(declare_bigvgan_act(b, nm, U.a1, nm.f("%s.act1", bn), a1s,
-                                                     lay.down_filter, co, R, x, cu[s + 1],
-                                                     t1[s + 1], grp,
-                                                     o ? nm.f("%s.resnets.%d.acts1.%d", dn, ri, d) : nullptr));
-                    RAD_ARCH_TRY(declare_bigvgan_conv(b, nm, U.c1, nm.f("%s.conv1", bn),
-                                                      nm.ckpt("%s.convs1.%d", rs, d), co, co,
-                                                      rk[(size_t)j], kDil[d], lay.wnorm, true, R,
-                                                      t1[s + 1], cu[s + 1], 0, t2[s + 1], grp, "none",
-                                                      o ? nm.f("%s.resnets.%d.convs1.%d", dn, ri, d) : nullptr));
-                    RAD_ARCH_TRY(declare_bigvgan_act(b, nm, U.a2, nm.f("%s.act2", bn), a2s,
-                                                     lay.down_filter, co, R, t2[s + 1], cu[s + 1],
-                                                     t1[s + 1], grp,
-                                                     o ? nm.f("%s.resnets.%d.acts2.%d", dn, ri, d) : nullptr));
-                    RAD_ARCH_TRY(declare_bigvgan_conv(b, nm, U.c2, nm.f("%s.conv2", bn),
-                                                      nm.ckpt("%s.convs2.%d", rs, d), co, co,
-                                                      rk[(size_t)j], 1, lay.wnorm, true, R,
-                                                      t1[s + 1], cu[s + 1], x, amp[j][s + 1], grp, "none",
-                                                      o ? nm.f("%s.resnets.%d.convs2.%d", dn, ri, d) : nullptr));
+                    const char* a1f = lay.interleaved_acts ? "%s.activations.%d" : "%s.acts1.%d";
+                    const char* a2f = lay.interleaved_acts ? "%s.activations.%d" : "%s.acts2.%d";
+                    const int i1 = lay.interleaved_acts ? 2 * d : d;
+                    const int i2 = lay.interleaved_acts ? 2 * d + 1 : d;
+                    /* Each weight's checkpoint name, then its declared one. */
+                    const char* a1s = nm.ckpt(a1f, rs, i1), *a2s = nm.ckpt(a2f, rs, i2);
+                    const char* c1s = nm.ckpt("%s.convs1.%d", rs, d);
+                    const char* c2s = nm.ckpt("%s.convs2.%d", rs, d);
+                    const char* bn = rd ? rd : nm.f("%s.s%zu.amp%d.d%d", dn, s, j, d);
+                    const char* a1d = rd ? nm.f(a1f, bn, i1) : nm.f("%s.act1", bn);
+                    const char* a2d = rd ? nm.f(a2f, bn, i2) : nm.f("%s.act2", bn);
+                    const char* c1d = rd ? nm.f("%s.convs1.%d", bn, d) : nm.f("%s.conv1", bn);
+                    const char* c2d = rd ? nm.f("%s.convs2.%d", bn, d) : nm.f("%s.conv2", bn);
+                    RAD_ARCH_TRY(declare_bigvgan_act(b, nm, U.a1, a1d, a1s, lay.down_filter, co, R,
+                                                     x, cu[s + 1], t1[s + 1], grp, lay.src_names));
+                    RAD_ARCH_TRY(declare_bigvgan_conv(b, nm, U.c1, c1d, c1s, co, co, rk[(size_t)j],
+                                                      kDil[d], lay.wnorm, true, R, t1[s + 1],
+                                                      cu[s + 1], 0, t2[s + 1], grp));
+                    RAD_ARCH_TRY(declare_bigvgan_act(b, nm, U.a2, a2d, a2s, lay.down_filter, co, R,
+                                                     t2[s + 1], cu[s + 1], t1[s + 1], grp,
+                                                     lay.src_names));
+                    RAD_ARCH_TRY(declare_bigvgan_conv(b, nm, U.c2, c2d, c2s, co, co, rk[(size_t)j], 1,
+                                                      lay.wnorm, true, R, t1[s + 1], cu[s + 1], x,
+                                                      amp[j][s + 1], grp));
                 }
             }
             avg[s + 1] = decl_b(b, nm.f("%s.s%zu.out", dn, s), RAD_F32, { R, co });
@@ -682,8 +655,7 @@ struct BigVgan {
         const char* act_dn = lay.act_decl ? lay.act_decl : lay.act_out;
         RAD_ARCH_TRY(declare_bigvgan_act(b, nm, act, nm.f("%s.%s", dn, act_dn),
                                          nm.ckpt("%s.%s", src, lay.act_out), lay.down_filter,
-                                         cn, Rn, avg[ns], cu[ns], t1[ns], grp,
-                                         lay.pre250_names ? nm.f("%s.act_out", dn) : nullptr));
+                                         cn, Rn, avg[ns], cu[ns], t1[ns], grp, lay.src_names));
         return declare_bigvgan_conv(b, nm, cout, nm.f("%s.%s", dn, lay.out_name),
                                     nm.ckpt("%s.%s", src, lay.out_name), cn, out, 7, 1, lay.wnorm,
                                     false, Rn, t1[ns], cu[ns], 0, wav, grp, lay.out_act);

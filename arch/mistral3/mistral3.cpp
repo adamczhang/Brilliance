@@ -317,6 +317,11 @@ struct Eagle {
     rad_op     op_gath = 0;
     rad_op     op_norm_sel = 0, op_norm_all = 0, op_logits = 0;
     std::vector<Layer> layers;
+    /* Brilliance (slot2-042): a picture's rows in the head's embedding, as the trunk's MediaRows puts
+     * them in b_x and Qwen's and GLM's MTP heads in theirs: at a picture position the history pass
+     * embeds the encoder's row, not [IMG]'s. Declared only beside an encoder pass;
+     * RADIANCE_MISTRAL3_EAGLE_MM=0 keeps the token lookup. The trunk verifies the proposals. */
+    MediaRows  mrows{};
 };
 
 struct Model {
@@ -365,7 +370,8 @@ static const char* hf_prefix(const RadModelMeta* meta) {
 /* The EAGLE head (struct Eagle), after the trunk: its buffers, the fc halves, its layers with
  * their own KV in the trunk's group, its norm, the logits over the trunk's head, and the drafter's
  * declaration. Its geometry must be the trunk's (the head reuses the trunk's Geom). */
-static int declare_eagle(RadBuilder* b, Model& m, const RadModelMeta* meta, const char* scope) {
+static int declare_eagle(RadBuilder* b, Model& m, const RadModelMeta* meta, const char* scope,
+                         bool media) {
     Eagle& e = m.eagle;
     Geom& g = m.g;
     Names& nm = m.nm;
@@ -419,6 +425,13 @@ static int declare_eagle(RadBuilder* b, Model& m, const RadModelMeta* meta, cons
                                          RAD_INT("vocab_offset", g.vocab_off)),
                               RAD_WEIGHTS(m.w_tok)),
                         {}, {e.emb});
+    /* Brilliance (slot2-042): the picture rows overwrite the lookup before its reduction, as in the
+     * trunk (Eagle::mrows). */
+    if (media) {
+        const char* mm = std::getenv("RADIANCE_MISTRAL3_EAGLE_MM");
+        if (!(mm && (!std::strcmp(mm, "0") || !std::strcmp(mm, "off"))))
+            RAD_ARCH_TRY(e.mrows.declare(b, T, E, e.emb));
+    }
     if (g.world > 1) e.op_embed_ar = decl_all_reduce_exact(b, g, e.emb);
     const int l0 = e.l0;
     /* fc over concat(e, h) as its two column halves. Replicated on every rank (a 12288-wide output;
@@ -553,7 +566,9 @@ static int declare_eagle(RadBuilder* b, Model& m, const RadModelMeta* meta, cons
     e.on = true;
     rad_note(b, "mistral3: EAGLE draft head, %lld layers (%d..%d) with their own KV, fc as two "
                 "halves, %d draft tokens a step%s", nl, l0, l0 + (int)nl - 1, g.max_spec,
-             rad_meta_gets(meta, "drafter.source", nullptr) ? "" : "");
+             e.mrows.op ? "; picture rows in its embedding"
+             : media    ? "; picture positions embedded as [IMG] (RADIANCE_MISTRAL3_EAGLE_MM=0)"
+                        : "");
     return RAD_OK;
 }
 
@@ -877,7 +892,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                         RAD_STR("dtype", g.dtype)),
                              RAD_WEIGHTS(m.w_head)),
                          {m.b_hout}, {m.b_logits});
-    if (eagle) RAD_ARCH_TRY(declare_eagle(b, m, meta, ctx->scope));
+    /* Brilliance (slot2-042): the head takes picture rows when the tower below is declared. */
+    if (eagle)
+        RAD_ARCH_TRY(declare_eagle(b, m, meta, ctx->scope,
+                                   ctx->max_enc_patches > 0 &&
+                                       !std::strcmp(rad_meta_gets(meta, "vision_config.model_type", ""),
+                                                    "pixtral")));
 
     /* The vision tower last: its blocks are movement units after every language layer. It is
      * declared only for a pixtral vision_config (a GGUF container gets one from its sidecar). */
@@ -938,6 +958,7 @@ static void eagle_pass(RadCtx* c, Model& m, const RadBatch* batch) {
         RAD_ISSUE_N(c, e.op_prev, batch->n_out, RAD_B(e.final_hidden),
                     praw(batch->out_ids, RAD_I32, batch->n_out), brows(e.hidden, batch->n_out));
     RAD_ISSUE(c, e.op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(e.emb, T));
+    e.mrows.step(c, batch, e.emb, T);   /* Brilliance (slot2-042): nothing without picture rows */
     if (e.op_embed_ar && !ar_wire_is_exact(m.g, T))
         RAD_ISSUE_N(c, e.op_embed_ar, T * m.g.n_embd, brows(e.emb, T), RAD_NONE);
     if (e.fc_shard) {

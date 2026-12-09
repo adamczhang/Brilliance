@@ -978,6 +978,11 @@ int  rad_event_dma(RadEvent e, RadStream s, uint32_t** w) {
     rad::device_set_error("rad_event_dma: the device backend has no DMA queue to complete an event");
     return RAD_E_UNSUPPORTED;
 }
+int  rad_event_dma_complete(RadEvent e, RadStream s) {
+    if (const auto f = dev()->event_dma_complete) return f(e, s);
+    rad::device_set_error("rad_event_dma_complete: the device backend has no DMA queue");
+    return RAD_E_UNSUPPORTED;
+}
 int  rad_event_wait(RadStream s, RadEvent e)      { return dev()->event_wait(s, e); }
 int  rad_event_query(RadEvent e)                  { return dev()->event_query(e); }
 int  rad_event_sync(RadEvent e) {
@@ -1168,6 +1173,21 @@ void* rad_dev_map_file(int fd, int64_t foff, int64_t bytes) {
         return nullptr;
     }
     void* p = f(fd, foff, bytes);
+    if (p) {
+        rad::ledger_add(p, bytes, RAD_MEM_HOST_MAPPED, 0, t_device);
+        rad::g_ledger[RAD_MEM_HOST_MAPPED].count.fetch_add(1, std::memory_order_relaxed);
+    }
+    return p;
+}
+void* rad_dev_map_shared(const char* name, int64_t bytes, int* created) {
+    if (created) *created = 0;
+    const auto f = dev()->map_shared;
+    if (!f) {
+        rad::device_set_error("rad_dev_map_shared: the %s backend cannot pin a named section",
+                              dev()->name);
+        return nullptr;
+    }
+    void* p = f(name, bytes, created);
     if (p) {
         rad::ledger_add(p, bytes, RAD_MEM_HOST_MAPPED, 0, t_device);
         rad::g_ledger[RAD_MEM_HOST_MAPPED].count.fetch_add(1, std::memory_order_relaxed);

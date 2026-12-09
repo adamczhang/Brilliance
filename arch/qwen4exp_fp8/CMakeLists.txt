@@ -7,4 +7,7 @@ if(NOT COMMAND rad_add_plugin)
   rad_plugin_defaults()
 endif()
 
-rad_add_plugin(qwen4exp_fp8 architectures SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/qwen4exp_fp8.cpp)
+# Brilliance: pipe_link_impl.cpp is the plugin's copy of the 2xTP2 pipeline prototype's control
+# (arch/common/rad_pipe_link.h), compiled apart because it includes <windows.h>.
+rad_add_plugin(qwen4exp_fp8 architectures SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/qwen4exp_fp8.cpp
+               ${CMAKE_CURRENT_SOURCE_DIR}/pipe_link_impl.cpp)

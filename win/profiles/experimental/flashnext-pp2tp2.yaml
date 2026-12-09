@@ -1,0 +1,29 @@
+# Qwen3.8-Flash-Next IQR-V4 on four R9700s as two TP2 stages. The first pair owns layers
+# 0..23 and the n-gram table. The second pair owns layers 24..47 and the output head.
+# Start both stages and the proxy via tools/serve-pipe.ps1. Put the last stage on the
+# fastest-linked pair.
+# brilliance-fetch: StillDeadcode/qwen3.8-next-flash-iqr-v4 679c943216e5a33da5f458b5da378586219e874b qwen3.8-next-flash-iqr-v4.rad
+# brilliance-env: RADIANCE_PIPE_REQUIRED=1,RADIANCE_PIPE_CUT=24
+server:
+  host: 127.0.0.1
+  port: 8000
+memory:
+  gpu-headroom-mib: 160
+scheduler:
+  load-timeout: 600s
+models:
+  qwen3.8-next-flash:
+    model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad
+    tp: 2
+    placement: all_vram
+    max-num-seqs: 16
+    max-model-len: 131072
+    kv-cache-dtype: i8
+    checkpoint-slots: 16
+    vision-tower-placement: ram
+    num-speculative-tokens: 0
+    max-num-batched-tokens: 6144
+    checkpoint-interval: 6144
+    ngram-placement: disk
+    ngram-warm: false
+    weight-prefetch: off

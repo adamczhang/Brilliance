@@ -659,6 +659,13 @@ TEST(draft_depth0_hybrid_and_dspark_walk_take_their_ranges) {
     CHECK_EQ(parse({ "--draft-probe", "1" }, &e), RAD_E_INVAL);
     CHECK_EQ(parse({ "--draft-probe-backoff", "9" }, &e), RAD_E_INVAL);
     CHECK_EQ(parse({ "--draft-hybrid-match", "0" }, &e), RAD_E_INVAL);
+    /* --draft-hybrid-max (draft-042b): 0 (the head's depth) by default, 1 to 15 */
+    CHECK_EQ(d.draft_hybrid_max, 0);
+    Config h;
+    CHECK_EQ(parse({ "--draft-hybrid", "on", "--draft-hybrid-max", "15" }, &h), RAD_OK);
+    CHECK_EQ(h.draft_hybrid_max, 15);
+    CHECK_EQ(parse({ "--draft-hybrid-max", "16" }, &e), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--draft-hybrid-max", "-1" }, &e), RAD_E_INVAL);
     CHECK_EQ(parse({ "--draft-depth0", "1" }, &e), RAD_E_INVAL);
 }
 
@@ -749,13 +756,16 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--draft-max-lanes", { "2" } }, { "--draft-min-accept", { "2.1" } },
         { "--draft-depth0", { "on" } }, { "--draft-probe", { "32" } },
         { "--draft-probe-backoff", { "3" } }, { "--draft-hybrid", { "on" } },
-        { "--draft-hybrid-match", { "12" } }, { "--dspark-walk", { "on" } },
+        { "--draft-hybrid-match", { "12" } },
+        { "--draft-hybrid-max", { "15", "--draft-hybrid", "on", "--draft-window", "fixed" } },
+        { "--dspark-walk", { "on" } },
         { "--draft-coupling", { "on" } }, { "--draft-verify", { "block" } },
         { "--draft-suffix", { "on" } }, { "--draft-suffix-min-match", { "5" } },
         { "--draft-suffix-max", { "6" } }, { "--draft-suffix-min-score", { "0.4" } },
         { "--draft-depth", { "adaptive" } }, { "--draft-depth-max", { "5" } },
         { "--draft-depth-min", { "2" } }, { "--draft-depth-stop", { "0.7" } },
         { "--draft-depth-lag", { "0" } }, { "--draft-depth-stat", { "path" } },
+        { "--draft-depth-lawless", { "4" } },
         { "--draft-depth-load", { "on", "--draft-depth", "adaptive" } },
         { "--draft-depth-load-from", { "4" } }, { "--draft-depth-load-min", { "1" } }, { "--draft-depth-explore", { "7" } },
         { "--draft-depth-load-late", { "off" } }, { "--draft-depth-load-calib", { "static" } },
@@ -769,13 +779,18 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--served-model-name", { "m" } }, { "--mm-max-patches", { "1024" } },
         { "--terms-file", { "/t/terms.md" } },
         { "--control-vector", { "off" } },
+        { "--control-vector-file", { "/v/mine.gguf" } },
         { "--control-vector-slots", { "4" } },
         { "--control-vector-variant", { "uncensored", "--control-vector", "off" } },
         { "--generation-config", { "/g.json" } }, { "--override-chat-template", { "/t.jinja" } },
         { "--override-add-bos", { "true" } },
         { "--temp", { "0.7" } }, { "--top-k", { "40" } }, { "--top-p", { "0.9" } },
         { "--min-p", { "0.05" } }, { "--reasoning-effort", { "low" } },
-        { "--reasoning-effort-map", { "high=xhigh" } }, { "--thinking-token-budget", { "128" } },
+        { "--reasoning-effort-map", { "high=xhigh" } },
+        { "--reasoning-effort-budgets", { R"({"low":{"min-tokens":32,"max-tokens":256}})" } },
+        { "--thinking-token-budget", { "128" } },
+        { "--defer-think-grammar", { "off" } },
+        { "--tier-restore", { "async" } },
         { "--typical-p", { "0.9" } }, { "--presence-penalty", { "0.5" } },
         { "--frequency-penalty", { "0.5" } }, { "--repetition-penalty", { "1.1" } },
         { "--repeat-last-n", { "64" } }, { "--dry-multiplier", { "0.8" } },
@@ -1055,6 +1070,39 @@ TEST(control_vector_slots_imply_off_and_refuse_disabled) {
         });
         CHECK_EQ(st, (int)RAD_E_INVAL);
         CHECK(has(log, "--control-vector-slots"));
+    }
+}
+
+/* The file names the vector instead of discovery: empty -- the default -- keeps the discovered
+ * one, a path turns the feature on with the default off, and an explicit `disabled` contradicts
+ * it the way it does for slots. */
+TEST(control_vector_file_names_the_vector_and_implies_off) {
+    {
+        Config c;
+        CHECK_EQ(parse({}, &c), RAD_OK);
+        CHECK(c.control_vector_file.empty());
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--control-vector-file", "/v/mine.gguf" }, &c), RAD_OK);
+        CHECK_EQ(c.control_vector_file, std::string("/v/mine.gguf"));
+        CHECK_EQ(c.control_vector, std::string("off"));
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--control-vector", "on", "--control-vector-file", "/v/mine.gguf" }, &c),
+                 RAD_OK);
+        CHECK_EQ(c.control_vector_file, std::string("/v/mine.gguf"));
+        CHECK_EQ(c.control_vector, std::string("on"));
+    }
+    {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] {
+            st = parse({ "--control-vector", "disabled", "--control-vector-file", "/v/mine.gguf" }, &c);
+        });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--control-vector-file"));
     }
 }
 
@@ -1360,10 +1408,12 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     CHECK_EQ(c.draft_depth_lag, 1);
     CHECK_EQ(c.draft_depth_stat, 0);
     CHECK(c.draft_depth_stop == 0.85);
+    CHECK_EQ(c.draft_depth_lawless, 0);
     CHECK(!c.draft_coupling);
     Config a;
     CHECK_EQ(parse({ "--draft-depth", "adaptive", "--draft-depth-max", "6", "--draft-depth-stop", "0.6",
-                     "--draft-depth-lag", "0", "--draft-depth-stat", "path", "--draft-depth-min", "2" }, &a),
+                     "--draft-depth-lag", "0", "--draft-depth-stat", "path", "--draft-depth-min", "2",
+                     "--draft-depth-lawless", "4" }, &a),
              RAD_OK);
     CHECK(a.draft_depth_adaptive);
     CHECK(a.draft_coupling);
@@ -1372,6 +1422,7 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     CHECK_EQ(a.draft_depth_lag, 0);
     CHECK_EQ(a.draft_depth_stat, 1);
     CHECK(a.draft_depth_stop == 0.6);
+    CHECK_EQ(a.draft_depth_lawless, 4);
     CHECK_EQ(parse({ "--draft-depth", "fixed" }, &a), RAD_OK);
     CHECK(!a.draft_depth_adaptive);
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-verify", "traversal" }), RAD_OK);
@@ -1380,6 +1431,7 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     for (const char* bad : { "-0.1", "1.5", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-stop", bad }), RAD_E_INVAL);
     for (const char* bad : { "2", "-1" }) CHECK_EQ(parse_fresh({ "--draft-depth-lag", bad }), RAD_E_INVAL);
     for (const char* bad : { "17", "-1" }) CHECK_EQ(parse_fresh({ "--draft-depth-max", bad }), RAD_E_INVAL);
+    for (const char* bad : { "-1", "16", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-lawless", bad }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth-min", "0" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth-stat", "mean" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-coupling", "off" }), RAD_E_INVAL);
@@ -1875,11 +1927,29 @@ TEST(a_template_variable_the_server_owns_or_cannot_read_is_refused) {
                            "--chat-template-kwargs", R"({"custom": 1})" }), RAD_OK);
 }
 
+TEST(reasoning_effort_budgets_parse_ranges_and_refuse_invalid_objects) {
+    Config c;
+    CHECK_EQ(parse({ "--reasoning-effort-budgets",
+                     R"({"low":{"min-tokens":32,"max-tokens":256},"high":{"min-tokens":128}})" },
+                   &c), RAD_OK);
+    CHECK_EQ(c.reasoning_effort_budgets.at("low").min_tokens, 32);
+    CHECK_EQ(c.reasoning_effort_budgets.at("low").max_tokens, 256);
+    CHECK_EQ(c.reasoning_effort_budgets.at("high").min_tokens, 128);
+    CHECK_EQ(c.reasoning_effort_budgets.at("high").max_tokens, -1);
+
+    for (const char* bad : {
+             R"([])", R"({"low":1})", R"({"low":{"minimum":1}})",
+             R"({"low":{"min-tokens":-1}})", R"({"low":{"max-tokens":-2}})",
+             R"({"low":{"max-tokens":18446744073709551615}})",
+             R"({"low":{"min-tokens":9,"max-tokens":8}})" })
+        CHECK_EQ(parse_fresh({ "--reasoning-effort-budgets", bad }), RAD_E_INVAL);
+}
+
 TEST(the_transport_flags_reach_their_fields_and_hold_their_floors) {
     Config c;
     CHECK_EQ(parse({ "--http-threads", "16", "--read-timeout", "10", "--write-timeout", "120",
                      "--keep-alive-timeout", "30", "--max-body-mib", "64", "--retry-after", "5",
-                     "--no-cors" }, &c), RAD_OK);
+                     "--no-cors", "--strict-api" }, &c), RAD_OK);
     CHECK_EQ(c.http_threads, 16);
     CHECK_EQ(c.http_read_timeout_s, 10);
     CHECK_EQ(c.http_write_timeout_s, 120);
@@ -1887,6 +1957,7 @@ TEST(the_transport_flags_reach_their_fields_and_hold_their_floors) {
     CHECK_EQ(c.http_max_body_mib, 64ll);
     CHECK_EQ(c.retry_after_s, 5);
     CHECK(!c.cors);
+    CHECK(c.strict_api);
 
     /* The transport keeps at least four workers, so fewer is refused, not ignored. */
     CHECK_EQ(parse({ "--http-threads", "2" }, &c), RAD_E_INVAL);
@@ -2148,7 +2219,7 @@ TEST(usage_names_every_flag_it_documents) {
                            "--presence-penalty", "--dry-sequence-breakers",
                            "--chat-template-kwargs", "--reasoning-format", "--max-n",
                            "--max-queued-requests", "--max-stop-strings", "--http-threads",
-                           "--max-body-mib", "--no-cors", "--image-max-pixels", "--video-fps",
+                           "--max-body-mib", "--no-cors", "--strict-api", "--image-max-pixels", "--video-fps",
                            "--max-source-pixels", "--download-dir",
                            "--DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey" })
         CHECK(has(text, f));
@@ -2234,6 +2305,18 @@ TEST(autodiagnose_flag_and_mutual_exclusion) {
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--diagnose", "/tmp/d" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--debug-graph" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--kld-record", "/tmp/r" }), RAD_E_INVAL);
+}
+
+TEST(defer_think_grammar_config_flag) {
+    Config c;
+    CHECK(!c.defer_think_grammar);   /* Brilliance: opt-in (upstream #941 defaults it on) */
+    CHECK_EQ(parse({ "--defer-think-grammar", "on" }, &c), RAD_OK);
+    CHECK(c.defer_think_grammar);
+    CHECK_EQ(parse({ "--defer-think-grammar", "off" }, &c), RAD_OK);
+    CHECK(!c.defer_think_grammar);
+    CHECK_EQ(parse({ "--defer-think-grammar", "on" }, &c), RAD_OK);
+    CHECK(c.defer_think_grammar);
+    CHECK_EQ(parse_fresh({ "--defer-think-grammar", "maybe" }), RAD_E_INVAL);
 }
 
 RAD_TEST_MAIN()

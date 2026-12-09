@@ -2369,6 +2369,58 @@ TEST(mla_fused_rmsnorm_kv_store_is_bit_identical_to_the_two_separate_ops) {
     }
 }
 
+TEST(rmsnorm_kv_store_rejects_invalid_y_rank_and_stride) {
+    for (const char* lib : { "libref.so", "libavx.so" }) {
+        NormStoreKernel k;
+        if (!norm_store_open(lib, &k) || !k.fused) {
+            std::fprintf(stderr, "    SKIP: %s's rmsnorm_kv_store is not loadable here\n", lib);
+            continue;
+        }
+        const int64_t M = 2, n = 512, hd = 256, kvh = 1, bs = 4, nb = 3;
+        std::vector<uint16_t> x((size_t)(M * n), 0x3f80u);
+        std::vector<float> gain((size_t)n, 1.0f);
+        std::vector<uint16_t> y((size_t)(M * n * 2), 0xbeefu);
+        std::vector<int32_t> slots = { 0, 1 };
+        std::vector<uint16_t> cache((size_t)(nb * kvh * bs * 2 * hd), 0);
+        RadTensor xt = gemm_fuse_tensor(x.data(), M, n);
+        RadTensor wt{};
+        wt.data = gain.data(); wt.dtype = RAD_F32; wt.rank = 1;
+        wt.shape[0] = n; wt.stride[0] = 1;
+        RadTensor st{};
+        st.data = slots.data(); st.dtype = RAD_I32; st.rank = 1;
+        st.shape[0] = M; st.stride[0] = 1;
+        RadTensor ct{};
+        ct.data = cache.data(); ct.dtype = RAD_BF16; ct.rank = 4;
+        ct.shape[0] = nb; ct.shape[1] = kvh; ct.shape[2] = bs; ct.shape[3] = 2 * hd;
+        ct.stride[3] = 1; ct.stride[2] = 2 * hd; ct.stride[1] = bs * 2 * hd;
+        ct.stride[0] = kvh * bs * 2 * hd;
+        const RadParam ps[] = { RAD_INT("M", M), RAD_INT("n", n), RAD_INT("head_dim", hd),
+                                RAD_INT("n_head_kv", kvh), RAD_INT("block_size", bs),
+                                RAD_STR("kv_dtype", "bf16"), RAD_F64("eps", 1e-5),
+                                RAD_F64("wadd", 0.0), RAD_STR("dtype", "bf16") };
+
+        /* Non-unit inner stride on y must be rejected before rmsnorm mutates y. */
+        RadTensor yt = gemm_fuse_tensor(y.data(), M, n);
+        yt.stride[0] = n * 2;
+        yt.stride[1] = 2;
+        const RadTensor ts_stride[] = { xt, wt, yt, st, ct };
+        RadArgs a{};
+        a.t = ts_stride; a.n_t = 5; a.p = ps;
+        a.n_p = (int)(sizeof(ps) / sizeof(ps[0])); a.world_size = 1;
+        CHECK_EQ(k.fused(&a, nullptr), (int)RAD_E_STRIDE);
+        CHECK_EQ((int)y[0], 0xbeef);
+
+        /* Rank-1 y must be rejected with RAD_E_SHAPE before rmsnorm mutates y. */
+        RadTensor y1{};
+        y1.data = y.data(); y1.dtype = RAD_BF16; y1.rank = 1;
+        y1.shape[0] = M * n; y1.stride[0] = 1;
+        const RadTensor ts_rank[] = { xt, wt, y1, st, ct };
+        a.t = ts_rank;
+        CHECK_EQ(k.fused(&a, nullptr), (int)RAD_E_SHAPE);
+        CHECK_EQ((int)y[0], 0xbeef);
+    }
+}
+
 TEST(kda_fused_down_projection_is_bit_identical_to_the_three_separate_gemms) {
     for (const char* lib : { "libref.so", "libavx.so" }) {
         GemmFuseKernel k;
@@ -2611,6 +2663,42 @@ TEST(glm53_v2_declares_an_iq8r_trunk_with_iqr_experts) {
             }
 }
 
+TEST(glm53_uses_stable_mla_and_iqr_only_for_target_verification) {
+    auto rig = GlmRig::v2(0, 4, 2);
+    rig.ctx.kv_dtype = RAD_I8;
+    REQUIRE_EQ(rig.declare(), RAD_OK);
+    const auto plain = kit(rig.b, { 1 }, {});
+    const auto verify = kit(rig.b, { 3 }, {});
+    const auto prefill = kit(rig.b, {}, { 3 });
+    const auto draft = history_pass(rig.b, *plain);
+    const auto passes =
+        run_passes(rig.b, glm5next::step, { plain.get(), verify.get(), prefill.get(), draft.get() },
+                   0, 4);
+    CHECK_PASSES(rig.b, passes);
+    REQUIRE_EQ(passes.size(), (size_t)4);
+    for (size_t pass = 0; pass < passes.size(); ++pass) {
+        int mla = 0, stable_mla = 0, stable_iqr = 0;
+        for (const auto& issue : passes[pass]->issues) {
+            const RecOp* op = rig.b.op_of(issue.op);
+            REQUIRE(op);
+            if (op->op == "mla_attn") {
+                ++mla;
+                if (param(op, "stable")) ++stable_mla;
+                if (pass == 0 || pass == 3) CHECK_EQ(issue.n, 1);
+            }
+            const int verify_operand = op->op == "moe_gemm_q" ? 10
+                                     : op->op == "moe_gemm_q_mod4" ? 14 : -1;
+            if (verify_operand >= 0 && issue.opd.size() > (size_t)verify_operand) {
+                CHECK(issue.opd[(size_t)verify_operand].raw == verify->b.cu_seqlens);
+                ++stable_iqr;
+            }
+        }
+        CHECK_EQ(mla, pass == 3 ? 1 : 11);
+        CHECK_EQ(stable_mla, pass == 1 ? 11 : 0);
+        CHECK_EQ(stable_iqr, pass == 1 ? 84 : 0);
+    }
+}
+
 /* A protected bf16 expert pair among IQR experts is declared at the expert's own width (2048),
  * not the dense layers' (12288), on one card where the experts are declared as one width slice. */
 TEST(glm53_v2_protected_experts_take_the_expert_width) {
@@ -2639,8 +2727,7 @@ TEST(glm53_v2_protected_experts_take_the_expert_width) {
  * int8 row. Only the latent group narrows, at head_dim 256 and blocks of 4 on every rank; every MLA
  * layer's store and its head-form attention name the cache (the attention states no kv_dtype at
  * bf16, the op it always declared); the index tail, the DSA index and the KDA groups keep theirs.
- * IQ8R serves the head form and no MTP layer, so 11 stores and 11 attentions a rank. f16 is
- * refused. */
+ * The verification op must read the same cache dtype as the ordinary attention. f16 is refused. */
 TEST(glm53_v2_kv_cache_dtype_narrows_the_latent_group_only) {
     const RadModelMeta meta = glm_meta();
     struct Want { int dtype; uint32_t group; const char* store; const char* attn; };
@@ -2671,21 +2758,21 @@ TEST(glm53_v2_kv_cache_dtype_narrows_the_latent_group_only) {
                     CHECK_EQ(groups["kv_dsa_index"].dtype, (uint32_t)RAD_U8);
                     CHECK_EQ(groups["kv_kda"].dtype, (uint32_t)RAD_F32);
                     CHECK_EQ(groups["kv_kda_conv"].dtype, (uint32_t)RAD_BF16);
-                    int stores = 0, attns = 0;
+                    int stores = 0, ordinary_attns = 0;
                     for (const auto& o : b.ops) {
                         if (o.op == "kv_store" || o.op == "kv_store_streamed") {
                             ++stores;
                             CHECK_EQ(pstr(&o, "kv_dtype"), w.store);
                         }
                         if (o.op == "mla_attn") {
-                            ++attns;
+                            if (!param(&o, "stable")) ++ordinary_attns;
                             CHECK_EQ(pstr(&o, "kv_dtype"), w.attn);
                             CHECK_EQ(pint(&o, "block_size"), 4);
                         }
                     }
                     const int n_mla = max_spec > 0 ? 12 : 11;
                     CHECK(stores >= n_mla);
-                    CHECK_EQ(attns, n_mla);
+                    CHECK_EQ(ordinary_attns, n_mla);
                 }
     GlmRig rig = GlmRig::v2(0, 4, 0);
     RadBuilder& b = rig.b;
@@ -3992,4 +4079,23 @@ TEST(glm_plugin_declines_a_machine_with_only_another_familys_cards) {
     node("120001");                               /* gfx1201 beside it */
     CHECK_EQ(check(root.c_str()), (int)RAD_OK);
     dlclose(h);
+}
+
+TEST(glm5next_probe_guards_enc_merge_overflow) {
+    const RadModelMeta empty{};
+    MetaKV ok(empty);
+    ok.set("vision_config.model_type", "glm5_next_vision")
+      .set("vision_config.spatial_merge_size", "2");
+    RadArchProbe p{};
+    CHECK_OK(glm5next::probe(ok.meta(), &p));
+    CHECK_EQ(p.enc_merge, 4);
+
+    for (const char* bad : { "3037000500", "9223372036854775807" }) {
+        MetaKV ov(empty);
+        ov.set("vision_config.model_type", "glm5_next_vision")
+          .set("vision_config.spatial_merge_size", bad);
+        RadArchProbe q{};
+        CHECK_OK(glm5next::probe(ov.meta(), &q));
+        CHECK_EQ(q.enc_merge, 0);
+    }
 }

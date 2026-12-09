@@ -1,0 +1,36 @@
+# GLM-5.3-Flash IQR-V4 with native MTP 2. Four cards, one process per card.
+# 64K context, one request, int8 latent cache and the exact wire. Text and tools.
+# glm53-flash-iqr-v4-mtp.rad, 162.60 GiB, MIT.
+# SHA-256: e7dee9cd1a18808d281c0e2f9e3bd499a16e5ec50ad5b7c46dd8c83cf481153a
+# The test machine measured 41.4 tok/s at one stream and 59.0 tok/s total with four slots at 16K.
+# Cold 2K prefill was 1,193 tok/s with native MTP, 1,258 tok/s with drafting off.
+# The faster-prompt glm53-flash-4card-ppc-decode serves the 158.94 GiB base.
+# brilliance-fetch: AustinM731/glm-5.3-flash-iqr-v4-mtp 2c7b31fbbf3d238ae4ee9b1a01f6254171bfd3b7 glm53-flash-iqr-v4-mtp.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: glm,libr4d,libavx,libref
+  process-per-card: true
+  ppc-pin-limit-gib: 100
+scheduler:
+  load-timeout: 1200s
+models:
+  glm-5.3-flash:
+    model: D:/models/hf/AustinM731/glm-5.3-flash-iqr-v4-mtp/glm53-flash-iqr-v4-mtp.rad
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 57344
+    weights-disk-tier: false
+    expert-ram-mib: 0
+    max-num-seqs: 1
+    max-model-len: 65536
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    mm-max-patches: 0
+    num-speculative-tokens: 2
+    deterministic: true
+    prefill-stage: auto
+    expert-profile: glm53-expert-profile.json
+    weight-prefetch: off

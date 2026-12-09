@@ -20,7 +20,7 @@
 # 61900ebb87f1a589e04073eaf05aaad6c9c9dce5a532a696a22cc6a9c7d7afbd: ERNIE-5.5-Flash-Preview with its routed
 # experts as IQ3R-S (marked experimental by its author), the IQ8R trunk and the bundled DSpark drafter;
 # Apache-2.0. The container carries no chat template: ernie55-chat-template.jinja from the same repository
-# (`.\serve.ps1 ernie55-4card-b32 -Fetch` fetches it with the IQ8R container's revision).
+# (`.\serve.ps1 ernie55-4card -Fetch` fetches it with the IQ8R container's revision).
 # brilliance-fetch: gostar77/ernie-5.5-flash-iq8r-dspark-radiance c5ed006bd22b94e3162513807f0399b931117da0 ernie55-iq3rs-iq8r-h8-dspark-experimental.rad
 #
 # The layout is ernie55-4card's (four cards, TP4, expert_tiered, hot-first expert profile);
@@ -64,6 +64,7 @@ models:
     max-num-batched-tokens: 2048
     prefix-cache-mib: 2048
     override-chat-template: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-chat-template.jinja
+    # brilliance-fetch-template: gostar77/ernie-5.5-flash-iq8r-dspark-radiance c5ed006bd22b94e3162513807f0399b931117da0 ernie55-chat-template.jinja
     num-speculative-tokens: 7
     draft-window: adaptive
     shard-trunk: on

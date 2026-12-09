@@ -82,11 +82,37 @@
  * The vision tower is declared through arch/common/rad_block_vit.h, only when the container
  * carries one and the deployment asked for media; rad-convert writes only declared weights.
  */
+#include <chrono>
+#include <cstdarg>
 #include <cstdlib>
 #include <string>
+#include <functional>
+#include <thread>
 #include <vector>
 
 #include <arch/rad_arch.h>
+/* The pipeline prototype's debugging aid (RADIANCE_PIPE_DEBUG): every op the plugin's step issues,
+ * here and in the block headers below it, passes this first, so a null handle names the line that
+ * issued it -- the engine's own report says only that some handle was null. */
+static inline bool pp_debug() {
+    static const bool on = [] { const char* e = std::getenv("RADIANCE_PIPE_DEBUG"); return e && e[0] == '1'; }();
+    return on;
+}
+static inline int pp_issue(const char* file, int line, RadCtx* c, rad_op op, const RadOperand* opd,
+                          int n_opd, int64_t n) {
+    if (pp_debug() && op == RAD_NULL_HANDLE)
+        fprintf(stderr, "PP rank: a null op handle is issued at %s:%d (n=%lld)\n", file, line,
+                (long long)n);
+    return rad_issue(c, op, opd, n_opd, n);
+}
+#ifdef RAD_ISSUE
+#undef RAD_ISSUE
+#endif
+#ifdef RAD_ISSUE_N
+#undef RAD_ISSUE_N
+#endif
+#define RAD_ISSUE(c, op, ...)   pp_issue(__FILE__, __LINE__, (c), (op), RAD_OPD(__VA_ARGS__), RAD_N_BATCH)
+#define RAD_ISSUE_N(c, op, n, ...) pp_issue(__FILE__, __LINE__, (c), (op), RAD_OPD(__VA_ARGS__), (n))
 #include <rad_prefill_split.h>
 #include <arch/rad_block_attn_gated_q.h>
 #include <arch/rad_block_dflash2.h>
@@ -95,6 +121,7 @@
 #include <arch/rad_block_moe_q.h>
 #include <arch/rad_block_mtp_hc.h>
 #include <arch/rad_block_ple.h>
+#include <arch/rad_pipe_relay.h>
 #include <arch/rad_calib_full.h>
 #include <arch/rad_qsa.h>
 #include <arch/rad_block_vit.h>
@@ -137,6 +164,8 @@ constexpr int64_t kRouterPrefetchBytes = (int64_t)4 << 20;
 
 struct Layer {
     int          full = 0;
+    /* The pipeline prototype (Model::pipe_stages): 1 where this layer is one of the stage's. */
+    int          owned = 1;
     HyperConn    hc_mix;     /* in front of the attention or the delta net */
     HyperConn    hc_ffn;     /* in front of the routed feed-forward */
     AttnGatedQ attn;
@@ -185,6 +214,8 @@ struct Model {
     /* --calib-dir over the int8 trunk: the Hessian of each mixer linear's input, from the codes its
      * GEMM reads (rad_calib_full.h). */
     CalibFull      calib;
+    /* The lm_head input's site in `calib` (output.input), -1 when this run records none. */
+    int            cs_head = -1;
     HyperConn::Config hccfg{};
     QsaIndexer::Config qsacfg{};
     QsaIndexer::Wire   qsaw{};
@@ -197,6 +228,19 @@ struct Model {
      * declare that layer. */
     PleLayer    ple;
     int64_t     ple_layer = -1;
+    /* ---- the pipeline-parallel prototype (RADIANCE_PIPE_STAGE=s/S) ------------------------------------
+     * This engine is stage s of S of one model: it declares, loads and steps layers
+     * [layer_lo, layer_hi) only, with the embedding and the stream's entry on the first stage and
+     * the head on the last. Two such engines (a TP2 serve on its own pair of cards each) run one
+     * prompt at once: the first stage publishes each prefill piece's stream rows through the
+     * shared slots of arch/common/rad_pipe_relay.h and the last stage reads them where its
+     * embedding would have gone. A measurement of what two pipelined stages of TP2 do for one
+     * prompt; not a serve: decode is not pipelined, and recorded passes are off under it. */
+    int          pipe_stage = 0, pipe_stages = 1;
+    int64_t      layer_lo = 0, layer_hi = -1;      /* hi -1: the whole model */
+    bool         pipe_first = true, pipe_last = true;
+    bool         ple_here = true;                  /* the n-gram layer is one of this stage's */
+    PipeRelay*   relay = nullptr;
 
     /* The wide stream and the narrow block input. `b_h` is the residual stream, hc * n_embd per
      * token; `a_x` is what a connection's read produces and where its block writes the delta. One
@@ -230,7 +274,7 @@ struct Model {
      * with an int8 row. */
     bool    arm8 = false;
 
-    rad_buf b_hout = 0, b_logits = 0;
+    rad_buf b_h_out = 0, b_hout = 0, b_logits = 0;
 
     /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h). Declared only when
      * the deployment speculates, since its ~2.5 GiB of weights would otherwise be loaded and never
@@ -281,7 +325,8 @@ struct Model {
     std::vector<Layer> layers;
 
     rad_weight w_tok = 0, w_lm_head = 0;
-    rad_op op_embed = 0, op_embed_ar = 0, op_rope_cs = 0, op_gather = 0, op_logits = 0;
+    rad_op op_embed = 0, op_embed_ar = 0, op_rope_cs = 0;
+    rad_op op_gather_h = 0, op_gather = 0, op_logits = 0;
     /* The indexer's within-step buffers store_keys touches are excluded from sharing (declare),
      * so a layer's keys may be issued behind its attention's launches (step_serial, QsaSide). */
     bool   qsa_defer = false;
@@ -309,6 +354,7 @@ struct Model {
     enum { MAX_TAPS = 8 };
     int      n_taps = 0;
     int      tap_layer[MAX_TAPS] = {};
+    bool     has_tail_tap = false;
     rad_buf  b_dfsrc = 0;                 /* [max_tok, n_taps * n_embd] */
     rad_op   op_tap = 0;
 };
@@ -393,24 +439,27 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
                            Model& m, int base_layer) {
     Names& nm = m.nm;
     Geom   dg{};
-    /* kv_repl_ok: the block reads its k and v at Geom::kv_off, so the drafter's two KV heads are
-     * replicated at a world above two, as the trunk's are. */
-    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2", /*kv_repl_ok=*/true));
-
     Dflash2::Config dc{};
     {
         const char* re = std::getenv("RADIANCE_DF2_REPL");
         const bool repl_ok = !(re && re[0] == '0' && !re[1]);
-        if (repl_ok && dg.world > 1 && dg.n_embd <= 2048) {
-            dc.repl_layers = true;
-            dg.n_head      = dg.n_head_all;
-            dg.n_head_kv   = dg.n_head_kv_all;
-            dg.kv_off      = 0;
-            dg.n_ff        = dg.n_ff * dg.world;
-        }
+        if (repl_ok && m.g.world > 1 && m.g.n_embd <= 2048) dc.repl_layers = true;
     }
+    /* Decide layer replication before drafter_geom() so TP worlds where heads/FFN are not
+     * divisible (e.g. TP=3) succeed when layers are replicated; kv_repl_ok still handles sharded
+     * TP > n_head_kv_all when RADIANCE_DF2_REPL=0 or n_embd > 2048. */
+    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2", /*kv_repl_ok=*/true, dc.repl_layers));
     dc.n_taps   = m.n_taps;
-    dc.block    = ctx->max_spec + 1;
+    /* The drafter's own depth (rad_head_spec, a metadata key the engine states under
+     * --draft-hybrid-max): max_spec unless the verify window is wider than the head, when the block
+     * stays the head's and max_spec sizes the verify. */
+    int head_bad = 0;
+    const int head_spec = rad_head_spec(meta, ctx, &head_bad);
+    if (head_bad)
+        fprintf(stderr, "radiance: warning: metadata " RAD_META_DRAFT_HEAD_SPEC " is '%s', outside 1..%d "
+                        "(max_spec); the DFlash2 drafter keeps max_spec drafts\n",
+                rad_meta_gets(meta, RAD_META_DRAFT_HEAD_SPEC, ""), ctx->max_spec);
+    dc.block    = head_spec + 1;
     dc.taps     = rad_meta_geti(meta, "draft.dflash_config.conv_kernel_size", 2);
     dc.group    = rad_meta_geti(meta, "draft.dflash_config.conv_group_size", 16);
     dc.sel_rank = rad_meta_geti(meta, "draft.dflash_config.selector_rank", 0);
@@ -434,7 +483,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
                         "block_size - 1, so the query block has to be a power of two. This serve "
                         "asks for %d draft tokens, which makes it %lld; the checkpoint was trained "
                         "at %lld (%lld draft tokens).\n",
-                ctx->max_spec, (long long)dc.block, trained, trained - 1);
+                head_spec, (long long)dc.block, trained, trained - 1);
         return RAD_E_UNSUPPORTED;
     }
     if (trained > 0 && trained != dc.block)
@@ -455,6 +504,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
     /* The window bounds the cache: the drafter's 2048-token window, not the context length. */
     RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, base_layer, &m.kv_draft));
+    if (dc.repl_layers) RAD_ARCH_TRY(rad_kv_group_replicated(b, m.kv_draft));
 
     const int64_t qd  = dg.n_head * dg.head_dim;
     const int64_t kvd = dg.n_head_kv * dg.head_dim;
@@ -550,7 +600,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     RadDrafterDecl drf{};
     drf.name           = "dflash2";
     drf.kind           = RAD_DRAFT_BLOCK;
-    drf.depth          = ctx->max_spec;
+    drf.depth          = head_spec;
     drf.block          = dc.block;
     drf.proposal       = dw.tokens;
     drf.proposal_pitch = dc.steps();
@@ -572,6 +622,11 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
              (long long)dg.n_ff, dc.causal ? "causal" : "non-causal", (long long)dc.window,
              m.n_taps, (long long)dc.steps());
     return RAD_OK;
+}
+
+/* Whether --calib-layers LO:HI (HI exclusive; 0:0 every layer) records layer `l`. */
+static bool calib_ctx_layer(const RadBuildCtx* ctx, int64_t l) {
+    return !ctx->calib_layer_hi || (l >= ctx->calib_layer_lo && l < ctx->calib_layer_hi);
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
@@ -762,7 +817,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* GPTQ calibration run, enabled by the same setting that names the output directory (a
          * calibration with nowhere to write would be a 1.34 GB allocation and two launches per
          * layer for nothing). A separate run from serving; see MoeQ::Config::calib. */
-        mc.calib       = calib_dir() != nullptr ? 1 : 0;
+        /* Set when only --calib-dir asked for the tap (not RADIANCE_CALIB_DIR): the experts'
+         * probe below then keeps it to bf16 experts. */
+        bool calib_ctx_only = false;
+        {
+            const char* cdir = ctx->calib_dir && *ctx->calib_dir ? ctx->calib_dir : calib_dir();
+            mc.calib = cdir ? 1 : 0;
+            calib_ctx_only = cdir && !calib_dir();
+            if (cdir && ctx->calib_dir && *ctx->calib_dir) {
+                mc.calib_out         = cdir;
+                mc.calib_rows_target = ctx->calib_tokens > 0 ? (long long)ctx->calib_tokens : 0;
+            }
+        }
         /* Tokens per pass. 2048 is the linear-state checkpoint interval the scheduler clamps the
          * prefill chunk to, so the shipped configuration is one pass. It also sizes four buffers at
          * `rows * top_k`, so a smaller max_tok lowers it. */
@@ -806,6 +872,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * a quantised container may keep a linear plain (the QSA indexer's projection), which
          * LinearQ reads as bf16. */
         g.w_bf16 = mc.expert_bf16 != 0;
+        /* --calib-dir records the routed experts' Grams over a bf16 container, the one a recipe
+         * quantises. Over quantised experts the tap cannot run (MoeQ refuses it beside their
+         * rotated codes), and that run calibrates the trunk alone (rad_calib_full.h). */
+        if (calib_ctx_only && !mc.expert_bf16) {
+            mc.calib = 0;
+            mc.calib_out.clear();
+            mc.calib_rows_target = 0;
+        }
         /* The connections in front of the blocks then emit no codes, since nothing reads them. */
         m.hccfg.quant = g.w_bf16 ? 0 : 1;
         /* ============================== EVERY RANK HOLDS A SLICE OF EVERY EXPERT ==============================
@@ -939,6 +1013,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
         }
     }
+    /* The pipeline prototype: the n-gram layer is stepped by the stage that owns it. */
+    /* Decided again once a pipeline stage's layers are known (RADIANCE_PIPE_STAGE, below). */
+    m.ple_here = true;
     {
         const int64_t budget = meta_int2(meta, "qwen4exp.indexer_budget", "indexer_budget", 0);
         const int64_t ratio  = meta_int2(meta, "qwen4exp.indexer_compress_ratio",
@@ -1038,14 +1115,80 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
+    /* ---- the pipeline prototype (Model::pipe_stages; arch/common/rad_pipe_relay.h): which layers
+     * are this stage's. RADIANCE_PIPE_STAGE=s/2 (Brilliance: two stages; a middle stage has no
+     * relay on either side), RADIANCE_PIPE_CUT the first layer of the last stage (half the layers
+     * by default). The shared slots are opened here, on every rank, so a section of another shape
+     * is refused at declare rather than at the first piece. */
+    if (const char* e = std::getenv("RADIANCE_PIPE_STAGE")) {
+        long s_ = -1, S_ = 0;
+        char slash = 0, tail = 0;
+        if (std::sscanf(e, "%ld%c%ld%c", &s_, &slash, &S_, &tail) != 3 || slash != '/' ||
+            s_ < 0 || S_ != 2 || s_ >= S_) {
+            fprintf(stderr, "radiance: qwen4exp: RADIANCE_PIPE_STAGE='%s' is not 0/2 or 1/2 (the "
+                            "prototype runs two stages)\n", e);
+            return RAD_E_INVAL;
+        }
+        long cut = (long)(g.n_layer / 2);
+        if (const char* cs = std::getenv("RADIANCE_PIPE_CUT"); cs && *cs) {
+            char* endp = nullptr;
+            cut = std::strtol(cs, &endp, 10);
+            if (!endp || *endp || cut < 1 || cut >= g.n_layer) {
+                fprintf(stderr, "radiance: qwen4exp: RADIANCE_PIPE_CUT='%s' is not a layer in 1..%lld\n",
+                        cs, (long long)g.n_layer - 1);
+                return RAD_E_INVAL;
+            }
+        }
+        m.pipe_stage = (int)s_; m.pipe_stages = (int)S_;
+        m.layer_lo = s_ == 0 ? 0 : cut; m.layer_hi = s_ == 0 ? cut : g.n_layer;
+        m.pipe_first = s_ == 0; m.pipe_last = s_ == S_ - 1;
+        m.ple_here = m.ple_layer >= m.layer_lo && m.ple_layer < m.layer_hi;
+        const long ring_ = std::getenv("RADIANCE_PIPE_RING") ? std::atol(std::getenv("RADIANCE_PIPE_RING")) : 4;
+        if (ring_ < 2 || ring_ > PipeRelay::kMaxRing) {
+            fprintf(stderr, "radiance: qwen4exp: RADIANCE_PIPE_RING must be 2..16\n");
+            return RAD_E_INVAL;
+        }
+        /* A sizing declare (RadBuildCtx::shape_probe) is asked at smaller step sizes and must leave
+         * the served state alone: it does not touch the slots, whose size is the real max_tok's.
+         * A row is the wide stream's: hc x n_embd of the activation type. */
+        if (!ctx->shape_probe) {
+            PipeRelay* r = new PipeRelay();
+            const int ro = r->open(m.pipe_stage, m.pipe_stages, m.pipe_first ? 0 : 1, g.rank,
+                                   rad_dtype_bytes(g.act_dtype, (int64_t)m.hccfg.hc * g.n_embd),
+                                   g.max_tok, (int)ring_);
+            if (ro < 0) {
+                fprintf(stderr, "radiance: qwen4exp: RADIANCE_PIPE_STAGE: %s: %s\n",
+                        rad::pipe::object_name("rows").c_str(), r->why);
+                r->close(); delete r;
+                return RAD_E_INVAL;
+            }
+            m.relay = r;
+            rad_note(b, "pipeline prototype: stage %d of %d, layers [%lld, %lld) of %lld; stream rows "
+                        "cross through %s (%s, %d slots of %lld rows)", m.pipe_stage, m.pipe_stages,
+                     (long long)m.layer_lo, (long long)m.layer_hi, (long long)g.n_layer,
+                     rad::pipe::object_name("rows").c_str(),
+                     r->direct ? "registered: the cards copy straight in and out" : "staged through pinned slots",
+                     r->ring, (long long)r->max_rows);
+        }
+    }
+
     /* ---- the trunk's stored format, read from the first delta-net layer's input projection as
      * the experts' is from one expert. The activation buffers below carry an int8 code pair only
      * when the trunk's linears are int8 (LinearQ::i8), so it must be known first. The probe maps
      * the weight through the layer's own LinearQ, which then does not map it again. */
     m.layers.resize((size_t)g.n_layer);
+    /* The pipeline prototype: which of them are this stage's (nothing below touches another's). */
+    /* layer_hi -1 is the whole model (no RADIANCE_PIPE_STAGE): every layer is this engine's.
+     * (Brilliance: upstream's prototype compared against -1 itself and owned nothing then.) */
+    {
+        const int64_t hi = m.layer_hi < 0 ? g.n_layer : m.layer_hi;
+        for (int64_t l = 0; l < g.n_layer; ++l)
+            m.layers[(size_t)l].owned = (l >= m.layer_lo && l < hi) ? 1 : 0;
+    }
     {
         const char* pre0 = "model.language_model.layers";
         for (int64_t l = 0; l < g.n_layer; ++l) {
+            if (!m.layers[(size_t)l].owned) continue;
             if (is_full_attention(l, interval)) continue;
             RAD_ARCH_TRY(m.layers[(size_t)l].gdn.in.probe(
                 b, nm, g, nm.f("blk.%lld.ssm_inz", (long long)l),
@@ -1096,7 +1239,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* Only where the blocks issue their own all-reduce at a step wider than a pass: at two
          * ranks the gated residual's fused write takes every step's (ar_exact_write_rows), so such
          * a step runs serially. */
-        m.pipe_on = m.span_on && g.world > 1 && ar_exact_write_rows(g) < g.max_tok;
+        const bool pid_gates = ctx->cvec && ctx->cvec->tgate_has_pid;
+        m.pipe_on = m.span_on && g.world > 1 && ar_exact_write_rows(g) < g.max_tok && !pid_gates;
 #if defined(_WIN32)
         if (const char* flag = std::getenv("BRILLIANCE_TP2_PIPELINE"); flag && g.world == 2) {
             const char* reason = nullptr;
@@ -1107,6 +1251,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             else if (ctx->span_pass_step != 0)           reason = "whole-step MoE pass requested";
             else if (m.moecfg.calib || (ctx->calib_dir && *ctx->calib_dir) || dbg_resid_on())
                                                          reason = "calibration or residual debug";
+            else if (pid_gates)                          reason = "PID token gates";
+            else if (m.pipe_stages > 1)                  reason = "the 2xTP2 pipeline prototype";
             m.tp2_host_pipe = !reason;
             m.pipe_on |= m.tp2_host_pipe;
             if (g.rank == 0 && reason)
@@ -1338,14 +1484,29 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The DFlash2 taps (Model::op_tap), only when the container carries the drafter and the
      * deployment speculates. Declared here, ahead of every layer's ops, as qwen35_fp8 does:
      * declaration order is the planner's liveness, and `dflash_src` must outlive the whole trunk
-     * step up to the drafter's context pass, which reads it. */
-    if (ctx->max_spec > 0) {
+     * step up to the drafter's context pass, which reads it. Not under the --debug-draft-oracle
+     * harness with --spec-ngram (rad_ctx_dflash_head). */
+    if (rad_ctx_dflash_head(ctx)) {
         const char* da = rad_meta_gets(meta, "draft.architectures", "");
         if (da && std::strstr(da, "DFlash")) {
             m.n_taps = parse_layer_ids(
                 rad_meta_gets(meta, "draft.dflash_config.target_layer_ids", nullptr),
                 g.n_layer, m.tap_layer, Model::MAX_TAPS);
             if (m.n_taps > 0) {
+                /* The pipeline prototype: the drafter lives in the last stage, and a tap of target
+                 * layer i is read at layer i + 1's input, so every tap is at layer_lo - 1 or later
+                 * (RADIANCE_PIPE_CUT may move the cut down, never past the first tap). */
+                if (m.pipe_stages > 1 && m.pipe_last)
+                    for (int t = 0; t < m.n_taps; ++t)
+                        if (m.tap_layer[t] < m.layer_lo - 1) {
+                            fprintf(stderr, "radiance: qwen4exp: the DFlash2 drafter taps layer %d, "
+                                            "which is the first stage's (its layers end at %lld): "
+                                            "RADIANCE_PIPE_CUT must be %d or less\n",
+                                    m.tap_layer[t], (long long)m.layer_lo - 1, m.tap_layer[t] + 1);
+                            return RAD_E_INVAL;
+                        }
+                for (int t = 0; t < m.n_taps; ++t)
+                    if (m.tap_layer[t] + 1 == (int)g.n_layer) m.has_tail_tap = true;
                 m.b_dfsrc = decl_b(b, nm.f("dflash_src"), g.act_dtype,
                                    {T, (int64_t)m.n_taps * g.n_embd});
                 m.op_tap = rw(b, RAD_OP(b, "pool_rows",
@@ -1408,6 +1569,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The control vector's per-token switch, when this deployment found one (HcProject). All zeros
      * is the stock model, so a request that does not ask for the vector is unaffected. */
     const rad_buf proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
 
     /* ---- the layers.
      *
@@ -1472,6 +1634,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(m.calib.begin(b, nm, g, ctx, g.n_layer, std::max(q_dim, v_dim) * g.world,
                                std::max<int64_t>(g.n_embd, std::max(q_dim, v_dim) * g.world)));
     for (int64_t l = 0; l < g.n_layer; ++l) {
+        if (!m.layers[(size_t)l].owned) continue;   /* the pipeline prototype: another stage's */
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full_attention(l, interval) ? 1 : 0;
         lay.attn.ar_overlap = lay.gdn.ar_overlap = lay.mlp.ar_overlap = pipe_overlap;
@@ -1690,9 +1853,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         MoeQ::Src ms{};
         ms.cfg              = m.moecfg;
-        /* The expert tap can be limited to selected layers (RADIANCE_CALIB_LAYERS), the MTP
-         * layer below among them. The whole-expert placement m.moecfg.calib selects stays. */
-        ms.cfg.calib        = m.moecfg.calib && calib_layer_on((int)l);
+        /* The expert tap can be limited to selected layers (--calib-layers, or
+         * RADIANCE_CALIB_LAYERS), the MTP layer below among them. The whole-expert placement
+         * m.moecfg.calib selects stays. */
+        ms.cfg.calib        = m.moecfg.calib && calib_layer_on((int)l) && calib_ctx_layer(ctx, l);
         ms.router = src_l(nm, m.gguf, pre, (long long)l, "mlp.gate.weight", "ffn_gate_inp.weight");
         if (m.gguf) {
             ms.experts_gate = nm.ckpt("blk.%lld.ffn_gate_exps.weight", (long long)l);
@@ -1735,9 +1899,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lay.mlp.gather_out_rows6 = lay.hc_ffn.gather_rows6;
         }
 
-        /* The control vector's projection for this layer, if the vector steers it. */
+        /* The control vector's projection / CAST v3 steering for this layer. */
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long) l), g, l, ctx->cvec,
-                                      proj_on, m.b_h, m.hccfg.hc));
+                                      proj_on, m.b_h, m.hccfg.hc, 0, row_gates));
 
         if (m.calib.records(l)) {
             /* Named by the container's weights, which is how a quantiser asks for a Hessian. */
@@ -1766,6 +1930,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* Each routed layer predicts the next one's experts at its router input (MoeQ::xp_next). */
     for (size_t l = 0; l + 1 < m.layers.size(); ++l) m.layers[l].mlp.xp_next = &m.layers[l + 1].mlp;
 
+    /* ---- sparse prefill gather of the wide stream before output_hc.
+     *
+     * When no DFlash2 tap reads the final layer's output, a chunk with 0 < n_out < T gathers only
+     * the sampled rows from `h_wide` into `hc_out_gather` and runs `output_hc` directly into
+     * `hout`, skipping both the unused mixer rows and the post-mixer gather. */
+    if (!m.has_tail_tap) {
+        m.b_h_out = decl_b(b, nm.f("hc_out_gather"), g.act_dtype, {g.max_logit_rows, HN});
+        if (!m.b_h_out) return RAD_E_INVAL;
+        m.op_gather_h = rw(b, RAD_OP(b, "gather_rows",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                         RAD_INT("n", HN), RAD_STR("dtype", g.dtype)),
+                              RAD_NOWEIGHTS),
+                           {m.b_h}, {m.b_h_out});
+        if (!m.op_gather_h) return RAD_E_INVAL;
+    }
+
     /* ---- the 97th connection: no write half, no fp8 copy. It produces the bf16 hidden state the
      * lm_head reads; its `hc_norm` takes the place of a final norm (the checkpoint has no
      * `model.language_model.norm.weight`). */
@@ -1787,6 +1967,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                          "input_mix_weight_up.weight");
         RAD_ARCH_TRY(m.mixer.declare(b, nm, g, nm.f("output_hc"), mc, mixw, mixs));
     }
+    if (m.op_gather_h) {
+        /* Sparse prefill runs output_hc from hc_out_gather directly into hout. */
+        RAD_ARCH_TRY(rad_op_reads (b, m.mixer.op_read, &m.b_h_out, 1));
+        RAD_ARCH_TRY(rad_op_writes(b, m.mixer.op_read, &m.b_hout, 1));
+    }
+    /* The lm_head's input for GPTQ: that connection's bf16 output, every row of the step (the head
+     * reads the gathered ones), recorded by rank 0 when the run covers the last layer. */
+    if (m.calib.on && m.calib.hi == g.n_layer) {
+        m.cs_head = (int)m.calib.sites.size();
+        RAD_ARCH_TRY(m.calib.site(b, g, -1, "output.input", "output", m.a_x.x, g.n_embd, g.n_embd));
+    }
 
     /* ---- the issue order of a decode step's small launches (AttnGatedQ::kv_first_rows,
      * MoeQ::sh_down_first_lo): at decode and verify heights the k and v projections go in
@@ -1796,6 +1987,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * starts first changes. */
     {
         for (Layer& lay : m.layers) {
+            if (!lay.owned) continue;
             if (lay.full) lay.attn.kv_first_rows = kPrefetchRows;
             lay.mlp.sh_down_first_lo = kVerifyRows;
             lay.mlp.sh_down_first_hi = kPrefetchRows;
@@ -1807,6 +1999,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * (kAttnOutPrefetchBytes). At more than one rank; --weight-prefetch off declares none. */
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
         for (Layer& lay : m.layers) {
+            if (!lay.owned) continue;
             if (lay.full) {
                 lay.attn.op_pf_o = decl_prefetch(b, lay.attn.o.w, kAttnOutPrefetchBytes);
                 lay.attn.op_pf_o_v = decl_prefetch(b, lay.attn.o.w, kAttnOutPrefetchBytes,
@@ -1841,6 +2034,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         RAD_WEIGHTS(m.w_lm_head)),
                     {m.b_hout}, {m.b_logits});
     if (!m.op_embed || !m.op_gather || !m.op_logits) return RAD_E_INVAL;
+    /* op_logits reads a_x.x directly when op_gather is bypassed on identity decode steps. */
+    RAD_ARCH_TRY(rad_op_reads(b, m.op_logits, &m.a_x.x, 1));
 
     /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h).
      *
@@ -1972,7 +2167,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ts.attn.o      = nm.ckpt("%s.layers.0.self_attn.o_proj.weight", mpre);
 
         ts.mlp.cfg             = m.moecfg;
-        ts.mlp.cfg.calib       = m.moecfg.calib && calib_layer_on((int)g.n_layer);
+        ts.mlp.cfg.calib       = m.moecfg.calib && calib_layer_on((int)g.n_layer) &&
+                                 calib_ctx_layer(ctx, g.n_layer);
         ts.mlp.router          = nm.ckpt("%s.layers.0.mlp.gate.weight", mpre);
         RAD_ARCH_TRY(moe_expert_sources(b, nm, "mtp", nm.ckpt("%s.layers.0.mlp.experts", mpre),
                                         &ts.mlp));
@@ -2097,6 +2293,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
  * of the sharing pool (declare). The collectives there are declared at `overlap` 1, whose rows
  * leave the CUs to the work beside them. */
 static bool pipelined(const Model& m, const RadBatch* batch) {
+    if (m.pipe_stages > 1) return false;   /* the pipeline prototype steps one piece a step, serially */
     const int64_t T = batch->n_tok, R = m.piece_rows;
     if (!m.pipe_on || R <= 0 || T <= R) return false;
     if (m.moecfg.calib || m.calib.on || dbg_resid_on() || !m.op_embed_ar) return false;
@@ -2315,9 +2512,253 @@ struct QsaSide {
 
 /* The trunk one stream at a time over the whole step: every step a span of 1 makes, and every
  * other where step_pipelined's conditions do not hold. */
+/* The pipeline prototype (arch/common/rad_pipe_relay.h): a trunk step of any number of sequences,
+ * prefill or decode -- its rows are the model's only if every step's cross, in the same row order
+ * in both engines (the core keeps the two schedulers to one plan: core/pipe_tokens.h). */
+static bool pipe_on(const Model& m, const RadBatch* batch) {
+    return m.pipe_stages > 1 && m.relay && !batch->enc && batch->draft_pass == 0 && batch->n_seq >= 1;
+}
+/* rad_step_fail takes a formed string. */
+static void pipe_say(RadCtx* c, const char* fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    rad_step_fail(c, buf);
+}
+
+/* The hand-off's one-time state of a rank: the pinned slots (staged only; direct, the section's
+ * slots are pinned already), an event a slot, the first stage's helper thread. False, with the
+ * reason in `why`, where any of them is refused. */
+static uint8_t* pin_slot(PipeRelay& r, uint64_t k) {
+    if (r.direct) return r.data(k);
+    return (uint8_t*)r.pin + (size_t)(k % (uint64_t)r.ring) * (size_t)r.max_rows * (size_t)r.rowb;
+}
+static double pipe_ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+static void pipe_producer(Model* mp);
+static bool pipe_staged_ready(Model& m) {
+    PipeRelay& r = *m.relay;
+    if (r.ev[0]) return r.bad.load(std::memory_order_acquire) == 0;
+    if (!r.direct) {
+        r.pin = rad_dev_alloc((int64_t)r.ring * r.max_rows * r.rowb, RAD_MEM_HOST_PINNED);
+        if (!r.pin) {
+            std::snprintf(r.why, sizeof r.why, "no pinned memory for the %d staged slots of %lld rows",
+                          r.ring, (long long)r.max_rows);
+            return false;
+        }
+    }
+    for (int i = 0; i < r.ring; ++i)
+        if (rad_event_create(&r.ev[i]) < 0) {
+            std::snprintf(r.why, sizeof r.why, "no event for slot %d", i);
+            return false;
+        }
+    try {
+        /* The first stage's helper publishes a piece whose copy did not land within the step
+         * thread's spin (a prompt piece); the last stage's step threads take their pieces
+         * themselves. Detached: it lives as long as the process (it only ever waits for a card's
+         * copy, which a stopping engine still completes). */
+        if (m.pipe_first) { r.helper = std::thread(pipe_producer, &m); r.helper.detach(); }
+    } catch (const std::exception& e) {
+        std::snprintf(r.why, sizeof r.why, "no helper thread: %s", e.what());
+        return false;
+    }
+    return true;
+}
+/* The first stage's helper, rank 0: the card's copy of piece k has landed (its event), so the
+ * piece is published (staged: after its copy from the pinned slot into the section). `freed`
+ * counts the slots this thread is done with. */
+static void pipe_producer(Model* mp) {
+    Model& m = *mp;
+    PipeRelay& r = *m.relay;
+    const bool say = pp_debug();
+    for (uint64_t k = 0;; ++k) {
+        {
+            std::unique_lock<std::mutex> lk(r.mu);
+            r.cv.wait(lk, [&] { return r.queued.load(std::memory_order_acquire) > k; });
+        }
+        if (r.freed.load(std::memory_order_acquire) > k) continue;   /* published by the step thread */
+        const auto t0 = std::chrono::steady_clock::now();
+        if (rad_event_sync(r.ev[k % (uint64_t)r.ring]) < 0) {
+            std::snprintf(r.why, sizeof r.why, "the card's copy of piece %llu did not complete: %s",
+                          (unsigned long long)k, rad_dev_last_error());
+            r.bad.store(1, std::memory_order_release);
+            r.link.set_abort(rad::pipe::kAbortStepFailed, "stage %d: %s", m.pipe_stage, r.why);
+            return;
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const int64_t rows = r.rows_of[k % (uint64_t)r.ring];
+        if (!r.direct) std::memcpy(r.data(k), pin_slot(r, k), (size_t)rows * (size_t)r.rowb);
+        r.publish(k, rows);
+        r.freed.store(k + 1, std::memory_order_release);
+        if (say)
+            fprintf(stderr, "PP pipe: stage %d rank %d gives piece %llu (%lld rows): the card's copy "
+                            "landed %.2f ms after the step thread asked, the section took %.2f ms\n",
+                    m.pipe_stage, m.g.rank, (unsigned long long)k, (long long)rows, pipe_ms_since(t0),
+                    pipe_ms_since(t1));
+    }
+}
+/* A local wait that gives up (the card's own copy, the helper): a spin as long as a decode step,
+ * then 1 ms waits, failing after the link's bound. */
+static bool pipe_wait_local(const std::function<bool()>& ready, const char* what, uint64_t a) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto bound = std::chrono::milliseconds(rad::pipe::wait_bound_ms());
+    while (!ready()) {
+        const auto dt = std::chrono::steady_clock::now() - t0;
+        if (dt >= bound) {
+            fprintf(stderr, "radiance: pipeline prototype: no word for %u s: %s (%llu)\n",
+                    rad::pipe::wait_bound_ms() / 1000, what, (unsigned long long)a);
+            return false;
+        }
+        if (dt < std::chrono::milliseconds(8)) {
+            for (int i = 0; i < 2000; ++i) RAD_PIPE_PAUSE();
+        } else {
+            rad::pipe::bell_wait(rad::pipe::Bell{}, 1);
+        }
+    }
+    return true;
+}
+
+/* The last stage: the piece's stream rows from the section, into `h` where the embedding and the
+ * entry would have written them. Every rank of the stage reads its own copy; each says so when
+ * its copy has landed. False (the step failed) where the two engines cut the prompt differently,
+ * or the wait for the first stage ended (its reason said: rad_pipe_link.h). */
+static bool pipe_consume(RadCtx* c, Model& m, int64_t T) {
+    PipeRelay& r = *m.relay;
+    const uint64_t k = r.pieces;
+    PipeRelay::Slot* s = r.slot(k);
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!pipe_staged_ready(m)) { pipe_say(c, "pipeline prototype: %s", r.why); return false; }
+    const int me = m.g.rank & 1;
+    /* The section slot's last piece first: its copy onto this card has landed, so the first stage
+     * may take the slot again -- and it must be told before this piece is waited for, since that
+     * one lands in the same slot (waiting first was a deadlock at piece `ring`: hugypufy,
+     * 2026-12-06). */
+    if (k >= (uint64_t)r.ring) {
+        const uint64_t need = k - (uint64_t)r.ring + 1;
+        if (!pipe_wait_local([&] { return r.taken.load(std::memory_order_acquire) >= need; },
+                             "the copy of piece onto the card was never asked for", need - 1)) {
+            pipe_say(c, "pipeline prototype: the copy of piece %llu onto the card was never asked for",
+                     (unsigned long long)(need - 1));
+            return false;
+        }
+        if (rad_event_sync(r.ev[k % (uint64_t)r.ring]) < 0) {
+            pipe_say(c, "pipeline prototype: the card's copy of piece %llu did not complete", (unsigned long long)(need - 1));
+            r.link.set_abort(rad::pipe::kAbortStepFailed, "stage %d: the copy of piece %llu onto the card "
+                             "failed", m.pipe_stage, (unsigned long long)(need - 1));
+            return false;
+        }
+        r.release(k, me, need);
+    }
+    char why[320];
+    const int w = r.link.wait([&] { return __atomic_load_n(&s->ready, __ATOMIC_ACQUIRE) >= k + 1; },
+                              &r.bell_ready[me], 0, "piece %llu of the stream rows", (unsigned long long)k,
+                              why, sizeof why);
+    if (w < 0) { pipe_say(c, "pipeline prototype: %s", why); return false; }
+    const auto t1 = std::chrono::steady_clock::now();
+    const int64_t rows = s->rows;
+    if (rows != T || T > r.max_rows) {
+        r.link.set_abort(rad::pipe::kAbortMismatch, "piece %llu holds %lld rows and stage %d's step has "
+                         "%lld", (unsigned long long)k, (long long)rows, m.pipe_stage, (long long)T);
+        pipe_say(c, "pipeline prototype: piece %llu holds %lld rows and this stage's step has %lld: the two engines cut the prompt differently", (unsigned long long)k, (long long)rows, (long long)T);
+        return false;
+    }
+    if (!r.direct) std::memcpy(pin_slot(r, k), r.data(k), (size_t)T * (size_t)r.rowb);
+    RadEvent e = r.ev[k % (uint64_t)r.ring];
+    if (rad_memcpy_async(rad_buf_ptr(c, m.b_h), pin_slot(r, k), (size_t)T * (size_t)r.rowb,
+                         rad_stream(c)) < 0 ||
+        rad_event_record(e, rad_stream(c)) < 0) {
+        pipe_say(c, "pipeline prototype: the copy of piece %llu onto the card failed", (unsigned long long)k);
+        return false;
+    }
+    r.taken.store(k + 1, std::memory_order_release);
+    if (pp_debug())
+        fprintf(stderr, "PP pipe: stage %d rank %d takes piece %llu (%lld rows)%s: waited %.2f ms\n",
+                m.pipe_stage, m.g.rank, (unsigned long long)k, (long long)T,
+                r.direct ? " straight from the section" : " through its pinned slot", pipe_ms_since(t0));
+    (void)t1;
+    ++r.pieces;
+    return true;
+}
+/* The first stage, rank 0: this piece's stream rows into the section, behind the last layer's
+ * write (issued on the step's stream), then the piece is published. The other rank's copy is the
+ * same bytes and stays on its card. Behind a spin as long as a decode step the step thread
+ * publishes the piece itself as soon as the card's copy has landed; a prompt piece's copy takes
+ * longer than that, and the helper thread (pipe_producer) publishes those. */
+static bool pipe_produce(RadCtx* c, Model& m, int64_t T) {
+    PipeRelay& r = *m.relay;
+    if ((m.g.rank & 1) != 0) { ++r.pieces; return true; }
+    const uint64_t k = r.pieces;
+    PipeRelay::Slot* s = r.slot(k);
+    const auto t0 = std::chrono::steady_clock::now();
+    if (T > r.max_rows) {
+        pipe_say(c, "pipeline prototype: a step of %lld rows does not fit a slot of %lld", T, (long long)r.max_rows);
+        return false;
+    }
+    if (!pipe_staged_ready(m)) { pipe_say(c, "pipeline prototype: %s", r.why); return false; }
+    if (k >= (uint64_t)r.ring) {
+        /* the slot's last readers finished piece k - ring before it is taken again, and the
+         * helper is done with it */
+        const uint64_t need = k - (uint64_t)r.ring + 1;
+        char why[320];
+        const int w = r.link.wait([&] {
+                return r.freed.load(std::memory_order_acquire) >= need && r.readers_done(s, need);
+            }, &r.bell_free, 1, "the last stage's release of piece %llu", (unsigned long long)(need - 1),
+            why, sizeof why, 0, &r.bad);
+        if (w < 0) {
+            pipe_say(c, "pipeline prototype: %s", r.bad.load() ? r.why : why);
+            return false;
+        }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    RadEvent e = r.ev[k % (uint64_t)r.ring];
+    if (rad_memcpy_async(pin_slot(r, k), rad_buf_ptr(c, m.b_h), (size_t)T * (size_t)r.rowb,
+                         rad_stream(c)) < 0 ||
+        rad_event_record(e, rad_stream(c)) < 0) {
+        pipe_say(c, "pipeline prototype: the copy of piece %llu off the card failed", (unsigned long long)k);
+        return false;
+    }
+    r.rows_of[k % (uint64_t)r.ring] = T;
+    int q = rad_event_query(e);
+    if (q == 0) {
+        const auto ts = std::chrono::steady_clock::now();
+        while ((q = rad_event_query(e)) == 0 &&
+               std::chrono::steady_clock::now() - ts < std::chrono::milliseconds(8))
+            for (int i = 0; i < 2000; ++i) RAD_PIPE_PAUSE();
+    }
+    if (q == 1) {
+        /* landed within the spin: published here, and the helper skips the piece (freed first) */
+        if (!r.direct) std::memcpy(r.data(k), pin_slot(r, k), (size_t)T * (size_t)r.rowb);
+        r.publish(k, T);
+        r.freed.store(k + 1, std::memory_order_release);
+        if (pp_debug())
+            fprintf(stderr, "PP pipe: stage %d rank %d gives piece %llu (%lld rows) from its step "
+                            "thread: the card's copy landed %.2f ms after the ask\n",
+                    m.pipe_stage, m.g.rank, (unsigned long long)k, (long long)T, pipe_ms_since(t1));
+    } else {
+        {
+            std::lock_guard<std::mutex> lk(r.mu);
+            r.queued.store(k + 1, std::memory_order_release);
+        }
+        r.cv.notify_one();
+        if (pp_debug())
+            fprintf(stderr, "PP pipe: stage %d rank %d gives piece %llu (%lld rows): asked the card "
+                            "%.2f ms after the step thread came to it\n", m.pipe_stage, m.g.rank,
+                    (unsigned long long)k, (long long)T, pipe_ms_since(t0));
+    }
+    ++r.pieces;
+    return true;
+}
+
 static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
     const Geom& g = m.g;
     const int64_t T = batch->n_tok;
+    /* The pipeline prototype: the last stage's prefill step begins with the piece's stream rows
+     * from the slots instead of the embedding and the entry (arch/common/rad_pipe_relay.h). */
+    const bool pipe_in = pipe_on(m, batch) && !m.pipe_first;
+    if (!pipe_in) {
     RAD_ISSUE(c, m.op_embed,
               praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.a_x.x, T));
     m.mrows.step(c, batch, m.a_x.x, T);
@@ -2327,8 +2768,12 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE);
     /* The PLE's hash, ahead of every layer: its host gather waits for it, and the layers issued
      * between the two keep the device busy while the host gathers (rad_block_ple.h). */
-    if (m.ple_layer >= 0) m.ple.ids(c, batch);
+    if (m.ple_layer >= 0 && m.ple_here) m.ple.ids(c, batch);
     m.enter.step(c, T);
+    } else {
+        if (!pipe_consume(c, m, T)) return;
+        if (m.ple_layer >= 0 && m.ple_here) m.ple.ids(c, batch);
+    }
 
     if (m.op_rope_cs && T <= qk_fuse_rows(g) && !rope_mixed(batch))
         RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
@@ -2353,6 +2798,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
     };
     for (int64_t li = 0; li < (int64_t)m.layers.size(); ++li) {
         const Layer& l = m.layers[(size_t)li];
+        if (!l.owned) continue;   /* the pipeline prototype: another stage's layer */
         /* Before the attention connection reads the stream, which is where the reference puts it. */
         if (li == m.ple_layer) { wflush(); m.ple.step(c, batch); }
         /* A checkpoint inside the step (RadBatch::ckpt_cut) cuts the reads' pieces there. */
@@ -2401,7 +2847,8 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         if (!wfuse) dbg_resid(c, (int)li, "ffn", g.n_embd, m.b_h, m.a_x.x);
     }
     wflush();
-    m.calib.after_step(c, T);
+    /* The pipeline prototype: the first stage's last layer is done with this piece's rows. */
+    if (pipe_on(m, batch) && m.pipe_first && !m.pipe_last && !pipe_produce(c, m, T)) return;
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
@@ -2457,12 +2904,47 @@ static void step(RadCtx* c, const RadBatch* batch) {
         step_serial(c, batch, m, pcu);
     }
 
-    m.mixer.read_pieces(c, T);
+    if (m.pipe_stages > 1 && !m.pipe_last) return;
+    /* On a trunk step, output_hc is row-independent and nothing after it reads `a_x.x` unless a
+     * DFlash2 tap or lm_head calibration site reads the final layer. Skip output_hc when no rows
+     * are sampled and gather the wide stream first on sparse chunks (0 < n_out < T). Always
+     * populate m.b_hout (the declared read buffer of op_logits, tracked as prog_.logits_hidden_buf)
+     * whenever n_out > 0. */
+    const bool need_full_mixer = m.has_tail_tap || m.cs_head >= 0;
+    const bool sparse_tail =
+        !need_full_mixer && m.op_gather_h && batch->n_out > 0 && batch->n_out < T;
+    const bool skip_mixer = !need_full_mixer && batch->n_out <= 0;
+
+    if (sparse_tail) {
+        const int64_t HN = m.hccfg.hc * g.n_embd;
+        RAD_ISSUE_N(c, m.op_gather_h, batch->n_out,
+                    brows(m.b_h, T), praw(batch->out_ids, RAD_I32, batch->n_out),
+                    brows(m.b_h_out, batch->n_out));
+        const int64_t piece  = m.mixer.c.read_rows;
+        const int64_t step_n = (piece > 0 && batch->n_out > piece) ? piece : batch->n_out;
+        for (int64_t r0 = 0; r0 < batch->n_out; r0 += step_n) {
+            const int64_t rn = (batch->n_out - r0) < step_n ? (batch->n_out - r0) : step_n;
+            RAD_ISSUE_N(c, m.mixer.op_read, rn,
+                        brow_slice(m.b_h_out, r0, rn, HN),
+                        RAD_W(m.mixer.w_norm), RAD_W(m.mixer.w_down), RAD_W(m.mixer.w_up),
+                        RAD_NONE,
+                        brow_slice(m.b_hout, r0, rn, g.n_embd),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE);
+        }
+    } else if (!skip_mixer) {
+        m.mixer.read_pieces(c, T);
+        if (m.cs_head >= 0) m.calib.tap(c, (size_t)m.cs_head, T);
+        if (m.has_tail_tap && !m.layers.empty())
+            issue_taps(c, m, (int64_t)m.layers.size() - 1, T);
+        if (batch->n_out > 0) {
+            RAD_ISSUE_N(c, m.op_gather, batch->n_out,
+                        brows(m.a_x.x, T), praw(batch->out_ids, RAD_I32, batch->n_out),
+                        brows(m.b_hout, batch->n_out));
+        }
+    }
+    m.calib.after_step(c, T);
 
     if (batch->n_out > 0) {
-        RAD_ISSUE_N(c, m.op_gather, batch->n_out,
-                    brows(m.a_x.x, T), praw(batch->out_ids, RAD_I32, batch->n_out),
-                    brows(m.b_hout, batch->n_out));
         RAD_ISSUE_N(c, m.op_logits, batch->n_out,
                     brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
                     brows(m.b_logits, batch->n_out));
@@ -2562,6 +3044,11 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         out->draft_depth_fixed = 1;
     } else if (meta_int2(meta, "qwen4exp.mtp_num_hidden_layers", "mtp_num_hidden_layers", 0) > 0)
         out->draft_depth = 3;
+    /* The vision tower's merged block, so a pass size the core picks itself is whole output rows. */
+    if (VisionTower::present(meta)) {
+        const int64_t k = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
+        if (k > 0 && k <= INT64_MAX / k) out->enc_merge = k * k;
+    }
     out->shape_probe_ok = 1;      /* declare() writes scratch under shape_probe */
     /* The gated residual applies a control vector after every block's write (HcProject). */
     out->control_vector_ok = 1;

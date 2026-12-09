@@ -1,5 +1,5 @@
 /* ref_dfly.cpp -- dfly_sel: the page table and length a DFly2 draft row attends through
- * (docs/OPS.md "dfly_sel", kernels/dfly2.md §1.4 and §4).
+ * (docs/OPS.md "dfly_sel").
  *
  * A block drafter's query pass runs `rows` positions a sequence, a..a+rows-1, past the committed end
  * a. Its attention layer i reads the latent cache of a trunk sparse layer and the keys that layer's
@@ -92,11 +92,7 @@ int ref_dfly_sel(const RadArgs* a, RadStream) {
         }
     }
     /* A table the caller sized too narrow fails its rows (len 0, the attention then gives 0 and the
-     * proposal is verified anyway); a debug build also says so. */
-#ifndef NDEBUG
-    if (overflow) return RAD_E_SHAPE;
-#else
+     * proposal is verified anyway), matching the GPU kernel across Debug and Release. */
     (void)overflow;
-#endif
     return RAD_OK;
 }

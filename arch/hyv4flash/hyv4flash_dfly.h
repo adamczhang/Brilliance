@@ -676,13 +676,26 @@ struct Dfly {
             d.op_kv_norm = decl_rmsnorm(b, Md, L, s.eps, d.kv_norm, row, row);
             d.op_k_rope = decl_rope_gptj(b, Md, 1, RO, s.theta_sparse, row, sec);
             RAD_ARCH_TRY(d.t_row.declare(b, nm, Md, "dfly.attn_kv_row", li, RAD_BF16, L + RO, row));
-            d.op_store = mk(b, "kv_store",
+            /* X-07: the draft rows go into the trunk's sparse group, so they take its row form. */
+            d.op_store = s.kv_i8
+                ? mk(b, "kv_store",
+                     { RAD_RANGE("M", 1, Md), RAD_INT("head_dim", half),
+                       RAD_INT("n_head_kv", 1), RAD_INT("block_size", s.ix_pool),
+                       RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", RO) },
+                     {}, { row }, {})
+                : mk(b, "kv_store",
                             { RAD_RANGE("M", 1, Md), RAD_INT("head_dim", half),
                               RAD_INT("n_head_kv", 1), RAD_INT("block_size", s.ix_pool),
                               RAD_STR("kv_dtype", "bf16") },
                             {}, { row }, {});
             if (rad_op_declared(b, "kv_store_streamed"))
-                d.op_store_stream = mk(b, "kv_store_streamed",
+                d.op_store_stream = s.kv_i8
+                    ? mk(b, "kv_store_streamed",
+                         { RAD_RANGE("M", 1, Md), RAD_INT("head_dim", half),
+                           RAD_INT("n_head_kv", 1), RAD_INT("block_size", s.ix_pool),
+                           RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", RO) },
+                         {}, { row }, {})
+                    : mk(b, "kv_store_streamed",
                                        { RAD_RANGE("M", 1, Md), RAD_INT("head_dim", half),
                                          RAD_INT("n_head_kv", 1), RAD_INT("block_size", s.ix_pool),
                                          RAD_STR("kv_dtype", "bf16") },
@@ -696,14 +709,31 @@ struct Dfly {
                             RAD_STR("dtype", "bf16") },
                           { d.kv_b }, { in_ }, { out_ });
             };
-            d.op_absorb = proj("absorb", q_nope, q_lat);
+            d.op_absorb = s.kv_i8
+                ? mk(b, "mla_project_kv",
+                     { RAD_RANGE("M", 1, Md), RAD_INT("heads", H), RAD_INT("k_dim", N),
+                       RAD_INT("v_dim", VD), RAD_INT("latent_dim", L), RAD_STR("mode", "absorb"),
+                       RAD_STR("dtype", "bf16"), RAD_STR("kv_rot", "wht128") },
+                     { d.kv_b }, { q_nope }, { q_lat })
+                : proj("absorb", q_nope, q_lat);
             d.op_resolve = kv_resolve_declare(b, g, kvg, d.tab, d.cnt, W);
-            d.op_attn = mk(b, "mla_attn_sel_sink",
-                           { RAD_RANGE("M", 1, Md), RAD_INT("heads", H), RAD_INT("latent_dim", L),
-                             RAD_INT("rope_dim", RO), RAD_INT("blocks", W),
-                             RAD_INT("block_size", s.ix_pool), RAD_F64("scale", scale),
-                             RAD_STR("dtype", "bf16") },
-                           { d.sinks }, { q_lat, q_rope, d.tab, d.len }, { lat });
+            /* X-07 (RadianceHy4Flash): the draft rows read the trunk's sparse group, so under i8
+             * they read its int8 row and leave the output un-rotated. The bf16 declaration is
+             * unchanged, so existing profiles plan the same op. */
+            d.op_attn = s.kv_i8
+                ? mk(b, "mla_attn_sel_sink",
+                     { RAD_RANGE("M", 1, Md), RAD_INT("heads", H), RAD_INT("latent_dim", L),
+                       RAD_INT("rope_dim", RO), RAD_INT("blocks", W),
+                       RAD_INT("block_size", s.ix_pool), RAD_F64("scale", scale),
+                       RAD_STR("dtype", "bf16"), RAD_STR("kv_dtype", "i8"),
+                       RAD_STR("kv_rot", "wht128") },
+                     { d.sinks }, { q_lat, q_rope, d.tab, d.len }, { lat })
+                : mk(b, "mla_attn_sel_sink",
+                     { RAD_RANGE("M", 1, Md), RAD_INT("heads", H), RAD_INT("latent_dim", L),
+                       RAD_INT("rope_dim", RO), RAD_INT("blocks", W),
+                       RAD_INT("block_size", s.ix_pool), RAD_F64("scale", scale),
+                       RAD_STR("dtype", "bf16") },
+                     { d.sinks }, { q_lat, q_rope, d.tab, d.len }, { lat });
             d.op_expand = proj("expand", lat, ao);
             d.op_gmul = mk(b, "gate_mul",
                            { RAD_RANGE("M", 1, Md), RAD_INT("n", H * VD), RAD_STR("dtype", "bf16") },

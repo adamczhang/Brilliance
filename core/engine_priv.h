@@ -96,16 +96,43 @@ struct Engine::Rank {
     StepSlot* step_slots = nullptr;
     int32_t*  eog = nullptr;
     int32_t   n_eog = 0;
+
+    /* `ctx` is destroyed before `mover`, and when sharing the compute stream the mover issues on
+     * the context's stream: detach it while that stream still exists. Engine teardown has already
+     * done this before ctx.shutdown(); a rank dropped elsewhere (a rebuild, a failed bring-up)
+     * has not. */
+    ~Rank() {
+        if (mover.detach_compute() < 0)
+            fatal("rank %d: refusing to free memory after the mover's copies did not drain: %s",
+                  index, rad_dev_last_error());
+    }
 };
 
-/* The tiers' work in flight (Engine::tier_tick): one copy batch per rank's transfer stream at a
- * time. Each rank's result is kept until all ranks have one, so a landed rank is not polled again
- * and a failure is not lost. */
+/* The tiers' work in flight (Engine::tier_tick): one copy batch and at most one async host-tier
+ * restore per rank's transfer stream at a time. Each rank's result is kept until all ranks have
+ * one, so a landed rank is not polled again and a failure is not lost. `restore`, `restore_done`,
+ * `restore_completed_ids`, and writes to `restore_active` are serialized under the scheduler mutex
+ * so cancellation from HTTP threads and completion polling on the step loop cannot race. */
 struct TierPump {
     std::vector<TierJob> copy;
     std::vector<int>     copy_st;    /* per rank: 0 in flight, 1 landed, negative failed */
     int64_t              max_copy = 0;
     int                  slow_budget = 0;   /* capacity drops one plan may make */
+
+    struct PendingRestore {
+        uint64_t              req_id = 0;
+        uint64_t              t0_ns = 0;
+        RestoreResult         plan_res = RestoreResult::Whole;
+        bool                  cancelled = false;
+        std::vector<TierJob>  jobs;
+        std::vector<char>     enqueued_ok;
+        std::vector<int>      rank_st;   /* per rank: 0 in flight, 1 landed, negative failed */
+        std::vector<uint64_t> waiters;   /* secondary warm requests parked behind this restore */
+    };
+    std::atomic<bool>                            restore_active{false};
+    PendingRestore                               restore;
+    std::unordered_map<uint64_t, RestoreResult>  restore_done;
+    std::vector<uint64_t>                        restore_completed_ids;
 };
 
 /* The buffer probe (engine_probe.cpp): the buffers RADIANCE_DUMP_BUF names, at -vv only. The step
@@ -145,5 +172,31 @@ inline int64_t kld_logits_pin_bytes(bool kld_mode, int64_t max_tok, int64_t n_vo
 inline bool kld_keeps_embedding_on_card(bool kld_mode, bool placement_asked) {
     return kld_mode && !placement_asked;
 }
+
+/* Multi-engine TP>=2 step serialization (engine.cpp): two TP>=2 engines sharing GPUs can deadlock
+ * in an AB-BA CU-occupancy cycle when both enter cross-GPU spin-wait all-reduce kernels on opposite
+ * cards simultaneously. Active only while two or more unparked TP>=2 engines share a card. */
+void tp_gate_add(const std::vector<int>& cards);
+void tp_gate_remove(const std::vector<int>& cards);
+bool tp_gate_contended(const std::vector<int>& cards);
+struct TpGateActive {
+    std::vector<int> cards;
+    explicit TpGateActive(std::vector<int> c) : cards(std::move(c)) { tp_gate_add(cards); }
+    ~TpGateActive() { tp_gate_remove(cards); }
+};
+struct TpStepLock {
+    std::vector<std::unique_lock<std::mutex>> locks;
+    TpStepLock(const std::vector<int>& cards, bool acquire);
+};
+/* Pause active TP>=2 steps on `cards` around KFD page-table remaps (park/unpark vmem_swap,
+ * vmem_decommit, dev_settle_maps) so KFD never sends UNMAP_QUEUES to MES while a cross-GPU
+ * spin-wait all-reduce kernel is executing on those cards. No-op when no TP>=2 engine is active
+ * on `cards`. */
+struct TpCardPause {
+    std::vector<int> cards;
+    std::vector<std::unique_lock<std::mutex>> locks;
+    explicit TpCardPause(const std::vector<int>& c);
+    ~TpCardPause();
+};
 
 }  /* namespace rad */

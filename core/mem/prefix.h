@@ -318,6 +318,13 @@ public:
                     const HitCap* cap = nullptr, uint64_t session = 0,
                     PrefixChain* chain = nullptr) const;
 
+    /* Read-only equivalent of lookup(): returns the on-device CacheHit (attention prefix, deepest
+     * checkpoint, and branch point) without pinning checkpoints in handed_, mutating LRU/tiers or
+     * lookup stats, or taking over session snapshots. */
+    CacheHit probe_hit(const std::vector<int32_t>& tokens,
+                       const std::vector<MMContentKey>& mm,
+                       const HitCap* cap = nullptr) const;
+
     /* Publish the whole entries a sequence just filled. `blocks[i]` is the block table of
      * cached_groups()[i]. Takes a KV reference on every newly indexed block. */
     int insert(uint64_t session,
@@ -340,6 +347,12 @@ public:
      * that cannot wait goes to evict_lru. Returns how many entries went: each gave back
      * blocks_per_entry(i) blocks of cached group i. */
     int64_t trim(int64_t n_entries);
+    /* Like trim(), but spares entries on the prefix chain of tokens[0..n_tokens) (and held
+     * waiting chains) so post-publish reserve trimming never evicts unshared head blocks of the
+     * conversation that was just published. */
+    int64_t trim_sparing(const std::vector<int32_t>& tokens,
+                         const std::vector<MMContentKey>& mm,
+                         int64_t n_tokens, int64_t n_entries);
     /* Give up every VRAM copy that costs nothing to drop: host copy landed and no running sequence
      * reading it. Used when the memory has a better use (the expert slab's loan). Entries still
      * shared are retried after a sequence frees blocks. Returns how many entries left VRAM.
@@ -470,21 +483,39 @@ public:
      * and every retry would restore the chain again. drop_clean skips held entries until
      * release(); trim and evict_lru still take them. Idempotent per request. */
     void hold(uint64_t req, const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm);
+    /* Hold an explicit set of freshly restored keys until admission or cancellation. Replaced if
+     * hold() is later called on the same request after an admission refusal. */
+    void hold_keys(uint64_t req, const std::vector<BlockHash>& keys);
     void release(uint64_t req);
+    /* Whether this prompt's cached prefix contains any entry currently off-device (either idle in
+     * the host tier or mid-promotion, i.e., `!in_lru`). Unlike restorable_from(), this catches
+     * blocks whose promotion is already in flight so a second request sharing that prefix parks
+     * until the restore lands rather than cold-prefilling past it. */
+    bool has_off_device_prefix(const std::vector<int32_t>& tokens,
+                               const std::vector<MMContentKey>& mm) const;
     /* Start of a step's admissions. Snapshots the previous step's lookups handed out have been
      * read by its forward by now, and the ones it reserved have been saved into (the engine
      * issues the save before the next step is planned); until this call they keep their slots
      * against retention, reserve_checkpoint's eviction and expiry. */
     void begin_step();
+    /* The batch split's step boundary (IPrefixCache::begin_step_keep): the same, keeping the last
+     * `keep_handed` of `handed_` and `keep_reserved` of `reserved_` -- what the step planned since
+     * step_holds() counted -- for the step in flight behind the one that committed. */
+    void begin_step_keep(size_t keep_handed, size_t keep_reserved);
+    void step_holds(size_t* handed, size_t* reserved) const;
     /* On a model whose hit resumes from a snapshot (has_linear_), a conversation is usable only
      * up to its deepest snapshot at or below the first block the cache lost. Eviction takes a
      * conversation's end first, and a lost end leaves the rest of it cached yet unusable: under
      * tip-only retention all of it. Two LRUs that do not know of each other (blocks, snapshot
-     * slots) then hold dead data while live conversations are evicted. Once a block was lost for
-     * good (evict_lru with no host copy, the host tier giving one up), this walks every session's
-     * chain and gives up what nothing can hit: entries past the deepest reachable snapshot, down
-     * to what another session shares, and snapshots past the first lost block. Entries a live
-     * sequence or a waiting request holds stay. Returns the entries given up. */
+     * slots) then hold dead data while live conversations are evicted. Either loss arms it: a
+     * block lost for good (evict_lru with no host copy, the host tier giving one up), and a
+     * session's deepest snapshot retired (retire_ckpt — the store's own LRU takes tips too). This
+     * walks every session's chain and gives up what nothing can hit: entries past the deepest
+     * reachable snapshot, down to what another session shares, and snapshots past the first lost
+     * block. An intact row whose tip holds no valid snapshot (upstream #855, so also one whose
+     * deepest snapshot was retired, #815) is walked whole. Entries a live sequence or a waiting
+     * request holds stay. Returns the entries given up. Runs from begin_step, at most every 100 ms, so no
+     * lookup is ever handed a chain this would have taken. */
     int64_t sweep_dead();
 
     /* ---------------- expiry ----------------
@@ -534,6 +565,48 @@ public:
     struct FileStats {
         int64_t entries = 0, snapshots = 0, sessions = 0, bytes = 0;
     };
+    /* A pinned, self-contained view of the host tier and memory snapshot store for off-lock disk
+     * writes: prepare_save() snapshots metadata and pins every referenced slot under the caller's
+     * lock, write_save() writes/fsyncs/renames without holding any cache or scheduler lock, and
+     * finish_save() unpins the slots under the caller's lock. */
+    struct SaveSnapshot {
+        struct Ent {
+            BlockHash key;
+            uint64_t age_ns = 0;
+            int64_t depth = 0;
+            uint8_t n_children = 0;
+            std::vector<int32_t> tokens;
+            int32_t host_slot = -1;
+            const void* data = nullptr;
+        };
+        struct Ck {
+            BlockHash prefix;
+            uint64_t session = 0;
+            int64_t pos = 0;
+            uint64_t age_ns = 0;
+            int32_t ck_slot = -1;
+            const void* data = nullptr;
+        };
+        struct Row {
+            uint64_t id = 0;
+            int64_t n_tokens = 0;
+            uint64_t first_age_ns = 0;
+            uint64_t last_age_ns = 0;
+            std::string label;
+            std::vector<BlockHash> chain;
+        };
+        std::string id;
+        int64_t block_size = 0;
+        int64_t slot_bytes = 0;
+        int64_t ck_bytes = 0;
+        std::vector<Ent> ents;
+        std::vector<Ck> cks;
+        std::vector<Row> rows;
+    };
+    int prepare_save(const std::string& identity, HostArena* ck_store, SaveSnapshot* out,
+                     const std::unordered_set<int32_t>* skip_ck_slots = nullptr) const;
+    static int write_save(const std::string& path, const SaveSnapshot& snap, FileStats* out);
+    void finish_save(SaveSnapshot* snap, HostArena* ck_store) const;
     int save(const std::string& path, const std::string& identity, const HostArena* ck_store,
              FileStats* out) const;
     int load(const std::string& path, const std::string& identity, HostArena* ck_store,
@@ -654,8 +727,16 @@ private:
     bool retain_entry(const std::vector<std::vector<int32_t>>& bt, int64_t b,
                       std::vector<int32_t>* out);
     /* Retire one snapshot: free its slot and tell the tiers. The session index is left to the
-     * caller. */
+     * caller. A session's deepest valid one is the only thing that let a lookup reach the blocks
+     * above the next snapshot below it, so retiring it arms sweep_dead for the tail it leaves
+     * behind — who lost it, not just how it went: a block eviction leaves a hole a sweep can see
+     * in the map, this leaves none. The sweep that is doing the retiring must not arm itself
+     * (sweeping_). */
     void retire_ckpt(std::unordered_map<BlockHash, Ckpt, BlockHashHash>::iterator it);
+    /* Whether sweep_dead has anything to give up at all: it walks the tiers' session rows, so it
+     * needs the tiers, a model whose hits resume from a snapshot, and an indexed cache. Said
+     * once, because the sweep and everything that arms it have to agree on it. */
+    bool sweeps_dead() const { return enabled_ && has_linear_ && tiers_ && block_size_ > 0; }
     /* Move every snapshot on the chain `hs` at or below `upto` tokens under `session`. A
      * conversation's snapshots belong to its latest turn: sessions are request ids, so otherwise
      * each earlier turn's deepest snapshot would stay a protected tip, and a running turn would be
@@ -677,9 +758,13 @@ private:
 
     KVManager*  kv_ = nullptr;
     IdleTiers*  tiers_ = nullptr;
-    /* A block was lost for good since the last sweep (sweep_dead), and when the last ran. */
+    /* Something a lookup could no longer reach went since the last sweep (sweep_dead): a block
+     * lost for good, or a session's deepest snapshot retired. With when the last ran, and whether
+     * one is running — a sweep retires the snapshots past what a lookup can reach, and each of
+     * those is its session's deepest for a moment, so it must not arm itself. */
     bool        dead_pending_ = false;
     uint64_t    dead_swept_ns_ = 0;
+    bool        sweeping_ = false;
     bool        enabled_ = false;
     int64_t     block_size_ = 0;
     int64_t     interval_ = 0;
@@ -704,6 +789,7 @@ private:
     /* hold(): keys per waiting request, and holders per key. A release also triggers a recheck
      * of drop_wait_. */
     std::unordered_map<uint64_t, std::vector<BlockHash>> holds_;
+    std::unordered_set<uint64_t> holds_partial_;
     std::unordered_map<BlockHash, int32_t, BlockHashHash> held_;
     bool        released_ = false;
     mutable std::unordered_map<BlockHash, Ckpt, BlockHashHash> ck_by_prefix_;

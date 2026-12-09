@@ -23,7 +23,8 @@ struct RadModelMeta;
 
 namespace rad {
 namespace gen { struct Request; struct AudioRequest; class AudioTicket; struct VideoRequest; class VideoTicket;
-                struct ShapeRequest; struct ShapeGenInfo; }
+                struct ShapeRequest; struct ShapeGenInfo;
+                struct FilterRequest; struct FilterInfo; }
 namespace mm { struct Frame; struct Item; }
 namespace server {
 
@@ -344,6 +345,10 @@ struct ChatRenderOptions {
     std::map<std::string, std::string> template_kwargs;
     /* Startup probes, where a refusal is an answer, not an error: do not log it. */
     bool        quiet = false;
+    /* Allow `<think>`-deferred reasoner grammar generation when the prompt starts inside a
+     * reasoning block. Default false so only callers that validate `ReasoningSpan` and clear
+     * `grammar_prefix` (e.g. `parse_chat_request`) opt in. */
+    bool        allow_defer_think = false;
 };
 
 /* A render's result. A tool-calling template produces more than a prompt: the grammar that keeps
@@ -357,6 +362,9 @@ struct ChatRender {
 
     std::string grammar;                     /* the template's, merged with the caller's */
     bool        grammar_lazy = false;
+    bool        grammar_raw  = false;        /* true when caller-supplied GBNF bypassed template wrapping */
+    bool        grammar_defer_think = false; /* true when `grammar` activates after `</think>` */
+    std::vector<std::string> grammar_defer_think_breaks; /* reasoning breaks active in `<think>` */
     std::vector<SamplingParams::GrammarTrigger> grammar_triggers;
     std::vector<std::string> additional_stops;
 
@@ -685,6 +693,9 @@ struct ImageGenInfo {
     int32_t  chunk_tokens = 0, chunk_bos = 0, chunk_eos = 0, chunk_pad = 0;
     /* The conditioning options a request may ask for (RadGeneratorDecl::cond_opts, RAD_GEN_COND_*). */
     uint32_t cond_opts = 0;
+
+    /* The largest picture a request may ask for, in pixels: max_tokens latent tokens. */
+    int64_t max_output_pixels() const { return max_tokens * latent_scale * latent_scale; }
 };
 
 class IImageGen {
@@ -809,6 +820,19 @@ public:
     virtual const gen::ShapeGenInfo& info() const = 0;
     /* Queue a request; refused at once, with `why`, when it can never run. */
     virtual int submit(std::unique_ptr<gen::ShapeRequest> r, std::string* why) = 0;
+    virtual int64_t queued() const = 0;
+    virtual int64_t running() const = 0;
+};
+
+/* The image filter (core/gen/filter_driver.h), for a model that turns a picture into a larger
+ * one: its scale and tiling (gen::FilterInfo) and its request queue. The server decodes the
+ * picture, queues it, and encodes the picture the ticket hands back. */
+class IImageFilter {
+public:
+    virtual ~IImageFilter() = default;
+    virtual const gen::FilterInfo& info() const = 0;
+    /* Queue a request; refused at once, with `why`, when it can never run. */
+    virtual int submit(std::unique_ptr<gen::FilterRequest> r, std::string* why) = 0;
     virtual int64_t queued() const = 0;
     virtual int64_t running() const = 0;
 };

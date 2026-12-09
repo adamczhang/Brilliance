@@ -248,6 +248,9 @@ void Metrics::sample(const SchedMetrics& m) {
     c_cut_adopt_.advance_to(m.hit_cut_adopt);
     c_cut_resumed_below_.advance_to(m.hit_cut_resumed_below);
     c_restore_cuts_.advance_to(m.prefix_restore_cuts);
+    c_restores_async_.advance_to(m.prefix_restores_async);
+    c_restores_cancelled_.advance_to(m.prefix_restores_cancelled);
+    g_restoring_.set((double)m.restoring);
     c_cut_tokens_.advance_to(m.hit_cut_tokens);
     c_kv_stream_misses_.advance_to((double)m.kv_stream_misses);
     c_kv_stream_bytes_.advance_to((double)m.kv_stream_bytes_in);
@@ -745,6 +748,15 @@ std::string Metrics::render() const {
                   "up the VRAM copies of other stored conversations; each came back only in "
                   "part, on a model with recurrent state up to the deepest snapshot the room "
                   "reaches.", L, c_restore_cuts_.get());
+        w.counter("radiance:prefix_restores_async_total",
+                  "Restores from the host tier that parked their request while the copy landed "
+                  "(--tier-restore async).", L, c_restores_async_.get());
+        w.counter("radiance:prefix_restores_cancelled_total",
+                  "Requests cancelled while parked on an async restore from the host tier.", L,
+                  c_restores_cancelled_.get());
+        w.gauge("radiance:requests_restoring",
+                "Requests parked now on an async restore from the host tier.", L,
+                g_restoring_.get());
         w.counter("radiance:prefix_hit_cut_tokens_total",
                   "Prompt tokens the attention cache held and admission computed again, because "
                   "the hit resumed at a snapshot below it or reused nothing.", L,

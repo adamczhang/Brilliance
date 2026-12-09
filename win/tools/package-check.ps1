@@ -74,6 +74,7 @@ function Invoke-Minimal([string]$exe, [string[]]$argv, [hashtable]$extra = @{}) 
   $psi.EnvironmentVariables['TMP'] = $env:TEMP
   $psi.EnvironmentVariables['USERPROFILE'] = $env:USERPROFILE
   $psi.EnvironmentVariables['LOCALAPPDATA'] = $env:LOCALAPPDATA
+  $psi.EnvironmentVariables['BRILLIANCE_NO_UPDATE_CHECK'] = '1'
   foreach ($k in $extra.Keys) { $psi.EnvironmentVariables[$k] = $extra[$k] }
   $p = [Diagnostics.Process]::Start($psi)
   $out = $p.StandardOutput.ReadToEnd() + $p.StandardError.ReadToEnd()
@@ -111,7 +112,38 @@ $exe = Join-Path $root 'bin\radiance.exe'
 $want = 'bin\brl-stacks.exe', 'bin\radiance.map', 'bin\rad-convert.exe', 'bin\rad-export.cmd',
         'libexec\brilliance\hfget.ps1', 'libexec\brilliance\resolve-stacks.py', 'serve.ps1',
         'tools\serve-bg.ps1', 'tools\stop-server.ps1', 'tools\reload-server.ps1', 'tools\STACKS.md',
-        'PREVIEW.md', 'SERVICE.md', 'SUPPORT.md', 'MANIFEST.json'
+        'tools\serve-pipe.ps1', 'tools\pipe_proxy.py', 'profiles\experimental\flashnext-pp2tp2.yaml',
+        'tools\support-report.ps1', 'libexec\brilliance\support-v1.json',
+        'docs\DASHBOARD.md', 'docs\AGENT-INSTRUCTIONS.md', 'docs\SERVER.md',
+        'tools\dashboard.ps1', 'dashboard\dashboard.py', 'dashboard\catalog.py', 'dashboard\model_scan.py',
+        'dashboard\goose_chat.py', 'dashboard\goose_settings.py', 'dashboard\goose_keyring.py', 'dashboard\attachments.py',
+        'dashboard\history.py', 'dashboard\user_data.py', 'dashboard\updates.py', 'dashboard\index.html',
+        'dashboard\benchmarks.py', 'dashboard\benchmark_runner.py', 'dashboard\benchmark_cli.py', 'dashboard\benchmarks.js',
+        'dashboard\dashboard.css', 'dashboard\dashboard.js', 'dashboard\goose.js', 'dashboard\updates.js', 'dashboard\markdown.js',
+        'Brilliance Desktop.exe', 'Brilliance Server.cmd', 'bin\BrillianceDashboard.exe', 'bin\WebView2Loader.dll',
+        'runtime\python\python.exe', 'runtime\python\python313.dll', 'runtime\python\python3.dll',
+        'runtime\python\vcruntime140.dll', 'runtime\python\vcruntime140_1.dll', 'runtime\python\LICENSE.txt',
+        'runtime\python\Lib\encodings\__init__.py', 'runtime\python\DLLs\_socket.pyd',
+        'runtime\python\DLLs\_sqlite3.pyd', 'runtime\python\DLLs\_ssl.pyd',
+        'runtime\python\Lib\site-packages\betterbench\cli.py', 'runtime\python\Lib\site-packages\betterbench\corpus\v1\code.jsonl',
+        'runtime\python\Lib\site-packages\numpy\__init__.py', 'runtime\python\Lib\site-packages\numpy-2.5.5.dist-info\licenses\LICENSE.txt',
+        'share\doc\radiance\third_party\betterbench.LICENSE', 'share\doc\radiance\third_party\numpy.LICENSE.txt',
+        'tools\goose\goose-acp.exe', 'tools\goose\LICENSE.txt',
+        'share\doc\radiance\third_party\WebView2.LICENSE.txt', 'share\doc\radiance\third_party\WebView2.NOTICE.txt',
+        'libexec\brilliance\recommended.json', 'user',
+        'docs\PREVIEW.md', 'docs\SERVICE.md', 'docs\SUPPORT.md', 'docs\SUPPORT-UPLOADS.md', 'docs\MEMORY.md',
+        'docs\REFERENCE.md', 'docs\TERMS-OF-USE.md', 'README.txt', 'MANIFEST.json'
+$rootFiles = @(Get-ChildItem -LiteralPath $root -File -Force | ForEach-Object Name)
+$expectedRoot = 'Brilliance Desktop.exe', 'Brilliance Server.cmd', 'serve.ps1', 'README.txt', 'MANIFEST.json'
+Result (-not (Compare-Object $expectedRoot $rootFiles)) "package root files ($($rootFiles -join ', '))"
+$quickStart = Join-Path $root 'README.txt'
+if (Test-Path -LiteralPath $quickStart) {
+  $readme = [IO.File]::ReadAllText($quickStart)
+  $targets = [regex]::Matches($readme, 'docs[\\/][A-Za-z-]+\.md')
+  $missing = @($targets | Where-Object { -not (Test-Path -LiteralPath (Join-Path $root $_.Value) -PathType Leaf) })
+  Result ($targets.Count -ge 4 -and $missing.Count -eq 0) 'offline README guide paths resolve'
+  Result ($readme.Contains('Brilliance Desktop.exe') -and $readme.Contains('Brilliance Server.cmd')) 'offline README names both launchers'
+}
 $lack = @($want | Where-Object { -not (Test-Path -LiteralPath (Join-Path $root $_)) })
 $ffdll = @(Get-ChildItem (Join-Path $root 'bin') -Filter 'avcodec-*.dll' -ErrorAction SilentlyContinue)
 $recipes = @(Get-ChildItem (Join-Path $root 'share\radiance\recipes') -Filter *.recipe -ErrorAction SilentlyContinue)
@@ -119,6 +151,13 @@ if (-not $ffdll) { $lack += 'bin\avcodec-*.dll (FFmpeg)' }
 if (-not $recipes) { $lack += 'share\radiance\recipes\*.recipe' }
 Result ($lack.Count -eq 0) ("it carries its tools, docs, FFmpeg ($(($ffdll | ForEach-Object Name) -join ', ')) and $($recipes.Count) recipes" +
                             $(if ($lack.Count) { "; missing: $($lack -join ', ')" } else { '' }))
+if ($lack.Count -eq 0) {
+  $python = Join-Path $root 'runtime\python\python.exe'
+  $probe = Invoke-Minimal $python @('-E', '-s', '-B', '-c', 'import ctypes,http.server,sqlite3,ssl; print("private runtime ready")')
+  Result ($probe.code -eq 0 -and $probe.out -match 'private runtime ready') "private Python imports its standard library and DLLs ($($probe.out.Trim()))"
+  $bench = Invoke-Minimal $python @('-I', '-B', '-c', 'import betterbench,numpy; numpy.linalg.svd(numpy.eye(2)); print(betterbench.__version__, numpy.__version__)')
+  Result ($bench.code -eq 0 -and $bench.out -match '0\.6\.1\s+2\.5\.5') "bundled BetterBench and NumPy import under private Python ($($bench.out.Trim()))"
+}
 $manifest = Join-Path $root 'MANIFEST.json'
 if (Test-Path -LiteralPath $manifest) {
   $files = (Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json).files
@@ -194,6 +233,14 @@ models:
 "@ | Set-Content -Encoding UTF8 $yaml
 $r = Invoke-Minimal $exe @('--config', $yaml, '--check') @{ HIP_VISIBLE_DEVICES = '-1' }
 Result ($r.code -eq 0) "radiance --config '$yaml' --check (exit $($r.code))"
+$ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+$check = '& (Join-Path $env:BRILLIANCE_CHECK_ROOT "Brilliance Server.cmd") $env:BRILLIANCE_CHECK_PROFILE -Cpu -Check; exit $LASTEXITCODE'
+$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($check))
+$r = Invoke-Minimal $ps @('-NoProfile', '-EncodedCommand', $encoded) @{
+  HIP_VISIBLE_DEVICES = '-1'; BRILLIANCE_CHECK_ROOT = $root; BRILLIANCE_CHECK_PROFILE = $yaml
+}
+Result ($r.code -eq 0) "Brilliance Server.cmd forwards the non-ASCII profile and -Cpu -Check (exit $($r.code))"
+if ($r.code -ne 0) { Write-Host $r.out }
 
 if ($NoServe) {
   Remove-ModelLink
@@ -204,7 +251,6 @@ if ($NoServe) {
 # 5. serve on the CPU, on every interface, no key
 $log = Join-Path $dir 'serve ü.log'
 $serve = Join-Path $root 'serve.ps1'
-$ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $r = Invoke-Minimal $ps @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $serve, $yaml, '-Cpu', '-Listen', '127.0.0.1',
                           '-Port', "$Port", '-ApiKey', 'off', '-Background', '-Log', $log) @{ HIP_VISIBLE_DEVICES = '-1' }
 $serverPid = 0

@@ -2056,14 +2056,10 @@ static int voc_declare(RadBuilder* b, const RadModelMeta* meta, Model& m, Voc& V
         if (!add_cu(f)) return RAD_E_INVAL;
     }
     audio_codec::BigVganLayout lay{};
-    /* Brilliance: a container converted before radiance 2.5.0 (the published
-     * radiance-ltx-2.5-distilled-iq8r among them) holds this vocoder under the names this file
-     * declared then; the block reads them through views (BigVganLayout::pre250_names). */
-    RadEncoding enc0{};
-    lay.pre250_names = weight_enc(b, nm.f("%s.upsamplers.0.weight", dn), &enc0);
-    if (lay.pre250_names)
-        fprintf(stderr, "radiance: ltx2: the %svocoder is read under its pre-2.5 names (%s.*)\n",
-                cfg, dn);
+    /* Use the checkpoint names for conversion and older containers. A container baked
+     * with the 2.5/2.6 block's names is also a valid source. */
+    RadEncoding staged_vocoder{};
+    lay.src_names = !weight_enc(b, nm.f("%s.s0.up.weight", dn), &staged_vocoder);
     RAD_ARCH_TRY(V.bv.declare(b, nm, lay, dn, src, 2 * kMel, hidden, 2, mel_frames(m.maxA) * mult,
                               rates, ks, rk, in, cu, kGrpVoc));
     V.wav = V.bv.wav;

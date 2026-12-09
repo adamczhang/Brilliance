@@ -1,0 +1,69 @@
+# Brilliance profile: ernie55-4card-iq3rs-ppc-dspark, ERNIE-5.5-Flash-Preview's IQ3R-S container on four
+# Radeon AI PRO R9700s, one process a card, with the bundled DSpark drafter and adaptive draft window.
+#
+# This uses ernie55-4card-iq3rs-dspark's model and drafter with a supervisor and one process per card.
+# See ernie55-4card-ppc for how to start and stop it. The test machine validated the source-only
+# ernie55-4card-iq3rs-ppc-dspark-b32 variant, which reserves 1,120 MiB more on each card.
+# In that run, each rank kept about 24.4 GiB of routed experts on its card and the rest in its own
+# pinned pool (about 0.7 GiB with drafting off). The drafter's verify widens nothing on the host.
+#
+#   num-speculative-tokens: 7     DSpark proposes one block of seven tokens a step (the only depth the
+#                                 ernie55 plugin runs); the target verifies the block in the same step.
+#   draft-window: adaptive        the verify window follows the measured acceptance: about 46% of drafts
+#                                 accepted at 2.95-3.0 tokens a step, against 30-32% for the fixed window.
+#   shard-trunk: on, shard-attn: on
+#                                 what drafting off chooses; pinned, so every rank declares the same program
+#                                 and drafting on and off sum the trunk in the same order.
+#   host-pool-mib: 20480          5 GiB a rank: the experts that do not fit the card plus the pinned token
+#                                 embedding; the job pins about 33.5 GiB with the loader's own staging.
+#   expert-ram-mib: 0, weights-disk-tier: false
+#                                 nothing in ordinary RAM or read from the drive.
+#   prefix-cache-mib: (unset)     the prefix cache's host tier is not carried between processes.
+#
+# Greedy identity (2026-12-06, the golden 8 and a long prompt pair, tokens and log-probabilities): byte-
+# identical, 10 of 10, to ernie55-4card-iq3rs-dspark in one process (its -b32 layout), drafting on and off.
+#
+# Measured with the reserved-memory variant on the test machine (2026-12-06 7:42-7:47 PM CT, Brilliance pm/ppcdraft-041 5ac7b448, -20% / -50 mV /
+# 2518 MHz; the golden 8 greedy, server timings, two passes): decode 81.2 / 80.8 tok/s
+# (3.0 tokens a step at 37.3 ms), against 62.9 with drafting off under process-per-card and 76.6 for
+# ernie55-4card-iq3rs-dspark in one process (fixed window); prefill 1,250 / 1,220 tok/s at 2K / 8K; the lowest
+# Available while serving was about 72.6 GiB.
+#
+# The model file: as ernie55-4card-iq3rs-dspark (gostar77/ernie-5.5-flash-iq8r-dspark-radiance, revision
+# c5ed006b, ernie55-iq3rs-iq8r-h8-dspark-experimental.rad, 120.12 GiB, and ernie55-chat-template.jinja).
+# brilliance-fetch: gostar77/ernie-5.5-flash-iq8r-dspark-radiance c5ed006bd22b94e3162513807f0399b931117da0 ernie55-iq3rs-iq8r-h8-dspark-experimental.rad
+#
+#   .\serve.ps1 ernie55-4card-iq3rs-ppc-dspark
+#
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d
+  process-per-card: true
+  ppc-pin-limit-gib: 100
+scheduler:
+  load-timeout: 1200s
+models:
+  ernie-5.5-flash:
+    model: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-iq3rs-iq8r-h8-dspark-experimental.rad
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 20480
+    weights-disk-tier: false
+    expert-ram-mib: 0
+    max-num-seqs: 1
+    max-model-len: 16384
+    max-num-batched-tokens: 2048
+    override-chat-template: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-chat-template.jinja
+    # brilliance-fetch-template: gostar77/ernie-5.5-flash-iq8r-dspark-radiance c5ed006bd22b94e3162513807f0399b931117da0 ernie55-chat-template.jinja
+    num-speculative-tokens: 7
+    draft-window: adaptive
+    deterministic: true
+    shard-trunk: on
+    shard-attn: on
+    prefill-stage: on
+    expert-profile: ernie55-expert-profile.json
+    # weight-prefetch off: the setting ernie55-4card was checked with; not measured under process-per-card.
+    weight-prefetch: off

@@ -24,6 +24,7 @@
 #include <map>
 #include <set>
 #include "build/startup.h"
+#include "build/declare_meta.h"   /* Brilliance: the metadata a declare sees (--draft-hybrid-max) */
 #include "diag/diag.h"
 #include "mem/hostarena.h"
 #include "mem/ckpt_store.h"
@@ -32,9 +33,11 @@
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
+#include "sched/derive.h"
 #include "sched/draft_depth.h"       /* --draft-depth adaptive: the stop rule */
 #include "sample/vocab_view.h"
 #include "runtime/rank_barrier.h"
+#include "pipe_tokens.h"
 #include "text/tokenizer.h"
 #include "format/radfile.h"
 #include "format/table_copy.h"
@@ -57,6 +60,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unordered_map>
 
 namespace rad {
 
@@ -68,7 +72,8 @@ void sweep_buffers_trim();
 
 class Kld;
 class StallWatch;
-namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; struct IPassDriver; }
+namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; class FilterDriver;
+                struct IPassDriver; }
 namespace server { class Sink; class Front; class Server; }
 struct TierPump;
 struct TierJob;
@@ -82,6 +87,7 @@ struct VocabWindow; /* sample/sampler.h */
 struct WeightFootprint;   /* place/planner.h */
 
 struct EngineMemoryTestAccess;
+struct PipeTokens;   /* core/pipe_tokens.h: the pipeline-parallel prototype's token relay */
 
 class RouteTrace;
 
@@ -114,7 +120,11 @@ public:
      * waited for, and serve() returns. Safe from any thread. */
     void request_stop(int64_t drain_ms = 600000) {
         stop_drain_ms_.store(drain_ms, std::memory_order_relaxed);
-        stop_requested_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(stop_mu_);
+            stop_requested_.store(true, std::memory_order_release);
+        }
+        stop_cv_.notify_all();
     }
     /* The fleet that grants this engine its part of the cards (fleet/broker.h); null splits the
      * cards as a process of one model does. Set before start(). */
@@ -176,7 +186,7 @@ public:
     static constexpr int64_t kRefillStaging = (int64_t)2 << 30;
     static constexpr int64_t kRefillHost = (int64_t)4 << 30;
     /* What release_host_spare gave back and unpark will pin again. */
-    int64_t host_spare_released() const { return ck_released_.load(std::memory_order_acquire) ? ck_cap_ : 0; }
+    int64_t host_spare_released() const { return ck_released_.load(std::memory_order_acquire) ? ck_pinned_ : 0; }
     /* Runs `fn` on the step loop between steps, with nothing of the engine's in flight on any rank
      * (every stream drained), and returns its result; for mapping changes under a serving engine.
      * RAD_E_STATE when the engine stops first. From any thread but the step loop's. */
@@ -488,11 +498,18 @@ private:
      * planes. Null when none is given (open_weight_sidecar). */
     std::unique_ptr<RadFile> side_;
     int open_weight_sidecar();
-    /* Brilliance: an extension sidecar (sidecar.kind extension): adds entries and metadata. */
+    /* Brilliance: an extension sidecar (sidecar.kind extension): adds entries and metadata. It has
+     * a slot of its own, ext_, so it serves beside a drafter in side_ (Mistral Medium 3.5's
+     * picture tower with its EAGLE head); null when none is given. */
+    std::unique_ptr<RadFile> ext_;
     int open_extension_sidecar(std::unique_ptr<RadFile> side);
+    /* Brilliance: a weight source's entry in a second file: side_'s first (a replacing sidecar's or
+     * the drafter's), then ext_'s. Null when neither holds it; *from names the file it came from. */
+    const RadFileEntry* side_entry(const std::string& name, const RadFile** from) const;
     /* --draft-model FILE: a drafter container of its own (rad-drafter) in the sidecar's place. Its
      * entries are all `draft.` names the model container lacks, so they add to it rather than
-     * replace; its `draft.` / `drafter.` keys join the model's metadata. side_ holds it. */
+     * replace; its `draft.` / `drafter.` keys join the model's metadata. side_ holds it (an
+     * extension sidecar, in ext_, serves beside it; a replacing one does not). */
     bool side_is_drafter_ = false;
     int open_draft_model();
     /* The source rad_weight_encoding answers from: container entries (or a sidecar's in their
@@ -512,6 +529,9 @@ private:
     /* This engine's share of the process plugin set (plugin/registry.h, Sharing): its device facts,
      * selection table and kernel instances. Made by load_plugins; plugins_.registry points at it. */
     std::unique_ptr<Registry> reg_;
+    /* This model's resolved plugin options (plugin/options.h): meta_.options points into them, so
+     * they are kept as long as the engine. */
+    std::shared_ptr<const ResolvedPluginOptions> plugin_options_;
     /* The first of this engine's instance slots (RadBuildCtx::slot_base), held from load_plugins
      * to the destructor (rad_engine_claim); -1 while none is held. */
     int slot_base_ = -1;
@@ -521,6 +541,11 @@ private:
      * every declare. */
     std::vector<std::string> meta_kv_k_, meta_kv_v_;
     std::vector<const char*> meta_kv_kp_, meta_kv_vp_;
+    /* Brilliance (--draft-hybrid-max): the copy of meta_ a declare sees when it states the head's
+     * depth (declare_meta, core/build/declare_meta.h); held as long as the Programs declared from it.
+     * meta_ itself never carries that key. */
+    DeclareMeta decl_meta_;
+    const RadModelMeta& declare_meta();
 
     void (*arch_step_)(RadCtx*, const RadBatch*) = nullptr;
     uint64_t (*arch_pass_key_)(RadCtx*, const RadBatch*, const int32_t*) = nullptr;
@@ -725,6 +750,11 @@ private:
         std::vector<float>    lg;         /* the first row's logits, at -vv */
         std::vector<int32_t>  token;      /* [n_seq] */
         std::vector<int32_t>  accepted;   /* [n_seq] */
+        /* Card-side EOG-only acceptance and final token before per-request stop_token_ids
+         * truncation, matching device ADV_ACCEPT so finish_{serial,block}_drafter keep exact
+         * card/host parity when a matched draft triggers a host-only per-request stop token. */
+        std::vector<int32_t>  card_token; /* [n_seq] */
+        std::vector<int32_t>  card_acc;   /* [n_seq] */
         std::vector<uint8_t>  eos;        /* [n_seq] */
         /* [n_rows] each sampled row's logprobs, for the rows of requests that asked for them;
          * empty on a step with none. */
@@ -912,6 +942,8 @@ private:
     server::Front*                front_ = nullptr;
     std::vector<std::string>      front_aliases_;
     std::atomic<bool>             stop_requested_{false};
+    std::mutex                    stop_mu_;
+    std::condition_variable       stop_cv_;
     /* How long a stop lets responses already handed out finish before the server ends them. */
     std::atomic<int64_t>          stop_drain_ms_{600000};
     VramBroker*                   broker_ = nullptr;
@@ -997,6 +1029,14 @@ private:
     int64_t              score_embd_ = 0;
     int  stage_scored_rows(const StepPlan& plan, const StepOut& so, std::vector<uint64_t>& cancel);
     int  issue_scored_rows(Rank& r);
+    /* Sampler </think> logit-bias exit (disabled unless configured in control-vector JSON). */
+    struct ThinkExitRow {
+        int32_t row   = 0;
+        int32_t tok   = -1;
+        float   boost = 0.0f;
+    };
+    void stage_think_exit_rows(const StepPlan& plan, const StepOut& so);
+    int  issue_think_exit_rows(Rank& r);
     int  collect_scored_rows();
 
     /* Gate for the sampler's host work, which runs while the device executes the model.
@@ -1125,6 +1165,7 @@ private:
     gen::AudioDriver*                 aud_gen_ = nullptr;
     gen::VideoDriver*                 vid_gen_ = nullptr;
     gen::ShapeDriver*                 shp_gen_ = nullptr;
+    gen::FilterDriver*                flt_gen_ = nullptr;
     int  gen_loop();
     /* Zeroes the state slots the KV manager granted since the last step, on every rank's stream,
      * before the step or pass that first reads them: the loop clears for a step it releases
@@ -1136,14 +1177,74 @@ private:
     int  restore_hits(const StepPlan& plan, std::vector<uint64_t>* cancel = nullptr);
     bool serial_drafting() const;
     int  advance_all(int mode, int round, bool from_proposal, int rows = -1);
+    /* The pipeline-parallel prototype (RADIANCE_PIPE_STAGE): this engine's role -- 0 none, 1 the
+     * first stage, which takes the last stage's tokens in place of its own, 2 the last, which
+     * gives them -- looked for at the first step with a logit row; negative when it cannot serve
+     * one. */
+    int  pipe_role();
+    int                         pipe_role_ = -1;
+    std::unique_ptr<PipeTokens> pipe_tok_;
+    /* Brilliance (0.4.2): the stages' control on Windows (arch/common/rad_pipe_link.h): this
+     * stage's record (pid, state, heartbeat) and the ABORT word, opened by pipe_role. A watch
+     * thread (pipe_watch_loop) looks at the other stage every 200 ms: once the pipeline is aborted
+     * or the other stage is gone or stopping, `pipe_down_` is set and the step loop leaves at its
+     * next iteration (fail_loop), so the process exits as any failed engine does. If it is still
+     * here 45 s later (BRILLIANCE_PIPE_EXIT_GRACE_MS), its stacks are saved and the operator told;
+     * BRILLIANCE_PIPE_LAST_RESORT=on would then end it (exit code 3), off by default. */
+    std::unique_ptr<pipe::Link>      pipe_link_;
+    std::unique_ptr<pipe::Heartbeat> pipe_beat_;
+    std::thread                      pipe_watch_;
+    std::atomic<bool>                pipe_watch_stop_{false};
+    std::atomic<bool>                pipe_down_{false};
+    std::string                      pipe_down_why_;   /* under pipe_mu_ */
+    void pipe_watch_loop();
+    void pipe_set_down(const std::string& why);
+    /* The same prototype with several requests a step (PipeTokens::Plan): the first stage's
+     * scheduler decides alone and publishes each step's plan (pipe_plan_step); the last parks what
+     * arrives (pipe_park, through the server's bridge), and a thread applies each plan -- admits
+     * the same requests by a hash of them, keeps the plan -- before the step loop builds the step
+     * and checks its entries against it. */
+    /* `plan`: the step's plan, the scheduler's open one when null -- the first stage publishes a
+     * step planned behind an open one (issue_sibling) from the scheduler's next plan. */
+    int  pipe_plan_step(const RadBatch* b, const StepPlan* plan = nullptr);
+    int  pipe_draft_step(const StepOut& so);   /* behind the commit: the last stage gives its drafts, the first takes them */
+    void pipe_mirror_loop();
+    bool pipe_park(std::unique_ptr<Request> r);
+    bool pipe_unpark(uint64_t id);
+    static uint64_t pipe_hash(const Request& r);
+    std::thread                                              pipe_mirror_;
+    std::mutex                                               pipe_mu_;
+    std::condition_variable                                  pipe_cv_;
+    std::unordered_map<uint64_t, std::vector<std::unique_ptr<Request>>> pipe_parked_;
+    std::unordered_map<uint64_t, uint64_t>                   pipe_ordinal_;   /* request id -> admission ordinal */
+    std::vector<PipeTokens::Plan>                            pipe_plans_{(size_t)PipeTokens::kPlanRing};
+    std::vector<PipeTokens::Out>                            pipe_in_;   /* the step's entries, as the last stage sent them */
+    std::atomic<uint64_t>                                    pipe_applied_{0};
+    /* The mirror's engine: the steps it built and checked against their plans (under pipe_mu_);
+     * the mirror admits plan n's requests once this is n (Engine::pipe_mirror_loop). */
+    uint64_t                                                 pipe_built_ = 0;
+    uint64_t                                                 pipe_step_n_ = 0;   /* the step loop's own */
     int  issue_serial_drafter(int step, StepOut& so);
     /* The next step's forward pass, issued before this one is read back; null when the scheduler
      * wants this step committed first. See Scheduler::step_next. */
-    int  issue_ahead(const RadBatch** out);
+    int  issue_ahead(const RadBatch** out, std::vector<uint64_t>& cancel);
+    /* The batch split (Scheduler::set_split), the first stage of the pipeline prototype in place
+     * of issue_ahead: the other group's next step -- planned by Scheduler::step_sibling from
+     * committed state while the current step is in flight -- published, its restores and fresh
+     * states issued, and its forward pass released behind the current step's. Its sampler chain
+     * is staged and released once it is the open step (step_loop's issued branch). */
+    int  issue_sibling(const RadBatch** out, std::vector<uint64_t>& cancel);
+    /* The join of what issue_sibling released, after the step loop's own waiting (join_sibling). */
+    int  join_sibling(const RadBatch* nb);
+    /* The batch split is on for this engine (the first stage of the pipeline prototype, and the
+     * scheduler's per-step policies all off: Scheduler::set_split). */
+    bool split_ = false;
     /* The arena level and the followers' pools, before any release that runs a forward pass.
      * `ahead` says the batch is a step issued ahead of its commit: the stager then reads whether
-     * *that* step continues a prompt (the scheduler's next plan), not the committed one. */
-    int  prepare_release(const RadBatch* b, bool ahead = false);
+     * *that* step continues a prompt (the scheduler's next plan), not the committed one. `plan`:
+     * the batch's plan when it is not the scheduler's open one (issue_sibling), for the in-step
+     * checkpoint stage; null, the open plan, as before the pipeline port. */
+    int  prepare_release(const RadBatch* b, bool ahead = false, const StepPlan* plan = nullptr);
     /* Whether a step may be issued ahead: requires that the drafter, if any, runs on the card (the
      * prompt-lookup drafter reads the committed sequence). */
     bool pipelining_ = false;
@@ -1185,6 +1286,10 @@ private:
     RadMtpCoupleState* depth_rb_ = nullptr;             /* pinned [rounds, couple_rows_] */
     std::vector<DraftDepthRow> depth_row_;
     std::vector<int32_t>       depth_of_;
+    /* --draft-depth-lawless N on a coupled block drafter: issue_block_drafter cuts each row's
+     * verify with draft_depth_block_cut (a row with no law verifies N drafts). 0: off, verify all
+     * drafts the block produced. */
+    int                        df2_lawless_ = 0;
     int           depth_seen_ = 0;                      /* rounds observed this step */
     static constexpr int64_t kDepthSpinUs = 3000;      /* poll this long for a round, then block */
     struct DepthStats {
@@ -1337,7 +1442,7 @@ private:
     int  ckpt_stage_open();
     /* Before a step: a step with a checkpoint inside it arms every rank's Ctx
      * (Ctx::set_ckpt_snap); every other step disarms them. */
-    int  ckpt_stage_arm(const RadBatch* b);
+    int  ckpt_stage_arm(const RadBatch* b, const StepPlan& plan);
     /* A tree drafter (rad_drafter_tree), driven on the card only: ADV_BTAKE takes its parents,
      * ADV_COMPACT moves the accepted path's K and V after the acceptance, and ADV_CTXTREE stages
      * the context pass by that path. */
@@ -1376,6 +1481,9 @@ private:
     /* The tiers' per-iteration work: collect a landed copy, start the next, make room in a full
      * arena. Never waits on the device; the scheduler's lock covers only the bookkeeping. */
     void tier_tick();
+    /* Poll any in-flight async host-tier restore; finalize & rebind once every rank's DMA has
+     * landed. Caller MUST hold the scheduler mutex. Returns true if a restore completed. */
+    bool poll_restore_locked();
     /* --prefix-cache-ttl, once a second, with or without the tiers (PrefixCache::expire). */
     void expire_tick(uint64_t now_ns);
     uint64_t expire_last_ns_ = 0;
@@ -1396,6 +1504,9 @@ private:
         int64_t     bytes     = 0;
     };
     int save_prefix_cache(const std::string& path, PrefixSaveStats* out, std::string* why);
+    /* Serialises concurrent HTTP /admin/prefix-cache/save calls outside sched_.hold() so two
+     * writers never collide on the same .tmp file while inference continues uninterrupted. */
+    std::mutex prefix_save_mu_;
     /* The KV loan: what the cache is not using, lent to every rank's expert slab at addresses the
      * cache already owns (KVManager, the loan block). Lives here, not in the scheduler, because
      * rank 0's cache sets the amount while every rank's mover fills or empties slots, and a mover
@@ -1403,6 +1514,8 @@ private:
      * runs each mover's own fill, which a busy engine gets from the step. */
     void loan_tick(bool idle);
     bool     lending_ = false;
+    /* --tier-restore async in force (Config::tier_restore_async, and not a handoff prefill end). */
+    bool     tier_restore_async_ = false;
     uint64_t loan_last_ns_ = 0;
     /* The activation arena's loan (Engine::arena_step). `arena_rows_[k]` is the largest step Ctx
      * level k serves (level 0 is the full plan); empty when the arena lends nothing. The floor is
@@ -1495,6 +1608,8 @@ private:
      * reused by a step that would compute different hidden states from the same tokens. */
     ControlVector                  cvec_;
     std::vector<RadControlVector>  cvec_views_;
+    CvecCastState                  cvec_cast_;
+    std::vector<ThinkExitRow>      think_exit_rows_;
     /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
      * table, scale 1 at every layer above 0, and cvec_salt_ is 0: each request carries its own. */
     std::unique_ptr<CvecSlots>     cvec_slots_;
@@ -1550,7 +1665,7 @@ private:
     /* One dispatch of the tiering seam: retire what landed, credit last step's routing, issue
      * what the heat engine proposes. A member because Rank is private; a no-op on a static plan.
      * The definition explains why a step is the unit. */
-    void tiering_dispatch(Rank& r, int step);
+    void tiering_dispatch(Rank& r, int step, bool prefill);
     /* The routing histograms landed since the last drain (tiering_dispatch), and the drain alone
      * for --expert-stats where the heat engine is off. */
     void find_histograms(Rank& r, int before_step);

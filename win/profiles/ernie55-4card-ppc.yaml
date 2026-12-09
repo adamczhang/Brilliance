@@ -1,9 +1,10 @@
 # Brilliance profile: ERNIE-5.5-Flash-Preview (gostar77's Radiance container: Baidu's MXFP4 routed
 # experts byte for byte, an IQ8R trunk fitted by GPTQ, the bundled DSpark drafter) on FOUR Radeon AI
 # PRO R9700s, tensor parallel (TP4), ONE PROCESS A CARD (process-per-card, PPC-1), every off-card
-# expert pinned, staged to the card for prefill. THE FASTEST CHOICE: decode about 44% faster than one
-# process and prefill about 1.4 times as fast (one process stages its pooled experts too since
-# 2026-12-01; against one process without its stager, 2.2 times).
+# expert pinned, staged to the card for prefill, with the bundled DSpark drafter on. The faster of the
+# MXFP4 profiles (one process: ernie55-4card); the recommended ERNIE profile,
+# ernie55-4card-iq3rs-ppc-dspark (IQ3R-S experts), is faster still. Speeds: README's "Recommended
+# models" and SUPPORT.md.
 #
 # The same model, split and hot-first expert placement as ernie55-4card; the difference is where the
 # experts that do not fit the cards live. Under one process Windows charges every pin to every card
@@ -56,8 +57,15 @@
 #   max-num-batched-tokens: 2048  prefill steps of up to 2,048 tokens.
 #   prefix-cache-mib: (unset)     the prefix cache's host tier is not carried between processes yet,
 #                                 so process-per-card refuses it; the prefix cache on the cards stays.
-#   num-speculative-tokens: 0     the bundled DSpark drafter is off in this profile (process-per-card
-#                                 carries a drafter since 0.4.1; this profile was measured without).
+#   num-speculative-tokens: 7     the bundled DSpark drafter (process-per-card carries a drafter since
+#   draft-window: adaptive        0.4.1), up to 7 drafts a step, each request's window following its
+#                                 acceptance and the measured step cost. Checked by ppcdraft-041
+#                                 (2026-12-06, buses 3, 6, 9 and 32, these settings with
+#                                 gpu-headroom-mib: 1120, as ernie55-4card-ppc-b32): greedy text and
+#                                 log-probabilities identical to one process on the golden prompts
+#                                 (10 of 10); SUPPORT.md has the speeds. On since 0.4.2.
+#   shard-trunk: on               the drafter's trunk and attention split over the ranks, as in the
+#   shard-attn: on                checked run; with both off this layout is refused at plan.
 #   deterministic: true           placement is fixed at load (process-per-card requires it).
 #   prefill-stage: on             runs the prefill stager on this fixed placement: two layers' share
 #                                 of the pinned experts (643 MiB a card, out of the experts' VRAM:
@@ -72,21 +80,16 @@
 #                                 ernie55-chat-template.jinja is required. Point it at where it is.
 #   kernels: libr4d               the card kernels.
 #
-# On the test machine (2026-11-30, each R9700 at -20% power / -50 mV / VRAM 2518 MHz, a fresh boot;
-# indications from one client's timings, not benchmarks; each arm twice, alternated with one process
-# and with the stager off): decode about 26.8 tok/s on 8 greedy chat prompts (one process: 18.65),
-# prefill about 1,050 tok/s at 2K and 1,027 at 8K (one process: about 464 and 469; with its own
-# prefill stager, on since 2026-12-01, about 18.5 tok/s decode and 753 and 761 tok/s prefill). The cards drew
-# about 187-201 W on average while busy (up to about 223 W). Listening about 33 s after the start
-# from a warm file cache.
+# Speeds: README's "Recommended models" (the others column) and SUPPORT.md, which name the
+# measurements. Listening about 33 s after the start from a warm file cache (2026-12-06).
 #
 # Host memory (measured on the test machine): the job pins about 65.5 GiB (four 16 GiB pools, each
 # rank's checkpoint shard and mailboxes) and its admission plans for about 79.5 GiB at its peak (the
 # pools, 8 GiB for the leader and 2 GiB for each follower); the job is refused before anything is
 # pinned if its peak would leave less than 6 GiB available, and each rank's own start keeps the same
 # 6 GiB.
-# Available host memory fell from about 107 GiB idle to about 32 GiB at its lowest while it served
-# (about 36 GiB in the 10-minute soak). The stager adds no pinned memory.
+# Available host memory fell from about 107 GiB idle to about 29 GiB at its lowest while it served
+# with the drafter on (2026-12-06; about 32 GiB without it). The stager adds no pinned memory.
 # Close other large programs first.
 #
 #   .\serve.ps1 ernie55-4card-ppc
@@ -124,8 +127,12 @@ models:
     max-model-len: 16384
     max-num-batched-tokens: 2048
     override-chat-template: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-chat-template.jinja
-    num-speculative-tokens: 0
+    # brilliance-fetch-template: gostar77/ernie-5.5-flash-iq8r-dspark-radiance fa3a97b1a3ee093a904118d3a0632a1bac165f2e ernie55-chat-template.jinja
+    num-speculative-tokens: 7
+    draft-window: adaptive
     deterministic: true
+    shard-trunk: on
+    shard-attn: on
     prefill-stage: on
     expert-profile: ernie55-expert-profile.json
     # weight-prefetch off: the setting ernie55-4card was checked with; not measured under process-per-card.

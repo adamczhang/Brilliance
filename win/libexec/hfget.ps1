@@ -101,6 +101,61 @@ trap {
   exit 1
 }
 $ProgressPreference = 'SilentlyContinue'   # the progress bar makes Invoke-WebRequest crawl
+$downloadState = $env:BRILLIANCE_FETCH_STATE
+$downloadGate = $env:BRILLIANCE_FETCH_GATE
+$downloadClock = [Diagnostics.Stopwatch]::StartNew()
+$downloaded = [int64]0
+$downloadTotal = [int64]0
+$publishedAt = 0.0
+$publishedPhase = ''
+
+function Publish-DownloadState([string]$phase) {
+  if (-not $downloadState) { return }
+  $elapsed = $downloadClock.Elapsed.TotalSeconds
+  if ($phase -eq $script:publishedPhase -and $elapsed - $script:publishedAt -lt 0.4) { return }
+  $script:publishedAt = $elapsed
+  $script:publishedPhase = $phase
+  $bytes = $script:downloaded
+  foreach ($job in $running) {
+    if (-not $job) { continue }
+    $file = Get-Item -LiteralPath $job.Local -ErrorAction SilentlyContinue
+    if ($file) { $bytes += [Math]::Max([int64]0, [Math]::Min($file.Length, $job.Entry.Size) - $job.StartAt) }
+  }
+  $rate = if ($elapsed -ge 1 -and $bytes -gt 0) { [int64]($bytes / $elapsed) } else { 0 }
+  $eta = if ($rate -gt 0) { [int64][Math]::Ceiling([Math]::Max(0, $downloadTotal - $bytes) / $rate) } else { $null }
+  $state = @{ repository = $Repo; phase = $phase; bytes = $bytes; total = $downloadTotal; rate = $rate; eta = $eta }
+  $tmp = "$downloadState.tmp-$PID"
+  try {
+    [IO.File]::WriteAllText($tmp, ($state | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
+    if ([IO.File]::Exists($downloadState)) { [IO.File]::Replace($tmp, $downloadState, [NullString]::Value) }
+    else { [IO.File]::Move($tmp, $downloadState) }
+  } catch {
+    # A transient status-file failure must not interrupt a model transfer.
+    try { [IO.File]::Delete($tmp) } catch { }
+  }
+}
+
+function Assert-DownloadContinues {
+  if (-not $downloadGate -or -not [IO.File]::Exists($downloadGate)) { return }
+  # Only the curl handles created by this invocation. The ledger already records
+  # the revision of each partial file, so the next run can resume those files.
+  foreach ($job in $running) {
+    if ($job -and $job.Proc -and -not $job.Proc.HasExited) {
+      try { $job.Proc.Kill() } catch { }
+      if (-not $job.Proc.WaitForExit(5000)) {
+        [Console]::Error.WriteLine('hfget: a transfer did not stop after cancellation')
+        exit 1
+      }
+    }
+  }
+  if ($manTmp) { Remove-Item -LiteralPath $manTmp -Force -ErrorAction SilentlyContinue }
+  Publish-DownloadState 'cancelled'
+  [Console]::Error.WriteLine('hfget: download cancelled; re-run to resume')
+  exit 130
+}
+
+if ($downloadGate) { Assert-DownloadContinues }
+if ($downloadState) { Publish-DownloadState 'preparing' }
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 if (-not $Repo) { [Console]::Error.WriteLine('usage: hfget.ps1 <repo-id> [dest-dir] [revision] [file] [-Plan]'); exit 2 }
@@ -150,10 +205,12 @@ if ($token) {
 # something else) leaves the revision as given, which is how this script read it before.
 $commit = ''
 try {
-  $rv = Invoke-WebRequest -Uri "$hub/api/models/$Repo/revision/$([Uri]::EscapeDataString($Rev))" -Headers $headers -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
+  $revisionTimeout = if ($downloadGate) { 6 } else { 30 }
+  $rv = Invoke-WebRequest -Uri "$hub/api/models/$Repo/revision/$([Uri]::EscapeDataString($Rev))" -Headers $headers -UseBasicParsing -TimeoutSec $revisionTimeout -ErrorAction Stop
   $rj = ConvertFrom-Json -InputObject $rv.Content
   if ($rj -is [System.Management.Automation.PSCustomObject] -and $rj.PSObject.Properties['sha'] -and [string]$rj.sha -match '^[0-9a-f]{40}$') { $commit = [string]$rj.sha }
 } catch { $commit = '' }
+if ($downloadGate) { Assert-DownloadContinues }
 $at = if ($commit) { $commit } else { $Rev }
 Write-Output "hfget: listing $Repo@$Rev$(if ($commit) { " (commit $commit)" })"
 # THE LISTING IS PAGINATED AND THE PAGE SIZE IS SMALL: follow the Link rel="next" cursor until
@@ -161,14 +218,19 @@ Write-Output "hfget: listing $Repo@$Rev$(if ($commit) { " (commit $commit)" })"
 $api = "$hub/api/models/$Repo/tree/$at`?recursive=true&expand=true"
 $listing = New-Object System.Collections.Generic.List[object]
 $page = 0
+$listingLimits = @{}
+if ($downloadGate) { $listingLimits.TimeoutSec = 6 }
 while ($api) {
+  if ($downloadGate) { Assert-DownloadContinues }
   try {
-    $resp = Invoke-WebRequest -Uri $api -Headers $headers -UseBasicParsing -ErrorAction Stop
+    $resp = Invoke-WebRequest -Uri $api -Headers $headers -UseBasicParsing -ErrorAction Stop @listingLimits
   } catch {
+    if ($downloadGate) { Assert-DownloadContinues }
     [Console]::Error.WriteLine("hfget: listing $Repo@$Rev failed: $($_.Exception.Message)")
     [Console]::Error.WriteLine('hfget: a gated or private repo needs HF_TOKEN in the environment')
     exit 3
   }
+  if ($downloadGate) { Assert-DownloadContinues }
   # -InputObject, not the pipeline: Windows PowerShell 5.1 hands a top-level JSON array down a
   # pipeline as ONE object, and the foreach statement below enumerates it either way.
   $body = $null
@@ -290,6 +352,7 @@ if (-not $Plan) { [void][System.IO.Directory]::CreateDirectory($Dest) }
 $mark = if ($Only) { '-' + ($Only -replace '[\\/]', '_') } else { '' }
 $manifest = Join-Path $Dest ".hfget-manifest$mark"
 $manTmp = "$manifest.tmp"
+if ($downloadGate) { $manTmp = "$manifest.tmp-$PID" }
 $ledger = Join-Path $Dest ".hfget-partial$mark"
 $recorded = @{}
 if (Test-Path -LiteralPath $manifest) {
@@ -321,7 +384,19 @@ function Get-Sha256([string]$p) {
   try { $alg = New-Object System.Security.Cryptography.SHA256Cng } catch { $alg = [System.Security.Cryptography.SHA256]::Create() }
   try {
     $s = [System.IO.FileStream]::new($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read, 1MB, [System.IO.FileOptions]::SequentialScan)
-    try { $h = $alg.ComputeHash($s) } finally { $s.Dispose() }
+    try {
+      if ($downloadGate) {
+        $buffer = New-Object byte[] (1MB)
+        while (($count = $s.Read($buffer, 0, $buffer.Length)) -gt 0) {
+          Assert-DownloadContinues
+          [void]$alg.TransformBlock($buffer, 0, $count, $null, 0)
+        }
+        [void]$alg.TransformFinalBlock($buffer, 0, 0)
+        $h = $alg.Hash
+      } else {
+        $h = $alg.ComputeHash($s)
+      }
+    } finally { $s.Dispose() }
     return [BitConverter]::ToString($h).Replace('-', '').ToLowerInvariant()
   } catch {
     return $null
@@ -510,11 +585,18 @@ if ($null -eq $free) {
   if ($todo + $joinBytes -gt $free) { [Console]::Error.WriteLine('hfget: THE DOWNLOAD DOES NOT FIT'); exit 3 }
 }
 if ($Plan) { Write-Output 'hfget: -Plan: nothing was fetched or changed'; exit 0 }
+if ($downloadGate) { Assert-DownloadContinues }
+if ($downloadState) {
+  $downloadTotal = $todo
+  $downloadClock.Restart()
+  Publish-DownloadState 'transferring'
+}
 
 # A FILE TO BE REPLACED THAT ANOTHER PROCESS HOLDS stops the run before anything changes: deleting
 # the rest would leave neither revision whole, and exit 3 lets hf_model.cpp serve the copy as is.
 $stale = @($work | Where-Object { $_.Act -eq 'fresh' })
 foreach ($p in $stale) {
+  if ($downloadGate) { Assert-DownloadContinues }
   if (Test-InUse $p.Local) {
     [Console]::Error.WriteLine("hfget: $($p.Entry.Path) is to be fetched again ($($p.Why)) but another process has it open; nothing was changed")
     exit 3
@@ -565,6 +647,7 @@ $running = New-Object System.Collections.Generic.List[object]
 $tries = 6
 $retryDelay = 5
 function Start-Curl($job) {
+  if ($downloadGate) { Assert-DownloadContinues }
   # One command line, quoted here: ProcessStartInfo takes the arguments as a single string. The
   # token goes on stdin (-K -), never here.
   $cargs = @('-sSL', '--fail', '-C', '-')
@@ -598,7 +681,14 @@ function Finish-One($job) {
   if ($job.Proc.ExitCode -ne 0 -and $got -lt $e.Size -and $job.Try -lt $tries) {
     $from = [Math]::Max([int64]0, $got)
     [Console]::Error.WriteLine("hfget: $($e.Path): curl exit $($job.Proc.ExitCode) at byte $from of $($e.Size); try $($job.Try + 1) of $tries resumes there in $retryDelay s")
-    Start-Sleep -Seconds $retryDelay
+    if ($downloadGate) {
+      for ($i = 0; $i -lt $retryDelay * 5; $i++) {
+        Assert-DownloadContinues
+        Start-Sleep -Milliseconds 200
+      }
+    } else {
+      Start-Sleep -Seconds $retryDelay
+    }
     Start-Curl $job
     return $false
   }
@@ -611,6 +701,7 @@ function Finish-One($job) {
   # alone would take a swapped file at the same length, and a resumed one at a spliced length. A
   # mismatch deletes it -- a fresh transfer is the only repair -- and nothing reaches the manifest.
   if ($e.Sha) {
+    if ($downloadState) { Publish-DownloadState 'verifying' }
     $got = Get-Sha256 $job.Local
     if ($got -ne $e.Sha) {
       [Console]::Error.WriteLine("hfget: $($e.Path) hashes to $got, the listing claims $($e.Sha)")
@@ -621,11 +712,14 @@ function Finish-One($job) {
   }
   Add-Content -LiteralPath $manTmp -Value ("{0}`t{1}" -f $e.Key, $e.Path) -Encoding ASCII
   Add-Progress 'done' $e
+  if ($downloadState) { $script:downloaded += $e.Size - $job.StartAt }
   return $true
 }
 
 # A job that has exited is finished or started again; with none, a short wait.
 function Reap-One {
+  if ($downloadGate) { Assert-DownloadContinues }
+  if ($downloadState) { Publish-DownloadState 'transferring' }
   $done = $null
   foreach ($j in $running) { if ($j.Proc.HasExited) { $done = $j; break } }
   if (-not $done) { Start-Sleep -Milliseconds 200; return }
@@ -633,6 +727,7 @@ function Reap-One {
 }
 
 foreach ($p in $work) {
+  if ($downloadGate) { Assert-DownloadContinues }
   $e = $p.Entry
   if ($p.Act -eq 'failed') { continue }
   if ($p.Act -eq 'joined') {
@@ -653,7 +748,8 @@ foreach ($p in $work) {
   [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($p.Local))
   $url = "$hub/$Repo/resolve/$at/$($e.Path)"
   while ($running.Count -ge $jobs) { Reap-One }
-  $job = [pscustomobject]@{ Proc = $null; Entry = $e; Local = $p.Local; Url = $url; Try = 0; Resumed = ($p.Act -eq 'resume') }
+  $startAt = if ($p.Act -eq 'resume') { $p.Len } else { [int64]0 }
+  $job = [pscustomobject]@{ Proc = $null; Entry = $e; Local = $p.Local; Url = $url; Try = 0; Resumed = ($p.Act -eq 'resume'); StartAt = $startAt }
   Start-Curl $job
   $running.Add($job)
 }
@@ -664,6 +760,8 @@ while ($running.Count -gt 0) { Reap-One }
 # written in order into <name>.rad.joining while it is hashed, and it becomes <name>.rad only when
 # that hash is SHA256SUMS' line for the joined file. A failure leaves the parts as they are.
 function Join-Split([string]$b) {
+  if ($downloadGate) { Assert-DownloadContinues }
+  if ($downloadState) { Publish-DownloadState 'verifying' }
   $js = $joinState[$b]
   $want = @{}
   foreach ($line in [IO.File]::ReadAllLines((Local-Path $splitSums[$b]))) {
@@ -695,6 +793,7 @@ function Join-Split([string]$b) {
         $i = [System.IO.FileStream]::new((Local-Path $pp), [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read, 1MB, [System.IO.FileOptions]::SequentialScan)
         try {
           while (($n = $i.Read($buf, 0, $buf.Length)) -gt 0) {
+            if ($downloadGate) { Assert-DownloadContinues }
             $o.Write($buf, 0, $n)
             [void]$alg.TransformBlock($buf, 0, $n, $null, 0)
           }
@@ -733,9 +832,11 @@ if ($failed) {
   [Console]::Error.WriteLine('hfget: incomplete -- re-run to resume')
   exit 1
 }
+if ($downloadGate) { Assert-DownloadContinues }
 Move-Item -LiteralPath $manTmp -Destination $manifest -Force
 if (Test-Path -LiteralPath $ledger) { Remove-Item -LiteralPath $ledger -Force }
 $total = if ($Only) { ($entries | Measure-Object Size -Sum).Sum } else { (Get-ChildItem -LiteralPath $Dest -Recurse -File | Measure-Object Length -Sum).Sum }
 Write-Output ("hfget: complete -- {0:N1} GiB in {1}" -f ($total / 1GB), $Dest)
 if ($Only) { Write-Output "hfget: verified $(Local-Path $Only)" }
+if ($downloadState) { Publish-DownloadState 'complete' }
 exit 0

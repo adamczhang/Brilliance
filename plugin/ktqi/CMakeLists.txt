@@ -5,8 +5,9 @@
 # UPSTREAM. Only what serves KTQ / EXL3-V3 routed experts under Brilliance's own architectures is
 # taken: the kernel plugin (ktqi/, keptn's files and build rules unchanged), the shared wire format
 # and C99 reference decoder (ktqimport/), and the routed-expert bank arch/common/rad_block_moe_q.h
-# declares through (ktq_arch/ktqi_moe_bank.h). keptn's architecture plugins and his libr4d fork are
-# not: Brilliance's own hyv4flash serves the Hy4-flash EXL3 containers.
+# declares through (ktq_arch/ktqi_moe_bank.h). Since 0.4.2 also his Qwen4 architecture plugin
+# (qwen4_ktq/) and Bailing architecture plugin (bailing_ktq/), using ktq_arch/ and ktq_tests/.
+# Brilliance's own hyv4flash serves the Hy4-flash EXL3 containers.
 #
 # This file stands in for keptn's root CMakeLists.txt: it defines the two shared layers ktqi/'s rules
 # link (ktq_import_headers, ktq_import_c) and the variables they read, then adds ktqi/ as he builds it.
@@ -18,7 +19,7 @@
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(ktqi LANGUAGES C CXX)
-  find_package(radiance 48 REQUIRED)
+  find_package(radiance 49 REQUIRED)
   if(RAD_HIP_FOUND)
     enable_language(HIP)
   endif()
@@ -64,3 +65,35 @@ target_link_libraries(ktq_import_c PUBLIC ktq_import_headers)
 
 # 2. The kernel plugin and its host and device tests, by keptn's own rules.
 add_subdirectory(ktqi)
+
+# 3. keptn's Qwen4 KTQ architecture plugin (hy4ktq-042, K1): `qwen4_ktq` (claims qwen4exp, qwen4moe and
+#    qwen4, each at quant `ktq` and `exl3`), on keptn's shared architecture helpers (ktq_arch/, the layer his root
+#    CMakeLists.txt calls ktq_arch_common) and his host test headers (ktq_tests/, his common/tests).
+#    Load it with `kernels: libr4d,libavx,ktqi,spechub`; libr4d_qwen4moe (his chained delta kernels)
+#    is not built here yet.
+add_library(ktq_arch_common INTERFACE)
+target_include_directories(ktq_arch_common INTERFACE ${KTQ_OOT_ROOT}/ktq_arch)
+target_link_libraries(ktq_arch_common INTERFACE ktq_import_headers)
+add_library(ktq_test_headers INTERFACE)
+target_include_directories(ktq_test_headers INTERFACE ${KTQ_OOT_ROOT}/ktq_tests)
+target_link_libraries(ktq_test_headers INTERFACE radiance::abi)
+# keptn's cmake/KtqOotHelpers.cmake: a claim test loads the plugin through its exported stubs, which
+# needs a host that exports an executable's symbols to a dlopen'd module; not on Windows.
+function(ktq_add_claim_test target source)
+  if(WIN32)
+    return()
+  endif()
+  cmake_parse_arguments(C "" "" "PLUGIN_TARGETS" ${ARGN})
+  add_executable(${target} ${source} ${KTQ_OOT_ROOT}/ktq_tests/oot_claim_stubs.cpp)
+  set_target_properties(${target} PROPERTIES ENABLE_EXPORTS ON)
+  target_include_directories(${target} PRIVATE ${KTQ_OOT_ROOT}/ktq_tests)
+  target_link_libraries(${target} PRIVATE radiance::abi ${CMAKE_DL_LIBS})
+  set(_files "")
+  foreach(_pt IN LISTS C_PLUGIN_TARGETS)
+    list(APPEND _files $<TARGET_FILE:${_pt}>)
+  endforeach()
+  add_test(NAME ${target} COMMAND ${target} ${_files})
+  set_tests_properties(${target} PROPERTIES LABELS "host;unit;fast")
+endfunction()
+add_subdirectory(qwen4_ktq)
+add_subdirectory(bailing_ktq)

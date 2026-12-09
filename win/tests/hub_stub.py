@@ -19,6 +19,7 @@ import json
 import os
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
@@ -28,6 +29,7 @@ ap.add_argument("--port-file", required=True)
 ap.add_argument("--log", required=True)
 ap.add_argument("--commit", default="0123456789abcdef0123456789abcdef01234567")
 ap.add_argument("--drop", type=int, default=0)
+ap.add_argument("--chunk-delay", type=float, default=0)
 ap.add_argument("--token", default="")
 args = ap.parse_args()
 
@@ -139,7 +141,16 @@ class Hub(BaseHTTPRequestHandler):
                     pass
                 log("DROP %s after %d of %d bytes" % (u.path, len(body) // 2, len(body)))
                 return
-            self.wfile.write(body)
+            if args.chunk_delay:
+                try:
+                    for offset in range(0, len(body), 8192):
+                        self.wfile.write(body[offset:offset + 8192])
+                        self.wfile.flush()
+                        time.sleep(args.chunk_delay)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            else:
+                self.wfile.write(body)
             return
         self.not_found()
 

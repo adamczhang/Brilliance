@@ -40,7 +40,9 @@ body:
     id: log
     attributes:
       label: Server log
-      description: The server's log from start to the failure. Remove anything private.
+      description: |
+        Include the server log from startup to the failure. You can prepare a redacted copy with
+        `tools\support-report.ps1 -Prepare` and review it before attaching it here.
       render: text
   - type: textarea
     id: more

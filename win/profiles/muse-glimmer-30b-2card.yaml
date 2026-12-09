@@ -2,7 +2,10 @@
 # tensor parallel (TP2), as the container's README serves it (tp 2, an int8 KV cache), at 32K tokens
 # of context and four requests at once. Text, pictures and video in; the DFlash drafter is on (set
 # num-speculative-tokens: 0 to serve the trunk alone and give its memory to the KV cache). The model
-# thinks before it answers: a client's token limit counts the reasoning too.
+# thinks before it answers: a client's token limit counts the reasoning too. draft-hybrid: on (since
+# 0.4.2, as in qwen4-35b-1card-df2): where a sequence's last 8+ tokens occurred earlier in its prompt
+# or output, the step verifies what followed there instead of the drafter's block; the verify
+# decides, so the output law is the same.
 # New in Brilliance 0.4.0 (Radiance 2.6). Checked on Windows (2026-12-05): loads in about 12 s and
 # answers a picture question; about 20.6 GiB a card at these settings.
 #
@@ -33,3 +36,4 @@ models:
     max-num-seqs: 4
     max-model-len: 32768
     kv-cache-dtype: i8
+    draft-hybrid: on

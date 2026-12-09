@@ -284,9 +284,9 @@ struct VocabGbnf {
     static constexpr size_t kDefaultMaxPrograms = 256;
 
     std::mutex mu;
+    std::atomic<uint64_t> vocab_fp{0};
     std::shared_ptr<const gbnf::VocabIndex> index;
     double   index_ms = 0.0;
-    std::atomic<uint64_t> vocab_fp{0};
 
     /* One compiled immutable program per (vocab_fingerprint, root, text). The LRU list pins up to
      * `max_entries` / `max_bytes` most recently used programs with O(1) hit promotion while
@@ -1700,7 +1700,14 @@ int GbnfGrammar::accept_token(int32_t token) {
     return accept_token_piece(token, piece);
 }
 
-int GbnfGrammar::accept_str(const std::string& piece) {
+int GbnfGrammar::accept_str(const std::string& piece, bool quiet) {
+    if (awaiting_trigger_) {
+        if (quiet)
+            RAD_DEBUG("gbnf: accept_str is unsupported while a lazy grammar awaits its trigger");
+        else
+            RAD_ERR("gbnf: accept_str is unsupported while a lazy grammar awaits its trigger");
+        return RAD_E_UNSUPPORTED;
+    }
     const auto decoded = decode_utf8(piece, partial_utf8_);
     if (decoded.second.n_remain < 0) {
         stacks_.clear();
@@ -1717,7 +1724,10 @@ int GbnfGrammar::accept_str(const std::string& piece) {
             for (const auto& s : stacks_) accept_chr(prog_->rules, s, *it, next, next_set);
             stacks_ = std::move(next);
             if (stacks_.empty()) {
-                RAD_ERR("gbnf: the string \"%s\" is not admitted by the grammar", piece.c_str());
+                if (quiet)
+                    RAD_DEBUG("gbnf: the string \"%s\" is not admitted by the grammar", piece.c_str());
+                else
+                    RAD_ERR("gbnf: the string \"%s\" is not admitted by the grammar", piece.c_str());
                 return RAD_E_STATE;
             }
         }
@@ -1729,6 +1739,28 @@ int GbnfGrammar::accept_str(const std::string& piece) {
         RAD_ERR("gbnf: out of memory accepting the string \"%s\"", piece.c_str());
         stacks_.clear();
         return RAD_E_NOMEM;
+    }
+    if (decoded.second.n_remain > 0) {
+        std::vector<GbnfStack> kept;
+        kept.reserve(stacks_.size());
+        for (auto& s : stacks_) {
+            if (s.empty()) continue;
+            const GbnfElement* top = s.back();
+            if ((top->type == GRE_CHAR || top->type == GRE_CHAR_NOT || top->type == GRE_CHAR_ANY) &&
+                gbnf::match_partial_char(top, decoded.second)) {
+                kept.push_back(std::move(s));
+            }
+        }
+        stacks_ = std::move(kept);
+        if (stacks_.empty()) {
+            if (quiet)
+                RAD_DEBUG("gbnf: the string \"%s\" ends in an inadmissible partial UTF-8 sequence",
+                          piece.c_str());
+            else
+                RAD_ERR("gbnf: the string \"%s\" ends in an inadmissible partial UTF-8 sequence",
+                        piece.c_str());
+            return RAD_E_STATE;
+        }
     }
     partial_utf8_ = decoded.second;
     return RAD_OK;
@@ -1752,6 +1784,21 @@ int GbnfGrammar::rollback() {
     at_                       = s.at;
     saved_.pop_back();
     return RAD_OK;
+}
+
+std::unique_ptr<GbnfGrammar> GbnfGrammar::clone() const {
+    auto copy = std::unique_ptr<GbnfGrammar>(new GbnfGrammar());
+    copy->vocab_            = vocab_;
+    copy->prog_             = prog_;
+    copy->stacks_           = stacks_;
+    copy->partial_utf8_     = partial_utf8_;
+    copy->at_               = at_;
+    copy->awaiting_trigger_ = awaiting_trigger_;
+    copy->trigger_tokens_   = trigger_tokens_;
+    copy->scanner_          = scanner_;
+    copy->scan_             = scan_;
+    copy->recent_           = recent_;
+    return copy;
 }
 
 /* The mask for the current state, with no memo. */

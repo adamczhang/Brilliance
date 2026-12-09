@@ -11,6 +11,10 @@
  *   models:     one entry per model, keyed by its id; an entry with `pool:` and no `model:` file
  *               is a virtual id that routes requests among the listed models
  *   groups:     together / exclusive co-residency rules
+ *   plugin-options:  settings the plugins declare, by plugin and key, server-wide; a model's own
+ *               `plugin-options:` overlays them option by option (plugin/options.h). Not flags: a
+ *               model's Config::plugin_options holds the merged text, checked against the plugins
+ *               later (check_plugin_options)
  *
  * Top-level keys that start with `x-` are ignored, so a file can keep anchors there and merge them
  * into models with `<<: *name`.
@@ -65,10 +69,15 @@ struct ParkSpec {
 };
 
 struct ModelEntry {
+    /* Whether the model loads before the listener opens and is required for /health.
+     * Auto (the default) preloads pinned models and the lone model of a one-model file. */
+    enum class Preload { Auto, Yes, No };
+
     std::string              name;       /* the model id requests name; never contains ':' */
     std::vector<std::string> aliases;
     int                      priority = 0;
     bool                     pin      = false;
+    Preload                  preload  = Preload::Auto;
     /* The cards this model may be placed on, in the file's order; empty means any of the
      * fleet's. Not part of `args`: it decides where the engine runs, not how it is configured. */
     std::vector<int>         cards;
@@ -79,6 +88,11 @@ struct ModelEntry {
     int64_t                  ttl_ms   = 0;     /* idle time before parking; 0 = never */
     FlexSpec                 flex;
     ParkSpec                 park;
+
+    bool preloads(size_t n_models) const {
+        return pin || preload == Preload::Yes ||
+               (preload == Preload::Auto && n_models == 1);
+    }
 
     /* The flag list `cfg` was parsed from, without the program name, in a fixed order: server
      * keys, then the model's own and inherited keys sorted by name. Two entries with equal args
@@ -96,13 +110,16 @@ struct Group {
 
 /* A virtual model id (docs/MULTIMODEL.md 8.5): a `models:` entry with `pool:` and no `model:`
  * file. It configures no engine -- requests that name it route to whichever pooled model is
- * resident, in pool order, and ask the first one failure is not holding to load when none is. The
+ * resident, in pool order (the least busy with `balance: true`), and ask the first one failure is not holding to load when none is. The
  * Front routes it (server/front.h add with members); the scheduler never loads, parks or evicts
  * it. */
 struct VirtualEntry {
     std::string              name;
     std::vector<std::string> aliases;
     std::vector<std::string> members;  /* the pool, in preference order: the front is preferred */
+    /* balance: true -- resident members share requests, the least busy answering (the front on a
+     * tie); false keeps the preference order for resident members too. */
+    bool                     balance = false;
 };
 
 struct FleetConfig {
@@ -210,5 +227,8 @@ bool warm_key(const std::string& flag);
  * profile keeps its fourth card lighter in either (2026-12-06: an ERNIE-5.5 --kld-record run had
  * no reserve on bus 32 and peaked there at 30.60 GiB, against 29.69 serving). */
 std::map<int, int64_t> card_headroom_for(const FleetConfig& fc, const ModelEntry& m);
+/* The same over a level map the caller already holds: the fleet's startup-immutable copy, which
+ * a reload's `fc_ = std::move(nf)` cannot race (upstream #946). */
+std::map<int, int64_t> card_headroom_for(const std::map<int, int64_t>& level, const ModelEntry& m);
 
 }  // namespace rad::fleet

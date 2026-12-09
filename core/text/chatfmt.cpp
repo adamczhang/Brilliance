@@ -269,7 +269,9 @@ int chat_format_check(const ChatFormat& f, std::string* why) {
     if (!object) {
         if (f.call_end.empty()) return no("call_end is empty: a call must close with its own tag");
         if (f.arg_prefix.empty()) return no("arg_prefix is empty");
-        if (f.arg_value_suffix.empty()) return no("arg_value_suffix is empty");
+        if (trim_ws(f.arg_value_suffix).empty())
+            return no(f.arg_value_suffix.empty() ? "arg_value_suffix is empty"
+                                                 : "arg_value_suffix is only whitespace");
         if (f.arg_name_suffix.empty() && f.arg_value_prefix.empty())
             return no("nothing ends an argument name: arg_name_suffix and arg_value_prefix are "
                       "empty");
@@ -848,10 +850,14 @@ G optspace(const std::string& tag) {
     return seq(std::move(parts));
 }
 
-/* The reasoning block as the vendored generator builds it. */
+/* The reasoning block as the vendored generator builds it. When `trailing_space` is true,
+ * optional whitespace is permitted immediately after `reasoning_close` (only when a reasoning
+ * block was actually emitted, never when the optional block is skipped; upstream #865). */
 G reasoning_expr(const ChatFormat& f, const std::vector<std::string>& breaks,
-                  bool closed_stops_at_breaks = false) {
+                  bool closed_stops_at_breaks = false, bool trailing_space = false) {
     const std::string end = trim_ws(f.reasoning_close);
+    G close_tag = trailing_space ? seq({ optspace(f.reasoning_close), space() })
+                                 : optspace(f.reasoning_close);
     if (!breaks.empty()) {
         std::vector<std::string> stops{ end };
         stops.insert(stops.end(), breaks.begin(), breaks.end());
@@ -866,7 +872,7 @@ G reasoning_expr(const ChatFormat& f, const std::vector<std::string>& breaks,
          * vendored grammar's text (the_generated_grammar_is_the_vendored_grammar). */
         G closed = seq({ wrap(leaf(until_pattern(closed_stops_at_breaks ? stops
                                                                          : std::vector<std::string>{ end }))),
-                         optspace(f.reasoning_close) });
+                         close_tag });
         if (!f.reasoning_open.empty())
             return opt(alt({ seq({ optspace(f.reasoning_open), unclosed }),
                              seq({ optspace(f.reasoning_open), closed }) }));
@@ -874,8 +880,8 @@ G reasoning_expr(const ChatFormat& f, const std::vector<std::string>& breaks,
     }
     if (!f.reasoning_open.empty())
         return opt(seq({ optspace(f.reasoning_open), wrap(leaf(until_pattern({ end }))),
-                         optspace(f.reasoning_close) }));
-    return opt(seq({ wrap(leaf(until_pattern({ end }))), optspace(f.reasoning_close) }));
+                         close_tag }));
+    return opt(seq({ wrap(leaf(until_pattern({ end }))), close_tag }));
 }
 
 }  /* namespace */
@@ -892,6 +898,11 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
     const ojson& tools = req.tools ? *req.tools : none;
     const bool has_tools = f.has_tools() && tools.is_array() && !tools.empty();
     const bool has_rf = req.json_schema && req.json_schema->is_object() && !req.json_schema->empty();
+    const bool has_raw = req.raw_grammar && !req.raw_grammar->empty();
+    if (has_raw && (has_rf || has_tools)) {
+        if (why) *why = "a custom grammar cannot be combined with tools or a JSON schema";
+        return RAD_E_INVAL;
+    }
     if (req.require_call && (has_rf || !has_tools)) {
         if (why)
             *why = has_rf ? "a required tool call and a response format cannot both be the "
@@ -900,8 +911,35 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
         return RAD_E_INVAL;
     }
     if (f.harmony()) {
+        /* Brilliance: the harmony grammar below has no place for a caller's GBNF (upstream #865's
+         * guided_* / structured_outputs); refuse it rather than serve the reply unconstrained. */
+        if (has_raw && !has_rf) {
+            if (why) *why = "guided_choice, guided_regex, guided_grammar and structured_outputs "
+                            "are not supported for this model's (harmony) reply format";
+            return RAD_E_INVAL;
+        }
         if (!has_rf && !req.require_call) return RAD_OK;
         try {
+            if (!has_rf) {
+                bool any_tool = false;
+                for (const auto& tool : tools) {
+                    if (!chat_function_tool(tool)) continue;
+                    const auto& fn = tool.at("function");
+                    const std::string name = fn.at("name");
+                    if (!req.only_tool.empty() && name != req.only_tool) continue;
+                    any_tool = true;
+                    break;
+                }
+                if (!any_tool) {
+                    out->text.clear();
+                    if (why)
+                        *why = req.only_tool.empty()
+                                   ? "a tool call is required, but there are no callable tools"
+                                   : "the requested tool '" + req.only_tool +
+                                         "' is not among the declared tools";
+                    return RAD_E_INVAL;
+                }
+            }
             out->text = build_grammar([&](const common_grammar_builder& b) {
                 for (const auto& tool : tools) {
                     if (!chat_function_tool(tool)) continue;
@@ -918,7 +956,8 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 G analysis = seq({ lit("<|channel|>analysis<|message|>"), until_end, lit("<|end|>"),
                                    lit("<|start|>assistant") });
                 G prefix = rep(analysis, 0, -1);
-                G constraint = opt(seq({ lit(" "), opt(lit("<|constrain|>")), lit("json") }));
+                G constraint = opt(alt({ seq({ opt(lit(" ")), lit("<|constrain|>json") }),
+                                         lit(" json") }));
                 if (has_rf) {
                     b.add_rule("response-format",
                                b.add_schema("response-format-schema", *req.json_schema));
@@ -942,21 +981,164 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                     G call = seq({ alt({ hdr_role, hdr_chan }), leaf(sch) });
                     choices.push_back(rule_ref(b.add_rule("tool-" + name, render(call))));
                 }
-                if (choices.empty()) return;
+                if (choices.empty()) throw std::runtime_error("no callable tools match the request");
                 b.add_rule("root", render(seq({ prefix, alt(std::move(choices)) })));
             });
         } catch (const std::exception& e) {
+            out->text.clear();
             if (why) *why = std::string("the request's schema cannot be constrained: ") + e.what();
             return RAD_E_INVAL;
         }
         out->lazy = false;
         return RAD_OK;
     }
-    if (!has_rf && !(has_tools && !f.triggers.empty())) return RAD_OK;
+    if (!has_rf && !has_raw && !(has_tools && !f.triggers.empty())) return RAD_OK;
+
+    /* Prefix every GBNF rule identifier in a caller-supplied grammar so it can be embedded under
+     * this format's reply wrapper (generation prompt + reasoning block + message envelope)
+     * without colliding with any generated rule name (`root`, `space`, `reasoning`, etc.).
+     * Matches GbnfParser's comment (`#` terminated by `\r` or `\n`, including inside `{...}`) and
+     * enforces a hard output byte cap so large raw grammars cannot amplify memory before compile. */
+    static constexpr size_t kMaxRawGrammarBytes = 4u * 1024u * 1024u;
+    if (has_raw && req.raw_grammar->size() > kMaxRawGrammarBytes) {
+        if (why) *why = "grammar exceeds maximum size of 4 MiB";
+        return RAD_E_INVAL;
+    }
+    auto prefix_gbnf_rules = [](const std::string& src, const char* prefix, std::string* dst_out) -> bool {
+        auto is_word = [](char c) {
+            return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+                   ('0' <= c && c <= '9') || c == '-';
+        };
+        std::string dst;
+        dst.reserve(std::min<size_t>(src.size() + 64, kMaxRawGrammarBytes));
+        const size_t n = src.size();
+        size_t i = 0;
+        while (i < n) {
+            if (dst.size() > kMaxRawGrammarBytes) return false;
+            const char c = src[i];
+            if (c == '#') {
+                while (i < n && src[i] != '\n' && src[i] != '\r') {
+                    dst.push_back(src[i++]);
+                    if (dst.size() > kMaxRawGrammarBytes) return false;
+                }
+            } else if (c == '"') {
+                dst.push_back(src[i++]);
+                while (i < n) {
+                    const char sc = src[i++];
+                    dst.push_back(sc);
+                    if (sc == '\\' && i < n) dst.push_back(src[i++]);
+                    else if (sc == '"') break;
+                    if (dst.size() > kMaxRawGrammarBytes) return false;
+                }
+            } else if (c == '[') {
+                dst.push_back(src[i++]);
+                while (i < n) {
+                    const char cc = src[i++];
+                    dst.push_back(cc);
+                    if (cc == '\\' && i < n) dst.push_back(src[i++]);
+                    else if (cc == ']') break;
+                    if (dst.size() > kMaxRawGrammarBytes) return false;
+                }
+            } else if (c == '<') {
+                dst.push_back(src[i++]);
+                while (i < n) {
+                    const char tc = src[i++];
+                    dst.push_back(tc);
+                    if (tc == '>') break;
+                    if (dst.size() > kMaxRawGrammarBytes) return false;
+                }
+            } else if (c == '{') {
+                dst.push_back(src[i++]);
+                while (i < n) {
+                    const char qc = src[i++];
+                    dst.push_back(qc);
+                    if (qc == '#') {
+                        while (i < n && src[i] != '\n' && src[i] != '\r') {
+                            dst.push_back(src[i++]);
+                            if (dst.size() > kMaxRawGrammarBytes) return false;
+                        }
+                    } else if (qc == '}') {
+                        break;
+                    }
+                    if (dst.size() > kMaxRawGrammarBytes) return false;
+                }
+            } else if (is_word(c)) {
+                dst += prefix;
+                while (i < n && is_word(src[i])) {
+                    dst.push_back(src[i++]);
+                    if (dst.size() > kMaxRawGrammarBytes) return false;
+                }
+            } else {
+                dst.push_back(src[i++]);
+            }
+        }
+        if (dst.size() > kMaxRawGrammarBytes) return false;
+        *dst_out = std::move(dst);
+        return true;
+    };
 
     const std::string opener = f.call_open.empty() ? f.name_prefix : f.call_open;
+    const std::string& tool_start = !f.section_open.empty() ? f.section_open : opener;
     std::vector<std::string> breaks;
     if (has_tools && req.extract_reasoning && f.has_reasoning()) breaks = f.reasoning_breaks;
+    const std::string close_core = trim_ws(f.reasoning_close);
+    auto has_boundary_overlap = [](std::string_view a, std::string_view b) -> bool {
+        const size_t max_k = std::min(a.size(), b.size());
+        for (size_t k = 1; k <= max_k; ++k) {
+            if (a.compare(a.size() - k, k, b.data(), k) == 0) return true;
+        }
+        return false;
+    };
+    auto breaks_deferrable = [&]() -> bool {
+        if (breaks.empty()) return true;
+        /* Brilliance: never with reasoning breaks. Under a required call the eager grammar ends
+         * a closed block at a break too (reasoning_expr's closed_stops_at_breaks, the 2026-11-20
+         * Qwen3.6 fix), so once the call opener appears inside <think> only the call may follow.
+         * DeferredThinkGrammar mirrors upstream's eager form, where the reasoning may also run on
+         * past the opener to </think>: deferring here would admit replies the eager grammar
+         * refuses. The eager grammar is kept for these formats (Qwen XML, Hermes, DeepSeek,
+         * Gemma 4 under a required or named tool). */
+        if (!breaks.empty()) return false;
+        /* Only defer non-empty `reasoning_breaks` for required tool calls when the break set is
+         * solely `tool_start` (the exact start of `tool-call`), begins with a non-whitespace byte,
+         * and does not overlap `close_core` (so `DeferredThinkGrammar` mirrors eager
+         * `reasoning_expr` with exact parity and never leaves a non-`tool_start` break unmasked). */
+        if (!req.require_call || has_rf) return false;
+        if (tool_start.empty() || breaks.size() != 1 || breaks[0] != tool_start) return false;
+        const std::string& b = breaks[0];
+        if (b.empty() || is_ws((unsigned char)b[0])) return false;
+        if (!close_core.empty() &&
+            (confusable(close_core, b) || has_boundary_overlap(b, close_core) ||
+             has_boundary_overlap(close_core, b))) {
+            return false;
+        }
+        return true;
+    };
+    auto gp_tail_clean = [&]() -> bool {
+        if (req.generation_prompt.empty()) return false;
+        const size_t at = req.generation_prompt.find(f.reasoning_open);
+        /* When `generation_prompt` is present, eager `whole_reply()` only enters `<think>` if
+         * `f.reasoning_open` appears in `generation_prompt`. */
+        if (at == std::string::npos) return false;
+        const std::string_view tail =
+            std::string_view(req.generation_prompt).substr(at + f.reasoning_open.size());
+        if (!close_core.empty() &&
+            (tail.find(close_core) != std::string_view::npos ||
+             has_boundary_overlap(tail, close_core))) {
+            return false;
+        }
+        for (const std::string& b : breaks) {
+            if (!b.empty() &&
+                (tail.find(b) != std::string_view::npos || has_boundary_overlap(tail, b))) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const bool defer = req.defer_think && f.has_reasoning() && req.extract_reasoning &&
+                       !trim_ws(f.reasoning_open).empty() && !close_core.empty() &&
+                       (has_rf || req.require_call) &&
+                       breaks_deferrable() && gp_tail_clean();
 
     try {
         out->text = build_grammar([&](const common_grammar_builder& b) {
@@ -972,8 +1154,22 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
             }
 
             /* A grammar that is the whole reply starts where the generation prompt does, so the
-             * prompt's assistant prefix and the reasoning block come first. */
+             * prompt's assistant prefix and the reasoning block come first. In `<think>`-deferred
+             * mode (`defer == true`), `DeferredThinkGrammar` leaves the reasoning block completely
+             * unconstrained until the closing marker completes, so the inner grammar begins
+             * immediately after the core closing tag (preserving its optional trailing whitespace
+             * and `space` for exact post-`</think>` language parity). */
             auto whole_reply = [&](bool closed_stops_at_breaks = false) {
+                if (defer) {
+                    std::vector<G> root;
+                    size_t end_core = f.reasoning_close.size();
+                    while (end_core > 0 && is_ws((unsigned char)f.reasoning_close[end_core - 1]))
+                        --end_core;
+                    for (size_t i = end_core; i < f.reasoning_close.size(); ++i)
+                        root.push_back(opt(lit(std::string(1, f.reasoning_close[i]))));
+                    root.push_back(space());
+                    return root;
+                }
                 std::string gp = req.generation_prompt;
                 if (f.has_reasoning() && !f.reasoning_open.empty()) {
                     const size_t at = gp.find(f.reasoning_open);
@@ -1001,10 +1197,51 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 b.add_rule("root", render(seq(std::move(root))));
                 return;
             }
+            if (has_raw) {
+                /* Wrap a caller-supplied GBNF (guided_choice / guided_regex / guided_grammar /
+                 * structured_outputs) behind the format's generation prompt, optional reasoning
+                 * block, and message/content frame without injecting arbitrary leading whitespace
+                 * around the caller's exact root rule.
+                 *
+                 * When the generation prompt already closes a reasoning block (e.g. Qwen3 with
+                 * enable_thinking=false: `<|im_start|>assistant\n<think>\n\n</think>\n\n`) or when
+                 * reasoning extraction is disabled, keep the full generation_prompt verbatim so
+                 * prefix replay succeeds and constrain the reply directly from the end of the prompt. */
+                std::string gp = req.generation_prompt;
+                const std::string rclose = trim_ws(f.reasoning_close);
+                const bool gp_closed_reasoning =
+                    f.has_reasoning() && !rclose.empty() && gp.find(rclose) != std::string::npos;
+                const bool wrap_reasoning =
+                    f.has_reasoning() && req.extract_reasoning && !gp_closed_reasoning;
+                if (wrap_reasoning && !f.reasoning_open.empty()) {
+                    const size_t at = gp.find(f.reasoning_open);
+                    if (at != std::string::npos) gp = gp.substr(0, at);
+                }
+                std::vector<G> root{ gp.empty() ? eps() : lit(gp) };
+                const std::string ans_open = f.message_open + f.content_open;
+                if (wrap_reasoning) {
+                    ChatFormat rf = f;
+                    if (!f.message_open.empty() && !f.reasoning_open.empty())
+                        rf.reasoning_open = f.message_open + f.reasoning_open;
+                    root.push_back(reasoning_expr(rf, breaks, /*closed_stops_at_breaks=*/false,
+                                                 /*trailing_space=*/ans_open.empty()));
+                }
+                if (!ans_open.empty()) root.push_back(opt(seq({ space(), lit(ans_open) })));
+                root.push_back(rule_ref("user-grammar-root"));
+                if (!f.content_close.empty()) root.push_back(opt(lit(f.content_close)));
+                b.add_rule("root", render(seq(std::move(root))));
+                return;
+            }
 
             /* The lazy call grammar: only what follows a trigger. */
             const std::string name_end = f.arg_name_suffix.empty() ? f.arg_value_prefix
                                                                    : f.arg_name_suffix;
+            /* A text value: to its suffix, or, where values sit on lines of their own (Qwen's
+             * format) and the request takes several calls, over any suffix too (value-text,
+             * below). With one call allowed, a value that could run on over its suffix could
+             * also take in a second call as text, which that grammar exists to refuse. */
+            const bool widen = f.value_newlines && req.parallel_tool_calls;
+            const std::string value_text = widen ? "value-text" : "until-suffix";
             std::vector<G> choices;
             bool typed = false;
             for (const auto& tool : tools) {
@@ -1050,12 +1287,12 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                      * value; the string tag otherwise. */
                     const std::string* vprefix = &f.arg_value_prefix;
                     if (f.other_value != ChatValue::Json || info.resolves_to_string(pschema)) {
-                        value = wrap(rule_ref("until-suffix"));
+                        value = wrap(rule_ref(value_text));
                     } else {
                         typed = true;
                         const std::string sch = b.add_schema(
                             "tool-" + name + "-arg-" + pname + "-schema", pschema);
-                        value = alt({ seq({ wrap(leaf(sch)), space() }), wrap(rule_ref("until-suffix")) });
+                        value = alt({ seq({ wrap(leaf(sch)), space() }), wrap(rule_ref(value_text)) });
                         if (f.typed_tags()) vprefix = &f.arg_json_value_prefix;
                     }
                     G arm = wrap(seq({ wrap(seq({ lit(f.arg_prefix), wrap(lit(pname)),
@@ -1080,7 +1317,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                     G arm = wrap(seq({ wrap(seq({ lit(f.arg_prefix),
                                                   wrap(leaf(until_pattern({ name_end }))),
                                                   lit(f.arg_name_suffix) })),
-                                       tag, wrap(rule_ref("until-suffix")),
+                                       tag, wrap(rule_ref(value_text)),
                                        wrap(lit(f.arg_value_suffix)) }));
                     const std::string rule =
                         b.add_rule("tool-" + name + "-arg-undeclared", render(arm));
@@ -1100,8 +1337,42 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
             if (choices.empty() && !req.only_tool.empty())
                 throw std::invalid_argument("no tool named \"" + req.only_tool + "\" to call");
             if (typed) add_json_rules(b);
-            if (!choices.empty() && f.object_args()) add_object_rules(b, f);
-            else if (!choices.empty()) b.add_rule("until-suffix", until_pattern({ f.arg_value_suffix }));
+            if (!choices.empty() && f.object_args()) {
+                add_object_rules(b, f);
+            } else if (!choices.empty()) {
+                std::string value = until_pattern({ f.arg_value_suffix });
+                if (f.string_value == ChatValue::Cdata && f.value_newlines) {
+                    const bool separator = f.value_newlines &&
+                        f.arg_value_suffix.front() != '\n' &&
+                        f.arg_value_suffix.compare(0, 2, "\r\n") != 0;
+                    value = "(\"<![CDATA[\" " + until_pattern({ "]]>" }) +
+                            " \"]]>\"" + (separator ? " (\"\\r\\n\" | \"\\n\")?" : "") +
+                            ") | (" + value + ")";
+                }
+                b.add_rule("until-suffix", value);
+                /* A text value may hold its own suffix: a file written through a tool can quote
+                 * the format (a chat template, a parser's tests, XML with the same tag). The
+                 * grammar admits both readings of each suffix, so the model is never steered out
+                 * of such a value into calls it did not mean; the parser decides by what follows
+                 * (chatparse.cpp, St::ValClose). This is where the grammar differs from the
+                 * vendored one. */
+                /* Brilliance: a required call's whole-reply grammar that takes the reasoning first
+                 * (fec588d3) ends the reasoning at the call opener, so a call written inside the
+                 * thinking can only begin the call. Past a quoted suffix the value may not hold the
+                 * reasoning close: otherwise such a "value" could carry on thinking through
+                 * "</think>" into a second call, which the parser reads as two calls and content
+                 * (a_required_call_grammar_ends_the_reasoning_where_the_parser_does). A value may
+                 * still quote the suffix, the function's close and the call tags (#943). */
+                const std::string rclose = trim_ws(f.reasoning_close);
+                const bool no_close = req.require_call && f.has_reasoning() &&
+                                      req.extract_reasoning && !rclose.empty();
+                if (widen && no_close)
+                    b.add_rule("value-rest", until_pattern({ f.arg_value_suffix, rclose }));
+                if (widen)
+                    b.add_rule("value-text", "until-suffix (" +
+                                                 gbnf_format_literal(f.arg_value_suffix) +
+                                                 (no_close ? " value-rest)*" : " until-suffix)*"));
+            }
 
             G choice = alt(choices);
             G calls;
@@ -1137,7 +1408,20 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
         if (why) *why = e.what();
         return RAD_E_INVAL;
     }
-    out->lazy = !has_rf && !req.require_call;
+    if (has_raw) {
+        std::string prefixed;
+        if (!prefix_gbnf_rules(*req.raw_grammar, "user-grammar-", &prefixed)) {
+            if (why) *why = "grammar expands past maximum size of 4 MiB";
+            *out = ChatGrammar{};
+            return RAD_E_INVAL;
+        }
+        if (!out->text.empty() && out->text.back() != '\n') out->text.push_back('\n');
+        out->text += prefixed;
+        if (!out->text.empty() && out->text.back() != '\n') out->text.push_back('\n');
+    }
+    out->lazy        = !has_rf && !has_raw && !req.require_call;
+    out->defer_think = defer;
+    if (defer && !breaks.empty()) out->defer_think_breaks = breaks;
     if (out->lazy) out->trigger_words = f.triggers;
     return RAD_OK;
 }

@@ -1,0 +1,33 @@
+# Brilliance profile: NVIDIA Nemotron 3.5 Bolt 74B-A9B W4A8 on two Radeon AI PRO R9700s.
+# 40,960 tokens of context, four requests, bf16 KV and LiLiCorr at its trained depth of seven.
+# On two R9700s in PCIe x8 slots the KV pool backed all four full-length sessions (163,840 tokens).
+# The speed card measured 129.8 tok/s at one stream and 277.4 tok/s total at four, with 30.88 GiB
+# peak VRAM per card and 6.41 GiB pinned host memory. A separate screen backed
+# three full-length sessions at 65,536 tokens. Checked with fixed greedy repeats, a tool round
+# trip, pictures and video.
+# Thinking is off by default. A request can turn it on with "chat_template_kwargs":
+# {"enable_thinking": true}.
+#
+#   .\serve.ps1 nemotron-bolt-74b-2card
+#
+# On systems with additional GPUs, use -Bus to select the two cards in PCIe x8 slots.
+#
+# keptn/nemotron-3.5-bolt-74b-a9b-w4a8, nemotron-3.5-bolt-74b-a9b-w4a8.rad, 43.10 GiB.
+# SHA-256 55ff1ec4460ec9f5cf92e52d91a8c158dffee241d3b1a06f5a2f15ed0bbb7698. OpenMDW License Agreement 1.1.
+# brilliance-fetch: keptn/nemotron-3.5-bolt-74b-a9b-w4a8 de9d8690736c3e6b752a4a4d716dfbd7d64ad7d2 nemotron-3.5-bolt-74b-a9b-w4a8.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+models:
+  nemotron-3.5-bolt-74b-a9b-w4a8:
+    model: D:/models/hf/keptn/nemotron-3.5-bolt-74b-a9b-w4a8/nemotron-3.5-bolt-74b-a9b-w4a8.rad
+    tp: 2
+    max-model-len: 40960
+    max-num-seqs: 4
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 7
+    draft-window: fixed
+    max-num-batched-tokens: 8192
+    temp: 1.0
+    top-p: 0.95
+    chat-template-kwargs: {"enable_thinking": false}

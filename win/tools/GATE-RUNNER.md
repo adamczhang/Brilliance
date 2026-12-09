@@ -144,7 +144,9 @@ A gate may also carry **`smokes`**, its model-smoke list, beside `judge`. It is 
 - With `"readme"`, the list is derived from the source tree's README "Recommended models" table by
   `win/tools/recommended_quants.py` when the gate runs. The release plan's `S4.models` (the
   walkthrough's load of every recommended profile) uses this, so a changed recommendation is loaded
-  by the next release. A summary may hold a companion load of the same family (Mistral Medium's
+  by the next release. The public source uses the canonical README profile names. A private
+  checkout with the test machine's variants under `win/profiles/red/` expects the variant names
+  for the layouts that need extra headroom. A summary may hold a companion load of the same family (Mistral Medium's
   `-vision` profile) under a `companion <tag>: <profile> on bus(es) ...` line, which is not a layout line.
 - The gate fails when a listed profile has no summary, when a summary runs on another card count, or
   when a summary is for a profile outside the list. A summary is matched by its `layout <tag>:

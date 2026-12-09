@@ -63,6 +63,11 @@ public:
     explicit SimpleVocab(std::vector<std::string> pieces) : pieces_(std::move(pieces)) {}
 
     int32_t add(std::string piece, bool eog = false) {
+        /* Brilliance: what a grammar backend derived (gbnf_cache: the decoded vocabulary, its
+         * fingerprint, #858's compiled programs) describes the old table. A copy shares it, so a
+         * copy that grows must not keep serving the original's (upstream #941's tests copy a
+         * vocabulary and add pieces). */
+        gbnf_cache.reset();
         int32_t id = (int32_t)pieces_.size();
         pieces_.push_back(std::move(piece));
         if (eog) eog_.push_back(id);

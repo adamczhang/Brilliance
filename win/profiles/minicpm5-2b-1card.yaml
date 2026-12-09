@@ -1,9 +1,9 @@
 # Brilliance starter profile: MiniCPM5-2B IQ8R (8-bit weights and activations, its DSpark drafter
 # merged) on one Radeon AI PRO R9700. The small first run: a 3.04 GiB download instead of the
 # preview's 17.42 GiB. Text and tool calls; for picture and video input use qwen27-preview.
-# Loads in about 4 s and holds 8.6 GiB of the card (2.55 GiB of weights, a 5.88 GiB KV cache for
+# Loads in about 4 s and holds about 14.8 GiB of the card (2.55 GiB of weights, an 11.75 GiB KV cache for
 # every sequence at full length), plus the 510 MiB token embedding pinned in host memory.
-# 32K tokens of context, four requests at once, the default (bf16) KV cache. DSpark speculation at
+# 32K tokens of context, eight requests at once, the default (bf16) KV cache. DSpark speculation at
 # the drafter's own depth, as upstream's one-card fleet serves it. Thinking off by default, so a
 # first chat answers in `content` at once; a request turns it on with
 # "chat_template_kwargs": {"enable_thinking": true}. Sampling: the container's own (top_p 0.95).
@@ -38,7 +38,10 @@ models:
   minicpm5-2b:
     model: D:/models/hf/StillDeadcode/minicpm5-2b-iq8r/minicpm5-2b-iq8r.rad
     tp: 1
-    max-num-seqs: 4
+    # max-num-seqs 4 -> 8 (0.4.2; the 0.4.1 speed card's check, 2026-12-06, bus 6): eight requests at
+    # once raised the total 70% over four (1,669 against 982 tok/s), with no refusal, and the KV cache
+    # holds 8.0 full-length (32K-token) sessions; the card peaked at 14.84 GiB.
+    max-num-seqs: 8
     max-model-len: 32768
     chat-template-kwargs: {"enable_thinking": false}
     # num-speculative-tokens: 0

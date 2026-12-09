@@ -1,0 +1,16 @@
+nemotron-3.5-bolt-e4b-a4.rad holds the weights of these models by NVIDIA Corporation, converted to
+the radiance container format:
+
+- nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16 (revision 49843eed): the model and its vision tower
+- nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-DFlash (revision 0949a2eb): the DFlash drafter
+- nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16-DFlash-NVFP4 (revision 913d13c4): the drafter's config.json
+
+Terms as NVIDIA states them on the model card:
+
+"Governing Terms: Use of this model is governed by the OpenMDW License Agreement, version 1.1
+(https://github.com/OpenMDW/OpenMDW/blob/main/1.1/LICENSE.OpenMDW-1.1). This model has been
+post-trained on the Google Gemma 4 model, and use of the Google Gemma 4 model is governed by Apache
+License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)"
+
+LICENSE is the OpenMDW License Agreement, version 1.1. LICENSE.Apache-2.0 is the Apache License,
+Version 2.0, for the Gemma 4 base model (google/gemma-4-E4B-it).

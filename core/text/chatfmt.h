@@ -33,6 +33,11 @@
  * any other type is JSON, and text that does not parse as JSON is taken raw, since models often
  * write Python literals into a tag.
  *
+ * A value written on lines of its own (Qwen's) may hold its own suffix, as a file written through
+ * a tool does when it quotes the format: the suffix ends the value only where the next argument,
+ * the call's close or another call follows. The grammar admits both readings of each suffix
+ * when the request takes several calls; the vendored one ends every value at its first.
+ *
  * Object family (ChatArgs::Object): a call is its name and one object holding the arguments.
  *
  *   Gemma 4              <|tool_call>call:NAME{key:<|"|>text<|"|>,n:3}<tool_call|>
@@ -214,6 +219,7 @@ std::string chat_format_describe(const ChatFormat& f);
 struct ChatGrammarRequest {
     const Json* tools = nullptr;        /* the request's tools, or null */
     const Json* json_schema = nullptr;  /* a response format's schema, or null */
+    const std::string* raw_grammar = nullptr; /* caller GBNF wrapped behind reasoning/envelope */
     std::string generation_prompt;
     bool        parallel_tool_calls = true;
     bool        extract_reasoning = true;  /* reasoning_format != "none" */
@@ -221,12 +227,24 @@ struct ChatGrammarRequest {
      * then calls, nothing after), and `only_tool` when set restricts calls to that function. */
     bool        require_call = false;
     std::string only_tool;
+    /* <think>-deferred mode: when true (and the prompt already left the reply inside the
+     * reasoning block), emit ONLY the post-`</think>` suffix of the grammar (skipping
+     * `generation_prompt` and `reasoning_expr`) and set `ChatGrammar::defer_think = true`, so
+     * `DeferredThinkGrammar` skips GBNF `fill_mask()` walks during `<think>...</think>` while
+     * `Sampler::build_step()` suppresses EOG tokens in O(1). Default false preserves byte-exact
+     * parity with the whole-reply grammar. */
+    bool        defer_think = false;
 };
 
 struct ChatGrammar {
     std::string text;                     /* empty when the request is unconstrained */
     bool        lazy = false;
+    bool        defer_think = false;      /* true when `text` starts immediately after `</think>` */
     std::vector<std::string> trigger_words;
+    /* Reasoning-break openers (e.g. `<tool_call>\n`) active when `defer_think` is true on a
+     * required tool call, so `DeferredThinkGrammar` mirrors eager `reasoning_expr`'s unclosed
+     * break branch with zero GBNF mask walks during `<think>`. */
+    std::vector<std::string> defer_think_breaks;
 };
 
 /* A tool the grammar and the reply parser both read, {"type":"function","function":{...}}; both

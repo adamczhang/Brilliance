@@ -215,7 +215,95 @@ static inline void kv_put_head(const RadTensor* dst, const KVView& v, int64_t cb
     }
 }
 
+/* The int8 latent row (design note X-07, X-07a): one KV head's row of a latent cache, as the
+ * stores write it and libr4d/r4d_row_i8.h reads it back --
+ *
+ *     [L int8 codes][L/128 f32 scales][R rope columns as bf16]      L + 4 * (L / 128) + 2 * R
+ *
+ * The L latent columns are one block-scaled int8 group a 128. The block's rotation is built here
+ * as an explicit matrix and multiplied in double (row_rot below), so this form shares no
+ * summation order with the kernel's wave butterfly: where the two disagree it is the rotation's
+ * own f32 rounding (about a code step on a column that lands on a rounding boundary), not a
+ * second reading of the row. The codebook after that is the tree's, the same arithmetic the
+ * kernel runs (design note X-07 D4: unnormalised absmax / 127, the reciprocal, nearest even, the
+ * clamp to +-127), and the *stored* scale is that scale with the rotation's 1 / sqrt(128) folded
+ * in, so a reader's `scale * code` is the rotated column. A block whose absmax is zero or not
+ * finite stores codes 0 and scale 1. The R rope columns are not rotated and not quantised: they
+ * go in as the bf16 they arrive as, the writer's own rounding of the angle. */
+static inline int64_t row_i8_bytes(int64_t L, int64_t R) {
+    return L + 4 * (L / 128) + 2 * R;
+}
+
+/* The rotation is ref_common.h's row_rot: the explicit matrix with the row's normaliser as its
+ * entry, so dividing it back out below gives the unnormalised block the quantiser takes. */
+
+/* `col(c)` is the row's column c: the store's K columns first, then its V columns. */
+template <class C>
+static inline void row_i8_put(void* cache, int64_t off, int64_t L, int64_t R, const C& col) {
+    uint8_t* const d = (uint8_t*)cache + off;
+    float* const scales = (float*)(d + L);
+    const RowRot& rot = row_rot();
+    for (int64_t b = 0; b < L / 128; ++b) {
+        float x[128];
+        for (int64_t i = 0; i < 128; ++i) x[i] = col(b * 128 + i);
+        /* The block rotated and normalised (y), and the same block unnormalised (v), which is
+         * what the quantiser takes. */
+        float v[128];
+        float amax = 0.0f;
+        for (int64_t i = 0; i < 128; ++i) {
+            double y = 0.0;
+            for (int64_t j = 0; j < 128; ++j) y += rot.m[i * 128 + j] * (double)x[j];
+            v[i] = (float)(y / (double)kRowRotScale);
+            amax = std::fmax(amax, std::fabs(v[i]));
+        }
+        if (!(amax > 0.0f) || !std::isfinite(amax)) {
+            scales[b] = 1.0f;
+            std::memset(d + b * 128, 0, 128);
+            continue;
+        }
+        /* Two scales, one to quantise and one to store (design note X-07 §2): the codes are the
+         * rotated block over `amax / 127`, and the row keeps that scale with the rotation's
+         * 1 / sqrt(128) folded in. */
+        const float qs = amax * (1.0f / 127.0f);
+        const float inv = 1.0f / qs;
+        scales[b] = qs * kRowRotScale;
+        int8_t* const c = (int8_t*)(d + b * 128);
+        for (int64_t i = 0; i < 128; ++i) {
+            const float q = v[i] * inv;
+            c[i] = (int8_t)(int)std::nearbyint(std::fmin(std::fmax(q, -127.0f), 127.0f));
+        }
+    }
+    uint16_t* const rp = (uint16_t*)(d + L + 4 * (L / 128));
+    for (int64_t i = 0; i < R; ++i) rp[i] = f32_to_bf16(col(L + i));
+}
+
 }  /* namespace */
+
+/* The int8 latent row as ref_mla_attn_*_sink reads it (X-07b): the layout and the rotation the
+ * stores of this file write, so the two sides cannot drift apart. */
+int64_t ref_row_i8_bytes(int64_t L, int64_t R) { return row_i8_bytes(L, R); }
+
+float ref_row_i8_col(const void* row, int64_t c, int64_t L) {
+    const uint8_t* const d = (const uint8_t*)row;
+    return ((const float*)(d + L))[c >> 7] * (float)((const int8_t*)d)[c];
+}
+
+/* R^-1 of the block the store put there: the same matrix (row_rot, the normalised Hadamard, which
+ * is its own inverse), in double as there, so that a difference from the kernel is the kernel's
+ * f32 butterfly and never this. The 1/sqrt(128) is in the matrix, which makes stored = M * latent
+ * and latent = M * stored. */
+void ref_row_unrot(float* v, int64_t L) {
+    const RowRot& M = row_rot();
+    for (int64_t b = 0; b < L / 128; ++b) {
+        float u[128];
+        for (int i = 0; i < 128; ++i) {
+            double y = 0.0;
+            for (int j = 0; j < 128; ++j) y += M.m[i * 128 + j] * (double)v[b * 128 + j];
+            u[i] = (float)y;
+        }
+        for (int i = 0; i < 128; ++i) v[b * 128 + i] = u[i];
+    }
+}
 
 /* ------------------------------------------------------------------ attn_paged */
 /* attn_paged, and attn_paged_sink with `sinks` (one logit a query head, beside the keys in the
@@ -931,7 +1019,16 @@ int ref_kv_store(const RadArgs* a, RadStream) {
      * latent attention) stores k / k_scale, where the scales are the reader's descales (default
      * 1.0). A wider cache stores the value itself. */
     const bool i8 = kv->dtype == RAD_I8;
-    if (i8 && (kv->rank != 4 || kv->shape[3] != 2 * head_dim + 4 || kv->stride[3] != 1))
+    /* The int8 latent row (X-07): at `rope_dim` the cache's row is one KV head's row of
+     * row_i8_bytes(L, R) at L = 2 * head_dim - R, laid out by row_i8_put above. */
+    const int64_t rope_dim = p_int(a, "rope_dim", 0);
+    const int64_t lat = 2 * head_dim - rope_dim;
+    const bool row_i8 = i8 && rope_dim > 0;
+    if (row_i8 && (kv->rank != 4 || kv->stride[3] != 1 || kv_heads != 1 || (rope_dim & 1) ||
+                   lat <= 0 || lat % 128 || kv->shape[3] != row_i8_bytes(lat, rope_dim)))
+        return RAD_E_SHAPE;
+    if (i8 && !row_i8 &&
+        (kv->rank != 4 || kv->shape[3] != 2 * head_dim + 4 || kv->stride[3] != 1))
         return RAD_E_SHAPE;
     const bool  fp8 = kv->dtype == RAD_F8E4M3 || kv->dtype == RAD_F8E5M2;
     const float ks = fp8 ? 1.0f / p_f32(a, "k_scale", 1.0f) : 1.0f;
@@ -966,6 +1063,13 @@ int ref_kv_store(const RadArgs* a, RadStream) {
         const int64_t slot = ld_int(sm->dtype, sm->data, offlin(sm, t));
         if (slot < 0) continue;
         const int64_t blk = slot / block_size, off = slot % block_size;
+        if (row_i8) {
+            const int64_t kx = t * kst.rs, vx = t * vst.rs;   /* one KV head: the row is the head */
+            row_i8_put(kv->data, blk * kvv.sb + off * kvv.so, lat, rope_dim, [&](int64_t c) {
+                return c < head_dim ? ldt(k, kx + c * kst.ds) : ldt(v, vx + (c - head_dim) * vst.ds);
+            });
+            continue;
+        }
         for (int64_t h = 0; h < kv_heads; ++h) {
             const int64_t cb = blk * kvv.sb + h * kvv.sh + off * kvv.so;
             kv_put_head(kv, kvv, cb, k, t * kst.rs + h * kst.hs, kst.ds,
@@ -984,8 +1088,11 @@ int ref_rmsnorm_kv_store(const RadArgs* a, RadStream) {
     const int64_t n  = p_int(a, "n", 0);
     const int64_t hd = p_int(a, "head_dim", 0);
     const int64_t kvh = p_int(a, "n_head_kv", 1);
-    const int64_t M  = a->t[2].rank >= 1 ? a->t[2].shape[0] : 0;
-    if (n <= 0 || hd <= 0 || kvh <= 0 || n != 2 * hd * kvh || M <= 0) return RAD_E_SHAPE;
+    const RadTensor& y = a->t[2];
+    if (y.rank != 2 || y.shape[0] <= 0) return RAD_E_SHAPE;
+    const int64_t M  = y.shape[0];
+    if (n <= 0 || hd <= 0 || kvh <= 0 || n != 2 * hd * kvh || y.shape[1] != n) return RAD_E_SHAPE;
+    if (y.stride[1] != 1 || y.stride[0] < n) return RAD_E_STRIDE;
     if (!a->t[0].data || !a->t[1].data || !a->t[2].data || !a->t[3].data || !a->t[4].data)
         return RAD_E_INVAL;
 
@@ -1004,7 +1111,6 @@ int ref_rmsnorm_kv_store(const RadArgs* a, RadStream) {
     const int rc = ref_rmsnorm(&na, nullptr);
     if (rc < 0) return rc;
 
-    const RadTensor& y = a->t[2];
     RadTensor k = y, v = y;
     k.rank = v.rank = 2;
     k.shape[0] = v.shape[0] = M;
@@ -1063,8 +1169,17 @@ int ref_kv_store_streamed(const RadArgs* a, RadStream) {
     const float ks = fp8 ? 1.0f / p_f32(a, "k_scale", 1.0f) : 1.0f;
     const float vs = fp8 ? 1.0f / p_f32(a, "v_scale", 1.0f) : 1.0f;
     if (kv->rank != 4) return RAD_E_SHAPE;
-    const int64_t rowe = i8 ? 2 * head_dim + 4 : i4r ? rad_kvr_row_bytes(head_dim, rbits)
-                                                    : 2 * head_dim;   /* a token's row in a head */
+    /* The int8 group has two rows, as kv_store does: the generic 2 * head_dim + 4, and -- X-07 --
+     * the latent row of row_i8_bytes(L, R) at L = 2 * head_dim - R, one KV head a row. */
+    const int64_t rope_dim = p_int(a, "rope_dim", 0);
+    const int64_t lat = 2 * head_dim - rope_dim;
+    const bool row_i8 = i8 && rope_dim > 0;
+    if (row_i8 && (kv_heads != 1 || (rope_dim & 1) || lat <= 0 || lat % 128))
+        return RAD_E_SHAPE;
+    const int64_t rowe = row_i8 ? row_i8_bytes(lat, rope_dim)    /* a token's row in a head */
+                        : i8   ? 2 * head_dim + 4
+                        : i4r  ? rad_kvr_row_bytes(head_dim, rbits)
+                               : 2 * head_dim;
     if (kv->shape[1] != kv_heads || kv->shape[2] != block_size || kv->shape[3] != rowe ||
         kv->stride[3] != 1) return RAD_E_SHAPE;
     if (host->rank != 2) return RAD_E_SHAPE;
@@ -1113,6 +1228,16 @@ int ref_kv_store_streamed(const RadArgs* a, RadStream) {
         /* A non-resident block is written to the mirror alone; the resolve copies it in whole. */
         const int64_t cb = R[blk] >= 0 ? R[blk] * kvv.sb + off * kvv.so : -1;
         for (int64_t h = 0; h < kv_heads; ++h) {
+            if (row_i8) {
+                const int64_t kx1 = t * kst.rs, vx1 = t * vst.rs;   /* one KV head: the row */
+                auto col = [&](int64_t c) {
+                    return c < head_dim ? ldt(k, kx1 + c * kst.ds)
+                                        : ldt(v, vx1 + (c - head_dim) * vst.ds);
+                };
+                row_i8_put(hkv.data, hb, lat, rope_dim, col);
+                if (cb >= 0) row_i8_put(kv->data, cb, lat, rope_dim, col);
+                continue;
+            }
             const int64_t kx = t * kst.rs + h * kst.hs, vx = t * vst.rs + h * vst.hs;
             kv_put_head(&hkv, hv, hb + h * hv.sh, k, kx, kst.ds, v, vx, vst.ds, head_dim, rbits, i8,
                         ks, vs);

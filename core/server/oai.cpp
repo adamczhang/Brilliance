@@ -3,6 +3,7 @@
 #include "json_partial.h"
 #include "rad_internal.h"
 #include "mm/processor.h"
+#include "sample/grammar.h"
 #include "server/nemotron35.h"
 
 #include "util/json.h"
@@ -31,6 +32,42 @@ const char* const SSE_DONE = "data: [DONE]\n\n";
 int64_t unix_now() { return (int64_t)std::time(nullptr); }
 
 std::string json_dump(const json& j) { return j.dump(); }
+
+std::string format_ignored_fields_header(const std::vector<std::string>& fields) {
+    static constexpr size_t kMaxFieldLen    = 64;
+    static constexpr size_t kMaxHeaderLen   = 512;
+    static constexpr size_t kMaxHeaderCount = 64;
+    std::string out;
+    std::set<std::string> seen;
+    bool truncated = false;
+    for (const std::string& raw : fields) {
+        std::string clean;
+        clean.reserve(std::min(raw.size(), kMaxFieldLen));
+        for (unsigned char c : raw) {
+            if (clean.size() >= kMaxFieldLen) break;
+            const bool safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                              (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+                              c == '.' || c == '/' || c == ':';
+            clean.push_back(safe ? (char)c : '_');
+        }
+        if (clean.empty()) clean = "_";
+        if (seen.count(clean)) continue;
+        if (seen.size() >= kMaxHeaderCount) {
+            truncated = true;
+            break;
+        }
+        seen.insert(clean);
+        const size_t sep = out.empty() ? 0 : 2;
+        if (out.size() + sep + clean.size() > kMaxHeaderLen) {
+            truncated = true;
+            break;
+        }
+        if (sep) out += ", ";
+        out += clean;
+    }
+    if (truncated && out.size() + 5 <= kMaxHeaderLen) out += ", ...";
+    return out;
+}
 
 std::string random_id(const char* prefix) {
     static thread_local std::mt19937_64 rng{std::random_device{}()};
@@ -270,20 +307,24 @@ ApiError err_internal(const std::string& why) {
  * "off" value, so each is accepted at that value and refused by name at any other. A 200 thus
  * means every answer-changing field was honoured.
  *
- * Anything else is ignored, as llama.cpp and vLLM do: an unknown field is far more often a
- * client's own extension than a misunderstood request. Ignored names are logged at debug.
+ * Anything else is ignored by default for cross-client compatibility (logged at debug and
+ * surfaced via the `X-Radiance-Ignored-Fields` HTTP response header); when `--strict-api` is
+ * enabled, unrecognized keys are rejected with HTTP 400 naming the offending key.
  */
 namespace {
 
 const char* kAcceptedCommon[] = {
     "model", "stream", "stream_options", "usage", "n", "seed", "stop", "max_tokens",
     "max_completion_tokens", "max_output_tokens", "max_new_tokens", "n_predict",
+    "min_tokens", "stop_token_ids",
     "temperature", "top_p", "top_k", "min_p", "typical_p", "typ_p",
     "presence_penalty", "frequency_penalty", "repetition_penalty", "repeat_penalty",
     "repeat_last_n", "xtc_probability", "xtc_threshold",
     "dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n",
     "dry_sequence_breakers", "samplers",
-    "grammar", "json_schema", "priority", "logprobs", "ignore_eos",
+    "grammar", "json_schema", "response_format", "structured_outputs",
+    "guided_json", "guided_regex", "guided_choice", "guided_grammar",
+    "priority", "logprobs", "ignore_eos",
     "timings_per_token", "return_progress", "session_id", "n_probs",
     "control_vector",
     "ngram_ban_n", "ngram_window", "ngram_whitelist", "no_repeat_ngram_whitelist",
@@ -291,7 +332,7 @@ const char* kAcceptedCommon[] = {
 };
 
 const char* kAcceptedChat[] = {
-    "messages", "tools", "tool_choice", "response_format", "top_logprobs",
+    "messages", "tools", "tool_choice", "top_logprobs",
     "parallel_tool_calls", "add_generation_prompt", "max_completion_tokens",
     "chat_template_kwargs", "reasoning_effort", "reasoning", "thinking",
     "enable_thinking", "preserve_thinking",
@@ -391,8 +432,10 @@ const Guarded kGuarded[] = {
       "merging the reasoning into the content is `reasoning_format: \"none\"` here" },
 };
 
-int vet_keys(const json& body, Endpoint ep, ApiError* err, bool native = false) {
-    std::string ignored;
+int vet_keys(const json& body, Endpoint ep, const OaiLimits& lim,
+             std::vector<std::string>* ignored_out, ApiError* err, bool native = false) {
+    if (ignored_out) ignored_out->clear();
+    std::vector<std::string> unknown;
     for (auto it = body.begin(); it != body.end(); ++it) {
         const std::string& k = it.key();
         if (in_list(kInert, k)) continue;
@@ -420,9 +463,18 @@ int vet_keys(const json& body, Endpoint ep, ApiError* err, bool native = false) 
                 return RAD_E_UNSUPPORTED;
             }
         }
-        if (!guarded) ignored += (ignored.empty() ? "" : ", ") + k;
+        if (!guarded && unknown.size() < 65) unknown.push_back(k);
     }
-    if (!ignored.empty()) RAD_DEBUG("request fields ignored: %s", ignored.c_str());
+    if (!unknown.empty()) {
+        const std::string joined = format_ignored_fields_header(unknown);
+        if (lim.strict_api) {
+            *err = err_bad(unknown.front(),
+                           "unrecognized request field(s) rejected under --strict-api: " + joined);
+            return RAD_E_INVAL;
+        }
+        RAD_DEBUG("request fields ignored: %s", joined.c_str());
+        if (ignored_out) *ignored_out = std::move(unknown);
+    }
     return RAD_OK;
 }
 
@@ -836,6 +888,46 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
     /* ignore_eos: generate to max_tokens whatever the model emits. See Request::ignore_eos. */
     if (!get_bool(b, "ignore_eos", &r->ignore_eos, err)) return RAD_E_INVAL;
 
+    /* min_tokens: suppress EOG and stop_token_ids until at least this many tokens are generated. */
+    i64 = 0;
+    if (!get_int(b, "min_tokens", &i64, err)) return RAD_E_INVAL;
+    if (i64 < 0 || i64 > INT32_MAX) {
+        *err = err_bad("min_tokens", "must be in [0, " + std::to_string(INT32_MAX) + "]");
+        return RAD_E_INVAL;
+    }
+    if (r->max_tokens > 0 && i64 > (int64_t)r->max_tokens) {
+        *err = err_bad("min_tokens", "must not exceed max_tokens (" +
+                                         std::to_string(r->max_tokens) + ")");
+        return RAD_E_INVAL;
+    }
+    r->sp.min_tokens = (int32_t)i64;
+
+    /* stop_token_ids: additional per-request stop token IDs alongside model EOG tokens. */
+    if (const auto sit = b.find("stop_token_ids"); sit != b.end() && !sit->is_null()) {
+        if (!sit->is_array()) {
+            *err = err_bad("stop_token_ids", "expected an array of non-negative integer token ids");
+            return RAD_E_INVAL;
+        }
+        constexpr size_t kMaxStopTokenIds = 256;
+        if (sit->size() > kMaxStopTokenIds) {
+            *err = err_bad("stop_token_ids", "at most " + std::to_string(kMaxStopTokenIds) +
+                                                 " stop token ids are accepted");
+            return RAD_E_INVAL;
+        }
+        std::vector<int32_t> ids;
+        ids.reserve(sit->size());
+        for (const auto& v : *sit) {
+            int32_t id = 0;
+            if (!v.is_number_integer() || !token_id(v, &id)) {
+                *err = err_bad("stop_token_ids",
+                               "expected token ids in [0, " + std::to_string(INT32_MAX) + "]");
+                return RAD_E_INVAL;
+            }
+            if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+        }
+        r->sp.stop_token_ids = std::move(ids);
+    }
+
     /* The control vector (core/cvec.h), per request: absent or null takes the deployment's
      * default. With slots, a string names one slot or a 1..2-element array stacks up to two slots
      * in order (e.g. projective refusal ablation followed by additive style steering). */
@@ -1235,7 +1327,7 @@ ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, in
 }
 
 static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions* opt,
-                          ApiError* err) {
+                          std::string* effective_effort, ApiError* err) {
     auto kw = b.find("chat_template_kwargs");
     const bool has_kw = kw != b.end() && !kw->is_null();
     if (has_kw && !kw->is_object()) {
@@ -1353,6 +1445,12 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
         else opt->template_kwargs.emplace("reasoning_effort", json(effort).dump());
     }
     apply_no_think_effort(lim, opt);
+    effective_effort->clear();
+    if (auto it = opt->template_kwargs.find("reasoning_effort"); it != opt->template_kwargs.end()) {
+        bool over = false, deep = false;
+        const json v = parse_json_bounded(it->second, 0, &over, &deep);
+        if (!over && !deep && v.is_string()) *effective_effort = v.get<std::string>();
+    }
     return RAD_OK;
 }
 
@@ -1364,12 +1462,11 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
  * GBNF would be overwritten by its empty result. /v1/completions has no template, passes null,
  * and the schema is compiled here. */
 static int parse_output_format(const json& b, const OaiDeps& d, OaiRequest* r, ApiError* err,
-                               std::string* schema_json = nullptr) {
-    std::string gram;
-    if (!opt_str(b, "grammar", &gram, err)) return RAD_E_INVAL;
-
+                               std::string* schema_json = nullptr,
+                               std::string* source_param = nullptr) {
     /* A schema goes back as JSON for the template path, or is compiled into the grammar. */
     auto use_schema = [&](const json& schema, const char* param) -> int {
+        if (source_param) *source_param = param;
         if (schema_json) { *schema_json = schema.dump(); return RAD_OK; }
         if (!d.grammar) {
             *err = err_not_implemented(std::string(param) + " requires the JSON-schema to GBNF "
@@ -1386,36 +1483,212 @@ static int parse_output_format(const json& b, const OaiDeps& d, OaiRequest* r, A
         return RAD_OK;
     };
 
-    auto rf = b.find("response_format");
-    const bool has_rf = rf != b.end() && !rf->is_null();
-    if (!gram.empty() && has_rf) {
-        *err = err_bad("response_format", "cannot be combined with an explicit `grammar`");
+    auto use_json_schema_value = [&](const json& val, const char* param) -> int {
+        if (val.is_object()) return use_schema(val, param);
+        if (val.is_string()) {
+            bool over = false, deep = false;
+            const json parsed = json::parse_bounded(val.get_ref<const std::string&>(), 1 << 20, 512,
+                                                    &over, &deep);
+            if (over || deep || parsed.is_discarded() || !parsed.is_object()) {
+                *err = err_bad(param, "expected a JSON Schema object or JSON-encoded schema string");
+                return RAD_E_INVAL;
+            }
+            return use_schema(parsed, param);
+        }
+        *err = err_bad(param, "expected a JSON Schema object or JSON-encoded schema string");
         return RAD_E_INVAL;
-    }
-    /* llama.cpp's `json_schema`: the schema itself at the top level, the shorthand for a
-     * response_format of type json_schema. */
-    auto js = b.find("json_schema");
-    if (js != b.end() && !js->is_null()) {
-        if (!gram.empty() || has_rf) {
-            *err = err_bad("json_schema", "cannot be combined with `grammar` or `response_format`");
+    };
+
+    auto use_regex = [&](const json& val, const char* param) -> int {
+        if (!val.is_string()) { *err = err_bad(param, "expected a regex string"); return RAD_E_INVAL; }
+        const std::string& pat = val.get_ref<const std::string&>();
+        if (pat.empty()) { *err = err_bad(param, "regex pattern must not be empty"); return RAD_E_INVAL; }
+        std::string gbnf, why;
+        const int st = grammar_from_regex(pat, &gbnf, &why);
+        if (st < 0) {
+            *err = (st == RAD_E_UNSUPPORTED) ? err_unsupported(param, why) : err_bad(param, why);
+            return st;
+        }
+        if (source_param) *source_param = param;
+        r->sp.grammar = std::move(gbnf);
+        return RAD_OK;
+    };
+
+    auto use_choice = [&](const json& val, const char* param) -> int {
+        if (!val.is_array() || val.empty()) {
+            *err = err_bad(param, "expected a non-empty array of strings");
             return RAD_E_INVAL;
         }
+        constexpr size_t kMaxChoiceCount = 4096;
+        constexpr size_t kMaxChoiceTotal = 1u << 20;
+        if (val.size() > kMaxChoiceCount) {
+            *err = err_bad(param, "choice list exceeds maximum of 4096 entries");
+            return RAD_E_INVAL;
+        }
+        size_t total_bytes = 0;
+        for (const auto& item : val) {
+            if (!item.is_string()) {
+                *err = err_bad(param, "every choice entry must be a string");
+                return RAD_E_INVAL;
+            }
+            const size_t item_len = item.get_ref<const std::string&>().size();
+            if (item_len > kMaxChoiceTotal - total_bytes) {
+                *err = err_bad(param, "choice list exceeds maximum total size of 1 MiB");
+                return RAD_E_INVAL;
+            }
+            total_bytes += item_len;
+        }
+        std::vector<std::string> choices;
+        choices.reserve(val.size());
+        for (const auto& item : val) choices.push_back(item.get_ref<const std::string&>());
+        std::string gbnf, why;
+        const int st = grammar_from_choice(choices, &gbnf, &why);
+        if (st < 0) { *err = err_bad(param, why); return st; }
+        if (source_param) *source_param = param;
+        r->sp.grammar = std::move(gbnf);
+        return RAD_OK;
+    };
+
+    auto use_gbnf = [&](const json& val, const char* param) -> int {
+        constexpr size_t kMaxRawGrammarBytes = 4u * 1024u * 1024u;
+        if (!val.is_string()) { *err = err_bad(param, "expected a GBNF grammar string"); return RAD_E_INVAL; }
+        const std::string& g = val.get_ref<const std::string&>();
+        if (g.empty()) return RAD_OK;
+        if (g.size() > kMaxRawGrammarBytes) {
+            *err = err_bad(param, "grammar exceeds maximum size of 4 MiB");
+            return RAD_E_INVAL;
+        }
+        if (source_param) *source_param = param;
+        r->sp.grammar = g;
+        return RAD_OK;
+    };
+
+    /* Count active structured-output / grammar specifications so conflicting constraints are
+     * rejected explicitly rather than silently overriding each other. */
+    std::string active;
+    auto claim = [&](const char* name) -> int {
+        if (!active.empty()) {
+            *err = err_bad(name, "cannot be combined with `" + active + "`");
+            return RAD_E_INVAL;
+        }
+        active = name;
+        return RAD_OK;
+    };
+
+    std::string gram;
+    if (!opt_str(b, "grammar", &gram, err)) return RAD_E_INVAL;
+    if (!gram.empty()) RAD_TRY(claim("grammar"));
+
+    auto rf = b.find("response_format");
+    const bool has_rf = rf != b.end() && !rf->is_null();
+    bool rf_active = false;
+    std::string rf_type;
+    if (has_rf) {
+        if (!rf->is_object()) { *err = err_bad("response_format", "expected an object"); return RAD_E_INVAL; }
+        if (!opt_str(*rf, "type", &rf_type, err)) return RAD_E_INVAL;
+        rf_active = !rf_type.empty() && rf_type != "text";
+        if (rf_active) RAD_TRY(claim("response_format"));
+    }
+
+    auto js = b.find("json_schema");
+    const bool has_js = js != b.end() && !js->is_null();
+    if (has_js) RAD_TRY(claim("json_schema"));
+
+    auto gj = b.find("guided_json");
+    const bool has_gj = gj != b.end() && !gj->is_null();
+    if (has_gj) RAD_TRY(claim("guided_json"));
+
+    auto gr = b.find("guided_regex");
+    const bool has_gr = gr != b.end() && !gr->is_null();
+    if (has_gr) RAD_TRY(claim("guided_regex"));
+
+    auto gc = b.find("guided_choice");
+    const bool has_gc = gc != b.end() && !gc->is_null();
+    if (has_gc) RAD_TRY(claim("guided_choice"));
+
+    auto gg = b.find("guided_grammar");
+    const bool has_gg = gg != b.end() && !gg->is_null() &&
+                        !(gg->is_string() && gg->get_ref<const std::string&>().empty());
+    if (has_gg) RAD_TRY(claim("guided_grammar"));
+
+    auto so = b.find("structured_outputs");
+    const bool has_so = so != b.end() && !so->is_null();
+    if (has_so) {
+        if (!so->is_object()) {
+            *err = err_bad("structured_outputs", "expected an object");
+            return RAD_E_INVAL;
+        }
+        /* Reject unsupported subkeys inside structured_outputs when non-null. */
+        static const char* kSoSupported[] = { "json", "json_object", "regex", "choice", "grammar" };
+        bool so_any = false;
+        for (auto it = so->begin(); it != so->end(); ++it) {
+            if (it.value().is_null()) continue;
+            if (!in_list(kSoSupported, it.key())) {
+                *err = err_unsupported("structured_outputs." + it.key(),
+                                       "unsupported structured_outputs constraint");
+                return RAD_E_UNSUPPORTED;
+            }
+            if (it.key() == "json_object") {
+                if (!it.value().is_boolean()) {
+                    *err = err_bad("structured_outputs.json_object", "expected a boolean");
+                    return RAD_E_INVAL;
+                }
+                if (!it.value().get<bool>()) continue;
+            }
+            if (it.key() == "grammar" && it.value().is_string() &&
+                it.value().get_ref<const std::string&>().empty())
+                continue;
+            if (so_any) {
+                *err = err_bad("structured_outputs",
+                               "specify at most one constraint (json, json_object, regex, choice, or grammar)");
+                return RAD_E_INVAL;
+            }
+            so_any = true;
+        }
+        if (so_any) RAD_TRY(claim("structured_outputs"));
+    }
+
+    if (!gram.empty()) {
+        constexpr size_t kMaxRawGrammarBytes = 4u * 1024u * 1024u;
+        if (gram.size() > kMaxRawGrammarBytes) {
+            *err = err_bad("grammar", "grammar exceeds maximum size of 4 MiB");
+            return RAD_E_INVAL;
+        }
+        if (source_param) *source_param = "grammar";
+        r->sp.grammar = gram;
+        return RAD_OK;
+    }
+    if (has_js) {
         if (!js->is_object()) { *err = err_bad("json_schema", "expected a JSON Schema object"); return RAD_E_INVAL; }
         return use_schema(*js, "json_schema");
     }
-    if (!gram.empty()) { r->sp.grammar = gram; return RAD_OK; }
-    if (!has_rf) return RAD_OK;
-
-    if (!rf->is_object()) { *err = err_bad("response_format", "expected an object"); return RAD_E_INVAL; }
-    std::string type;
-    if (!opt_str(*rf, "type", &type, err)) return RAD_E_INVAL;
-    if (type.empty() || type == "text") return RAD_OK;
+    if (has_gj) return use_json_schema_value(*gj, "guided_json");
+    if (has_gr) return use_regex(*gr, "guided_regex");
+    if (has_gc) return use_choice(*gc, "guided_choice");
+    if (has_gg) return use_gbnf(*gg, "guided_grammar");
+    if (has_so && active == "structured_outputs") {
+        if (auto it = so->find("json"); it != so->end() && !it->is_null())
+            return use_json_schema_value(*it, "structured_outputs.json");
+        if (auto it = so->find("json_object"); it != so->end() && it->is_boolean() && it->get<bool>()) {
+            json schema = json::object();
+            schema["type"] = "object";
+            return use_schema(schema, "structured_outputs.json_object");
+        }
+        if (auto it = so->find("regex"); it != so->end() && !it->is_null())
+            return use_regex(*it, "structured_outputs.regex");
+        if (auto it = so->find("choice"); it != so->end() && !it->is_null())
+            return use_choice(*it, "structured_outputs.choice");
+        if (auto it = so->find("grammar"); it != so->end() && !it->is_null())
+            return use_gbnf(*it, "structured_outputs.grammar");
+        return RAD_OK;
+    }
+    if (!rf_active) return RAD_OK;
 
     json schema;
-    if (type == "json_object") {
+    if (rf_type == "json_object") {
         schema = json::object();
         schema["type"] = "object";
-    } else if (type == "json_schema") {
+    } else if (rf_type == "json_schema") {
         auto w = rf->find("json_schema");
         if (w == rf->end() || !w->is_object()) {
             *err = err_bad("response_format.json_schema", "expected an object");
@@ -1430,7 +1703,7 @@ static int parse_output_format(const json& b, const OaiDeps& d, OaiRequest* r, A
     } else {
         *err = err_bad("response_format.type",
                        "must be one of \"text\", \"json_object\", \"json_schema\", got \"" +
-                       type + "\"");
+                       rf_type + "\"");
         return RAD_E_INVAL;
     }
     return use_schema(schema, "response_format");
@@ -1890,7 +2163,14 @@ static int clamp_max_tokens(size_t n_prompt, const OaiLimits& lim, const char* f
         (out->max_tokens <= 0 || (int64_t)out->max_tokens > lim.max_tokens_cap))
         out->max_tokens = (int32_t)lim.max_tokens_cap;
 
-    if (lim.max_ctx <= 0) return RAD_OK;          /* no bound declared, nothing to clamp against */
+    if (lim.max_ctx <= 0) {
+        if (out->max_tokens > 0 && out->sp.min_tokens > out->max_tokens) {
+            *err = err_bad("min_tokens", "must not exceed effective max_tokens (" +
+                                             std::to_string(out->max_tokens) + ")");
+            return RAD_E_INVAL;
+        }
+        return RAD_OK;          /* no context bound declared, nothing further to clamp against */
+    }
 
     const int64_t room = lim.max_ctx - (int64_t)n_prompt;
     if (room <= 0) {
@@ -1921,6 +2201,11 @@ static int clamp_max_tokens(size_t n_prompt, const OaiLimits& lim, const char* f
                   (long long)room);
         out->max_tokens = (int32_t)room;
     }
+    if (out->max_tokens > 0 && out->sp.min_tokens > out->max_tokens) {
+        *err = err_bad("min_tokens", "must not exceed effective max_tokens (" +
+                                         std::to_string(out->max_tokens) + ")");
+        return RAD_E_INVAL;
+    }
     return RAD_OK;
 }
 
@@ -1937,7 +2222,8 @@ static int clamp_max_tokens(size_t n_prompt, const OaiLimits& lim, const char* f
  * A budget on an unknown span is a 400 naming why, not unbounded reasoning. The deployment's
  * default applies only where the span is known. */
 static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimits& lim,
-                                 const ChatRender& render, SamplingParams* sp, ApiError* err) {
+                                 const ChatRender& render, const std::string& effective_effort,
+                                 SamplingParams* sp, ApiError* err) {
     ReasoningSpan span;
     size_t n_close = 0, n_open = 0;
     if (!render.think_close.empty() && d.tok) {
@@ -1957,14 +2243,158 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
             span.close       = c[0];
             span.open        = (o.size() == 1 || open_first) ? o[0] : -1;
             span.starts_open = render.think_starts_open;
+            span.set_close_seq(c.data(), 1);
+            if (span.open >= 0) span.set_open_seq(&span.open, 1);
             /* A one-token message header the reply opens with, ahead of the opener. */
             if (span.open >= 0 && !render.think_frame.empty()) {
                 const std::vector<int32_t> f = d.tok->encode(render.think_frame, false, true);
                 if (f.size() == 1 && f[0] != span.open && f[0] != span.close) span.frame = f[0];
             }
+        } else if (!c.empty() && c.size() <= (size_t)kReasoningMaxSeq &&
+                   (render.think_starts_open ||
+                    (!o.empty() && o.size() <= (size_t)kReasoningMaxSeq))) {
+            /* Multi-token BPE / SPM `<think>` / `</think>` sequence: keep `span.close == -1`
+             * (`update_single = false`) so single-token `span.known()` contracts
+             * (`thinking_token_budget` and usage breakdown) stay unchanged, strip any BOS
+             * metaspace prefix via mid-text encoding, and collect boundary-glued whitespace
+             * variants (`>\n`, `>\n\n`, `\n</`) for `<think>`-deferred grammar tracking. */
+            const std::vector<int32_t> nl_ids = d.tok->encode("\n", false, true);
+            const std::vector<int32_t> a_ids  = d.tok->encode("a", false, true);
+            auto resolve_mt = [&](const std::string& raw, const std::vector<int32_t>& raw_ids,
+                                  std::vector<int32_t>* seq_out,
+                                  std::vector<int32_t>* f_alts, std::vector<int32_t>* l_alts) {
+                *seq_out = raw_ids;
+                if (!nl_ids.empty()) {
+                    const std::vector<int32_t> w = d.tok->encode("\n" + raw + "\n", false, true);
+                    if (w.size() > 2 * nl_ids.size()) {
+                        bool p = true, s = true;
+                        for (size_t i = 0; i < nl_ids.size(); ++i) {
+                            if (w[i] != nl_ids[i]) p = false;
+                            if (w[w.size() - nl_ids.size() + i] != nl_ids[i]) s = false;
+                        }
+                        if (p && s) {
+                            std::vector<int32_t> inner(w.begin() + (ptrdiff_t)nl_ids.size(),
+                                                       w.end() - (ptrdiff_t)nl_ids.size());
+                            if (!inner.empty() && inner.size() <= (size_t)kReasoningMaxSeq &&
+                                d.tok->decode(inner) == raw) {
+                                *seq_out = std::move(inner);
+                            }
+                        }
+                    }
+                }
+                if (*seq_out == raw_ids && !a_ids.empty()) {
+                    const std::vector<int32_t> aw = d.tok->encode("a" + raw, false, true);
+                    if (aw.size() > a_ids.size()) {
+                        bool p = true;
+                        for (size_t i = 0; i < a_ids.size(); ++i)
+                            if (aw[i] != a_ids[i]) { p = false; break; }
+                        if (p) {
+                            std::vector<int32_t> inner(aw.begin() + (ptrdiff_t)a_ids.size(), aw.end());
+                            if (!inner.empty() && inner.size() <= (size_t)kReasoningMaxSeq &&
+                                d.tok->decode(inner) == raw) {
+                                *seq_out = std::move(inner);
+                            }
+                        }
+                    }
+                }
+                const size_t L = seq_out->size();
+                auto probe = [&](const std::string& cand, bool has_pfx, bool has_sfx) {
+                    const std::vector<int32_t> vids = d.tok->encode(cand, false, true);
+                    if (vids.empty()) return;
+                    size_t lo = 0, hi = vids.size();
+                    if (!nl_ids.empty()) {
+                        while (hi - lo > L && hi - lo >= nl_ids.size()) {
+                            bool m = true;
+                            for (size_t i = 0; i < nl_ids.size(); ++i)
+                                if (vids[lo + i] != nl_ids[i]) { m = false; break; }
+                            if (!m) break;
+                            lo += nl_ids.size();
+                        }
+                        while (hi - lo > L && hi - lo >= nl_ids.size()) {
+                            bool m = true;
+                            for (size_t i = 0; i < nl_ids.size(); ++i)
+                                if (vids[hi - nl_ids.size() + i] != nl_ids[i]) { m = false; break; }
+                            if (!m) break;
+                            hi -= nl_ids.size();
+                        }
+                    }
+                    if (hi - lo != L) return;
+                    if (L == 1) {
+                        if (vids[lo] != (*seq_out)[0]) {
+                            if (has_sfx) l_alts->push_back(vids[lo]);
+                            else if (has_pfx) f_alts->push_back(vids[lo]);
+                        }
+                        return;
+                    }
+                    if (L == 2) {
+                        if (has_sfx && vids[lo] == (*seq_out)[0] && vids[lo + 1] != (*seq_out)[1])
+                            l_alts->push_back(vids[lo + 1]);
+                        if (has_pfx && vids[lo + 1] == (*seq_out)[1] && vids[lo] != (*seq_out)[0])
+                            f_alts->push_back(vids[lo]);
+                        return;
+                    }
+                    for (size_t i = 1; i + 1 < L; ++i)
+                        if (vids[lo + i] != (*seq_out)[i]) return;
+                    if (!has_pfx && vids[lo] != (*seq_out)[0]) return;
+                    if (!has_sfx && vids[lo + L - 1] != (*seq_out)[L - 1]) return;
+                    if (has_pfx && vids[lo] != (*seq_out)[0]) f_alts->push_back(vids[lo]);
+                    if (has_sfx && vids[lo + L - 1] != (*seq_out)[L - 1]) l_alts->push_back(vids[lo + L - 1]);
+                };
+                probe(raw + "\n",          false, true);
+                probe(raw + "\n\n",        false, true);
+                probe(raw + " ",           false, true);
+                probe("\n" + raw,          true,  false);
+                probe("\n\n" + raw,        true,  false);
+                probe(" " + raw,           true,  false);
+                probe("\n" + raw + "\n",   true,  true);
+                probe("\n" + raw + "\n\n", true,  true);
+            };
+
+            auto trim_tag = [](const std::string& s) {
+                size_t lo = 0, hi = s.size();
+                while (lo < hi && (s[lo] == ' ' || s[lo] == '\t' || s[lo] == '\r' || s[lo] == '\n')) ++lo;
+                while (hi > lo && (s[hi - 1] == ' ' || s[hi - 1] == '\t' || s[hi - 1] == '\r' || s[hi - 1] == '\n')) --hi;
+                return s.substr(lo, hi - lo);
+            };
+            const std::string close_core = trim_tag(render.think_close);
+            const std::vector<int32_t> c_core =
+                (close_core != render.think_close && !close_core.empty())
+                    ? d.tok->encode(close_core, false, true)
+                    : c;
+            span.starts_open = render.think_starts_open;
+            if (!close_core.empty() && !c_core.empty() && c_core.size() <= (size_t)kReasoningMaxSeq) {
+                std::vector<int32_t> cseq, cf, cl;
+                resolve_mt(close_core, c_core, &cseq, &cf, &cl);
+                span.set_close_seq(cseq.data(), (int)cseq.size(), /*update_single=*/false);
+                for (int32_t t : cf) span.add_close_first_alt(t);
+                for (int32_t t : cl) span.add_close_last_alt(t);
+            }
+
+            if (!o.empty() && o.size() <= (size_t)kReasoningMaxSeq && !render.think_open.empty()) {
+                const std::string open_core = trim_tag(render.think_open);
+                const std::vector<int32_t> o_core =
+                    (open_core != render.think_open && !open_core.empty())
+                        ? d.tok->encode(open_core, false, true)
+                        : o;
+                if (!open_core.empty() && !o_core.empty() && o_core.size() <= (size_t)kReasoningMaxSeq) {
+                    std::vector<int32_t> oseq, of, ol;
+                    resolve_mt(open_core, o_core, &oseq, &of, &ol);
+                    span.set_open_seq(oseq.data(), (int)oseq.size(), /*update_single=*/false);
+                    for (int32_t t : of) span.add_open_first_alt(t);
+                    for (int32_t t : ol) span.add_open_last_alt(t);
+                }
+            }
         }
     }
     sp->reasoning = span;
+
+    ThinkingTokenRange range;
+    bool has_range = false;
+    if (auto it = lim.reasoning_effort_budgets.find(effective_effort);
+        !effective_effort.empty() && it != lim.reasoning_effort_budgets.end()) {
+        range = it->second;
+        has_range = true;
+    }
 
     int64_t budget = -1;
     const char* named = nullptr;
@@ -2008,26 +2438,52 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
             named = g.name;
         }
     }
-    if (!named) {
-        if (span.known()) sp->thinking_budget = (int32_t)lim.default_thinking_budget;
-        return RAD_OK;
+    int64_t minimum = range.min_tokens;
+    const char* min_named = nullptr;
+    if (auto ro = b.find("reasoning"); ro != b.end() && ro->is_object()) {
+        auto it = ro->find("min_tokens");
+        if (it != ro->end() && !it->is_null()) {
+            if (!get_int(*ro, "min_tokens", &minimum, err)) return RAD_E_INVAL;
+            if (minimum < 0 || minimum > INT32_MAX) {
+                *err = err_bad("reasoning.min_tokens", "must be between 0 and 2147483647");
+                return RAD_E_INVAL;
+            }
+            min_named = "reasoning.min_tokens";
+        }
     }
-    if (budget < 0) return RAD_OK;
+    if (!named)
+        budget = has_range ? range.max_tokens : lim.default_thinking_budget;
+    if (budget > INT32_MAX) {
+        *err = err_bad(named ? named : "reasoning.max_tokens",
+                       "must be at most 2147483647");
+        return RAD_E_INVAL;
+    }
+    if (budget >= 0 && minimum > budget) {
+        *err = err_bad(min_named ? min_named : named ? named : "reasoning",
+                       "minimum thinking tokens cannot exceed the maximum");
+        return RAD_E_INVAL;
+    }
+    if (minimum == 0 && budget < 0) return RAD_OK;
+    std::string configured = "reasoning-effort-budgets." + effective_effort;
+    const char* field = min_named ? min_named : named ? named : configured.c_str();
+    /* Deployment defaults are conditional on a countable block, as the existing maximum is. */
+    if (!span.known() && !min_named && !named) return RAD_OK;
     if (!span.known()) {
         std::string why;
         if (render.think_close.empty())
-            why = "this model's chat template has no reasoning block to hold a budget on";
+            why = "this model's chat template has no reasoning block to hold bounds on";
         else if (n_close != 1)
             why = "this model's reasoning block ends in `" + render.think_close + "`, which is " +
-                  std::to_string(n_close) + " tokens, and a budget is held by forcing that end "
+                  std::to_string(n_close) + " tokens, and bounds are held by masking that end "
                   "as one token";
         else
             why = "this reply has to open its own reasoning block, and the opener `" +
                   render.think_open + "` is " + std::to_string(n_open) + " tokens and does not "
                   "start with a lone control token, so the block cannot be found by token";
-        *err = err_unsupported(named, why);
+        *err = err_unsupported(field, why);
         return RAD_E_UNSUPPORTED;
     }
+    sp->thinking_min_tokens = (int32_t)minimum;
     sp->thinking_budget = (int32_t)budget;
     return RAD_OK;
 }
@@ -2118,7 +2574,7 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
                        OaiRequest* out, ApiError* err) {
     json b;
     RAD_TRY(parse_request_object(body, lim, &b, err));
-    RAD_TRY(vet_keys(b, Endpoint::Chat, err));
+    RAD_TRY(vet_keys(b, Endpoint::Chat, lim, &out->ignored_fields, err));
     if (!read_return_tokens(b, false, out, err)) return RAD_E_INVAL;
 
     begin_request(out, Endpoint::Chat, "chatcmpl-", lim);
@@ -2127,7 +2583,8 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
 
     RAD_TRY(parse_sampling(b, lim, out, err));
     std::string schema_json;
-    RAD_TRY(parse_output_format(b, d, out, err, &schema_json));
+    std::string grammar_source;
+    RAD_TRY(parse_output_format(b, d, out, err, &schema_json, &grammar_source));
 
     RAD_TRY(parse_logprobs(b, lim, Endpoint::Chat, out, err));
 
@@ -2413,11 +2870,16 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     }
 
     /* The caller's constraint goes into the render, which merges it with the format's tool-call
-     * syntax into one grammar: a raw GBNF as `grammar`, a `response_format` as its schema. */
-    opt.grammar     = out->sp.grammar;
-    opt.json_schema = schema_json;
+     * syntax into one grammar: a raw GBNF as `grammar`, a `response_format` as its schema.
+     * Opt in to `<think>`-deferred reasoner grammar generation when enabled; the fallback below
+     * verifies that `think_close` tokenized into a valid open `ReasoningSpan` before keeping
+     * deferral. */
+    opt.grammar           = out->sp.grammar;
+    opt.json_schema       = schema_json;
+    opt.allow_defer_think = lim.defer_think_grammar;
 
-    RAD_TRY(parse_thinking(b, lim, &opt, err));
+    std::string effective_effort;
+    RAD_TRY(parse_thinking(b, lim, &opt, &effective_effort, err));
     /* The request's reasoning_format overrides the deployment's (--reasoning-format), applied by
      * parse_thinking's template defaults. */
     if (!rfmt.empty()) opt.reasoning_format = rfmt;
@@ -2440,7 +2902,10 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     /* A requested constraint that came back without a grammar is refused, not served
      * unconstrained. */
     if (render.grammar.empty() && !(opt.grammar.empty() && opt.json_schema.empty())) {
-        *err = err_unsupported(opt.json_schema.empty() ? "grammar" : "response_format",
+        const std::string param = !grammar_source.empty()
+                                      ? grammar_source
+                                      : (opt.json_schema.empty() ? "grammar" : "response_format");
+        *err = err_unsupported(param,
                                "this model's chat template produced no grammar for it, so the "
                                "constraint could not be enforced");
         return RAD_E_UNSUPPORTED;
@@ -2448,15 +2913,47 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
 
     /* What the render decided. A tool-calling template may return a grammar when none went in;
      * it is lazy, so the reply is free prose until a call starts. Dropping `grammar_lazy` would
-     * force every reply to be a tool call. */
-    out->sp.grammar          = render.grammar;
-    out->sp.grammar_lazy     = render.grammar_lazy;
-    out->sp.grammar_triggers = render.grammar_triggers;
-    out->sp.grammar_prefix   = render.generation_prompt;
+     * force every reply to be a tool call. A caller-supplied raw GBNF (from `grammar`,
+     * `guided_choice`, `guided_regex`, `guided_grammar`, or `structured_outputs`) constrains only
+     * the assistant reply, and a `<think>`-deferred grammar begins immediately after `</think>`,
+     * so `grammar_prefix` stays empty for both. */
+    out->sp.grammar                    = render.grammar;
+    out->sp.grammar_lazy               = render.grammar_lazy;
+    out->sp.grammar_defer_think        = render.grammar_defer_think;
+    out->sp.grammar_defer_think_breaks = render.grammar_defer_think_breaks;
+    out->sp.grammar_triggers           = render.grammar_triggers;
+    out->sp.grammar_prefix             = render.grammar_raw || render.grammar_defer_think
+                                             ? std::string()
+                                             : render.generation_prompt;
     out->reply_parser        = render.parser;
     out->preserved_tokens    = render.preserved_tokens;
     out->parse_tools         = out->tools_present && render.parser != nullptr;
-    RAD_TRY(parse_thinking_budget(b, d, lim, render, &out->sp, err));
+    RAD_TRY(parse_thinking_budget(b, d, lim, render, effective_effort, &out->sp, err));
+    /* Safety fallback: if the template emitted a `<think>`-deferred post-`</think>` grammar but
+     * the closing marker could not be tokenized into a valid open `ReasoningSpan` (e.g., >16
+     * tokens or null tokenizer), re-render without deferral so we get the eager whole-reply
+     * grammar instead of activating a post-`</think>` grammar prematurely at token 0. */
+    if (out->sp.grammar_defer_think &&
+        !(out->sp.reasoning.has_close_seq() && out->sp.reasoning.starts_open)) {
+        opt.allow_defer_think = false;
+        ChatRender eager;
+        std::string ewhy;
+        const int ers = d.chat->apply(messages, tools, opt, &eager, &ewhy);
+        if (ers < 0) {
+            *err = template_refusal(opt, lim, ers, ewhy);
+            return ers;
+        }
+        render = std::move(eager);
+        out->sp.grammar             = render.grammar;
+        out->sp.grammar_lazy        = render.grammar_lazy;
+        out->sp.grammar_defer_think = false;
+        out->sp.grammar_defer_think_breaks.clear();
+        out->sp.grammar_triggers    = render.grammar_triggers;
+        out->sp.grammar_prefix      = render.grammar_raw ? std::string() : render.generation_prompt;
+        out->reply_parser           = render.parser;
+        out->preserved_tokens       = render.preserved_tokens;
+        out->parse_tools            = out->tools_present && render.parser != nullptr;
+    }
 
     /* The format's end-of-turn markers join the caller's stop strings; both end generation with
      * `finish_reason: "stop"` (sink.cpp). n_client_stops records where the caller's end. */
@@ -2471,7 +2968,9 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         out->stops_after = render.think_close;
 
     /* The grammar may be the caller's or the template's own. */
-    RAD_TRY(compile_grammar(d, out, out->tools_present ? "tools" : "grammar", err));
+    const char* gparam = !grammar_source.empty() ? grammar_source.c_str()
+                                                 : (out->tools_present ? "tools" : "grammar");
+    RAD_TRY(compile_grammar(d, out, gparam, err));
 
     const std::string& rendered = render.prompt;
 
@@ -2521,6 +3020,20 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
                   render.generation_prompt.size(), (long long)p.history_end, p.tokens.size());
     }
     RAD_TRY(clamp_max_tokens(p.tokens.size(), lim, "messages", out, err));
+    if (out->sp.thinking_min_tokens > 0) {
+        /* The body minimum still needs its closer and at least one answer token. A reply that has
+         * to open its own block also spends the opener (and, on Inkling, its frame) here. */
+        int64_t need = (int64_t)out->sp.thinking_min_tokens + 2;
+        if (!out->sp.reasoning.starts_open && out->sp.reasoning.open >= 0) ++need;
+        if (!out->sp.reasoning.starts_open && out->sp.reasoning.frame >= 0) ++need;
+        if (out->max_tokens < need) {
+            *err = err_bad("reasoning.min_tokens",
+                           "the request permits " + std::to_string(out->max_tokens) +
+                           " output tokens, but this minimum needs at least " +
+                           std::to_string(need) + " including a close and answer token");
+            return RAD_E_INVAL;
+        }
+    }
     out->prompts.push_back(std::move(p));
     return RAD_OK;
 }
@@ -2536,7 +3049,7 @@ int precheck_request(const std::string& body, Endpoint ep, bool native, ApiError
     lim.control_vector_names = control_vector_names;
     json b;
     RAD_TRY(parse_request_object(body, lim, &b, err));
-    RAD_TRY(vet_keys(b, ep, err, native));
+    RAD_TRY(vet_keys(b, ep, lim, nullptr, err, native));
     OaiRequest r;
     if (!read_return_tokens(b, native, &r, err)) return RAD_E_INVAL;
     return parse_sampling(b, lim, &r, err);
@@ -2546,7 +3059,7 @@ int parse_completion_request(const std::string& body, const OaiDeps& d, const Oa
                              OaiRequest* out, ApiError* err, bool native) {
     json b;
     RAD_TRY(parse_request_object(body, lim, &b, err));
-    RAD_TRY(vet_keys(b, Endpoint::Completion, err, native));
+    RAD_TRY(vet_keys(b, Endpoint::Completion, lim, &out->ignored_fields, err, native));
     if (!read_return_tokens(b, native, out, err)) return RAD_E_INVAL;
 
     begin_request(out, Endpoint::Completion, "cmpl-", lim);
@@ -2554,9 +3067,13 @@ int parse_completion_request(const std::string& body, const OaiDeps& d, const Oa
     if (!read_model(b, lim, out, err)) return RAD_E_INVAL;
 
     RAD_TRY(parse_sampling(b, lim, out, err));
-    RAD_TRY(parse_output_format(b, d, out, err));
+    std::string grammar_source;
+    RAD_TRY(parse_output_format(b, d, out, err, nullptr, &grammar_source));
 
-    RAD_TRY(compile_grammar(d, out, b.contains("grammar") ? "grammar" : "response_format", err));
+    const char* gparam = !grammar_source.empty()
+                             ? grammar_source.c_str()
+                             : (b.contains("grammar") ? "grammar" : "response_format");
+    RAD_TRY(compile_grammar(d, out, gparam, err));
 
     if (!get_bool(b, "echo", &out->echo, err)) return RAD_E_INVAL;
 
@@ -2798,7 +3315,7 @@ int parse_embeddings_request(const std::string& body, const OaiDeps& d, const Oa
     }
     json b;
     RAD_TRY(parse_request_object(body, lim, &b, err));
-    RAD_TRY(vet_keys(b, Endpoint::Embedding, err));
+    RAD_TRY(vet_keys(b, Endpoint::Embedding, lim, &out->ignored_fields, err));
 
     begin_request(out, Endpoint::Embedding, "embd-", lim);
     if (!read_model(b, lim, out, err)) return RAD_E_INVAL;

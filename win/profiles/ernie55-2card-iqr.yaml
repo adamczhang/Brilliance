@@ -12,6 +12,9 @@
 # What the settings do:
 #   tp: 2, placement: expert_tiered   attention and half the routed experts on each card; the experts that do
 #                                 not fit (about 17.9 GiB a card stay) go to the pinned pool, then to RAM.
+#   shard-trunk: on, shard-attn: on   keep the shared expert and attention weights split. On the test
+#                                 machine, automatic sharding in Radiance 2.7 leaves another 3.7 GiB
+#                                 of routed experts per card on disk.
 #   host-pool-mib: 40960          a 40 GiB pinned pool (20 GiB a rank). One process that sees two cards may
 #                                 pin 47.83 GiB on the test machine (Windows' budget / cards seen - 2 GiB);
 #                                 eniga's own 84 GiB pool cannot be pinned in one process, and the limit is
@@ -26,7 +29,7 @@
 #   num-speculative-tokens: 7,    DSpark proposes one block of seven tokens (the only depth the plugin runs);
 #   draft-window: adaptive        the window follows each sequence's acceptance (eniga's setting; greedy
 #                                 text is then not repeatable token for token between runs).
-#   deterministic: true           placement fixed at load; with it, a drafter changes no sharding choice.
+#   deterministic: true           placement fixed at load.
 #   prefill-stage: on, expert-profile: ernie55-expert-profile.json (beside this file), weight-prefetch: off
 #                                 as ernie55-4card (the expert profile was recorded on gostar77's container
 #                                 of the same model; placement only).
@@ -58,10 +61,13 @@ models:
   ernie-5.5-flash-iqr:
     model: D:/models/hf/eniga/ernie-5.5-flash-iqr-v4/ernie55-iqr-v4-u3.rad
     override-chat-template: D:/models/hf/eniga/ernie-5.5-flash-iqr-v4/ernie55-chat-template.jinja
+    # brilliance-fetch-template: eniga/ernie-5.5-flash-iqr-v4 4bc4c697c62567188c59dd3d77f0566039d6f695 ernie55-chat-template.jinja
     tp: 2
     tp-wire: exact
     p2p: off
     placement: expert_tiered
+    shard-trunk: on
+    shard-attn: on
     host-pool-mib: 40960
     weights-disk-tier: true
     expert-ram-mib: 36864

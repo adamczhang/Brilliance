@@ -38,9 +38,14 @@ The full text of each licence is at `/terms/licenses` on this server.
 | MiniCPM5-2B | Apache 2.0 | None |
 | Inkling 2 Mini | Apache 2.0 | None |
 | Qwen3-ASR 1.7B (transcription) | Apache 2.0 | None |
+| GPT-OSS 120B | Apache 2.0 | None |
 | Nemotron 3.5 Rerank 8B (rerank) | OpenMDW 1.1 | None |
+| Nemotron 3.5 Bolt E4B | OpenMDW 1.1, with Apache 2.0 for the Google Gemma 4 base | None |
+| Nemotron 3.5 Bolt 74B-A9B | OpenMDW 1.1 | None |
 | Gemma 4 31B and 12B | Apache 2.0 | None |
 | Qwen3.6-35B-A3B | Apache 2.0 | None |
+| Ornith 1.5 | MIT, with Apache 2.0 for the 122B DFlash2 drafter | None |
+| Ling 3.0 Flash Sante | MIT | None |
 | Qwen4-35B-A3B | Apache 2.0 | None |
 | Muse Glimmer 30B | Apache 2.0, with Meta's Muse Glimmer Usage Policy | Yes, below: the usage policy's prohibited uses |
 | FLUX.3 [klein] (pictures) | FLUX Kommunity License | Yes, below: non-commercial use, except Qualifying Users; section 4's restrictions |

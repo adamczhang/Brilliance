@@ -47,16 +47,21 @@ __device__ __forceinline__ const GenChainRec* gen_chain_rec() {
 #define GEN_CHAIN_MID 4
 #endif
 
+/* The acquire behind a chained wait: the fence empties the vector caches, and the inline asm
+ * invalidates the scalar data cache (plus GL1 on gfx10/gfx11, see core/device/chain_kernel.h).
+ * The compiler does not track inline-asm s_dcache_inv as an SMEM op and inserts no wait before
+ * later scalar loads, so wait explicitly for the invalidation to complete. */
 __device__ __forceinline__ void gen_chain_acquire(bool scalar = true) {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    if (scalar) {
 #if defined(__GFX12__)
-    /* Brilliance (from libr4d/r4d_chain.h): the wait. The compiler does not know the asm is an SMEM
-     * op, so it inserts no s_wait_kmcnt for it, and the RDNA4 ISA text does not say a later s_load
-     * is served behind the invalidate. gfx12 only: s_wait_kmcnt is its counter. */
-    if (scalar) asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+        asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#elif defined(__GFX10__) || defined(__GFX11__)
+        asm volatile("s_gl1_inv\n\ts_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
 #else
-    if (scalar) asm volatile("s_dcache_inv" ::: "memory");
+        asm volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
 #endif
+    }
 }
 
 template <bool Scalar>

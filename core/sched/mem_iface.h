@@ -188,9 +188,10 @@ struct IKVManager {
 
 /* ------------------------------------------------------------------ the prefix cache */
 /* What IPrefixCache::restore did: brought back every entry the tiers hold for the prompt (or there
- * were none), brought back part of them because the pool could not hold the chain, or, asked for
- * the whole chain only, left it on the host. */
-enum class RestoreResult : uint8_t { Whole, Cut, Declined };
+ * were none), brought back part of them because the pool could not hold the chain, left it on the
+ * host when asked for the whole chain only (Declined), or started/observed an async transfer on
+ * the transfer stream so the request should park without stalling compute (Pending). */
+enum class RestoreResult : uint8_t { Whole, Cut, Declined, Pending };
 
 struct IPrefixCache {
     virtual ~IPrefixCache() = default;
@@ -203,8 +204,36 @@ struct IPrefixCache {
         (void)whole_only;
         return RestoreResult::Whole;
     }
+    /* Poll any in-flight async host-tier restores and finalize those whose DMA has landed.
+     * Appends the request ids of any newly completed restores to `completed_ids` (if non-null) so
+     * the scheduler can clear their restoring state even if they are not immediately admitted.
+     * Returns true if any restore transitioned to ready. */
+    virtual bool poll_restores(std::vector<uint64_t>* completed_ids = nullptr) {
+        (void)completed_ids;
+        return false;
+    }
+    /* Notify the tier executor that a parked request disconnected/cancelled mid-restore. */
+    virtual void cancel_restore(uint64_t req_id) { (void)req_id; }
+    /* True while an async host-tier restore is still in flight on the transfer stream (including
+     * a cancelled restore whose DMA has not yet drained and released its reserved blocks). */
+    virtual bool restore_active() const { return false; }
     /* A step's admissions begin; the last step's lookup results have been consumed. */
     virtual void begin_step() {}
+    /* The batch split (Scheduler::step_sibling): the next step is planned while the one whose
+     * admissions restored from the last step's lookups is still on the card. A step boundary that
+     * releases everything the cache held before `step_holds` counted, and keeps the last
+     * `keep_handed` snapshots handed out and `keep_reserved` save targets: the step in flight
+     * restores from the ones and saves into the others. The default is begin_step(). */
+    virtual void begin_step_keep(size_t keep_handed, size_t keep_reserved) {
+        (void)keep_handed;
+        (void)keep_reserved;
+        begin_step();
+    }
+    /* How many snapshots lookups handed out and saves reserved since the step began. */
+    virtual void step_holds(size_t* handed, size_t* reserved) const {
+        *handed   = 0;
+        *reserved = 0;
+    }
     /* Keep this waiting request's chain in VRAM until release(). Called when admission is refused
      * after restore(), so the restored chain is not moved out again before the next attempt. */
     virtual void hold(const Request&) {}
@@ -247,6 +276,11 @@ struct IPrefixCache {
      * whose blocks are shorter than the entry (PrefixCache::blocks_per_entry). Returns the number
      * of entries freed. */
     virtual int64_t trim(int64_t n_entries) = 0;
+    /* Like trim(), sparing entries on the first `n_tokens` of `r` (prompt ++ output) so a
+     * post-publish reserve trim cannot evict unshared head blocks of the chain just published. */
+    virtual int64_t trim_sparing(const Request& /*r*/, int64_t /*n_tokens*/, int64_t n_entries) {
+        return trim(n_entries);
+    }
 
     /* Drop every entry in every tier. Implementations with idle tiers must override this: there,
      * evict() keeps an entry whose host copy has landed. Returns the number of entries dropped. */
@@ -588,14 +622,19 @@ struct PCBinding final : IPrefixCache {
             chain->prompt = (int64_t)r.prompt.size();
             chain->mm = mm_;
         }
+        /* Without an output block table this is a read-only gate check (Scheduler::recompute_room);
+         * do not pin checkpoints in handed_, mutate stats/LRU, or take over another session's
+         * snapshots for a request that may not be admitted. */
+        if (!out) return m->probe_hit(r.prompt, mm_, cap);
         /* r.id: the admission takes its conversation's snapshots over. */
         return m->lookup(r.prompt, mm_, out, cap, r.id, chain);
     }
 
     CacheHit probe(const Request& r, int64_t* off_device) const override {
         media_keys(r, &mm_, salt_id);
-        /* Session 0: a probe takes no conversation's snapshots over. */
-        const CacheHit h = m->lookup(r.prompt, mm_, nullptr, nullptr, 0);
+        /* Read-only: waiting-queue scoring must not pin checkpoints in handed_, mutate stats,
+         * or advance LRU/resumed clocks. */
+        const CacheHit h = m->probe_hit(r.prompt, mm_);
         *off_device = restore_fn
             ? (int64_t)m->restorable_from(r.prompt, mm_).size() * m->block_size() : 0;
         return h;
@@ -603,8 +642,24 @@ struct PCBinding final : IPrefixCache {
 
     /* Installed by the engine when the idle tiers are on; empty otherwise. */
     std::function<RestoreResult(const Request&, bool whole_only)> restore_fn;
+    std::function<bool(std::vector<uint64_t>*)>                   poll_restores_fn;
+    std::function<void(uint64_t)>                                 cancel_restore_fn;
+    std::function<bool()>                                         restore_active_fn;
     RestoreResult restore(const Request& r, bool whole_only) override {
         return restore_fn ? restore_fn(r, whole_only) : RestoreResult::Whole;
+    }
+    bool poll_restores(std::vector<uint64_t>* completed_ids = nullptr) override {
+        return poll_restores_fn ? poll_restores_fn(completed_ids) : false;
+    }
+    void cancel_restore(uint64_t req_id) override {
+        if (cancel_restore_fn) cancel_restore_fn(req_id);
+    }
+    bool restore_active() const override {
+        return restore_active_fn ? restore_active_fn() : false;
+    }
+    bool has_restorable(const Request& r, uint64_t salt) const {
+        media_keys(r, &mm_, salt);
+        return m->has_off_device_prefix(r.prompt, mm_);
     }
     /* The entries restore_fn brings back, in chain order: the whole chain if the pool can be made
      * to hold it, otherwise cut (PrefixCache::restorable_from). Room is made as evict() makes it,
@@ -635,6 +690,10 @@ struct PCBinding final : IPrefixCache {
         return want;
     }
     void begin_step() override { m->begin_step(); }
+    void begin_step_keep(size_t keep_handed, size_t keep_reserved) override {
+        m->begin_step_keep(keep_handed, keep_reserved);
+    }
+    void step_holds(size_t* handed, size_t* reserved) const override { m->step_holds(handed, reserved); }
     void retire_ckpt_slot(int32_t slot) override { m->retire_ckpt_slot(slot); }
     void hold(const Request& r) override {
         media_keys(r, &mm_, salt_id);
@@ -692,6 +751,21 @@ struct PCBinding final : IPrefixCache {
         return k;
     }
     int64_t trim(int64_t n) override { return m->trim(n); }
+    int64_t trim_sparing(const Request& r, int64_t n_tokens, int64_t n) override {
+        if (n <= 0 || n_tokens <= 0) return m->trim(n);
+        const size_t total = r.prompt.size() + r.output.size();
+        const size_t want = (size_t)std::min<int64_t>(n_tokens, (int64_t)total);
+        std::vector<int32_t> toks;
+        toks.reserve(want);
+        const size_t from_prompt = std::min(want, r.prompt.size());
+        toks.insert(toks.end(), r.prompt.begin(), r.prompt.begin() + (ptrdiff_t)from_prompt);
+        if (want > from_prompt) {
+            const size_t from_out = want - from_prompt;
+            toks.insert(toks.end(), r.output.begin(), r.output.begin() + (ptrdiff_t)from_out);
+        }
+        media_keys(r, &mm_, salt_id);
+        return m->trim_sparing(toks, mm_, (int64_t)want, n);
+    }
     int64_t reset() override {
         const int64_t n = m->size();
         m->clear();

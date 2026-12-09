@@ -68,6 +68,7 @@ struct RecOp {
     std::vector<rad_buf>    reads, writes;
     bool                    resolved = true;
     bool                    uses_declared = false;   /* rad_op_reads/writes were called */
+    bool                    optional = false;        /* rad_decl_op_optional / RAD_OP_OPT */
 };
 struct RecMap {
     std::string              declared;
@@ -291,7 +292,10 @@ extern "C" rad_op rad_decl_op(RadBuilder* b, const char* op, const RadParam* par
 
 extern "C" rad_op rad_decl_op_optional(RadBuilder* b, const char* op, const RadParam* params,
                                        int n_params, const rad_weight* weights, int n_weights) {
-    return rad_decl_op(b, op, params, n_params, weights, n_weights);
+    const size_t before = b ? b->ops.size() : 0;
+    const rad_op h = rad_decl_op(b, op, params, n_params, weights, n_weights);
+    if (b && b->ops.size() > before) b->ops.back().optional = true;
+    return h;
 }
 
 extern "C" int rad_op_reads(RadBuilder* b, rad_op h, const rad_buf* bufs, int n) {
@@ -817,6 +821,14 @@ extern "C" int  rad_event_create(RadEvent* out) { if (out) *out = (RadEvent)out;
 extern "C" void rad_event_destroy(RadEvent e)   { (void)e; }
 extern "C" int  rad_event_record(RadEvent e, RadStream s) { (void)e; (void)s; return RAD_OK; }
 extern "C" int  rad_event_sync(RadEvent e)      { (void)e; return RAD_OK; }
+extern "C" int  rad_event_query(RadEvent e)     { (void)e; return 1; }
+/* Brilliance (0.4.2): the 2xTP2 pipeline prototype's registered section; a fake device has none, so
+ * the relay takes its plain-section path (arch/common/rad_pipe_relay.h). */
+extern "C" void* rad_dev_map_shared(const char* name, int64_t bytes, int* created) {
+    (void)name; (void)bytes;
+    if (created) *created = 0;
+    return nullptr;
+}
 
 /* ==================================================================== fixtures and helpers */
 namespace rad_fake {

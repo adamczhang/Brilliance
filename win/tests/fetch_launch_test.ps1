@@ -34,12 +34,17 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ("brl-fetch-launch-test-" + [Guid]::
 New-Item -ItemType Directory $tmp | Out-Null
 $hubProc = $null
 $saved = @{}
-foreach ($k in @('HF_ENDPOINT', 'HF_TOKEN', 'BRILLIANCE_HF_CACHE', 'HIP_VISIBLE_DEVICES', 'BRILLIANCE_SERVE_TEST_DEVICES', 'BRILLIANCE_MODEL_DRAFT')) { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
-function Start-Hub([int]$drop = 0, [string]$token = '') {
+foreach ($k in @('HF_ENDPOINT', 'HF_TOKEN', 'BRILLIANCE_HF_CACHE', 'HIP_VISIBLE_DEVICES', 'BRILLIANCE_SERVE_TEST_DEVICES', 'BRILLIANCE_MODEL_DRAFT',
+                'BRILLIANCE_FETCH_STATE', 'BRILLIANCE_FETCH_GATE')) { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
+$env:BRILLIANCE_FETCH_STATE = $null
+$env:BRILLIANCE_FETCH_GATE = $null
+function Start-Hub([int]$drop = 0, [string]$token = '', [string]$commit = '', [double]$chunkDelay = 0) {
   foreach ($f in @('port', 'log')) { Remove-Item -LiteralPath (Join-Path $tmp $f) -ErrorAction SilentlyContinue }
   $hubArgs = @('-I', "`"$(Join-Path $PSScriptRoot 'hub_stub.py')`"", '--root', "`"$(Join-Path $tmp 'hub')`"",
     '--port-file', "`"$(Join-Path $tmp 'port')`"", '--log', "`"$(Join-Path $tmp 'log')`"", '--drop', "$drop")
   if ($token) { $hubArgs += @('--token', $token) }
+  if ($commit) { $hubArgs += @('--commit', $commit) }
+  if ($chunkDelay) { $hubArgs += @('--chunk-delay', $chunkDelay.ToString([Globalization.CultureInfo]::InvariantCulture)) }
   $script:hubProc = Start-Process -FilePath $py.Source -WindowStyle Hidden -PassThru -ArgumentList $hubArgs
   for ($i = 0; $i -lt 100 -and -not (Test-Path -LiteralPath (Join-Path $tmp 'port')); $i++) { Start-Sleep -Milliseconds 100 }
   $port = [IO.File]::ReadAllText((Join-Path $tmp 'port')).Trim()
@@ -58,6 +63,19 @@ function Run([string]$script, [string[]]$a) {
   return [pscustomobject]@{ Out = ($o -join "`n"); Rc = $rc }
 }
 function Sha([string]$p) { (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant() }
+function Capture-Bytes([string]$script, [string[]]$argsToPass) {
+  $out = Join-Path $tmp 'raw-stdout'
+  $err = Join-Path $tmp 'raw-stderr'
+  $argv = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File') +
+          @(@($script) + $argsToPass | ForEach-Object { "`"$_`"" })
+  $proc = Start-Process powershell.exe -ArgumentList $argv -WindowStyle Hidden -PassThru -Wait `
+    -RedirectStandardOutput $out -RedirectStandardError $err
+  return @{
+    Rc = $proc.ExitCode
+    Out = [Convert]::ToBase64String([IO.File]::ReadAllBytes($out))
+    Err = [Convert]::ToBase64String([IO.File]::ReadAllBytes($err))
+  }
+}
 
 try {
   # The hub's repos: one container (1 MiB), and a ladder of two beside a README.
@@ -77,6 +95,13 @@ try {
   Check ($r.Rc -eq 0) "-Plan exits 0:`n$($r.Out)"
   Check ((Has $r.Out "revision main, commit $commit") -and (Has $r.Out "hfget: to      $dest") -and (Has $r.Out 'm.rad  1,048,576 bytes, to fetch')) "the plan names the commit, the destination and the bytes:`n$($r.Out)"
   Check (-not (Test-Path -LiteralPath $dest) -and (Transfers 'm.rad') -eq 0) "-Plan creates and transfers nothing"
+  if ($env:BRL_TEST_BASE_HFGET) {
+    $argsToPlan = @('brl-test/one', $dest, 'main', 'm.rad', '-Plan')
+    $previousPlan = Capture-Bytes $env:BRL_TEST_BASE_HFGET $argsToPlan
+    $currentPlan = Capture-Bytes $hfget $argsToPlan
+    Check ($previousPlan.Rc -eq $currentPlan.Rc -and $previousPlan.Out -ceq $currentPlan.Out -and
+           $previousPlan.Err -ceq $currentPlan.Err) 'control files unset: CLI plan streams are byte-for-byte identical'
+  }
 
   # ======================================================================= a fresh destination
   $r = Run $hfget @('brl-test/one', $dest, 'main', 'm.rad')
@@ -112,6 +137,50 @@ try {
   Check ($r.Rc -eq 0 -and (Has $r.Out "to resume at byte $len") -and (Has $r.Out "resuming at $len of 1048576")) "the next run resumes:`n$($r.Out)"
   Check ((HubLog) -match "resolve/$commit/m.rad bytes=$len-") "it asked for the rest only (Range bytes=$len-)"
   Check ((Sha $part) -eq (Sha $src) -and (Test-Path -LiteralPath (Join-Path $cut '.hfget-manifest-m.rad'))) "the resumed file is whole and verified"
+
+  # ======================================================================= app progress and cancellation
+  Stop-Hub; Start-Hub 0 '' '' 0.035
+  $cancelled = Join-Path $tmp 'dest cancelled'
+  $env:BRILLIANCE_FETCH_STATE = Join-Path $tmp 'ui-progress.json'
+  $env:BRILLIANCE_FETCH_GATE = Join-Path $tmp 'ui-launch-gate'
+  $downloadArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', "`"$hfget`"",
+                    'brl-test/one', "`"$cancelled`"", 'main', 'm.rad')
+  $controlledOut = Join-Path $tmp 'controlled-stdout'
+  $controlledErr = Join-Path $tmp 'controlled-stderr'
+  $download = Start-Process powershell.exe -ArgumentList $downloadArgs -PassThru -WindowStyle Hidden `
+    -RedirectStandardOutput $controlledOut -RedirectStandardError $controlledErr
+  # Keep the process handle open so Windows retains the exit code after it exits.
+  [void]$download.Handle
+  $sample = $null
+  $deadline = [DateTime]::UtcNow.AddSeconds(12)
+  do {
+    if (Test-Path -LiteralPath $env:BRILLIANCE_FETCH_STATE) {
+      try { $sample = ConvertFrom-Json ([IO.File]::ReadAllText($env:BRILLIANCE_FETCH_STATE)) } catch [IO.IOException] { }
+    }
+    if ($sample -and $sample.rate -gt 0) { break }
+    Start-Sleep -Milliseconds 100
+  } while (-not $download.HasExited -and [DateTime]::UtcNow -lt $deadline)
+  Check ($sample -and $sample.phase -eq 'transferring' -and $sample.bytes -gt 0 -and
+         $sample.bytes -lt $sample.total -and $sample.total -eq 1048576 -and $sample.rate -gt 0 -and
+         $null -ne $sample.eta) 'controlled transfer publishes bytes, rate and ETA while active'
+  $otherFile = Join-Path $tmp 'other-transfer'
+  $otherArgs = @('-fsSL', '-o', "`"$otherFile`"", "$env:HF_ENDPOINT/brl-test/one/resolve/main/m.rad")
+  $other = Start-Process (Join-Path $env:SystemRoot 'System32/curl.exe') -ArgumentList $otherArgs -PassThru -WindowStyle Hidden
+  [IO.File]::WriteAllText($env:BRILLIANCE_FETCH_GATE, '')
+  $exited = $download.WaitForExit(7000)
+  Check ($exited -and $download.ExitCode -eq 130) "control file cancels the owned fetcher promptly (exit $($download.ExitCode)):`n$([IO.File]::ReadAllText($controlledErr))"
+  $sample = ConvertFrom-Json ([IO.File]::ReadAllText($env:BRILLIANCE_FETCH_STATE))
+  Check ($sample.phase -eq 'cancelled') 'the cancelled phase is reported'
+  $partial = Join-Path $cancelled 'm.rad'
+  $length = (Get-Item -LiteralPath $partial).Length
+  Check ($length -gt 0 -and $length -lt 1048576 -and
+         (Test-Path -LiteralPath (Join-Path $cancelled '.hfget-partial-m.rad')) -and
+         -not (Test-Path -LiteralPath (Join-Path $cancelled '.hfget-manifest-m.rad'))) 'cancel leaves a resumable partial and its ledger'
+  Check ($other.WaitForExit(10000) -and $other.ExitCode -eq 0 -and (Sha $otherFile) -eq (Sha $src)) 'cancel does not stop a different curl transfer'
+  $env:BRILLIANCE_FETCH_GATE = $null
+  $env:BRILLIANCE_FETCH_STATE = $null
+  $r = Run $hfget @('brl-test/one', $cancelled, 'main', 'm.rad')
+  Check ($r.Rc -eq 0 -and (Ranges 'm.rad').EndsWith("bytes=$length-") -and (Sha $partial) -eq (Sha $src)) 'later fetch resumes the cancelled transfer'
 
   # ======================================================================= cut twice, one run
   # Two cuts and tries left: the same run finishes the file, each try from where the last stopped,
@@ -262,6 +331,12 @@ try {
   Check ($r.Rc -eq 0 -and (Has $r.Out "model a = $served, tp 1")) "-Fetch fetches, and radiance reads the verified file:`n$($r.Out)"
   Check ((Sha $served) -eq (Sha $src)) "the served file is the hub's"
   Check (([IO.File]::ReadAllText($profile)).Contains('model: C:/nowhere/m.rad')) "the profile is not edited"
+  $env:BRILLIANCE_FETCH_GATE = Join-Path $tmp 'ui-launch-gate'
+  try {
+    $r = Run $serve @($profile, '-Model', $served, '-Cpu', '-NoPrompt', '-Exe', $Exe)
+    Check ($r.Rc -eq 130 -and (Has $r.Out 'download cancelled before Radiance started') -and
+           -not (Has $r.Out 'listening on')) "a cancellation that owns the launch gate refuses startup:`n$($r.Out)"
+  } finally { $env:BRILLIANCE_FETCH_GATE = $null }
   $before = Transfers 'm.rad'
   $r = Run $serve @($profile, '-Fetch', '-ModelDir', $store, '-Cpu', '-Check', '-Exe', $Exe)
   Check ($r.Rc -eq 0 -and (Has $r.Out 'kept (already whole)') -and (Transfers 'm.rad') -eq $before) "a second -Fetch transfers nothing:`n$($r.Out)"
@@ -445,6 +520,71 @@ try {
   Check ($r.Rc -eq 0 -and (Has $r.Out "weight-sidecar $own (environment (BRILLIANCE_MODEL_SIDECAR))")) "-Sidecar FILE: served in place of the profile's:`n$($r.Out)"
   $r = Run $serve @($sprof, '-Bus', '3', '-Env', 'BRILLIANCE_MODEL_SIDECAR=x', '-WhatIf', '-Exe', $Exe)
   Check ($r.Rc -ne 0 -and (Has $r.Out '-Sidecar and the sidecar check set it')) "-Env BRILLIANCE_MODEL_SIDECAR is refused:`n$($r.Out)"
+  # A sidecar not at the profile's path but beside the model (a fetched repository's folder).
+  $bdir = Join-Path $tmp 'beside dir'
+  [void][IO.Directory]::CreateDirectory($bdir)
+  [IO.File]::WriteAllBytes((Join-Path $bdir 'm.rad'), [byte[]](1, 2, 3))
+  Copy-Item -LiteralPath $sh (Join-Path $bdir 's.rad')
+  $r = Run $serve @($sprof, '-Model', (Join-Path $bdir 'm.rad'), '-Check', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "using $(Join-Path $bdir 's.rad'), beside the model") -and
+         (Has $r.Out "weight-sidecar $(Join-Path $bdir 's.rad') (environment (BRILLIANCE_MODEL_SIDECAR))")) "a sidecar beside the model is used:`n$($r.Out)"
+
+  # ======================================================================= the chat template (THE CHAT TEMPLATE)
+  # override-chat-template: at a path that is not there (a profile written for D:\models\hf on a machine
+  # whose models are elsewhere): the copy beside the model, else -Fetch's from the line, else the store's;
+  # missing, the start stops naming the line. The profile's own path wins when it is there.
+  $th = Join-Path $tmp 'hub\brl-test\tmpl\t.jinja'
+  [void][IO.Directory]::CreateDirectory((Split-Path -Parent $th))
+  [IO.File]::WriteAllText($th, "{% for m in messages %}{{ m.content }}{% endfor %}")
+  $tprof = Join-Path $tmp 'tmpl.yaml'
+  [IO.File]::WriteAllText($tprof, ("server:`n  port: 18398`nmodels:`n  a:`n    model: C:/nowhere/m.rad`n    override-chat-template: C:/nowhere/t.jinja`n" +
+    "    # brilliance-fetch-template: brl-test/tmpl main t.jinja`n"))
+  $tstore = Join-Path $tmp 'tmpl store'
+  $tgot = Join-Path $tstore 'brl-test\tmpl\t.jinja'
+  $env:BRILLIANCE_HF_CACHE = $tstore
+  $r = Run $serve @($tprof, '-Check', '-Exe', $Exe)
+  Check ((Has $r.Out "WARNING: the chat template of 'a' is missing: C:/nowhere/t.jinja") -and (Has $r.Out '-Fetch fetches it from brl-test/tmpl at main, the file t.jinja (the profile''s brilliance-fetch-template line)') -and
+         -not (Test-Path -LiteralPath $tstore)) "missing template, -Check: warned, the line named, nothing fetched:`n$($r.Out)"
+  $r = RunAsked '' @($tprof, '-Bus', '3', '-NoPrompt', '-Exe', $Exe) -NoStart
+  Check ($r.Rc -ne 0 -and (Has $r.Out "stopped: the chat template of 'a' is missing (C:/nowhere/t.jinja)") -and (Has $r.Out 'brilliance-fetch-template line')) "missing template, no console: the start stops, naming the line:`n$($r.Out)"
+  $env:BRILLIANCE_HF_CACHE = $null
+  $r = Run $serve @($tprof, '-Fetch', '-ModelDir', $tstore, '-Check', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Sha $tgot) -eq (Sha $th) -and (Has $r.Out "using $tgot (its brilliance-fetch-template line)") -and
+         (Has $r.Out "override-chat-template $tgot (environment (BRILLIANCE_MODEL_TEMPLATE))")) "-Fetch fetches the template to another store, and radiance reads it:`n$($r.Out)"
+  $env:BRILLIANCE_HF_CACHE = $tstore
+  $r = Run $serve @($tprof, '-Check', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "using the copy a complete fetch left, $tgot")) "a fetched template is used later without -Fetch:`n$($r.Out)"
+  $env:BRILLIANCE_HF_CACHE = $null
+  Copy-Item -LiteralPath $th (Join-Path $bdir 't.jinja')
+  $r = Run $serve @($tprof, '-Model', (Join-Path $bdir 'm.rad'), '-Check', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "using $(Join-Path $bdir 't.jinja'), beside the model") -and
+         (Has $r.Out "override-chat-template $(Join-Path $bdir 't.jinja') (environment (BRILLIANCE_MODEL_TEMPLATE))")) "a template beside the model is used:`n$($r.Out)"
+  $lit = Join-Path $tmp 'literal.jinja'
+  [IO.File]::WriteAllText($lit, '{{ messages }}')
+  $lprof = Join-Path $tmp 'tmpl-literal.yaml'
+  [IO.File]::WriteAllText($lprof, ("server:`n  port: 18398`nmodels:`n  a:`n    model: $($bdir.Replace('\', '/'))/m.rad`n    override-chat-template: $($lit.Replace('\', '/'))`n" +
+    "    # brilliance-fetch-template: brl-test/tmpl main t.jinja`n"))
+  $r = Run $serve @($lprof, '-Check', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and -not (Has $r.Out 'BRILLIANCE_MODEL_TEMPLATE') -and -not (Has $r.Out 'beside the model')) "the profile's own template wins when it is there:`n$($r.Out)"
+  $r = Run $serve @($tprof, '-Bus', '3', '-Env', 'BRILLIANCE_MODEL_TEMPLATE=x', '-WhatIf', '-Exe', $Exe)
+  Check ($r.Rc -ne 0 -and (Has $r.Out 'the chat template check sets it')) "-Env BRILLIANCE_MODEL_TEMPLATE is refused:`n$($r.Out)"
+  # An ERNIE profile as shipped, its model fetched to a store that is not D:\models\hf: the template comes
+  # with it (the 0.4.1 bug: only the .rad was fetched, and the server could not read the template).
+  Stop-Hub
+  $erev = 'c5ed006bd22b94e3162513807f0399b931117da0'
+  $erepo = Join-Path $tmp 'hub\gostar77\ernie-5.5-flash-iq8r-dspark-radiance'
+  [void][IO.Directory]::CreateDirectory($erepo)
+  $b = New-Object byte[] 65536; $rng.NextBytes($b); [IO.File]::WriteAllBytes((Join-Path $erepo 'ernie55-iq3rs-iq8r-h8-dspark-experimental.rad'), $b)
+  Copy-Item -LiteralPath $th (Join-Path $erepo 'ernie55-chat-template.jinja')
+  Start-Hub -commit $erev
+  $estore = Join-Path $tmp 'ernie store'
+  # The shipped profile with its D:\models\hf paths moved to a root that is not there, as on a machine
+  # without D:\models\hf (on the test machine the shipped path exists, and would rightly win).
+  $eprof = Join-Path $tmp 'ernie55-4card-iq3rs-ppc-dspark.yaml'
+  [IO.File]::WriteAllText($eprof, [IO.File]::ReadAllText((Join-Path $win 'profiles\ernie55-4card-iq3rs-ppc-dspark.yaml')).Replace('D:/models/hf/', 'C:/brl-no-such-root/hf/'))
+  $r = Run $serve @($eprof, '-Fetch', '-ModelDir', $estore, '-Check', '-Exe', $Exe)
+  $ejinja = Join-Path $estore 'gostar77\ernie-5.5-flash-iq8r-dspark-radiance\ernie55-chat-template.jinja'
+  Check ((Test-Path -LiteralPath $ejinja) -and (Has $r.Out "using $ejinja") -and (Has $r.Out "override-chat-template $ejinja (environment (BRILLIANCE_MODEL_TEMPLATE))")) "an ERNIE profile fetched to another store gets its template:`n$($r.Out)"
 } finally {
   Stop-Hub
   foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }

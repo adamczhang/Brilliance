@@ -500,6 +500,60 @@ CacheHit PrefixCache::lookup(const std::vector<int32_t>& tokens,
     return hit;
 }
 
+CacheHit PrefixCache::probe_hit(const std::vector<int32_t>& tokens,
+                                const std::vector<MMContentKey>& mm,
+                                const HitCap* cap) const {
+    CacheHit hit;
+    if (!enabled_ || tokens.empty()) return hit;
+
+    const int64_t n_full = (int64_t)tokens.size() / block_size_;
+    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+
+    int64_t matched = 0;
+    bool departed = false;
+    const Entry* last_entry = nullptr;
+    for (; matched < n_full; ++matched) {
+        auto it = map_.find(hs[(size_t)matched]);
+        if (it == map_.end()) { departed = true; break; }
+        if (!it->second.in_lru) break;
+        if (!same_tokens(it->second, tokens.data() + matched * block_size_)) break;
+        last_entry = &it->second;
+    }
+
+    if (departed && matched > 0 && last_entry && last_entry->n_children >= 2)
+        hit.branch_at = (int32_t)(matched * block_size_);
+
+    if (matched * block_size_ >= (int64_t)tokens.size() && matched > 0) --matched;
+
+    auto reusable = [&](int64_t m) -> int64_t {
+        if (!has_linear_) return m * block_size_;
+        const auto b = deepest_ckpt(hs, m * block_size_);
+        return b == ck_by_prefix_.end() ? 0 : b->second.pos;
+    };
+    if (cap && matched > cap->tokens / block_size_) {
+        const int64_t whole = reusable(matched);
+        if (whole > cap->tokens) {
+            const int64_t m = cap->tokens > 0 ? cap->tokens / block_size_ : 0;
+            const int64_t lost = whole - reusable(m);
+            if (lost <= cap->max_give_back) {
+                matched = m;
+                hit.given_back = (int32_t)lost;
+            }
+        }
+    }
+
+    hit.n_attn_tokens = (int32_t)(matched * block_size_);
+    if (!has_linear_) {
+        hit.n_linear_tokens = hit.n_attn_tokens;
+        return hit;
+    }
+    const auto best = deepest_ckpt(hs, hit.n_attn_tokens);
+    if (best == ck_by_prefix_.end()) return hit;
+    hit.n_linear_tokens = (int32_t)best->second.pos;
+    hit.checkpoint_slot = best->second.slot;
+    return hit;
+}
+
 bool PrefixCache::retain_entry(const std::vector<std::vector<int32_t>>& bt, int64_t b,
                                std::vector<int32_t>* out) {
     out->assign(entry_groups_.size(), -1);
@@ -634,15 +688,30 @@ int64_t PrefixCache::import_entries(const std::vector<int32_t>& tokens,
                                     const std::vector<MMContentKey>& mm,
                                     const std::vector<int64_t>& at,
                                     const std::vector<std::vector<int32_t>>& blocks) {
-    if (!enabled_ || at.empty() || at.size() != blocks.size()) return 0;
-    const int64_t n_chain = at.back() + 1;
-    if (n_chain * block_size_ > (int64_t)tokens.size()) return 0;
-    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_chain);
-    const uint64_t now = rad_mono_ns();
     auto give_back = [&](const std::vector<int32_t>& ids) {
+        if (!kv_) return;
         for (size_t k = 0; k < entry_groups_.size() && k < ids.size(); ++k)
             if (ids[k] >= 0) kv_->release_block(entry_groups_[k], ids[k]);
     };
+    auto give_back_all = [&]() {
+        for (const auto& ids : blocks) give_back(ids);
+    };
+    if (!enabled_ || block_size_ <= 0 || at.empty() || at.size() != blocks.size()) {
+        give_back_all();
+        return 0;
+    }
+    const int64_t max_entries = (int64_t)tokens.size() / block_size_;
+    int64_t max_b = -1;
+    for (int64_t b : at) {
+        if (b < 0 || b >= max_entries) {
+            give_back_all();
+            return 0;
+        }
+        if (b > max_b) max_b = b;
+    }
+    const int64_t n_chain = max_b + 1;
+    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_chain);
+    const uint64_t now = rad_mono_ns();
     int64_t took = 0;
     std::vector<Entry*> made;
     made.reserve(at.size());
@@ -749,6 +818,21 @@ void PrefixCache::take_over(uint64_t session, const std::vector<BlockHash>& hs,
 
 /* ------------------------------------------------------------------ idle session tiers */
 
+bool PrefixCache::has_off_device_prefix(const std::vector<int32_t>& tokens,
+                                        const std::vector<MMContentKey>& mm) const {
+    if (!enabled_ || !tiers_ || tokens.empty() || block_size_ <= 0) return false;
+    const int64_t n_full = ((int64_t)tokens.size() - 1) / block_size_;
+    if (n_full <= 0) return false;
+    const std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+    for (int64_t b = 0; b < n_full; ++b) {
+        auto it = map_.find(hs[(size_t)b]);
+        if (it == map_.end()) break;
+        if (!same_tokens(it->second, tokens.data() + b * block_size_)) break;
+        if (!it->second.in_lru) return true;
+    }
+    return false;
+}
+
 std::vector<BlockHash> PrefixCache::restorable_from(const std::vector<int32_t>& tokens,
                                                     const std::vector<MMContentKey>& mm,
                                                     int64_t fit, bool* cut) const {
@@ -826,8 +910,15 @@ void PrefixCache::drop_offdevice(const BlockHash& key) {
 }
 
 void PrefixCache::begin_step() {
-    handed_.clear();
-    reserved_.clear();
+    begin_step_keep(0, 0);
+}
+
+void PrefixCache::begin_step_keep(size_t keep_handed, size_t keep_reserved) {
+    /* Kept: the newest, since the step in flight planned after everything before it. */
+    if (handed_.size() > keep_handed)
+        handed_.erase(handed_.begin(), handed_.end() - (std::ptrdiff_t)keep_handed);
+    if (reserved_.size() > keep_reserved)
+        reserved_.erase(reserved_.begin(), reserved_.end() - (std::ptrdiff_t)keep_reserved);
     /* At most every 100 ms: a sweep walks every session's chain. */
     if (dead_pending_) {
         const uint64_t now = rad_mono_ns();
@@ -838,9 +929,19 @@ void PrefixCache::begin_step() {
     }
 }
 
+void PrefixCache::step_holds(size_t* handed, size_t* reserved) const {
+    if (handed) *handed = handed_.size();
+    if (reserved) *reserved = reserved_.size();
+}
+
 int64_t PrefixCache::sweep_dead() {
     dead_pending_ = false;
-    if (!enabled_ || !has_linear_ || !tiers_ || block_size_ <= 0) return 0;
+    if (!sweeps_dead()) return 0;
+    /* Upstream #815 (Kezi): a sweep retires the snapshots past what a lookup can reach, and each
+     * of those is its session's deepest for the moment it goes: it must not arm the sweep it is
+     * part of (retire_ckpt). The body has one way out, below. */
+    const bool was_sweeping = sweeping_;
+    sweeping_ = true;
     /* Scan once to collect rows that need cleanup and hash their reachable prefixes, then mark
      * blocks needed by any session's retained prefix [0, need) in linear time instead of
      * O(rows^2 * head). Counting only retained prefixes (never dead [resume, reach) tails)
@@ -885,7 +986,6 @@ int64_t PrefixCache::sweep_dead() {
         damaged.push_back({ id, chain, static_cast<int64_t>(reach), resume, false });
         damaged_need.emplace(id, static_cast<size_t>(resume));
     });
-    if (damaged.empty()) return 0;
     if (!owners.empty()) {
         tiers_->for_each_session([&](uint64_t id, const std::vector<BlockHash>& chain) {
             size_t limit = chain.size();
@@ -1012,6 +1112,7 @@ int64_t PrefixCache::sweep_dead() {
             tiers_->cut_session(row.id, resume, resume * block_size_);
         }
     }
+    sweeping_ = was_sweeping;
     stats_.dead += gone;
     stats_.ckpt_dead += ck_gone;
     if (gone || ck_gone)
@@ -1027,18 +1128,20 @@ int PrefixCache::rebind(const BlockHash& key, const std::vector<int32_t>& blocks
     for (int32_t b : blocks) if (b < 0) return RAD_E_INVAL;
     /* The reservation's reference becomes the cache's: KVManager::reserve_block left each block at
      * refcount one with no sequence attached, and the cache's release path frees it from now on.
-     * No extra retain. */
+     * No extra retain. If another sequence republished this key in VRAM while the restore was in
+     * flight (`e.in_lru` is already true), leave the live resident blocks intact and report
+     * RAD_E_STATE so the caller releases its redundant reservations without forgetting the reborn
+     * tier record. */
     Entry& e = it->second;
+    if (e.in_lru) return RAD_E_STATE;
     e.blocks = blocks;
     for (size_t k = 0; k < entry_groups_.size(); ++k)
         kv_->cache_reserved_block(entry_groups_[k], blocks[k]);
-    if (!e.in_lru) {
-        /* A restore is a use: a request is about to hit it. */
-        e.used_ns = rad_mono_ns();
-        lru_.push_back(key);
-        e.lru = std::prev(lru_.end());
-        e.in_lru = true;
-    }
+    /* A restore is a use: a request is about to hit it. */
+    e.used_ns = rad_mono_ns();
+    lru_.push_back(key);
+    e.lru = std::prev(lru_.end());
+    e.in_lru = true;
     return RAD_OK;
 }
 
@@ -1100,6 +1203,22 @@ int64_t PrefixCache::evict_lru(int64_t n) {
 }
 
 int64_t PrefixCache::trim(int64_t n_entries) { return trim_sparing(n_entries, nullptr); }
+
+int64_t PrefixCache::trim_sparing(const std::vector<int32_t>& tokens,
+                                  const std::vector<MMContentKey>& mm,
+                                  int64_t n_tokens, int64_t n_entries) {
+    if (!enabled_ || n_entries <= 0 || block_size_ <= 0) return 0;
+    const int64_t lim = std::min<int64_t>(n_tokens, (int64_t)tokens.size());
+    const int64_t n_full = lim > 0 ? lim / block_size_ : 0;
+    if (n_full <= 0 && held_.empty()) return trim_sparing(n_entries, nullptr);
+    std::unordered_set<BlockHash, BlockHashHash> spare;
+    if (n_full > 0) {
+        const std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
+        spare.insert(hs.begin(), hs.end());
+    }
+    for (const auto& h : held_) spare.insert(h.first);
+    return trim_sparing(n_entries, &spare);
+}
 
 int64_t PrefixCache::trim_sparing(int64_t n_entries,
                                   const std::unordered_set<BlockHash, BlockHashHash>* spare) {
@@ -1367,6 +1486,9 @@ int64_t PrefixCache::retain(uint64_t session) {
         if (handed(a.second) || reserved(a.second)) { kept.push_back(a.second); continue; }
         auto e = ck_by_prefix_.find(a.second);
         if (e == ck_by_prefix_.end()) continue;
+        /* Keep slots pinned by an in-progress off-lock prefix-cache save so retention does not
+         * drop snapshots whose memory cannot be reclaimed until the write finishes. */
+        if (kv_ && kv_->checkpoint_pinned(e->second.slot)) { kept.push_back(a.second); continue; }
         /* And one a lookup resumed from since the session's tip was written. The policy places
          * its ladder from the tip, but a later turn that resumed below the tip has left this
          * chain there (a rewritten last message), and its next turn most likely resumes there
@@ -1403,6 +1525,11 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
     }
     auto existing = ck_by_prefix_.find(prefix);
     if (existing != ck_by_prefix_.end()) {
+        /* Never overwrite a slot in-place while an off-lock prefix-cache save is reading it. */
+        if (kv_->checkpoint_pinned(existing->second.slot)) {
+            ++stats_.ckpt_refused;
+            return RAD_E_FULL;
+        }
         existing->second.used = ++clock_;
         existing->second.used_ns = rad_mono_ns();
         /* Another session's snapshot, this step's save target: retention run by a later
@@ -1430,7 +1557,9 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
              * the anchor every turn resumes from is used each turn. */
             const Ckpt* victim = nullptr;
             for (const auto& kvp : ck_by_prefix_) {
-                if (handed(kvp.first) || reserved(kvp.first)) continue;
+                if (handed(kvp.first) || reserved(kvp.first) ||
+                    kv_->checkpoint_pinned(kvp.second.slot))
+                    continue;
                 if (!victim || kvp.second.used < victim->used) victim = &kvp.second;
             }
             if (!victim) {
@@ -1486,6 +1615,15 @@ void PrefixCache::commit_checkpoint(const BlockHash& prefix) {
 
 void PrefixCache::retire_ckpt(std::unordered_map<BlockHash, Ckpt, BlockHashHash>::iterator it) {
     if (it == ck_by_prefix_.end()) return;
+    /* A session's deepest valid snapshot is what let a lookup reach its chain's end. Taking it is
+     * a loss nothing else recorded: the blocks are still resident and still indexed, so a lookup
+     * goes on advertising them while no resume point covers them, and the next turn prefills what
+     * the cache said it had. The store's own LRU takes tips (reserve_checkpoint, store_full), so
+     * this is not a corner; it arms the sweep that gives the tail up. Was it shallower, a deeper
+     * snapshot would still reach it; was it never committed, it was never handed out. */
+    if (!sweeping_ && sweeps_dead() && it->second.valid && is_tip(it->second)) {
+        dead_pending_ = true;
+    }
     /* The tiers record the slot for the session view and must stop naming it before it is reused. */
     if (tiers_) tiers_->release_snapshot(it->first);
     if (it->second.slot >= 0) kv_->free_checkpoint(it->second.slot);
@@ -1531,7 +1669,11 @@ void PrefixCache::unindex_ckpt(uint64_t session, const BlockHash& key) {
 
 void PrefixCache::hold(uint64_t req, const std::vector<int32_t>& tokens,
                        const std::vector<MMContentKey>& mm) {
-    if (!enabled_ || !tiers_ || tokens.empty() || holds_.count(req)) return;
+    if (!enabled_ || !tiers_ || tokens.empty()) return;
+    if (holds_.count(req)) {
+        if (!holds_partial_.count(req)) return;
+        release(req);
+    }
     const int64_t n_full = ((int64_t)tokens.size() - 1) / block_size_;
     const std::vector<BlockHash> hs = chain_all(tokens, mm, n_full);
     std::vector<BlockHash>& mine = holds_[req];
@@ -1542,9 +1684,34 @@ void PrefixCache::hold(uint64_t req, const std::vector<int32_t>& tokens,
         mine.push_back(hs[(size_t)b]);
         ++held_[hs[(size_t)b]];
     }
+    if (mine.empty()) holds_.erase(req);
+}
+
+void PrefixCache::hold_keys(uint64_t req, const std::vector<BlockHash>& keys) {
+    if (!enabled_ || !tiers_ || keys.empty()) return;
+    /* Union newly restored keys into any existing hold for `req` (whether partial or full)
+     * without unholding earlier keys or downgrading a full hold's classification. This ensures
+     * keys that entered the cache after an earlier full-chain hold() still stay pinned against
+     * drop_clean() until admission runs. */
+    const bool had_full = holds_.count(req) && !holds_partial_.count(req);
+    std::vector<BlockHash>& mine = holds_[req];
+    std::unordered_set<BlockHash, BlockHashHash> seen(mine.begin(), mine.end());
+    mine.reserve(mine.size() + keys.size());
+    for (const BlockHash& h : keys) {
+        if (map_.find(h) == map_.end()) continue;
+        if (!seen.insert(h).second) continue;
+        mine.push_back(h);
+        ++held_[h];
+    }
+    if (mine.empty()) {
+        holds_.erase(req);
+    } else if (!had_full) {
+        holds_partial_.insert(req);
+    }
 }
 
 void PrefixCache::release(uint64_t req) {
+    holds_partial_.erase(req);
     auto it = holds_.find(req);
     if (it == holds_.end()) return;
     for (const BlockHash& h : it->second) {
@@ -1656,10 +1823,12 @@ int PrefixCache::release_session(const std::string& label, uint64_t id, int64_t 
             auto it = map_.find(h);
             if (it != map_.end()) {
                 Entry& e = it->second;
-                /* A sequence reads it, or a waiting request restored it and holds it against
-                 * drop_clean: releasing would free nothing and lose the entry under them. Its
+                /* A sequence reads it, a waiting request holds it against drop_clean (in VRAM or
+                 * while restoring from host RAM), or an async promotion is currently in flight:
+                 * releasing would free nothing or race the active DMA restore under them. Its
                  * snapshot stays with it; that request most likely resumes from it. */
-                if (e.in_lru && (shared_with_live(e) || held_.count(h) > 0)) {
+                if (held_.count(h) > 0 || (e.in_lru && shared_with_live(e)) ||
+                    (!e.in_lru && !tiers_->resident_off_device(h))) {
                     ++out->kept_live;
                     if (live_upto == 0) live_upto = b + 1;
                     continue;

@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Brilliance support service v1 ticket and responses",
+  "$defs": {
+    "ticket": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ticket",
+        "expires_at"
+      ],
+      "properties": {
+        "ticket": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._~-]{1,8192}$"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "receipt",
+        "expires_at"
+      ],
+      "properties": {
+        "receipt": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message",
+        "request_id"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "invalid_report",
+            "invalid_challenge",
+            "invalid_ticket",
+            "method_not_allowed",
+            "ticket_conflict",
+            "receipt_removed",
+            "report_too_large",
+            "unsupported_media_type",
+            "rate_limited",
+            "intake_disabled",
+            "service_unavailable"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{8,128}$"
+        },
+        "field": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "ticket_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "turnstile_token"
+      ],
+      "properties": {
+        "turnstile_token": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        }
+      }
+    }
+  }
+}

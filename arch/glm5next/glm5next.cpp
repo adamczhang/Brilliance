@@ -476,7 +476,7 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, Names& nm, int l, bool dra
         c.ring = 4 + g.max_spec;
         RAD_ARCH_TRY(lay.index.declare(b, nm, g, l, m.iw, nm.ckpt("%s.indexer", ap), c, m.latent,
                                        m.tail, &m.index));
-        RAD_ARCH_TRY(lay.mla.declare_finish(b, nm, ap));
+        RAD_ARCH_TRY(lay.mla.declare_finish(b, nm, ap, true, !draft));
     } else {
         KdaState::Src s{ nm.ckpt("%s.q_conv1d.weight", ap), nm.ckpt("%s.k_conv1d.weight", ap),
                          nm.ckpt("%s.v_conv1d.weight", ap), nm.ckpt("%s.A_log", ap),
@@ -509,6 +509,7 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, Names& nm, int l, bool dra
         /* Every routed layer (trunk 3..44, and draft 45 when declared) was probed before the
          * buffers in declare(); reuse its source so no name map is declared twice. */
         MoeQ::Src s = m.moe_src[(size_t)l];
+        s.cfg.iqr_verify = !draft && g.max_spec > 0;
         /* The MoE helper takes a protected bf16 expert's whole width from `n_ff_all`, which the
          * model sets to the dense layers' 12288; an expert is 2048 wide. */
         Geom mg = g;
@@ -844,7 +845,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     // The tower's merged block, so a pass size the core picks itself is whole output rows.
     if (GlmVision::present(meta)) {
         const int64_t k = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
-        if (k > 0) out->enc_merge = k * k;
+        if (k > 0 && k <= INT64_MAX / k) out->enc_merge = k * k;
     }
     out->shape_probe_ok = 1;
     out->tp_attn_rows_ok = 1;

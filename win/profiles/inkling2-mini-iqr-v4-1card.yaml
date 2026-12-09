@@ -25,9 +25,12 @@
 #
 # Plain decoding: set num-speculative-tokens to 0. Greedy text with and without the drafter can
 # differ where two tokens are nearly tied (the IQR GEMMs round by batch shape); each is the model's
-# own greedy text. The drafter's five layers keep a 2048-token window of their own; a prefix hit
-# recomputes it unless `checkpoint-draft-window: true` keeps it in the checkpoint slots (more pinned
-# host memory a slot).
+# own greedy text. The drafter's five layers keep a 2048-token window of their own;
+# `checkpoint-draft-window: true` (since 0.4.2, as in the Qwen4 DFlash2 profiles) keeps it in the
+# checkpoint slots, so a prefix hit restores it instead of recomputing it (more pinned host memory a
+# slot). 0.4.2 turned `draft-hybrid` back off after the speed pass measured 137.6 tok/s at one
+# request with it on, 3.4% below 0.4.1's 142.4 tok/s, on one R9700. With it off again the
+# follow-up measured 142.5 tok/s.
 #
 # The container's earlier forms (StillDeadcode/inkling-2-mini-iq8r with int8 experts, and
 # gostar77/inkling2-mini-i8-dspark-radiance with NVFP4 experts and the release's DSpark drafter)
@@ -51,4 +54,6 @@ models:
     kv-cache-dtype: i8
     num-speculative-tokens: 7
     draft-window: adaptive
+    draft-hybrid: off
+    checkpoint-draft-window: true
     chat-template-kwargs: {"reasoning_effort": "none"}

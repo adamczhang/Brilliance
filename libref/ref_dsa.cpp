@@ -52,10 +52,6 @@ int ref_dsa_query(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
-/* dsa_query's INT8 form (RADIANCE_HY4_INDEXER=int8): the same normalized Hadamard, kept in f32 (no
- * bf16 boundary), then symmetric int8 codes at the row's absmax / 127 (an f32 scale, max(amax,
- * 1e-4) floor), nearest even, clamped to +-127. The codes multiply by the reciprocal of the scale,
- * as the kernels do. */
 int ref_dsa_query_i8(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const auto &x = a->t[0], &q = a->t[1], &s = a->t[2];

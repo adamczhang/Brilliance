@@ -31,6 +31,7 @@
 #include "rad_yarn.h"
 
 #include "abi_layout.h"
+#include "plugin/abi_layout_compat.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -58,8 +59,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 48 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 48, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 49 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 49, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -77,6 +78,15 @@ void print_table(const std::vector<Row>& rows) {
 }
 
 }  /* namespace */
+
+#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+TEST(the_windows_loader_requires_the_current_abi_fingerprint) {
+    CHECK_EQ(RAD_ABI_VERSION, 49u);
+    CHECK(rad::plugin_abi_layout_matches(rad_abi_layout()));
+    CHECK(!rad::plugin_abi_layout_matches(0x9c9e47f4e54c4b19ull));
+    CHECK(!rad::plugin_abi_layout_matches(0x7f149ddad09b7e69ull));
+}
+#endif
 
 /* C and C++ lay every struct out alike: the ABI promises plain C, and a plugin written in C reads
  * the same bytes the engine writes. */
@@ -239,24 +249,23 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
  * see the shard trade test below -- so only its size moved.) */
 TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, ckpt_snap_ok), (size_t)124);
-    /* The bounded-all-reduce field is the latest append; the size moved with it. */
-    CHECK_EQ(sizeof(RadArchProbe), (size_t)192);
+    CHECK_EQ(offsetof(RadArchProbe, gen_filter), (size_t)188);   /* ABI 49 */
     CHECK_EQ(offsetof(RadBatch, ckpt_cut), (size_t)480);
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
 }
 
 /* Brilliance (the Hy4-flash port), appended after upstream's own fields: a chunk planned as
  * layer-sliced sub-steps, and the prefill tail's host mirror. The probe's slicing flag is past
- * upstream's fields (ABI 48: 2.6.0's shard and bounded-all-reduce fields took 128 to 188, so the
- * flag moved from 128 to the tail padding at 188), the build context's declared slice set in the
+ * upstream's fields, including ABI 49's image-filter fields. The build context's slice set uses the
  * tail padding behind dspark_walk (kv_host_tokens is 8-aligned at 224; 2.6.0's trunk_shard and
  * attn_shard follow it), and the batch's tail mirror and layer range past ABI 46's mm_aux -- all
  * read at these offsets by a plugin built against these headers, and none moves an upstream
  * field. */
 TEST(the_slice_layer_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, ar_slots_bounded), (size_t)184);
-    CHECK_EQ(offsetof(RadArchProbe, slice_layers_ok), (size_t)188);
-    CHECK_EQ(sizeof(RadArchProbe), (size_t)192);
+    CHECK_EQ(offsetof(RadArchProbe, gen_filter), (size_t)188);
+    CHECK_EQ(offsetof(RadArchProbe, slice_layers_ok), (size_t)192);
+    CHECK_EQ(sizeof(RadArchProbe), (size_t)200);
     CHECK_EQ(offsetof(RadBuildCtx, dspark_walk), (size_t)216);
     CHECK_EQ(offsetof(RadBuildCtx, layer_slices), (size_t)220);
     CHECK_EQ(offsetof(RadBuildCtx, kv_host_tokens), (size_t)224);
@@ -267,11 +276,11 @@ TEST(the_slice_layer_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadBatch, mm_aux), (size_t)512);
     CHECK_EQ(offsetof(RadEncoderDecl, n_aux), (size_t)64);
     CHECK_EQ(offsetof(RadEncoderDecl, aux_out), (size_t)72);
-    /* Brilliance's Hy4-flash fields, after ABI 46's. */
-    CHECK_EQ(offsetof(RadBatch, prefill_tail_h), (size_t)544);
-    CHECK_EQ(offsetof(RadBatch, layer_lo), (size_t)552);
-    CHECK_EQ(offsetof(RadBatch, layer_hi), (size_t)556);
-    CHECK_EQ(sizeof(RadBatch), (size_t)560);
+    CHECK_EQ(offsetof(RadBatch, filt_b), (size_t)544);
+    CHECK_EQ(offsetof(RadBatch, prefill_tail_h), (size_t)552);
+    CHECK_EQ(offsetof(RadBatch, layer_lo), (size_t)560);
+    CHECK_EQ(offsetof(RadBatch, layer_hi), (size_t)564);
+    CHECK_EQ(sizeof(RadBatch), (size_t)568);
 }
 
 /* Krea 2 reference attention: the generator batch's bias and per-span timestep pointers sit past
@@ -314,3 +323,20 @@ TEST(the_trunk_shard_trade_fields_are_appended_past_the_old_ends) {
 }
 
 RAD_TEST_MAIN()
+
+/* Brilliance (draft-042b, --draft-hybrid-max): the head's depth reaches a plugin as the model
+ * metadata key RAD_META_DRAFT_HEAD_SPEC. RadBuildCtx keeps its 240 bytes and its rows.
+ * A plugin that ignores the key declares max_spec. */
+TEST(the_draft_head_spec_key_leaves_the_build_ctx_layout_alone) {
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)240);
+    CHECK_EQ(offsetof(RadBuildCtx, attn_shard), (size_t)236);
+    size_t rows = 0;
+    for (const Row& r : cpp_rows()) {
+        if (r.type != "RadBuildCtx") continue;
+        ++rows;
+        CHECK(r.field.find("head_spec") == std::string::npos);
+        if (r.field.empty()) CHECK_EQ(r.size, (size_t)240);
+    }
+    CHECK(rows > 1);
+    CHECK_EQ(std::string(RAD_META_DRAFT_HEAD_SPEC), std::string("brilliance.draft_head_spec"));
+}

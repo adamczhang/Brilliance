@@ -466,35 +466,49 @@ extern "C" int rad_glm_mla_i8_launch(const RadArgs* a, RadStream stream) {
     /* Sixteen heads a tile: the matrix form, as libr4d's unpaired attend_matrix splits. Otherwise
      * (eight heads, or fewer than eight) the wave form. */
     const bool matrix = heads % 16 == 0 && std::getenv("RADIANCE_GLM_MLA_WAVE") == nullptr;
+    const bool stable = q.shape[0] > 1 && rad_args_geti_or(a, "stable", 0) != 0;
+    const long long split_rows = stable ? 1 : q.shape[0];
     int splits;
     if (matrix) {
-        const long long jobs = q.shape[0] * heads / 16;
+        const long long jobs = split_rows * heads / 16;
         splits = (int)std::min(64LL, (64 + jobs - 1) / jobs);
         splits = (int)std::max(1LL, std::min((long long)splits, (bt.shape[1] * bs + 15) / 16));
         if (!a->scratch || a->scratch_bytes < kMatrixScratch) splits = 1;
     } else {
-        const long long jobs = q.shape[0] * heads;
+        const long long jobs = split_rows * heads;
         splits = (int)std::min(16LL, (256 + jobs - 1) / jobs);
         splits = (int)std::max(1LL, std::min((long long)splits, (bt.shape[1] * bs + 63) / 64));
         if (!a->scratch || a->scratch_bytes < kScratch) splits = 1;
     }
+    const int rows = (int)q.shape[0];
+    /* Verification uses each row's one-token split and merge order. Reuse the usual scratch
+     * by running as many independent rows at a time as it can hold. */
+    const int chunk = stable && splits > 1
+                          ? (int)std::min<int64_t>(rows, a->scratch_bytes / (heads * splits * PART * 4))
+                          : rows;
     Meta m{ q.stride[0],  q.stride[1],     kv.stride[0],  kv.stride[2],
             bt.stride[0], bt.stride[1],    len.stride[0], o.stride[0],
             o.stride[1],  (int)q.shape[0], (int)heads,    (int)bt.shape[1],
             (int)bs,      (int)kv.shape[0], splits,       scale };
-    int rc = matrix
-                 ? R4D_EMIT(stream, attend_matrix_i8, dim3(m.rows, m.heads / 16, m.splits),
-                            dim3(128), 0, (const uint16_t*)q.data, (const int8_t*)kv.data,
-                            (const int*)bt.data, (const int*)len.data, (uint16_t*)o.data,
-                            (float*)a->scratch, m)
-                 : R4D_EMIT(stream, attend_i8, dim3(m.rows, (m.heads + 3) / 4, m.splits),
-                            dim3(128), 0, (const uint16_t*)q.data, (const int8_t*)kv.data,
-                            (const int*)bt.data, (const int*)len.data, (uint16_t*)o.data,
-                            (float*)a->scratch, m);
-    if (rc == RAD_OK && splits > 1)
-        rc = R4D_EMIT(stream, merge, dim3(m.rows, (m.heads + 3) / 4), dim3(128), 0,
-                      (const float*)a->scratch, (uint16_t*)o.data, m);
-    return rc;
+    for (int first = 0; first < rows; first += chunk) {
+        m.rows = std::min(chunk, rows - first);
+        const auto* query = (const uint16_t*)q.data + first * q.stride[0];
+        const auto* table = (const int*)bt.data + first * bt.stride[0];
+        const auto* length = (const int*)len.data + first * len.stride[0];
+        auto* out = (uint16_t*)o.data + first * o.stride[0];
+        int rc = matrix
+                     ? R4D_EMIT(stream, attend_matrix_i8, dim3(m.rows, m.heads / 16, m.splits),
+                                dim3(128), 0, query, (const int8_t*)kv.data, table, length, out,
+                                (float*)a->scratch, m)
+                     : R4D_EMIT(stream, attend_i8, dim3(m.rows, (m.heads + 3) / 4, m.splits),
+                                dim3(128), 0, query, (const int8_t*)kv.data, table, length, out,
+                                (float*)a->scratch, m);
+        if (rc == RAD_OK && splits > 1)
+            rc = R4D_EMIT(stream, merge, dim3(m.rows, (m.heads + 3) / 4), dim3(128), 0,
+                          (const float*)a->scratch, out, m);
+        if (rc != RAD_OK) return rc;
+    }
+    return RAD_OK;
 }
 
 /* mla_attn over the rotated int6 latent cache: q [M, heads, 512] bf16, kv [pages, 1, block_size,

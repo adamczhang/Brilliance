@@ -11,6 +11,7 @@
 #include "r4d_common.h"
 #include "rad_yarn.h"
 #include "r4d_chain.h"
+#include "r4d_row_i8.h"   // the int8 latent row (X-07, RadianceHy4Flash)
 
 #include <cmath>
 #include <cstdlib>
@@ -158,7 +159,10 @@ struct MlaRowFront {
     uint32_t L, R, pitch, block_size, n_blocks, plane;
     float eps, theta, rscale;
     int mode, gptj, s0, s1, s2, n_sec;
-    int pad_;                 // no tail padding: a kernel's by-value struct is audited byte for byte
+    /* X-07 (RadianceHy4Flash, Code000): the cache's row is the rotated int8 latent form
+     * (r4d_row_i8.h) rather than K then V as bf16. 0 -- the zero-initialised default of every
+     * existing caller -- keeps the bf16 row. */
+    int i8;
 };
 static_assert(sizeof(MlaRowFront) == 104, "MlaRowFront has padding");
 template <bool WF32, class CH>
@@ -171,8 +175,29 @@ __global__ __launch_bounds__(kThreads) void mla_row_front_kernel(MlaRowFront p) 
               p.pitch, p.mode, p.s0, p.s1, p.s2, p.n_sec, p.plane, RadYarn{}, RadLlama3{}, 0u, 0);
     __syncthreads();
     const uint32_t half = (p.L + p.R) / 2;
-    kv_store_body(p.row, p.row + half, p.slot, p.kv, half, 1u, p.block_size, p.n_blocks, p.pitch,
-                  p.pitch);
+    if (!p.i8) {
+        kv_store_body(p.row, p.row + half, p.slot, p.kv, half, 1u, p.block_size, p.n_blocks,
+                      p.pitch, p.pitch);
+    } else {
+        /* X-07: the int8 row, quantised from the bf16 columns the norm and the rotary have just
+         * written to the row, so this store, kv_store and kv_store_streamed write the same bytes
+         * (r4d_row_i8.h); the rope columns go in unquantised. kv_store_body's rule: a negative slot
+         * is padding and stores nothing. The slot is uniform over the block. */
+        const uint32_t m = blockIdx.x;
+        const int32_t sl = p.slot[m];
+        if (sl >= 0 && (uint32_t)sl / p.block_size < p.n_blocks) {
+            const size_t base = (size_t)((uint32_t)sl / p.block_size) * p.block_size +
+                                (uint32_t)sl % p.block_size;
+            uint8_t* __restrict__ c8 =
+                (uint8_t*)p.kv + base * (size_t)r4d_row_i8::row_bytes((int)p.L, (int)p.R);
+            const uint16_t* yr = p.row + (size_t)m * p.pitch;
+            r4d_row_i8::quant_row<kThreads>(yr, c8 + r4d_row_i8::codes_offset(),
+                                           (float*)(c8 + r4d_row_i8::scales_offset((int)p.L)),
+                                           p.L);
+            uint16_t* __restrict__ d = (uint16_t*)(c8 + r4d_row_i8::rope_offset((int)p.L));
+            for (uint32_t i = threadIdx.x; i < p.R; i += kThreads) d[i] = yr[p.L + i];
+        }
+    }
     if (CH::on) r4d_chain_done();
 }
 
@@ -202,7 +227,9 @@ extern "C" int r4d_rad_mla_row_norm_rope_store(const RadArgs* a, RadStream s) {
     R4D_NEED(dt_bf16(row));
     R4D_NEED(dt_i32(pos));
     R4D_NEED(dt_i32(sm));
-    R4D_NEED(dt_bf16(kv));
+    /* The cache is the bf16 row K then V, or -- X-07 -- the int8 latent row (r4d_row_i8.h). */
+    if (kv->dtype != RAD_BF16 && kv->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
+    const bool kvi8 = kv->dtype == RAD_I8;
     if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
     if (!r4d_contig(w) || !r4d_contig(sm) || !r4d_contig(kv)) return R4D_NO(RAD_E_STRIDE);
     if (pos->rank == 2 ? pos->stride[1] != 1 : pos->stride[0] != 1) return R4D_NO(RAD_E_STRIDE);
@@ -239,8 +266,15 @@ extern "C" int r4d_rad_mla_row_norm_rope_store(const RadArgs* a, RadStream s) {
         if (mc != 3 || n_sec != 3 || pos->shape[0] < 3) return R4D_NO(RAD_E_SHAPE);
         plane = (int)(pos->stride[0] >= pos->shape[1] ? pos->stride[0] : pos->shape[1]);
     }
-    if (kv->rank != 4 || kv->shape[1] != 1 || kv->shape[2] != bs || kv->shape[3] != L + R)
-        return R4D_NO(RAD_E_SHAPE);
+    if (kv->rank != 4 || kv->shape[1] != 1 || kv->shape[2] != bs) return R4D_NO(RAD_E_SHAPE);
+    /* The bf16 row is the row's L + R columns; the int8 row is codes, scales and the rope columns
+     * as they are, so its extent is another number and its row must start 16-byte aligned. */
+    if (kvi8) {
+        if (L % (long long)r4d_row_i8::kBlock ||
+            kv->shape[3] != r4d_row_i8::row_bytes((int)L, (int)R))
+            return R4D_NO(RAD_E_SHAPE);
+        if (!r4d_aligned(kv->data, 16)) return R4D_NO(RAD_E_ALIGN);
+    } else if (kv->shape[3] != L + R) return R4D_NO(RAD_E_SHAPE);
     const double theta = r4d_getf(a, "theta", 10000.0), eps = r4d_getf(a, "eps", 1e-6),
                  scale = r4d_getf(a, "scale", 1.0);
     if (!(theta > 0.0) || !(eps >= 0.0) || !(scale > 0.0)) return R4D_NO(RAD_E_INVAL);
@@ -253,6 +287,7 @@ extern "C" int r4d_rad_mla_row_norm_rope_store(const RadArgs* a, RadStream s) {
     p.block_size = (uint32_t)bs; p.n_blocks = (uint32_t)kv->shape[0]; p.plane = (uint32_t)plane;
     p.eps = (float)eps; p.theta = (float)theta; p.rscale = (float)scale;
     p.mode = mc; p.gptj = gptj; p.s0 = sec[0]; p.s1 = sec[1]; p.s2 = sec[2]; p.n_sec = n_sec;
+    p.i8 = kvi8 ? 1 : 0;
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && T <= 64;
 #define R4D_MRF(WF_, CH_)                                                                          \
     R4D_EMIT(s, (mla_row_front_kernel<WF_, CH_>), dim3((uint32_t)T), dim3(kThreads), 0, p)

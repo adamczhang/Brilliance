@@ -72,6 +72,7 @@ set(AVX_KERNEL_SRC
   avx_ds41.cpp
   avx_ggml.cpp
   avx_attn_res.cpp
+  avx_hy4.cpp
 )
 
 # The flag sets, written out because each states which instructions the object may contain.

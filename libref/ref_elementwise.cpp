@@ -331,19 +331,16 @@ int ref_grid_embed_cpe(const RadArgs* a, RadStream) { return grid_embed_bilinear
  * position embedding, vLLM's inkling2 kernel. Prefix rows as grid_embed_cpe's. */
 int ref_grid_embed_hw(const RadArgs* a, RadStream) { return grid_embed_bilinear(a, false); }
 
-/* grid_embed_sf: Hy4-flash's position embedding. The table resampled as torch's
- * F.interpolate(mode="bilinear", align_corners=False) with an explicit scale_factor of
- * (size + offset) / side per axis -- no antialias, and the output side is floor(side * scale) =
- * size. Because the scale is given, torch maps output pixel i to src = (i + 0.5) / scale - 0.5 with
- * 1 / scale computed in f64 and rounded to f32 (area_pixel_compute_scale), not side / size: the
- * offset shifts the whole sampling grid; an axis whose size is the table's keeps scale 1 (torch's
- * identity there, measured on 2.15). src clamps at 0, the upper tap into the table; the row
- * blended first; f32, rounded once to x's dtype before the add. */
+/* ------------------------------------------------------------------ grid_embed_pad */
+/* Half-pixel-centre bilinear (align_corners=False) with grid_sample's padding_mode="zeros". */
+int ref_grid_embed_pad(const RadArgs* a, RadStream) { return grid_embed_4tap(a, true); }
+
+/* ------------------------------------------------------------------ grid_embed_sf */
+/* Bilinear resample with explicit scale factor (size + offset) / side per axis (align_corners=False). */
 static void sf_taps(int64_t at, int64_t size, int64_t side, double offset, int64_t t[2],
                     float w[2]) {
     if (size < 1) size = 1;
     at = at < 0 ? 0 : (at >= size ? size - 1 : at);
-    /* An axis that keeps its size is torch's identity (scale 1), whatever the stated factor. */
     const float inv = size == side ? 1.0f : (float)(1.0 / (((double)size + offset) / (double)side));
     float src = inv * ((float)at + 0.5f) - 0.5f;
     if (src < 0.0f) src = 0.0f;
@@ -358,48 +355,35 @@ static void sf_taps(int64_t at, int64_t size, int64_t side, double offset, int64
 }
 
 int ref_grid_embed_sf(const RadArgs* a, RadStream) {
-    if (!have(a, 3)) return RAD_E_INVAL;
-    const RadTensor *x = &a->t[0], *tab = &a->t[1], *crd = &a->t[2];
-    const int64_t n = p_int(a, "n", tab->rank ? tab->shape[tab->rank - 1] : 0);
-    const int64_t side = p_int(a, "side", 0);
-    /* f64 as declared: 1 / scale is formed in double, as torch forms it. */
+    GridEmbedCtx G;
+    RAD_REF_TRY(grid_embed_setup(a, &G));
     const RadParam* po = p_find(a, "offset");
     const double offset = !po ? 0.0 : po->kind == RAD_P_F64 ? po->dval
                         : po->kind == RAD_P_INT ? (double)po->ival
                         : po->kind == RAD_P_STR && po->sval ? std::strtod(po->sval, nullptr) : 0.0;
-    if (n <= 0 || side <= 0 || numel(tab) < side * side * n) return RAD_E_SHAPE;
     if (!std::isfinite(offset) || offset <= -1.0) return RAD_E_INVAL;
-    const int64_t rows = rows_of(x, n);
-    if (rows <= 0 || crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < rows)
-        return RAD_E_SHAPE;
-    const int64_t cs = crd->stride[0], ms = crd->stride[1];
-    const int64_t ts = laststride(tab);
 
-    REF_PAR_FOR(rows * n * 4)
-    for (int64_t r = 0; r < rows; ++r) {
+    REF_PAR_FOR(G.rows * G.n * 4)
+    for (int64_t r = 0; r < G.rows; ++r) {
         int64_t g[4];
-        for (int c = 0; c < 4; ++c) g[c] = ld_int(crd->dtype, crd->data, c * cs + r * ms);
+        for (int c = 0; c < 4; ++c) g[c] = ld_int(G.crd->dtype, G.crd->data, c * G.cs + r * G.ms);
         int64_t th[2], tw[2];
         float wh[2], ww[2];
-        sf_taps(g[0], g[2], side, offset, th, wh);
-        sf_taps(g[1], g[3], side, offset, tw, ww);
-        const int64_t xb = rowoff(x, r, n), xs = laststride(x);
+        sf_taps(g[0], g[2], G.side, offset, th, wh);
+        sf_taps(g[1], g[3], G.side, offset, tw, ww);
+        const int64_t xb = rowoff(G.x, r, G.n), xs = laststride(G.x);
         auto at = [&](int64_t y, int64_t c, int64_t i) {
-            return ldt(tab, rowoff(tab, y * side + c, n) + i * ts);
+            return ldt(G.tab, rowoff(G.tab, y * G.side + c, G.n) + i * G.ts);
         };
-        for (int64_t i = 0; i < n; ++i) {
+        for (int64_t i = 0; i < G.n; ++i) {
             const float r0 = ww[0] * at(th[0], tw[0], i) + ww[1] * at(th[0], tw[1], i);
             const float r1 = ww[0] * at(th[1], tw[0], i) + ww[1] * at(th[1], tw[1], i);
-            const float pe = round_dt(x->dtype, wh[0] * r0 + wh[1] * r1);
-            stt(x, xb + i * xs, ldt(x, xb + i * xs) + pe);
+            const float pe = round_dt(G.x->dtype, wh[0] * r0 + wh[1] * r1);
+            stt(G.x, xb + i * xs, ldt(G.x, xb + i * xs) + pe);
         }
     }
     return RAD_OK;
 }
-
-/* ------------------------------------------------------------------ grid_embed_pad */
-/* Half-pixel-centre bilinear (align_corners=False) with grid_sample's padding_mode="zeros". */
-int ref_grid_embed_pad(const RadArgs* a, RadStream) { return grid_embed_4tap(a, true); }
 
 /* ------------------------------------------------------------------ posemb_resample */
 /* A learned S_h x S_w position table resampled to a T_h x T_w grid and written out as a table of
