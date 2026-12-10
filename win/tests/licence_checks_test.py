@@ -293,6 +293,24 @@ class NativePathAuditTest(unittest.TestCase):
         self.assertNotIn("accepted vendor path", "\n".join(changed.notes))
         self.assertIn(f"FixtureVendor appears in 1 files ({path})", "\n".join(changed.warnings))
 
+    def test_vendor_path_regex_requires_exact_literal_location_and_bytes(self):
+        path = "tools/goose/goose.exe"
+        other = "tools/goose/goose-acp.exe"
+        pattern = r"C:\\Users\\[^\\\s]+"
+        expression = pattern.encode("ascii") + b"\0"
+        partial = expression[:-1] + b"unexpected\0"
+        pinned = expression + partial
+        records = {path: {"sha256": hashlib.sha256(pinned).hexdigest(), "accounts": [],
+                          "path_regex_literals": [pattern]}}
+        with patch("package_audit.accepted_vendor_paths", return_value=records):
+            approved = self.audit({path: pinned})
+            other_path = self.audit({other: pinned})
+            changed = self.audit({path: pinned + b"changed binary"})
+        self.assertIn("accepted vendor pattern", "\n".join(approved.notes))
+        self.assertEqual(len(approved.warnings), 1)  # The similar expression still warns.
+        self.assertNotIn("accepted vendor pattern", "\n".join(other_path.notes + changed.notes))
+        self.assertTrue(other_path.warnings and changed.warnings)
+
 
 if __name__ == "__main__":
     Path(os.environ["RAD_TEST_TMPDIR"]).mkdir(parents=True, exist_ok=True)

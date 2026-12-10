@@ -840,6 +840,7 @@ void attn_reduce(const Args A, long long nrows)
     const long long total = nrows * A.n_head;
     if (idx >= total) return;
     const long long row = idx / A.n_head, h = idx - row * A.n_head;
+    if (A.cu && row >= ld_ix(A.cu, (size_t)A.n_seq)) return;
     const int s = seq_of_row(A, (int)row);            /* row / q_len with a null descriptor */
     const long long ctx = ld_ix(A.su, (size_t)s);
     const int jend_all = (int)(ctx < A.jcap ? ctx : A.jcap);
@@ -891,10 +892,10 @@ void attn_reduce(const Args A, long long nrows)
 
 namespace {
 
-int fill(Args& A, long q, long kv, long bt, long seqused, long k_desc, long v_desc, long cu,
-         long rows, int num_seqs, int q_len, int head_dim, int gqa, int n_head, int block_size,
+int fill(Args& A, long long q, long long kv, long long bt, long long seqused, long long k_desc, long long v_desc, long long cu,
+         long long rows, int num_seqs, int q_len, int head_dim, int gqa, int n_head, int block_size,
          int bt_cols, int bt_rs, int bt_cs, int max_ctx, int window, int causal, float scale,
-         int kv_dt, long q_ld, long out_ld, int splits, long scratch, int waves)
+         int kv_dt, long long q_ld, long long out_ld, int splits, long long scratch, int waves)
 {
     A = Args{};
     if (head_dim != kHeadDim) return -2;                            /* RAD_E_SHAPE */
@@ -949,7 +950,7 @@ int fill(Args& A, long q, long kv, long bt, long seqused, long k_desc, long v_de
     /* RAD_R3D_TRACE: the table geometry and the walk's reach (jcap). A short jcap means the table
      * is narrower than the sequence, a plan fact rather than a kernel one. */
     if (r3d_trace_on())
-        std::fprintf(stderr, "[r3d] attn: q_len %d rows %ld n_seq %d bs %d bt cols %d pitch %d "
+        std::fprintf(stderr, "[r3d] attn: q_len %d rows %lld n_seq %d bs %d bt cols %d pitch %d "
                              "cstride %d max_ctx %d -> jcap %d\n", q_len, rows, num_seqs,
                      block_size, bt_cols, bt_rs, bt_cs, max_ctx, A.jcap);
     {   /* RAD_R3D_TRACE: a one-record hipMalloc buffer the kernel writes and launch() reads back,
@@ -1043,7 +1044,7 @@ int pick_splits(int tiles, int num_seqs, int kv_heads)
 
 static void dev_speak(const DevRec& r);   /* prints a DevRec; defined with the ring below */
 
-int launch(const Args& A, long out, long stream)
+int launch(const Args& A, long long out, long long stream)
 {
     Args B = A;
     B.out = (uint16_t*)(uintptr_t)out;
@@ -1151,11 +1152,11 @@ int launch(const Args& A, long out, long stream)
 
 }  // namespace
 
-extern "C" int r3d_attn_decode_h128(long q, long kv, long bt, long seqused, long k_desc,
-                                    long v_desc, long cu, long out, int num_seqs, int q_len,
+extern "C" int r3d_attn_decode_h128(long long q, long long kv, long long bt, long long seqused, long long k_desc,
+                                    long long v_desc, long long cu, long long out, int num_seqs, int q_len,
                                     int head_dim, int gqa, int n_head, int block_size, int bt_cols, int bt_rs, int bt_cs, int max_ctx,
-                                    int window, int causal, float scale, int kv_dt, long q_ld,
-                                    long out_ld, int splits, long scratch, long stream)
+                                    int window, int causal, float scale, int kv_dt, long long q_ld,
+                                    long long out_ld, int splits, long long scratch, long long stream)
 {
     /* With `cu` (the ragged descriptor) `q_len` is the query plane's row count (see the launchers'
      * header) and a sequence's rows are cu[s+1] - cu[s]. The width and split count are picked on
@@ -1178,11 +1179,11 @@ extern "C" int r3d_attn_decode_h128(long q, long kv, long bt, long seqused, long
     return launch(A, out, stream);
 }
 
-extern "C" int r3d_attn_prefill_h128(long q, long kv, long bt, long seqused, long k_desc,
-                                     long v_desc, long cu, long out, int num_seqs, int q_len,
+extern "C" int r3d_attn_prefill_h128(long long q, long long kv, long long bt, long long seqused, long long k_desc,
+                                     long long v_desc, long long cu, long long out, int num_seqs, int q_len,
                                      int head_dim, int gqa, int n_head, int block_size, int bt_cols, int bt_rs, int bt_cs,
                                      int max_ctx, int window, int causal, float scale, int kv_dt,
-                                     long q_ld, long out_ld, long scratch, long stream)
+                                     long long q_ld, long long out_ld, long long scratch, long long stream)
 {
     (void)scratch;                       /* the prefill kernel has no split pass, so no partials */
     /* Four waves with or without a descriptor. A rectangular prefill's q_len is the whole chunk, so
@@ -1624,14 +1625,14 @@ int attn_shim(const RadArgs* a, RadStream s, bool decode)
                                head_dim, gqa, n_head, block_size, (int)bt_cols, (int)bt_rs,
                                (int)bt_cs, max_ctx, window, causal, scale,
                                (int)KV->dtype, qld, old, splits,
-                               (long)(uintptr_t)(splits > 1 ? a->scratch : nullptr),
-                               (long)(uintptr_t)s)
+                               (long long)(uintptr_t)(splits > 1 ? a->scratch : nullptr),
+                               (long long)(uintptr_t)s)
         : r3d_attn_prefill_h128(r3d_addr(Q), r3d_addr(KV), r3d_addr(BT), r3d_addr(SU),
                                 r3d_addr(KDS), r3d_addr(VDS), r3d_addr(CU), r3d_addr(O), (int)n_seq,
                                 (int)(ragged ? rows : q_len), head_dim, gqa, n_head, block_size,
                                 (int)bt_cols, (int)bt_rs, (int)bt_cs, max_ctx, window,
                                 causal, scale, (int)KV->dtype, qld, old,
-                                (long)(uintptr_t)nullptr, (long)(uintptr_t)s);
+                                (long long)(uintptr_t)nullptr, (long long)(uintptr_t)s);
     if (e == 0) return RAD_OK;
     return R3D_NO(e == -1 ? RAD_E_DTYPE : e == -2 ? RAD_E_SHAPE
                         : e == -3 ? RAD_E_ALIGN : e == -4 ? RAD_E_DEVICE

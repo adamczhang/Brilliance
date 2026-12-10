@@ -294,10 +294,10 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(8) void gemm_q_reduce(
  * scale row (0 = group). `sk` splits K (0 = the widest legal), `nt` picks the weight load's
  * lowering, `scratch` is the f32 partial arena, sk * M * N * 4 bytes, required when sk > 1. Returns
  * 0, -1 a null pointer, -2 an unsupported shape, -3 an unreadable pitch, -4 HIP failed. */
-extern "C" int r3d_gemm_nt_q_fp8_ex(long a, long a_scale, long b, long b_scale, long y, int M,
+extern "C" int r3d_gemm_nt_q_fp8_ex(long long a, long long a_scale, long long b, long long b_scale, long long y, int M,
                                     int N, int K, int group, int pb1, int pb2, int a_ld, int y_ld,
-                                    int sk, int nt, long scratch, int bs_dt, long stream,
-                                    long bias)
+                                    int sk, int nt, long long scratch, int bs_dt, long long stream,
+                                    long long bias)
 {
     if (!a || !b || !b_scale || !y) return -1;
     if (M < 1 || N < 1 || K < 1) return -2;
@@ -486,9 +486,9 @@ extern "C" int r3d_rad_gemm_nt_q_fp8(const RadArgs* a, RadStream s)
     const int e = r3d_gemm_nt_q_fp8_ex(r3d_addr(A), r3d_addr(AS), r3d_addr(B), r3d_addr(BS),
                                     r3d_addr(Y), (int)M, (int)N, (int)K, (int)group, (int)pb1,
                                     (int)pb2, (int)a_ld, (int)y_ld, sk, c.nt,
-                                    (long)(uintptr_t)(sk > 1 ? a->scratch : nullptr),
+                                    (long long)(uintptr_t)(sk > 1 ? a->scratch : nullptr),
                                     (int)BS->dtype,        /* bf16 weight_scale_inv or f32 */
-                                    (long)(uintptr_t)s, 0);
+                                    (long long)(uintptr_t)s, 0);
     if (e == 0) return RAD_OK;
     return R3D_NO(e == -1 ? RAD_E_INVAL : e == -2 ? RAD_E_SHAPE
                         : e == -3 ? RAD_E_STRIDE : RAD_E_DEVICE);

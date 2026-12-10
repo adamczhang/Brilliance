@@ -28,12 +28,12 @@ extern "C" int r3d_rad_gemm_nt_q_short_fp8(const RadArgs* a, RadStream s)
     const int bs_dt = BS->dtype;
 
     // Short-prompt rule: force sk=1 (no split)
-    int rc = r3d_gemm_nt_q_fp8_ex((long)(uintptr_t)r3d_p(A),
-                                   AS ? (long)(uintptr_t)r3d_p(AS) : 0,
-                                   (long)(uintptr_t)r3d_p(B),
-                                   (long)(uintptr_t)r3d_p(BS),
-                                   (long)(uintptr_t)r3d_wp(Y),
+    int rc = r3d_gemm_nt_q_fp8_ex((long long)(uintptr_t)r3d_p(A),
+                                   AS ? (long long)(uintptr_t)r3d_p(AS) : 0,
+                                   (long long)(uintptr_t)r3d_p(B),
+                                   (long long)(uintptr_t)r3d_p(BS),
+                                   (long long)(uintptr_t)r3d_wp(Y),
                                    M, N, K, group, pb1, pb2, a_ld, y_ld,
-                                   1, 1, 0, bs_dt, (long)(uintptr_t)s, 0);
+                                   1, 1, 0, bs_dt, (long long)(uintptr_t)s, 0);
     return rc == 0 ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }

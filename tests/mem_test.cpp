@@ -3482,6 +3482,31 @@ TEST(a_reservation_this_step_survives_retention) {
     CHECK(!still_192);
 }
 
+/* Two entries in the same step reaching the same checkpoint prefix must not alias one uncommitted
+ * slot: the second reservation is refused with RAD_E_STATE so aborting one entry cannot retire or
+ * doom the other's in-flight save. */
+TEST(same_step_duplicate_checkpoint_reservation_does_not_alias) {
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/4);
+    const auto a = tok_run(7373, 16 * 5);
+    const std::vector<BlockHash> hs = chain_of(a);
+
+    f.pc.begin_step();
+    int32_t s1 = -1, s2 = -1;
+    CHECK_OK(f.pc.reserve_checkpoint(1, 64, hs[3], &s1));
+    CHECK(s1 >= 0);
+    CHECK_EQ(f.pc.reserve_checkpoint(2, 64, hs[3], &s2), RAD_E_STATE);
+    CHECK_EQ(s2, -1);
+    f.pc.commit_checkpoint(hs[3]);
+    CHECK(f.kv.checkpoint_held(s1));
+
+    /* Next step may re-reserve the now-committed prefix cleanly. */
+    f.pc.begin_step();
+    int32_t s3 = -1;
+    CHECK_OK(f.pc.reserve_checkpoint(2, 64, hs[3], &s3));
+    CHECK_EQ(s3, s1);
+    CHECK_EQ(f.pc.reserve_checkpoint(3, 64, hs[3], &s2), RAD_E_STATE);
+}
+
 /* Eviction after retention skips it too. With one slot, the reservation is the only candidate,
  * so a second reservation in the same step is refused instead of taking it; once committed, it
  * is a snapshot like any other and the next step's reservation may take the slot. */
@@ -9026,7 +9051,7 @@ static bool all_bytes(const void* p, int64_t n, unsigned char v) {
 }
 
 TEST(a_saved_prefix_cache_loads_back_into_a_fresh_one) {
-    const std::string path = "/tmp/rad_pcs_test_" + std::to_string(::getpid());
+    const std::string path = radtest::tmp_path("rad_pcs_test_" + std::to_string(::getpid()));
     TierFixture x;
     CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/8));
     const auto a = tok_run(32000, 320);
@@ -9097,7 +9122,7 @@ TEST(a_saved_prefix_cache_loads_back_into_a_fresh_one) {
 }
 
 TEST(prefix_file_off_lock_save_pins_slots_and_load_hardening) {
-    const std::string path = "/tmp/rad_pcs_hardening_" + std::to_string(::getpid());
+    const std::string path = radtest::tmp_path("rad_pcs_hardening_" + std::to_string(::getpid()));
     TierFixture x;
     CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/8));
     const auto a = tok_run(36000, 320);
@@ -9320,6 +9345,90 @@ TEST(sweep_dead_takes_the_tail_a_retired_window_snapshot_left) {
 }
 
 /* A sound row (its end held, a snapshot right there) is left as it is: nothing past its snapshot. */
+TEST(incremental_sweep_checks_the_hash_threshold_between_roots) {
+    TierFixture x(true, 2);
+    x.f.pc.set_policy(std::make_unique<KeepAll>());
+    const auto a = tok_run(30000, 640);
+    const auto b = tok_run(40000, 640);
+    publish_hybrid(x, 1, a, { 640 });
+    publish_hybrid(x, 2, b, { 640 });
+    x.f.kv.free_sequence(1);
+    x.f.kv.free_sequence(2);
+
+    /* Distinct uncached tails keep the trie from folding the conversations into one
+     * leaf. Each root stays below the 1,024-session limit and visits 820 * 41 hashes.
+     * The step must finish that whole root and leave the other for the next step. */
+    constexpr uint64_t forks = 820;
+    auto chain_a = chain_of(a);
+    auto chain_b = chain_of(b);
+    chain_a.emplace_back();
+    chain_b.emplace_back();
+    for (uint64_t i = 0; i < forks; ++i) {
+        chain_a.back() = { 1, i + 1 };
+        chain_b.back() = { 1, i + 1 + forks };
+        x.t.note_session(3 + i * 2, chain_a, 656, i + 1);
+        x.t.note_session(4 + i * 2, chain_b, 656, i + 1);
+    }
+    for (const auto& chain : { chain_a, chain_b }) {
+        uint64_t leaves = 0;
+        x.t.for_each_session_with_root(chain.front(), [&](uint64_t, const std::vector<BlockHash>&) {
+            ++leaves;
+        });
+        REQUIRE_EQ(leaves, forks);
+    }
+    auto next_a = a;
+    auto next_b = b;
+    next_a.push_back(7);
+    next_b.push_back(7);
+    const int32_t ckpt_a = x.f.pc.lookup(next_a, {}).checkpoint_slot;
+    const int32_t ckpt_b = x.f.pc.lookup(next_b, {}).checkpoint_slot;
+    REQUIRE(ckpt_a >= 0);
+    REQUIRE(ckpt_b >= 0);
+    REQUIRE(ckpt_a != ckpt_b);
+    x.f.pc.retire_ckpt_slot(ckpt_a);
+    x.f.pc.retire_ckpt_slot(ckpt_b);
+
+    CHECK_EQ(x.f.pc.size(), 80);
+    x.f.pc.begin_step();
+    CHECK_EQ(x.f.pc.size(), 40);
+    x.f.pc.begin_step();
+    CHECK_EQ(x.f.pc.size(), 0);
+}
+
+TEST(overlapped_step_keeps_the_newest_checkpoint_reservation) {
+    Fixture f(true, 2);
+    const auto keys = chain_of(tok_run(31500, 128));
+    int32_t early = -1, ahead = -1;
+    CHECK_OK(f.pc.reserve_checkpoint(1, 64, keys[3], &early));
+    CHECK_OK(f.pc.reserve_checkpoint(2, 128, keys[7], &ahead));
+    REQUIRE(early != ahead);
+    f.pc.commit_checkpoint(keys[3]);
+
+    f.pc.begin_step_keep(0, 1);
+    size_t reserved = 0;
+    f.pc.step_holds(nullptr, &reserved);
+    CHECK_EQ(reserved, 1u);
+    f.pc.abort_checkpoint(keys[7]);
+    CHECK_EQ(f.kv.free_checkpoint_slots(), 1);
+    f.pc.abort_checkpoint(keys[3]);
+    CHECK_EQ(f.kv.free_checkpoint_slots(), 1);
+}
+
+TEST(a_missing_host_record_is_not_offered_as_a_restore_source) {
+    TierFixture x(false);
+    auto tokens = tok_run(40800, 64);
+    publish(x.f, 1, tokens, 64);
+    x.f.kv.free_sequence(1);
+    REQUIRE_EQ(copy_now(x.t).size(), 4u);
+    REQUIRE_EQ(x.f.pc.drop_clean(), 4);
+    const auto keys = chain_of(tokens);
+    tokens.push_back(7);
+    REQUIRE_EQ(x.f.pc.restorable_from(tokens, {}).size(), 4u);
+    x.t.forget(keys[0]);
+    const auto restorable = x.f.pc.restorable_from(tokens, {});
+    CHECK(std::find(restorable.begin(), restorable.end(), keys[0]) == restorable.end());
+}
+
 TEST(sweep_dead_leaves_a_sound_conversation_alone) {
     TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/8);
     x.f.pc.set_policy(std::make_unique<KeepAll>());
@@ -11627,4 +11736,180 @@ TEST(trim_sparing_keeps_recomputed_head_entries_of_long_published_chain) {
     CHECK_EQ(h1.n_attn_tokens, (int32_t)(n * 16));
     CHECK_EQ(h1.n_linear_tokens, (int32_t)(n * 16));
     CHECK_EQ(h1.checkpoint_slot, ck_b);
+}
+
+/* On a full host tier, trim() evicts VRAM-only entries that the tier already refused
+ * (no_copy_coming) while trim_for() stays lossless, and a fresh higher-value entry arriving after
+ * wb_stuck_ latched still unlatches writeback_waiting() so the tier can evict a colder host slot. */
+TEST(full_host_tier_trim_evicts_refused_entries_and_wb_stuck_unlatches_on_fresher_work) {
+    /* Host arena holds exactly 20 entries (one 320-token conversation). */
+    Fixture f;
+    IdleTiers t;
+    CHECK_OK(f.build(/*with_linear=*/false, 0));
+    IdleTiers::Config cfg = tier_config(20 * 1024, 1024);
+    cfg.block_tokens = 16;
+    CHECK_OK(t.configure(cfg));
+    f.pc.set_tiers(&t);
+
+    const auto a = tok_run(10000, 336);
+    const auto b = tok_run(20000, 336);
+    const auto c = tok_run(30000, 336);
+
+    /* Fill the host arena with `a` (dropped to Host so it sits in host_lru_), then mark `a` fresh
+     * while `b` has an older timestamp so `plan_writeback` refuses `b` and latches wb_stuck_. */
+    publish(f, 1, a, 320);
+    f.kv.free_sequence(1);
+    CHECK_EQ(copy_now(t).size(), 20u);
+    CHECK_EQ(f.pc.drop_clean(), 20);            /* `a` is now Host-only in host_lru_ */
+    REQUIRE(t.arena().full());
+
+    /* Touch `a` into the future so `b` is strictly less valuable than `a` and refused. */
+    const std::vector<BlockHash> a_hs = f.pc.restorable_from(a, {});
+    REQUIRE_EQ(a_hs.size(), 20u);
+    const uint64_t future_ns = rad_mono_ns() + 60ull * 1000000000ull;
+    t.note_hits(a_hs.data(), (int64_t)a_hs.size(), future_ns);
+
+    publish(f, 2, b, 320);
+    f.kv.free_sequence(2);
+    std::vector<TierJob> jobs;
+    t.plan_writeback(64, &jobs);
+    CHECK(jobs.empty());                        /* refused: `a` is newer */
+    CHECK(!t.writeback_waiting());              /* wb_stuck_ latched */
+
+    /* trim_for() must stay lossless and refuse to evict `b`. */
+    CHECK_EQ(f.pc.trim_for(c, {}, 20), 0ll);
+    CHECK_EQ(f.pc.lookup(b, {}).n_attn_tokens, 320);
+
+    /* trim() MUST evict `b`'s VRAM-only entries because no_copy_coming() is true. */
+    CHECK_EQ(f.pc.trim(20), 20ll);
+    CHECK_EQ(f.pc.lookup(b, {}).n_attn_tokens, 0);
+
+    /* Now a brand-new entry `c` with a timestamp newer than `future_ns` arrives: queue_copy()
+     * must unlatch wb_stuck_ so writeback_waiting() becomes true and plan_writeback() queues
+     * room_ to evict `a` from the host arena. */
+    const BlockHash c_key = { 0xCAFEBABE12345678ull, 1 };
+    t.note_used(c_key, { 0 }, future_ns + 1000000000ull, /*depth=*/0);
+    CHECK(t.writeback_waiting());
+    t.plan_writeback(64, &jobs);
+    CHECK(t.starved());                         /* room_ populated for plan() to drop `a` */
+    std::vector<TierJob> drops;
+    t.plan(4, &drops);
+    CHECK(!drops.empty());
+    CHECK(drops[0].kind == TierJob::Kind::DropHost);
+}
+
+TEST(prefix_cache_hardening_room_no_copy_coming_abort_ckpt_adopt_and_multi_restart_sids) {
+    /* 1. KVManager::adopt() must not leak refcounts when a later block id is invalid. */
+    {
+        Fixture f;
+        CHECK_OK(f.build(/*with_linear=*/false, 0));
+        const int32_t g = f.pc.cached_groups()[0];
+        const int64_t free0 = f.kv.free_blocks(g);
+        CHECK_OK(f.kv.add_sequence(1));
+        CHECK_OK(f.kv.ensure(1, 32));
+        const std::vector<int32_t> blks = f.kv.block_table(1, g);
+        REQUIRE_EQ(blks.size(), 2u);
+        const int32_t b0 = blks[0];
+        CHECK_OK(f.kv.retain_block(g, b0));
+        f.kv.free_sequence(1);
+        CHECK_EQ(f.kv.free_blocks(g), free0 - 1);
+
+        CHECK_OK(f.kv.add_sequence(2));
+        CHECK_EQ(f.kv.adopt(2, g, { b0, 999999 }, 32), RAD_E_INVAL);
+        f.kv.free_sequence(2);
+        f.kv.release_block(g, b0);
+        CHECK_EQ(f.kv.free_blocks(g), free0);
+    }
+
+    /* 2. abort_checkpoint() retires an uncommitted reservation and preserves committed ones. */
+    {
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/2);
+        const auto p = tok_run(7777, 16 * 12);
+        const auto hs = chain_of(p);
+        f.pc.begin_step();
+        int32_t s1 = -1, s2 = -1;
+        CHECK_OK(f.pc.reserve_checkpoint(1, 64, hs[3], &s1));
+        f.pc.commit_checkpoint(hs[3]);
+        CHECK_OK(f.pc.reserve_checkpoint(1, 128, hs[7], &s2));
+        CHECK_EQ(f.kv.free_checkpoint_slots(), 0ll);
+        f.pc.abort_checkpoint(hs[7]);
+        CHECK_EQ(f.kv.free_checkpoint_slots(), 1ll);
+        /* Aborting an already-committed checkpoint must leave it intact. */
+        f.pc.abort_checkpoint(hs[3]);
+        CHECK_EQ(f.kv.free_checkpoint_slots(), 1ll);
+    }
+
+    /* 3. Pending room_ in plan_writeback must NOT latch wb_stuck_ or mark queued entries no_copy_coming. */
+    {
+        Fixture f;
+        IdleTiers t;
+        CHECK_OK(f.build(/*with_linear=*/false, 0));
+        IdleTiers::Config cfg = tier_config(8 * 1024, 1024);
+        cfg.block_tokens = 16;
+        CHECK_OK(t.configure(cfg));
+        f.pc.set_tiers(&t);
+
+        const auto a = tok_run(41000, 144);
+        const auto b = tok_run(42000, 144);
+        publish(f, 1, a, 128);
+        f.kv.free_sequence(1);
+        CHECK_EQ(copy_now(t).size(), 8u);
+        CHECK_EQ(f.pc.drop_clean(), 8);
+        REQUIRE(t.arena().full());
+
+        const uint64_t newer_ns = rad_mono_ns() + 60ull * 1000000000ull;
+        const BlockHash fresh = { 0x1122334455667788ull, 1 };
+        t.note_used(fresh, { 0 }, newer_ns, /*depth=*/0);
+        std::vector<TierJob> jobs;
+        t.plan_writeback(16, &jobs);
+        CHECK(jobs.empty());
+        CHECK(t.starved());
+        CHECK(!t.no_copy_coming(fresh));
+    }
+
+    /* 4. Saving across two restarts must never collide restored session id (1<<63)|1 with new session 1. */
+    {
+        const std::string path = radtest::tmp_path("rad_pc_sid_collision_" + std::to_string(::getpid()) + ".bin");
+        std::remove(path.c_str());
+        const auto p1 = tok_run(51000, 96);
+        const auto p2 = tok_run(52000, 96);
+        auto make_env = [&](Fixture& f, IdleTiers& t) {
+            CHECK_OK(f.build(/*with_linear=*/false, 0));
+            IdleTiers::Config cfg = tier_config(32 * 1024, 1024);
+            cfg.block_tokens = 16;
+            CHECK_OK(t.configure(cfg));
+            f.pc.set_tiers(&t);
+        };
+        /* Process 1: session 1 -> save */
+        {
+            Fixture f; IdleTiers t; make_env(f, t);
+            publish(f, /*session=*/1, p1, 64);
+            f.kv.free_sequence(1);
+            CHECK_EQ(copy_now(t).size(), 4u);
+            PrefixCache::FileStats st;
+            CHECK_OK(f.pc.save(path, "id", nullptr, &st));
+            CHECK_EQ(st.sessions, 1ll);
+        }
+        /* Process 2: load (restored session (1<<63)|1), add new session 1 -> save */
+        {
+            Fixture f; IdleTiers t; make_env(f, t);
+            PrefixCache::FileStats st;
+            CHECK_OK(f.pc.load(path, "id", nullptr, &st));
+            CHECK_EQ(st.sessions, 1ll);
+            publish(f, /*session=*/1, p2, 64);
+            f.kv.free_sequence(1);
+            CHECK_EQ(copy_now(t).size(), 4u);
+            PrefixCache::FileStats st2;
+            CHECK_OK(f.pc.save(path, "id", nullptr, &st2));
+            CHECK_EQ(st2.sessions, 2ll);
+        }
+        /* Process 3: load -> BOTH sessions must survive with distinct session IDs. */
+        {
+            Fixture f; IdleTiers t; make_env(f, t);
+            PrefixCache::FileStats st;
+            CHECK_OK(f.pc.load(path, "id", nullptr, &st));
+            CHECK_EQ(st.sessions, 2ll);
+        }
+        std::remove(path.c_str());
+    }
 }

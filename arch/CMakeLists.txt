@@ -33,6 +33,23 @@ target_include_directories(rad_abi INTERFACE
   $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/plugin/ktqi/ktqimport/include>
   $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/plugin/ktqi/ktq_arch>)
 
+# Helper for arch plugins that optionally compile libquant's GGML block definitions in-tree
+# (deepseek41, nemotronh). Out of tree, the plugin builds cleanly without GGML block support.
+function(rad_add_arch_ggml_plugin name src)
+  set(_srcs ${src})
+  set(_ggml ${CMAKE_CURRENT_SOURCE_DIR}/../../libquant)
+  set(_have OFF)
+  if(EXISTS ${_ggml}/lq_ggml_planes.cpp)
+    list(APPEND _srcs ${_ggml}/lq_ggml_planes.cpp ${_ggml}/lq_ggml_tables.cpp)
+    set(_have ON)
+  endif()
+  rad_add_plugin(${name} architectures SOURCES ${_srcs})
+  if(_have)
+    target_compile_definitions(${name} PRIVATE RAD_ARCH_HAVE_GGML=1)
+    target_include_directories(${name} PRIVATE ${_ggml})
+  endif()
+endfunction()
+
 foreach(d ${RAD_ARCH_DIRS})
   if(NOT IS_DIRECTORY ${d})
     continue()
@@ -68,3 +85,7 @@ install(FILES ${CMAKE_SOURCE_DIR}/plugin/ktqi/ktqimport/include/ktqi_moe_abi.h
               ${CMAKE_SOURCE_DIR}/plugin/ktqi/ktqimport/common/ktqi_decode.h
               ${CMAKE_SOURCE_DIR}/plugin/ktqi/ktq_arch/ktqi_moe_bank.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance/arch)
+# The bundled Qwen4 KTQ plugin also uses the PLE declaration.
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/qwen4exp_fp8/rad_block_ple.h
+              ${CMAKE_CURRENT_SOURCE_DIR}/qwen4exp_fp8/rad_qsa.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance/arch/qwen4exp_fp8)

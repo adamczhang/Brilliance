@@ -74,8 +74,7 @@ struct Meta {
     float scale;
 };
 
-/* An f16 bit pattern as f32. The host emulator (tests/r4d_emu) has no HIP half builtins; a plain
- * _Float16 conversion is the same IEEE rounding on either side. */
+/* An f16 bit pattern as f32. */
 #ifdef R4D_EMU_HOST
 __device__ __forceinline__ float h2f(uint16_t h) { return (float)__builtin_bit_cast(__fp16, h); }
 #else

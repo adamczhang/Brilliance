@@ -95,32 +95,32 @@ __device__ __forceinline__ float ld_bf_or_f(const void* p, bool f32, long long i
 }
 
 __device__ __forceinline__ uint32_t ld_u32(const void* p) {
-#ifdef __HIP__
-    return *(const uint32_t*)p;
-#else
+#if defined(R4D_EMU_HOST)
     uint32_t v;
     __builtin_memcpy(&v, p, sizeof v);
     return v;
+#else
+    return *(const uint32_t*)p;
 #endif
 }
 
 __device__ __forceinline__ uint2 ld_u2(const void* p) {
-#ifdef __HIP__
-    return *(const uint2*)p;
-#else
+#if defined(R4D_EMU_HOST)
     uint2 v;
     __builtin_memcpy(&v, p, sizeof v);
     return v;
+#else
+    return *(const uint2*)p;
 #endif
 }
 
 __device__ __forceinline__ uint4 ld_u4(const void* p) {
-#ifdef __HIP__
-    return *(const uint4*)p;
-#else
+#if defined(R4D_EMU_HOST)
     uint4 v;
     __builtin_memcpy(&v, p, sizeof v);
     return v;
+#else
+    return *(const uint4*)p;
 #endif
 }
 
@@ -177,7 +177,7 @@ __global__ __launch_bounds__(kThr) void rel_kernel(RelArgs A) {
         s = tok / A.q_len;
         i = tok - s * A.q_len;
     }
-    if (qlen <= 0) return;
+    if (qlen <= 0 || i < 0 || i >= qlen) return;
 
     const long long kh  = h / A.gqa;
     const long long ctx = A.seqused[s];
@@ -456,7 +456,7 @@ __device__ __forceinline__ void rel_dec_body(RelArgs A) {
         s = tok / A.q_len;
         i = tok - s * A.q_len;
     }
-    if (qlen <= 0) return;
+    if (qlen <= 0 || i < 0 || i >= qlen) return;
 
     const long long ctx = A.seqused[s];
     const long long pos = ctx - qlen + i;
@@ -715,6 +715,11 @@ __device__ __forceinline__ void rel_merge_body(RelArgs A) {
     const int tok = (int)blockIdx.x, kh = (int)blockIdx.y;
     const int t = (int)threadIdx.x, lane = t & 31, wave = t >> 5;
     const int gqa = (int)A.gqa, ns = A.n_split;
+    if (A.cu) {
+        long long s = 0;
+        while (s + 1 < A.n_seq && A.cu[s + 1] <= tok) ++s;
+        if (tok < A.cu[s] || tok >= A.cu[s + 1]) return;
+    }
     uint16_t* o_tok = (uint16_t*)A.out + (long long)tok * A.o_rs + (long long)kh * gqa * A.o_hs;
 
     for (int g = 0; g < gqa; ++g) {
@@ -1775,11 +1780,11 @@ __device__ __forceinline__ rel_v8h rel_v_frag(const unsigned (&x)[8], int b) {
 /* A wave's own LDS writes, read back by its other lanes. One wave's LDS operations run in order, so
  * this only has to stop the compiler moving them; the host emulator needs a real wave barrier. */
 __device__ __forceinline__ void rel_wave_sync() {
-#ifdef __HIP__
+#if defined(R4D_EMU_HOST)
+    (void)__builtin_amdgcn_ballot_w32(true);
+#else
     __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "wavefront", "local");
     __builtin_amdgcn_wave_barrier();
-#else
-    (void)__builtin_amdgcn_ballot_w32(true);
 #endif
 }
 

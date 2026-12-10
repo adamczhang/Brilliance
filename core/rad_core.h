@@ -585,9 +585,10 @@ public:
     /* The device misses a request can hit, in `misses` order: device bands no kernel serves and no
      * host kernel stands in for. On the host backend a host kernel for the band stands in, since
      * every op without a device row runs on the host (Ctx::bind_ops). On a card it stands in only
-     * for an op with weights, because the planner moves an op to the host by placing its weights
-     * there; attention over a VRAM cache is the case that matters. Shared by the engine's startup
-     * refusal and the tools that count holes. */
+     * for an op with weights and no buffer in the card's arena, because the planner moves an op
+     * to the host by placing its weights there and a host kernel cannot read VRAM; attention over
+     * a VRAM cache and an image filter's convolution over its arena are the cases that matter.
+     * Shared by the engine's startup refusal and the tools that count holes. */
     std::vector<const Miss*> device_holes(bool host_backend) const;
 
     /* One per kernel instantiation that rad-tune would benchmark (spec §15). `info` is the
@@ -1161,6 +1162,7 @@ struct Request {
      * sequence's own history, not drawn from the head's law. The coupled sampler binds no state to
      * its rows, whatever stale states the head's own draft for the same positions left. */
     bool                 draft_suffix = false;
+    bool                 draft_ngram  = false;
     int32_t              n_accepted = 0;      /* from the previous verify */
 
     /* Whether this request may be speculated on. Written by the engine after every step, read by
@@ -1705,9 +1707,9 @@ struct Config {
     bool        draft_coupling = false;
     /* --draft-verify token|block|traversal: how a coupled draft chain is verified. token (default):
      * each row's maximal coupling (above). block: Block Verification (arXiv 2403.10444,
-     * abi/rad_mtp_block.h), the chain's drafts accepted jointly; the same output law, at least as
+     * abi/rad_spechub.h), the chain's drafts accepted jointly; the same output law, at least as
      * many accepted tokens. block switches --draft-coupling on (the drafting half is shared).
-     * traversal: Traversal Verification (arXiv 2505.12398, abi/rad_mtp_traversal.h) walks the
+     * traversal: Traversal Verification (arXiv 2505.12398, abi/rad_spechub.h) walks the
      * chain from its last draft back to its first; the same output law, never fewer accepted
      * tokens than token-wise, and it needs --draft-coupling on. */
     bool        draft_verify_block = false;
@@ -1965,6 +1967,17 @@ struct Config {
                video_fps || video_min_frames || video_max_frames || video_max_frame_tokens ||
                max_source_pixels || image_tokens;
     }
+
+    /* ---------------- FILES IN A CHAT MESSAGE ----------------
+     * See DocOptions (server/documents.h). Off by default: a file part is refused. */
+    bool        documents = false;
+    std::string document_layers = "both";    /* both | image | text */
+    std::string document_text_order = "layout";   /* layout | stream */
+    int64_t     document_max_pages = 100;
+    int64_t     document_max_mib = 50;
+    int32_t     document_page_tokens = 1568;
+    int32_t     document_timeout_s = 60;
+    int64_t     document_cache_mib = 512;
 
     /* An operator-supplied generation_config.json, overriding the search described above. */
     std::string generation_config;

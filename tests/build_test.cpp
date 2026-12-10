@@ -729,7 +729,8 @@ TEST(an_op_with_no_host_kernel_is_a_miss_per_band_not_a_failure) {
 
 /* A device hole is decided per instance. Of two declarations of one op, the weighted one's device
  * miss is covered by its host kernel (the planner moves it to the host by placing its weight
- * there), so on a card only the weightless instance's miss is a hole. */
+ * there), so on a card only the weightless instance's miss is a hole. A weighted instance whose
+ * buffers live in the card's arena cannot move, so on a card its miss is a hole too. */
 TEST(a_device_hole_is_decided_per_instance) {
     Program p;
     p.ops.resize(3);
@@ -738,10 +739,10 @@ TEST(a_device_hole_is_decided_per_instance) {
     p.ops[2].op = "rmsnorm";
     p.ops[2].index = 2;
     p.ops[2].weights = { 1 };
-    auto miss = [](int32_t index, int domain) {
+    auto miss = [](int32_t index, int domain, const char* span = "M <= 64") {
         Program::Miss m;
         m.op = "rmsnorm";
-        m.span = "M <= 64";
+        m.span = span;
         m.why = "no kernel matched";
         m.domain = domain;
         m.index = index;
@@ -755,9 +756,32 @@ TEST(a_device_hole_is_decided_per_instance) {
     CHECK_EQ(p.device_holes(false)[0]->index, 1);
     CHECK_EQ((int)p.device_holes(true).size(), 0);    /* the host backend runs both on the host */
 
-    p.misses.push_back(miss(2, RAD_DOMAIN_HOST));     /* no host kernel for the weighted one */
+    /* A host miss in another band cannot turn this device miss into a hole. */
+    p.misses.push_back(miss(2, RAD_DOMAIN_HOST, "M > 64"));
+    CHECK_EQ((int)p.device_holes(false).size(), 1);
+    CHECK_EQ((int)p.device_holes(true).size(), 0);
+
+    p.misses.push_back(miss(2, RAD_DOMAIN_HOST));     /* no host kernel for the weighted band */
+    CHECK_EQ((int)p.device_holes(false).size(), 2);
+    CHECK_EQ(p.device_holes(false)[0]->index, 2);
     CHECK_EQ((int)p.device_holes(true).size(), 1);
     CHECK_EQ(p.device_holes(true)[0]->index, 2);
+
+    Program q;
+    q.ops.resize(2);
+    q.ops[1].op = "rmsnorm";
+    q.ops[1].index = 1;
+    q.ops[1].weights = { 1 };
+    q.ops[1].device_bufs = true;                      /* reads and writes the card's arena */
+    q.misses.push_back(miss(1, RAD_DOMAIN_DEVICE));
+    CHECK_EQ((int)q.device_holes(false).size(), 1);
+    CHECK_EQ((int)q.device_holes(true).size(), 0);    /* the host backend's arena is host memory */
+
+    /* Keep admitting a host-covered miss with no recorded op instance. */
+    q.misses.push_back(miss(0, RAD_DOMAIN_DEVICE));
+    q.misses.push_back(miss(2, RAD_DOMAIN_DEVICE));
+    CHECK_EQ((int)q.device_holes(false).size(), 1);
+    CHECK_EQ((int)q.device_holes(true).size(), 0);
 }
 
 /* ================================================================== init, after the whole graph */
@@ -2966,6 +2990,32 @@ TEST(weight_alias_shares_whole_bf16_and_validates_constraints) {
 
 TEST(rad_kv_group_row_elems_handles_null) {
     CHECK_EQ(rad_kv_group_row_elems(nullptr), 0LL);
+}
+
+TEST(audit27_decl_weight_rejects_overflowing_shape_and_oob_row_parts) {
+    Registry reg;
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        RadWeightDecl wd{};
+        wd.dtype = RAD_BF16;
+        wd.rank = 2;
+        wd.shape[0] = (int64_t)1 << 40;
+        wd.shape[1] = (int64_t)1 << 40;
+        CHECK_EQ(b.decl_weight("overflow_w", &wd), RAD_NULL_HANDLE);
+        CHECK_EQ(b.status(), (int)RAD_E_SHAPE);
+    }
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        RadWeightDecl wd{};
+        wd.dtype = RAD_BF16;
+        wd.rank = 2;
+        wd.shape[0] = 64;
+        wd.shape[1] = 64;
+        wd.shard = RAD_SHARD_ROW;
+        wd.n_row_parts = RAD_MAX_ROW_PARTS + 1;
+        CHECK_EQ(b.decl_weight("oob_parts_w", &wd), RAD_NULL_HANDLE);
+        CHECK_EQ(b.status(), (int)RAD_E_INVAL);
+    }
 }
 
 RAD_TEST_MAIN()

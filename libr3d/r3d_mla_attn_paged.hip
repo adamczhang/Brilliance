@@ -59,10 +59,10 @@ constexpr int RD = 64;          /* the rotary width */
 constexpr int PART = D + 2;     /* a partial: value[512], max, den */
 
 /* The rows the scratch serves at full split: a verify at depth 31. */
-constexpr long kPagedRows = 32;
+constexpr long long kPagedRows = 32;
 
 struct PagedMeta {
-    long qr, qh, rr, rh, kp, kt, bp, bc, orr, oh, gr;
+    long long qr, qh, rr, rh, kp, kt, bp, bc, orr, oh, gr;
     int rows, heads, seqs, blocks, bs, pages, splits;
     int short_splits;   /* what a row below kLongCtx live tokens uses; its other partials stay empty */
     float scale;
@@ -74,10 +74,10 @@ struct PagedMeta {
  * context), never the launch's rows, so a verify row still gives the single-row decode's bytes. */
 constexpr int kLongCtx = 1024;
 
-int paged_short_splits(long heads) { return (int)std::min(16l, (256 + heads - 1) / heads); }
-int paged_splits(long heads) { return (int)std::min(32l, (512 + heads - 1) / heads); }
+int paged_short_splits(long long heads) { return (int)std::min(16LL, (256 + heads - 1) / heads); }
+int paged_splits(long long heads) { return (int)std::min(32LL, (512 + heads - 1) / heads); }
 
-int64_t paged_scratch_bytes(long rows, long heads) {
+int64_t paged_scratch_bytes(long long rows, long long heads) {
     return std::min(rows, kPagedRows) * heads * paged_splits(heads) * PART * 4;
 }
 
@@ -114,12 +114,12 @@ __device__ __forceinline__ void paged_store(uint16_t* out, const uint16_t* gate,
     float g = 1.0f;
     if (gate)
         g = bf16_to_f32(f32_to_bf16(1.0f / (1.0f + expf(-bf16_to_f32((uint16_t)ldg_u16(
-                                                                 gate + (long)r * m.gr + head))))));
+                                                                 gate + (long long)r * m.gr + head))))));
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
         float v = den > 0 ? value[j] / den : 0;
         if (gate) v = bf16_to_f32(f32_to_bf16(v)) * g;
-        out[(long)r * m.orr + (long)head * m.oh + lane * 16 + j] = f32_to_bf16(v);
+        out[(long long)r * m.orr + (long long)head * m.oh + lane * 16 + j] = f32_to_bf16(v);
     }
 }
 
@@ -158,18 +158,18 @@ void attend_paged(const uint16_t* __restrict__ q, const uint16_t* __restrict__ q
      * gives the same bytes as a launch of short_splits. */
     const int splits = live < kLongCtx ? m.short_splits : m.splits;
     if (split >= splits) return;
-    const int begin = (int)((long)live * split / splits),
-              end = (int)((long)live * (split + 1) / splits);
+    const int begin = (int)((long long)live * split / splits),
+              end = (int)((long long)live * (split + 1) / splits);
     float query[16], value[16] = {};
-    load_latent(q + (long)r * m.qr + (long)head * m.qh + lane * 16, query);
-    const uint16_t* const qp = qrot + (long)r * m.rr + (long)head * m.rh + lane * 2;
+    load_latent(q + (long long)r * m.qr + (long long)head * m.qh + lane * 16, query);
+    const uint16_t* const qp = qrot + (long long)r * m.rr + (long long)head * m.rh + lane * 2;
     const float rq0 = bf16_to_f32((uint16_t)ldg_u16(qp)),
                 rq1 = bf16_to_f32((uint16_t)ldg_u16(qp + 1));
     float max_score = -INFINITY, den = 0;
     for (int token = begin; token < end; ++token) {
-        const int page = bt[(long)s * m.bp + (token / m.bs) * m.bc];
+        const int page = bt[(long long)s * m.bp + (token / m.bs) * m.bc];
         if (page < 0 || page >= m.pages) continue;
-        const uint16_t* const row = kv + (long)page * m.kp + (token % m.bs) * m.kt;
+        const uint16_t* const row = kv + (long long)page * m.kp + (token % m.bs) * m.kt;
         float key[16];
         load_latent(row + lane * 16, key);
         float score = rq0 * bf16_to_f32((uint16_t)ldg_u16(row + D + lane * 2)) +
@@ -193,7 +193,7 @@ void attend_paged(const uint16_t* __restrict__ q, const uint16_t* __restrict__ q
     if (m.splits == 1) {
         paged_store(out, gate, m, r, head, lane, value, den);
     } else {
-        float* dst = scratch + (((long)r * m.heads + head) * m.splits + split) * PART;
+        float* dst = scratch + (((long long)r * m.heads + head) * m.splits + split) * PART;
 #pragma unroll
         for (int j = 0; j < 16; ++j) dst[lane * 16 + j] = value[j];
         if (!lane) {
@@ -219,18 +219,18 @@ void attend_paged_many(const uint16_t* __restrict__ q, const uint16_t* __restric
      * gives the same bytes as a launch of short_splits. */
     const int splits = live < kLongCtx ? m.short_splits : m.splits;
     if (split >= splits) return;
-    const int begin = (int)((long)live * split / splits),
-              end = (int)((long)live * (split + 1) / splits);
+    const int begin = (int)((long long)live * split / splits),
+              end = (int)((long long)live * (split + 1) / splits);
     float query[16], value[16] = {};
-    load_latent(q + (long)r * m.qr + (long)head * m.qh + lane * 16, query);
-    const uint16_t* const qp = qrot + (long)r * m.rr + (long)head * m.rh + lane * 2;
+    load_latent(q + (long long)r * m.qr + (long long)head * m.qh + lane * 16, query);
+    const uint16_t* const qp = qrot + (long long)r * m.rr + (long long)head * m.rh + lane * 2;
     const float rq0 = bf16_to_f32((uint16_t)ldg_u16(qp)),
                 rq1 = bf16_to_f32((uint16_t)ldg_u16(qp + 1));
     float max_score = -INFINITY, den = 0;
     for (int token = begin; token < end; ++token) {
-        const int page = bt[(long)s * m.bp + (token / m.bs) * m.bc];
+        const int page = bt[(long long)s * m.bp + (token / m.bs) * m.bc];
         if (page < 0 || page >= m.pages) continue;
-        const uint16_t* const row = kv + (long)page * m.kp + (token % m.bs) * m.kt;
+        const uint16_t* const row = kv + (long long)page * m.kp + (token % m.bs) * m.kt;
         float key[16];
         load_latent(row + lane * 16, key);
         float score = rq0 * bf16_to_f32((uint16_t)ldg_u16(row + D + lane * 2)) +
@@ -254,7 +254,7 @@ void attend_paged_many(const uint16_t* __restrict__ q, const uint16_t* __restric
     if (m.splits == 1) {
         paged_store(out, gate, m, r, head, lane, value, den);
     } else {
-        float* dst = scratch + (((long)r * m.heads + head) * m.splits + split) * PART;
+        float* dst = scratch + (((long long)r * m.heads + head) * m.splits + split) * PART;
 #pragma unroll
         for (int j = 0; j < 16; ++j) dst[lane * 16 + j] = value[j];
         if (!lane) {
@@ -278,7 +278,7 @@ void merge_paged(const float* __restrict__ scratch, const int* __restrict__ used
     const int qlen = cu[sq + 1] - cu[sq], i = r - cu[sq];
     const int live = std::min(std::max(used[sq] - qlen + i + 1, 0), m.blocks * m.bs);
     const int splits = live < kLongCtx ? m.short_splits : m.splits;
-    const float* src = scratch + ((long)r * m.heads + head) * m.splits * PART;
+    const float* src = scratch + ((long long)r * m.heads + head) * m.splits * PART;
     float max_score = -INFINITY;
     for (int s = 0; s < splits; ++s)
         if (src[s * PART + D + 1] > 0) max_score = fmaxf(max_score, src[s * PART + D]);
@@ -300,9 +300,9 @@ int paged_body(const RadArgs* a, RadStream stream) {
     RadTensor q = a->t[0], qr = a->t[1], o = a->t[7];
     const RadTensor& kv = a->t[2], &bt = a->t[3], &su = a->t[4], &cu = a->t[5];
     const RadTensor* gate = r3d_opt(a, 6);
-    const long heads = r3d_geti_or(a, "heads", 0), bs = r3d_geti_or(a, "block_size", 0);
+    const long long heads = r3d_geti_or(a, "heads", 0), bs = r3d_geti_or(a, "block_size", 0);
     const float scale = (float)r3d_getf(a, "scale", 0);
-    auto heads_view = [&](RadTensor& t, long width) {
+    auto heads_view = [&](RadTensor& t, long long width) {
         if (heads > 0 && t.rank == 2 && t.shape[1] == heads * width) {
             t.rank = 3;
             t.shape[1] = heads;
@@ -339,13 +339,13 @@ int paged_body(const RadArgs* a, RadStream stream) {
         return R3D_NO(RAD_E_SHAPE);
     /* The split comes from the head count alone (paged_splits). Only a batch whose partials the
      * scratch cannot hold takes fewer, as many as fit. */
-    const long rows = q.shape[0], slots = a->scratch ? (long)(a->scratch_bytes / (PART * 4)) : 0;
+    const long long rows = q.shape[0], slots = a->scratch ? (long long)(a->scratch_bytes / (PART * 4)) : 0;
     int splits = paged_splits(heads);
-    if (rows * heads * splits > slots) splits = (int)std::max(1l, slots / (rows * heads));
+    if (rows * heads * splits > slots) splits = (int)std::max(1LL, slots / (rows * heads));
     const int short_splits = std::min(paged_short_splits(heads), splits);
     const PagedMeta m{ q.stride[0],  q.stride[1],     qr.stride[0],       qr.stride[1],
                        kv.stride[0], kv.stride[2],    bt.stride[0],       bt.stride[1],
-                       o.stride[0],  o.stride[1],     gate ? (long)gate->stride[0] : 0L,
+                       o.stride[0],  o.stride[1],     gate ? (long long)gate->stride[0] : 0LL,
                        (int)q.shape[0], (int)heads,  (int)su.shape[0],   (int)bt.shape[1],
                        (int)bs,      (int)kv.shape[0], splits,           short_splits, scale };
     const uint16_t* gp = gate ? (const uint16_t*)gate->data : nullptr;
@@ -381,7 +381,7 @@ extern "C" int r3d_rad_mla_attn_paged(const RadArgs* a, RadStream s) {
 
 /* Sized at the band's top row count, at most kPagedRows (paged_splits). */
 extern "C" int64_t r3d_rad_mla_attn_paged_scratch(const RadArgs* a) {
-    const long heads = r3d_geti_or(a, "heads", 0), rows = r3d_geti_or(a, "M", kPagedRows);
+    const long long heads = r3d_geti_or(a, "heads", 0), rows = r3d_geti_or(a, "M", kPagedRows);
     if (heads < 1 || heads > 64 || rows < 1) return R3D_NO(RAD_E_SHAPE);
     return paged_scratch_bytes(rows, heads);
 }

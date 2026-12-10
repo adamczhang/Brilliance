@@ -757,3 +757,10 @@ headings name the removed patch files, whose diffs are in git history.
       format specs are refused by name. runtime.cpp: `none in <list>` / `not in` is a membership test
       with the equality the engine already uses. Tests: chat_test and hyv4flash_chat_test (the golden
       renders); drop with the next refresh if upstream carries both.
+
+Brilliance Windows host-test ownership
+--------------------------------------
+Radiance v2.8.0 (ac71a053) removed the CPU HIP emulator and its CTest wiring.
+Brilliance retains tests/r4d_emu and tests/halo_emu as its own host qualification
+tree, with the 2.8 kernel code and the LoRA cases at tests/lora_cases.h. The
+upstream catalogue is not a substitute for these Windows host regressions.

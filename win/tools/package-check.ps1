@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
   Brilliance: check a package the way a user meets it -- unzipped to a path with spaces and
@@ -117,8 +117,23 @@ $want = 'bin\brl-stacks.exe', 'bin\radiance.map', 'bin\rad-convert.exe', 'bin\ra
         'docs\DASHBOARD.md', 'docs\AGENT-INSTRUCTIONS.md', 'docs\SERVER.md',
         'tools\dashboard.ps1', 'dashboard\dashboard.py', 'dashboard\catalog.py', 'dashboard\model_scan.py',
         'dashboard\goose_chat.py', 'dashboard\goose_settings.py', 'dashboard\goose_keyring.py', 'dashboard\attachments.py',
+        'dashboard\goose_extensions.py', 'dashboard\goose_providers_settings.py',
+        'dashboard\goose_settings_forms.js', 'dashboard\goose_settings_forms.css',
         'dashboard\history.py', 'dashboard\user_data.py', 'dashboard\updates.py', 'dashboard\index.html',
         'dashboard\benchmarks.py', 'dashboard\benchmark_runner.py', 'dashboard\benchmark_cli.py', 'dashboard\benchmarks.js',
+        'dashboard\goose_acp.py', 'dashboard\goose_events.py', 'dashboard\goose_sessions_store.py',
+        'dashboard\goose_runtime_contract.py', 'dashboard\goose_scheduler_runtime.py', 'dashboard\goose_scheduler_relay.py',
+        'dashboard\goose_context.py',
+        'dashboard\goose_context.js', 'dashboard\goose_context.css',
+        'dashboard\goose_models.py', 'dashboard\goose_models.js', 'dashboard\goose_models.css',
+        'dashboard\goose_tools.py', 'dashboard\goose_tools.js', 'dashboard\goose_tools.css',
+        'dashboard\goose_recipes.py', 'dashboard\goose_recipes.js', 'dashboard\goose_recipes.css',
+        'dashboard\goose_recipe_runs.py', 'dashboard\goose_recipe_runs.js', 'dashboard\goose_recipe_runs.css',
+        'dashboard\goose_schedules.py', 'dashboard\goose_schedules.js', 'dashboard\goose_schedules.css',
+        'dashboard\goose_history.py', 'dashboard\goose_session_transfer.py', 'dashboard\goose_history.js', 'dashboard\goose_history.css',
+        'dashboard\goose_composer.py', 'dashboard\goose_file_refs.py', 'dashboard\goose_composer.js', 'dashboard\goose_composer.css',
+        'dashboard\goose_conversation.py', 'dashboard\goose_conversation.js',
+        'dashboard\goose_conversation.css', 'dashboard\goose_media_store.py',
         'dashboard\dashboard.css', 'dashboard\dashboard.js', 'dashboard\goose.js', 'dashboard\updates.js', 'dashboard\markdown.js',
         'Brilliance Desktop.exe', 'Brilliance Server.cmd', 'bin\BrillianceDashboard.exe', 'bin\WebView2Loader.dll',
         'runtime\python\python.exe', 'runtime\python\python313.dll', 'runtime\python\python3.dll',
@@ -128,7 +143,8 @@ $want = 'bin\brl-stacks.exe', 'bin\radiance.map', 'bin\rad-convert.exe', 'bin\ra
         'runtime\python\Lib\site-packages\betterbench\cli.py', 'runtime\python\Lib\site-packages\betterbench\corpus\v1\code.jsonl',
         'runtime\python\Lib\site-packages\numpy\__init__.py', 'runtime\python\Lib\site-packages\numpy-2.5.5.dist-info\licenses\LICENSE.txt',
         'share\doc\radiance\third_party\betterbench.LICENSE', 'share\doc\radiance\third_party\numpy.LICENSE.txt',
-        'tools\goose\goose-acp.exe', 'tools\goose\LICENSE.txt',
+        'tools\goose\goose-acp.exe', 'tools\goose\goose.exe', 'tools\goose\LICENSE.txt',
+        'tools\goose\msvcp140.dll', 'tools\goose\vcruntime140.dll', 'tools\goose\vcruntime140_1.dll',
         'share\doc\radiance\third_party\WebView2.LICENSE.txt', 'share\doc\radiance\third_party\WebView2.NOTICE.txt',
         'libexec\brilliance\recommended.json', 'user',
         'docs\PREVIEW.md', 'docs\SERVICE.md', 'docs\SUPPORT.md', 'docs\SUPPORT-UPLOADS.md', 'docs\MEMORY.md',
@@ -160,7 +176,19 @@ if ($lack.Count -eq 0) {
 }
 $manifest = Join-Path $root 'MANIFEST.json'
 if (Test-Path -LiteralPath $manifest) {
-  $files = (Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json).files
+  $inventory = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
+  $files = $inventory.files
+  $pins = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'accepted-vendor-paths.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+  $goosePin = $pins.'Goose CLI 1.62.0'.'tools/goose/goose.exe'
+  $source = $inventory.goose_scheduler
+  $gooseOk = $source.source -ceq $goosePin.source -and $source.archive -ceq $goosePin.archive -and
+    $source.archive_sha256 -ceq $goosePin.archive_sha256 -and
+    $files.'tools/goose/goose.exe' -ceq $goosePin.sha256 -and
+    $files.'tools/goose/LICENSE.txt' -ceq $goosePin.license_sha256
+  foreach ($dll in $goosePin.dlls) {
+    $gooseOk = $gooseOk -and $files."tools/goose/$dll" -and $files."tools/goose/$dll" -ceq $files."bin/$dll"
+  }
+  Result $gooseOk 'Goose CLI provenance, executable, license and app-local CRT'
   $listed = @{}
   $bad = New-Object System.Collections.Generic.List[string]
   foreach ($p in $files.PSObject.Properties) {

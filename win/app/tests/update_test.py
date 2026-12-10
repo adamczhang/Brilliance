@@ -131,11 +131,15 @@ class UpdateCheckTests(unittest.TestCase):
         desktop = (*launchers, "bin/BrillianceDashboard.exe", "bin/WebView2Loader.dll",
                    "tools/dashboard.ps1", "dashboard/dashboard.py", "runtime/python/python.exe",
                    "tools/goose/goose-acp.exe")
+        scheduler = ("dashboard/goose_runtime_contract.py", "dashboard/goose_scheduler_runtime.py",
+                     "dashboard/goose_scheduler_relay.py", "tools/goose/goose.exe", "tools/goose/LICENSE.txt",
+                     "tools/goose/msvcp140.dll", "tools/goose/vcruntime140.dll", "tools/goose/vcruntime140_1.dll")
         common = ("bin/radiance.exe", "serve.ps1", "libexec/brilliance/settings.ps1",
                   "profiles/test.yaml", "share/radiance/test.txt", *desktop)
 
         def populate(folder, version, guides, omit=()):
-            for name in (name for name in (*common, *guides) if name not in omit):
+            required = common if version == "0.4.2" else (*common, *scheduler)
+            for name in (name for name in (*required, *guides) if name not in omit):
                 target = folder / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(f"{name} {version}", encoding="utf-8")

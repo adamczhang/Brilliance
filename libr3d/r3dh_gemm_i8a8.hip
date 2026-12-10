@@ -1,6 +1,3 @@
-/* Ported from libhalo/r3dh_gemm_fp8a8.hip (the int8 twins: gemm_i8a8_nt_m16, gemm_i8a8_tiled at group
- * 128 or IQ8R's 256), verbatim but for the halo -> r3dh rename, so libr3d builds and loads on its own.
- * Only the pieces the int8 path calls are taken from that file; the fp8 kernels are not. */
 int r3dh_gemm_fp8a8_block(void);   /* defined below (the scale block r3dh_fp8_args.h checks) */
 #include "r3dh_chain.h"
 #include "r3dh.h"
@@ -300,12 +297,7 @@ __global__ __launch_bounds__(BW * 32) void r3dh_gemm_i8a8_kernel(
 #define I8V_BLOCK_WAVES 4     /* a block's waves before the staging rule widens it */
 
 __device__ __forceinline__ int i8v_dot4(int a, int b, int c) {
-#if defined(__HIP__)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
-#else
-    for (int i = 0; i < 4; ++i) c += (int)(int8_t)(a >> (8 * i)) * (int)(int8_t)(b >> (8 * i));
-    return c;
-#endif
 }
 
 template <int MR, int D, int SB>
@@ -365,13 +357,9 @@ __device__ __forceinline__ void r3dh_gemm_i8v_body(
         i = i < total ? i : total - 1;
         lds4[i] = stg[j];
     }
-#if defined(__HIP__)
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
 
     float acc[MR];
     int part[MR];
@@ -496,7 +484,7 @@ static int i8v_sk(int K, int N, int sb) {
     for (int s = 1; s <= 16 && 2 * s <= nu; ++s) {
         if (nu % s) continue;
         best = s;
-        if ((long)tiles * s >= want) break;
+        if ((long long)tiles * s >= want) break;
     }
     return best;
 }
@@ -525,7 +513,7 @@ static int i8_launch(const uint8_t* A, const float* As, const uint8_t* W, const 
     return hipGetLastError() == hipSuccess ? 0 : -5;
 }
 
-static int i8_gemm(long a, long ascale, long wq, long ws, long c, int M, int K, int N,
+static int i8_gemm(long long a, long long ascale, long long wq, long long ws, long long c, int M, int K, int N,
                    int a_ld, int sa_ld, int c_ld, int sk_want, hipStream_t stream, int sb = 128,
                    bool chain = false) {
     if (sb != 128 && sb != 256) return -1;
@@ -581,17 +569,17 @@ static int i8_gemm(long a, long ascale, long wq, long ws, long c, int M, int K, 
 /* The narrow int8 launch with the split it must take; r3dh_gemm_i8a8_nt_m16 below is libr4d's
  * raw signature over it (its weight pitches and scratch are not read: the plane's geometry is K,
  * the split in-block). */
-static int i8_nt_m16(long a, long ascale, long wq, long ws, long c,
-                     int M, int K, int N, int a_ld, int sa_ld, long stream, int sk_want,
+static int i8_nt_m16(long long a, long long ascale, long long wq, long long ws, long long c,
+                     int M, int K, int N, int a_ld, int sa_ld, long long stream, int sk_want,
                      int sb = 128, bool chain = false) {
     if (M > R3DH_GEMM_FP8_MAX_M) return -2;
     return i8_gemm(a, ascale, wq, ws, c, M, K, N, a_ld, sa_ld, N, sk_want, (hipStream_t)stream,
                    sb, chain);
 }
 
-int r3dh_gemm_i8a8_nt_m16(long a, long ascale, long wq, long ws, long c,
+int r3dh_gemm_i8a8_nt_m16(long long a, long long ascale, long long wq, long long ws, long long c,
                           int M, int K, int N, int a_ld, int sa_ld, int w_ld, int sw_ld,
-                          long scratch, long scratch_bytes, long stream) {
+                          long long scratch, long long scratch_bytes, long long stream) {
     (void)w_ld; (void)sw_ld; (void)scratch; (void)scratch_bytes;
     return i8_nt_m16(a, ascale, wq, ws, c, M, K, N, a_ld, sa_ld, stream, 0);
 }
@@ -777,8 +765,8 @@ __global__ __launch_bounds__(256) void r3dh_gemm_i8a8_tiled_kernel(
 }
 
 /* `sb`: the scale group along K, 128 or IQ8R's 256 (gemm_iq8r_tiled). */
-static int i8_tiled(long a, long ascale, long wq, long ws, long c, int M, int K, int N, int a_ld,
-                    int sa_ld, long stream, int sb) {
+static int i8_tiled(long long a, long long ascale, long long wq, long long ws, long long c, int M, int K, int N, int a_ld,
+                    int sa_ld, long long stream, int sb) {
     if (sb != 128 && sb != 256) return -1;
     if (M <= R3DH_GEMM_FP8_MAX_M || (N % 128) || K < sb || (K % sb))
         return i8_gemm(a, ascale, wq, ws, c, M, K, N, a_ld, sa_ld, N, 1, (hipStream_t)stream, sb);
@@ -807,9 +795,9 @@ static int i8_tiled(long a, long ascale, long wq, long ws, long c, int M, int K,
     return hipGetLastError() == hipSuccess ? 0 : -5;
 }
 
-int r3dh_gemm_i8a8_tiled(long a, long ascale, long wq, long ws, long c,
+int r3dh_gemm_i8a8_tiled(long long a, long long ascale, long long wq, long long ws, long long c,
                          int M, int K, int N, int a_ld, int sa_ld, int w_ld, int sw_ld,
-                         long stream) {
+                         long long stream) {
     (void)w_ld; (void)sw_ld;
     return i8_tiled(a, ascale, wq, ws, c, M, K, N, a_ld, sa_ld, stream, 128);
 }
@@ -822,7 +810,7 @@ extern "C" int r3dh_rad_gemm_i8a8_m16(const RadArgs* a, RadStream s) {
     if (g.a->dtype != RAD_I8) return R3DH_NO(RAD_E_DTYPE);
     rc = i8_nt_m16(r3dh_addr(g.a), r3dh_addr(g.ascale), r3dh_addr(g.b), r3dh_addr(g.bscale),
                    r3dh_addr(g.y), (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld,
-                   (long)(uintptr_t)s, law_sk(a, g.M, g.K, g.N), (int)g.group,
+                   (long long)(uintptr_t)s, law_sk(a, g.M, g.K, g.N), (int)g.group,
                    r3dh_geti_or(a, "chain", 0) != 0 && g.M <= 64);   /* decode heights */
     return rc ? R3DH_NO(RAD_E_DEVICE) : RAD_OK;
 }
@@ -841,6 +829,6 @@ extern "C" int r3dh_rad_gemm_i8a8_tiled(const RadArgs* a, RadStream s) {
     if (g.a->dtype != RAD_I8) return R3DH_NO(RAD_E_DTYPE);
     rc = i8_tiled(r3dh_addr(g.a), r3dh_addr(g.ascale), r3dh_addr(g.b), r3dh_addr(g.bscale),
                   r3dh_addr(g.y), (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld,
-                  (long)(uintptr_t)s, (int)g.group);
+                  (long long)(uintptr_t)s, (int)g.group);
     return rc ? R3DH_NO(RAD_E_DEVICE) : RAD_OK;
 }

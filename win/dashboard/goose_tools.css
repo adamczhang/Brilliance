@@ -1,0 +1,43 @@
+.inline-tool, .elicitation-form, .tool-question-notice {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 9px 12px;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.inline-tool > p, .tool-rule p, .tool-question-notice { margin: 3px 0; }
+.inline-tool > details, .tool-actions > :not(:empty) { margin-top: 7px; }
+.inline-tool pre, .tool-row pre {
+  max-height: 12rem;
+  margin: 4px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.inline-tool .permission { margin: 0; }
+.tool-actions { display: grid; gap: 7px; }
+.tool-diff-before { border-inline-start: 3px solid var(--red-dark); }
+.tool-diff-after { border-inline-start: 3px solid var(--strong-line); }
+.elicitation-form { display: grid; gap: 8px; }
+.elicitation-form p, .elicitation-choices { margin: 0; }
+.elicitation-field, .elicitation-choices label { display: grid; gap: 4px; }
+.elicitation-field :is(input, select) { width: 100%; min-width: 0; }
+.elicitation-choices { min-width: 0; border: 1px solid var(--line); border-radius: 6px; }
+.elicitation-choices label { grid-template-columns: auto 1fr; align-items: baseline; }
+.tool-permission-groups, .tool-permission-group { display: grid; gap: 7px; }
+.tool-permission-group { margin-block: 7px; }
+.tool-rule {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 7px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  overflow-wrap: anywhere;
+}
+.tool-rule > div:first-child { flex: 1 1 15rem; min-width: 0; }
+.tool-rule-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.tool-rule-controls select { max-width: 100%; }
+#tool-permissions:empty { display: none; }

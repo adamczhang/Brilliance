@@ -16,6 +16,10 @@ public:
     void resize();
     void visible(bool show);
     void focus();
+#if defined(D4_TEST_HOOKS) && !defined(D4_NO_WEBVIEW2)
+    void test_devtools(const std::wstring& method, const std::wstring& parameters,
+                        std::function<void(HRESULT, const wchar_t*)> completed);
+#endif
 
 private:
     struct Impl;

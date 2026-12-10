@@ -3,7 +3,6 @@ compile_commands.json
 *.o
 *.so
 *.rad
-/sync-jarvis.sh
 __pycache__/
 .cache/
 # Brilliance: the machine-local Windows toolchain (win/setup.ps1) and local test and build output
@@ -13,3 +12,5 @@ __pycache__/
 /dist/
 # Brilliance: a checkout's own user\ folder (serve.ps1 reads user\settings.json and user\profiles beside it)
 /win/user/
+.agentcore/
+.claude/

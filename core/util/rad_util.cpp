@@ -1,4 +1,7 @@
 /* rad_util.cpp -- logging, string formatting, Geometry and constraint matching. */
+#if defined(_WIN32)
+#include "os/os.h"
+#endif
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -6,11 +9,13 @@
 #include <sstream>
 #include "../rad_internal.h"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <cinttypes>
 #include <ctime>
+#include <fcntl.h>
 #include <iterator>
 #include <mutex>
 #include <unordered_map>
@@ -85,6 +90,10 @@ EngineScope::~EngineScope() {
     g_model = prev_model_;
 }
 
+static thread_local std::string* g_errors = nullptr;
+LogErrors::LogErrors() : prev_(g_errors) { g_errors = &text_; }
+LogErrors::~LogErrors() { g_errors = prev_; }
+
 static std::atomic<uint64_t> g_last_line_ns{0};
 uint64_t log_last_line_ns() { return g_last_line_ns.load(std::memory_order_relaxed); }
 
@@ -113,6 +122,45 @@ std::string log_sanitize(const std::string& s) {
         if ((b < 0x20 && b != '\t') || b == 0x7f) c = '?';
     }
     return out;
+}
+
+int write_file_atomic(const std::string& path, const void* data, size_t n, int mode) {
+    const std::string tmp = path + ".tmp." + std::to_string((long long)getpid());
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
+    if (fd < 0 && errno == EEXIST) {
+        ::unlink(tmp.c_str());
+        fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
+    }
+    if (fd < 0) return RAD_E_IO;
+    const auto* p = (const uint8_t*)data;
+    size_t off = 0;
+    while (off < n) {
+        const ssize_t w = ::write(fd, p + off, n - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            const int err = errno;
+            ::close(fd);
+            ::unlink(tmp.c_str());
+            errno = err;
+            return RAD_E_IO;
+        }
+        off += (size_t)w;
+    }
+    const bool synced = ::fsync(fd) == 0;
+    const int sync_err = synced ? 0 : errno;
+    const bool closed = ::close(fd) == 0;
+    const int close_err = closed ? 0 : errno;
+#if defined(_WIN32)
+    if (!synced || !closed || os::rename_replace(tmp, path) != 0) {
+#else
+    if (!synced || !closed || ::rename(tmp.c_str(), path.c_str()) != 0) {
+#endif
+        const int err = !synced ? sync_err : (!closed ? close_err : errno);
+        ::unlink(tmp.c_str());
+        errno = err;
+        return RAD_E_IO;
+    }
+    return RAD_OK;
 }
 
 bool read_file_bytes(const std::string& path, std::string* out) {
@@ -174,6 +222,10 @@ void log_emit(Log l, const char* file, int line, const char* fmt, ...) {
     if (l == Log::Warn) {
         std::lock_guard<std::mutex> lk(warn_mu());
         ++warn_lines()[g_owner];
+    }
+    if (l == Log::Error && g_errors) {
+        if (!g_errors->empty()) *g_errors += "; ";
+        *g_errors += msg;
     }
 }
 

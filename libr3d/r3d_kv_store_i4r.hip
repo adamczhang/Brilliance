@@ -189,7 +189,7 @@ struct QkKvrStore {
     const uint16_t* __restrict__ QG, const uint16_t* __restrict__ K, uint16_t* __restrict__ QO,   \
     uint16_t* __restrict__ KO, uint16_t* __restrict__ GO, const void* __restrict__ WQ,            \
     const void* __restrict__ WK, const void* __restrict__ CS, const void* __restrict__ POS,       \
-    long cs_rows, int nq, int nkv, int rot, float eps, float wadd, int qg_pitch, int k_pitch,     \
+    long long cs_rows, int nq, int nkv, int rot, float eps, float wadd, int qg_pitch, int k_pitch,     \
     int cs_f32, int pos_i64, int w_f32, QkKvrStore kvs
 template <int HD, int BITS, int STREAMED>
 __device__ __forceinline__ void r3d_qk_norm_rope_gate_kv_i4r_body(R3D_QKR_PARAMS) {
@@ -197,7 +197,7 @@ __device__ __forceinline__ void r3d_qk_norm_rope_gate_kv_i4r_body(R3D_QKR_PARAMS
     __shared__ float lds[THR / 32];
     const int tok = blockIdx.x, h = blockIdx.y;
     const int t = threadIdx.x;
-    const long p = pos_i64 ? ((const long*)POS)[tok] : (long)((const int*)POS)[tok];
+    const long long p = pos_i64 ? ((const long long*)POS)[tok] : (long long)((const int*)POS)[tok];
     const int half = rot >> 1;
     const bool isk = h >= nq;
     const int lh = isk ? h - nq : h;
@@ -384,7 +384,7 @@ static int qk_kv_i4r_launch(const RadArgs* args, RadStream stream, bool streamed
     hipLaunchKernelGGL((r3d_qk_norm_rope_gate_kv_i4r_kernel<HD, B, ST, CH>), dim3((uint32_t)M, (uint32_t)(nq + nkv)), \
                        dim3(256), 0, st, (const uint16_t*)r3dh_p(qg), (const uint16_t*)r3dh_p(k),   \
                        (uint16_t*)r3dh_wp(qo), (uint16_t*)r3dh_wp(ko), (uint16_t*)r3dh_wp(go),     \
-                       r3dh_p(wq), r3dh_p(wk), r3dh_p(cs), r3dh_p(po), (long)cs_rows, (int)nq,     \
+                       r3dh_p(wq), r3dh_p(wk), r3dh_p(cs), r3dh_p(po), (long long)cs_rows, (int)nq,     \
                        (int)nkv, (int)rot, eps, wadd, (int)qg_pitch, (int)k_pitch, cs_f32, pos_i64, \
                        w_f32, kvs)
 #define R3D_QKR_HD(HD) do { if (bits == 6) R3D_QKR_L(HD, 6); else R3D_QKR_L(HD, 4); } while (0)

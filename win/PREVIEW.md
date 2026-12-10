@@ -1,10 +1,10 @@
-# Brilliance 0.4.2 for Windows
+# Brilliance 0.4.3 for Windows
 
 Brilliance is a Windows build of [Radiance](https://codeberg.org/StillDeadcode/radiance), an LLM
-server for **AMD Radeon AI PRO R9700** cards. **Brilliance 0.4.2: Radiance 2.7 Rebase - Desktop App Preview**
-uses Radiance 2.7.0 and AMD's ROCm 10.2.
+server for **AMD Radeon AI PRO R9700** cards. Brilliance 0.4.3 uses Radiance 2.8.0
+and AMD's ROCm 10.2. Speed figures in the support guide were measured before the 2.8 merge.
 
-**New in 0.4.2**
+**Desktop and server**
 
 - **Two ways in.** The `Brilliance Desktop.exe` preview opens the Sandbox for loading models and
   chatting with Goose. `Brilliance Server.cmd` starts the API server for your clients.
@@ -380,7 +380,7 @@ are not checked. One that lets you set the base URL and model name may work.
 Report bugs and ask questions in the issue tracker at github.com/adamczhang/Brilliance. Check the
 [known issues](SUPPORT.md#known-issues) first. Include:
 
-- the release (`0.4.2`, or the commit in `MANIFEST.json`) and the Adrenalin driver version;
+- the release (`0.4.3`, or the commit in `MANIFEST.json`) and the Adrenalin driver version;
 - the cards and the `-Bus` you gave;
 - the profile and anything you changed in it;
 - the exact command, with any key removed;

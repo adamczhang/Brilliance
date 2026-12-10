@@ -15,6 +15,8 @@
 
 #include "cvec.h"
 #include "rad_core.h"
+#include "plugin_loader.h"
+#include "../arch/common/rad_arch.h"
 
 #include <atomic>
 #include <chrono>
@@ -152,6 +154,112 @@ TEST(a_vector_of_the_wrong_width_is_refused) {
     const Loaded l = load(make_vector(2048, 47), 2560, 48, "wrong-width.gguf");
     CHECK(l.rc < 0);
     CHECK(l.err.find("2560") != std::string::npos);
+}
+
+TEST(hy4_static_files_keep_their_stream_groups_and_layer_range) {
+    GgufWriter w = make_vector(16, 2, "controlvector", "hyv4flash");
+    w.ints.push_back({"controlvector.per_stream", 1});
+    for (auto& t : w.tensors) {
+        t.k = 8;
+        t.data.assign(16 * 8, 0.0f);
+        for (size_t k = 0; k < 8; ++k) t.data[16 * k + k] = 1.0f;
+    }
+    const auto project = load(w, 16, 3, "hy4-project.gguf",
+                              R"({"mode":"project","layer_range":[1,2],"scale":0.5})", "hyv4flash");
+    REQUIRE_EQ(project.rc, RAD_OK);
+    CHECK(project.cv.per_stream);
+    CHECK_EQ(project.cv.rank, 8);
+    CHECK_EQ(project.cv.mode, rad::CvecMode::Project);
+    CHECK_EQ(project.cv.scales[0], 0.0f);
+    CHECK_EQ(project.cv.scales[2], 0.5f);
+    CHECK_EQ(project.cv.dir[(2 * 8 + 4) * 16 + 4], 1.0f);
+    CHECK_EQ(rad::control_vector_device_bytes(project.cv), 3 * 8 * 16 * (int64_t)sizeof(float));
+
+    for (auto& t : w.tensors) {
+        t.k = 4;
+        t.data.resize(16 * 4);
+    }
+    const auto add = load(w, 16, 3, "hy4-add.gguf",
+                          R"({"mode":"add","layer_range":[2,2],"scale":1.5})", "hyv4flash");
+    REQUIRE_EQ(add.rc, RAD_OK);
+    CHECK_EQ(add.cv.mode, rad::CvecMode::Add);
+    CHECK_EQ(add.cv.rank, 4);
+    CHECK_EQ(add.cv.scales[1], 0.0f);
+    CHECK_EQ(add.cv.scales[2], 1.5f);
+    CHECK(rad::control_vector_salt(project.cv) != rad::control_vector_salt(add.cv));
+
+    const auto bad_width = load(w, 24, 3, "hy4-width.gguf", "{}", "hyv4flash");
+    CHECK(bad_width.rc < 0);
+    CHECK(bad_width.err.find("n_embd") != std::string::npos);
+    const auto bad_layer = load(w, 16, 2, "hy4-layer.gguf", "{}", "hyv4flash");
+    CHECK(bad_layer.rc < 0);
+    CHECK(bad_layer.err.find("outside") != std::string::npos);
+    for (auto& t : w.tensors) {
+        t.k = 3;
+        t.data.resize(16 * 3);
+    }
+    const auto bad_rank = load(w, 16, 3, "hy4-rank.gguf", "{}", "hyv4flash");
+    CHECK(bad_rank.rc < 0);
+    CHECK(bad_rank.err.find("hyper-connection streams") != std::string::npos);
+}
+
+TEST(hy4_per_stream_project_and_add_match_libref_in_file_order) {
+    KernelPlugin ref, avx;
+    if (!ref.open((home() + "/kernels/libref.so").c_str(), false) ||
+        !avx.open((home() + "/kernels/libavx.so").c_str(), false))
+        ARTIFACT_MISSING("libref and libavx for Hy4 steering arithmetic");
+    auto project = [](const RadKernelInfo* k) { return std::strcmp(k->op, "hc_project") == 0; };
+    const auto* ref_op = ref.find_if(project);
+    const auto* avx_op = avx.find_if(project);
+    REQUIRE(ref_op && avx_op);
+
+    constexpr int64_t n = 3072, hc = 4, rows = 3, wide = n * hc;
+    const RadParam params[] = {RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_INT("hc", hc),
+                               RAD_INT("vsep", n), RAD_F64("scale", 0.5),
+                               RAD_STR("dtype", "bf16")};
+    const std::vector<uint16_t> input(rows * wide, 0x3f80);  /* bf16 1.0 */
+    for (int sign : {1, -1}) {
+        int32_t mask[] = {0, sign, 0};
+        auto launch = [&](const RadKernelInfo* op, std::vector<uint16_t>& h, float* direction) {
+            RadTensor operands[3]{};
+            operands[0].data = h.data();
+            operands[0].dtype = RAD_BF16;
+            operands[0].rank = 2;
+            operands[0].shape[0] = rows;
+            operands[0].shape[1] = wide;
+            operands[0].stride[0] = wide;
+            operands[0].stride[1] = 1;
+            operands[1].data = direction;
+            operands[1].dtype = RAD_F32;
+            operands[1].rank = 1;
+            operands[1].shape[0] = wide;
+            operands[1].stride[0] = 1;
+            operands[2].data = mask;
+            operands[2].dtype = RAD_I32;
+            operands[2].rank = 1;
+            operands[2].shape[0] = rows;
+            operands[2].stride[0] = 1;
+            RadArgs a{};
+            a.t = operands;
+            a.n_t = 3;
+            a.p = params;
+            a.n_p = (int)std::size(params);
+            return op->launch(&a, nullptr);
+        };
+        auto reference = input, actual = input, expected = input;
+        for (int64_t k : {0, 1}) {
+            std::vector<float> direction(wide, 0.0f);
+            for (int64_t stream = 0; stream < hc; ++stream) {
+                const int64_t at = stream * n + k * hc + stream;
+                direction[(size_t)at] = 1.0f;
+                expected[(size_t)(wide + at)] = sign == 1 ? 0x3f00 : 0x3fc0;  /* 0.5 or 1.5 */
+            }
+            REQUIRE_EQ(launch(ref_op, reference, direction.data()), RAD_OK);
+            REQUIRE_EQ(launch(avx_op, actual, direction.data()), RAD_OK);
+            CHECK(actual == reference);
+            CHECK(actual == expected);
+        }
+    }
 }
 
 TEST(a_layer_range_with_a_gap_is_refused) {
@@ -1290,6 +1398,62 @@ TEST(cast_v3_single_stream_hc1_and_think_exit) {
     CHECK(!rad::cast_think_exit_apply_logit(logits, 4, 10, 11, 5.0f));
     CHECK(rad::cast_think_exit_apply_logit(logits, 4, 10, 12, 5.0f));
     CHECK_NEAR(logits[2], 7.0f, 1e-6);
+}
+
+TEST(slotted_control_vector_fold_and_slots_reject_cast_mode) {
+    rad::ControlVector cv;
+    cv.n_layers = 4;
+    cv.n_embd = 4;
+    cv.first = 1;
+    cv.last = 2;
+    cv.user_scale = 1.0f;
+    cv.mode = rad::CvecMode::Cast;
+    cv.dir.assign(16, 0.5f);
+    cv.norms.assign(4, 1.0f);
+    cv.scales.assign(4, 1.0f);
+    std::vector<float> rows;
+    std::string err;
+    CHECK(rad::control_vector_fold(cv, &rows, &err) < 0);
+    CHECK(err.find("cast") != std::string::npos);
+
+    rad::CvecSlots slots(2, "qwen35", 4, 4, { 1.0f, 1.0f, 1.0f, 1.0f }, true);
+    err.clear();
+    const int rc = slots.install("badcast", cv, [&](int, const std::vector<float>&, std::string*) {
+        return RAD_OK;
+    }, &err);
+    CHECK_EQ(rc, RAD_E_UNSUPPORTED);
+}
+
+TEST(audit27_cast_tgate_c_subnormal_overflow_is_refused) {
+    const int64_t n = 16, n_layers = 5;
+    GgufWriter w;
+    w.strs = { { "general.architecture", "controlvector" }, { "controlvector.model_hint", "qwen35" } };
+    w.ints = { { "controlvector.per_stream", 1 } };
+    w.tensors.push_back({ "router.mu", std::vector<float>((size_t)n, 0.0f), 1 });
+    std::vector<float> rw((size_t)(2 * n), 0.0f);
+    rw[0] = 1.0f; rw[(size_t)(n + 1)] = 1.0f;
+    w.tensors.push_back({ "router.w", rw, 2 });
+    w.tensors.push_back({ "direction.2", std::vector<float>((size_t)(2 * n), 0.25f), 2 });
+    w.tensors.push_back({ "tgate.mu", std::vector<float>((size_t)n, 0.0f), 1 });
+    /* Subnormal tgate.c whose 1/norm overflows f32 to +Inf and produces NaN on 0.0f * Inf. */
+    std::vector<float> tc((size_t)n, 0.0f);
+    tc[0] = 1e-40f;
+    w.tensors.push_back({ "tgate.c", tc, 1 });
+    w.tensors.push_back({ "tgate.dir.g0.2", std::vector<float>((size_t)n, 0.5f), 1 });
+    const char* json = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [2, 2],
+        "cast": {
+            "router_layer": 1, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 1], [1, 0]]
+        },
+        "token_gates": {
+            "gate_layer": 2, "layer_range": [2, 2], "scale": 1.0,
+            "gates": [ { "name": "g0", "tau_lo": 0.1, "tau_hi": 0.5, "scale": 1.0, "sign": 1.0, "phase_mask": 7 } ]
+        }
+    })";
+    const Loaded bad = load(w, n, n_layers, "v3-subnormal-tgate.gguf", json, "qwen35");
+    CHECK(bad.rc < 0);
 }
 
 RAD_TEST_MAIN()

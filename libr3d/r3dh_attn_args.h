@@ -1,6 +1,3 @@
-/* Ported from libhalo/halo.h:37-105 and libhalo/halo_attn_args.h, verbatim but for the halo_ -> r3dh_ rename, so libr3d builds and loads
- * on its own. libhalo's paged decode is libr4d's ported to the gfx11 wave matrix and checked
- * against libref on gfx1151 (rad-kbench); it compiles for gfx11-generic unchanged. */
 #pragma once
 #include <hip/hip_runtime.h>
 #include <cstdint>
@@ -16,8 +13,8 @@ struct HaloArgs {
     const float* q_descale;     // unused: the query is bf16
     void*        scratch;       // split-KV partials (decode only), or null
     int num_seqs, q_len, q_heads, kv_heads, head_dim, block_size, max_blocks;
-    long kv_block_stride;       // elements between consecutive blocks
-    long kv_head_stride;        // elements between kv heads inside a block
+    long long kv_block_stride;       // elements between consecutive blocks
+    long long kv_head_stride;        // elements between kv heads inside a block
     float scale;
     int  splits;                // decode only; 0 = let the split law choose
     int  max_ctx;               // host-visible context bound (seqused_k is device-side)
@@ -51,7 +48,7 @@ struct HaloArgs {
     // (q_heads / GQA) and the cache holds kv_heads / kv_rep heads. 0 or 1 is one head a group. It
     // runs a gqa of GQA * kv_rep on the kernel compiled for GQA, whose workgroup holds at most 64
     // rows of q_len * GQA: the 31B's DFlash drafter, gqa 8 at a block of 16, on the gqa-4 kernel.
-    long q_ld;
+    long long q_ld;
     int  kv_rep;
     // The engine's chained launch (RadKernelChainFn, r3dh_chain.h): the decode path launches its
     // chained forms. fill_paged sets it from the resolved `chain` parameter.
@@ -73,10 +70,6 @@ __host__ __device__ __forceinline__ int r3dh_q_total(const HaloArgs& a) {
     return a.cu_q ? a.total_q : a.num_seqs * a.q_len;
 }
 
-/* Derived from libr4d/r4d_attn_args.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 /* r3dh_attn_args.h -- the paged-attention operand reader shared by every paged kernel geometry.
  *
  * The paged kernels (h256/gqa6, h128/gqa4, the gqa8/gqa12 instantiations; prefill and decode) take
@@ -189,7 +182,7 @@ static inline int fill_paged_row(const RadArgs* a, HaloArgs* r, int expect_head_
     r->k_descale   = kds ? (const float*)kds->data : nullptr;
     r->v_descale   = vds ? (const float*)vds->data : nullptr;
     r->q_descale   = nullptr;                 /* the query is bf16 in every variant */
-    r->q_ld        = (long)q_ld;              /* 0: dense */
+    r->q_ld        = (long long)q_ld;              /* 0: dense */
     r->scratch     = a->scratch;
     r->num_seqs    = (int)num_seqs;
     r->cu_q        = ragged ? (const int*)cu->data : nullptr;
@@ -210,8 +203,8 @@ static inline int fill_paged_row(const RadArgs* a, HaloArgs* r, int expect_head_
     r->head_dim    = (int)head_dim;
     r->block_size  = (int)block_size;
     r->max_blocks  = (int)bt->shape[1];
-    r->kv_block_stride = (long)kv->stride[0];
-    r->kv_head_stride  = (long)kv->stride[1];
+    r->kv_block_stride = (long long)kv->stride[0];
+    r->kv_head_stride  = (long long)kv->stride[1];
     r->window      = (int)r3dh_geti_or(a, "window", 0);
     r->causal      = (int)r3dh_geti_or(a, "causal", 1);
     r->causal_seq  = nullptr;

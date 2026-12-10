@@ -132,19 +132,14 @@ std::string table_share_id(const std::string& container_path, int64_t foff, int6
     struct stat st{};
     if (::stat(path.c_str(), &st) != 0) return std::string();
 #endif
-    uint64_t h = 1469598103934665603ull;
-    auto feed = [&](const void* p, size_t len) {
-        const unsigned char* b = static_cast<const unsigned char*>(p);
-        for (size_t i = 0; i < len; ++i) h = (h ^ b[i]) * 1099511628211ull;
-    };
 #if defined(_WIN32)
     const int64_t parts[] = { size, sec, nsec, foff, n };
 #else
     const int64_t parts[] = { (int64_t)st.st_size, (int64_t)st.st_mtim.tv_sec,
                               (int64_t)st.st_mtim.tv_nsec, foff, n };
 #endif
-    feed(path.data(), path.size());
-    feed(parts, sizeof parts);
+    uint64_t h = fnv1a64(path, kFnv1a64Basis);
+    h = fnv1a64(parts, sizeof parts, h);
     return fmt("%016llx", (unsigned long long)h);
 }
 

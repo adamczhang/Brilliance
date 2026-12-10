@@ -1470,11 +1470,7 @@ const Band* band_at(const std::vector<Band>& b, int64_t v) {
     return nullptr;
 }
 
-/* An empty directory of its own under the test's temporary directory. */
-struct TempDir {
-    std::string path;
-    TempDir() : path(radtest::make_tmp_dir("dir")) {}
-};
+using TempDir = radtest::TempDir;
 }  /* namespace */
 
 /* Bands are resolved at their upper bound, so a row whose constraint on the ranged parameter is not
@@ -1788,5 +1784,28 @@ TEST(every_w_line_of_process_init_and_libr4d_is_counted_into_findings) {
     log_set_level(saved_level);
 }
 #endif
+
+/* Regression for 09812fa9: Registry::close() must reset tp_group_, ar_windowed_, options_,
+ * plugins, and rows so a reused Registry starts completely clean. */
+TEST(registry_close_resets_state_for_clean_reuse) {
+    Registry r;
+    r.set_tp_group(42);
+    r.set_ar_windowed(1);
+    CHECK_OK(r.load_dir(kernels_dir(), { "radtest_base" }));
+    REQUIRE(r.plugin("radtest_base") != nullptr);
+    CHECK(!r.rows().empty());
+
+    r.close();
+    CHECK(r.plugins().empty());
+    CHECK(r.rows().empty());
+    CHECK(r.plugin("radtest_base") == nullptr);
+
+    /* Reloading on the closed Registry must succeed cleanly with fresh ordering. */
+    CHECK_OK(r.load_dir(kernels_dir(), { "radtest_over" }));
+    const Plugin* over = r.plugin("radtest_over");
+    REQUIRE(over != nullptr);
+    CHECK_EQ(over->order, 0);
+    CHECK(r.plugin("radtest_base") == nullptr);
+}
 
 RAD_TEST_MAIN()

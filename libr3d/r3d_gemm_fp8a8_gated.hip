@@ -413,10 +413,10 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(WIN ? 3 : 8) void gated_ke
  * needing no arena keeps the row concurrent.
  *
  * Returns 0, -1 a null pointer, -2 an unsupported shape, -3 an unreadable pitch, -4 HIP failed. */
-extern "C" int r3d_gemm_nt_q_gated_ex(long a, long a_scale, long b, long b_scale, long q, long scale,
-                                      long out_bf16, int M, int N, int K, int group, int act,
-                                      int a_ld, int q_ld, int y_ld, int sk, int nt, long scratch,
-                                      int bs_dt, long stream)
+extern "C" int r3d_gemm_nt_q_gated_ex(long long a, long long a_scale, long long b, long long b_scale, long long q, long long scale,
+                                      long long out_bf16, int M, int N, int K, int group, int act,
+                                      int a_ld, int q_ld, int y_ld, int sk, int nt, long long scratch,
+                                      int bs_dt, long long stream)
 {
     if (!a || !b || !b_scale || !q || !scale) return -1;
     if (M < 1 || N < 2 || (N & 1) || K < 1) return -2;
@@ -478,10 +478,10 @@ extern "C" int r3d_gemm_nt_q_gated_ex(long a, long a_scale, long b, long b_scale
 /* The entry without a scale dtype reads bf16, the only form this op's shape hook states. A caller
  * with an f32 scale plane (the `fp8a8f32` reading of the unfused GEMM) uses `_ex` with RAD_F32;
  * bf16 widens exactly, so the two agree bit for bit. */
-extern "C" int r3d_gemm_nt_q_gated(long a, long a_scale, long b, long b_scale, long q, long scale,
-                                   long out_bf16, int M, int N, int K, int group, int act,
-                                   int a_ld, int q_ld, int y_ld, int sk, int nt, long scratch,
-                                   long stream)
+extern "C" int r3d_gemm_nt_q_gated(long long a, long long a_scale, long long b, long long b_scale, long long q, long long scale,
+                                   long long out_bf16, int M, int N, int K, int group, int act,
+                                   int a_ld, int q_ld, int y_ld, int sk, int nt, long long scratch,
+                                   long long stream)
 {
     return r3d_gemm_nt_q_gated_ex(a, a_scale, b, b_scale, q, scale, out_bf16, M, N, K, group, act,
                                   a_ld, q_ld, y_ld, sk, nt, scratch, RAD_BF16, stream);
@@ -591,7 +591,7 @@ extern "C" int r3d_rad_gemm_nt_q_gated(const RadArgs* a, RadStream s)
     const int e = r3d_gemm_nt_q_gated_ex(
         r3d_addr(A), r3d_addr(AS), r3d_addr(B), r3d_addr(BS), r3d_addr(Q), r3d_addr(SC),
         r3d_addr(OB), (int)M, (int)N, (int)K, (int)group, act, (int)a_ld, (int)q_ld, (int)y_ld, 1,
-        c.nt, 0L, (int)BS->dtype, (long)(uintptr_t)s);
+        c.nt, 0LL, (int)BS->dtype, (long long)(uintptr_t)s);
     if (e == 0) return RAD_OK;
     return R3D_NO(e == -1 ? RAD_E_INVAL : e == -2 ? RAD_E_SHAPE
                         : e == -3 ? RAD_E_STRIDE : RAD_E_DEVICE);

@@ -1,0 +1,20 @@
+[data-recipes-mount="schedules"] {
+  margin-block-start: 1.5rem;
+  border-top: 1px solid var(--line);
+  padding-block-start: 1rem;
+  overflow-wrap: anywhere;
+}
+[data-recipes-mount="schedules"] .panel-head { gap: .5rem; flex-wrap: wrap; }
+[data-recipes-mount="schedules"] h2, .schedule-detail h3 { margin: 0; }
+[data-recipes-mount="schedules"] .recipe-actions { margin-block-start: .65rem; }
+[data-recipes-mount="schedules"] .schedule-heading-actions { margin-block-start: 0; }
+[data-recipes-mount="schedules"] [role="status"]:empty { display: none; }
+.schedule-list { display: grid; gap: .5rem; margin: 0; padding: 0; list-style: none; }
+.schedule-list button[aria-pressed="true"] { border-color: var(--focus); }
+.schedule-detail { margin-block-start: .75rem; padding: .85rem; border: 1px solid var(--line); border-radius: 7px; }
+.schedule-detail h4 { margin-block: .9rem .5rem; }
+.schedule-detail p { margin-block: .4rem; }
+.schedule-detail p:empty { display: none; }
+.schedule-run { display: flex; align-items: start; justify-content: space-between; flex-wrap: wrap; gap: .5rem;
+  padding-block-start: .5rem; border-top: 1px solid var(--line); }
+.schedule-transcript { white-space: pre-wrap; overflow-wrap: anywhere; }

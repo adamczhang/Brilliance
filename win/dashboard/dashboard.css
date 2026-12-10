@@ -596,3 +596,11 @@ dialog::backdrop { background: var(--backdrop); }
   .welcome-cards > section { gap: 8px; padding: 12px; }
   .welcome-actions { margin-top: 12px; }
 }
+
+
+[data-sandbox-mount][hidden] { display: none; }
+
+.message.display-only .message-context {
+  color: var(--muted);
+  font-size: .8rem;
+}

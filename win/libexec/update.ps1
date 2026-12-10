@@ -85,6 +85,9 @@ $UpdDesktopFiles = @($UpdFrontDoors + 'bin\BrillianceDashboard.exe', 'bin\WebVie
                      'tools\dashboard.ps1', 'dashboard\dashboard.py', 'runtime\python\python.exe',
                      'tools\goose\goose-acp.exe', 'README.txt',
                      'docs\AGENT-INSTRUCTIONS.md', 'docs\SERVER.md')
+$UpdSchedulerFiles = @('dashboard/goose_runtime_contract.py', 'dashboard/goose_scheduler_runtime.py', 'dashboard/goose_scheduler_relay.py',
+                       'tools/goose/goose.exe', 'tools/goose/LICENSE.txt', 'tools/goose/msvcp140.dll',
+                       'tools/goose/vcruntime140.dll', 'tools/goose/vcruntime140_1.dll')
 $Utf8 = New-Object Text.UTF8Encoding($false)
 $RP = [IO.FileAttributes]::ReparsePoint
 $DirA = [IO.FileAttributes]::Directory
@@ -421,6 +424,15 @@ function Test-UpdPackage([string]$dir, [string]$ver, [switch]$Hashes) {
   $man = Read-UpdJson (Join-Path $dir 'MANIFEST.json')
   if (-not $man) { $bad.Add('MANIFEST.json cannot be read'); return $bad }
   if ("$($man.brilliance)" -ne $ver) { $bad.Add("MANIFEST.json says version '$($man.brilliance)', the release is $ver") }
+  $packageVersion = ConvertTo-UpdVersion $ver
+  if ($packageVersion -and (Compare-UpdVersion $packageVersion (ConvertTo-UpdVersion '0.4.3-0')) -ge 0) {
+    foreach ($rel in $UpdSchedulerFiles) {
+      $p = Join-Path $dir ($rel.Replace('/', '\'))
+      if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { $bad.Add("no $rel") }
+      elseif (-not $man.files.$rel) { $bad.Add("$rel is not in MANIFEST.json") }
+      elseif (-not $Hashes -and (Get-UpdSha $p) -ne "$($man.files.$rel)") { $bad.Add("$rel does not match MANIFEST.json") }
+    }
+  }
   if ($Hashes) {
     $listed = @{}
     foreach ($pr in $man.files.PSObject.Properties) {

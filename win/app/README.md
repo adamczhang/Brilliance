@@ -2,7 +2,7 @@
 
 Open `Brilliance Desktop.exe` at the top of the extracted Windows x64 ZIP. It finds the Dashboard in the active package and opens its native window. Closing the window drains Brilliance by default. To keep serving, choose **Keep running in the notification area when closed** in **Settings** or **Keep running when closed** in the window's system menu. The notification-area icon offers **Open Brilliance Desktop** and **Quit Brilliance Desktop**. Double-clicking `Brilliance Desktop.exe` again opens or restores the existing window for that install.
 
-For the production API, run `"Brilliance Server.cmd" <profile>` in Command Prompt or
+For the production API, run `".\Brilliance Server.cmd" <profile>` in Command Prompt from the install folder or
 `& ".\Brilliance Server.cmd" <profile>` in PowerShell. Double-click the server launcher for the recommended profiles.
 
 The welcome screen opens at launch unless **Don't show this again** is selected.
@@ -45,6 +45,7 @@ A flat ZIP starts with its package files at the top level. Each package includes
 | `dashboard/dashboard.py` | Versioned companion and its sibling renderer assets |
 | `runtime/python/python.exe` | Private x64 Python and its standard library and DLLs |
 | `tools/goose/goose-acp.exe` | Private Goose ACP |
+| `tools/goose/goose.exe` | Pinned Goose server for scheduled recipes |
 | `tools/dashboard.ps1` | Optional browser launcher |
 | `runtime/webview2/` | Optional x64 Fixed Version runtime shipped with the package |
 
@@ -53,6 +54,20 @@ The bootstrap follows `current` and supports `current.old` during an interrupted
 The host first probes for Evergreen WebView2. If it is missing, it probes the package's `runtime/webview2` and then the install root's `WebView2Runtime`. Each fixed-runtime directory must contain `msedgewebview2.exe` directly. If both probes fail, the error dialog gives the folder and Microsoft's x64 Fixed Version download page. [Microsoft WebView2 distribution guidance](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution)
 
 The host opens the companion with hidden process creation, absolute paths and inherited private stdin/stdout pipes. It accepts the bound port from the child, so nothing needs to reserve a port between selection and use. WebView2 navigation stays on that loopback origin. User-clicked HTTPS links that request a new window open in the default browser. The host keeps a failed drain running and offers a retry. The companion log captures diagnostics.
+
+## Desktop workflows
+
+Sandbox uses the bundled Goose ACP process for chats, History and reviewed recipe runs. The
+provider and model determine which attachments, usage details, thinking controls and tool actions
+are available. The verified full Goose CLI supplies additional built-in extensions and a separate
+scheduler. See the user guide for History transfer, recipe review, and **Recipes → Schedules**.
+[Brilliance Desktop guide](../DASHBOARD.md)
+
+The pinned Goose runtime handles structured forms. Goose retains accepted answers with its native
+chat history until that chat is deleted. Requests to open a URL from an MCP form are currently
+unsupported. A supported keyed provider needs its own **Provider access** opt-in for schedules.
+The keyed schedule check uses a credential stand-in. Live keyed execution with Windows Credential
+Manager remains unverified. Providers requiring browser sign-in are unavailable for schedules.
 
 ## Build and check
 
@@ -65,8 +80,11 @@ Use `-TestHooks` for the validation build. Run `win/app/tests/run.py --out <outp
 Use `win/package.ps1` with the Brilliance build directory. Packaging builds the native host
 from the checkout and stages the pinned Python from the toolchain manifest. Point
 `-WebView2Sdk` to the extracted NuGet SDK, `-GooseAcp` to the Windows x64 Goose ACP 1.62.0
-executable, and `-GooseLicense` to its upstream license. The defaults are
-`.toolchain/webview2/`, `.toolchain/goose/goose-acp.exe`, and `LICENSE.txt` beside Goose.
+executable, `-GooseServerArchive` to the pinned Windows x64 CLI ZIP, and
+`-GooseLicense` to the upstream license shared by both executables.
+The CLI archive defaults to `.toolchain/goose/goose-x86_64-pc-windows-msvc.zip`.
+The other defaults are `.toolchain/webview2/`, `.toolchain/goose/goose-acp.exe`,
+and `LICENSE.txt` beside Goose.
 [Goose release](https://github.com/aaif-goose/goose/releases/tag/v1.62.0) · [Goose license](https://raw.githubusercontent.com/aaif-goose/goose/v1.62.0/LICENSE)
 
 Set `-BetterBenchDir` to the local BetterBench checkout when it is somewhere
@@ -93,6 +111,7 @@ The protocol uses flushed ASCII stdout lines, one message per line. Ordinary Pyt
 
 - **Startup.** After binding and constructing the desktop companion, write `READY <port>` once. The host opens `http://127.0.0.1:<port>/`.
 - **Native quit.** On `QUIT` from stdin or EOF, gate new model starts, download confirmations and Goose requests. Coordinate with any launch or drain already in progress. Close Goose work and use the existing Ctrl-Break and exit-wait logic for any owned Radiance server. Exit zero after the drain and HTTP server cleanup complete. Leave externally managed servers alone.
+- **Native scheduler.** The packaged companion starts a separate Goose server on an OS-assigned loopback port. It authenticates ACP requests and uses authenticated ACP for readiness. The stock Goose `/health` and `/status` routes are the loopback authentication exceptions and return a fixed `ok`. Goose also owns a second loopback listener for MCP app guest content, which Brilliance does not expose in its UI. Scheduled recipes keep running in the tray when Keep running is on. Full Quit and an update drain pause new scheduled work, request cancellation and wait for the private process to exit. Reopen restores the approved definitions and their pause choices.
 - **Drain failure.** If the engine or its ranks remain, write the reason to stderr and emit `DRAIN_FAILED`. Keep the companion and the engine's tracking alive and accept a later `QUIT`. On parent EOF, attempt a drain and keep ownership information and diagnostics if it fails. The host never terminates the engine or the companion forcibly.
 - **D6 reopen.** After an installed update has been verified and the user chooses to reopen, write `REOPEN` and exit zero. The bootstrap passes the old bound port to the new host. The companion sends this from its private process channel.
 

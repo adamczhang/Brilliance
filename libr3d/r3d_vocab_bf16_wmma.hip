@@ -95,12 +95,12 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void vocab_bf16_wmma_ke
         for (int g = 0; g < 8; ++g) {
             const int m = m0 + rb * 16 + 2 * g + (lane >> 4);
             const int n = n0 + wv * 16 + r;
-            if (m < M && n < N) y[m * y_ld + n] = f32_to_bf16(acc[rb][g]);
+            if (m < M && n < N) y[(size_t)m * (size_t)y_ld + (size_t)n] = f32_to_bf16(acc[rb][g]);
         }
 }
 
-int r3d_vocab_bf16_wmma(long av, long wv, long yv, int M, int N, int K, int a_ld, int w_ld,
-                        int y_ld, long stream)
+int r3d_vocab_bf16_wmma(long long av, long long wv, long long yv, int M, int N, int K, int a_ld, int w_ld,
+                        int y_ld, long long stream)
 {
     if (!av || !wv || !yv) return -1;
     if (M < 1 || N < 1 || K < 1) return -2;
@@ -118,15 +118,15 @@ int r3d_vocab_bf16_wmma(long av, long wv, long yv, int M, int N, int K, int a_ld
 
     dim3 grid((unsigned)(N + kTN - 1) / kTN, (unsigned)(M + kTM - 1) / kTM), blk(kThreads);
     vocab_bf16_wmma_kernel<<<grid, blk, 0, s>>>(a, w, y, M, N, K, a_ld, w_ld, y_ld);
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 }  // namespace
 
 extern "C" {
 
-int r3d_gemm_nt_bf16_tiled_wmma(long a, long b, long y, int M, int N, int K, int a_ld, int w_ld,
-                                int y_ld, long stream)
+int r3d_gemm_nt_bf16_tiled_wmma(long long a, long long b, long long y, int M, int N, int K, int a_ld, int w_ld,
+                                int y_ld, long long stream)
 { return r3d_vocab_bf16_wmma(a, b, y, M, N, K, a_ld, w_ld, y_ld, stream); }
 
 int r3d_rad_gemm_nt_bf16_tiled_wmma(const RadArgs* a, RadStream s)
@@ -144,9 +144,9 @@ int r3d_rad_gemm_nt_bf16_tiled_wmma(const RadArgs* a, RadStream s)
     const int a_ld = (int)at->stride[0];
     const int w_ld = (int)wt->stride[0];
     const int y_ld = (int)yt->stride[0];
-    return r3d_vocab_bf16_wmma((long)(uintptr_t)r3d_p(at), (long)(uintptr_t)r3d_p(wt),
-                               (long)(uintptr_t)r3d_wp(yt), (int)M, (int)N, (int)K, a_ld, w_ld,
-                               y_ld, (long)(uintptr_t)s);
+    return r3d_vocab_bf16_wmma((long long)(uintptr_t)r3d_p(at), (long long)(uintptr_t)r3d_p(wt),
+                               (long long)(uintptr_t)r3d_wp(yt), (int)M, (int)N, (int)K, a_ld, w_ld,
+                               y_ld, (long long)(uintptr_t)s);
 }
 
 }  // extern "C"

@@ -935,11 +935,16 @@ __global__ __launch_bounds__(BW * 32) void halo_gemm_i8a8_kernel(
 #define I8V_BLOCK_WAVES 4     /* a block's waves before the staging rule widens it */
 
 __device__ __forceinline__ int i8v_dot4(int a, int b, int c) {
-#if defined(__HIP__)
-    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#ifdef R4D_EMU_HOST
+    uint32_t sum = static_cast<uint32_t>(c);
+    for (int shift = 0; shift < 32; shift += 8) {
+        const int x = static_cast<int8_t>(static_cast<uint32_t>(a) >> shift);
+        const int y = static_cast<int8_t>(static_cast<uint32_t>(b) >> shift);
+        sum += static_cast<uint32_t>(x * y);
+    }
+    return static_cast<int32_t>(sum);
 #else
-    for (int i = 0; i < 4; ++i) c += (int)(int8_t)(a >> (8 * i)) * (int)(int8_t)(b >> (8 * i));
-    return c;
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #endif
 }
 
@@ -1000,13 +1005,9 @@ __device__ __forceinline__ void halo_gemm_i8v_body(
         i = i < total ? i : total - 1;
         lds4[i] = stg[j];
     }
-#if defined(__HIP__)
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
 
     float acc[MR];
     int part[MR];

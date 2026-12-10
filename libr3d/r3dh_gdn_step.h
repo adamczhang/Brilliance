@@ -216,12 +216,12 @@ __device__ __forceinline__ float ru_wave_max(float v) {
 //
 // CV is also the weight's type: 1 bf16, 2 f32, read as gdn_conv_update reads it.
 struct RuConv {
-  const unsigned short* x; long xpitch;   // the projection's [q | k | v] columns, row pitch
+  const unsigned short* x; long long xpitch;   // the projection's [q | k | v] columns, row pitch
   const void* w;                          // [conv_dim, R3DH_GDN_CONV_W], bf16 or f32 (CV)
   const unsigned short* b;                // [conv_dim] or null
   unsigned short* cs;                     // the conv state cache
-  long cs_seq, cs_dim, cs_tok;
-  const int* cidx; long ci_stride;        // conv state slot per sequence; negative is padding
+  long long cs_seq, cs_dim, cs_tok;
+  const int* cidx; long long ci_stride;        // conv state slot per sequence; negative is padding
   unsigned int* ctr;                      // one arrival counter per (sequence, key head)
   // A tree step's parents (TREE; RadBatch::spec_parent, one int32 a row), with or without the
   // convolution; null for a chain.
@@ -268,7 +268,7 @@ __device__ __forceinline__ int ru_tree_parent(const int* par, int bos, int t) {
 // so these are the same stores.
 template <int CVT>
 __device__ __forceinline__ void ru_conv_rewrite(unsigned short* sp, const unsigned short* hist,
-                                                const unsigned short* xs, int T, long cs_tok) {
+                                                const unsigned short* xs, int T, long long cs_tok) {
   constexpr int NH = R3DH_GDN_CONV_W - 2;
 #pragma unroll
   for (int i = 0; i < NH; ++i) sp[(size_t)i * cs_tok] = hist[i + 1];
@@ -280,13 +280,13 @@ __device__ __forceinline__ void ru_conv_rewrite(unsigned short* sp, const unsign
 #define RU_PARAMS                                                                              \
   const unsigned short* __restrict__ q, const unsigned short* __restrict__ k, const           \
   unsigned short* __restrict__ v, const void* __restrict__ av, const void* __restrict__       \
-  bv, long ab_stride, const float* __restrict__ A_log, const float* __restrict__ dt_bias,     \
-  typename ru_state<SDT>::T* __restrict__ state, long st_slot, long st_head, unsigned         \
-  short* __restrict__ o, unsigned char* __restrict__ oq, float* __restrict__ os, long         \
-  oq_pitch, long os_ld, const int* __restrict__ cu, const int* __restrict__ sidx, long        \
-  sidx_stride, const int* __restrict__ naccept, const unsigned short* __restrict__ zg,        \
-  long zg_pitch, const float* __restrict__ nw, float neps, int nact, int H, int Hg, float     \
-  scale, float sp_thr, const RuConv cv
+  bv, long long ab_stride, const float* __restrict__ A_log, const float* __restrict__ dt_bias,     \
+  typename ru_state<SDT>::T* __restrict__ state, long long st_slot, long long st_head, unsigned         \
+  short* __restrict__ o, unsigned char* __restrict__ oq, float* __restrict__ os, long long         \
+  oq_pitch, long long os_ld, const int* __restrict__ cu, const int* __restrict__ sidx, long long        \
+  sidx_stride, int sidx_width, const int* __restrict__ naccept,                               \
+  const unsigned short* __restrict__ zg, long long zg_pitch, const float* __restrict__ nw,         \
+  float neps, int nact, int H, int Hg, float scale, float sp_thr, const RuConv cv
 template <int ABF16, int NORM, int VS, int NT, int ANC, int STG = 0, int SDT = 0,
           int CV = 0, bool TREE = false>
 __device__ __forceinline__ void ru_update_body(RU_PARAMS)
@@ -476,7 +476,9 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       ? (const ST*)(state + (size_t)(mrk == 0 ? sf2 : (mrk == 1 ? sf : sf0)) * st_slot
                     + (size_t)hv * st_head)
       : (const ST*)fb;
-  const int si = sidx[(size_t)n * sidx_stride + (ANC ? acol : (nacc - 1))];
+  const int rcol = nacc > 0 ? nacc - 1 : 0;
+  const int si = sidx[(size_t)n * sidx_stride +
+                      (ANC ? acol : (rcol < sidx_width ? rcol : sidx_width - 1))];
   // A negative slot is padding; 0 is a real slot.
   if (si < 0) return;
   /* Fixed 32-row group (see RU_FSTR), uniform per wave for any VS (a wave is 16 consecutive rows
@@ -1021,7 +1023,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
     }
 
     if (!ANC) {
-      const int so = sidx[(size_t)n * sidx_stride + t];
+      const int so = sidx[(size_t)n * sidx_stride + (t < sidx_width ? t : sidx_width - 1)];
       // `>= 0`, not `> 0`: a negative slot is padding and 0 is a real slot (a single-sequence
       // decode's only slot), as for the read above.
       if (so >= 0) {

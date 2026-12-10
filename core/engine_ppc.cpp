@@ -518,8 +518,11 @@ int Engine::follow() {
     if (const int ss = seam_init(); ss < 0) return ss;
     /* The checkpoint stage's layout: rank 0's is the one its records name (audit KV10). */
     {
-        uint64_t h = ppc::fnv1a(ck_stage_off_.data(), ck_stage_off_.size() * sizeof(int64_t));
-        h = ppc::fnv1a(ck_stage_lb_.data(), ck_stage_lb_.size() * sizeof(int64_t), h);
+        const std::vector<int64_t> empty;
+        const auto& offsets = ck_stage_off_.empty() ? empty : ck_stage_off_[0];
+        const auto& layer_bytes = ck_stage_lb_.empty() ? empty : ck_stage_lb_[0];
+        uint64_t h = ppc::fnv1a(offsets.data(), offsets.size() * sizeof(int64_t));
+        h = ppc::fnv1a(layer_bytes.data(), layer_bytes.size() * sizeof(int64_t), h);
         int who = -1;
         if (ppc_->agree_equal("serve.ckpt_stage", h, &who) < 0) {
             RAD_ERR("process-per-card: rank %d's checkpoint stage is laid out differently from "

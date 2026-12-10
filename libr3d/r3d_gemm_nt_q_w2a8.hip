@@ -260,9 +260,9 @@ int mt_for(int M) { return M <= 1 ? 1 : M <= 2 ? 2 : M <= 4 ? 4 : M <= 8 ? 8 : k
  * (rad_planes.h's rad_planes_find) and passes each plane's base and row pitch in bytes, so the
  * kernel reads the container's bytes in place. */
 
-extern "C" int r3d_gemm_nt_q_w2a8(long a, long a_scale, long b, long b_scale, long a_sum, long y,
+extern "C" int r3d_gemm_nt_q_w2a8(long long a, long long a_scale, long long b, long long b_scale, long long a_sum, long long y,
                                   int M, int N, int K, int group, int a_ld, int y_ld, int nt,
-                                  long stream)
+                                  long long stream)
 {
     (void)nt;
     if (!a || !a_scale || !b || !b_scale || !a_sum || !y) return -1;
@@ -385,7 +385,7 @@ extern "C" int r3d_rad_gemm_nt_q_w2a8(const RadArgs* a, RadStream s)
 
     const int rc = r3d_gemm_nt_q_w2a8(
         r3d_addr(A), r3d_addr(AS), r3d_addr(B), r3d_addr(BS), r3d_addr(ASUM), r3d_addr(Y), (int)M,
-        (int)N, (int)K, (int)group, (int)ap, (int)yp, 0, (long)s);
+        (int)N, (int)K, (int)group, (int)ap, (int)yp, 0, (long long)s);
     /* Launcher codes (null, shape, pitch, HIP) to RAD codes, as in the gated row. */
     if (rc == 0) return RAD_OK;
     return R3D_NO(rc == -1 ? RAD_E_INVAL : rc == -2 ? RAD_E_SHAPE

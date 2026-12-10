@@ -894,6 +894,7 @@ void splitkv_combine_vec_body(const HaloArgs& a, int splits, int tile, const Hal
     const int job  = blockIdx.x * JPB + (int)(threadIdx.x >> 5);
     if (job >= r3dh_q_total(a) * a.q_heads) return;
     const int tok = job / a.q_heads;
+    if (a.cu_q && (tok < a.cu_q[0] || tok >= a.cu_q[a.num_seqs])) return;
     const int seq = r3dh_q_seq(a.cu_q, a.num_seqs, a.q_len, tok);
     const int ctx = a.seqused_k[seq];
     uint16_t* outp = (uint16_t*)a.out + (size_t)job * HEAD_DIM + lane * DPL;
@@ -1090,6 +1091,7 @@ void splitkv_combine_body(const HaloArgs& a, int splits, int tile, const HaloGat
     __shared__ float red[HEAD_DIM];
     const int job = blockIdx.x, d = threadIdx.x;
     const int tok = job / a.q_heads;
+    if (a.cu_q && (tok < a.cu_q[0] || tok >= a.cu_q[a.num_seqs])) return;
     const int seq = r3dh_q_seq(a.cu_q, a.num_seqs, a.q_len, tok);
     const int ctx = a.seqused_k[seq];
 
@@ -1322,10 +1324,10 @@ static inline int r3dh_decode_splits(const HaloArgs* a, int tile) {
 
 // Bytes of split-KV partials one decode launch needs, the same for both cache dtypes: f16 O/l plus
 // m and l under O_PF16, else f32 O plus m and l.
-static inline long r3dh_decode_scratch(const HaloArgs* a, int splits, int opt) {
-    const long rows = (long)r3dh_q_total(*a) * a->q_heads;
-    return (opt & O_PF16) ? rows * splits * (long)(a->head_dim * 2 + 8)
-                          : rows * splits * (long)(a->head_dim + 2) * 4L;
+static inline long long r3dh_decode_scratch(const HaloArgs* a, int splits, int opt) {
+    const long long rows = (long long)r3dh_q_total(*a) * a->q_heads;
+    return (opt & O_PF16) ? rows * splits * (long long)(a->head_dim * 2 + 8)
+                          : rows * splits * (long long)(a->head_dim + 2) * 4LL;
 }
 
 // ---- the launch ---------------------------------------------------------------------------------
@@ -1358,7 +1360,7 @@ static inline long r3dh_decode_scratch(const HaloArgs* a, int splits, int opt) {
  * walks, not from max_ctx), the full-attention one otherwise. The cache's row bytes and the
  * merge's PF16 enter through the option set, head_dim through the args. */
 template <int OPT, int WIN = 0>
-static inline long decode_scratch_bytes(const HaloArgs* a) {
+static inline long long decode_scratch_bytes(const HaloArgs* a) {
     return r3dh_decode_scratch(a, WIN ? r3dh_decode_splits_win(a, R3DH_D_TILE)
                                       : r3dh_decode_splits(a, R3DH_D_TILE), OPT);
 }
@@ -1430,7 +1432,7 @@ static int decode_common(const RadArgs* a, HaloArgs* r, long long row = 0, int r
     int rc = fill_paged_row(a, r, HEAD_DIM, row > 0 ? row : 2LL * HEAD_DIM, q_pitched);
     if (rc != RAD_OK) return rc;
     /* A QLD instance reads q_ld whatever q is: dense is the pitch q_heads * head_dim. */
-    if (q_pitched && r->q_ld == 0) r->q_ld = (long)r->q_heads * HEAD_DIM;
+    if (q_pitched && r->q_ld == 0) r->q_ld = (long long)r->q_heads * HEAD_DIM;
     /* Each cache head serves `rep` query groups: the kernel's grid and its gqa test count groups. */
     r->kv_heads *= rep;
     r->kv_rep = rep;

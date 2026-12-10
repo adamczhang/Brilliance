@@ -279,7 +279,10 @@ def check_docs(pkg, root, rep):
 
 
 def vendor_native(rel):
-    if rel.startswith(("runtime/python/", "tools/goose/")):
+    if rel.startswith("runtime/python/") or rel in {
+        "tools/goose/goose-acp.exe", "tools/goose/goose.exe", "tools/goose/msvcp140.dll",
+        "tools/goose/vcruntime140.dll", "tools/goose/vcruntime140_1.dll",
+    }:
         return True
     folder, _, name = rel.rpartition("/")
     return folder == "bin" and (name in VENDOR_BIN or VENDOR_DLL.fullmatch(name))
@@ -308,6 +311,7 @@ def native_builder_paths(data):
 def check_internal(pkg, rep):
     users = {}
     accepted = {}
+    accepted_patterns = set()
     vendor_paths = accepted_vendor_paths()
     for rel, full in walk(pkg):
         if INTERNAL_PATH.search(rel):
@@ -330,17 +334,26 @@ def check_internal(pkg, rep):
                 rep.err("native paths", "%s contains %d absolute builder path(s), including %.200r"
                         % (rel, len(paths), paths[0]))
         else:
-            paths = set(USER_PATH.findall(data))
-            if not paths:
+            matches = list(USER_PATH.finditer(data))
+            if not matches:
                 continue
             record = vendor_paths.get(rel)
-            accounts = (record["accounts"] if record and hashlib.sha256(data).hexdigest() == record["sha256"]
-                        else ())
-            for match in paths:
-                path = match.decode("latin-1")
+            if record and hashlib.sha256(data).hexdigest() != record["sha256"]:
+                record = None
+            accounts = record["accounts"] if record else ()
+            # Match the complete embedded regex at this offset in the pinned binary.
+            literals = [pattern.encode("ascii") + b"\0"
+                        for pattern in record.get("path_regex_literals", ())] if record else ()
+            for match in matches:
+                if any(data.startswith(literal, match.start()) for literal in literals):
+                    accepted_patterns.add(rel)
+                    continue
+                path = match.group().decode("latin-1")
                 parent, _, account = path.replace("\\", "/").casefold().rpartition("/")
                 findings = accepted if parent == "c:/users" and account in accounts else users
-                findings.setdefault(path, []).append(rel)
+                findings.setdefault(path, set()).add(rel)
+    for rel in sorted(accepted_patterns):
+        rep.ok("accepted vendor pattern", "%s contains a hash-pinned path regex" % rel)
     for path, files in sorted(accepted.items()):
         rep.ok("accepted vendor path", "%s appears in %d hash-pinned files (%s)"
                % (path, len(files), ", ".join(sorted(files))))
@@ -366,6 +379,7 @@ def check_manifest(pkg, rep):
     if os.path.isabs(m.get("build_tree", "")):
         rep.err("manifest", "build_tree exposes an absolute build-machine path")
     files = m.get("files", {})
+    check_goose_scheduler(m, files, rep)
     seen = set()
     for rel, full in walk(pkg):
         if rel == "MANIFEST.json":
@@ -380,6 +394,24 @@ def check_manifest(pkg, rep):
     for rel in sorted(set(files) - seen):
         rep.err("manifest", "%s is listed but not in the package" % rel)
     rep.ok("manifest", "%d files listed" % len(files))
+
+
+def check_goose_scheduler(manifest, files, rep):
+    version = re.match(r"^(\d+)\.(\d+)\.(\d+)", str(manifest.get("brilliance", "")))
+    has_scheduler = "goose_scheduler" in manifest or "tools/goose/goose.exe" in files
+    if not has_scheduler and (not version or tuple(map(int, version.groups())) < (0, 4, 3)):
+        return
+    path = "tools/goose/goose.exe"
+    pin = accepted_vendor_paths()[path]
+    expected = {key: pin[key] for key in ("source", "archive", "archive_sha256")}
+    if manifest.get("goose_scheduler") != expected:
+        rep.err("Goose scheduler", "archive provenance does not match the pinned release")
+    if files.get(path) != pin["sha256"] or files.get("tools/goose/LICENSE.txt") != pin["license_sha256"]:
+        rep.err("Goose scheduler", "executable or license is missing or differs from its pin")
+    for dll in pin["dlls"]:
+        digest = files.get("tools/goose/" + dll)
+        if not digest or digest != files.get("bin/" + dll):
+            rep.err("Goose scheduler", "%s must match the app-local redistributable in bin" % dll)
 
 
 def main():

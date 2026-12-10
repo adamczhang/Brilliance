@@ -1,7 +1,7 @@
 Brilliance runs local AI models on Windows with AMD Radeon GPUs.
 
 Double-click Brilliance Desktop.exe for the desktop sandbox. Load a model, chat with Goose agents, run benchmarks and monitor your system.
-For the production API server, open Command Prompt here and run "Brilliance Server.cmd" <profile>.
+For the production API server, open Command Prompt here and run ".\Brilliance Server.cmd" <profile>.
 In PowerShell, run & ".\Brilliance Server.cmd" <profile>. Double-click Brilliance Server.cmd for recommended profiles.
 Connect Open WebUI, OpenCode or your own client on this PC or the LAN. For PowerShell scripts, setup and updates, use serve.ps1.
 

@@ -22,8 +22,20 @@ from urllib.parse import parse_qs, urlsplit
 from attachments import GooseError, media_urls
 from benchmarks import Benchmarks
 from catalog import Catalog, browse, local_path, windows_adapters
-from goose_chat import PROVIDER_COMPLETIONS, PROVIDER_ROOT, GooseChat, goose_command
+from goose_chat import GooseChat, goose_command
+from goose_composer import register_composer
+from goose_context import register as register_goose_context
+from goose_models import LOCAL_PROVIDER, PROVIDER_COMPLETIONS, PROVIDER_ROOT, ModelRoutes, Selection, validate_transition
+from goose_tools import register as register_goose_tools
+from goose_conversation import register as register_goose_conversation
+from goose_recipes import register_recipes
+from goose_recipe_runs import register_recipe_runs
+from goose_schedules import register_schedules
+from goose_runtime_contract import EngineReadiness, SchedulerPaths, SchedulerRuntime
+from goose_scheduler_relay import SCHEDULER_RADIANCE_PATH, SchedulerRadianceRelay
+from goose_scheduler_runtime import GooseSchedulerRuntime, bundled_goose_cli
 from history import History
+from goose_history import register as register_chat_history
 from model_scan import ModelScan
 from updates import Updates
 from user_data import UserData
@@ -248,6 +260,16 @@ class CompletionMetrics:
             pass
 
 
+def verified_full_goose_cli():
+    try:
+        from goose_scheduler_runtime import bundled_goose_cli
+    except ModuleNotFoundError as error:
+        if error.name == "goose_scheduler_runtime":
+            return None
+        raise
+    return bundled_goose_cli(WIN)
+
+
 class Dashboard:
     def __init__(self, options):
         self.user = getattr(options, "user_dir", None) or user_dir(WIN)
@@ -278,9 +300,113 @@ class Dashboard:
         self.model_scan = ModelScan(self.data)
         self.catalog.model_scan = self.model_scan
         self.chat = GooseChat(goose_command(options.goose, WIN / "tools/goose"),
-                              chat_data / "goose", f"http://{LOOPBACK}:{options.port}", History(chat_data))
+                              chat_data / "goose", f"http://{LOOPBACK}:{options.port}", History(chat_data),
+                              full_cli=verified_full_goose_cli)
+        self.scheduler_paths = SchedulerPaths(chat_data / "goose" / "scheduler",
+                                              chat_data / "goose" / "scheduler-workspace",
+                                              chat_data / "goose" / "scheduler-owner.lock")
+        self.scheduler: SchedulerRuntime | None = None
+        self.scheduler_relay = None
+        self.feature_routes = {}
+        self.assets = ASSETS.copy()
+        register_composer(self, lambda: working_folder(self.data.read()["workspaces"]["selected"]), MAX_PROMPT_BODY)
+        register_goose_context(self)
+        register_goose_tools(self)
+        register_goose_conversation(self)
+        register_recipes(self)
+        register_chat_history(self)
+        self.register_feature_asset("goose_settings_forms.js")
+        self.register_feature_asset("goose_settings_forms.css")
+        self.register_feature_route("GET", "/api/goose/extensions", self.chat_extensions)
+        self.register_feature_route("POST", "/api/goose/extensions", self.chat_extensions)
+        self.register_feature_route("GET", "/api/goose/custom-providers", self.custom_providers)
+        self.model_routes = ModelRoutes(self)
+        register_recipe_runs(self, working_folder)
+        register_schedules(self)
         self.updates = Updates(self, WIN, getattr(options, "desktop", False))
         self.benchmarks = Benchmarks(self, WIN)
+
+    def chat_extensions(self, query, body):
+        if self.closing:
+            raise ValueError("Brilliance is closing.")
+        return self.chat.extension_action(body.get("session") if body else query.get("session", [None])[0],
+                                          body or None)
+
+    def custom_providers(self, query, _body):
+        provider_id = query.get("id", [None])[0]
+        template_id = query.get("template", [None])[0]
+        providers = self.chat.settings.custom_providers
+        with self.chat.settings.client() as acp:
+            if provider_id is not None:
+                return providers.public(acp, provider_id)
+            if template_id is not None:
+                return providers.template(acp, template_id)
+            return {"templates": providers.catalog(acp)}
+
+    def update_goose_settings(self, body, workspace):
+        action = body.get("action")
+        with self.chat.lock:
+            active = self.chat.current
+            using_provider = (active and isinstance(body.get("id"), str) and active.provider == body["id"])
+        if action == "custom-provider-remove" and using_provider:
+            raise ValueError("Switch providers or close the current chat before removing this provider.")
+        if action == "custom-provider-save" and using_provider:
+            def save_and_refresh(session):
+                self.chat.settings.update(body, workspace)
+                session.refresh_provider_registry(force=True)
+            self.chat.idle(save_and_refresh, chat_id=active.id)
+        else:
+            self.chat.settings.update(body, workspace)
+
+    def register_goose_runtime(self, runtime):
+        # Register during companion startup, before the HTTP loop is accepting work.
+        if self.scheduler is not None or self.closing:
+            raise ValueError("A Goose scheduler is already registered or Brilliance is closing.")
+        self.scheduler = runtime
+        runtime.start()
+
+    def register_feature_route(self, method, path, handler, *, body_limit=MAX_BODY):
+        """Register exact paths under the shared loopback request checks."""
+        key = (method, path)
+        if (method not in ("GET", "POST") or not re.fullmatch(r"/api/goose/[a-z][a-z0-9/-]{0,100}", path)
+                or path in ("/api/goose/defaults", "/api/goose/settings") or key in self.feature_routes):
+            raise ValueError("Invalid or duplicate Sandbox feature route.")
+        self.feature_routes[key] = handler, body_limit
+
+    def register_feature_asset(self, name):
+        if not re.fullmatch(r"goose_[a-z][a-z0-9_]*\.(js|css)", name) or "/" + name in self.assets:
+            raise ValueError("Invalid or duplicate Sandbox asset.")
+        media = "text/javascript" if name.endswith(".js") else "text/css"
+        self.assets["/" + name] = name, media
+
+    def scheduler_engine_readiness(self, model):
+        # A scheduler can only send inference to a resident model in this generation.
+        with self.lock:
+            self.refresh()
+            generation, key = self.generation, self.key
+            running = not self.closing and (self.observe or self.process is not None) and self.stage != "stopping"
+        cards = None
+        if running:
+            try:
+                cards = self.model_cards(self.read_engine("/v1/models", key))
+            except (ValueError, PermissionError):
+                pass
+        with self.lock:
+            ready = generation == self.generation and not self.closing and model in self.available_ids(cards)
+            return EngineReadiness(self.generation, model, ready)
+
+    def start_scheduler(self, port):
+        disabled = None if self.desktop and not self.observe else "Schedules require the packaged Brilliance Desktop app."
+        cli = bundled_goose_cli(WIN) if disabled is None else None
+        relay = self.scheduler_relay = SchedulerRadianceRelay(self, port) if cli else None
+        runtime = GooseSchedulerRuntime(cli, self.scheduler_paths, relay=relay, disabled=disabled)
+        self.register_feature_route("GET", "/api/goose/scheduler-runtime", lambda _query, _body: runtime.snapshot())
+        self.register_goose_runtime(runtime)
+
+    def advance_engine_generation(self):
+        self.generation += 1
+        if self.scheduler_relay:
+            self.scheduler_relay.invalidate()
 
     def set_tray(self, enabled):
         token = secrets.token_hex(8)
@@ -411,7 +537,7 @@ class Dashboard:
             self.profile_name = name
             self.engine_port = requested_port
             self.logs = (launcher_log, engine_log)
-            self.generation += 1
+            self.advance_engine_generation()
             self.key = engine_key
             self.api_enabled = api_enabled
             self.stage = "downloading" if fetch else "launching"
@@ -493,10 +619,10 @@ class Dashboard:
                 raise ValueError("There is no download to cancel. If a model is starting, use Stop model once it starts.")
             self.message = "Cancelling the download. Partial files will be kept."
 
-    def reset_local_chat(self):
+    def invalidate_local_chat(self):
         with self.chat.lock:
             if self.chat.current and self.chat.current.local:
-                self.chat.reset()
+                self.chat.current.invalidate_engine()
 
     def stop(self):
         with self.lock:
@@ -506,8 +632,8 @@ class Dashboard:
             if not self.process or self.stage == "stopping":
                 raise ValueError("There is no running dashboard-managed model to stop.")
             self.stage = "stopping"
-            self.generation += 1
-            self.reset_local_chat()
+            self.advance_engine_generation()
+            self.invalidate_local_chat()
             self.message = "Stopping Radiance after active requests finish."
             self.worker = threading.Thread(target=self.drain, args=(self.process,))
             self.worker.start()
@@ -543,8 +669,8 @@ class Dashboard:
         if self.process and self.stage != "stopping" and not self.process.running():
             self.process.close()
             self.process = None
-            self.generation += 1
-            self.reset_local_chat()
+            self.advance_engine_generation()
+            self.invalidate_local_chat()
             self.stage = "failed"
             self.message = "Radiance exited. See the server log."
 
@@ -596,42 +722,45 @@ class Dashboard:
             return []
         return [kind for kind in ("image", "video", "audio") if caps.get(kind) is True]
 
-    def chat_session(self, model, workspace=None, saved=None):
+    def chat_session(self, model, workspace=None, saved=None, provider_selection=None):
         record = self.chat.saved(saved) if saved is not None else None
-        defaults = self.chat.settings.provider_defaults() if self.chat.command else {"local": True, "provider": "openai"}
-        if record:
+        choosing = bool(record and record.get("needs_provider") is True)
+        if record and not choosing:
             model, workspace = record["model"], record["workspace"]
-            if (record.get("local", True) != defaults["local"] or
-                    record.get("provider", "openai") != defaults["provider"]):
-                raise ValueError("Choose the original provider in Sandbox settings before continuing this chat.")
-        if not defaults["local"]:
-            model = record["model"] if record else defaults["model"]
-            if not model:
-                raise ValueError("Choose the provider's model in Sandbox settings.")
-            with self.lock:
-                if self.closing:
-                    raise ValueError("Brilliance Desktop is closing.")
-                self.chat.bind(model, "", None, working_folder(workspace), record,
-                               local=False, provider=defaults["provider"])
-            return
+            provider = LOCAL_PROVIDER if record.get("local", True) else record["provider"]
+        else:
+            defaults = self.chat.settings.provider_defaults() if self.chat.command else {
+                "local": True, "provider": LOCAL_PROVIDER,
+            }
+            provider = LOCAL_PROVIDER if defaults["local"] else defaults["provider"]
+            if choosing:
+                requested = provider_selection if isinstance(provider_selection, dict) else {}
+                model = requested.get("model") if defaults["local"] else defaults["model"]
+                if (not model or requested.get("local") is not defaults["local"]
+                        or requested.get("provider") != provider or requested.get("model") != model):
+                    raise GooseError("Choose and confirm a provider and model before continuing this imported chat.")
+                workspace = None
+            elif not defaults["local"]:
+                model = defaults["model"]
         if not isinstance(model, str) or not model or len(model) > 1024:
-            raise ValueError("Choose a model served by Radiance.")
+            raise ValueError("Choose a loaded Radiance model or configure a Goose provider and model.")
         folder = working_folder(workspace)
+        selection = Selection(provider, model)
+        relay = self.model_routes.relay()
+        if record and not choosing and selection.local and model not in relay.models:
+            media = ()
+        else:
+            media = self.model_routes.target(selection, relay)
+        if choosing and record.get("locator"):
+            validate_transition(record["messages"], selection, media, confirmed=True, old=selection)
+        context = relay.capabilities(model).get("context") if selection.local else None
         with self.lock:
             self.refresh()
-            if self.closing or not (self.observe or (self.process and self.stage != "stopping")):
-                raise ValueError("Load a model before starting a Goose session.")
-            generation, key = self.generation, self.key
-        models = self.read_engine("/v1/models", key)
-        with self.lock:
-            self.refresh()
-            cards = self.model_cards(models)
-            if self.closing or generation != self.generation or model not in self.available_ids(cards):
-                raise ValueError("That model is no longer served by Radiance.")
-            context = cards[model].get("max_model_len")
-            media = self.media_inputs(cards[model])
-            self.chat.bind(model, key, context if type(context) is int and context > 0 else None, folder, record,
-                           vision="image" in media, media=media)
+            if self.closing or (selection.local and relay.generation != self.generation):
+                raise ValueError("Radiance or the Dashboard changed. Try again.")
+            self.chat.bind(model, relay.key if selection.local else "", context, folder, record,
+                           local=selection.local, provider=provider, vision="image" in media, media=media,
+                           engine_generation=relay.generation if selection.local else None, relay=relay)
 
     def status(self):
         if self.adapters is None:
@@ -677,10 +806,10 @@ class Dashboard:
                 failed_stage, failure = "", ""
             model_cards = self.model_cards(models)
             ids = self.available_ids(model_cards)
-            if model_cards is not None and bound and bound.local and bound.model not in model_cards:
+            if model_cards is not None and bound and bound.local and bound.model not in ids:
                 with self.chat.lock:
                     if self.chat.current is bound:
-                        self.chat.reset()
+                        bound.invalidate_engine()
             download = self.download
         ready = bool(ids)
         if stage in ("starting", "observing"):
@@ -728,17 +857,26 @@ class Dashboard:
         with self.lock:
             if self.closing:
                 raise ValueError("Brilliance is closing.")
+            self.refresh()
+            with self.chat.lock:
+                active = self.chat.current
+                if active and active.local and active.engine_generation != self.generation:
+                    active.invalidate_engine()
             if action == "delete":
                 self.chat.delete(body.get("id"))
-            else:
-                self.chat.action(body, action)
+                return None
+        return self.chat.action(body, action)
 
     def start_drain(self):
         with self.lock:
             self.closing = True
-            self.generation += 1
+            self.advance_engine_generation()
             worker = self.worker
             cancelling = self.download and self.download.cancel()
+        if self.scheduler and (not self.scheduler.drain() or not self.schedules.settle() or not self.scheduler.stop()):
+            print("The Goose scheduler is still draining. Close again after it finishes.", file=sys.stderr)
+            return False
+        self.recipe_runs.shutdown()
         self.chat.shutdown()
         if worker:
             worker.join(timeout=10 if cancelling else None)
@@ -854,15 +992,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def dispatch(self):
         try:
+            relay = self.server.dashboard.scheduler_relay
+            if relay and self.path == SCHEDULER_RADIANCE_PATH and self.command == "POST":
+                relay.forward(self)
+                return
             if ((self.path == PROVIDER_COMPLETIONS and self.command == "POST")
                     or (self.path == PROVIDER_ROOT + "/models" and self.command == "GET")):
                 self.provider()
                 return
-            if not self.allowed(self.path not in ASSETS):
+            if not self.allowed(self.path not in self.server.dashboard.assets):
                 self.json(403, {"error": "Open the dashboard on its local address."})
                 return
             self.route()
-        except (ValueError, TypeError) as error:
+        except (ValueError, TypeError, RecursionError) as error:
             self.json(400, {"error": str(error)})
         except (BrokenPipeError, ConnectionError, TimeoutError):
             pass
@@ -874,7 +1016,7 @@ class Handler(BaseHTTPRequestHandler):
         app = self.server.dashboard
         auth = self.headers.get("Authorization", "")
         token = auth.removeprefix("Bearer ")
-        session = app.chat.provider_session(token) if self.allowed(False) and auth != token else None
+        session = app.chat.provider_session(token, app.generation) if self.allowed(False) and auth != token else None
         if not session:
             self.json(403, {"error": {"message": "Goose session is no longer active."}})
             return
@@ -894,7 +1036,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             with app.chat.lock:
-                if app.chat.provider_session(token) is not session or not session.busy or session.cancelling:
+                if app.chat.provider_session(token, app.generation) is not session or not session.inference_active():
                     raise GooseError("The Goose turn has ended.")
                 session.forward_attachments(messages)
         except GooseError as error:
@@ -920,7 +1062,7 @@ class Handler(BaseHTTPRequestHandler):
                     pass
 
             with app.chat.lock:
-                if app.chat.provider_session(token) is session and session.busy and not session.cancelling:
+                if app.chat.provider_session(token, app.generation) is session and session.inference_active():
                     session.connections.add(disconnect)
                     registered = True
             if not registered:
@@ -964,9 +1106,15 @@ class Handler(BaseHTTPRequestHandler):
     def route(self):
         path = urlsplit(self.path)
         app = self.server.dashboard
+        feature = app.feature_routes.get((self.command, path.path))
+        if feature:
+            handler, body_limit = feature
+            body = self.read_body(body_limit) if self.command == "POST" else {}
+            self.json(200, handler(parse_qs(path.query), body))
+            return
         if self.command == "GET":
-            if self.path in ASSETS:
-                name, media = ASSETS[self.path]
+            if self.path in app.assets:
+                name, media = app.assets[self.path]
                 self.respond(200, (HERE / name).read_bytes(), f"{media}; charset=utf-8")
                 return
             if path.path == "/api/catalog":
@@ -1050,19 +1198,21 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     record = app.chat.saved(chat_id)
                     fields = ("id", "title", "model", "created", "updated", "messages", "events", "working_folder",
-                              "provider", "local")
+                              "provider", "local", "effort", "generation", "needs_provider")
                     self.json(200, {key: record[key] for key in fields if key in record})
                 return
         elif path.path == "/api/goose/settings":
             body = self.read_body()
             workspace = working_folder(app.data.read()["workspaces"]["selected"])
-            app.chat.settings.update(body, workspace)
+            app.update_goose_settings(body, workspace)
             with app.chat.lock:
                 active = app.chat.current
                 if active and active.busy and body.get("action") == "mode":
                     active = None
-            if active and active.acp and active.session_id and body.get("action") == "mode":
-                active.acp.request("session/set_mode", {"sessionId": active.session_id, "modeId": body["mode"]}, 12)
+            if active and active.state == "ready" and body.get("action") == "mode":
+                app.chat.idle(lambda session: session.acp.request(
+                    "session/set_mode", {"sessionId": session.session_id, "modeId": body["mode"]}, 12),
+                    chat_id=active.id)
             self.json(200, {"ok": True})
             return
         elif path.path in ("/api/model-scan/start", "/api/model-scan/cancel", "/api/model-scan/settings"):
@@ -1143,14 +1293,17 @@ class Handler(BaseHTTPRequestHandler):
                     if path.path.endswith("/resume"):
                         saved = body.get("id")
                         History.validate(saved)
-                        app.chat_session(None, saved=saved)
+                        app.chat_session(None, saved=saved, provider_selection=body.get("providerSelection"))
                     else:
                         app.chat_session(body.get("model"), body.get("workspace"))
                 except PermissionError as error:
                     self.json(403, {"error": str(error)})
                     return
             else:
-                app.chat_action(body, path.path.rsplit("/", 1)[-1])
+                result = app.chat_action(body, path.path.rsplit("/", 1)[-1])
+                if result:
+                    self.json(202, result)
+                    return
             self.json(202, {"ok": True})
             return
         self.json(404, {"error": "Page not found."})
@@ -1160,7 +1313,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("Expected a JSON request.")
         size = int(self.headers.get("Content-Length", "0"))
         if size <= 0 or size > limit:
-            raise ValueError(f"Request size must be between 1 byte and {limit // MAX_BODY} MiB.")
+            raise ValueError(f"Request size must be between 1 and {limit:,} bytes.")
         body = json.loads(self.rfile.read(size))
         if not isinstance(body, dict):
             raise ValueError("Expected a JSON object.")
@@ -1208,6 +1361,7 @@ def main():
         except (ValueError, OSError) as error:
             print(f"Dashboard user data: {error}", file=sys.stderr, flush=True)
         dashboard.updates.background()
+        dashboard.start_scheduler(server.server_port)
         url = f"http://{LOOPBACK}:{options.port}/"
         if options.desktop:
             print(f"Brilliance Dashboard listening on {url}", file=sys.stderr, flush=True)

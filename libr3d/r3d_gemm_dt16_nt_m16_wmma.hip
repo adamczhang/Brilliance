@@ -161,8 +161,8 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(8) void gemm_m16_wmma_spli
 }
 
 template <typename DT>
-int gemm_nt_m16_wmma_impl(long a, long b, long y, int M, int N, int K, int a_ld,
-                          int y_ld, int sk, int wv, int nt, long scratch, long stream)
+int gemm_nt_m16_wmma_impl(long long a, long long b, long long y, int M, int N, int K, int a_ld,
+                          int y_ld, int sk, int wv, int nt, long long scratch, long long stream)
 {
     if (!a || !b || !y) return -1;
     if (M < 1 || N < 1 || K < 1) return -2;
@@ -209,17 +209,17 @@ int gemm_nt_m16_wmma_impl(long a, long b, long y, int M, int N, int K, int a_ld,
 
 }  // namespace
 
-extern "C" int r3d_gemm_nt_bf16_m16_wmma(long a, long b, long y, int M, int N, int K, int a_ld,
-                                         int y_ld, int sk, int wv, int nt, long scratch,
-                                         long stream)
+extern "C" int r3d_gemm_nt_bf16_m16_wmma(long long a, long long b, long long y, int M, int N, int K, int a_ld,
+                                         int y_ld, int sk, int wv, int nt, long long scratch,
+                                         long long stream)
 {
     return gemm_nt_m16_wmma_impl<Bf16WmmaDT>(a, b, y, M, N, K, a_ld, y_ld, sk, wv, nt, scratch,
                                              stream);
 }
 
-extern "C" int r3d_gemm_nt_f16_m16_wmma(long a, long b, long y, int M, int N, int K, int a_ld,
-                                        int y_ld, int sk, int wv, int nt, long scratch,
-                                        long stream)
+extern "C" int r3d_gemm_nt_f16_m16_wmma(long long a, long long b, long long y, int M, int N, int K, int a_ld,
+                                        int y_ld, int sk, int wv, int nt, long long scratch,
+                                        long long stream)
 {
     return gemm_nt_m16_wmma_impl<F16WmmaDT>(a, b, y, M, N, K, a_ld, y_ld, sk, wv, nt, scratch,
                                             stream);

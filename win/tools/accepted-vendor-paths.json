@@ -197,5 +197,19 @@
         "runner~1"
       ]
     }
+  },
+  "Goose CLI 1.62.0": {
+    "tools/goose/goose.exe": {
+      "sha256": "3082fbc3eba628d7bff8ec220ab5b75b97a03a94bde5bacd643ec6a0c26f9c6a",
+      "accounts": ["runneradmin", "runner~1"],
+      "path_regex_literals": ["C:\\\\Users\\\\[^\\\\\\s]+"],
+      "archive": "goose-x86_64-pc-windows-msvc.zip",
+      "archive_bytes": 54506967,
+      "archive_sha256": "918cc14ba4c9c07683ee99492c2e0e0ea3d229c76fba359e8c4318bf64141207",
+      "source": "https://github.com/aaif-goose/goose/releases/download/v1.62.0/goose-x86_64-pc-windows-msvc.zip",
+      "entry": "goose-package/goose.exe",
+      "license_sha256": "44459b86c2e96fdbfd8a6b5c33d30d4b04b5293fcb2ec96fe4dcc4e0f90b8962",
+      "dlls": ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"]
+    }
   }
 }

@@ -6,8 +6,21 @@
   <meta name="color-scheme" content="dark light">
   <title>Brilliance Desktop</title>
   <link rel="stylesheet" href="/dashboard.css">
+  <link rel="stylesheet" href="/goose_models.css">
+  <link rel="stylesheet" href="/goose_recipes.css">
+  <link rel="stylesheet" href="/goose_recipe_runs.css">
+  <link rel="stylesheet" href="/goose_schedules.css">
+  <link rel="stylesheet" href="/goose_history.css">
   <script type="module" src="/dashboard.js"></script>
   <script type="module" src="/goose.js"></script>
+  <link rel="stylesheet" href="/goose_context.css">
+  <link rel="stylesheet" href="/goose_composer.css">
+  <link rel="stylesheet" href="/goose_tools.css">
+  <link rel="stylesheet" href="/goose_conversation.css">
+  <script type="module" src="/goose_recipes.js"></script>
+  <script type="module" src="/goose_recipe_runs.js"></script>
+  <script type="module" src="/goose_schedules.js"></script>
+  <link rel="stylesheet" href="/goose_settings_forms.css">
   <script type="module" src="/updates.js"></script>
   <script type="module" src="/benchmarks.js"></script>
 </head>
@@ -19,6 +32,7 @@
     </a>
     <nav aria-label="Workspaces">
       <a class="nav-item" href="#chat" aria-current="page"><span class="nav-icon chat-icon" aria-hidden="true"></span>Sandbox<span id="sandbox-attention" class="attention-dot" hidden></span></a>
+      <a class="nav-item" href="#recipes"><span class="nav-icon recipes-icon" aria-hidden="true"></span>Recipes</a>
       <a class="nav-item" href="#models"><span class="nav-icon models-icon" aria-hidden="true"></span>Local Models</a>
       <a class="nav-item" href="#benchmarks"><span class="nav-icon bench-icon" aria-hidden="true"></span>BetterBench</a>
       <a class="nav-item" href="#updates"><span class="nav-icon update-icon" aria-hidden="true"></span>Updates<span class="attention-dot" id="update-attention" hidden></span></a>
@@ -69,16 +83,19 @@
 
   <main class="workspace">
     <section class="view chat-view" id="chat" aria-labelledby="chat-title">
-      <header class="view-header">
+      <header class="view-header sandbox-header">
         <h1 id="chat-title">Sandbox</h1>
         <div class="header-actions">
+          <div data-sandbox-mount="models" hidden></div>
           <label class="sr-only" for="chat-model">Goose model</label>
           <select id="chat-model" disabled><option value="">No model loaded</option></select>
           <button id="open-goose-settings" class="secondary" type="button">Goose settings</button>
           <button id="open-history" class="secondary" type="button">History</button>
           <button id="clear-chat" class="secondary" type="button" disabled>New chat</button>
         </div>
+        <div id="sandbox-history-actions" hidden></div>
       </header>
+      <div data-sandbox-mount="recent" aria-label="Recent chats" hidden></div>
       <div class="chat-main">
         <details class="chat-workspace">
           <summary id="workspace-summary">Working folder</summary>
@@ -90,6 +107,11 @@
           </form>
           <p id="workspace-status" class="hint" role="status">Goose uses a dashboard session folder by default.</p>
         </details>
+        <div id="sandbox-find" role="search" aria-label="Find in chat" hidden>
+          <label for="sandbox-find-query" class="sr-only">Find in chat</label>
+          <input id="sandbox-find-query" type="search" maxlength="200" placeholder="Find in chat" autocomplete="off">
+          <span id="sandbox-find-status" class="hint" role="status"></span>
+        </div>
         <div class="conversation" role="log" aria-label="Conversation">
           <p id="older-messages" class="hint" hidden>Earlier messages are available in History.</p>
           <div id="conversation" class="thread">
@@ -108,16 +130,22 @@
         </div>
         <div class="chat-dock">
           <p id="chat-engine-status" class="hint" role="status" hidden></p>
-          <div id="tool-permissions" aria-label="Tool permission requests"></div>
+          <div data-sandbox-mount="tools" hidden></div>
+          <div id="tool-permissions" aria-label="Pending tool requests"></div>
           <details id="tool-activity" hidden><summary>Tool activity</summary><div id="tool-list" class="tool-list"></div></details>
+          <div data-sandbox-mount="context" hidden></div>
+          <div data-sandbox-mount="composer" hidden></div>
+          <div id="conversation-draft" aria-label="Replacement draft" hidden></div>
+          <div id="recipe-run-context" hidden></div>
           <form id="chat-form" class="composer">
             <div class="composer-field">
               <label class="sr-only" for="prompt">Message</label>
-              <textarea id="prompt" rows="2" placeholder="Message Goose" maxlength="64000" disabled></textarea>
+              <textarea id="prompt" rows="2" placeholder="Message Goose · / commands · @ files" maxlength="64000" disabled></textarea>
               <ul id="attachment-previews" class="attachment-previews" aria-label="Attachments to send" hidden></ul>
               <div class="composer-footer">
                 <input type="file" id="attachment-picker" aria-label="Choose attachments" multiple hidden>
                 <button type="button" id="attach-files" class="secondary" aria-describedby="attachment-status" disabled>Attach files</button>
+                <button type="button" id="chat-extensions-button" class="secondary" aria-haspopup="dialog" disabled>Extensions</button>
                 <div class="composer-actions">
                   <button type="button" id="cancel-chat" class="secondary" hidden>Stop reply</button>
                   <button id="send" type="submit" class="primary" disabled>Send</button>
@@ -129,6 +157,22 @@
             <p id="chat-error" class="hint" role="status"></p>
           </form>
         </div>
+      </div>
+    </section>
+
+    <section class="view" id="recipes" aria-labelledby="recipes-title" hidden>
+      <header class="view-header">
+        <h1 id="recipes-title">Recipes</h1>
+        <div class="header-actions">
+          <button type="button" class="secondary" id="recipes-import">Import</button>
+          <button type="button" class="primary" id="recipes-new">New recipe</button>
+        </div>
+      </header>
+      <div class="view-body recipes-body">
+        <label class="recipes-search">Search recipes <input type="search" id="recipes-search" maxlength="128"></label>
+        <p class="hint" id="recipes-status" role="status"></p>
+        <ul class="recipes-list" id="recipes-list" aria-label="Saved recipes"></ul>
+        <div data-recipes-mount="schedules" hidden></div>
       </div>
     </section>
 
@@ -331,6 +375,7 @@
       <form method="dialog"><button class="secondary" type="submit">Close</button></form>
     </div>
     <p id="goose-settings-status" class="hint" role="status"></p>
+    <div data-sandbox-mount="settings" hidden></div>
     <div id="goose-settings-fields" hidden>
       <form id="goose-mode-form">
         <label>GOOSE_MODE
@@ -349,29 +394,8 @@
         <button class="primary" type="submit">Save provider and model</button>
         <p class="hint">Provider and model changes apply on the next chat. External keys are shared through Windows Credential Manager.</p>
       </form>
-      <details class="model-section">
-        <summary>extensions</summary>
-        <div id="goose-extension-list" class="folder-list"></div>
-        <form id="goose-extension-form">
-          <label>Goose extension configuration <textarea id="goose-extension" rows="4" spellcheck="false"></textarea></label>
-          <button class="secondary" type="submit">Add extension</button>
-        </form>
-      </details>
-      <details class="model-section">
-        <summary>permission.yaml</summary>
-        <pre id="goose-permission-config"></pre>
-        <form id="goose-permission-form">
-          <label>Tool name <input id="goose-permission-tool" required spellcheck="false"></label>
-          <label>Permission
-            <select id="goose-permission-level">
-              <option value="ask_before">ask_before</option>
-              <option value="always_allow">always_allow</option>
-              <option value="never_allow">never_allow</option>
-            </select>
-          </label>
-          <button class="secondary" type="submit">Save tool permission</button>
-        </form>
-      </details>
+      <div id="goose-structured-settings"></div>
+      <div id="goose-tool-permission-editor"></div>
       <details class="model-section">
         <summary>.goosehints</summary>
         <form id="goose-hints-form">
@@ -380,6 +404,16 @@
         </form>
       </details>
     </div>
+  </dialog>
+
+  <dialog id="chat-extensions" aria-labelledby="chat-extensions-title">
+    <div class="panel-head">
+      <h2 id="chat-extensions-title">Chat extensions</h2>
+      <form method="dialog"><button class="secondary" type="submit">Close</button></form>
+    </div>
+    <p class="hint">Changes here apply to this conversation. Manage defaults in Goose settings.</p>
+    <p id="chat-extensions-status" class="hint" role="status"></p>
+    <div id="chat-extension-inventory"></div>
   </dialog>
 
   <dialog id="scan-settings" aria-labelledby="scan-settings-title">
@@ -409,18 +443,87 @@
     <p class="hint" id="history-policy"></p>
     <p class="hint" id="history-status" role="status"></p>
     <label class="sr-only" for="history-search">Search history</label>
-    <input id="history-search" type="search" placeholder="Search saved chats" autocomplete="off">
+    <div class="history-search-row">
+      <input id="history-search" type="search" maxlength="200" placeholder="Search saved chats" autocomplete="off">
+      <div id="history-transfer-actions"></div>
+      <input id="history-import-file" type="file" accept=".json,.md,.markdown" hidden>
+    </div>
     <div id="history-list" class="folder-list"></div>
     <section id="history-detail" hidden>
       <h3 id="saved-title"></h3>
+      <div id="history-page" class="actions"></div>
       <div id="saved-messages" class="saved-messages"></div>
       <p class="hint" id="saved-model"></p>
       <div class="actions">
         <button id="resume-chat" type="button" class="primary">Continue chat</button>
         <button id="history-load-model" type="button" class="secondary" hidden>Find model</button>
+        <button id="history-choose-provider" type="button" class="secondary" hidden>Choose provider</button>
+        <button id="rename-saved-chat" type="button" class="secondary">Rename</button>
+        <button id="export-saved-chat" type="button" class="secondary">Export transcript</button>
         <button id="delete-chat" type="button" class="secondary">Delete chat</button>
       </div>
     </section>
+  </dialog>
+  <dialog id="history-rename" aria-labelledby="history-rename-title">
+    <div class="panel-head">
+      <h2 id="history-rename-title">Rename chat</h2>
+      <button id="history-rename-close" type="button" class="quiet">Cancel</button>
+    </div>
+    <form id="history-rename-form" class="input-row">
+      <label for="history-rename-value" class="sr-only">Chat title</label>
+      <input id="history-rename-value" required maxlength="100" autocomplete="off" autofocus>
+      <button id="history-rename-save" class="primary">Save</button>
+    </form>
+    <p id="history-rename-status" class="error" role="status"></p>
+  </dialog>
+  <dialog id="history-transfer" aria-labelledby="history-transfer-title">
+    <div class="panel-head">
+      <h2 id="history-transfer-title">Transfer transcript</h2>
+      <button id="history-transfer-close" type="button" class="quiet">Close</button>
+    </div>
+    <form id="history-transfer-form">
+      <label id="history-export-choice" for="history-export-format">Format
+        <select id="history-export-format">
+          <option value="brilliance">Brilliance JSON</option>
+          <option value="goose">Goose JSON</option>
+          <option value="markdown">Markdown</option>
+        </select>
+      </label>
+      <label id="history-media-choice" class="check">
+        <input id="history-include-media" type="checkbox"> Include image and media bytes
+      </label>
+      <p id="history-transfer-status" class="hint" role="status"></p>
+      <section id="history-transfer-preview" aria-label="Transcript preview"></section>
+      <div class="actions">
+        <button id="history-transfer-review" class="secondary">Review transcript</button>
+        <button id="history-transfer-confirm" type="button" class="primary" hidden></button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="conversation-review" aria-labelledby="conversation-review-title">
+    <h2 id="conversation-review-title">Review conversation</h2>
+    <p id="conversation-review-counts"></p>
+    <p id="conversation-review-alternative" hidden>Goose groups some messages at the same timestamp or has compacted this turn. This preview shows the nearest supported boundary.</p>
+    <ol id="conversation-review-prefix" class="conversation-preview"></ol>
+    <p id="conversation-review-folder" class="hint"></p>
+    <details id="conversation-review-suffix-details" hidden>
+      <summary id="conversation-review-suffix-label">Messages to replace</summary>
+      <ol id="conversation-review-suffix" class="conversation-preview"></ol>
+    </details>
+    <div id="conversation-replacement" hidden>
+      <label for="conversation-replacement-text">Replacement prompt</label>
+      <textarea id="conversation-replacement-text" maxlength="64000"></textarea>
+      <label id="conversation-retain-label">
+        <input id="conversation-retain-attachments" type="checkbox">
+        <span>Reuse original attachments</span>
+      </label>
+    </div>
+    <p id="conversation-review-status" class="hint" role="status"></p>
+    <div id="conversation-result"></div>
+    <div class="actions">
+      <button id="conversation-review-close" type="button" class="secondary">Close</button>
+      <button id="conversation-confirm" type="button" hidden>Create fork</button>
+    </div>
   </dialog>
   <dialog id="picker" aria-labelledby="picker-title">
     <div class="panel-head"><h2 id="picker-title">Choose a model file</h2><button id="close-picker" type="button" class="quiet">Close</button></div>

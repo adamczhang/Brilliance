@@ -214,8 +214,8 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(8) void quant_act_i8g_kernel(
  * Each launcher validates and issues one kernel: 0, -1 a null pointer, -2 a bad extent (including
  * a group with no instantiation), -3 a pitch that does not describe the operand, -4 the HIP launch
  * failed. It allocates nothing and does not synchronise. */
-extern "C" int r3d_quant_act_fp8(long x, long q, long s, int M, int n, int group, int x_ld,
-                                 int s_ld, long stream) {
+extern "C" int r3d_quant_act_fp8(long long x, long long q, long long s, int M, int n, int group, int x_ld,
+                                 int s_ld, long long stream) {
     if (!x || !q || !s) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (n % (int)kColsPerLane) return -3;          /* a lane owns four columns; see the kernel */
@@ -253,7 +253,7 @@ extern "C" int r3d_quant_act_fp8(long x, long q, long s, int M, int n, int group
  * `group` is the scale's width; `group >= n` is one scale a row (the shim clamps an absent group
  * to n, as libref does). Return codes as r3d_quant_act_fp8. */
 extern "C" int r3d_quant_act_i8g(const void* x, void* q, void* s, int M, int n, int group,
-                                 long long x_ld, long long s_ld, long stream) {
+                                 long long x_ld, long long s_ld, long long stream) {
     if (!x || !q || !s) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (n % (int)kColsPerLane) return -3;          /* a lane owns four columns; see the kernel */
@@ -363,8 +363,8 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(8) void gated_quant_fp8_kernel(
  *   s   [M][ceil(n/group)]    f32,  dense
  *
  * `act` is R3D_ACT_SILU (down_proj's input) or R3D_ACT_SIGMOID (a gated attention o_proj's). */
-extern "C" int r3d_gated_quant_fp8(long gate_up, long q, long s, long out_bf16, int M, int n,
-                                   int group, int act, long stream) {
+extern "C" int r3d_gated_quant_fp8(long long gate_up, long long q, long long s, long long out_bf16, int M, int n,
+                                   int group, int act, long long stream) {
     if (!gate_up || !q || !s) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (n % (int)kColsPerLane) return -3;
@@ -449,8 +449,8 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(8) void dequant_kernel(
  *
  * `q_dt` names the codes; the output is always bf16, since a dequantised weight here feeds a bf16
  * dot2 GEMM. An f32 output is r3d_cast's job. */
-extern "C" int r3d_dequant(long q, long s, long y, int M, int n, int group, int q_dt, int s_ld,
-                           int y_ld, long stream) {
+extern "C" int r3d_dequant(long long q, long long s, long long y, int M, int n, int group, int q_dt, int s_ld,
+                           int y_ld, long long stream) {
     if (!q || !s || !y) return -1;
     if (M <= 0 || n <= 0 || group < 1) return -2;
     if (n % (int)kColsPerLane) return -3;
@@ -550,7 +550,7 @@ extern "C" int r3d_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
 
     return r3d_launch_status(r3d_quant_act_fp8(r3d_addr(x), r3d_addr(q), r3d_addr(sc), (int)rows,
                                               (int)n, group, (int)x_ld, (int)s_ld,
-                                              (long)(uintptr_t)stream));
+                                              (long long)(uintptr_t)stream));
 }
 
 /* ------------------------------------------------------------------ quant_act_i8g */
@@ -586,7 +586,7 @@ extern "C" int r3d_rad_quant_act_i8g(const RadArgs* a, RadStream stream) {
     if (!r3d_aligned(r3d_p(q), 4) || !r3d_aligned(r3d_p(sc), 4)) return R3D_NO(RAD_E_ALIGN);
 
     return r3d_launch_status(r3d_quant_act_i8g(x->data, q->data, sc->data, (int)rows, (int)n, group,
-                                              x_ld, s_ld, (long)(uintptr_t)stream));
+                                              x_ld, s_ld, (long long)(uintptr_t)stream));
 }
 
 /* ------------------------------------------------------------------ gated_quant_fp8 */
@@ -633,7 +633,7 @@ extern "C" int r3d_rad_gated_quant_fp8(const RadArgs* a, RadStream stream) {
 
     return r3d_launch_status(r3d_gated_quant_fp8(
         r3d_addr(gu), r3d_addr(q), r3d_addr(sc), r3d_addr(y), (int)rows, (int)n, group, act,
-        (long)(uintptr_t)stream));
+        (long long)(uintptr_t)stream));
 }
 
 /* ------------------------------------------------------------------ dequant */
@@ -679,5 +679,5 @@ extern "C" int r3d_rad_dequant(const RadArgs* a, RadStream stream) {
 
     return r3d_launch_status(r3d_dequant(r3d_addr(q), r3d_addr(sc), r3d_addr(y), (int)rows, (int)n,
                                         (int)group, q_dt, (int)s_ld, (int)y_ld,
-                                        (long)(uintptr_t)stream));
+                                        (long long)(uintptr_t)stream));
 }

@@ -2,6 +2,7 @@
 
 import json
 import os
+import stat
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -9,6 +10,22 @@ from contextlib import contextmanager
 
 class UnsupportedSchema(ValueError):
     """A newer app owns this data. Leave the file intact."""
+
+
+def checked_path(root, *parts):
+    """Check every existing component, including the configured root."""
+    root = root.absolute()
+    path = root.joinpath(*parts)
+    if not path.is_relative_to(root) or path.resolve() != path:
+        raise ValueError("Private Goose data contains a linked path.")
+    for item in (path, *path.parents):
+        try:
+            attrs = item.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(attrs.st_mode) or getattr(attrs, "st_file_attributes", 0) & 0x400:
+            raise ValueError("Private Goose data contains a reparse point.")
+    return path
 
 
 @contextmanager
@@ -47,7 +64,7 @@ def store_json(path, value):
     atomic_bytes(path, (json.dumps(value, ensure_ascii=False) + "\n").encode("utf-8"))
 
 
-def load_json(path, default):
+def load_json(path, default, *, versions=(1,)):
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
@@ -62,7 +79,7 @@ def load_json(path, default):
             atomic_bytes(backup, raw)
         data = {**default, **data, "schema": 1}
         store_json(path, data)
-    elif schema != 1:
+    elif schema not in versions:
         raise UnsupportedSchema(f"{path.name} uses an unsupported data schema ({schema}).")
     return data
 
@@ -139,7 +156,7 @@ class UserData:
             return True
 
     def view(self, page):
-        if page not in ("chat", "models", "monitor", "updates", "benchmarks"):
+        if page not in ("chat", "models", "monitor", "updates", "benchmarks", "recipes"):
             raise ValueError("Choose a Dashboard page.")
         with disk_lock(self.folder):
             prefs = self.load("preferences")

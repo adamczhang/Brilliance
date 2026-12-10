@@ -98,7 +98,7 @@
 #include "r3d_common.h"
 #include "r3d_codecs.h"
 #include "r3d_fp8_dequant.h"
-#include "r3d_tiling.h"          /* LDS tile addressing: srow, srow_pair */
+#include "rad_tiling.h"          /* LDS tile addressing: srow, srow_pair */
 #include "r3d_launch.h"
 #include "rad_planes.h"
 
@@ -432,9 +432,9 @@ fp8a8_tiled_kernel(const uint8_t* __restrict__ a, ActQ aq, const uint8_t* __rest
         return R3D_NO(-3);                                                            \
     } while (0)
 
-int launch(long av, long asv, long bvc, long bsv, long yv, int M, int N, int K, int group,
-           int a_ld, long long b_row, int as_ld, long long bs_row, int y_ld, int nt, long stream,
-           int sdt, int cdt, long zv = 0, long long z_row = 0, int srows = 0, int arm = 0,
+int launch(long long av, long long asv, long long bvc, long long bsv, long long yv, int M, int N, int K, int group,
+           int a_ld, long long b_row, int as_ld, long long bs_row, int y_ld, int nt, long long stream,
+           int sdt, int cdt, long long zv = 0, long long z_row = 0, int srows = 0, int arm = 0,
            int alu = 1)
 {
     if (!av || !asv || !bvc || !bsv || !yv) return -1;
@@ -599,9 +599,9 @@ extern "C" int r3d_layout_gemm_q_fp8_weight(const RadParam* p, int n_p, int oper
  * f32 scales go through the shim, which reads the dtype off the plane). b_row and bs_row of 0 mean
  * the dense pitch.
  * ================================================================================================== */
-extern "C" int r3d_gemm_nt_q_fp8_tiled(long a, long a_scale, long b_codes, long b_scale, long y,
+extern "C" int r3d_gemm_nt_q_fp8_tiled(long long a, long long a_scale, long long b_codes, long long b_scale, long long y,
                                        int M, int N, int K, int group, int a_ld, long long b_row,
-                                       int as_ld, long long bs_row, int y_ld, int nt, long stream)
+                                       int as_ld, long long bs_row, int y_ld, int nt, long long stream)
 {
     const int st = launch(a, a_scale, b_codes, b_scale, y, M, N, K, group, a_ld, b_row ? b_row : K,
                           as_ld, bs_row ? bs_row : (long long)((K + kGroup - 1) / kGroup) * 2, y_ld,
@@ -826,9 +826,9 @@ static int r3d_fp8a8_tiled_dispatch(const RadArgs* args, RadStream s, int alu)
     }
 
     const int nt = 0;   /* no `nt` axis in the row's tune table: the non-temporal stream is fixed off */
-    const int st = launch(r3d_addr(A), r3d_addr(AS), (long)(uintptr_t)bvc, (long)(uintptr_t)bsv,
+    const int st = launch(r3d_addr(A), r3d_addr(AS), (long long)(uintptr_t)bvc, (long long)(uintptr_t)bsv,
                           r3d_addr(Y), (int)M, (int)N, (int)K, (int)group, (int)a_ld, b_row,
-                          (int)as_ld, bs_row, (int)y_ld, nt, (long)s, sdt, cdt, 0, 0, 0, 0, alu);
+                          (int)as_ld, bs_row, (int)y_ld, nt, (long long)s, sdt, cdt, 0, 0, 0, 0, alu);
     if (st == -1) return R3D_NO(RAD_E_INVAL);
     if (st == -2) return R3D_NO(RAD_E_SHAPE);
     if (st == -3) return R3D_NO(RAD_E_STRIDE);
@@ -991,10 +991,10 @@ extern "C" int r3d_rad_gemm_nt_q_w2a8_tiled(const RadArgs* args, RadStream s)
         !r3d_aligned(sv, 2) || !r3d_aligned(zv, 1)) return R3D_NO(RAD_E_ALIGN);
 
     const int nt = 0;   /* no `nt` axis in the row's tune table: the non-temporal stream is fixed off */
-    const int st = launch(r3d_addr(A), r3d_addr(AS), bvc, (long)(uintptr_t)sv, r3d_addr(Y),
+    const int st = launch(r3d_addr(A), r3d_addr(AS), bvc, (long long)(uintptr_t)sv, r3d_addr(Y),
                           (int)M, (int)N, (int)K, (int)group, (int)a_ld, c_row, (int)as_ld,
-                          s_row, (int)y_ld, nt, (long)(uintptr_t)s, /*sdt*/ 1, cdt,
-                          (long)(uintptr_t)zv, z_row, /*srows*/ 1, /*arm*/ 1);
+                          s_row, (int)y_ld, nt, (long long)(uintptr_t)s, /*sdt*/ 1, cdt,
+                          (long long)(uintptr_t)zv, z_row, /*srows*/ 1, /*arm*/ 1);
     if (st == -1) return R3D_NO(RAD_E_INVAL);
     if (st == -2) return R3D_NO(RAD_E_SHAPE);
     if (st == -3) return R3D_NO(RAD_E_STRIDE);

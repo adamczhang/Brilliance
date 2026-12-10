@@ -2,12 +2,12 @@ Brilliance: what this tree changes in Radiance
 
 Brilliance is a fork of Radiance (https://codeberg.org/StillDeadcode/radiance), under the
 Apache License 2.0 (LICENSE; NOTICE credits Radiance's authors). This tree is upstream's
-commit d6be929d0909c6ef37e20951bf8b53e0c6a8d6b4 plus the Windows port.
+commit ac71a0538be072024d22ee0847165c34c3335b47 plus the Windows port.
 As section 4(b) of the licence asks, this file states which of upstream's files Brilliance
-has changed: the 562 listed under "Modified" carry changes made for Brilliance. Files under
+has changed: the 603 listed under "Modified" carry changes made for Brilliance. Files under
 "Added" are Brilliance's own. Every other file is upstream's, unchanged.
 
-Modified (562)
+Modified (603)
 
   .gitignore
   CMakeLists.txt
@@ -22,16 +22,14 @@ Modified (562)
   arch/CMakeLists.txt
   arch/common/rad_arch.h
   arch/common/rad_block_dflash2.h
-  arch/common/rad_block_glm_mla.h
   arch/common/rad_block_glm_router.h
   arch/common/rad_block_hc.h
-  arch/common/rad_block_mlp_q.h
   arch/common/rad_block_moe_q.h
-  arch/common/rad_block_mtp_hc.h
   arch/common/rad_glm_tp.h
   arch/common/rad_linear.h
   arch/deepseek41/ds41_vision.h
   arch/glm5next/glm5next.cpp
+  arch/glm5next/rad_block_glm_mla.h
   arch/hyv4flash/hyv4flash.cpp
   arch/hyv4flash/hyv4flash_attn.h
   arch/hyv4flash/hyv4flash_calib.h
@@ -46,6 +44,7 @@ Modified (562)
   arch/qwen35_fp8/qwen35_fp8.cpp
   arch/qwen4exp_fp8/CMakeLists.txt
   arch/qwen4exp_fp8/qwen4exp_fp8.cpp
+  arch/qwen4exp_fp8/rad_block_mtp_hc.h
   cmake/RadAddPlugin.cmake
   cmake/radiance-config.cmake.in
   core/CMakeLists.txt
@@ -54,7 +53,6 @@ Modified (562)
   core/build/startup.cpp
   core/config.cpp
   core/cvec.cpp
-  core/device/aql.cpp
   core/device/device.h
   core/device/directio.cpp
   core/device/directio.h
@@ -74,13 +72,18 @@ Modified (562)
   core/engine_draft.cpp
   core/engine_hostmem.cpp
   core/engine_hostmem.h
+  core/engine_kv.cpp
+  core/engine_load.cpp
   core/engine_mm.cpp
   core/engine_priv.h
   core/engine_probe.cpp
+  core/engine_server.cpp
+  core/fleet/caps_cache.cpp
   core/fleet/config.cpp
   core/fleet/config.h
   core/fleet/fleet.cpp
   core/format/checkpoint.cpp
+  core/format/checkpoint.h
   core/format/radfile.cpp
   core/format/radfile.h
   core/format/safetensors.cpp
@@ -91,6 +94,7 @@ Modified (562)
   core/format/tunecache.cpp
   core/hf_model.cpp
   core/kld.cpp
+  core/lora/library.cpp
   core/main.cpp
   core/mem/ckpt_store.cpp
   core/mem/kv.cpp
@@ -116,7 +120,6 @@ Modified (562)
   core/place/planner.h
   core/place/stager.cpp
   core/place/stager.h
-  core/place/xstats.cpp
   core/plugin/loader.cpp
   core/plugin/registry.h
   core/plugin/select.cpp
@@ -157,11 +160,12 @@ Modified (562)
   core/sched/scheduler.cpp
   core/sched/scheduler.h
   core/sched/suffix.h
-  core/server/adapters.h
   core/server/admin.cpp
   core/server/audio_gen.cpp
+  core/server/bridges.h
   core/server/dashboard.cpp
   core/server/dashboard_page.h
+  core/server/documents.cpp
   core/server/front.cpp
   core/server/front.h
   core/server/http.cpp
@@ -205,6 +209,10 @@ Modified (562)
   docs/PLUGIN.md
   docs/TOOLS.md
   kernelcommon/rad_ar_entry.h
+  kernelcommon/rad_gpu_ar_gather_Nrank.h
+  kernelcommon/rad_gpu_ar_shards.h
+  kernelcommon/rad_gpu_ar_twoshot_Nrank_ti8.h
+  kernelcommon/rad_gpu_ar_wide.h
   kernelcommon/rad_gpu_fp8_layout.h
   kernelcommon/rad_gpu_shapes.h
   libavx/CMakeLists.txt
@@ -231,6 +239,7 @@ Modified (562)
   libavx/avx_rows.h
   libavx/avx_vec.h
   libgeneric/gen_audio.hip
+  libgeneric/gen_chain.h
   libgeneric/gen_common.h
   libgeneric/gen_dequant_w4_bf16.hip
   libgeneric/gen_dflash_conv_body.h
@@ -270,7 +279,6 @@ Modified (562)
   libgeneric/gen_vision_cold.hip
   libhalo/halo.h
   libhalo/halo_ar_gather_2rank.hip
-  libhalo/halo_ar_gather_Nrank.hip
   libhalo/halo_ar_hc.h
   libhalo/halo_ar_ln_had_quant_i8.hip
   libhalo/halo_ar_oneshot_2rank_exact.hip
@@ -279,7 +287,6 @@ Modified (562)
   libhalo/halo_ar_oneshot_Nrank_exact.hip
   libhalo/halo_ar_shards.h
   libhalo/halo_ar_twoshot_Nrank_exact.hip
-  libhalo/halo_ar_twoshot_Nrank_ti8.hip
   libhalo/halo_ar_wide.h
   libhalo/halo_args.h
   libhalo/halo_attn_args.h
@@ -293,6 +300,7 @@ Modified (562)
   libhalo/halo_attn_paged_h256_gqa6.hip
   libhalo/halo_attn_prefill_h256_gqa6.hip
   libhalo/halo_attn_vit_h72_bf16.hip
+  libhalo/halo_chain.h
   libhalo/halo_dsa.hip
   libhalo/halo_fp8_args.h
   libhalo/halo_fused_quant_fp8.hip
@@ -315,6 +323,7 @@ Modified (562)
   libhalo/halo_gemm_wpa8i8_tiled.hip
   libhalo/halo_hc_bf16.hip
   libhalo/halo_hc_read.hip
+  libhalo/halo_launch.h
   libhalo/halo_logits_gemm.hip
   libhalo/halo_mla.hip
   libhalo/halo_model_bf16.hip
@@ -336,10 +345,49 @@ Modified (562)
   libquant/lq_grid.cpp
   libquant/lq_grid.h
   libquant/lq_quant.h
+  libr3d/r3d.h
+  libr3d/r3d_args.h
+  libr3d/r3d_attn_decode_h256.hip
+  libr3d/r3d_attn_paged_h128.hip
+  libr3d/r3d_attn_prefill_h256.hip
+  libr3d/r3d_gdn_tree_fold.hip
+  libr3d/r3d_gemm_bf16_nt_m64_wmma.hip
+  libr3d/r3d_gemm_dt16_nt_m16.hip
+  libr3d/r3d_gemm_dt16_nt_m16_wmma.hip
+  libr3d/r3d_gemm_fp8a16_nt_m1.hip
+  libr3d/r3d_gemm_fp8a8_bias.hip
+  libr3d/r3d_gemm_fp8a8_gated.hip
+  libr3d/r3d_gemm_fp8a8_short.hip
+  libr3d/r3d_gemm_fp8a8_tiled.hip
+  libr3d/r3d_gemm_inta8.hip
+  libr3d/r3d_gemm_inta8_wmma.hip
+  libr3d/r3d_gemm_mxfp4a8.hip
+  libr3d/r3d_gemm_nt_q_w2a8.hip
+  libr3d/r3d_gemm_w8a8_nt_m64.hip
+  libr3d/r3d_gemm_wa16_nt_m64.hip
+  libr3d/r3d_kv_store_i4r.hip
+  libr3d/r3d_logits_gemm_i8.hip
+  libr3d/r3d_mla_attn_paged.hip
+  libr3d/r3d_mla_project.hip
+  libr3d/r3d_model_bf16.hip
+  libr3d/r3d_quant_cols_fp8.hip
+  libr3d/r3d_quant_fp8.hip
   libr3d/r3d_rows.cpp
   libr3d/r3d_selftest.cpp
   libr3d/r3d_shapes.cpp
+  libr3d/r3d_vocab_bf16.hip
+  libr3d/r3d_vocab_bf16_wmma.hip
+  libr3d/r3dh.h
+  libr3d/r3dh_args.h
+  libr3d/r3dh_attn_args.h
+  libr3d/r3dh_fp8_args.h
+  libr3d/r3dh_gdn_recurrent_update.hip
+  libr3d/r3dh_gdn_step.h
+  libr3d/r3dh_gemm_i8a8.hip
   libr3d/r3dh_gemm_w2a8_nt.hip
+  libr3d/r3dh_hc_bf16.hip
+  libr3d/r3dh_hc_read.hip
+  libr3d/r3dh_logits_gemm_bf16.hip
   libr3d/r3dh_moe_iqr.hip
   libr3d/r3dh_moe_iqr_layout.cpp
   libr4d/CMakeLists.txt
@@ -350,7 +398,6 @@ Modified (562)
   libr4d/r4d.h
   libr4d/r4d_ar_entry.hip
   libr4d/r4d_ar_gather_2rank.hip
-  libr4d/r4d_ar_gather_Nrank.hip
   libr4d/r4d_ar_gather_admit.h
   libr4d/r4d_ar_hc.h
   libr4d/r4d_ar_ln_had_quant_i8.hip
@@ -362,7 +409,6 @@ Modified (562)
   libr4d/r4d_ar_seq.h
   libr4d/r4d_ar_shards.h
   libr4d/r4d_ar_twoshot_Nrank_exact.hip
-  libr4d/r4d_ar_twoshot_Nrank_ti8.hip
   libr4d/r4d_ar_wide.h
   libr4d/r4d_args.h
   libr4d/r4d_attn_args.h
@@ -380,6 +426,7 @@ Modified (562)
   libr4d/r4d_attn_rel.hip
   libr4d/r4d_attn_vit_h72_bf16.hip
   libr4d/r4d_audio.hip
+  libr4d/r4d_chain.h
   libr4d/r4d_dflash_conv_body.h
   libr4d/r4d_ds41_elem.hip
   libr4d/r4d_ds41_gg_mr_forms.h
@@ -423,6 +470,7 @@ Modified (562)
   libr4d/r4d_idx_score_bf16.hip
   libr4d/r4d_iqr_layout.cpp
   libr4d/r4d_latent_mqa_wmma.h
+  libr4d/r4d_launch.h
   libr4d/r4d_logits_gemm_i8.hip
   libr4d/r4d_mla.hip
   libr4d/r4d_mla_kv_bf16.hip
@@ -462,6 +510,7 @@ Modified (562)
   plugin/glm/glm_mla.hip
   plugin/spechub/spechub.cpp
   plugin/spechub/spechub.h
+  scripts/experiments/spark25_validation.py
   tests/ARTIFACTS
   tests/CMakeLists.txt
   tests/abi_layout_table.h
@@ -494,7 +543,7 @@ Modified (562)
   tests/generator_lora_engine_test.cpp
   tests/glm5next_test.cpp
   tests/glm_device_test.cpp
-  tests/halo_emu/cfg_host.cpp
+  tests/gpu_kernel_audit.py
   tests/harness_test.cpp
   tests/hf_model_test.cpp
   tests/host_container_fill_test.cpp
@@ -518,12 +567,6 @@ Modified (562)
   tests/r3d_moe_iqr_host.cpp
   tests/r4d_ar_links_test.cpp
   tests/r4d_bf16_capacity_test.cpp
-  tests/r4d_emu/emu/emu.cpp
-  tests/r4d_emu/emu/hip/hip_runtime.h
-  tests/r4d_emu/test_ds41walk.cpp
-  tests/r4d_emu/test_f32.cpp
-  tests/r4d_emu/test_kvres.cpp
-  tests/r4d_emu/test_moefuse.cpp
   tests/rad_export_test.py
   tests/rad_test.h
   tests/recipe_test.cpp
@@ -537,8 +580,6 @@ Modified (562)
   tests/shard_auto_test.cpp
   tests/share_test.cpp
   tests/shipped_plugins_test.cpp
-  tests/spark25_validation.py
-  tests/spark25_validation_test.py
   tests/spechub_device_test.cpp
   tests/speech_stream_test.cpp
   tests/speech_test.cpp
@@ -572,7 +613,7 @@ Modified (562)
   vendor/llama/common/jinja/value.cpp
   vendor/llama/src/unicode.cpp
 
-Added (663)
+Added (777)
 
   .gitattributes
   .github/ISSUE_TEMPLATE/bug_report.yml
@@ -801,6 +842,13 @@ Added (663)
   tests/data/hy4/gen_dfly_golden.py
   tests/data/hy4/gen_hy4_golden.py
   tests/deepseek41_hip_test.cpp
+  tests/halo_emu/cfg_host.cpp
+  tests/halo_emu/paged_rows.inc
+  tests/halo_emu/test_fp8f32.cpp
+  tests/halo_emu/test_gemm.cpp
+  tests/halo_emu/test_moemx.cpp
+  tests/halo_emu/test_paged.cpp
+  tests/halo_emu/test_ref.cpp
   tests/heat_replay_test.cpp
   tests/hf_logits_to_kld_test.py
   tests/hy4_dfly_cases.h
@@ -827,11 +875,44 @@ Added (663)
   tests/ppc_supervise_test.cpp
   tests/ppc_wire_test.cpp
   tests/r4d_ar4_weights_test.cpp
+  tests/r4d_emu/attn_test_harness.h
+  tests/r4d_emu/emu/emu.cpp
+  tests/r4d_emu/emu/hip/hip_bf16.h
+  tests/r4d_emu/emu/hip/hip_fp16.h
+  tests/r4d_emu/emu/hip/hip_runtime.h
   tests/r4d_emu/emu/tune_defaults.cpp
+  tests/r4d_emu/emu_backend.h
+  tests/r4d_emu/emu_test_util.h
+  tests/r4d_emu/ref_host.cpp
+  tests/r4d_emu/ref_host.h
+  tests/r4d_emu/test_attn.cpp
   tests/r4d_emu/test_attn_kv_sink.cpp
+  tests/r4d_emu/test_attnres.cpp
+  tests/r4d_emu/test_ds41mr.cpp
+  tests/r4d_emu/test_ds41walk.cpp
+  tests/r4d_emu/test_dsa.cpp
+  tests/r4d_emu/test_escale.cpp
+  tests/r4d_emu/test_f32.cpp
   tests/r4d_emu/test_hy4.cpp
+  tests/r4d_emu/test_inkling.cpp
+  tests/r4d_emu/test_kda.cpp
+  tests/r4d_emu/test_kvi6r.cpp
+  tests/r4d_emu/test_kvr.cpp
+  tests/r4d_emu/test_kvres.cpp
+  tests/r4d_emu/test_l2clip.cpp
+  tests/r4d_emu/test_lili.cpp
+  tests/r4d_emu/test_lora.cpp
+  tests/r4d_emu/test_mhc.cpp
+  tests/r4d_emu/test_mla.cpp
   tests/r4d_emu/test_mla_kv.cpp
   tests/r4d_emu/test_mla_sink.cpp
+  tests/r4d_emu/test_moefuse.cpp
+  tests/r4d_emu/test_norm.cpp
+  tests/r4d_emu/test_pick.cpp
+  tests/r4d_emu/test_qsa.cpp
+  tests/r4d_emu/test_rel.cpp
+  tests/r4d_emu/test_sconv.cpp
+  tests/r4d_emu/test_vit.cpp
   tests/r4d_mbsec_test.cpp
   tests/r4d_selftest_modes.sh
   tests/ref_hy4_ops_test.cpp
@@ -876,9 +957,15 @@ Added (663)
   win/app/tests/appearance.mjs
   win/app/tests/desktop_fixture.py
   win/app/tests/model_path.mjs
+  win/app/tests/packaged_cdp.mjs
+  win/app/tests/packaged_desktop.py
   win/app/tests/paths.cpp
+  win/app/tests/private_desktop.py
   win/app/tests/run.py
+  win/app/tests/tray_fixture.py
   win/app/tests/update_test.py
+  win/app/tests/window_bounds.mjs
+  win/app/tests/window_bounds.py
   win/app/webview.cpp
   win/app/webview.h
   win/brilliance.manifest
@@ -927,9 +1014,49 @@ Added (663)
   win/dashboard/dashboard.js
   win/dashboard/dashboard.py
   win/dashboard/goose.js
+  win/dashboard/goose_acp.py
   win/dashboard/goose_chat.py
+  win/dashboard/goose_composer.css
+  win/dashboard/goose_composer.js
+  win/dashboard/goose_composer.py
+  win/dashboard/goose_context.css
+  win/dashboard/goose_context.js
+  win/dashboard/goose_context.py
+  win/dashboard/goose_conversation.css
+  win/dashboard/goose_conversation.js
+  win/dashboard/goose_conversation.py
+  win/dashboard/goose_events.py
+  win/dashboard/goose_extensions.py
+  win/dashboard/goose_file_refs.py
+  win/dashboard/goose_history.css
+  win/dashboard/goose_history.js
+  win/dashboard/goose_history.py
   win/dashboard/goose_keyring.py
+  win/dashboard/goose_media_store.py
+  win/dashboard/goose_models.css
+  win/dashboard/goose_models.js
+  win/dashboard/goose_models.py
+  win/dashboard/goose_providers_settings.py
+  win/dashboard/goose_recipe_runs.css
+  win/dashboard/goose_recipe_runs.js
+  win/dashboard/goose_recipe_runs.py
+  win/dashboard/goose_recipes.css
+  win/dashboard/goose_recipes.js
+  win/dashboard/goose_recipes.py
+  win/dashboard/goose_runtime_contract.py
+  win/dashboard/goose_scheduler_relay.py
+  win/dashboard/goose_scheduler_runtime.py
+  win/dashboard/goose_schedules.css
+  win/dashboard/goose_schedules.js
+  win/dashboard/goose_schedules.py
+  win/dashboard/goose_session_transfer.py
+  win/dashboard/goose_sessions_store.py
   win/dashboard/goose_settings.py
+  win/dashboard/goose_settings_forms.css
+  win/dashboard/goose_settings_forms.js
+  win/dashboard/goose_tools.css
+  win/dashboard/goose_tools.js
+  win/dashboard/goose_tools.py
   win/dashboard/history.py
   win/dashboard/index.html
   win/dashboard/markdown.js
@@ -1148,6 +1275,34 @@ Added (663)
   win/tests/fetch_launch_test.ps1
   win/tests/gate_lib_test.ps1
   win/tests/gate_runner_test.py
+  win/tests/goose_acp_fixture.py
+  win/tests/goose_composer_browser_test.mjs
+  win/tests/goose_composer_fixture.py
+  win/tests/goose_composer_test.py
+  win/tests/goose_context_test.py
+  win/tests/goose_conversation_acp_fixture.py
+  win/tests/goose_conversation_test.py
+  win/tests/goose_extension_save_browser.mjs
+  win/tests/goose_extension_save_browser.py
+  win/tests/goose_extensions_fixture.py
+  win/tests/goose_extensions_live.py
+  win/tests/goose_extensions_test.py
+  win/tests/goose_foundation_test.py
+  win/tests/goose_history_live.py
+  win/tests/goose_history_test.py
+  win/tests/goose_models_test.py
+  win/tests/goose_recipe_runs_acp_fixture.py
+  win/tests/goose_recipe_runs_browser_test.mjs
+  win/tests/goose_recipe_runs_test.py
+  win/tests/goose_recipes_acp_fixture.py
+  win/tests/goose_recipes_test.py
+  win/tests/goose_scheduler_live.py
+  win/tests/goose_schedules_browser_test.mjs
+  win/tests/goose_schedules_cpu.ps1
+  win/tests/goose_schedules_live.py
+  win/tests/goose_tools_acp_fixture.py
+  win/tests/goose_tools_mcp_fixture.py
+  win/tests/goose_tools_test.py
   win/tests/hub_stub.py
   win/tests/install_tools_test.py
   win/tests/job_limit_test.cpp

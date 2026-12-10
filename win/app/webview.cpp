@@ -234,5 +234,17 @@ void WebView::visible(bool show) {
 void WebView::focus() {
     if (impl_->controller) impl_->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
 }
+#ifdef D4_TEST_HOOKS
+void WebView::test_devtools(const std::wstring& method, const std::wstring& parameters,
+                            std::function<void(HRESULT, const wchar_t*)> completed) {
+    const auto callback = Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+        [completed](HRESULT code, LPCWSTR json) -> HRESULT {
+            completed(code, json);
+            return S_OK;
+        });
+    const auto code = impl_->page->CallDevToolsProtocolMethod(method.c_str(), parameters.c_str(), callback.Get());
+    if (FAILED(code)) completed(code, nullptr);
+}
+#endif
 #endif
 }

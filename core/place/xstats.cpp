@@ -14,9 +14,6 @@
 #include <fcntl.h>
 #include <set>
 #include <unistd.h>
-#if defined(_WIN32)
-#include "os/os.h"   /* Brilliance: os::rename_replace -- Windows' rename will not replace a file */
-#endif
 
 namespace rad {
 
@@ -351,49 +348,10 @@ std::string xs_json(const XsSnapshot& s) {
 }
 
 int xs_write_atomic(const std::string& path, const std::string& text) {
-    const std::string tmp = path + ".tmp." + std::to_string((long long)getpid());
-    /* Created exclusively and never through a symbolic link: the name is predictable (the pid is
-     * public), and opening it for writing in the ordinary way would follow a link another local
-     * user placed there and truncate the file it names. The mode is the one fopen gives, less the
-     * umask, so whoever could read the file before can read it after the rename. */
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0666);
-    if (fd < 0 && errno == EEXIST) {
-        /* A crash can leave this name behind and a later process can have the same pid. The
-         * name is removed, never written through, and the second create is exclusive as well:
-         * it fails if the name could not be removed or was created again in between. */
-        ::unlink(tmp.c_str());
-        fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0666);
-    }
-    if (fd < 0) {
-        RAD_WARN("cannot create %s: %s", tmp.c_str(), std::strerror(errno));
-        return RAD_E_IO;
-    }
-    FILE* f = ::fdopen(fd, "w");
-    if (!f) {
-        const int err = errno;
-        ::close(fd);
-        ::unlink(tmp.c_str());
-        RAD_WARN("cannot open %s: %s", tmp.c_str(), std::strerror(err));
-        return RAD_E_IO;
-    }
-    const bool wrote = std::fwrite(text.data(), 1, text.size(), f) == text.size() &&
-                       std::fflush(f) == 0 && fsync(fileno(f)) == 0;
-    const int err = errno;
-    if (std::fclose(f) != 0 || !wrote) {
-        RAD_WARN("writing %s failed: %s", tmp.c_str(), std::strerror(wrote ? errno : err));
-        ::unlink(tmp.c_str());
-        return RAD_E_IO;
-    }
-#if defined(_WIN32)
-    if (os::rename_replace(tmp, path) != 0) {
-#else
-    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
-#endif
-        RAD_WARN("renaming %s to %s failed: %s", tmp.c_str(), path.c_str(), std::strerror(errno));
-        ::unlink(tmp.c_str());
-        return RAD_E_IO;
-    }
-    return RAD_OK;
+    const int rc = write_file_atomic(path, text, 0666);
+    if (rc != RAD_OK)
+        RAD_WARN("writing %s failed: %s", path.c_str(), std::strerror(errno));
+    return rc;
 }
 
 /* ------------------------------------------------------------------ the engine's side */

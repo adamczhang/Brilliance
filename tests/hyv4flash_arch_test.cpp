@@ -1884,6 +1884,212 @@ TEST(a_sizing_declare_at_four_ranks_matches_with_the_pipeline_on_and_off) {
     }
 }
 
+namespace {
+MetaKV dfly_meta(int layers, bool wide, int64_t n_embd);
+}
+
+TEST(static_control_vectors_follow_the_residual_write_and_keep_the_stock_pipeline) {
+    const G3Env g3env;
+    setenv("RADIANCE_HY4_PIPE", "1", 1);
+    setenv("RADIANCE_HY4_PIPE_ATTN", "1", 1);
+    setenv("RADIANCE_HY4_PIPE_MIN", "64", 1);
+    setenv("RADIANCE_HY4_PIPE_ROWS", "64", 1);
+    constexpr int64_t width = 128, streams = 4, rank = 2 * streams;
+    std::vector<float> dir(3 * rank * width, 0.0f);
+    for (int64_t l : {1, 2})
+        for (int64_t k = 0; k < rank; ++k)
+            dir[(l * rank + k) * width + k] = 1.0f;
+    const float scales[] = {0.0f, 0.5f, 0.75f};
+    RadControlVector cv{};
+    cv.dir = dir.data();
+    cv.scales = scales;
+    cv.n_embd = width;
+    cv.n_layers = 3;
+    cv.rank = rank;
+    cv.per_stream = 1;
+
+    for (int world : {2, 4}) {
+        for (bool fused : {false, true}) {
+            setenv("RADIANCE_HY4_JUNCTION", fused ? "1" : "0", 1);
+            for (bool loaded : {false, true}) {
+                auto mk = dfly_meta(1, true, width);
+                mk.set("hc_mult", "4");
+                if (world == 2) {
+                    mk.set("engram_layer_ids", "3");
+                    mk.set("engram_layer_head_vocab_sizes.3", "11 13 17 19 23 29 31 37 41 43");
+                }
+                RadBuilder b;
+                bf16_encs(&b);
+                auto ctx = spec_ctx(0, world, 5);
+                ctx.cvec = loaded ? &cv : nullptr;
+                REQUIRE_EQ(hyv4flash::declare(&b, mk.meta(), &ctx), RAD_OK);
+                const auto& m = *hyv4flash::models[0];
+                CHECK(m.df.served);
+                CHECK_EQ(m.pipe_on, fused && !loaded);
+                CHECK_EQ(m.cut.buf != 0, !loaded);
+                CHECK_EQ(m.projection_on != 0, loaded);
+                CHECK(m.layers[0].projections.empty());
+                for (size_t l : {1u, 2u}) {
+                    const auto& layer = m.layers[l];
+                    CHECK_EQ(layer.projections.size(), loaded ? 2u : 0u);
+                    if (loaded) {
+                        CHECK_EQ(static_cast<bool>(layer.j_end), fused);
+                        if (fused) CHECK(!layer.j_end.tail);
+                    }
+                }
+                for (int64_t max_tok : {64, 512}) {
+                    RadBuilder sizing;
+                    bf16_encs(&sizing);
+                    auto probe = ctx;
+                    probe.shape_probe = 1;
+                    probe.max_tok = max_tok;
+                    REQUIRE_EQ(hyv4flash::declare(&sizing, mk.meta(), &probe), RAD_OK);
+                    REQUIRE_EQ(sizing.bufs.size(), b.bufs.size());
+                    REQUIRE_EQ(sizing.ops.size(), b.ops.size());
+                    if (loaded) {
+                        const auto& mask = sizing.bufs[m.projection_on - 1].d;
+                        CHECK_EQ(mask.rank, 1u);
+                        CHECK_EQ(mask.shape[0], max_tok);
+                    }
+                    for (size_t i = 0; i < b.bufs.size(); ++i)
+                        CHECK_EQ(sizing.bufs[i].name, b.bufs[i].name);
+                    for (size_t i = 0; i < b.ops.size(); ++i) {
+                        CHECK_EQ(sizing.ops[i].op, b.ops[i].op);
+                        CHECK(sizing.ops[i].reads == b.ops[i].reads);
+                        CHECK(sizing.ops[i].writes == b.ops[i].writes);
+                    }
+                }
+
+                auto prefill = kit(b, {}, {128});
+                prefill->b.positions_h = prefill->pos.data();
+                auto off = run_passes(b, hyv4flash::step, {prefill.get()}, 0, world);
+                CHECK_PASSES(b, off);
+                CHECK_EQ(count_issued(b, *off[0], "hc_project"), 0);
+                CHECK_EQ(!off[0]->joins.empty(), m.pipe_on);
+                if (!loaded) continue;
+
+                prefill->b.control_vector = 1;
+                auto on = run_passes(b, hyv4flash::step, {prefill.get()}, 0, world);
+                CHECK_PASSES(b, on);
+                CHECK(on[0]->joins.empty());
+                CHECK_EQ(count_issued(b, *on[0], "hc_project"), 4);
+                const auto& issued = on[0]->issues;
+                auto first = [&](rad_op op) {
+                    return std::find_if(issued.begin(), issued.end(),
+                                        [=](const RecIssue& issue) { return issue.op == op; });
+                };
+                const auto before_head = first(m.hc_head.op_pre);
+                REQUIRE(before_head != issued.end());
+                for (size_t l : {1u, 2u}) {
+                    const auto& layer = m.layers[l];
+                    const auto& p = layer.projections;
+                    const auto write = first(fused ? layer.j_end.op : layer.hc_ffn.op_post);
+                    const auto group0 = first(p[0].op), group1 = first(p[1].op);
+                    if (fused && write == issued.end()) {
+                        const auto twin = first(layer.j_end.op_ar);
+                        REQUIRE(twin != issued.end());
+                        CHECK(twin < group0);
+                    } else {
+                        REQUIRE(write != issued.end());
+                        CHECK(write < group0);
+                    }
+                    REQUIRE(group1 != issued.end());
+                    CHECK(group0 < group1 && group1 < before_head);
+                    CHECK_EQ(group1->opd[1].raw, dir.data() + (l * rank + streams) * width);
+                    const RecOp& decl = b.ops[p[1].op - 1];
+                    CHECK((decl.reads == std::vector<rad_buf>{m.tr.h, m.projection_on}));
+                    CHECK((decl.writes == std::vector<rad_buf>{m.tr.h}));
+                    if (l == 1) {
+                        const auto next_pre = first(m.layers[2].hc_attn.op_pre);
+                        REQUIRE(next_pre != issued.end());
+                        CHECK(group1 < next_pre);
+                        if (world == 2) {
+                            const auto eng = std::find_if(issued.begin(), issued.end(),
+                                                          [&](const RecIssue& i) {
+                                return b.ops[i.op - 1].op == "engram_ids";
+                            });
+                            REQUIRE(eng != issued.end());
+                            CHECK(group1 < eng && eng < next_pre);
+                        }
+                    }
+                }
+
+                /* Four verifier rows stay put. Two prefill anchors pack to rows 4 and 5
+                 * from original rows 9 and 13, which can belong to different requests. */
+                auto mixed = kit(b, {4}, {6, 4});
+                mixed->b.positions_h = mixed->pos.data();
+                int32_t tail[] = {6, 4, 0, 4, 5, 6, 0, 1, 2, 0, 1, 2, 3, 9, 13, 40, 41, 42, 43, 5, 3};
+                mixed->b.prefill_tail_h = tail;
+                mixed->b.control_vector = 1;
+                auto verify = run_passes(b, hyv4flash::step, {mixed.get()}, 0, world);
+                CHECK_PASSES(b, verify);
+                const auto* mask = static_cast<const int32_t*>(rad_buf_ptr(nullptr, m.projection_on));
+                for (const auto& proj : m.layers.back().projections) {
+                    size_t spans = 0;
+                    const int offsets[] = {0, 9, 13}, packed[] = {0, 4, 5}, counts[] = {4, 1, 1};
+                    for (const auto& issue : verify[0]->issues) {
+                        if (issue.op != proj.op) continue;
+                        REQUIRE(spans < 3);
+                        CHECK_EQ(issue.opd[2].raw, mask + offsets[spans]);
+                        CHECK_EQ(issue.opd[0].offset, packed[spans] * streams * width);
+                        CHECK_EQ(issue.n, counts[spans]);
+                        ++spans;
+                    }
+                    CHECK_EQ(spans, 3u);
+                }
+            }
+        }
+    }
+    unsetenv("RADIANCE_HY4_PIPE_ROWS");
+    unsetenv("RADIANCE_HY4_PIPE_MIN");
+    unsetenv("RADIANCE_HY4_PIPE_ATTN");
+    unsetenv("RADIANCE_HY4_PIPE");
+}
+
+TEST(static_control_vectors_refuse_unsupported_shapes_modes_and_kernels) {
+    constexpr int64_t width = 128, streams = 4;
+    const float scales[] = {0.0f, 1.0f, 0.0f};
+    const std::vector<float> dir(3 * streams * width, 1.0f);
+    RadControlVector cv{};
+    cv.dir = dir.data();
+    cv.scales = scales;
+    cv.n_embd = width;
+    cv.n_layers = 3;
+    cv.rank = streams;
+    cv.per_stream = 1;
+    auto refuse = [&](const RadControlVector& input, const char* why, bool missing_kernel = false,
+                      const char* stream_count = "4") {
+        RadBuilder b;
+        bf16_encs(&b);
+        auto mk = mini_meta(true);
+        mk.set("hc_mult", stream_count);
+        auto ctx = build_ctx(0, 2);
+        ctx.cvec = &input;
+        if (missing_kernel) b.refuse.insert("hc_project");
+        int rc = RAD_OK;
+        const auto err = stderr_of([&] { rc = hyv4flash::declare(&b, mk.meta(), &ctx); });
+        CHECK(rc < 0);
+        CHECK(err.find(why) != std::string::npos);
+    };
+    refuse(cv, "hc_project resolves to no kernel", true);
+    refuse(cv, "require four residual streams", false, "2");
+    auto bad = cv;
+    bad.n_embd = 64;
+    refuse(bad, "vector width");
+    bad = cv;
+    bad.n_layers++;
+    refuse(bad, "layer range");
+    bad = cv;
+    bad.rank++;
+    refuse(bad, "complete groups");
+    bad = cv;
+    bad.mode = RAD_CVEC_MODE_CAST;
+    refuse(bad, "CAST is unsupported");
+    bad = cv;
+    bad.tgate_n_gates = 1;
+    refuse(bad, "token gates");
+}
+
 /* #282: the pipelined prefill, run card-less. With the floor and the cut moved to the GEMMs' 64-row
  * grain (RADIANCE_HY4_PIPE_MIN / _ROWS), a 128-row fresh prefill cuts 64 + 64, the shape a served
  * 4096-row chunk takes at 2048 + 2048. The int8 recipe makes the junctions write the G-3b codes the

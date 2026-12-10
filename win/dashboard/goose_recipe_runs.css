@@ -1,0 +1,19 @@
+:is(.recipe-run-dialog, .schedule-consent) form { display: grid; gap: 8px; }
+:is(.recipe-run-dialog, .schedule-consent) h2 { margin: 0; }
+.recipe-run-fields { display: grid; gap: 6px; }
+.recipe-run-fields > label, .recipe-run-fields > small { margin: 0; }
+.recipe-run-fields > small { color: var(--muted); }
+:is(.recipe-run-dialog, .schedule-consent) :is(p, dl, details) { margin-block: 4px; }
+:is(.recipe-run-dialog, .schedule-consent) dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; }
+:is(.recipe-run-dialog, .schedule-consent) dt { font-weight: 630; }
+:is(.recipe-run-dialog, .schedule-consent) dd { margin: 0; }
+:is(.recipe-run-dialog, .schedule-consent, #recipe-run-context) pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; }
+.recipe-run-confirm { display: flex; align-items: start; gap: 8px; padding-block: 8px; }
+.recipe-run-confirm input { flex: none; width: auto; accent-color: var(--focus); }
+#recipe-run-context { padding: 8px 12px; border: 1px solid var(--line); border-radius: 7px; }
+#recipe-run-context button { margin-block: 4px; }
+#recipe-run-context :is(p, pre):empty { display: none; }
+@media (max-width: 430px) {
+  :is(.recipe-run-dialog, .schedule-consent) dl { grid-template-columns: 1fr; }
+  :is(.recipe-run-dialog, .schedule-consent) dd { margin-bottom: 4px; }
+}

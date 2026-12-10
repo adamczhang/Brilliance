@@ -33,8 +33,7 @@ def betterbench_python():
 
 
 def scheduler_script():
-    configured = (os.environ.get("BRILLIANCE_DASHBOARD_SCHEDULER")
-                  or os.environ.get("BRILLIANCE_DASHBOARD_RED_SCHEDULER"))
+    configured = os.environ.get("BRILLIANCE_DASHBOARD_SCHEDULER")
     if not configured:
         return None
     path = Path(configured)

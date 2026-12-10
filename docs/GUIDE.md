@@ -157,8 +157,14 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `plugin-options` | none | Plugin settings for this model, over the server-wide ones (see [Plugin options](#plugin-options)) |
 | `override-chat-template` | container | Path to a custom `.jinja` chat template |
 | `chat-template-kwargs` | `{}` | Default template kwargs (e.g. `{"enable_thinking": false}`) |
+| `documents` | `false` | Read PDF and text files sent in a chat message (see "Files" below); needs `rad-pdf`, built with `-DRAD_PDFIUM_DIR` |
+| `document-layers` | `both` | What a PDF page becomes: `both` (its picture and its text), `image` or `text`; a model without vision always gets the text |
+| `document-text-order` | `layout` | The order of a page's text: `layout` (line by line down the page, each line left to right, far-apart cells split by a tab, columns of prose one after another) or `stream` (as the page draws it). `layout` keeps a table's rows together when the page draws it a column at a time, as statements printed from web pages often do; in `stream` order a charge's amount and its card member can land lines apart |
+| `document-max-pages` / `document-max-mib` | `100` / `50` | Pages a request's files may have together, and the largest decoded file |
+| `document-page-tokens` | `1568` | Image tokens a page's picture may cost at `detail: auto` (`low` 512, `high` twice this) |
+| `document-timeout` / `document-cache-mib` | `60` / `512` | Seconds to read one PDF; host RAM keeping read files for the next turn (`0` off) |
 | `lora` / `max-loras` / `max-lora-rank` | off | Runtime PEFT LoRA adapter slots ([`docs/LORA-ROTATED.md`](LORA-ROTATED.md)) |
-| `control-vector` | off | Additive or CAST v3 geometry-preserving steering vector file(s); up to 2 stacked slots |
+| `control-vector` | disabled | Load a control vector and choose the request default (`off` or `on`). Modes and slots depend on the model. |
 | `control-vector-file` | discovery | Exact path to this model's control-vector GGUF, bypassing discovery (sidecar, model dir, `$RADIANCE_HOME/vectors`); implies `control-vector: off`, and a file that does not load refuses startup |
 | `weight-sidecar` | none | Sidecar `.rad` overriding selected weights (`rad-sidecar`) |
 | `expert-profile` / `expert-pin-top` | none | Pin hottest decode experts resident in VRAM |
@@ -215,7 +221,26 @@ option reads no plugin.
 - **Disaggregated Prefill:** With spare cards, run two engines of the same container inside one fleet — one computing prompts (`handoff-pool-mib`) and one decoding (`prefill-model`), both with `prefix-cache-mib` set — to isolate decode latency from concurrent long-prompt prefills. Set `flex: {kv: {min-tokens: N}}` on both models to pre-back KV capacity and avoid on-demand growth during handoff ([`docs/DISAGG.md`](DISAGG.md)).
 - **Speculative Decoding:** Containers with bundled DFlash2, MTP, DSpark or LiliCorr drafters activate automatically (`num-speculative-tokens: auto`). Set `num-speculative-tokens: 0` to disable, or `draft-window: adaptive` for workloads with variable acceptance rates.
 - **Multi-Card TP:** `tp: 2`, `3`, `4` and `8` are supported (see [`docs/TP3.md`](TP3.md) for arbitrary world sizes). `tp-wire: wht6` reduces all-reduce traffic on PCIe links.
-- **Runtime LoRAs & Control Vectors:** Load LoRAs via `lora:` in YAML or `POST /v1/load_lora_adapter`, then address them as `"model": "<base>:<adapter>"`. On rotated W8A8 trunks, see [`docs/LORA-ROTATED.md`](LORA-ROTATED.md). Control vectors support live updates via `/admin/control-vectors`. `control-vector-file` names one model's exact GGUF instead of the file discovery finds (sidecar, model dir, `$RADIANCE_HOME/vectors`), so two models of one arch id can each carry their own.
+- **Runtime LoRAs & Control Vectors:** Load LoRAs via `lora:` in YAML or `POST /v1/load_lora_adapter`, then address them as `"model": "<base>:<adapter>"`. On rotated W8A8 trunks, see [`docs/LORA-ROTATED.md`](LORA-ROTATED.md). Models that support control-vector slots can update them via `/admin/control-vectors`. `control-vector-file` selects a specific GGUF for each model, including when two models use the same architecture.
+
+### Hy4-flash control vectors on Windows
+
+Hy4-flash has static Project and Add steering on the recommended two-card m300 and four-card
+m410 EXL3-V3 profiles. Keep the GGUF and its same-stem JSON sidecar together. The file must match
+the model's residual width and layer range. A per-stream file holds groups of four directions,
+one per residual stream. The sidecar selects the mode, layers and strength.
+
+Add these keys under the Hy4 model in your profile override.
+
+```yaml
+    control-vector: off
+    control-vector-file: 'C:/path/to/hyv4flash-control-vector.gguf'
+```
+
+Send `"control_vector": true` with a chat or completion request to apply the vector, or
+`"control_vector": false` to serve it without steering. The prefix cache separates these
+settings. A load with a vector uses serial prefill for all its requests, including requests
+that leave steering off. Hy4 rejects live slots, CAST and token-gated vectors.
 
 ---
 
@@ -236,7 +261,7 @@ option reads no plugin.
 | **3D Shapes** | `POST /generate`, `POST /send`, `GET /status/:uid` |
 | **Tokenizer & LoRA** | `POST /tokenize`, `POST /detokenize`, `GET /get_tokenizer_info`, `GET /v1/loras`, `POST /v1/load_lora_adapter`, `POST /v1/unload_lora_adapter`, `POST /v1/loras/validate` |
 | **Health & Metrics** | `GET /health`, `GET\|POST /ping`, `GET /load`, `GET /version`, `GET /server_info`, `GET /metrics` (Prometheus), `GET /` (`/dashboard`), `GET /stats`, `GET /graph`, `GET /sessions`, `GET /history` |
-| **Admin & Fleet** | `GET /diagnostics`, `POST /reset_prefix_cache`, `POST /admin/prefix-cache/save`, `POST /admin/max-in-flight`, `GET\|POST /admin/control-vector[s]`, `DELETE /sessions[/:label]`, `GET /admin/fleet`, `POST /admin/reload`, `POST /admin/models/:name/:action` |
+| **Admin & Fleet** | `GET /diagnostics`, `POST /reset_prefix_cache`, `POST /admin/prefix-cache/save`, `POST /admin/max-in-flight`, `GET\|POST /admin/control-vector[s]`, `DELETE /sessions[/:label]`, `GET /admin/fleet`, `POST /admin/reload`, `POST /admin/reload/check`, `POST /admin/models/:name/:action` |
 
 *(Chat, embeddings, images, models, rerank, audio and responses routes are also available without the `/v1` prefix.)*
 
@@ -318,6 +343,15 @@ Add `--raw` to record a separate unconstrained completion using the server's
 own tokenized chat prompt. This is a diagnostic comparison, not a replay of the
 same generation: chat tool-choice constraints and completion stopping behavior
 can differ. The report includes the rendered prompt and raw completion.
+
+**Files** (with `documents: true`): a PDF or a text file, inline as base64 or a `data:` URL, in OpenAI's `file` part, the Responses API's `input_file` or Anthropic's `document` block (`base64`, `text` and `content` sources; `file_id`, URLs and citations are refused):
+```json
+{"role": "user", "content": [
+  {"type": "file", "file": {"filename": "report.pdf", "file_data": "data:application/pdf;base64,..."}},
+  {"type": "text", "text": "Summarise the second section."}
+]}
+```
+Each page becomes a header (`--- report.pdf, page 3 of 12 ---`), a picture of the page for a model that takes images, and the page's text, as the hosted APIs give a PDF to their models. The picture is drawn to a token budget (`document-page-tokens`; a part's `detail: "low"|"high"` changes it), not at a resolution. The PDF is read by `rad-pdf` (pdfium) in a process of its own with memory, CPU and time limits, so a broken or hostile file fails its own request only. Pages render deterministically and the prefix cache keys a picture by its pixels, so a conversation that sends the same file every turn reuses its prefix; the read itself is cached by content (`document-cache-mib`). A text file (by its type or name, valid UTF-8) becomes one text part under its name. Scanned pages have no text layer: the picture carries them. Fonts a PDF does not embed are drawn with pdfium's built-in fallbacks, so a CJK document without embedded fonts may draw poorly while its text still reads.
 
 **Image generation:**
 ```sh

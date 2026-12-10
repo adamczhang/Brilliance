@@ -40,7 +40,7 @@
 #include <rad_prefill_split.h>
 #include "rad_block_dflash2_ktq.h"
 #include <arch/rad_block_hc.h>
-#include <arch/rad_block_ple.h>
+#include "rad_block_ple.h"
 #include <arch/rad_block_vit.h>
 #include "rad_qsa_ktq.h"
 

@@ -217,7 +217,7 @@ struct Engram {
         if (!map || !mult || !vsz || !off) return RAD_E_INVAL;
         if (hashless)
             rad_note(b, "hyv4flash: layer %d's Engram hash constants are not in the checkpoint; "
-                        "write them with data/hy4flash_engram_tables.py <checkpoint> "
+                        "write them with scripts/engram_tables.py <checkpoint> "
                         "tables.safetensors and convert with rad-convert --add "
                         "tables.safetensors, or the model cannot serve", l);
 
@@ -347,7 +347,7 @@ struct Engram {
         if (hashless) {
             rad_step_fail(c, "hyv4flash: the container has no Engram hash constants "
                              "(blk.<l>.engram_mult, engram_vocab_sizes, engram_offsets); convert "
-                             "with rad-convert --add the output of data/hy4flash_engram_tables.py");
+                             "with rad-convert --add the output of scripts/engram_tables.py");
             return false;
         }
         int64_t D = 0, DT = 0;

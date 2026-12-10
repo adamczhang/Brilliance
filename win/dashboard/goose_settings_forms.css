@@ -1,0 +1,45 @@
+.goose-extension-grid, .goose-form-grid, #chat-extension-inventory {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.goose-extension-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr));
+}
+
+.goose-extension-card, .goose-structured-editor {
+  min-width: 0;
+  padding: 10px;
+  margin-block: 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+
+.goose-extension-card p { margin: 4px 0; }
+.goose-extension-details { white-space: pre-wrap; }
+
+.goose-form-group {
+  min-width: 0;
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.goose-form-row {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.goose-form-row label { flex: 1 1 145px; min-width: 0; }
+.goose-structured-editor input:not([type="checkbox"]),
+.goose-structured-editor select { width: 100%; min-width: 0; }
+
+#chat-extensions, .goose-extension-review { width: min(560px, calc(100% - 20px)); }
+.goose-extension-review { overflow-wrap: anywhere; }
+#chat-extensions h3, .goose-structured-editor h3 { margin: 4px 0; }

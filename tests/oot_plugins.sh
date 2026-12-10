@@ -91,7 +91,7 @@ dir_of() {
   echo "$1"
 }
 devlibs=""
-for d in libr4d libgeneric libr3d libhalo libcdna libv20; do
+for d in libr4d libr3d libr2d libhalo libcdna libv20 libgeneric; do
   [ -f "$S/$(dir_of $d)/CMakeLists.txt" ] && [ -f "$B/radiance_home/kernels/$d.$SO" ] && devlibs="$devlibs $d"
 done
 devdirs=""

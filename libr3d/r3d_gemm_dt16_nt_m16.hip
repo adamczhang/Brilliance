@@ -17,12 +17,12 @@
 
 #include <algorithm>
 
-extern "C" int r3d_gemm_nt_bf16_m16_wmma(long a, long b, long y, int M, int N, int K, int a_ld,
-                                         int y_ld, int sk, int wv, int nt, long scratch,
-                                         long stream);
-extern "C" int r3d_gemm_nt_f16_m16_wmma(long a, long b, long y, int M, int N, int K, int a_ld,
-                                        int y_ld, int sk, int wv, int nt, long scratch,
-                                        long stream);
+extern "C" int r3d_gemm_nt_bf16_m16_wmma(long long a, long long b, long long y, int M, int N, int K, int a_ld,
+                                         int y_ld, int sk, int wv, int nt, long long scratch,
+                                         long long stream);
+extern "C" int r3d_gemm_nt_f16_m16_wmma(long long a, long long b, long long y, int M, int N, int K, int a_ld,
+                                        int y_ld, int sk, int wv, int nt, long long scratch,
+                                        long long stream);
 
 namespace {
 
@@ -51,8 +51,8 @@ struct Bf16DotDT {
     }
     static __device__ __forceinline__ float to_f32(uint16_t x) { return bf16_to_f32(x); }
     static __device__ __forceinline__ uint16_t from_f32(float v) { return f32_to_bf16(v); }
-    static inline int call_wmma(long a, long b, long y, int M, int N, int K, int a_ld, int y_ld,
-                                int sk, int wv, int nt, long scratch, long stream)
+    static inline int call_wmma(long long a, long long b, long long y, int M, int N, int K, int a_ld, int y_ld,
+                                int sk, int wv, int nt, long long scratch, long long stream)
     {
         return r3d_gemm_nt_bf16_m16_wmma(a, b, y, M, N, K, a_ld, y_ld, sk, wv, nt, scratch,
                                          stream);
@@ -65,8 +65,8 @@ struct F16DotDT {
     static __device__ __forceinline__ r3d_u32x4 to_f16x8(r3d_u32x4 q) { return q; }
     static __device__ __forceinline__ float to_f32(uint16_t x) { return f16_to_f32(x); }
     static __device__ __forceinline__ uint16_t from_f32(float v) { return f32_to_f16(v); }
-    static inline int call_wmma(long a, long b, long y, int M, int N, int K, int a_ld, int y_ld,
-                                int sk, int wv, int nt, long scratch, long stream)
+    static inline int call_wmma(long long a, long long b, long long y, int M, int N, int K, int a_ld, int y_ld,
+                                int sk, int wv, int nt, long long scratch, long long stream)
     {
         return r3d_gemm_nt_f16_m16_wmma(a, b, y, M, N, K, a_ld, y_ld, sk, wv, nt, scratch, stream);
     }
@@ -172,8 +172,8 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(8) void gemm_split_reduce(
 }
 
 template <typename DT>
-int gemm_nt_m16_impl(long a, long b, long y, int M, int N, int K, int a_ld,
-                     int y_ld, int sk, int wv, int nt, long scratch, long stream)
+int gemm_nt_m16_impl(long long a, long long b, long long y, int M, int N, int K, int a_ld,
+                     int y_ld, int sk, int wv, int nt, long long scratch, long long stream)
 {
     if (!a || !b || !y) return -1;
     if (M < 1 || N < 1 || K < 1) return -2;
@@ -256,7 +256,7 @@ int rad_gemm_nt_m16_impl(const RadArgs* a, RadStream s)
     if (c.impl == 1) {
         const int e = DT::call_wmma(r3d_addr(A), r3d_addr(B), r3d_addr(Y), (int)M, (int)N, (int)K,
                                     (int)a_ld, (int)y_ld, c.sk, c.wv, c.nt,
-                                    (long)(uintptr_t)a->scratch, (long)(uintptr_t)s);
+                                    (long long)(uintptr_t)a->scratch, (long long)(uintptr_t)s);
         if (e == 0) return RAD_OK;
         return R3D_NO(e == -1 ? RAD_E_INVAL : e == -2 ? RAD_E_SHAPE
                                             : e == -3 ? RAD_E_STRIDE : RAD_E_DEVICE);
@@ -274,8 +274,8 @@ int rad_gemm_nt_m16_impl(const RadArgs* a, RadStream s)
 
     const int e = gemm_nt_m16_impl<DT>(r3d_addr(A), r3d_addr(B), r3d_addr(Y), (int)M, (int)N,
                                        (int)K, (int)a_ld, (int)y_ld, sk, wv, c.nt,
-                                       (long)(uintptr_t)(sk > 1 ? a->scratch : nullptr),
-                                       (long)(uintptr_t)s);
+                                       (long long)(uintptr_t)(sk > 1 ? a->scratch : nullptr),
+                                       (long long)(uintptr_t)s);
     if (e == 0) return RAD_OK;
     return R3D_NO(e == -1 ? RAD_E_INVAL : e == -2 ? RAD_E_SHAPE
                           : e == -3 ? RAD_E_STRIDE : RAD_E_DEVICE);
@@ -283,8 +283,8 @@ int rad_gemm_nt_m16_impl(const RadArgs* a, RadStream s)
 
 }  // namespace
 
-extern "C" int r3d_gemm_nt_bf16_m16(long a, long b, long y, int M, int N, int K, int a_ld,
-                                    int y_ld, int sk, int wv, int nt, long scratch, long stream)
+extern "C" int r3d_gemm_nt_bf16_m16(long long a, long long b, long long y, int M, int N, int K, int a_ld,
+                                    int y_ld, int sk, int wv, int nt, long long scratch, long long stream)
 {
     return gemm_nt_m16_impl<Bf16DotDT>(a, b, y, M, N, K, a_ld, y_ld, sk, wv, nt, scratch, stream);
 }
@@ -294,8 +294,8 @@ extern "C" int r3d_rad_gemm_nt_bf16_m16(const RadArgs* a, RadStream s)
     return rad_gemm_nt_m16_impl<Bf16DotDT>(a, s);
 }
 
-extern "C" int r3d_gemm_nt_f16_m16(long a, long b, long y, int M, int N, int K, int a_ld,
-                                   int y_ld, int sk, int wv, int nt, long scratch, long stream)
+extern "C" int r3d_gemm_nt_f16_m16(long long a, long long b, long long y, int M, int N, int K, int a_ld,
+                                   int y_ld, int sk, int wv, int nt, long long scratch, long long stream)
 {
     return gemm_nt_m16_impl<F16DotDT>(a, b, y, M, N, K, a_ld, y_ld, sk, wv, nt, scratch, stream);
 }

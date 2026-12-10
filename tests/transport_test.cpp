@@ -464,9 +464,20 @@ TEST(a_probe_without_the_key_reads_the_liveness_alone) {
     CHECK(has(whole.body, "\"queue_cap\""));
 }
 
-/* Brilliance: the terms of use (GET /terms, core/server/terms.cpp) bind the people a server
- * serves, so they can be read before a key is given: the page is exempt like the dashboard's, for
- * reads only. */
+TEST(ping_rejects_an_oversized_body_before_reading_it) {
+    LiveServer s(4, 1, [](ServerOptions& o) { o.api_key = "k"; });
+    REQUIRE(s.srv->port() > 0);
+    // Send only the headers. A reply on this connection proves there was no body read.
+    const Reply refused = ask(s, "POST /ping HTTP/1.1\r\nHost: t\r\n"
+                                 "Content-Type: application/json\r\nContent-Length: 4097\r\n\r\n");
+    CHECK_EQ(refused.status, 413);
+    CHECK_EQ(refused.header("Connection"), std::string("close"));
+    const Reply empty = ask(s, "POST /ping HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n");
+    CHECK_EQ(empty.status, 200);
+    CHECK_EQ(empty.body, std::string(R"({"status":"ok"})"));
+}
+
+/* The terms of use are available before a reader has an API key. */
 TEST(the_terms_page_needs_no_key) {
     LiveServer s(4, 1, [](ServerOptions& o) { o.api_key = "k"; });
     REQUIRE(s.srv->port() > 0);

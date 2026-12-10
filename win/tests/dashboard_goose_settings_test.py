@@ -18,7 +18,8 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
 from attachments import data_url, media_urls, openai_parts
 from dashboard import Server
-from goose_chat import Acp, GooseChat
+from goose_acp import Acp
+from goose_chat import GooseChat
 from goose_keyring import GENERIC, GooseKeyring
 from goose_settings import MODES, private_environment, safe_config
 from history import History
@@ -256,7 +257,7 @@ def vision_provider_isolation(command, folder):
             assert json.loads(config)["base_url"] == chat.provider_url
             assert all(secret.encode() not in config for secret in (relay_token, external_key, engine_key))
             saved = chat.saved(active["session"])
-            assert saved["acp_session"] and saved["messages"][0]["images"] == [
+            assert saved["locator"] and saved["messages"][0]["images"] == [
                 {"name": IMAGE["name"], "mimeType": IMAGE["mimeType"]}]
             assert PNG not in json.dumps(saved)
             chat.shutdown()

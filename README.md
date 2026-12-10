@@ -7,9 +7,31 @@ inference engine, for AMD Radeon AI PRO R9700 cards (RDNA4, `gfx1201`): no WSL, 
 serves OpenAI-style Chat Completions and Responses and Anthropic-style Messages, so any client that lets you
 set its base URL and model name can use it ([Connect a client](#connect-a-client)).
 
-## What's new in 0.4.2
+## What's new in 0.4.3
 
-**Brilliance 0.4.2: Radiance 2.7 Rebase - Desktop App Preview** uses Radiance 2.7.0 and ROCm 10.2.0.
+**Brilliance 0.4.3** uses Radiance 2.8.0 and ROCm 10.2.0.
+
+- **Desktop App Preview 2.** Search and transfer chats, fork a conversation or edit an earlier message
+  with a recovery copy, and switch models within the same chat. Use the Sandbox context meter, Compact,
+  workspace references and draft queue to manage longer conversations.
+- **Goose tools and recipes.** Manage extensions and providers in Goose settings, review tool calls in
+  the chat, and create, share or run recipes. Schedules run through the bundled Goose server and can use
+  a local Radiance model. The [Desktop guide](win/DASHBOARD.md) covers these workflows and their limits.
+- **Radiance 2.8.** The Windows build includes upstream cache and checkpoint changes and opt-in UTF-8
+  document parts. The PDF reader is unavailable on Windows. A missing device kernel for card-resident
+  weights is reported at model load with the affected operation and reason.
+- **Hy4 steering.** The m300 and m410 EXL3 profiles support opt-in static Project and Add control vectors.
+  See the [Hy4 profile notes](win/SUPPORT.md#hy4-flash-exl3-v3-m300-and-m410).
+- **Desktop fixes.** Brilliance chat exports reimport with Goose 1.62, extension settings save through an
+  in-page review, a queued steer can redirect an active reply, and the first window opens at a usable
+  size on high-DPI displays.
+
+**Download** `Brilliance-0.4.3-<sha>-win64.zip` from the
+[v0.4.3 release page](https://github.com/adamczhang/Brilliance/releases/tag/v0.4.3).
+
+### Highlights from 0.4.2
+
+The speed figures below were measured before the Radiance 2.8 merge under the [speed-card conditions](#recommended-models).
 
 - **Two ways in.** Open `Brilliance Desktop.exe` to try the desktop app preview, load models, chat
   with Goose in the Sandbox, run BetterBench and manage updates. Use `Brilliance Server.cmd` to
@@ -39,9 +61,6 @@ set its base URL and model name can use it ([Connect a client](#connect-a-client
 - **Support reports.** `tools\support-report.ps1 -Prepare` makes a local bundle you can review before
   attaching it to a report. [Support report guide](win/SUPPORT-UPLOADS.md)
 
-**Download** `Brilliance-0.4.2-<sha>-win64.zip` from the
-[v0.4.2 release page](https://github.com/adamczhang/Brilliance/releases/tag/v0.4.2).
-
 ## Recommended models
 
 One row per model family: the file to download, the profile to start it with, and its generation speed in
@@ -69,7 +88,7 @@ then start the profile ([step 4](#4-start-a-server)).
 
 The speed card measures generation on story prompts with 256 greedy tokens, using the test
 machine's R9700s at −20% board power, −50 mV and 2518 MHz VRAM. These figures are from
-Brilliance 0.4.2 on Radiance 2.7.0. The Flash-Next row keeps its earlier measurements.
+Brilliance 0.4.2 on Radiance 2.7.0, before the 2.8 merge. The Flash-Next row keeps its earlier measurements.
 Four-card tests reserved extra VRAM on the test machine's fourth card. Some concurrency levels
 used a copy of the profile with more slots. The speed card marks those cases. Drafters can run
 faster on code or repetitive text.
@@ -115,7 +134,7 @@ Stock Linux reference figures were reported on four R9700s at 210 W and −100 m
 
 ## About this fork
 
-- **Based on Radiance 2.7:** upstream's `v2.7.0` release (`d6be929d`, 2026-12-08), with Brilliance's
+- **Based on Radiance 2.8:** upstream's `v2.8.0` (`ac71a053`), with Brilliance's
   native Windows device backend and platform layer. It keeps upstream's
   YAML configuration and model implementations; some upstream features work differently on Windows or not at
   all ([Feature parity](#feature-parity)). Plugins are built for Windows from a source build's SDK.
@@ -133,7 +152,7 @@ Stock Linux reference figures were reported on four R9700s at 210 W and −100 m
   or run BetterBench. Windows 11 supplies WebView2. Python, Goose and BetterBench come in the ZIP. [Desktop guide](win/DASHBOARD.md)
 - **Agent-driven.** The Desktop welcome screen prepares a prompt with the install path, operating
   guide and task for a local coding agent. [Agent instructions](win/AGENT-INSTRUCTIONS.md)
-- **Brilliance Server.** Run `"Brilliance Server.cmd" <profile>` in Command Prompt,
+- **Brilliance Server.** Run `".\Brilliance Server.cmd" <profile>` in Command Prompt from the install folder,
   or `& ".\Brilliance Server.cmd" <profile>` in PowerShell. Double-click the launcher for recommended
   profile names. Then connect Open WebUI, OpenCode or your own client on this PC or the LAN.
   Use `http://<host>:<port>/v1` for the OpenAI-compatible
@@ -145,7 +164,7 @@ Stock Linux reference figures were reported on four R9700s at 210 W and −100 m
 
 ## Status
 
-Release 0.4.2. Each model's status word (Qualified, Soak-clean, Supported, Preview, Runs, Not run) is in
+Release 0.4.3. Each model's status word (Qualified, Soak-clean, Supported, Preview, Runs, Not run) is in
 [Supported models](#supported-models); what each word means, and every known issue, is in
 [win/SUPPORT.md](win/SUPPORT.md#known-issues). The ones you are most likely to meet:
 
@@ -187,8 +206,8 @@ have answers 404; a missing key or malformed request is refused before any model
 
 ### 2. Get the package
 
-Download `Brilliance-0.4.2-<sha>-win64.zip` from the
-[v0.4.2 release](https://github.com/adamczhang/Brilliance/releases/tag/v0.4.2), check it against the
+Download `Brilliance-0.4.3-<sha>-win64.zip` from the
+[v0.4.3 release](https://github.com/adamczhang/Brilliance/releases/tag/v0.4.3), check it against the
 `.sha256` beside it (`Get-FileHash <zip>`), and unzip into a short writable folder (146 characters maximum, including drive and parents). Nothing else is
 installed: no ROCm, no VC++ redistributable. A CPU-only package (`-win64-cpu.zip`) can be
 [built from source](#building-from-source); it is not published.
@@ -617,7 +636,7 @@ MiniCPM5-2B IQ8R is **preview** on the CPU, at a fraction of a card's speed; Emb
 
 - **Issues:** [github.com/adamczhang/Brilliance/issues](https://github.com/adamczhang/Brilliance/issues);
   check [win/SUPPORT.md](win/SUPPORT.md)'s known issues first.
-- **Include:** the release (`0.4.2`, or the `MANIFEST.json` commit), the Adrenalin driver version, the cards
+- **Include:** the release (`0.4.3`, or the `MANIFEST.json` commit), the Adrenalin driver version, the cards
   and `-Bus`, the profile and your changes to it, the exact command (key removed), and the server's log.
 - **A server that stopped making progress:** run `bin\brl-stacks.exe` on it before stopping it
   (`tools\STACKS.md`) and attach the output.
@@ -701,7 +720,7 @@ fit, such as ERNIE-5.5 and GLM-5.3 on two cards: [Not supported and refused](win
 
 ## Feature parity
 
-Radiance 2.7 features on Windows. Details: [win/SUPPORT.md, "Upstream features"](win/SUPPORT.md#upstream-features).
+Radiance 2.8 features on Windows. Details: [win/SUPPORT.md, "Upstream features"](win/SUPPORT.md#upstream-features).
 
 | Radiance feature | On Windows |
 |---|---|

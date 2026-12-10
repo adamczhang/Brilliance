@@ -217,9 +217,9 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(8) void gemm_m64_wmma_spli
  * the weight load's lowering, `scratch` the f32 partial arena, sk * M * N * 4 bytes, required
  * when the split is on. Returns 0, -1 a null pointer, -2 a shape it does not serve, -4 a launch
  * failure. */
-extern "C" int r3d_gemm_nt_bf16_m64_wmma(long a, long b, long y, int M, int N, int K, int a_ld,
-                                         int y_ld, int sk, int wv, int nt, long scratch,
-                                         long stream, int acc)
+extern "C" int r3d_gemm_nt_bf16_m64_wmma(long long a, long long b, long long y, int M, int N, int K, int a_ld,
+                                         int y_ld, int sk, int wv, int nt, long long scratch,
+                                         long long stream, int acc)
 {
     if (acc < 0) acc = 0;
     if (acc > 1) acc = 1;
@@ -292,9 +292,9 @@ extern "C" int r3d_rad_gemm_nt_bf16_m64_wmma(const RadArgs* a, RadStream s)
         return R3D_NO(RAD_E_SHAPE);
     const int a_ld = (int)at->stride[0];
     const int y_ld = (int)yt->stride[0];
-    return r3d_gemm_nt_bf16_m64_wmma((long)(uintptr_t)r3d_p(at), (long)(uintptr_t)r3d_p(wt),
-                                     (long)(uintptr_t)r3d_wp(yt), (int)M, (int)N, (int)K, a_ld,
-                                     y_ld, 1, 8, 0, 0, (long)(uintptr_t)s, 0);
+    return r3d_gemm_nt_bf16_m64_wmma((long long)(uintptr_t)r3d_p(at), (long long)(uintptr_t)r3d_p(wt),
+                                     (long long)(uintptr_t)r3d_wp(yt), (int)M, (int)N, (int)K, a_ld,
+                                     y_ld, 1, 8, 0, 0, (long long)(uintptr_t)s, 0);
 }
 
 /* The ragged bf16 GEMM row's entry: the m64 kernel, unchanged, at sk = 1. Nothing else

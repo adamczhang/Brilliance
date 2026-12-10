@@ -96,12 +96,12 @@ class BenchmarksTests(unittest.TestCase):
         with patch.dict(os.environ, {"RED_SCHED_JOB": JOB, "RED_SCHED_BUSES": "6", "RED_SCHED_PORT": "8011"}):
             self.assertEqual(engine_port(config, folder), 8011)
 
-    def test_unconfigured_scheduler_uses_direct_path_and_legacy_setting_still_works(self):
+    def test_unconfigured_scheduler_uses_direct_path_and_ignores_legacy_setting(self):
         os.environ.pop("BRILLIANCE_DASHBOARD_SCHEDULER")
         self.assertIsNone(scheduler_script())
         self.assertGreater(engine_port({"scheduler": None}, self.root), 0)
         os.environ["BRILLIANCE_DASHBOARD_RED_SCHEDULER"] = str(self.scheduler)
-        self.assertEqual(scheduler_script(), self.scheduler.resolve())
+        self.assertIsNone(scheduler_script())
 
     def test_waiting_model_guard_and_completed_results(self):
         response = self.app.queue_benchmark(self.body)

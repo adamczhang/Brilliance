@@ -199,7 +199,7 @@ class AttachmentTests(unittest.TestCase):
             session.run_prompt((1, None))
             saved = chat.saved(session.id)
             self.assertEqual(saved["messages"][0]["images"], [{"name": "sample.png", "mimeType": "image/png"}])
-            self.assertEqual(saved["acp_session"], "acp-fixture")
+            self.assertEqual(saved["locator"], {"store_id": session.id, "session_id": "acp-fixture"})
             self.assertNotIn(encoded, json.dumps(saved))
 
     def test_input_limits_and_model_capability(self):
@@ -264,8 +264,14 @@ class AttachmentTests(unittest.TestCase):
             resumed.forward_attachments(messages)
             self.assertEqual(list(media_urls(messages[0], "video")), [data_url("video/mp4", video)])
             self.assertEqual(messages[1]["content"], "Another question.")
+            owned = session.media_folder / record["messages"][0]["attachments"][0]["ref"]
+            owned.write_bytes(video[:-1] + b"z")
+            with self.assertRaisesRegex(GooseError, "saved media attachment is invalid"):
+                resumed.forward_attachments([{"role": "user", "content": wire_text}])
             chat.current = None
+            chat.delete_native = Mock()
             chat.delete(session.id)
+            chat.collect()
             self.assertFalse(session.media_folder.exists())
 
     def test_status_trusts_only_explicit_capabilities_of_served_chat_models(self):
@@ -391,18 +397,18 @@ class HistoryTests(unittest.TestCase):
                 history.save(item, "tiny", "example", "goose-capsule", messages)
             # Age this chat independently from the capacity window.
             path = history.path(ids[0])
-            store_json(path, {**load_json(path, {}), "updated": 0})
+            store_json(path, {**history.record(path), "updated": 0})
             self.assertEqual(history.save(ids[2], "tiny", None, "capsule", messages), ids[:1])
             path = history.path(ids[1])
-            record = load_json(path, {})
+            record = history.record(path)
             store_json(path, {**record, "updated": record["updated"] - 1000})
             self.assertEqual(history.save(ids[3], "tiny", None, "capsule", messages), ids[1:2])
             reopened = History(folder)
             record, _ = reopened.read(ids[3])
-            self.assertEqual((record["title"], record["messages"], record["acp_session"]),
-                             ("Saved title", messages, "capsule"))
+            self.assertEqual((record["title"], record["messages"], record["locator"]),
+                             ("Saved title", messages, {"store_id": ids[3], "session_id": "capsule"}))
             reopened.save(ids[3], "tiny", None, None, messages, events=[{"kind": "permission_decision"}])
-            self.assertIsNone(reopened.read(ids[3])[0]["acp_session"])
+            self.assertIsNone(reopened.read(ids[3])[0]["locator"])
             self.assertEqual(reopened.read(ids[3])[0]["events"], [{"kind": "permission_decision"}])
             reopened.delete(ids[3])
             self.assertIsNone(reopened.read(ids[3])[0])

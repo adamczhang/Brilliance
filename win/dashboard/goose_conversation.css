@@ -1,0 +1,15 @@
+.conversation-action { min-height: 28px; white-space: nowrap; }
+#conversation-review { width: min(620px, calc(100% - 28px)); }
+#conversation-review .conversation-preview {
+  padding-inline-start: 20px;
+  max-height: 24vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+#conversation-review .conversation-preview li { padding-block: 3px; }
+#conversation-review .conversation-preview p { margin: 3px 0; white-space: pre-wrap; }
+#conversation-review-folder { overflow-wrap: anywhere; }
+#conversation-replacement-text { display: block; width: 100%; min-height: 6em; margin-block: 6px; }
+#conversation-draft:not([hidden]), #conversation-result { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+#conversation-draft { margin-block: 6px; }
+#conversation-result:not(:empty) { margin-block: 8px; }

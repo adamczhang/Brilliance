@@ -1,0 +1,45 @@
+.composer-field { position: relative; }
+.composer-menu {
+  max-height: min(265px, 38vh);
+  overflow: auto;
+  color: var(--ink);
+  padding: 5px;
+  border: 1px solid var(--strong-line);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 5px 22px var(--backdrop);
+}
+.composer-menu[popover] { position: fixed; inset: auto; margin: 0; }
+.composer-option {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 1px 10px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.composer-option[aria-selected="true"], .composer-option:hover { background: var(--red-soft); }
+.composer-option small { color: var(--muted); }
+.composer-option-hint { grid-column: 1 / -1; }
+.composer-menu-status, .composer-notice { margin: 3px 0; }
+.composer-queue {
+  max-height: min(250px, 29vh);
+  overflow: auto;
+  margin-bottom: 7px;
+  padding: 7px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+.composer-queue ol { display: grid; gap: 5px; margin: 0; padding-left: 26px; }
+.composer-queue p { margin: 4px 0; overflow-wrap: anywhere; }
+.composer-draft-text { white-space: pre-wrap; }
+.composer-draft textarea { width: 100%; resize: vertical; }
+.composer-draft-actions, .composer-footer .composer-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.composer-draft-actions button { padding: 3px 7px; }
+.composer-references .filename { overflow-wrap: anywhere; }
+@media (max-width: 540px) {
+  .composer-footer .composer-actions { margin-left: 0; }
+  .composer-option { padding: 6px; }
+}

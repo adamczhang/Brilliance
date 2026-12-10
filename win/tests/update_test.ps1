@@ -50,7 +50,7 @@ New-Item -ItemType Directory $env:LOCALAPPDATA | Out-Null
 $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
 
 # A package folder of version $ver: what -Update checks for, and the scripts under test.
-function New-Package([string]$dir, [string]$ver) {
+function New-Package([string]$dir, [string]$ver, [switch]$MissingScheduler) {
   WriteText (Join-Path $dir 'bin\radiance.exe') "stub radiance $ver"
   WriteText (Join-Path $dir 'bin\amdhip64_7.dll') "stub runtime $ver"
   WriteText (Join-Path $dir 'profiles\alpha.yaml') "# alpha $ver`nserver:`n  port: 8000`n"
@@ -58,6 +58,13 @@ function New-Package([string]$dir, [string]$ver) {
   WriteText (Join-Path $dir 'share\radiance\kernels\k.txt') "kernels $ver"
   WriteText (Join-Path $dir 'tools\stop-server.ps1') "# stop-server $ver"
   WriteText (Join-Path $dir 'PREVIEW.md') "# Preview $ver"
+  if ([version]($ver -split '-')[0] -ge [version]'0.4.3' -and -not $MissingScheduler) {
+    foreach ($file in 'dashboard/goose_runtime_contract.py', 'dashboard/goose_scheduler_runtime.py', 'dashboard/goose_scheduler_relay.py',
+                       'tools/goose/goose.exe', 'tools/goose/LICENSE.txt', 'tools/goose/msvcp140.dll',
+                       'tools/goose/vcruntime140.dll', 'tools/goose/vcruntime140_1.dll') {
+      WriteText (Join-Path $dir $file) "stub $file $ver"
+    }
+  }
   Copy-Item (Join-Path $win 'serve.ps1') (Join-Path $dir 'serve.ps1')
   [void][IO.Directory]::CreateDirectory((Join-Path $dir 'libexec\brilliance'))
   Copy-Item (Join-Path $win 'libexec\update.ps1') (Join-Path $dir 'libexec\brilliance\update.ps1')
@@ -72,10 +79,11 @@ function New-Package([string]$dir, [string]$ver) {
 # -BadSha: the .sha256 names another hash; -NoSha: none published; -ClaimVer: the package inside says
 # another version.
 $script:releases = @()
-function Add-Release([string]$ver, [switch]$Pre, [switch]$BadSha, [switch]$NoSha, [string]$ClaimVer = '', [string]$Tag = '') {
+function Add-Release([string]$ver, [switch]$Pre, [switch]$BadSha, [switch]$NoSha, [string]$ClaimVer = '',
+                     [string]$Tag = '', [switch]$MissingScheduler) {
   $name = "Brilliance-$ver-abcdef1-win64.zip"
   $stage = Join-Path $tmp "stage-$ver-$([Guid]::NewGuid().ToString('N').Substring(0, 6))"
-  New-Package $stage $(if ($ClaimVer) { $ClaimVer } else { $ver })
+  New-Package $stage $(if ($ClaimVer) { $ClaimVer } else { $ver }) -MissingScheduler:$MissingScheduler
   $sub = Join-Path $rel ([Guid]::NewGuid().ToString('N').Substring(0, 6))
   New-Item -ItemType Directory $sub | Out-Null
   $zip = Join-Path $sub $name
@@ -150,6 +158,10 @@ try {
   Add-Release '0.4.3' -ClaimVer '0.4.9'
   $r = Run "$Root\serve.ps1" @('-Update')
   Check ($r.Rc -eq 1 -and (Has $r.Out "MANIFEST.json says version '0.4.9'")) "a package that is not the release's version is refused:`n$($r.Out)"
+
+  Add-Release '0.4.3' -MissingScheduler
+  $r = Run "$Root\serve.ps1" @('-Update')
+  Check ($r.Rc -eq 1 -and (Has $r.Out 'no tools/goose/goose.exe')) "a new release without its scheduler is refused:`n$($r.Out)"
   Check ((Snapshot $Root) -eq $before -and -not (Test-Path "$Root\versions")) 'after the refusals the folder is as it was'
 
   Add-Release '0.4.3'

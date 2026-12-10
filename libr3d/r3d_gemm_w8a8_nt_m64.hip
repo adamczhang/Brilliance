@@ -186,9 +186,9 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(8) void gemm_w8a8_wmma_m64
  * picks the weight load's lowering. Returns 0, -1 a null pointer, -2 a shape it does not
  * serve, -3 a pitch it cannot read, -4 the HIP launch failed, -5 an alignment it cannot
  * read. */
-extern "C" int r3d_gemm_nt_q_w8a8_m64_wmma(long a, long a_scale, long b, long b_scale, long y,
+extern "C" int r3d_gemm_nt_q_w8a8_m64_wmma(long long a, long long a_scale, long long b, long long b_scale, long long y,
                                            int M, int N, int K, int a_ld, int y_ld,
-                                           long long b_rb, long long sb_rb, int nt, long stream)
+                                           long long b_rb, long long sb_rb, int nt, long long stream)
 {
     if (!a || !a_scale || !b || !b_scale || !y) return -1;
     if (M < 17 || N < 1 || K < 1) return -2;
@@ -274,7 +274,7 @@ extern "C" int r3d_rad_gemm_nt_q_w8a8_m64(const RadArgs* a, RadStream s)
                                                r3d_addr(BS), r3d_addr(Y), (int)M, (int)N,
                                                (int)K, (int)ap, (int)yp,
                                                (long long)r3d_row_pitch(B),
-                                               (long long)r3d_row_pitch(BS), c.nt, (long)s);
+                                               (long long)r3d_row_pitch(BS), c.nt, (long long)s);
     if (rc == -1) return R3D_NO(RAD_E_INVAL);
     if (rc == -2) return R3D_NO(RAD_E_SHAPE);
     if (rc == -3) return R3D_NO(RAD_E_STRIDE);

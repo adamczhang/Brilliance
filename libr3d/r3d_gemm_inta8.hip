@@ -47,9 +47,9 @@
 #include "r3d_args.h"
 
 /* The wave-matrix arm's launcher, in r3d_gemm_inta8_wmma.hip: the row's `impl` point 1. */
-extern "C" int r3d_gemm_nt_q_w8a8_m16_wmma(long a, long a_scale, long b, long b_scale, long y,
+extern "C" int r3d_gemm_nt_q_w8a8_m16_wmma(long long a, long long a_scale, long long b, long long b_scale, long long y,
                                            int M, int N, int K, int a_ld, int y_ld,
-                                           long long b_rb, long long sb_rb, int nt, long stream);
+                                           long long b_rb, long long sb_rb, int nt, long long stream);
 
 namespace {
 
@@ -243,9 +243,9 @@ int mt_for(int M)
                     (int)sb_rb, (uint16_t*)y, M, N, K, chunk, a_ld, y_ld);                                          \
     } while (0)
 
-extern "C" int r3d_gemm_nt_q_w4a8_m16(long a, long a_scale, long b, long b_scale, long y,
+extern "C" int r3d_gemm_nt_q_w4a8_m16(long long a, long long a_scale, long long b, long long b_scale, long long y,
                                       int M, int N, int K, int a_ld, int y_ld, long long b_rb,
-                                      long long sb_rb, long stream)
+                                      long long sb_rb, long long stream)
 {
     if (!a || !a_scale || !b || !b_scale || !y) return -1;
     if (M < 1 || N < 1 || K < 1) return -2;
@@ -275,9 +275,9 @@ extern "C" int r3d_gemm_nt_q_w4a8_m16(long a, long a_scale, long b, long b_scale
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
-extern "C" int r3d_gemm_nt_q_w8a8_m16(long a, long a_scale, long b, long b_scale, long y,
+extern "C" int r3d_gemm_nt_q_w8a8_m16(long long a, long long a_scale, long long b, long long b_scale, long long y,
                                       int M, int N, int K, int a_ld, int y_ld, long long b_rb,
-                                      long long sb_rb, long stream)
+                                      long long sb_rb, long long stream)
 {
     if (!a || !a_scale || !b || !b_scale || !y) return -1;
     if (M < 1 || N < 1 || K < 1) return -2;
@@ -363,7 +363,7 @@ extern "C" int r3d_rad_gemm_nt_q_w4a8_m16(const RadArgs* a, RadStream s)
     const long long bbr = r3d_row_pitch(B) / 2;   /* I4 pitch is in elements, two per byte */
     const int rc = r3d_gemm_nt_q_w4a8_m16(r3d_addr(A), r3d_addr(AS), r3d_addr(B), r3d_addr(BS),
                                           r3d_addr(Y), (int)M, (int)N, (int)K, (int)ap, (int)yp,
-                                          bbr, (long long)r3d_row_pitch(BS), (long)s);
+                                          bbr, (long long)r3d_row_pitch(BS), (long long)s);
     if (rc == -1) return R3D_NO(RAD_E_INVAL);
     if (rc == -2) return R3D_NO(RAD_E_SHAPE);
     if (rc == -3) return R3D_NO(RAD_E_STRIDE);
@@ -425,7 +425,7 @@ extern "C" int r3d_rad_gemm_nt_q_w8a8_m16(const RadArgs* a, RadStream s)
                                                    r3d_addr(BS), r3d_addr(Y), (int)M, (int)N,
                                                    (int)K, (int)ap, (int)yp,
                                                    (long long)r3d_row_pitch(B),
-                                                   (long long)r3d_row_pitch(BS), c.nt, (long)s);
+                                                   (long long)r3d_row_pitch(BS), c.nt, (long long)s);
         if (rc == -1) return R3D_NO(RAD_E_INVAL);
         if (rc == -2) return R3D_NO(RAD_E_SHAPE);
         if (rc == -3) return R3D_NO(RAD_E_STRIDE);
@@ -437,7 +437,7 @@ extern "C" int r3d_rad_gemm_nt_q_w8a8_m16(const RadArgs* a, RadStream s)
     const int rc = r3d_gemm_nt_q_w8a8_m16(r3d_addr(A), r3d_addr(AS), r3d_addr(B), r3d_addr(BS),
                                           r3d_addr(Y), (int)M, (int)N, (int)K, (int)ap, (int)yp,
                                           (long long)r3d_row_pitch(B), (long long)r3d_row_pitch(BS),
-                                          (long)s);
+                                          (long long)s);
     if (rc == -1) return R3D_NO(RAD_E_INVAL);
     if (rc == -2) return R3D_NO(RAD_E_SHAPE);
     if (rc == -3) return R3D_NO(RAD_E_STRIDE);

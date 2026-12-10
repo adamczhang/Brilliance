@@ -28,7 +28,7 @@
 #include "rad_plugin.h"
 #include "emu_backend.h"
 #include "ref_host.h"
-#include "lora_cases.h"
+#include "../lora_cases.h"
 #include "../plugin_loader.h"
 
 #include <algorithm>

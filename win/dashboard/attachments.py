@@ -6,7 +6,7 @@ import re
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
-from user_data import atomic_bytes
+from user_data import atomic_bytes, checked_path
 
 
 MAX_ATTACHMENTS = 4
@@ -133,12 +133,28 @@ def acp_attachment(file):
 
 
 def save_media(folder, file, ref):
+    folder = checked_path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    atomic_bytes(folder / ref, file["data"])
+    atomic_bytes(checked_path(folder, ref), file["data"])
     return {"type": "text", "text": f"[[brilliance-media:{ref}]]"}
 
 
-def restore_media(messages, folder, refs, allowed):
+def historical_media(messages):
+    """Identify media carried by native context using the saved labels and replay blocks."""
+    kinds = set()
+    for message in messages:
+        if message.get("context_retired"):
+            continue
+        if message.get("images"):
+            kinds.add("image")
+        for key, field in (("attachments", "kind"), ("blocks", "type")):
+            for item in message.get(key, ()):
+                if isinstance(item, dict) and item.get(field) in ("image", "audio", "video"):
+                    kinds.add(item[field])
+    return kinds
+
+
+def restore_media(messages, folder, refs, allowed, *, legacy=None):
     """Expand references in user messages only, including history and tool follow-ups."""
     remaining = MAX_RELAY_MEDIA_DATA
     latest = ()
@@ -161,11 +177,16 @@ def restore_media(messages, folder, refs, allowed):
                 if kind not in allowed:
                     raise GooseError(f"The loaded Radiance model does not accept {kind} from this chat.")
                 try:
-                    with (folder / ref).open("rb") as stream:
+                    path = checked_path(folder, ref)
+                    if not path.is_file() and legacy:
+                        path = checked_path(legacy, ref)
+                    with path.open("rb") as stream:
                         data = stream.read(MAX_ATTACHMENT_BYTES + 1)
-                except OSError as error:
+                except (OSError, ValueError) as error:
                     raise GooseError("A saved media attachment is unavailable. Start a new chat to continue.") from error
-                if not data or len(data) > MAX_ATTACHMENT_BYTES:
+                size, digest = attachment.get("size"), attachment.get("sha256")
+                if (not data or len(data) > MAX_ATTACHMENT_BYTES or (size is not None and size != len(data))
+                        or (digest is not None and digest != hashlib.sha256(data).hexdigest())):
                     raise GooseError("A saved media attachment is invalid. Start a new chat to continue.")
                 remaining -= 4 * ((len(data) + 2) // 3)
                 if remaining < 0:

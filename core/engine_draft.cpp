@@ -105,10 +105,18 @@ int Engine::step_state_init() {
         }
         const RadBufDecl& sd = prog.buffers[couple_state_buf_].decl;
         if (sd.rank != 3 || sd.shape[2] != (int64_t)RAD_MTP_COUPLE_STATE_WORDS ||
-            sd.shape[0] < (int64_t)drafter_.depth) {
-            RAD_ERR("--draft-coupling: 'mtp_couple_state' is not the [rounds, rows, %d]-word "
-                    "plane the coupling reads", (int)RAD_MTP_COUPLE_STATE_WORDS);
+            sd.shape[0] < (int64_t)drafter_.depth || sd.shape[1] < n_slot) {
+            RAD_ERR("--draft-coupling: 'mtp_couple_state' is not the [rounds, rows>=%lld, %d]-word "
+                    "plane the coupling reads", (long long)n_slot, (int)RAD_MTP_COUPLE_STATE_WORDS);
             return RAD_E_STATE;
+        }
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            const RadBufDecl& dd = ranks_[r]->program.buffers[couple_draws_rank_[r]].decl;
+            if (dd.rank < 1 || dd.shape[0] < n_slot) {
+                RAD_ERR("--draft-coupling: rank %zu 'mtp_couple_draws' has %lld rows, need >= %lld",
+                        r, (long long)(dd.rank >= 1 ? dd.shape[0] : 0), (long long)n_slot);
+                return RAD_E_STATE;
+            }
         }
         couple_rows_ = sd.shape[1];
         couple_planes_ = sd.shape[0];
@@ -120,6 +128,13 @@ int Engine::step_state_init() {
             (int64_t)drafter_.depth * couple_rows_ * (int64_t)sizeof(RadMtpCoupleState),
             RAD_MEM_HOST_PINNED));
         if (!couple_draw_stage_ || !couple_readback_) return RAD_E_NOMEM;
+        couple_copy_ev_.assign(ranks_.size(), nullptr);
+        couple_copy_armed_.assign(ranks_.size(), 0);
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            RAD_TRY(rad_dev_set(ranks_[r]->device));
+            RAD_TRY(rad_event_create_as(&couple_copy_ev_[r], RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+        }
+        RAD_TRY(rad_dev_set(ranks_[0]->device));
         if (drafter_.kind == RAD_DRAFT_BLOCK)
             RAD_INFO("block drafter '%s' coupled LIVE: %d position(s), x~Q at each (DFlash2 along "
                      "its candidate walk, DFly2 along its chain), maximal coupling at the verify; "
@@ -315,6 +330,9 @@ void Engine::step_state_fini() {
     if (couple_readback_) rad_dev_free(couple_readback_, RAD_MEM_HOST_PINNED);
     couple_draw_stage_ = nullptr;
     couple_readback_ = nullptr;
+    for (RadEvent& e : couple_copy_ev_) { if (e) rad_event_destroy(e); e = nullptr; }
+    couple_copy_ev_.clear();
+    couple_copy_armed_.clear();
     if (depth_rb_) rad_dev_free(depth_rb_, RAD_MEM_HOST_PINNED);
     depth_rb_ = nullptr;
     for (RadEvent& e : depth_ev_) { if (e) rad_event_destroy(e); e = nullptr; }
@@ -843,7 +861,8 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
                 RAD_ERR("'%s' calibration: missing history batch for step %d", drafter_.name, step);
                 return RAD_E_STATE;
             }
-            if (rd == 0) continue;
+            /* Without rd == 0 (history + round 1), running rd >= 2 would read stale proposals and
+             * advance draft_filled past unwritten drafter KV positions. */
             break;
         }
         /* Pass 0 is the history pass, writing the head's own K and V (nothing else does). It is
@@ -1138,6 +1157,16 @@ void Engine::couple_verify_evidence(int step) {
  * rule is sched/mtp_couple_plan.h. */
 template <class Row>
 int Engine::stage_couple_draws(const Row* rows, int n) {
+    /* Wait for any previous step's per-rank H2D copy out of couple_draw_stage_ before overwriting
+     * the single pinned staging buffer (TP>=2 pipelined steps do not sync non-rank-0 streams). */
+    for (size_t r = 0; r < couple_copy_ev_.size(); ++r) {
+        if (!couple_copy_armed_[r] || !couple_copy_ev_[r]) continue;
+        const int sr = rad_event_sync(couple_copy_ev_[r]);
+        if (sr < 0)
+            fatal("MTP coupled: prior draw upload on rank %zu did not drain (%s); refusing to "
+                  "overwrite staging buffer", r, rad_strerror(sr));
+        couple_copy_armed_[r] = 0;
+    }
     std::string why;
     const int stg = mtp_couple_plan_stage(sched_.plan(),
                                           (int)(cfg_.max_seqs > 0 ? cfg_.max_seqs : 1),
@@ -1147,10 +1176,15 @@ int Engine::stage_couple_draws(const Row* rows, int n) {
         return stg;
     }
     for (auto& rk : ranks_) {
-        void* dst = rk->ctx.buf_ptr(couple_draws_rank_[(size_t)rk->index]);
+        const size_t ri = (size_t)rk->index;
+        void* dst = rk->ctx.buf_ptr(couple_draws_rank_[ri]);
         if (!dst) return RAD_E_STATE;
         RAD_TRY(rad_memcpy_async(dst, couple_draw_stage_,
                                  n * (int64_t)sizeof(RadMtpCoupleDraw), rk->ctx.stream()));
+        if (ri < couple_copy_ev_.size() && couple_copy_ev_[ri]) {
+            RAD_TRY(rad_event_record(couple_copy_ev_[ri], rk->ctx.stream()));
+            couple_copy_armed_[ri] = 1;
+        }
     }
     return RAD_OK;
 }
@@ -1264,9 +1298,6 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     const int n = sched_.block_begin(block, head, (int)drafter_.window, drafter_.mask_token,
                                      block_row_.data(), (int)block_row_.size(), /*on_card=*/true);
 
-    /* --draft-coupling: the draws before the query pass reads them (stage_couple_draws). */
-    if (mtp_couple_ && n > 0) RAD_TRY(stage_couple_draws(block_row_.data(), n));
-
     /* The context pass runs even when nothing drafts: a mid-prompt sequence has hidden states the
      * drafter will need, and skipping would leave a permanent hole in its cache. A tree verify's
      * context rows store only the accepted path, at its committed positions (ADV_CTXTREE). */
@@ -1305,6 +1336,8 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     if (n <= 0) return RAD_OK;
     const RadBatch* qb = sched_.block_query(step);
     if (!qb) return RAD_OK;
+    /* --draft-coupling: stage draws only once a query batch will actually run. */
+    if (mtp_couple_) RAD_TRY(stage_couple_draws(block_row_.data(), n));
     if (seam_) RAD_TRY(seam_upload());
     RAD_TRY(advance_all(ADV_BLOCK, 0, false));
     RAD_TRY(block_pass(qb, "query", step));

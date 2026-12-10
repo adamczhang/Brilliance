@@ -34,11 +34,11 @@ function showWorkspace(event) {
 window.addEventListener("hashchange", showWorkspace);
 showWorkspace();
 
-export async function api(path, body) {
+export async function api(path, body, timeout = path.startsWith("/api/benchmarks") ? 30_000 : 12_000) {
   const headers = { "X-Brilliance-Dashboard": "1" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const response = await fetch(path, {
-    headers, signal: AbortSignal.timeout(path.startsWith("/api/benchmarks") ? 30_000 : 12_000),
+    headers, signal: AbortSignal.timeout(timeout),
     method: body === undefined ? "GET" : "POST",
     body: body === undefined ? undefined : JSON.stringify(body),
   });
@@ -49,8 +49,8 @@ export async function api(path, body) {
   return response;
 }
 
-export async function json(path, body) {
-  const response = await api(path, body);
+export async function json(path, body, timeout) {
+  const response = await api(path, body, timeout);
   return response.status === 204 ? null : response.json();
 }
 
@@ -924,3 +924,9 @@ $("stop").addEventListener("click", async () => {
 void loadCatalog();
 void refresh();
 setInterval(() => { if (!document.hidden) void refresh(); }, 2000);
+
+
+// Feature scripts own the contents of named Dashboard mounts.
+export function dashboardMount(name) {
+  return document.querySelector('[data-sandbox-mount="' + CSS.escape(name) + '"]');
+}

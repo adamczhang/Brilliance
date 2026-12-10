@@ -21,6 +21,8 @@ constexpr UINT_PTR Poll = 1;
 constexpr WORD SystemApplicationIcon = 32512;
 constexpr WORD SystemArrowCursor = 32512;
 constexpr WORD BrillianceIcon = 101;
+constexpr int InitialWidthDip = 1120;
+constexpr int InitialHeightDip = 760;
 
 std::wstring instance_name(const fs::path& root) {
     auto path = root.native();
@@ -62,6 +64,10 @@ std::wstring test_mode() {
     wchar_t mode[32]{};
     const DWORD size = GetEnvironmentVariableW(L"BRILLIANCE_D4_TEST", mode, ARRAYSIZE(mode));
     return size && size < ARRAYSIZE(mode) ? mode : L"";
+}
+
+bool test_window_option(const std::wstring& mode, const wchar_t* name) {
+    return mode == L"uat" && GetEnvironmentVariableW(name, nullptr, 0) > 1;
 }
 #else
 std::wstring test_mode() { return {}; }
@@ -118,10 +124,10 @@ public:
             if (mode_ == L"runtime") return 0;
         }
         HWND window = CreateWindowExW(0, type.lpszClassName, L"Brilliance Desktop",
-                          WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1120, 760,
+                          WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, InitialWidthDip, InitialHeightDip,
                           nullptr, nullptr, instance, this);
         if (!window) win_error(L"Could not create the desktop window");
-        restore_bounds();
+        place_initial_window();
 
         try {
             if (!SetTimer(window, Poll, 100, nullptr)) win_error(L"Could not monitor the dashboard companion");
@@ -203,6 +209,7 @@ private:
             if (loaded_ && !closing_) view_->focus();
             return 0;
         case WM_DPICHANGED: {
+            if (placing_initial_window_) return 0;
             const auto bounds = reinterpret_cast<const RECT*>(lparam);
             SetWindowPos(window_, nullptr, bounds->left, bounds->top, bounds->right - bounds->left,
                          bounds->bottom - bounds->top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -260,7 +267,7 @@ private:
     }
 
     void activate() {
-        if (!mode_.empty() || (!ready_ && !failed_)) return;
+        if ((!mode_.empty() && mode_ != L"uat") || (!ready_ && !failed_)) return;
         ShowWindow(window_, IsIconic(window_) ? SW_RESTORE : SW_SHOW);
         if (!SetForegroundWindow(window_)) FlashWindow(window_, TRUE);
         if (view_ && loaded_ && !closing_) {
@@ -321,22 +328,44 @@ private:
                       MF_BYCOMMAND | (background_ ? MF_CHECKED : MF_UNCHECKED));
     }
 
-    void restore_bounds() {
-        RECT saved{};
+    bool read_saved_bounds(RECT& saved) const {
         std::ifstream data(package_.state() / L"window-bounds.txt");
-        if (!(data >> saved.left >> saved.top >> saved.right >> saved.bottom)) return;
+        if (!(data >> saved.left >> saved.top >> saved.right >> saved.bottom)) return false;
         const auto width = static_cast<long long>(saved.right) - saved.left;
         const auto height = static_cast<long long>(saved.bottom) - saved.top;
-        if (width < 390 || height < 520 || width > 32000 || height > 32000) return;
-        const auto monitor = MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST);
+        return width >= 390 && height >= 520 && width <= 32000 && height <= 32000;
+    }
+
+    void place_initial_window() {
+        RECT bounds{};
+        const bool restored = read_saved_bounds(bounds);
+        if (!restored && !GetWindowRect(window_, &bounds)) return;
+        const auto monitor = restored ? MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST) :
+                                        MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
         MONITORINFO info{};
         info.cbSize = sizeof(info);
         if (!GetMonitorInfoW(monitor, &info)) return;
-        const auto work = info.rcWork;
-        const auto w = std::min(static_cast<LONG>(width), work.right - work.left);
-        const auto h = std::min(static_cast<LONG>(height), work.bottom - work.top);
-        SetWindowPos(window_, nullptr, std::clamp(saved.left, work.left, work.right - w),
-                     std::clamp(saved.top, work.top, work.bottom - h), w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        auto work = info.rcWork;
+#ifdef D4_TEST_HOOKS
+        if (test_window_option(mode_, L"BRILLIANCE_D4_TEST_SMALL_WORK_AREA")) {
+            work.right = std::min(work.right, work.left + 1500);
+            work.bottom = std::min(work.bottom, work.top + 1000);
+        }
+#endif
+        const auto window_dpi = GetDpiForWindow(window_);
+        const auto dpi = window_dpi ? window_dpi : USER_DEFAULT_SCREEN_DPI;
+        const LONG width = restored ? bounds.right - bounds.left :
+                                      MulDiv(InitialWidthDip, dpi, USER_DEFAULT_SCREEN_DPI);
+        const LONG height = restored ? bounds.bottom - bounds.top :
+                                       MulDiv(InitialHeightDip, dpi, USER_DEFAULT_SCREEN_DPI);
+        const auto w = std::min(width, work.right - work.left);
+        const auto h = std::min(height, work.bottom - work.top);
+        // Saved bounds are physical pixels for the destination monitor. Moving
+        // there can synchronously send WM_DPICHANGED with a different size.
+        placing_initial_window_ = true;
+        SetWindowPos(window_, nullptr, std::clamp(bounds.left, work.left, work.right - w),
+                     std::clamp(bounds.top, work.top, work.bottom - h), w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        placing_initial_window_ = false;
     }
 
     void save_bounds() {
@@ -427,7 +456,7 @@ private:
         port_ = port;
         trace(package_, mode_, L"READY " + std::to_wstring(port));
         if (closing_) return;
-        if (mode_.empty()) ShowWindow(window_, SW_SHOWNORMAL);
+        if (mode_.empty() || mode_ == L"uat") ShowWindow(window_, SW_SHOWNORMAL);
         view_->open(window_, L"http://127.0.0.1:" + std::to_wstring(port), package_.state() / L"webview2",
             [this](std::wstring error) {
                 if (closing_) return;
@@ -454,7 +483,50 @@ private:
         notify(L"Brilliance could not finish shutting down. Review the dashboard log and close again to retry.");
     }
 
+#if defined(D4_TEST_HOOKS) && !defined(D4_NO_WEBVIEW2)
+    void poll_test_devtools() {
+        const auto state = package_.state();
+        const auto request = state / L"uat-devtools-request";
+        std::ifstream file(request, std::ios::binary);
+        if (!file) return;
+        std::string method;
+        std::string params;
+        std::getline(file, method);
+        std::getline(file, params);
+        file.close();
+        std::error_code error;
+        if (!fs::remove(request, error)) return;
+        const auto write_result = [state](HRESULT code, const wchar_t* json) {
+            const auto temporary = state / L"uat-devtools-temp";
+            const auto result = state / L"uat-devtools-result";
+            std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+            if (SUCCEEDED(code) && json) {
+                const auto size = WideCharToMultiByte(CP_UTF8, 0, json, -1, nullptr, 0, nullptr, nullptr);
+                if (size > 0) {
+                    std::string text(size, '\0');
+                    WideCharToMultiByte(CP_UTF8, 0, json, -1, text.data(), size, nullptr, nullptr);
+                    output.write(text.data(), size - 1);
+                }
+            } else {
+                output << "{\"uatError\":" << code << '}';
+            }
+            output.close();
+            MoveFileExW(temporary.c_str(), result.c_str(), MOVEFILE_REPLACE_EXISTING);
+        };
+        if (method.empty() || method.size() > 80 || params.size() > (1u << 20)) {
+            write_result(E_INVALIDARG, nullptr);
+            return;
+        }
+        // Test clients write ASCII JSON (escaped Unicode) in one complete file.
+        view_->test_devtools(std::wstring(method.begin(), method.end()),
+                             std::wstring(params.begin(), params.end()), write_result);
+    }
+#endif
+
     void poll() {
+#if defined(D4_TEST_HOOKS) && !defined(D4_NO_WEBVIEW2)
+        if (mode_ == L"uat" && loaded_ && !closing_) poll_test_devtools();
+#endif
         if (mode_ == L"instance" && GetTickCount64() - started_ > 30000) {
             DestroyWindow(window_);
             return;
@@ -514,6 +586,7 @@ private:
     bool failed_ = false;
     bool quit_failed_ = false;
     bool reopen_ = false;
+    bool placing_initial_window_ = false;
 };
 }
 }
@@ -523,6 +596,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     Package package;
     const auto mode = test_mode();
     try {
+#ifdef D4_TEST_HOOKS
+        if (test_window_option(mode, L"BRILLIANCE_D4_TEST_DPI96") &&
+            !SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE)) {
+            win_error(L"Could not simulate 96 DPI for the desktop test.");
+        }
+#endif
         const auto args = arguments();
         if ((args.size() != 2 && (args.size() != 4 || args[2] != L"--reopen-port"))
                 || args[0] != L"--install-root") {

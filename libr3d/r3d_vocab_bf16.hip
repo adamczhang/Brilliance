@@ -127,7 +127,7 @@
 #include "r3d_common.h"
 #include "r3d_codecs.h"
 #include "r3d_fp8_dequant.h"   /* the E4M3 -> f16 LDS table */
-#include "r3d_tiling.h"          /* LDS tile addressing: srow, srow_pair */
+#include "rad_tiling.h"          /* LDS tile addressing: srow, srow_pair */
 #include "r3d_args.h"
 #include "r3d_launch.h"
 
@@ -501,8 +501,8 @@ logits_skinny_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict_
  * launch failed, -5 an address it cannot read at 16 bytes.
  */
 template <bool YF32>
-int gemm_launch(long xv, long wv, long yv, int M, int N, int K, int x_ld, int y_ld, int sk, int kb,
-                int nt, long stream, const HeadQ* hq = nullptr, int alu = 1)
+int gemm_launch(long long xv, long long wv, long long yv, int M, int N, int K, int x_ld, int y_ld, int sk, int kb,
+                int nt, long long stream, const HeadQ* hq = nullptr, int alu = 1)
 {
     if (!xv || !wv || !yv) return -1;
     if (M < 1 || N < 1 || K < 1) return -2;
@@ -681,9 +681,9 @@ int rad_gemm_run(const RadArgs* a, RadStream s, int y_is_f32, const char* nkey, 
     const HeadQ* hp = joined ? &h : nullptr;
     const int e = y_is_f32
         ? gemm_launch<true>(r3d_addr(x), r3d_addr(w), r3d_addr(y), (int)M, (int)N, (int)K,
-                            (int)x_pitch, (int)y_pitch, sk, kb, nt, (long)(uintptr_t)s, hp, alu)
+                            (int)x_pitch, (int)y_pitch, sk, kb, nt, (long long)(uintptr_t)s, hp, alu)
         : gemm_launch<false>(r3d_addr(x), r3d_addr(w), r3d_addr(y), (int)M, (int)N, (int)K,
-                             (int)x_pitch, (int)y_pitch, sk, kb, nt, (long)(uintptr_t)s, hp, alu);
+                             (int)x_pitch, (int)y_pitch, sk, kb, nt, (long long)(uintptr_t)s, hp, alu);
     if (e == 0) return RAD_OK;
     return R3D_NO(e == -1 ? RAD_E_INVAL : e == -2 ? RAD_E_SHAPE
                         : e == -3 ? RAD_E_STRIDE : e == -5 ? RAD_E_ALIGN : RAD_E_DEVICE);
@@ -720,16 +720,16 @@ bool enc_scaled_rows(const RadEncoding* enc, const int* sel, int n)
 
 /* logits[M, n_vocab] = x[M, n_embd] @ lm_head[n_vocab, n_embd]^T, the declared entry (r3d.h's
  * r3d_vocab_bf16.hip section). M <= 16 takes the decode arm, above it the prefill tile. */
-extern "C" int r3d_logits_gemm_bf16(long x, long lm, long y, int M, int n_vocab, int n_embd,
-                                    int x_ld, int y_ld, int sk, int nt, long scratch, long stream)
+extern "C" int r3d_logits_gemm_bf16(long long x, long long lm, long long y, int M, int n_vocab, int n_embd,
+                                    int x_ld, int y_ld, int sk, int nt, long long scratch, long long stream)
 {
     (void)scratch;                       /* no split, so no partials: see the header */
     return gemm_launch<true>(x, lm, y, M, n_vocab, n_embd, x_ld, y_ld, sk, kKC, nt, stream);
 }
 
 /* The same tiling with a bf16 y, for gemm_nt at prefill sizes (M >= 17; M <= 16 is the m16 row). */
-extern "C" int r3d_gemm_nt_bf16_tiled(long a, long b, long y, int M, int N, int K, int a_ld,
-                                      int y_ld, int sk, int kb, int nt, long scratch, long stream)
+extern "C" int r3d_gemm_nt_bf16_tiled(long long a, long long b, long long y, int M, int N, int K, int a_ld,
+                                      int y_ld, int sk, int kb, int nt, long long scratch, long long stream)
 {
     (void)scratch;
     return gemm_launch<false>(a, b, y, M, N, K, a_ld, y_ld, sk, kb, nt, stream);

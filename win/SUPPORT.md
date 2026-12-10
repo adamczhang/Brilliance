@@ -1,6 +1,6 @@
 # What Brilliance 0.4 does on Windows
 
-The support record for Brilliance 0.4.2, the Windows build of Radiance 2.7.0: which models run on how
+The support record for Brilliance 0.4.3, the Windows build of Radiance 2.8.0. The speed figures were measured before the 2.8 merge. This guide records which models run on how
 many cards, the recommended profile for each, which of upstream's features work, the known issues,
 and what changes for a Brilliance 0.2.2 user. `PREVIEW.md` is the quick start.
 
@@ -120,7 +120,7 @@ plans a profile both ways without loading a weight. `MEMORY.md` has the full siz
 ### Recommended quant (one per model family)
 
 The recommended quant balances fidelity and measured throughput.
-The 0.4.2 speed card on Radiance 2.7 measures one request and the best total for
+The 0.4.2 speed card was measured on Radiance 2.7 before the 2.8 merge. It records one request and the best total for
 several at once, with 256 greedy tokens on story prompts. The test machine's R9700s run
 at −20% board power, −50 mV and 2518 MHz VRAM. Four-card tests reserved extra VRAM on the fourth
 card. The Flash-Next row keeps its earlier measurements.
@@ -570,6 +570,12 @@ Not run on 1 card.
 
 **Preview** on 4 cards, m410, recommended: text and tools; `hy4-4card-dfly-u4`'s settings (64K x 8, the DFly2 drafter, every expert on the cards, 17.94 GiB of experts a card). Loads in about 27 s from a warm file cache; repeated greedy requests give the same text; drafting changes greedy text (known issues). One stream (with extra VRAM reserved): decode 131.1 tok/s against 139.4 for u4, prefill 2,823 at 2K and 3,344 at 8K (u4: 2,777 at 8K). Mean KL 0.0073 (keptn's model card). Not soaked. Profile: `hy4-4card-m410`
 
+**Opt-in control vectors** on m300 TP2 and m410 TP4. Set `control-vector-file` to a compatible
+Hy4 GGUF with its JSON sidecar alongside it and set `control-vector: off` to make steering a
+per-request opt-in. Project and Add use `"control_vector": true`; the prefix cache keeps steered and
+unsteered requests separate. Loading a vector selects serial prefill, including on the four-card
+profile. Hy4 rejects live slots, CAST and token gates. See the [configuration example](https://github.com/adamczhang/Brilliance/blob/v0.4.3/docs/GUIDE.md#hy4-flash-control-vectors-on-windows).
+
 **Experimental**, any Hy4-flash file: `kv-cache-dtype: i8` (new in 0.4.2, ported from RadianceHy4Flash) stores the sparse layers' latent cache as a rotated int8 row, 656 bytes a token and layer against 1,152 at bf16 (43% less; the sliding, indexer and n-gram caches stay as they are). It is opt-in: no shipped profile sets it, and every bf16 profile gives byte-identical output to 0.4.1 (m300 on 2 cards, 18 of 18 golden answers, token ids and logprobs). Its cost was measured on m300, 2 cards, against the same file with bf16 KV over 26,459 positions of 12 documents: mean KL 0.054 (median 0.003), top-1 agreement 94.0%, perplexity +0.75%; per-document means 0.007 to 0.137. Answers stay fluent but differ from bf16 KV after a few dozen tokens, and repeated requests are identical. This misses the bar the upstream design set for an opt-in (mean KL at most 0.01, top-1 at least 97%), so it stays experimental.
 
 Not run on 1 card.
@@ -886,7 +892,8 @@ room for experts ([GUIDE-BRILLIANCE, "Messages and what they mean"](https://gith
 | Rerank | Yes: `/rerank` and `/v1/rerank` on Nemotron 3.5 Rerank 8B, one card. Text and picture documents; `top_n`, `return_documents`; scores bit-identical however the documents are batched or ordered; a pair past 32,768 tokens is refused with a 400, not truncated. Other models answer 501 with the reason (checked) |
 | Multi-model fleet, routing, reload | Yes. The Sandbox fleet is **preview**. Switching to LTX on one card produced a VRAM-admission 503. Reload by `POST /admin/reload` or `tools\reload-server.ps1` (Windows' SIGHUP). The server rereads the profile used by `serve.ps1` or the service's copy under `%ProgramData%\Brilliance`, with `-Listen`, `-Port` and `-ApiKey` still applied. [Qualification evidence](#qualification-evidence) |
 | Model switching | Yes. **One card visible: by parking** (HIP virtual memory on, below): the leaving model's memory is unmapped at its addresses and the weights come back from the container; nothing is kept in host memory. **Several cards visible: by unloading and reloading**, no parking. Now PAL's resource cache is off on every start (`GPU_RESOURCE_CACHE_SIZE=0`; an operator's value wins), so a model reloaded in the same process plans against the same VRAM as its first load (before, up to about 4 GiB a card less) and a park takes 0.06-0.33 s. Repeated switching on two cards: checked with Qwen3.8-Flash-Next and Qwen3.8-27B IQ8R, both at tp 2; not qualified. 40 requests alternating, each switch an unload and a reload (Flash-Next about 17 s, Qwen3.8-27B about 6 s), with no drift in free VRAM or pinned memory; requests queued on a load are served by one load; a model that cannot get room beside a pinned one is refused with a 503 and the pinned one serves on (the client's message reads "out of memory"; the log names the reason). In a fleet of several models on more than one card, give each model `gpu-memory-mib` (known issue 2) |
-| Prefix cache, checkpoint snapshots, agent replay | Yes |
+| Prefix cache, checkpoint snapshots, agent replay | Yes. Radiance 2.8 gives idle prefix tails back in root groups. Foreground sweeps check the 32,768-hash threshold after each group, so one large group can exceed it. |
+| Document parts | Opt-in with `documents: true` for UTF-8 text files in chat. The Windows build reports the PDF reader unavailable. |
 | Speculation: DFlash2, MTP | Yes |
 | Upstream 2.2's drafting options: `draft-coupling`, `draft-verify` (token, block, traversal), `draft-depth: adaptive` with `draft-depth-load`, `draft-suffix` | Yes on Qwen3.8-Flash-Next, two cards; not qualified. Each serves; `draft-suffix` can change greedy text at near-ties (known issue 5, rechecked), the others matched the uncoupled base on the probe. Coupling and the traversal verify also work on Qwen3.8-27B's DFlash2. Where a model cannot take an option, the start is refused, naming why |
 | `RADIANCE_DF2_LAWLESS=<n>` (upstream #898, opt-in): with `draft-depth: adaptive` on a block drafter (DFlash2, DFly2), a greedy row verifies n drafts instead of the whole block | Yes, opt-in, not set by any profile. Exact: greedy text is the target's whatever n is. Measured on Qwen4-35B-A3B IQ4R-V4 + DFlash2, one card, greedy, a trial profile with `draft-depth: adaptive`, n = 4 against unset: -9.5% at one stream (349 to 316 tok/s), +12% at four (473 to 531), +8% at eight (607 to 657). It helps several greedy streams and costs one; shipped Qwen4 profiles use `draft-window` instead and ignore it |
@@ -918,6 +925,11 @@ room for experts ([GUIDE-BRILLIANCE, "Messages and what they mean"](https://gith
 | Cards other than gfx1201 (RDNA3, Strix Halo, gfx1200) | No: the toolchain is pinned to gfx1201 |
 
 ## Known issues
+
+Desktop App Preview 2 does not support MCP URL-mode elicitation. Scheduled execution for keyed providers
+was exercised with a stand-in. Live keyed schedules with Windows Credential Manager are unverified.
+Automation verified the tray menu, reopening the same app process and Quit. A physical mouse click on
+the Explorer tray icon is untested. See the [Desktop guide](DASHBOARD.md) for the supported workflows.
 
 This table tracks Windows support limits and the checks that could change them. **Open** means a
 known issue or pending verification. **Preview** means the feature runs within the documented
@@ -972,7 +984,7 @@ means a measured characteristic or numeric tolerance, not an open defect.
 | Qwen3.6 can repeat a required tool call unless parallel calls are disabled. | Tool calling and model templates | [Qwen3.6 profile checks](#models-and-card-counts) | open | Retain required-tool regression coverage for both parallel calls and single-call requests. |
 | Grammar and infill coverage is limited. Qwen3.8 chat refuses GBNF, regex is unavailable, and infill needs model tokens and can expose a separator. | Structured output and completion APIs | [Grammar and infill checks](#upstream-features) | open | Validate supported formats, chat-template refusal and fill-in-the-middle end markers on the claimed models. |
 | EmbeddingGemma refuses inputs over 8,192 tokens. Nemotron rerank refuses pairs over 32,768 tokens. | Embeddings and rerank | [Endpoint limits](#upstream-features) | not supported | Verify boundary acceptance and over-limit refusal for each advertised model and input type. |
-| Drafting options vary by model. Of the shipped models, only Flash-Next, Inkling 2 and Gemma 4 apply runtime control vectors; Flash-Next's and Inkling 2's were checked on Windows, and Gemma 4's steering is unchecked because no Gemma 4 vector ships. | Architecture plugins | [Drafting and control-vector checks](#upstream-features) | preview | Qualify each advertised option on the supported profiles and exercise startup refusals on other models. |
+| Drafting options vary by model. Flash-Next, Inkling 2, Gemma 4 and Hy4-flash apply runtime control vectors. Flash-Next's and Inkling 2's were checked on Windows, and Gemma 4's steering is unchecked because no Gemma 4 vector ships. Hy4 serves static Project and Add. | Architecture plugins | [Drafting and control-vector checks](#upstream-features), [Hy4 profiles](#hy4-flash-exl3-v3-m300-and-m410) | preview | Qualify each advertised option on the supported profiles and exercise startup refusals on other models. |
 | A separate drafter file (`draft-model:`) serves only a container `rad-drafter` wrote for that model, Mistral Medium 3.5's EAGLE head being the one shipped; other drafters are merged into the model's container at conversion. A `draft-model:` file that is not there is refused at load in one line; `serve.ps1` warns first and asks whether to download it or serve without it. | Speculative decoding and configuration | [Settings reference](https://github.com/adamczhang/Brilliance/blob/main/REFERENCE.md#speculative-decoding-drafting) | open | Exercise the load-time refusal of a missing drafter file on a card. |
 | Mistral Medium 3.5's pictures: the `[IMG_BREAK]` token is read from the Q4_K text row rather than the mmproj's bf16 copy, and the tower's attention (head size 104) runs a scalar path that is slow on very large pictures. | Picture pipeline | [Models and card counts](#models-and-card-counts) | open | Read `[IMG_BREAK]` from the mmproj's copy and give head size 104 a device attention kernel. |
 | Mistral Medium 3.5 on four cards decodes about 22 tok/s plain: each token reads every weight, and the cards sit at their 240 W limit at -20% board power. mistral3 sums its 4-bit weights with fused multiply-adds by default, so its log-probabilities differ in the last bits from llama.cpp's and from builds before it (`RADIANCE_MISTRAL3_FMA=0` turns it off); the checked replies are unchanged. A reply cut by `max_tokens` in the middle of a character ends in U+FFFD (llama.cpp holds the partial character back), and tool-call arguments come back compactly re-serialized (equal once parsed). | Mistral 3 model and API | [Models and card counts](#models-and-card-counts) | open | Hold a partial UTF-8 character back at a length stop. |

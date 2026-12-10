@@ -50,15 +50,15 @@ __global__ __launch_bounds__(kColThreads) void quant_cols_amax_kernel(
     const uint16_t* __restrict__ x, int M, int n, int x_ld, float* __restrict__ part) {
     const int c8 = blockIdx.x * kColThreads + threadIdx.x;
     if (c8 * 8 >= n) return;
-    const int r0 = (int)((long)M * blockIdx.y / kColChunks);
-    const int r1 = (int)((long)M * (blockIdx.y + 1) / kColChunks);
-    const uint16_t* p = x + (long)c8 * 8;
+    const int r0 = (int)((long long)M * blockIdx.y / kColChunks);
+    const int r1 = (int)((long long)M * (blockIdx.y + 1) / kColChunks);
+    const uint16_t* p = x + (long long)c8 * 8;
     uint32_t m[4] = { 0, 0, 0, 0 };
     int r = r0;
     for (; r + 8 <= r1; r += 8) {
         uint4 u[8];
 #pragma unroll
-        for (int k = 0; k < 8; ++k) u[k] = *(const uint4*)(p + (long)(r + k) * x_ld);
+        for (int k = 0; k < 8; ++k) u[k] = *(const uint4*)(p + (long long)(r + k) * x_ld);
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             m[0] = max(m[0], col_mag(u[k].x));
@@ -68,13 +68,13 @@ __global__ __launch_bounds__(kColThreads) void quant_cols_amax_kernel(
         }
     }
     for (; r < r1; ++r) {
-        const uint4 u = *(const uint4*)(p + (long)r * x_ld);
+        const uint4 u = *(const uint4*)(p + (long long)r * x_ld);
         m[0] = max(m[0], col_mag(u.x));
         m[1] = max(m[1], col_mag(u.y));
         m[2] = max(m[2], col_mag(u.z));
         m[3] = max(m[3], col_mag(u.w));
     }
-    float* d = part + (long)blockIdx.y * n + c8 * 8;
+    float* d = part + (long long)blockIdx.y * n + c8 * 8;
     *(float4*)d = make_float4(bf16w_lo(m[0]), bf16w_hi(m[0]), bf16w_lo(m[1]), bf16w_hi(m[1]));
     *(float4*)(d + 4) = make_float4(bf16w_lo(m[2]), bf16w_hi(m[2]), bf16w_lo(m[3]), bf16w_hi(m[3]));
 }
@@ -86,8 +86,8 @@ __global__ __launch_bounds__(kColThreads) void quant_cols_code_kernel(
     if (c8 * 8 >= n) return;
     float am[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
     for (int ch = 0; ch < kColChunks; ++ch) {
-        const float4 a = *(const float4*)(part + (long)ch * n + c8 * 8);
-        const float4 b = *(const float4*)(part + (long)ch * n + c8 * 8 + 4);
+        const float4 a = *(const float4*)(part + (long long)ch * n + c8 * 8);
+        const float4 b = *(const float4*)(part + (long long)ch * n + c8 * 8 + 4);
         am[0] = fmaxf(am[0], a.x); am[1] = fmaxf(am[1], a.y);
         am[2] = fmaxf(am[2], a.z); am[3] = fmaxf(am[3], a.w);
         am[4] = fmaxf(am[4], b.x); am[5] = fmaxf(am[5], b.y);
@@ -103,10 +103,10 @@ __global__ __launch_bounds__(kColThreads) void quant_cols_code_kernel(
         *(float4*)(scale + c8 * 8) = make_float4(sc[0], sc[1], sc[2], sc[3]);
         *(float4*)(scale + c8 * 8 + 4) = make_float4(sc[4], sc[5], sc[6], sc[7]);
     }
-    const int r0 = (int)((long)M * blockIdx.y / kColChunks);
-    const int r1 = (int)((long)M * (blockIdx.y + 1) / kColChunks);
-    const uint16_t* p = x + (long)c8 * 8;
-    uint8_t* q = y + (long)c8 * 8;
+    const int r0 = (int)((long long)M * blockIdx.y / kColChunks);
+    const int r1 = (int)((long long)M * (blockIdx.y + 1) / kColChunks);
+    const uint16_t* p = x + (long long)c8 * 8;
+    uint8_t* q = y + (long long)c8 * 8;
     auto code = [&](uint4 u) -> uint2 {
         uint32_t lo = col_code2(bf16w_lo(u.x), bf16w_hi(u.x), inv[0], inv[1]);
         lo |= (uint32_t)col_code2(bf16w_lo(u.y), bf16w_hi(u.y), inv[2], inv[3]) << 16;
@@ -118,12 +118,12 @@ __global__ __launch_bounds__(kColThreads) void quant_cols_code_kernel(
     for (; r - 8 >= r0; r -= 8) {
         uint4 u[8];
 #pragma unroll
-        for (int k = 0; k < 8; ++k) u[k] = *(const uint4*)(p + (long)(r - 1 - k) * x_ld);
+        for (int k = 0; k < 8; ++k) u[k] = *(const uint4*)(p + (long long)(r - 1 - k) * x_ld);
 #pragma unroll
-        for (int k = 0; k < 8; ++k) *(uint2*)(q + (long)(r - 1 - k) * y_ld) = code(u[k]);
+        for (int k = 0; k < 8; ++k) *(uint2*)(q + (long long)(r - 1 - k) * y_ld) = code(u[k]);
     }
     for (; r > r0; --r)
-        *(uint2*)(q + (long)(r - 1) * y_ld) = code(*(const uint4*)(p + (long)(r - 1) * x_ld));
+        *(uint2*)(q + (long long)(r - 1) * y_ld) = code(*(const uint4*)(p + (long long)(r - 1) * x_ld));
 }
 
 }  // namespace
@@ -168,7 +168,7 @@ int r3d_rad_quant_cols_fp8(const RadArgs* a, RadStream s)
     R3D_KLAUNCH(quant_cols_code_kernel, grid, blk, (hipStream_t)s, (const uint16_t*)r3d_p(x),
                 (int)M, (int)n, (int)x_ld, part, (uint8_t*)r3d_wp(y), (int)y_ld,
                 (float*)r3d_wp(sc));
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 }  // extern "C"

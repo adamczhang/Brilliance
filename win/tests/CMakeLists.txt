@@ -125,24 +125,28 @@ set_tests_properties(msvc_toolset_test PROPERTIES LABELS unit TIMEOUT 60
 
 # profiles\sandbox.yaml is generated from the other profiles (win\tools\sandbox_profile.py): it
 # fails while a profile changed and the sandbox was not regenerated.
-find_program(RAD_SUPPORT_PYTHON NAMES python3 python)
-if(RAD_SUPPORT_PYTHON)
+if(EXISTS "${CMAKE_SOURCE_DIR}/.toolchain/python/python.exe")
+  set(BRL_TEST_PYTHON "${CMAKE_SOURCE_DIR}/.toolchain/python/python.exe")
+else()
+  find_program(BRL_TEST_PYTHON NAMES python python3)
+endif()
+if(BRL_TEST_PYTHON)
   add_test(NAME support_report_test
            COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
-                   -File "${CMAKE_CURRENT_SOURCE_DIR}/support_report_test.ps1" -Python "${RAD_SUPPORT_PYTHON}")
+                   -File "${CMAKE_CURRENT_SOURCE_DIR}/support_report_test.ps1" -Python "${BRL_TEST_PYTHON}")
   set_tests_properties(support_report_test PROPERTIES LABELS unit TIMEOUT 180
     ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
   find_program(RAD_PWSH NAMES pwsh HINTS "$ENV{ProgramFiles}/PowerShell/7")
   if(RAD_PWSH)
     add_test(NAME support_report_pwsh_test
              COMMAND "${RAD_PWSH}" -NoProfile -NonInteractive -ExecutionPolicy Bypass
-                     -File "${CMAKE_CURRENT_SOURCE_DIR}/support_report_test.ps1" -Python "${RAD_SUPPORT_PYTHON}")
+                     -File "${CMAKE_CURRENT_SOURCE_DIR}/support_report_test.ps1" -Python "${BRL_TEST_PYTHON}")
     set_tests_properties(support_report_pwsh_test PROPERTIES LABELS unit TIMEOUT 180
       ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
   endif()
 endif()
 
-find_program(RAD_PYTHON3 NAMES python3)
+set(RAD_PYTHON3 "${BRL_TEST_PYTHON}")
 if(RAD_PYTHON3)
   add_test(NAME sandbox_profile_test
            COMMAND ${RAD_PYTHON3} -I ${CMAKE_SOURCE_DIR}/win/tools/sandbox_profile.py check)

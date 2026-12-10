@@ -317,6 +317,13 @@ TEST(persistent_teardown_fence_exits_before_freeing_device_memory) {
     if (!child.read_all(&said, 60000)) child.kill();
     CHECK_EQ(child.wait(), 70);
 #else
+#if defined(__SANITIZE_THREAD__)
+    SKIP("multithreaded fork() is unsupported under TSan");
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    SKIP("multithreaded fork() is unsupported under TSan");
+#endif
+#endif
     const pid_t child = fork();
     REQUIRE(child >= 0);
     if (child == 0) {
@@ -524,14 +531,9 @@ TEST(idle_restore_denied_by_the_broker_does_not_request_peer_eviction) {
 }
 
 TEST(disk_checkpoint_host_spare_released_reports_pinned_staging_not_disk_cap) {
-    /* Brilliance: under the test's own tmpdir() (upstream made /tmp/rad-eng-ckpt-XXXXXX, which
-     * Windows has no such root for). */
-    const std::string tmp = radtest::make_tmp_dir("rad-eng-ckpt");
-    const char* dir = tmp.c_str();
-    struct Guard {
-        std::string p;
-        ~Guard() { if (!p.empty()) std::filesystem::remove_all(p); }
-    } cleanup{tmp};
+    radtest::TempDir td("rad-eng-ckpt");
+    REQUIRE(!td.path.empty());
+    const char* dir = td.path.c_str();
 
     Engine e(rad::Config{});
     REQUIRE_EQ(Access::open_disk_ckpt(e, dir, /*slot_bytes=*/4096, /*cap_slots=*/16,

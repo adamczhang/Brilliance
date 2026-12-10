@@ -57,6 +57,7 @@
 #include "hyv4flash_calib.h"
 #include "hyv4flash_vision.h"
 #include "hyv4flash_dfly.h"
+#include <arch/rad_block_hc.h>
 
 #include "chat.h"
 
@@ -170,6 +171,7 @@ struct Layer {
     /* The iHC junctions (WP16.2): attention -> feed-forward, and the feed-forward -> the next
      * layer's attention (or the head; tail 0 when an Engram opens the next layer). */
     Junction j_mid{}, j_end{};
+    std::vector<HcProject> projections;   /* direction groups in file order */
 };
 
 struct Model {
@@ -205,6 +207,7 @@ struct Model {
     rad_buf mm_rows = 0;
     rad_op op_mm_scatter = 0, op_mm_copy = 0, op_mm_reduce = 0;
     rad_buf tail_meta = 0;
+    rad_buf projection_on = 0;
     rad_op pack_h = 0, pack_post = 0, unpack_hidden = 0;
     Dfly df{};       /* DFly2, the block drafter (hyv4flash_dfly.h) */
     int arm = kArmBf16;   /* the routed arms' activation codes (Ffn::arm) */
@@ -753,7 +756,7 @@ static int buffers(RadBuilder* b, Model& m) {
      * piece's bounds reads w.cu_p already, so the plane's planned life covers them, and no other
      * buffer is added (a PERSIST one moved every activation of the arena by its alignment and cost
      * the switch-off path its speed). */
-    const bool cut_on = g.world > 1 && pipe_attn_on();
+    const bool cut_on = !m.projection_on && g.world > 1 && pipe_attn_on();
     m.cu_prefill = decl_b(b, nm.f("cu_prefill"), RAD_I32,
                           { g.max_seqs + 1 + (cut_on ? PieceCut::kSlots : 0) });
     if (cut_on) {
@@ -777,7 +780,8 @@ static int buffers(RadBuilder* b, Model& m) {
     return RAD_OK;
 }
 
-static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc) {
+static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
+                      const RadControlVector* cv, int64_t groups) {
     Names& nm = m.nm;
     const Shape& s = m.s;
     const Geom& g = m.g;
@@ -808,9 +812,9 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc) {
     if (!lay.attn_gain) return RAD_E_INVAL;
     lay.op_attn_norm = decl_rmsnorm(b, T, E, s.eps, lay.attn_gain, m.tr.x, m.tr.xn);
     HY4_NEED(lay.op_attn_norm, "rmsnorm");
-    /* The previous layer's junction into this connection (one with an Engram in front of it
-     * declared its tail 0 form behind the previous layer). */
-    if (l > 0 && lay.engram < 0) {
+    /* Engram and steering need the preceding junction to stop behind the residual write. */
+    if (l > 0 && lay.engram < 0 && m.layers[(size_t)l - 1].projections.empty() &&
+        !m.layers[(size_t)l - 1].j_end) {
         Layer& pv = m.layers[(size_t)l - 1];
         /* G-3b: the junction writes the rotated int8 codes the attention's three input linears read,
          * where their weights take them (q_a's form; each linear checks its own). */
@@ -834,11 +838,12 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc) {
                                s.kv_lora, a.qk_rope);
     if (!kv) return RAD_E_INVAL;
     const int64_t block = lay.sliding ? (int64_t)RAD_KV_BLOCK : s.ix_pool;
+    const bool entered_j = l > 0 && lay.engram < 0 && m.layers[(size_t)l - 1].j_end
+                           && m.layers[(size_t)l - 1].j_end.tail;
     RAD_ARCH_TRY(lay.attn.declare(b, nm, s, g, l, lay.sliding,
                                   lay.sliding ? m.aw_sliding : m.aw_sparse, m.tr.xn, m.tr.y, kv,
                                   block, ap, first_kv,
-                                  l > 0 && lay.engram < 0 ? m.layers[(size_t)l - 1].j_end.codes_if()
-                                                          : nullptr));
+                                  entered_j ? m.layers[(size_t)l - 1].j_end.codes_if() : nullptr));
     if (!lay.sliding) {
         if (!m.kv_tail) {
             RadKVGroupDecl d{};
@@ -910,12 +915,21 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc) {
     RAD_ARCH_TRY(lay.ffn.declare(b, nm, s, g, l, m.tr.xn, m.tr.y, m.mw, m.dense_gu, m.dense_ff,
                                  m.dense_out, msrc, lay.j_mid.codes_if()));
     RAD_ARCH_TRY(lay.hc_ffn.declare_post(b, s, T, m.tr.h, m.tr.post, m.tr.y));
-    /* An Engram opens the next layer: the junction stops behind the write (tail 0). */
-    for (int e : s.engram_layers)
-        if (e == l + 1)
-            RAD_ARCH_TRY(lay.j_end.declare(b, s, g, T, m.tr, lay.ffn.junction_a(),
-                                           lay.ffn.junction_b(), lay.ffn.post_gain, nullptr, 0, 0,
-                                           lay.ffn.op_join, lay.ffn.op_ar, nullptr));
+    /* Stop behind the write before steering, or when the next layer opens with an Engram. */
+    const bool steer = HcProject::layer_active(cv, l);
+    const bool need_tail0 =
+        steer ||
+        std::find(s.engram_layers.begin(), s.engram_layers.end(), l + 1) != s.engram_layers.end();
+    if (need_tail0)
+        RAD_ARCH_TRY(lay.j_end.declare(b, s, g, T, m.tr, lay.ffn.junction_a(),
+                                       lay.ffn.junction_b(), lay.ffn.post_gain, nullptr, 0, 0,
+                                       lay.ffn.op_join, lay.ffn.op_ar, nullptr));
+    if (steer) {
+        lay.projections.resize((size_t)groups);
+        for (int64_t k = 0; k < groups; ++k)
+            RAD_ARCH_TRY(lay.projections[(size_t)k].declare(b, nm.f("blk.%d.projection", l), g, l,
+                                                           cv, m.projection_on, m.tr.h, s.hc, k));
+    }
     RAD_ARCH_TRY(lay.t_resid.declare(b, nm, T, "resid", l, RAD_BF16, s.hc * E, m.tr.h));
     RAD_ARCH_TRY(m.calib.layer(b, g, s, l, m.tr.xn, lay.attn, !lay.sliding, lay.ffn,
                                lay.engram >= 0 ? &m.engrams[(size_t)lay.engram] : nullptr));
@@ -1098,6 +1112,33 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         : nullptr;
     const bool vit = vit_weights && !why_not;
     s.mrope = vit;
+    const RadControlVector* cv = ctx->cvec;
+    int64_t groups = 0;
+    if (cv) {
+        if (cv->mode != RAD_CVEC_MODE_PROJECT && cv->mode != RAD_CVEC_MODE_ADD)
+            return refuse("control vectors support static Project and Add only (CAST is unsupported)");
+        if (cv->tgate_n_gates || cv->tgate_tbl)
+            return refuse("control-vector token gates are unsupported");
+        if (cv->n_embd != s.n_embd)
+            return refuse("control vector width must match the residual stream width");
+        if (cv->n_layers != s.n_layer || !cv->scales || cv->scales[0] != 0.0f)
+            return refuse("control vector layer range must be within layers 1 through n_layers - 1");
+        const int64_t per = cv->per_stream ? s.hc : 1;
+        const int64_t rank = cv->rank == 0 ? 1 : cv->rank;
+        /* The static per-stream GGUF loader groups directions in fours. */
+        if (cv->per_stream && s.hc != 4)
+            return refuse("per-stream control vectors require four residual streams");
+        if (rank < per || rank > RAD_CONTROL_VECTOR_MAX_RANK || rank % per != 0 || !cv->dir)
+            return refuse("control vector rank must contain complete groups of directions");
+        groups = rank / per;
+        /* Static requests need one mask plane. The arena level planner can resize its row
+         * extent and keeps the full derived allocation at each level. */
+        const RadBufDecl mask{ .dtype = RAD_I32, .rank = 1, .shape = {g.max_tok},
+                               .kind = RAD_BUF_DERIVED, .domain = RAD_DOMAIN_DEVICE,
+                               .derive = "projection_on_rows" };
+        m.projection_on = rad_decl_buffer(b, nm.f("projection_on"), &mask);
+        if (!m.projection_on) return refuse("could not declare the control-vector row mask");
+    }
     RAD_ARCH_TRY(buffers(b, m));
     const int64_t T = g.max_tok, E = s.n_embd;
     m.embed = mk(b, "embed_lookup",
@@ -1166,8 +1207,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * graph a plugin declares must be the same at every `max_tok`, because the arena sizes its
      * levels by declaring it again at smaller steps -- a floor in the declare dropped them. The
      * step adds its own half, and a library that serves no narrow reduction clears this below. */
-    m.pipe_on = pipe_env_on() && g.world > 1 && !taps_on() && calib_dir() == nullptr;
-    for (int l = 0; l < (int)s.n_layer; ++l) RAD_ARCH_TRY(trunk_layer(b, m, l, &msrc[(size_t)l]));
+    m.pipe_on = !m.projection_on && pipe_env_on() && g.world > 1 && !taps_on() &&
+                calib_dir() == nullptr;
+    for (int l = 0; l < (int)s.n_layer; ++l)
+        RAD_ARCH_TRY(trunk_layer(b, m, l, &msrc[(size_t)l], cv, groups));
 
     /* The head: the streams' collapse, the final norm, the lm_head over the sampled rows. */
     RAD_ARCH_TRY(m.hc_head.declare(b, nm, s, T, nm.f("hc_head"), "model.hc_head.hc_head_fn",
@@ -1175,7 +1218,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                    grp_model(), true, m.tr.h, m.tr.x, 0));
     RAD_ARCH_TRY(m.t_hc_head.declare(b, nm, T, "hc_head_out", -1, RAD_BF16, E, m.tr.x));
     m.op_norm = decl_rmsnorm(b, T, E, s.eps, m.final_gain, m.tr.x, m.final_hidden);
-    if (m.op_norm && !m.layers.empty()) {
+    if (m.op_norm && !m.layers.empty() && m.layers.back().projections.empty() &&
+        !m.layers.back().j_end) {
         Layer& lt = m.layers.back();
         RAD_ARCH_TRY(lt.j_end.declare(b, s, g, T, m.tr, lt.ffn.junction_a(), lt.ffn.junction_b(),
                                       lt.ffn.post_gain, &m.hc_head, m.final_gain, m.final_hidden,
@@ -1579,6 +1623,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         m.calib.after_ffn(c, (int)i, rows.n);
         if (!je) l.hc_ffn.post_add(c, m.tr.y, m.tr.post, m.tr.h, rows.n);
+        if ((batch->control_vector & 1) && !l.projections.empty())
+            rows.spans([&](int64_t original, int64_t packed, int64_t count) {
+                for (const HcProject& proj : l.projections)
+                    proj.project_rows(c, 1, packed, original, count);
+            });
         l.t_resid.step(c, brows(m.tr.h, rows.n), rows.n);
         entered = je && l.j_end.tail;
     }
@@ -1632,6 +1681,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->draft_depth_fixed = top(meta, "dfly_num_hidden_layers", 0) > 0 ? 1 : 0;
     out->chain_pays = RAD_CHAIN_ALWAYS;
     out->kv_stream_ok = 1;
+    out->control_vector_ok = 1;
     /* S-02: whether this step can run the trunk over a layer range and resume the next sub-step
      * from a persistent set. S-02a only wires the report: the step still runs the whole trunk and
      * declares no such set (RadBuildCtx::layer_slices), so it must say 0 and a --chunk-slices

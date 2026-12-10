@@ -1,4 +1,3 @@
-/* Ported from libhalo/halo_model_bf16.hip: the logits_gemm kernel (:1401-1446), its launcher (:1543-1557) and shim (:2560-2589), verbatim but for the halo_ -> r3dh_ rename. */
 #include "r3dh_args.h"
 #include "r3dh_common.h"
 #include <hip/hip_runtime.h>
@@ -60,8 +59,8 @@ __global__ __launch_bounds__(kThreads) void logits_gemm_kernel(
 //   a  [M][K]       bf16, `a_ld` elements a row (0 = K)
 //   w  [N][K]       bf16, tight
 //   c  [M][N]       f32,  `c_ld` elements a row (0 = N)
-extern "C" int r3dh_logits_gemm_bf16(long a, long w, long c, int M, int K, int N,
-                                    int a_ld, int c_ld, long stream) {
+extern "C" int r3dh_logits_gemm_bf16(long long a, long long w, long long c, int M, int K, int N,
+                                    int a_ld, int c_ld, long long stream) {
     if (!a || !w || !c) return -1;
     if (M <= 0 || K <= 0 || N <= 0) return -2;
     if (K % (int)kLgVec) return -3;      // a thread owns eight columns; see the kernel
@@ -107,5 +106,5 @@ extern "C" int r3dh_rad_logits_gemm(const RadArgs* a, RadStream s) {
 
     return r3dh_logits_gemm_bf16(r3dh_addr(x), r3dh_addr(w), r3dh_addr(y), (int)M, (int)n_embd,
                                 (int)n_vocab, (int)x_ld, (int)y_ld,
-                                (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
+                                (long long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
 }

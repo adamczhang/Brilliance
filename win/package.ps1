@@ -65,7 +65,8 @@ param(
   [string]$WebView2Sdk = '',
   [string]$GooseAcp = '',
   [string]$GooseLicense = '',
-  [string]$BetterBenchDir = ''
+  [string]$BetterBenchDir = '',
+  [string]$GooseServerArchive = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -76,9 +77,12 @@ $toolchain = Join-Path $repo '.toolchain\toolchain.json'
 if (-not $WebView2Sdk) { $WebView2Sdk = Join-Path $repo '.toolchain\webview2' }
 if (-not $GooseAcp) { $GooseAcp = Join-Path $repo '.toolchain\goose\goose-acp.exe' }
 if (-not $GooseLicense) { $GooseLicense = Join-Path (Split-Path -Parent $GooseAcp) 'LICENSE.txt' }
+$vendorPins = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'tools\accepted-vendor-paths.json')) | ConvertFrom-Json
+$gooseServer = $vendorPins.'Goose CLI 1.62.0'.'tools/goose/goose.exe'
+if (-not $GooseServerArchive) { $GooseServerArchive = Join-Path $repo ".toolchain\goose\$($gooseServer.archive)" }
 if (-not $BetterBenchDir) { $BetterBenchDir = Join-Path (Split-Path -Parent $repo) 'BetterBench' }
 $BetterBenchDir = (Resolve-Path -LiteralPath $BetterBenchDir).Path
-foreach ($inputPath in $GooseAcp, $GooseLicense, (Join-Path $WebView2Sdk 'LICENSE.txt'), (Join-Path $WebView2Sdk 'NOTICE.txt')) {
+foreach ($inputPath in $GooseAcp, $GooseLicense, $GooseServerArchive, (Join-Path $WebView2Sdk 'LICENSE.txt'), (Join-Path $WebView2Sdk 'NOTICE.txt')) {
   if (-not (Test-Path -LiteralPath $inputPath -PathType Leaf)) {
     throw "Dashboard packaging input is missing: $inputPath. See win/app/README.md for the pinned local inputs."
   }
@@ -89,6 +93,12 @@ if ($gooseHash -ne '453eacd3b61f49ab3734d4e0c69a92912ab75a26984a077536be52d53415
     $licenseHash -ne '44459b86c2e96fdbfd8a6b5c33d30d4b04b5293fcb2ec96fe4dcc4e0f90b8962') {
   throw 'The Goose ACP executable or license is not the pinned v1.62.0 Windows x64 input.'
 }
+$serverZip = Get-Item -LiteralPath $GooseServerArchive
+if ($serverZip.Length -ne $gooseServer.archive_bytes -or
+    (Get-FileHash -LiteralPath $serverZip.FullName -Algorithm SHA256).Hash -ne $gooseServer.archive_sha256 -or
+    $licenseHash -ne $gooseServer.license_sha256) {
+  throw 'The Goose CLI archive or license is not the pinned v1.62.0 Windows x64 input.'
+}
 $BuildDir = (Resolve-Path $BuildDir).Path
 $cache = Join-Path $BuildDir 'CMakeCache.txt'
 if (-not (Test-Path $cache)) { throw "$BuildDir is not a configured build tree" }
@@ -98,7 +108,7 @@ $version = 'dev'
 $m = Select-String -Path $cache -Pattern '^BRILLIANCE_VERSION:INTERNAL=(.+)$' | Select-Object -First 1
 if ($m) { $version = $m.Matches[0].Groups[1].Value }
 # The upstream pin, as the binaries report it (win/cmake/RadWindows.cmake, BRILLIANCE_UPSTREAM).
-$upstreamPin = 'v2.7.0 d6be929d0909c6ef37e20951bf8b53e0c6a8d6b4'
+$upstreamPin = 'v2.8.0 ac71a0538be072024d22ee0847165c34c3335b47'
 $m = Select-String -Path $cache -Pattern '^BRILLIANCE_UPSTREAM:INTERNAL=(.+)$' | Select-Object -First 1
 if ($m) { $upstreamPin = $m.Matches[0].Groups[1].Value }
 $sha = (& git -C $repo rev-parse HEAD).Trim()
@@ -257,9 +267,21 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dashboard.ps1') -Destination (J
 $dashboardDir = Join-Path $stage 'dashboard'
 New-Item -ItemType Directory -Force $dashboardDir | Out-Null
 foreach ($file in 'dashboard.py', 'catalog.py', 'model_scan.py', 'goose_chat.py', 'goose_settings.py', 'goose_keyring.py', 'attachments.py',
-                  'history.py', 'user_data.py', 'updates.py',
+                  'goose_extensions.py', 'goose_providers_settings.py', 'goose_settings_forms.js', 'goose_settings_forms.css',
+                  'history.py', 'goose_acp.py', 'goose_events.py', 'goose_sessions_store.py',
+                  'goose_scheduler_runtime.py', 'goose_scheduler_relay.py',
+                  'goose_runtime_contract.py', 'goose_context.py', 'goose_models.py', 'goose_tools.py', 'goose_recipes.py', 'goose_recipe_runs.py', 'goose_schedules.py',
+                  'user_data.py', 'updates.py',
+                  'goose_history.py', 'goose_session_transfer.py', 'goose_history.js', 'goose_history.css',
+                  'goose_composer.py', 'goose_file_refs.py', 'goose_composer.js', 'goose_composer.css',
+                  'goose_conversation.py', 'goose_conversation.js', 'goose_conversation.css', 'goose_media_store.py',
                   'benchmarks.py', 'benchmark_runner.py', 'benchmark_cli.py', 'index.html',
-                  'dashboard.css', 'dashboard.js', 'goose.js', 'updates.js', 'benchmarks.js', 'markdown.js') {
+                  'dashboard.css', 'dashboard.js', 'goose.js', 'goose_context.js', 'goose_context.css',
+                  'goose_models.js', 'goose_models.css',
+                  'goose_tools.js', 'goose_tools.css',
+                  'goose_recipes.js', 'goose_recipes.css', 'goose_recipe_runs.js', 'goose_recipe_runs.css',
+                  'goose_schedules.js', 'goose_schedules.css',
+                  'updates.js', 'benchmarks.js', 'markdown.js') {
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot "dashboard\$file") -Destination $dashboardDir
 }
 
@@ -289,6 +311,22 @@ $gooseDir = Join-Path $stage 'tools\goose'
 New-Item -ItemType Directory -Force $gooseDir | Out-Null
 Copy-Item -LiteralPath $GooseAcp -Destination (Join-Path $gooseDir 'goose-acp.exe')
 Copy-Item -LiteralPath $GooseLicense -Destination (Join-Path $gooseDir 'LICENSE.txt')
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$gooseZip = [IO.Compression.ZipFile]::OpenRead($serverZip.FullName)
+try {
+  $zipEntry = $gooseZip.GetEntry($gooseServer.entry)
+  if (-not $zipEntry) { throw 'The pinned Goose archive is missing goose.exe.' }
+  $serverExe = Join-Path $gooseDir 'goose.exe'
+  [IO.Compression.ZipFileExtensions]::ExtractToFile($zipEntry, $serverExe)
+  if ((Get-FileHash -LiteralPath $serverExe -Algorithm SHA256).Hash -ne $gooseServer.sha256) {
+    throw 'The extracted Goose CLI does not match its executable pin.'
+  }
+} finally {
+  $gooseZip.Dispose()
+}
+foreach ($dll in $gooseServer.dlls) {
+  Copy-Item -LiteralPath (Join-Path $bin $dll) -Destination $gooseDir
+}
 New-Item -ItemType Directory -Force (Join-Path $stage 'user') | Out-Null
 
 Get-ChildItem -Path $stage -Recurse -Filter *.pdb | Remove-Item -Force
@@ -331,6 +369,11 @@ $manifest = [ordered]@{
                                msvc = $tc.msvc_toolset; windows_sdk = $tc.windows_sdk; archives = $tc.archives }
   ffmpeg         = [ordered]@{ archive = $ffFile; sha256 = $ffSha }
   betterbench    = $betterbench
+  goose_scheduler = [ordered]@{
+    source = $gooseServer.source
+    archive = $gooseServer.archive
+    archive_sha256 = $gooseServer.archive_sha256
+  }
   hip_runtime    = $hipv
   driver_on_build_machine = $drv
   files          = $files

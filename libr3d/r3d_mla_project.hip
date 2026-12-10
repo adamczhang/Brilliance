@@ -42,7 +42,7 @@
 namespace {
 
 struct ProjectMeta {
-    long xr, xh, wp, yr, yh;
+    long long xr, xh, wp, yr, yh;
     int rows, heads;
 };
 
@@ -61,18 +61,18 @@ void project_absorb_rows(const uint16_t* __restrict__ x, const uint16_t* __restr
     const uint16_t* xr[R];
 #pragma unroll
     for (int r = 0; r < R; ++r)
-        xr[r] = x + (long)std::min(r0 + r, m.rows - 1) * m.xr + (long)head * m.xh;
+        xr[r] = x + (long long)std::min(r0 + r, m.rows - 1) * m.xr + (long long)head * m.xh;
     float sum[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) sum[r] = 0;
     for (int j = 0; j < HD; ++j) {
-        const float wv = bf16_to_f32((uint16_t)ldg_u16(w + ((long)head * 2 * HD + j) * m.wp + col));
+        const float wv = bf16_to_f32((uint16_t)ldg_u16(w + ((long long)head * 2 * HD + j) * m.wp + col));
 #pragma unroll
         for (int r = 0; r < R; ++r) sum[r] = fmaf(bf16_to_f32((uint16_t)ldg_u16(xr[r] + j)), wv, sum[r]);
     }
 #pragma unroll
     for (int r = 0; r < R; ++r)
-        if (r0 + r < m.rows) y[(long)(r0 + r) * m.yr + (long)head * m.yh + col] = f32_to_bf16(sum[r]);
+        if (r0 + r < m.rows) y[(long long)(r0 + r) * m.yr + (long long)head * m.yh + col] = f32_to_bf16(sum[r]);
 }
 
 template <int R, int HD>
@@ -84,8 +84,8 @@ void project_expand_rows(const uint16_t* __restrict__ x, const uint16_t* __restr
     const uint16_t* xr[R];
 #pragma unroll
     for (int r = 0; r < R; ++r)
-        xr[r] = x + (long)std::min(r0 + r, m.rows - 1) * m.xr + (long)head * m.xh;
-    const uint16_t* const wr = w + ((long)head * 2 * HD + HD + col) * m.wp;
+        xr[r] = x + (long long)std::min(r0 + r, m.rows - 1) * m.xr + (long long)head * m.xh;
+    const uint16_t* const wr = w + ((long long)head * 2 * HD + HD + col) * m.wp;
     float sum[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) sum[r] = 0;
@@ -101,7 +101,7 @@ void project_expand_rows(const uint16_t* __restrict__ x, const uint16_t* __restr
         if (lane == r) mine = sum[r];
     }
     if (lane < R && r0 + lane < m.rows)
-        y[(long)(r0 + lane) * m.yr + (long)head * m.yh + col] = f32_to_bf16(mine);
+        y[(long long)(r0 + lane) * m.yr + (long long)head * m.yh + col] = f32_to_bf16(mine);
 }
 
 int project_body(const RadArgs* a, RadStream stream) {
@@ -111,8 +111,8 @@ int project_body(const RadArgs* a, RadStream stream) {
     const char* mode = r3d_gets(a, "mode");
     const bool absorb = mode && !std::strcmp(mode, "absorb"),
                expand = mode && !std::strcmp(mode, "expand");
-    const long h = r3d_geti_or(a, "heads", 0), hd = r3d_geti_or(a, "head_dim", 0);
-    auto heads_view = [&](RadTensor& t, long width) {
+    const long long h = r3d_geti_or(a, "heads", 0), hd = r3d_geti_or(a, "head_dim", 0);
+    auto heads_view = [&](RadTensor& t, long long width) {
         if (h > 0 && t.rank == 2 && t.shape[1] == h * width) {
             t.rank = 3;
             t.shape[1] = h;

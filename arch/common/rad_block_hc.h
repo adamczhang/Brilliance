@@ -1097,6 +1097,24 @@ struct HcProject {
         return RAD_OK;
     }
 
+    /* A packed residual can have a different row offset from the derived request mask. */
+    void project_rows(RadCtx* c_, int32_t passes, int64_t r0, int64_t mask_r0, int64_t rows) const {
+        if (!op || !passes) return;
+        const int32_t* mask = (const int32_t*) rad_buf_ptr(c_, on);
+        if (passes & 1) {
+            RAD_ISSUE_N(c_, op, rows,
+                        brow_slice(h, r0, rows, hc * n),
+                        praw(dir, RAD_F32, ps ? n * hc : n),
+                        praw(mask + mask_r0, RAD_I32, rows));
+        }
+        if (passes & 2) {
+            RAD_ISSUE_N(c_, op, rows,
+                        brow_slice(h, r0, rows, hc * n),
+                        praw(dir, RAD_F32, ps ? n * hc : n),
+                        praw(mask + max_tok + mask_r0, RAD_I32, rows));
+        }
+    }
+
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
         if (!batch || !batch->control_vector) return;
         cast_route.step(c_, batch, r0, rows);
@@ -1106,20 +1124,7 @@ struct HcProject {
         cast_tgate_add.step(c_, batch, r0, rows);
         cast_add.step(c_, batch, r0, rows);
         tgate_add.step(c_, batch, r0, rows);
-        if (!op) return;
-        const int32_t* mask = (const int32_t*) rad_buf_ptr(c_, on);
-        if (batch->control_vector & 1) {
-            RAD_ISSUE_N(c_, op, rows,
-                        brow_slice(h, r0, rows, hc * n),
-                        praw(dir, RAD_F32, ps ? n * hc : n),
-                        praw(mask + r0, RAD_I32, rows));
-        }
-        if (batch->control_vector & 2) {
-            RAD_ISSUE_N(c_, op, rows,
-                        brow_slice(h, r0, rows, hc * n),
-                        praw(dir, RAD_F32, ps ? n * hc : n),
-                        praw(mask + max_tok + r0, RAD_I32, rows));
-        }
+        project_rows(c_, batch->control_vector, r0, r0, rows);
     }
 };
 

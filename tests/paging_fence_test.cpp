@@ -58,6 +58,13 @@ TEST(a_readback_behind_a_gated_stream_in_a_process_of_its_own) {
 #endif
 
 TEST(a_read_error_cannot_hide_an_unproven_readback_fence) {
+#if defined(__SANITIZE_THREAD__)
+    SKIP("multithreaded fork() is unsupported under TSan");
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    SKIP("multithreaded fork() is unsupported under TSan");
+#endif
+#endif
     if (!rad::device_is_host()) SKIP("host backend only");
 #if defined(_WIN32)
     /* Brilliance: no fork. This binary again, running only the case above (format_test's pattern);
