@@ -28,6 +28,11 @@
 #include "rad_abi_layout.h"
 #include "rad_row_macros.h"
 
+/* The build's own targets (libr4d/CMakeLists.txt), as libr3d's R3D_BUILD_TARGET. */
+#ifndef R4D_BUILD_TARGET
+#define R4D_BUILD_TARGET "gfx1201"
+#endif
+
 #include <dirent.h>
 
 #include <atomic>
@@ -6056,7 +6061,7 @@ static const RadPluginInfo kInfo = {
     "the RDNA4 (gfx1201) kernel library: paged and dense attention, gated delta net, "
     "all-reduce over P2P or a host-memory mailbox, skinny and tiled quantised GEMM, and the "
     "rotate-and-quantise fusions",
-    "gfx1201",
+    R4D_BUILD_TARGET,
 };
 
 /* r4d_record_dispatches' log, read by r4d_emit (r4d_emit.h). */

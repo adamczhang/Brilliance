@@ -4,6 +4,7 @@
 #include "avx_common.h"
 
 #include "rad_yarn.h"
+#include <algorithm>  // std::max, std::fill_n: not pulled in by the other headers with MSVC 14.51
 
 using namespace avx;
 

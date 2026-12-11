@@ -37,11 +37,15 @@
   Report only. Download, install and change nothing.
 .PARAMETER Force
   Re-extract and recreate everything under .toolchain\ (the downloads are kept when they match).
+.PARAMETER GpuTarget
+  The card architecture the device libraries and kernels are built for: gfx1201 (default; Radeon
+  AI PRO R9700, RX 9070 series) or gfx1200 (RX 9060 series). gfx1200 is not qualified.
 #>
 [CmdletBinding()]
 param(
   [switch]$CheckOnly,
-  [switch]$Force
+  [switch]$Force,
+  [ValidateSet('gfx1201', 'gfx1200')][string]$GpuTarget = 'gfx1201'
 )
 
 # 'Continue', not 'Stop': under Windows PowerShell 5.1 a native command's stderr becomes an error
@@ -57,7 +61,12 @@ $Manifest  = Join-Path $Toolchain 'toolchain.json'
 
 # ------------------------------------------------------------------------------------------ pins
 $RocmVersion = '10.2.0'
-$GpuTarget   = 'gfx1201'
+# The device wheel's pin, per architecture (-GpuTarget). gfx1200's was computed from the file as
+# downloaded (2026-12-10), the same way as the others.
+$DeviceSha = @{
+  gfx1201 = '1a002f3552287c49886f57afc8868db34603cd7189fd3431256dc7c724e57577'
+  gfx1200 = '7f1145898c2c7789c96696dcfa7fba2b94326e97fdbfb677ddc6ac6b11c4d3d0'
+}
 # AMD's index moved under core/ (the old .../rocm/whl-next answers with a 301 to it). The index
 # publishes no SHA-256: the ROCm pins below were computed from the files as downloaded (2026-12-01).
 $AmdIndex    = 'https://stable.repo.amd.com/rocm/core/whl-next'
@@ -85,7 +94,7 @@ $Pins = @(
      sha='68371e193500750f3b6b5f441097457c15204dc6edccd6dc808e8aa40c9d0ca6' },
   @{ key='rocm-device'; file="rocm_sdk_device_$GpuTarget-$RocmVersion-py3-none-win_amd64.whl"
      url="$AmdIndex/rocm-sdk-device-$GpuTarget/rocm_sdk_device_$GpuTarget-$RocmVersion-py3-none-win_amd64.whl"
-     sha='1a002f3552287c49886f57afc8868db34603cd7189fd3431256dc7c724e57577' },
+     sha=$DeviceSha[$GpuTarget] },
   @{ key='rocm-devel'; file="rocm_sdk_devel-$RocmVersion-py3-none-win_amd64.whl"
      url="$AmdIndex/rocm-sdk-devel/rocm_sdk_devel-$RocmVersion-py3-none-win_amd64.whl"
      sha='96715919ce8089884c0e2c799f4934fefc80e41712a199fcfdd0fb4bc76f3566' },
@@ -267,6 +276,11 @@ if (-not $CheckOnly -and $script:Problems.Count -eq 0) {
   if ((Test-Path $VenvPy) -and -not $Force) {
     $v = (& $VenvPy -c "import importlib.metadata as m; print(m.version('rocm'))" 2>$null)
     $venvOk = ($LASTEXITCODE -eq 0 -and $v -and $v.Trim() -eq $RocmVersion)
+    if ($venvOk) {
+      # A venv made for another -GpuTarget lacks this architecture's device wheel: rebuild it.
+      & $VenvPy -c "import importlib.metadata as m; m.version('rocm-sdk-device-$GpuTarget')" 2>$null
+      $venvOk = ($LASTEXITCODE -eq 0)
+    }
   }
   if (-not $venvOk) {
     if (Test-Path $Venv) { Remove-Item -Recurse -Force $Venv }
