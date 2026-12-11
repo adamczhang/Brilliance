@@ -65,6 +65,27 @@ try {
     Check ($r.Rc -eq 2 -and (Has $r.Out 'usage: radiance --list-cards')) "$($bad -join ' '): refused with the usage:`n$($r.Out)"
   }
 
+  # A desktop estimate rejects an unsafe profile before opening HIP. The single mask token
+  # resolves to no installed card even if a regression moves validation after enumeration.
+  $planModel = Join-Path $tmp 'estimate.rad'
+  [IO.File]::WriteAllText($planModel, 'RAD1')
+  $planConfig = Join-Path $tmp 'estimate.yaml'
+  $planBase = Join-Path $tmp 'plan'
+  $planEnv = @{ HIP_VISIBLE_DEVICES = '999'; BRILLIANCE_DEVICE = $null; BRILLIANCE_PPC = $null
+                BRILLIANCE_MODEL_PLAN_ONLY = $null; BRILLIANCE_PLAN_FIGURES = $planBase }
+  $localModel = $planModel.Replace('\', '/')
+  [IO.File]::WriteAllText($planConfig, "models:`n  test:`n    model: '$localModel'`n    tp: 1`n    preload: false`n")
+  $r = Rad @('--estimate-gpu-memory', '3', '--config', $planConfig) $planEnv
+  Check ($r.Rc -eq 2 -and (Has $r.Out 'preloads its local model') -and -not (Test-Path "$planBase.rank0.json")) "estimate refuses preload:false before plan or listener:`n$($r.Out)"
+  $r = Rad @('--estimate-gpu-memory', '3', '--config', $planConfig, '--ppc-rank', '0') $planEnv
+  Check ($r.Rc -eq 2 -and (Has $r.Out 'usage: radiance --estimate-gpu-memory')) "estimate cannot fall through to another CLI shape:`n$($r.Out)"
+  [IO.File]::WriteAllText($planConfig, "models:`n  test:`n    model: 'org/not-local'`n    tp: 1`n")
+  $r = Rad @('--estimate-gpu-memory', '3', '--config', $planConfig) $planEnv
+  Check ($r.Rc -eq 2 -and (Has $r.Out 'requires an existing local model')) "estimate refuses a repo before fetch or listener:`n$($r.Out)"
+  [IO.File]::WriteAllText($planConfig, "models: [bad`n")
+  $r = Rad @('--estimate-gpu-memory', '3', '--config', $planConfig) $planEnv
+  Check ($r.Rc -eq 2 -and -not (Test-Path "$planBase.rank0.json")) "estimate refuses malformed YAML:`n$($r.Out)"
+
   # ======================================================================= --send-ctrl-break
   foreach ($bad in @(@('--send-ctrl-break'), @('--send-ctrl-break', 'x'), @('--send-ctrl-break', '0'), @('--send-ctrl-break', '-5'), @('--send-ctrl-break', '12', '13'))) {
     $r = Rad $bad
@@ -100,7 +121,11 @@ try {
       'for _ in range(1200):',
       '    time.sleep(0.05)',
       'sys.exit(7)') -join "`n") + "`n")
-    $stub = Start-Process -FilePath $py.Source -ArgumentList '-I', "`"$stubPy`"", "`"$marker`"", "`"$ready`"" -WindowStyle Hidden -PassThru
+    $stub = Start-Process -FilePath $py.Source -ArgumentList '-I', "`"$stubPy`"", "`"$marker`"", "`"$ready`"" `
+      -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $tmp 'stub.stdout') `
+      -RedirectStandardError (Join-Path $tmp 'stub.stderr')
+    # Keep a process handle while the stand-in is alive so its exit code remains available.
+    $null = $stub.Handle
     for ($i = 0; $i -lt 100 -and -not (Test-Path -LiteralPath $ready); $i++) { Start-Sleep -Milliseconds 100 }
     Check (Test-Path -LiteralPath $ready) 'the stand-in is up'
 
@@ -116,8 +141,9 @@ try {
     $rc = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     Check ($rc -eq 0 -and (Has $o "stop: Ctrl-Break to $($stub.Id)'s console (radiance --send-ctrl-break") -and (Has $o "stop: $($stub.Id) exited in")) "stop-server.ps1: Ctrl-Break through radiance, and the stand-in exits (exit $rc):`n$o"
+    $exited = $stub.WaitForExit(5000)
     $got = if (Test-Path -LiteralPath $marker) { [IO.File]::ReadAllText($marker).Trim() } else { '' }
-    Check ($got -eq 'SIGBREAK' -and $stub.HasExited -and $stub.ExitCode -eq 0) "the stand-in took a Ctrl-Break (SIGBREAK) and exited 0 (got '$got', exit $(if ($stub.HasExited) { $stub.ExitCode } else { 'still running' }))"
+    Check ($got -eq 'SIGBREAK' -and $exited -and $stub.ExitCode -eq 0) "the stand-in took a Ctrl-Break (SIGBREAK) and exited 0 (got '$got', exit $(if ($exited) { $stub.ExitCode } else { 'still running' }))"
 
     $ErrorActionPreference = 'Continue'
     $o = (& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $stop -ProcessId $stub.Id -Exe $Exe 2>&1 | ForEach-Object { "$_" }) -join "`n"

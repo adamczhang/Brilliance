@@ -104,7 +104,7 @@ export default function App() {
             </div>
           </header>
           <main className="min-w-0">
-            {shown !== null ? <ModelPage key={shown} id={shown} tab={route.tab} model={model} models={models} local={!scope.refused} />
+            {shown !== null ? <ModelPage key={shown} id={shown} tab={route.tab} model={model} models={models} fleetCards={f?.cards} local={!scope.refused} />
               : scope.refused ? (
                   // A server of several models without a key: no overview from elsewhere, but each model.
                   <div className="max-w-prose p-6 text-sm text-muted-foreground">

@@ -47,7 +47,23 @@ std::string plan_figures_json(const PlanFigures& f) {
              ",\"units_vram\":" + jnum(r.units_vram) + ",\"units_off\":" + jnum(r.units_off) +
              ",\"ram_budget\":" + jnum(r.ram_budget) + "}";
     }
-    return s + "]}\n";
+    s += "]";
+    if (f.admitted && f.max_model_len > 0) {
+        s += ",\"device_budgets\":{\"version\":1,\"max_model_len\":" + jnum(f.max_model_len) +
+             ",\"max_num_seqs\":" + jnum(f.max_num_seqs) + ",\"ranks\":[";
+        for (size_t i = 0; i < f.ranks.size(); ++i) {
+            const RankFigures& r = f.ranks[i];
+            s += std::string(i ? "," : "") + "{\"rank\":" + std::to_string(r.rank) +
+                 ",\"bdf\":" + jstr(r.bdf) + ",\"integrated\":" + jbool(r.integrated) +
+                 ",\"weights_pool_bytes\":" + jnum(r.weights_pool_bytes) +
+                 ",\"kv_budget_bytes\":" + jnum(r.kv_budget_bytes) +
+                 ",\"arena_and_scratch_bytes\":" + jnum(r.arena_and_scratch_bytes) +
+                 ",\"batch_and_tier_staging_bytes\":" + jnum(r.batch_and_tier_staging_bytes) +
+                 ",\"expert_prefetch_bytes\":" + jnum(r.expert_prefetch_bytes) + "}";
+        }
+        s += "]}";
+    }
+    return s + "}\n";
 }
 
 bool plan_figures_parse(const std::string& text, PlanFigures* out, std::string* err) {

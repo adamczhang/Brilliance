@@ -210,13 +210,32 @@ class SwitchingTests(unittest.TestCase):
         with self.assertRaisesRegex(GooseError, "ready model"):
             self.send("must stay unsent")
         self.assertIsNone(self.app.chat.provider_session(token, self.app.generation))
-        result = self.pick(LOCAL_PROVIDER, "other-local")
+        with self.assertRaisesRegex(GooseError, "running Radiance model changed"):
+            self.pick(LOCAL_PROVIDER, "other-local", local_engine=self.app.generation - 1)
+        result = self.pick(LOCAL_PROVIDER, "other-local", local_engine=self.app.generation)
         self.assertEqual(self.session.locator, source)
         self.assertEqual(result["messages"][0]["text"], "first turn")
         self.assertEqual(result["model"], "other-local")
         self.assertNotEqual(self.session.token, token)
         self.assertIs(self.app.chat.provider_session(self.session.token, self.app.generation), self.session)
         self.assertIsNone(self.app.chat.provider_session(token, self.app.generation))
+
+    def test_running_model_shortcut_keeps_external_chats_and_uses_explicit_local_provider(self):
+        self.pick("openai", "gpt-4o", confirmed=True)
+        with self.assertRaisesRegex(GooseError, "chat or running Radiance model changed"):
+            self.pick(LOCAL_PROVIDER, "small", local_engine=self.app.generation)
+        with self.assertRaisesRegex(GooseError, "chat opened"):
+            self.app.chat_session("small", local_engine=self.app.generation)
+        self.assertIs(self.app.chat.current, self.session)
+        self.assertEqual(self.session.selection().provider, "openai")
+        with self.app.chat.lock:
+            self.app.chat.reset()
+        self.app.chat.settings.provider_defaults.return_value = {
+            "provider": "openai", "model": "gpt-4o", "local": False,
+        }
+        self.app.chat_session("small", local_engine=self.app.generation)
+        chat = self.wait_for(lambda snapshot: snapshot["state"] == "ready")
+        self.assertEqual((chat["provider"], chat["model"]), (LOCAL_PROVIDER, "small"))
 
     def test_images_require_positive_support_and_history_is_gated(self):
         data = base64.b64encode(b"\x89PNG\r\n\x1a\nfixture").decode()

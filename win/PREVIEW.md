@@ -1,16 +1,18 @@
-# Brilliance 0.4.3 for Windows
+# Brilliance 0.4.4 for Windows
 
 Brilliance is a Windows build of [Radiance](https://codeberg.org/StillDeadcode/radiance), an LLM
-server for **AMD Radeon AI PRO R9700** cards. Brilliance 0.4.3 uses Radiance 2.8.0
-and AMD's ROCm 10.2. Speed figures in the support guide were measured before the 2.8 merge.
+server for **AMD Radeon AI PRO R9700** cards. Brilliance 0.4.4 uses Radiance 2.9.0
+and AMD's ROCm 10.2.0. The support guide includes speed measurements from Brilliance 0.4.2.
 
 **Desktop and server**
 
-- **Two ways in.** The `Brilliance Desktop.exe` preview opens the Sandbox for loading models and
-  chatting with Goose. `Brilliance Server.cmd` starts the API server for your clients.
+- **Two ways in.** Desktop App Preview 3 lets you choose where to discover local models, estimate
+  planned GPU memory for a detected local model on one selected discrete GPU, switch the running
+  model, and open its live monitor or Goose chat. `Brilliance Server.cmd` starts the API server
+  for your clients.
   [Desktop guide](DASHBOARD.md) · [Server command sheet](SERVER.md)
-- **Profiles.** Inkling 2 Mini joins the one-card recommendations, and Qwen4 IQ6R with MTP is
-  recommended for two cards. Ornith 1.5, Nemotron 3.5 Bolt and Ling 3.0 Flash Sante have preview
+- **Profiles.** Inkling 2 Mini and Qwen4-35B-A3B IQ4R-V4 with DFlash2 are one-card recommendations.
+  Ornith 1.5, Nemotron 3.5 Bolt and Ling 3.0 Flash Sante have preview
   profiles. Flash-Next has an experimental four-card PP2×TP2 profile.
   [Recommended quants and profiles](SUPPORT.md#recommended-quant-one-per-model-family)
 - **Launcher.** `-Setup` saves your settings, and `-Update` verifies and installs a new version
@@ -25,8 +27,8 @@ known limits and speed.
 ## How you use it
 
 - **Open the desktop app** on Windows 11 x64. Extract the entire ZIP into a writable
-  folder and double-click `Brilliance Desktop.exe`. On the Welcome screen, choose **Open the desktop app**.
-  In Sandbox, choose **Browse models**. [Desktop guide](DASHBOARD.md)
+  folder and double-click `Brilliance Desktop.exe`. On the Welcome screen, choose **Start in Sandbox**.
+  In Sandbox, choose **Go to Local Models**. [Desktop guide](DASHBOARD.md)
 - **Brilliance is an API server.** Run `"Brilliance Server.cmd" <profile>` in Command Prompt, or
   `& ".\Brilliance Server.cmd" <profile>` in PowerShell. Double-click it to see recommended profiles.
   Use `serve.ps1` directly in PowerShell for scripting and advanced use. The
@@ -34,8 +36,8 @@ known limits and speed.
   `http://<host>:<port>` ([Connecting a client](#connecting-a-client)).
 - **For chat in a browser, use Open WebUI. For coding, use OpenCode.** Both connect as any client does.
 - **The dashboard** at `http://<host>:<port>/` shows each model's speed, requests and sessions.
-  - Each model's **Sandbox** tab is a quick check that the model works: a plain chat box that keeps
-    nothing. Start and Stop load and unload the model, from a browser on the server's machine only.
+  - Each model's **Engine Sandbox** tab is a quick server check with a plain chat box.
+    Start and Stop load and unload the model from a browser on the server's machine only.
   - Start unloads other models and holds this one until Stop. Meanwhile an API request for a model
     that does not fit beside it gets HTTP 503. After Stop, wait for the `Retry-After` time before
     retrying.
@@ -380,7 +382,7 @@ are not checked. One that lets you set the base URL and model name may work.
 Report bugs and ask questions in the issue tracker at github.com/adamczhang/Brilliance. Check the
 [known issues](SUPPORT.md#known-issues) first. Include:
 
-- the release (`0.4.3`, or the commit in `MANIFEST.json`) and the Adrenalin driver version;
+- the release (`0.4.4`, or the commit in `MANIFEST.json`) and the Adrenalin driver version;
 - the cards and the `-Bus` you gave;
 - the profile and anything you changed in it;
 - the exact command, with any key removed;
@@ -489,7 +491,6 @@ KV cache, which can hold fewer tokens than the two multiplied (see the notes bel
 | `qwen4-35b-1card-df2` | Qwen4-35B-A3B IQ4R-V4 + DFlash2 (text, tools) | 1 | Preview, **recommended** | 200K x 4 | DFlash2, adaptive |
 | `qwen4-35b-1card-df2-fixed` | the same | 1 | Preview; greedy text repeats exactly | 200K x 4 | DFlash2, fixed |
 | `qwen4-35b-1card-mtp` | Qwen4-35B-A3B IQ4R-V4 (text, tools) | 1 | Preview | 200K x 4 | MTP |
-| `qwen4-35b-iq6r-2card-mtp` | Qwen4-35B-A3B IQ6R (text, tools) | 2 | Preview, **recommended** | 128K x 16 | MTP, adaptive |
 | `qwen4-35b-iq8r-2card` | Qwen4-35B-A3B IQ8R (text, tools) | 2 | Preview | 200K x 8 | MTP |
 | `qwen4-35b-iq8r-df2-2card` | Qwen4-35B-A3B IQ8R + DFlash2 (text, tools) | 2 | Preview | 200K x 8 | DFlash2 |
 | `qwen4-35b-iq4r-2card` | Qwen4-35B-A3B IQ4R-v4, rkcth's (text, tools) | 2 | Preview | 200K x 8 | MTP |
@@ -517,6 +518,7 @@ KV cache, which can hold fewer tokens than the two multiplied (see the notes bel
 | `mistral-medium-35-4card-vision` | Mistral Medium 3.5 128B Q4_K_M with Pixtral and EAGLE | 4 | Preview | 32K x 1 | EAGLE |
 | `ministral3-3b-1card` | Ministral 3 3B bf16, converted yourself (text, tools, pictures) | 1 | Runs | 32K x 4 | off |
 | `qwen-image-1card` | Qwen-Image 2.1 IQ8R (pictures) | 1 | Qualified for generation | to 2048x2048 | off |
+| `ideogram-46-dev-iq8r-v4-1card` | Ideogram 4.6 Dev IQ8R-V4 ([fetch, local setup and licence](SUPPORT.md#ideogram-46-dev-iq8r-v4)) | 1 | Qualified for generation and one-reference editing | 1 image, up to 1,048,576 pixels | off |
 | `flux3-klein-1card` | FLUX.3 [klein] IQ8R (pictures, edits) | 1 | Preview | to 2048x2048 | off |
 | `krea2-turbo-1card` | Krea 2 Turbo IQ8R (pictures) | 1 | Preview | to 2048x2048 | off |
 | `sdxl-1card` | SDXL base 1.0 bf16 (pictures) | 1 | Qualified for generation | - | off |
@@ -542,7 +544,8 @@ KV cache, which can hold fewer tokens than the two multiplied (see the notes bel
   `minicpm5-2b-1card` (all 4 x 32K fit), 55.6K for `qwen27-iq8r-1card`, 262K for `flashnext-2card`
   and 919K for `flashnext-4card`. Your startup log prints your figure (`kv cache ... tokens`).
 - **Model files.** Each profile's comment names the file and its SHA-256. Edit its `model:` line to
-  where the file is, or use `-Fetch`.
+  where the file is, or use `-Fetch` for available downloads. If you already have Gostar77's
+  Qwen4 IQ6R container, see the [local profile notes](SUPPORT.md#qwen4-35b-a3b-iq6r-with-mtp-gostar77s).
 - **Thinking models.** Qwen3.6 and Qwen3.8 think before answering by default, and the thinking
   counts against a client's token limit.
 - **Qwen-Image** edits (`/v1/images/edits`) sometimes come out with colour noise. Retry with another
@@ -679,7 +682,8 @@ must pass to the people you serve.
 | Qwen3.6-35B-A3B IQ8R (`StillDeadcode/qwen3.6-35b-a3b-iq8r`) | Apache 2.0 |
 | Ministral 3 3B Instruct (`mistralai/Ministral-3-3B-Instruct-2512-BF16`) | Apache 2.0 |
 | ERNIE-5.5-Flash-Preview (`gostar77/ernie-5.5-flash-iq8r-dspark-radiance`) | Apache 2.0, as Baidu's release |
-| Qwen4-35B-A3B (`davetha/...`, `StillDeadcode/qwen4-35b-a3b-iq8r-rtn`, `rkcth/...`, `gostar77/qwen4-35b-a3b-iq6r-radiance`) | Apache 2.0, as stated by each container's maker. RadixArk's DFlash2 drafter, merged into two of them, states no licence |
+| Qwen4-35B-A3B (`davetha/...`, `StillDeadcode/qwen4-35b-a3b-iq8r-rtn`, `rkcth/...`) | Apache 2.0, as stated by each container's maker. RadixArk's DFlash2 drafter, merged into two of them, states no licence |
+| Qwen4-35B-A3B IQ6R + MTP (historical `gostar77/qwen4-35b-a3b-iq6r-radiance` download) | Apache 2.0 applies to existing copies |
 | Nemotron 3.5 Rerank 8B (`nvidia/Nemotron-3.5-Rerank-8B-BF16`) | OpenMDW 1.1: a copy you pass on keeps the licence and notices |
 | Nemotron 3.5 Bolt E4B I8G and A4, and 74B-A9B W4A8 | OpenMDW 1.1. E4B's Gemma 4 base is Apache 2.0. Keep the applicable licences and notices when passing on a copy |
 | GLM-5.3-Flash IQR-V4 (`animusnull/glm-5.3-flash-iqr-v4` and `AustinM731/glm-5.3-flash-iqr-v4-mtp`) | MIT, Copyright (c) 2026 Z.AI Co., Ltd: a copy keeps the notice and licence |

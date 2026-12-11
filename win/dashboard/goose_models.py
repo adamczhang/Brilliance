@@ -241,9 +241,14 @@ class ModelRoutes:
         effort = body.get("effort")
         selected = Selection(model_id(body.get("provider"), "provider"), model_id(body.get("model"), "model"),
                              model_id(effort, "thinking effort") if effort is not None else None)
+        engine = body.get("local_engine")
+        if "local_engine" in body and (type(engine) is not int or not selected.local):
+            raise GooseError("Choose the current local Radiance model.")
 
         def operation(session):
             relay = self.relay()
+            if engine is not None and (not session.local or engine != relay.generation):
+                raise GooseError("The chat or running Radiance model changed. Review it before continuing.")
             media = self.target(selected, relay)
             validate_transition(session.messages, selected, media, confirmed=body.get("confirmed") is True,
                                 old=session.selection())

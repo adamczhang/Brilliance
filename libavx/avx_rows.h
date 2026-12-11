@@ -16,13 +16,12 @@
 namespace avx {
 
 /* A scale a row (Engram's tables): row m of the output is decoded with the scale of table row
- * ids[m] - voff, read from the resident scale plane in f32. The decode finds m from the row's
- * output address, `(dst - out) / x_ld`, so the cache and the reads stay ignorant of scales. */
+ * ids[m] - voff, read from the resident scale plane in f32. The caller passes each row's call
+ * index `dm[r]` alongside `src[r]` and `dst[r]` so the decode indexes `ids[dm[r]]` directly
+ * without dividing by `x_ld`. */
 struct RowScale {
     const int32_t*  ids;
     int64_t         voff;
-    const uint16_t* out;
-    int64_t         x_ld;
     const void*     scale;      /* one entry a table row */
     uint32_t        dtype;
     int64_t         stride;     /* elements between entries */
@@ -36,9 +35,10 @@ struct DecodeTab {
 };
 
 /* dst[i][0, n) = lut[src[i][0, n)] for every i < count: E4M3 codes through a table of all 256
- * codes already scaled and rounded to bf16; with a per-row scale, bf16(decode(code) * scale). */
-typedef void (*RowDecode)(const uint8_t* const* src, uint16_t* const* dst, int64_t count,
-                          int64_t n, const DecodeTab* tab);
+ * codes already scaled and rounded to bf16; with a per-row scale, bf16(decode(code) * scale),
+ * using `dm[i]` as the call's row index. */
+typedef void (*RowDecode)(const uint8_t* const* src, uint16_t* const* dst, const int64_t* dm,
+                          int64_t count, int64_t n, const DecodeTab* tab);
 
 /* One call's gather, validated by the caller: `ids` holds M row ids, `tab` n_vocab rows of n_embd
  * elements -- E4M3 codes, or bf16 as stored -- `row_bytes` apart, `out` M rows of n_embd bf16

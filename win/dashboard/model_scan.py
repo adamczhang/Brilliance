@@ -78,8 +78,8 @@ def safe_root(path, exclusions):
     return True
 
 
-def scan_roots(folders, exclusions):
-    if not folders and os.name == "nt":
+def scan_roots(folders, exclusions, *, fixed_drives=False):
+    if fixed_drives and os.name == "nt":
         drives = ctypes.windll.kernel32.GetLogicalDrives()
         folders = [Path(f"{chr(65 + i)}:\\") for i in range(26) if drives & (1 << i)]
     roots = []
@@ -172,17 +172,18 @@ def walk(roots, exclusions, cancelled, progress):
 
 
 class ModelScan:
-    def __init__(self, data):
+    def __init__(self, data, known_folders=lambda: ()):
         self.data = data
+        self.known_folders = known_folders
         self.file = data.folder / "local-models.json"
         self.lock = threading.Lock()
         self.cancelled = threading.Event()
-        self.first_launch_checked = False
-        self.status = {"phase": "idle", "folder": "", "folders": 0, "found": 0, "error": ""}
+        self.status = {"phase": "idle", "scope": "", "roots": [], "folder": "",
+                       "folders": 0, "found": 0, "error": ""}
 
     def snapshot(self):
         with self.lock:
-            return dict(self.status)
+            return {**self.status, "cancelling": self.status["phase"] == "scanning" and self.cancelled.is_set()}
 
     def catalog(self):
         try:
@@ -204,54 +205,66 @@ class ModelScan:
                 continue
         return current
 
-    def configure(self, folders, exclusions):
+    def configure(self, folders, exclusions, scope=None):
         settings = {}
         for name, value in (("folders", folders), ("exclude", exclusions)):
             if not isinstance(value, list) or len(value) > 100:
                 raise ValueError("Choose up to 100 scan folders or exclusions.")
             settings[name] = [str(local_scan_path(path)) for path in value]
-        self.data.set_scan(settings)
-
-    def start(self, first_launch=False, already_scanned=False):
+        scope = scope or ("folders" if settings["folders"] else "known")
+        if scope not in ("known", "folders", "drives"):
+            raise ValueError("Choose a model scan scope.")
+        if scope == "folders" and not settings["folders"]:
+            raise ValueError("Choose at least one model folder to scan.")
+        settings["scope"] = scope
         with self.lock:
-            if first_launch:
-                if already_scanned or self.first_launch_checked or os.name != "nt":
-                    return
-                self.first_launch_checked = True
+            if self.status["phase"] == "scanning":
+                raise ValueError("Cancel the current model scan before changing its scope.")
+            self.data.set_scan(settings)
+
+    def start(self, scope):
+        with self.lock:
             if self.status["phase"] == "scanning":
                 return
+            prefs = self.data.read()["preferences"]["model_scan"]
+            configured = prefs.get("scope") or ("folders" if prefs.get("folders") else "known")
+            if scope not in ("known", "folders", "drives") or scope != configured:
+                raise ValueError("Choose and save the folders to scan, or explicitly scan fixed local drives.")
             self.cancelled.clear()
-            self.status = {"phase": "scanning", "folder": "", "folders": 0, "found": 0, "error": ""}
-            threading.Thread(target=self.run, args=(first_launch,), name="local-model-scan", daemon=True).start()
+            self.status = {"phase": "scanning", "scope": scope, "roots": [], "folder": "",
+                           "folders": 0, "found": 0, "error": ""}
+            threading.Thread(target=self.run, args=(scope, prefs), name="local-model-scan", daemon=True).start()
 
-    def run(self, first_launch):
+    def run(self, scope, prefs):
         try:
             with background_io():
-                if first_launch and not self.data.mark_first_scan():
-                    with self.lock:
-                        self.status.update(phase="idle")
-                    return
-                prefs = self.data.read()["preferences"]["model_scan"]
                 exclude = [local_scan_path(path) for path in prefs.get("exclude", [])]
-                folders = [local_scan_path(path) for path in prefs.get("folders", [])]
-                roots = scan_roots(folders, exclude)
-                if folders and not roots:
-                    raise ValueError("No scan folder is available on a fixed local drive.")
+                folders = (self.known_folders() if scope == "known" else
+                           [local_scan_path(path) for path in prefs.get("folders", [])] if scope == "folders" else [])
+                if scope == "known":
+                    # Even a root configured as a model store needs explicit broad-scan consent.
+                    folders = [folder for folder in folders if folder.parent != folder]
+                roots = scan_roots(folders, exclude, fixed_drives=scope == "drives")
+                if not roots:
+                    raise ValueError("No eligible scan folders were found. Choose a folder on a fixed local drive.")
+                with self.lock:
+                    self.status.update(roots=list(map(str, roots)))
                 models = walk(roots, exclude, self.cancelled, self.progress)
-                phase = "cancelled" if self.cancelled.is_set() else "complete"
-                if phase == "complete":
-                    with disk_lock(self.data.folder):
-                        store_json(self.file, {"schema": 1, "models": models})
+                with self.lock:
+                    phase = "cancelled" if self.cancelled.is_set() else "complete"
+                    if phase == "complete":
+                        with disk_lock(self.data.folder):
+                            store_json(self.file, {"schema": 1, "models": models})
+                    self.status.update(phase=phase, folder="", found=len(models))
         except (OSError, ValueError, TypeError, AttributeError) as error:
             with self.lock:
                 self.status.update(phase="error", folder="", error=str(error))
-            return
-        with self.lock:
-            self.status.update(phase=phase, folder="", found=len(models))
 
     def progress(self, folder, folders, found):
         with self.lock:
             self.status.update(folder=str(folder), folders=folders, found=found)
 
     def cancel(self):
-        self.cancelled.set()
+        with self.lock:
+            if self.status["phase"] == "scanning":
+                self.cancelled.set()

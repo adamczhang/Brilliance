@@ -5,7 +5,7 @@ Extract the entire Windows ZIP into a folder you can write to, then double-click
 Microsoft Edge WebView2 Evergreen runtime. Python, Goose ACP and BetterBench
 are included. The welcome screen opens when the desktop app starts.
 
-- **Open the desktop app** to load, discover and test models in the Goose agent harness.
+- **Start in Sandbox** to open the chat workspace. Choose **Go to Local Models** to load a model.
 - **Agent-driven** provides a prompt with your install path and bundled instructions to copy into a coding agent.
   Copy it into your agent and read the [offline operating guide](AGENT-INSTRUCTIONS.md) for details.
 - **Open server guide** shows commands for starting, checking and stopping the production API.
@@ -50,34 +50,55 @@ ACP 1.62.0. Both launchers accept `-NoBrowser` and `-Engine`.
 1. Open **Local Models** and use **Recommended** to select a profile that fits your available GPUs. The
    list comes from the same catalog as Brilliance setup. **Official model list** opens the README’s
    recommendations.
-2. **Load model** uses a detected copy. You can also paste an absolute `.rad` path or use **Browse**
-   to start from a local drive. **Detect local models** scans fixed local drives in the background.
-   On the first desktop launch the same scan starts as the window opens. You can cancel it at any
-   time and keep the previous catalog. **Scan settings** lets you limit the scan to named folders or
-   exclude folders. The scan skips junctions, other reparse points, system folders and common
-   application caches. It reads filenames, file sizes and the four-byte Radiance signature.
-   **Local files** shows the catalog in `user/dashboard/local-models.json`; files that disappear
-   drop out of the list. Scan settings are in `user/dashboard/preferences.json`.
-3. If you need the model, **Download & load** shows its source, file, documented size, and
-   destination and free space for review. The desktop app downloads into `user/models/` inside
+2. Local Models checks profile paths and known model stores for quick matches. Choose
+   **Detect local models…** to review where to scan. You can scan known folders, pick folders,
+   or explicitly scan all fixed local drives. **Save scope** saves the choice for later.
+   **Save and scan** starts the scan and shows the paths and progress. You can cancel and
+   keep quick matches and the last completed catalog. The scan skips junctions, other reparse
+   points, system folders and common application caches. It reads filenames, file sizes and
+   the four-byte Radiance signature. **Local files** shows the scan catalog. Files that
+   disappear drop out of the list.
+3. Choose a profile in the displayed results. The load controls show the detected file and
+   selected GPU. **Choose a different model file** lets you browse or paste an absolute
+   `.rad` path. For a missing model, **Review download…** lists files, revisions, known sizes,
+   the destination and available space. The combined size appears when every source reports
+   its size. The desktop app downloads into `user/models/` inside
    your portable folder unless you configured a model store. Deleting the portable folder deletes
    models stored there. To save this download elsewhere, enter an absolute local folder, choose
    **Check folder** and review its available space. Confirm to start Brilliance’s fetcher. The
    app shows bytes, rate and time remaining. **Cancel download** keeps partial files so a later
-   **Download & load** can resume. Closing the app during a download asks whether to cancel it.
+   download can resume. Closing the app during a download asks whether to cancel it.
    For a gated repo, accept its terms at the source and configure the fetcher’s
    usual credentials before starting the dashboard.
-4. **Load settings** lets you override PCI buses, context tokens, parallel requests, and the engine port,
-   or turn drafting off. Blank values keep the defaults. If the engine port is unavailable, enter a
-   different port and retry. Changes apply on the next load.
-5. Open **Startup log** in **Local Models** to see the engine's launch output. **Stop model** asks
-   the managed Radiance process to drain and exit. Closing the browser
+4. Choose GPUs by name and PCI bus. **Advanced load settings** lets you override context tokens,
+   parallel requests and the engine port, or turn drafting off. Blank values keep the defaults.
+   If the engine port is unavailable, enter a different port and retry. Changes apply on the next load.
+5. To check memory before loading, select a built-in one-GPU profile with its detected local model
+   file and choose one discrete GPU explicitly by PCI bus. With the running model stopped, click
+   **Estimate GPU memory**. **Planned GPU memory** shows the weights pool and KV cache budgets
+   for that bus, context and parallel request count. Expand it for arena and scratch space, staging,
+   and expert prefetch budgets. The planner checks current GPU availability before the model loads
+   or an API listener starts. The figures exclude memory already in use and driver overhead.
+   Estimate again after changing the load settings.
+6. **Running Radiance server** shows the running profile and port alongside the profile you are
+   browsing. It reports actual placement and model-held GPU memory when available. The size
+   beside the detected path is the file's size on disk. **Held by model** reports what the engine
+   accounts for at runtime. The KV figure from **Planned GPU memory** is a capacity budget.
+   For a detected profile, **Switch to …** drains the current model and loads the named profile,
+   keeping a compatible discrete GPU selection.
+   Open **Startup log** to see the engine's launch output. **Stop …** drains the named server.
+   Closing the browser
    leaves the companion running. Ctrl-C in the companion’s PowerShell cancels a download or drains
    a started model before exiting.
 
+Choose **Open live monitor** from the running server to view Radiance Fleet in your browser.
+Use the configured key at the Fleet prompt, or expand **Loopback monitor access** to copy the
+temporary key. The browser opens a loopback address without the key. Fleet's **Engine Sandbox**
+tests the server directly. **Chat with … in Desktop Sandbox** opens or continues a Goose chat.
+
 ## Connect a local API client
 
-Before loading a model, expand **Load settings** and choose **Enable local API**.
+Before loading a model, expand **Advanced load settings** and choose **Enable local API**.
 Enter a key reference such as `env:RADIANCE_API_KEY` or `file:C:\Keys\radiance.txt`.
 The environment variable must be available to the app. A key file holds the key
 on one line. A blank reference uses `api_key` in `user/settings.json`. Keep the
@@ -91,13 +112,16 @@ you stop the model. Choose API mode again when you load another model.
 ## Sandbox
 
 Choose a served model in **Sandbox** and send a message. Brilliance Desktop starts a local Goose ACP
-subprocess and streams its reply. **New chat** starts a fresh Goose session. To keep an existing
+subprocess and streams its reply. **New chat** asks before starting a fresh Goose session and keeps
+the previous conversation in History. To keep an existing
 conversation when you change models, wait for the reply to finish and open the current-model button
 in the chat header. Pick a provider, model and, where offered, thinking effort. If you stop the local
-model, the transcript stays visible. Load the next model and apply it in the same chat before sending.
+model, the transcript stays visible. Load the next model and use **Chat with … in Desktop Sandbox**
+to continue an existing local chat. To move an external chat to a local model, use the chat's model picker.
 Review the conversation-sharing notice before switching to an external provider. Brilliance keeps the
 current selection if the new model cannot accept media already in the conversation. **Stop reply**
-cancels the active turn and any pending tool requests.
+cancels the active turn and any pending tool requests. The control shows when stopping starts
+the next turn with fresh context.
 
 Use **Attach files** or drop files on the composer. You can also paste an image into
 the message. The file picker lists the inputs the loaded Radiance chat model supports.
@@ -116,7 +140,7 @@ starts a fresh Goose context for the next message in the same working folder. Us
 Use **Working folder** in Sandbox to choose an existing local folder for Goose. Changing it in an active
 chat opens a fresh chat. A blank path uses a dashboard session folder.
 
-Goose starts in **Approve** mode with the Developer tools. Each tool permission request shows the
+Goose starts with **Ask before using tools** and the Developer tools. Each tool permission request shows the
 operation, its inputs, and the working folder, with **Allow once** and **Deny**. Approved tool calls
 run as your Windows account. Tool requests and outcomes appear inline and under **Tool activity**.
 Use **Goose settings → Tool permissions** for saved rules that apply across chats. The model needs
@@ -180,7 +204,8 @@ Brilliance retains up to 50 chats for 30 days after the last activity in `user/d
 a chat removes its saved context and attachments while preserving files in a working folder you chose.
 
 When Goose reports usage, the composer shows context usage and **Context X-Ray** shows the breakdown
-it provides. **Compact** asks Goose to summarize model context while keeping the readable transcript.
+it provides. Open **Details** on a reply for its available token, cache, timing and cost information.
+**Compact** asks Goose to summarize model context while keeping the readable transcript.
 Compact may be unavailable when the provider manages its own context. Some providers omit usage,
 breakdown, cost or thinking information. Cost is an estimate when displayed. Where a model sends
 thinking separately, expand **Model thinking** to read it.
@@ -215,6 +240,9 @@ inline extension credentials or missing files before running them in Sandbox.
 
 In the packaged desktop, open **Recipes → Schedules** to run a saved recipe on the computer's local
 clock. Select **New schedule**, choose the recipe, provider and model, and enter the cron expression.
+If the picker is empty, choose **Create a recipe** to save a recipe and return to the picker.
+The schedule form and review show the next occurrence in the scheduler's local timezone
+for common daily, weekly and interval expressions. Goose validates the cron when you save.
 Choose **Review schedule**. Check the fixed working folder and tool access, confirm consent for that
 setup, and choose **Approve and schedule**.
 Scheduled recipes use Auto mode, so tools run without asking. Standalone recipes with supplied or
@@ -241,10 +269,11 @@ including browser-only mode or a missing verified Goose server.
 
 ## Run BetterBench
 
-Open **BetterBench**, choose a profile and local model file, and select the
+Open **BetterBench**, choose a **Benchmark model** and local model file, and select the
 phases to run. **Quick** uses BetterBench's smoke preset. You can override the
 GPU buses, context size and parallel requests for the benchmark. Stop the app's
-managed model first. The run starts and drains its own Radiance instance.
+managed model first. **Go to running model** opens its controls without stopping it.
+The run starts and drains its own Radiance instance.
 
 The ZIP includes BetterBench 0.6.1 and its runtime dependencies. For a source
 checkout or a custom setup, `BRILLIANCE_BETTERBENCH_PYTHON` can point to a

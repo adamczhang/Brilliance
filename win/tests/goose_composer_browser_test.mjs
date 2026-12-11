@@ -70,10 +70,14 @@ try {
   const press = async (key) => {
     const windowsVirtualKeyCode = { Enter: 13, Tab: 9, Escape: 27, ArrowDown: 40 }[key];
     for (const type of ["rawKeyDown", "keyUp"]) {
-      await page.send("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode });
+      const enter = type === "rawKeyDown" && key === "Enter";
+      await page.send("Input.dispatchKeyEvent", {
+        type: enter ? "keyDown" : type, key, code: key, windowsVirtualKeyCode, ...(enter ? { text: "\r" } : {}),
+      });
     }
   };
   const type = async (text) => {
+    await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
     await evalPage("(() => {const entry = " + $("#prompt") + "; entry.focus(); entry.value = ''; " +
       "entry.dispatchEvent(new InputEvent('input', { bubbles: true }));})()");
     await page.send("Input.insertText", { text });
@@ -84,10 +88,53 @@ try {
   const fixture = (action) => evalPage("fetch('/api/goose/composer-test', {method:'POST', headers:" +
     "{'X-Brilliance-Dashboard':'1', 'Content-Type':'application/json'}, body: JSON.stringify({action:" +
     JSON.stringify(action) + "})}).then(response => response.ok)");
+  const get = (path) => evalPage(`fetch(${JSON.stringify(path)}, {headers: {'X-Brilliance-Dashboard':'1'}})
+    .then(response => { if (!response.ok) throw new Error(response.status); return response.json(); })`);
 
   await wait(() => evalPage($("#prompt") + "?.disabled === false"), "active Sandbox composer");
+  await evalPage($("#open-welcome") + ".click();" + $("#welcome-start") + ".click()");
+  await wait(() => evalPage("!" + $("#welcome") + ".open && !" + $("#chat") + ".hidden && " +
+    "document.activeElement.id === 'chat-title'"), "Welcome keeps the default Sandbox active");
+  assert.equal(await evalPage("location.hash"), "", "already in Sandbox without a workspace change");
+  await evalPage($('nav a[href="#models"]') + ".click()");
+  await wait(() => evalPage("!" + $("#models") + ".hidden"), "Local Models before Welcome");
+  await evalPage($("#open-welcome") + ".click()");
+  assert.equal(await evalPage($("#welcome-start") + ".textContent"), "Start in Sandbox");
+  await wait(() => evalPage("!" + $("#welcome-hide") + ".disabled"), "Welcome preference available");
+  await evalPage($("#welcome-hide") + ".click()");
+  await wait(async () => (await get("/api/preferences")).preferences.welcome_hidden, "persisted Welcome preference");
+  await press("Escape");
+  await wait(() => evalPage("!" + $("#welcome") + ".open && document.activeElement.id === 'open-welcome'"), "Welcome dismissal");
+  assert(await evalPage("!" + $("#models") + ".hidden"));
+  await evalPage($("#open-welcome") + ".click();" + $("#welcome-start") + ".click()");
+  await wait(() => evalPage("location.hash === '#chat' && !" + $("#chat") + ".hidden && " +
+    "document.activeElement.id === 'chat-title'"), "Welcome landing and focus in Sandbox");
+
+  await evalPage($("#open-goose-settings") + ".click()");
+  await wait(() => evalPage("!" + $("#goose-settings-fields") + ".hidden"), "Goose settings");
+  assert.deepEqual(await evalPage("Array.from(" + $("#goose-mode") + ".options, ({value, text}) => [value, text])"), [
+    ["auto", "Allow tools without asking"], ["approve", "Ask before using tools"],
+    ["smart_approve", "Ask before sensitive tool use"],
+  ]);
+  assert.equal(await evalPage($("#goose-mode") + ".value"), "approve");
+  assert.equal(await evalPage($("#goose-auto-naming") + ".checked"), false);
+  assert.equal(await evalPage($("#goose-provider") + ".selectedOptions[0].label"), "Fixture");
+  assert.equal(await evalPage($("#goose-default-model") + ".value"), "fixture");
+  await evalPage($("#goose-auto-naming") + ".click();" + $("#goose-mode") + ".value = 'smart_approve';" +
+    $("#goose-mode-form") + ".requestSubmit()");
+  await wait(() => evalPage($("#goose-settings-status") + ".textContent === 'Saved.'"), "saved Goose settings")
+    .catch(async error => { throw new Error(error.message + ": " + await evalPage($("#goose-settings-status") + ".textContent")); });
+  assert.equal(await evalPage($("#goose-auto-naming") + ".checked"), true);
+  await press("Escape");
+  await wait(() => evalPage("!" + $("#goose-settings") + ".open"), "closed Goose settings");
+
   await type("/");
-  await wait(() => evalPage($(".composer-options") + ".textContent.includes('/daily')"), "native slash commands");
+  await wait(() => evalPage($(".composer-options") + ".textContent.includes('/daily')"), "native slash commands")
+    .catch(async error => {
+      const state = await evalPage(`[${$("#prompt")}.value, ${$("#prompt")}.disabled,
+        document.activeElement.id, ${$(".composer-options")}.textContent]`);
+      throw new Error(error.message + ": " + JSON.stringify(state));
+    });
   assert(await withinViewport());
   assert.equal(await evalPage($(".composer-options") + ".textContent.includes('/weekly')"), false);
   await press("Escape");
@@ -158,6 +205,135 @@ try {
   assert(await fixture("release"));
   await wait(() => evalPage("Array.from(document.querySelectorAll('.message.user')).some(m => m.textContent.includes('queued follow-up'))"),
     "automatically sent draft");
+  await wait(() => evalPage($("#cancel-chat") + ".hidden"), "queued draft completed");
+
+  await type("hold diagnostics");
+  await press("Enter");
+  await wait(() => evalPage("!" + $("#cancel-chat") + ".hidden"), "streaming diagnostic fixture");
+  assert(await fixture("diagnostics"));
+  assert(await fixture("release"));
+  const details = $("#conversation .message.goose:last-child .context-message-details");
+  await wait(() => evalPage(details + "?.querySelector('dl')?.textContent.includes('Cache-write tokens')"), "reply details");
+  assert.equal(await evalPage(details + ".open"), false);
+  assert.equal(await evalPage(details + ".querySelector('dl').checkVisibility()"), false);
+  assert.equal(await evalPage("document.querySelectorAll('#chat meter').length"), 1);
+  const budget = await evalPage("(4096).toLocaleString()");
+  const indicator = await evalPage($(".sandbox-context button") + ".getAttribute('aria-label')");
+  assert(indicator.includes(budget) && indicator.endsWith("Details"));
+  await evalPage(details + ".querySelector('summary').focus()");
+  await press("Enter");
+  await wait(() => evalPage(details + ".open"), "keyboard expansion of reply details");
+  const stats = await evalPage(`Object.fromEntries(Array.from(${details}.querySelectorAll('dt'),
+    term => [term.textContent, term.nextElementSibling.textContent]))`);
+  assert.deepEqual(stats, { "Generation rate": "21.5 tok/s", "Prompt tokens": "15",
+    "Prompt budget": budget + " tokens", "Generated tokens": "3", "Input tokens": "15",
+    "Output tokens": "3", "Total tokens": "18", "Cache-read tokens": "4", "Cache-write tokens": "0" });
+  await press("Enter");
+  await evalPage($(".sandbox-context button") + ".focus()");
+  await press("Enter");
+  await wait(() => evalPage($(".context-xray") + ".open"), "keyboard access to Context X-Ray");
+  await press("Escape");
+  await wait(() => evalPage("!" + $(".context-xray") + ".open"), "closed Context X-Ray");
+
+  await type("hold for cancellation");
+  await press("Enter");
+  await wait(() => evalPage("!" + $("#cancel-chat") + ".hidden && !" + $("#stop-context-note") + ".hidden"),
+    "context warning before Stop");
+  assert.equal(await evalPage($("#cancel-chat") + ".getAttribute('aria-describedby')"), "stop-context-note");
+  assert.match(await evalPage($("#stop-context-note") + ".textContent"), /fresh context.*stay in the transcript/);
+  await evalPage($("#cancel-chat") + ".click()");
+  await wait(() => evalPage($("#chat-state") + ".textContent.includes('next turn starts with fresh context') && " +
+    $(".edit-prompt") + "?.disabled === false"), "cancelled turn and ready editor");
+  assert(await evalPage($("#stop-context-note") + ".hidden && " +
+    "Array.from(document.querySelectorAll('.message.display-only')).some(row => row.textContent.includes('queued follow-up'))"));
+  assert.equal(await evalPage($(".edit-prompt") + ".textContent"), "Edit cancelled prompt");
+  await evalPage($(".edit-prompt") + ".click()");
+  assert.equal(await evalPage($("#prompt") + ".value"), "hold for cancellation");
+  assert.equal(await evalPage("document.activeElement.id"), "prompt");
+
+  const prior = (await get("/api/chat")).session;
+  const newChat = $("#new-chat-dialog");
+  const openNewChat = () => evalPage($("#clear-chat") + ".click()");
+  const cancelFocused = () => evalPage(newChat + ".open && document.activeElement.value === 'cancel'");
+  const waitReturned = () => wait(() => evalPage("!" + newChat + ".open && document.activeElement.id === 'clear-chat'"),
+    "New chat dismissal and restored focus");
+  await openNewChat();
+  assert(await cancelFocused());
+  assert.match(await evalPage($("#new-chat-title") + ".textContent"), /Brilliance Desktop/);
+  assert.match(await evalPage($("#new-chat-description") + ".textContent"), /History/);
+  await press("Tab");
+  assert.equal(await evalPage("document.activeElement.value"), "start");
+  await press("Escape");
+  await waitReturned();
+  assert.equal((await get("/api/chat")).session, prior);
+  await openNewChat();
+  assert(await cancelFocused());
+  await press("Enter");
+  await waitReturned();
+  assert.equal((await get("/api/chat")).session, prior);
+  assert.equal(await evalPage($("#prompt") + ".value"), "hold for cancellation");
+  await openNewChat();
+  await press("Tab");
+  await press("Enter");
+  await wait(async () => {
+    const chat = await get("/api/chat");
+    return chat.session && chat.session !== prior && chat.state === "ready" &&
+      await evalPage("document.activeElement.id === 'prompt'");
+  }, "confirmed new chat with composer focus");
+  const saved = await get("/api/goose/history/detail?id=" + prior);
+  assert(saved.messages.some(message => message.text === "hold for cancellation" && message.status === "cancelled"));
+
+  const historyRow = $(`#history-list [data-chat=${JSON.stringify(prior)}]`);
+  const historyDetailCleared = `${$("#history-detail")}.hidden && ${$("#saved-messages")}.childNodes.length === 0 &&
+    ${$("#history-page")}.childNodes.length === 0 && !${$("#saved-title")}.textContent &&
+    !${$("#saved-model")}.textContent && ${$("#resume-chat")}.disabled && ${$("#delete-chat")}.disabled`;
+  const openHistoryList = async () => {
+    await evalPage(`${$("#open-history")}.click()`);
+    await wait(() => evalPage(`${$("#history")}.open && !!${historyRow}`), "saved chat in History");
+  };
+  const selectHistoryChat = async () => {
+    await evalPage(`${historyRow}.click()`);
+    await wait(() => evalPage(`!${$("#history-detail")}.hidden && document.activeElement.id === 'saved-title' &&
+      ${$("#saved-messages")}.textContent.includes('hold for cancellation')`), "saved transcript and title focus");
+  };
+  const waitForHistoryClose = () => wait(() => evalPage(`!${$("#history")}.open &&
+    document.activeElement.id === 'open-history' && ${$("#history-list")}.childNodes.length === 0 &&
+    ${historyDetailCleared}`), "closed History with cleared content and restored focus");
+
+  await openHistoryList();
+  await selectHistoryChat();
+  await evalPage(`${$("#close-history")}.click()`);
+  await waitForHistoryClose();
+  await openHistoryList();
+  await selectHistoryChat();
+
+  // Hold the next detail body until History closes and reopens without a selection.
+  await evalPage(`(() => {
+    const fetch = window.fetch;
+    window.fetch = async (...args) => {
+      if (!args[0].startsWith('/api/goose/history/detail?')) return fetch(...args);
+      window.fetch = fetch;
+      const response = await fetch(...args);
+      const detail = await response.json();
+      response.json = () => new Promise(resolve => {
+        window.releaseHistoryDetail = () => {
+          delete window.releaseHistoryDetail;
+          resolve(detail);
+          return new Promise(done => setTimeout(done, 0));
+        };
+      });
+      return response;
+    };
+  })()`);
+  await evalPage(`${historyRow}.click()`);
+  await wait(() => evalPage("typeof window.releaseHistoryDetail === 'function'"), "held History detail response");
+  await press("Escape");
+  await waitForHistoryClose();
+  await openHistoryList();
+  await evalPage("window.releaseHistoryDetail()");
+  assert(await evalPage(`${historyDetailCleared} && ${historyRow}.getAttribute('aria-pressed') === 'false'`),
+    "a detail response from the closed History must not select a chat in the reopened dialog");
+  await selectHistoryChat();
 } finally {
   page?.close();
   if (control) await Promise.race([control.send("Browser.close").catch(() => {}), exited]);

@@ -1,0 +1,18 @@
+# Brilliance profile: Ideogram 4.6 Dev, Adam Zhang's calibrated IQ8R-V4 container (dad-vibes).
+# Fetch and start with .\serve.ps1 ideogram-46-dev-iq8r-v4-1card -Fetch -Bus 6
+# Uses the Radiance 2.9 layout. One image at a time, up to 1,048,576 output pixels and one reference.
+# The model uses the Ideogram Non-Commercial Model Agreement and its Acceptable Use Policy.
+# Read /terms/licenses/ideogram-4.6-non-commercial and /terms/licenses/ideogram-4.6-iq8r-v4-notice.
+# ideogram-4.6-dev-iq8r-v4-radiance-2.9.rad, 23.61 GiB (25,348,116,480 bytes).
+# SHA-256: e0ec5c774286a0f48921e0fc611666b17bfb59c8d67ce1017a9a5f2f6a085916
+# brilliance-fetch: dad-vibes/Ideogram-4.6-dev-IQ8R-V4-Radiance 5c5cf6a783a116b7b74f184b01c2113699e29f17 ideogram-4.6-dev-iq8r-v4-radiance-2.9.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+models:
+  ideogram-4.6-dev:
+    model: D:/models/hf/dad-vibes/Ideogram-4.6-dev-IQ8R-V4-Radiance/ideogram-4.6-dev-iq8r-v4-radiance-2.9.rad
+    tp: 1
+    max-num-seqs: 1
+    image-gen-max-pixels: 1048576
+    image-gen-max-refs: 1

@@ -5,10 +5,12 @@ import json
 import os
 import secrets
 import subprocess
+import sys
 import tempfile
 import threading
 from contextlib import closing, contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from functools import partial
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -20,7 +22,7 @@ from goose_scheduler_live import Dashboard, FakeProvider, Server, file_digest, u
 from goose_models import LOCAL_PROVIDER
 from goose_scheduler_relay import SchedulerRadianceRelay
 from goose_scheduler_runtime import GOOSE_CLI_SHA256, GooseSchedulerRuntime, SchedulerHttp
-from goose_schedules import ROOT
+from goose_schedules import ROOT, next_cron_occurrence
 from user_data import store_json
 
 
@@ -29,6 +31,7 @@ MODEL = "fake-model"
 LOCAL = "minicpm5-2b"
 CRON = "0 0 0 1 1 *"
 HEADER = {"X-Brilliance-Dashboard": "1", "Content-Type": "application/json"}
+PREVIEW_NOW = datetime(2026, 1, 9, 15, 7, 21, tzinfo=timezone.utc)
 
 
 @contextmanager
@@ -119,12 +122,48 @@ def manual(server, schedule, *states, seconds=15):
                  seconds)
 
 
+def check_cron_preview(server):
+    preview_cron = partial(next_cron_occurrence, now=PREVIEW_NOW, zone=timezone.utc)
+    for cron, expected in [
+        ("0 9 * * *", "2026-01-10T09:00:00"),
+        ("0 8 * * MON-FRI", "2026-01-12T08:00:00"),
+        ("0 8 * * 7", "2026-01-11T08:00:00"),
+        ("*/15 * * * *", "2026-01-09T15:15:00"),
+        ("*/10 * * * * *", "2026-01-09T15:07:30"),
+    ]:
+        assert preview_cron(cron) == {"state": "available", "wall_time": expected, "timezone": "UTC (UTC+0000)"}
+    for cron in ("", "0 25 * * *", "*/0 * * * *", "0 9 * * 9"):
+        assert preview_cron(cron)["state"] == "invalid"
+    assert preview_cron(CRON)["state"] == "unavailable"
+    with patch("goose_schedules.unique_local_time", side_effect=[PREVIEW_NOW, None]):
+        assert preview_cron("0 9 * * *")["state"] == "unavailable"
+    with patch("goose_schedules.unique_local_time", side_effect=[PREVIEW_NOW, PREVIEW_NOW.astimezone(
+            timezone(timedelta(hours=1)))]):
+        assert preview_cron("0 9 * * *")["state"] == "unavailable"
+    with patch("goose_schedules.next_cron_occurrence", side_effect=preview_cron):
+        path = "/cron-preview?" + urlencode({"cron": "0 9 * * *"})
+        api(server, path, headers={}, expected=403)
+        assert api(server, path) == preview_cron("0 9 * * *")
+        assert not api(server)["jobs"]
+    print("RESULT schedules-cron-preview pass", flush=True)
+
+
+def seed_benchmark_result(app):
+    folder = app.benchmarks.root / ("a" * 32)
+    folder.mkdir(parents=True)
+    store_json(folder / "run.json", {"schema": 1, "created": PREVIEW_NOW.timestamp(),
+                                    "launch": {"profile": "Fixture", "buses": "3"},
+                                    "phases": ["decode"], "quick": True})
+    store_json(folder / "status.json", {"schema": 1, "phase": "done", "model": "Benchmark fixture"})
+    store_json(folder / "summary.json", {"schema": 1, "combined": {"decode": 12.3, "ttft_p50": 45.6},
+                                        "decode": [{"category": "Synthetic example", "decode_med": 12.3,
+                                                    "ttft_p50": 45.6}], "prefill": [], "concurrency": []})
+
+
 def check_external(goose, lean, root, port, provider, edge=None, evidence=None):
     with companion(goose, lean, root, port) as (server, app, runtime):
         path = configure_provider(app, port)
         required = {"key": "topic", "description": "Subject", "input_type": "string", "requirement": "required"}
-        recipe = make_recipe(app, "External schedule fixture", prompt="Acknowledge {{ topic }}.",
-                             parameters=[{**required, "default": "the fixture"}])
         if edge:
             profile = root / "edge"
             driver = Path(__file__).with_name("goose_schedules_browser_test.mjs")
@@ -134,12 +173,20 @@ def check_external(goose, lean, root, port, provider, edge=None, evidence=None):
                 **json.loads(path.read_bytes()), "name": keyed, "display_name": "Optional key fixture",
                 "requires_auth": True, "api_key_env": keyed.upper() + "_API_KEY",
             })
-            check = subprocess.run(["node", str(driver), str(edge), url, str(profile), recipe, str(evidence)],
-                                   capture_output=True, text=True, encoding="utf-8",
-                                   creationflags=subprocess.CREATE_NO_WINDOW)
+            seed_benchmark_result(app)
+            with (patch("goose_schedules.next_cron_occurrence",
+                        side_effect=partial(next_cron_occurrence, now=PREVIEW_NOW, zone=timezone.utc)),
+                  patch("benchmarks.betterbench_python", return_value=Path(sys.executable)),
+                  patch("benchmarks.scheduler_script", return_value=None)):
+                check = subprocess.run(["node", str(driver), str(edge), url, str(profile), str(evidence)],
+                                       capture_output=True, text=True, encoding="utf-8",
+                                       creationflags=subprocess.CREATE_NO_WINDOW)
             print(check.stdout, end="", flush=True)
             assert check.returncode == 0 and "RESULT schedules-browser pass" in check.stdout, check.stderr
             return
+        check_cron_preview(server)
+        recipe = make_recipe(app, "External schedule fixture", prompt="Acknowledge {{ topic }}.",
+                             parameters=[{**required, "default": "the fixture"}])
         api(server, headers={}, expected=403)
         start = api(server)
         assert start["timezone"] and not start["jobs"]
@@ -149,6 +196,7 @@ def check_external(goose, lean, root, port, provider, edge=None, evidence=None):
         assert "Enter a value" in str(bind(server, tracker, expected=400))
         bound = bind(server, tracker, values={"topic": "bound value"})
         assert "bound value" in bound["definition"]["prompt"]
+        assert bound["next_occurrence"]["state"] == "unavailable"
         assert approve(server, tracker, bound, confirmed=False, expected=400)
         assert not api(server)["jobs"]
         api(server, "/cancel-review", {"review": tracker})

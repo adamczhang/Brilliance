@@ -131,9 +131,13 @@ function controls() {
 }
 
 function notice() {
-  $("bench-notice").textContent = availability?.error || (availability?.observe ? "Open managed Desktop to launch BetterBench."
-    : engineOwned ? "Stop the managed model before launching BetterBench."
+  const showEngineGuard = engineOwned && !availability?.observe && !availability?.error;
+  const message = availability?.error || (availability?.observe ? "Open managed Desktop to launch BetterBench."
+    : showEngineGuard ? "Stop the managed model before launching BetterBench."
     : availability?.scheduled ? "The local scheduler starts this benchmark after approval." : "");
+  const status = $("bench-notice");
+  if (status.textContent !== message) status.textContent = message;
+  $("bench-running-model").hidden = !showEngineGuard;
 }
 
 async function refresh() {

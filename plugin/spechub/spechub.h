@@ -34,7 +34,11 @@ struct RadMtpCoupleProposeCall {
     int64_t        vocab;
     int64_t        ld_idx, ld_val, ld_draw, st_round, st_row;
     int            round;
-    float          q_temp = 1.0f; /* Q = softmax(score / q_temp); 1 = the shortlist's own law */
+    float          q_temp = 1.0f;    /* Q = softmax(score / q_temp); 1 = the shortlist's own law */
+    int32_t*       tokens = nullptr; /* [M] or [M, 1] optional OUT: column k of proposal tokens */
+    int32_t*       prev   = nullptr; /* [M] or [M, 1] optional OUT: next round's prev token */
+    int64_t        ld_tok  = 0;
+    int64_t        ld_prev = 0;
 };
 
 /* The verify's operands: the sampler's own candidate plane, its parameter rows, the bound state
@@ -137,6 +141,8 @@ static inline RAD_SPECHUB_HD void rad_mtp_couple_propose_row(const RadMtpCoupleP
         }
     }
     *reinterpret_cast<RadMtpCoupleState*>(c.state + (c.round - 1) * c.st_round + row * c.st_row) = s;
+    if (c.tokens) c.tokens[row * c.ld_tok] = s.x;
+    if (c.prev)   c.prev[row * c.ld_prev]  = s.x;
 }
 
 /* --draft-verify block (plugin/spechub/rad_mtp_block.h). The sampler marks the chain rows of a request it

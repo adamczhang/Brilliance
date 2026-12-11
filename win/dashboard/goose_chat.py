@@ -109,10 +109,12 @@ class GooseChat:
         return session
 
     def bind(self, model, key, context, workspace=None, record=None, local=True, provider=LOCAL_PROVIDER, vision=False,
-             media=(), *, engine_generation=None, setup=None, client_handlers=None, relay=None):
+             media=(), *, engine_generation=None, setup=None, client_handlers=None, relay=None, if_empty=False):
         with self.lock:
             if not self.command:
                 raise GooseError(self.missing)
+            if if_empty and self.current:
+                raise GooseError("A Sandbox chat opened. Review it before changing its model.")
             if self.current and self.current.operating:
                 raise GooseError("Wait for the current Goose operation before opening another chat.")
             if record and self.current and self.current.id == record["id"]:
@@ -500,6 +502,7 @@ class Session:
         return {"revision": revision, "session": self.id, "state": self.state,
                 "model": self.model, "error": self.error, "busy": self.busy,
                 "cancelling": self.cancelling, "stop_reason": self.stop_reason,
+                "cancel_resets_context": bool(self.busy and not self.replacement and not self.engine_unavailable),
                 "workspace": str(self.workspace),
                 "selected_workspace": str(self.selected_workspace) if self.selected_workspace else "",
                 "context_reset": self.context_reset,

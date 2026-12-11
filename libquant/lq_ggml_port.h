@@ -298,16 +298,22 @@ constexpr int   NGRID_IQ1S = 2048;
 constexpr float IQ1S_DELTA = 0.125f;
 constexpr float IQ1M_DELTA = 0.125f;
 
-extern const uint8_t  kmask_iq2xs[8];
-extern const uint8_t  ksigns_iq2xs[128];
-extern const uint64_t iq2xxs_grid[256];
-extern const uint64_t iq2xs_grid[512];
-extern const uint64_t iq2s_grid[1024];
-extern const uint32_t iq3xxs_grid[256];
-extern const uint32_t iq3s_grid[512];
-extern const int8_t   kvalues_iq4nl[16];
-extern const int8_t   kvalues_mxfp4[16];   /* ggml-common.h's kvalues_fp4: e2m1 doubled */
-extern const uint64_t iq1s_grid[NGRID_IQ1S];
+#if defined(__GNUC__) || defined(__clang__)
+#define LQ_GGML_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define LQ_GGML_HIDDEN
+#endif
+
+extern const uint8_t  kmask_iq2xs[8]             LQ_GGML_HIDDEN;
+extern const uint8_t  ksigns_iq2xs[128]          LQ_GGML_HIDDEN;
+extern const uint64_t iq2xxs_grid[256]           LQ_GGML_HIDDEN;
+extern const uint64_t iq2xs_grid[512]            LQ_GGML_HIDDEN;
+extern const uint64_t iq2s_grid[1024]            LQ_GGML_HIDDEN;
+extern const uint32_t iq3xxs_grid[256]           LQ_GGML_HIDDEN;
+extern const uint32_t iq3s_grid[512]             LQ_GGML_HIDDEN;
+extern const int8_t   kvalues_iq4nl[16]          LQ_GGML_HIDDEN;
+extern const int8_t   kvalues_mxfp4[16]         LQ_GGML_HIDDEN;
+extern const uint64_t iq1s_grid[NGRID_IQ1S]      LQ_GGML_HIDDEN;
 
 /* ================================================================== the quantisers */
 

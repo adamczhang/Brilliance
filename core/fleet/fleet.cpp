@@ -5,6 +5,8 @@
 #include "fleet/policy.h"
 #include "engine.h"
 #include "engine_hostmem.h"
+#include "diag/linkprobe.h"
+#include "gpu_family.h"
 #include "hf_model.h"
 #include "rad_internal.h"
 #include "server/front.h"
@@ -423,10 +425,11 @@ constexpr int64_t kPromoteChunk = (int64_t)64 << 20;
 
 class Fleet final {
 public:
-    explicit Fleet(FleetConfig fc);
+    explicit Fleet(FleetConfig fc, int estimate_bus = -1);
     int run();
 
 private:
+    const int estimate_bus_;
     friend struct FleetConfigCheckTestAccess;
     friend struct FleetHostFillTestAccess;
     friend struct FleetMemoryTestAccess;
@@ -574,6 +577,11 @@ private:
     void   promote_tick();
     /* An idle model makes way for a busy tiered model's experts (§6.7). */
     void   xflex_tick();
+    /* Tells the Front which pool members have room (§8.5): room_beside_busy for each. */
+    void   pool_tick();
+    /* Whether `m`, not serving, could come onto its cards now without a busy model leaving: the
+     * plan its load would make with every busy model kept, and no busy exclusive partner. */
+    bool   room_beside_busy(Model& m, const std::vector<CardRoom>* cached_rooms = nullptr);
     void   yield_op(Model& m);
     int    grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why);
     bool   flex_grow(const std::vector<int>& cards, int64_t bytes);
@@ -666,13 +674,14 @@ private:
         auto it = card_arch_.find(card);
         return it == card_arch_.end() ? std::string() : it->second;
     }
-    /* Group `cards` by GPU architecture in first-seen order; each engine's TP ranks must share
-     * one architecture. */
+    /* Group `cards` by GPU family (gpu_family.h: gfx1200 and gfx1201 are one family) in first-seen
+     * order; each engine's TP ranks must share one family, and each rank then runs the code objects
+     * built for its own card. */
     std::vector<std::vector<int>> group_by_arch(const std::vector<int>& cards) const {
         std::vector<std::string> order;
         std::map<std::string, std::vector<int>> by;
         for (int c : cards) {
-            const std::string a = arch_of(c);
+            const std::string a = gfx_family_key(arch_of(c));
             if (!by.count(a)) order.push_back(a);
             by[a].push_back(c);
         }
@@ -753,6 +762,8 @@ private:
     std::vector<int>  auto_cards_;           /* default pool for unpinned models (discrete-only when any dGPU exists) */
     std::map<int, std::string> card_arch_;   /* card ordinal -> RadDeviceProps::arch */
     std::map<int, std::string> card_name_;   /* card ordinal -> RadDeviceProps::name */
+    std::map<int, std::string> card_bdf_;    /* card ordinal -> PCI address */
+    std::set<int> integrated_cards_;
     std::map<int, int64_t>     card_vram_;   /* card ordinal -> RadDeviceProps::vram_bytes */
     int64_t           headroom_ = 96 * kMiB;
     /* memory.queue-reserve: what each card holds ready, and the most an offload or a last-resort
@@ -765,6 +776,7 @@ private:
     std::string             warming_;     /* the one loading now, under mu_ */
     std::atomic<uint64_t>   fill_wait_ns_{ 0 };   /* no host fill before this (rad_mono_ns) */
     uint64_t                xflex_ns_ = 0;        /* xflex_tick's last pass */
+    uint64_t                pool_ns_ = 0;         /* pool_tick's last pass */
     int64_t                 warm_unloads_ = -1;   /* unloads when the warm-up began */
     int64_t           host_budget_ = 0;    /* memory.host-mib, or 75% of the host: all pinned memory */
     std::atomic<int64_t> host_reserve_{0}; /* host memory loads in flight will pin */
@@ -784,8 +796,8 @@ private:
     std::vector<Reservation>            reserved_;   /* under mu_ */
 };
 
-Fleet::Fleet(FleetConfig fc)
-    : fc_(std::move(fc)),
+Fleet::Fleet(FleetConfig fc, int estimate_bus)
+    : estimate_bus_(estimate_bus), fc_(std::move(fc)),
       op_{ fc_.models.front().cfg.host, fc_.models.front().cfg.api_key,
            fc_.models.front().cfg.allow_hosts, fc_.models.front().cfg.keyless_remote_access },
       caps_cache_(fc_.capabilities_cache),
@@ -1067,23 +1079,23 @@ bool Fleet::choose_cards(Model& m, const Config& cfg, std::vector<int>* out, std
                std::to_string(may.size()) + " are available";
         return false;
     }
-    /* An engine's TP ranks must all share one GPU architecture: partition candidate cards by
-     * architecture and consider only groups with at least `tp` cards. */
+    /* An engine's TP ranks must all share one GPU family: partition candidate cards by family
+     * (gfx1200 + gfx1201 count as one) and consider only groups with at least `tp` cards. */
     std::vector<std::vector<int>> groups = group_by_arch(may);
     groups.erase(std::remove_if(groups.begin(), groups.end(),
                                 [tp](const std::vector<int>& g) { return (int)g.size() < tp; }),
                  groups.end());
     if (groups.empty()) {
         *why = "tp " + std::to_string(tp) + " needs " + std::to_string(tp) +
-               " cards of one architecture; no available architecture group has enough";
+               " cards of one GPU family; no available family has enough";
         return false;
     }
     if (!use_broker()) {
         out->assign(groups.front().begin(), groups.front().begin() + tp);
         return true;
     }
-    /* The room plan and the fallback below see only cards of one architecture within what this
-     * model may use, so a model is never planned onto another card or split across architectures. */
+    /* The room plan and the fallback below see only cards of one GPU family within what this
+     * model may use, so a model is never planned onto another card or split across families. */
     const std::vector<CardRoom> all_rooms = rooms();
     const int64_t guess = first_guess(m.claim, cfg);
     std::vector<Resident> res = residents(&m);
@@ -1098,9 +1110,14 @@ bool Fleet::choose_cards(Model& m, const Config& cfg, std::vector<int>* out, std
         for (const CardRoom& c : all_rooms)
             if (std::find(grp.begin(), grp.end(), c.card) != grp.end()) open.push_back(c);
         if ((int)open.size() < tp) continue;
+        int64_t grp_guess = guess;
+        if (m.claim == 0) {
+            if (const int64_t smallest = smallest_card(grp); smallest != INT64_MAX)
+                grp_guess = std::min(grp_guess, smallest / 10 * 9);
+        }
         RoomPlan plan;
         std::string w;
-        if (!plan_room(open, res, tp, guess, m.entry.priority, forced, m.last_cards, nullptr,
+        if (!plan_room(open, res, tp, grp_guess, m.entry.priority, forced, m.last_cards, nullptr,
                        &plan, &w))
             continue;
         int hits = 0;
@@ -2290,6 +2307,25 @@ int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why)
         claim = flex_claim(ask.need, ask.want, ask.kv_fixed, ask.kv_ceiling, ask.kv_one,
                            ask.max_tokens, ask.experts, ask.expert_floor, m.entry.flex.kv_min_tokens,
                            m.entry.flex.experts_min_mib);
+        /* If a model's one-sequence KV floor (kv_one) pushes its claim past the entire physical
+         * card (e.g. an image generator with default max-model-len on a 32 GiB card), no eviction
+         * can ever satisfy `claim`. Cap upfront to the card's usable VRAM when the hard floor
+         * (without kv_one) fits, so make_room() plans an achievable eviction instead of failing
+         * and ping-ponging across cards. */
+        const int64_t card_cap = smallest_card(ask.cards);
+        if (ask.kv_one > ask.kv_fixed && card_cap != INT64_MAX && claim > card_cap) {
+            int64_t max_hr = 0;
+            for (int c : ask.cards) max_hr = std::max(max_hr, headroom_on(c));
+            const int64_t hard_floor = std::max<int64_t>(ask.need - ask.kv_one + ask.kv_fixed, 0);
+            const int64_t usable = std::max<int64_t>(card_cap - max_hr - 1024 * kMiB, 0);
+            if (usable >= hard_floor + kMiB) {
+                RAD_INFO("model %s: fleet claim capped from %s to %s for card(s) %s "
+                         "(below one full-length sequence's cache floor; cache will size to fit)",
+                         m.entry.name.c_str(), humanb(claim).c_str(), humanb(usable).c_str(),
+                         cards_str(ask.cards).c_str());
+                claim = usable;
+            }
+        }
     }
     /* The model now holds the lock itself, so it stops counting as a bring-up in progress and
      * its provisional reservation is dropped while it plans the exact claim. */
@@ -2333,7 +2369,8 @@ int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why)
                     std::find(excl.begin(), excl.end(), o.entry.name) != excl.end();
                 const int oop = o.op.load();
                 const bool busy = (oop == kLoad || oop == kRestore);
-                if (((o.resident || o.parked) && (touches(o.cards, need) || is_excl)) ||
+                if ((o.resident && (touches(o.cards, need) || is_excl)) ||
+                    (o.parked && is_excl) ||
                     (busy && (o.cards.empty() || touches(o.cards, need) || is_excl))) {
                     others = true;
                     break;
@@ -2375,7 +2412,8 @@ int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why)
     if (wrc < 0 && !g_stop.load() && cards_of(m).size() > ask.cards.size()) {
         /* If another card can now serve this model (either because we just learned a larger real
          * claim than the initial file-size guess, or because a higher-priority/pinned model landed
-         * on ask.cards while we were starting), retry load_op() so choose_cards() moves to it. */
+         * on ask.cards while we were starting), retry load_op() so choose_cards() moves to it.
+         * Never ping-pong across equal-sized cards when claim exceeds the physical card capacity. */
         const int64_t cap = smallest_card(ask.cards);
         const int64_t learned = (cap != INT64_MAX) ? std::min(claim, cap) : claim;
         std::lock_guard<std::recursive_mutex> room(room_mu_);
@@ -2385,23 +2423,32 @@ int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why)
         }
         std::vector<int> alt;
         std::string alt_why;
-        if (choose_cards(m, m.entry.cfg, &alt, &alt_why) && alt != ask.cards)
-            m.room_retry.store(true);
+        if (choose_cards(m, m.entry.cfg, &alt, &alt_why) && alt != ask.cards) {
+            const int64_t alt_cap = smallest_card(alt);
+            if (claim <= cap || (alt_cap != INT64_MAX && alt_cap >= claim))
+                m.room_retry.store(true);
+        }
     }
     if (eng) eng->bringup_resume();
     if (wrc < 0) {
-        const auto excl = group_partners(m.entry.name, Group::Kind::Exclusive);
-        std::lock_guard<std::mutex> lk(mu_);
-        m.room_why = *why;   /* Brilliance: for load_op's failure */
-        for (const Reservation& r : reserved_)
-            if (r.m != &m && r.claim > 0 && r.m->starting.load() && touches(r.cards, need))
-                m.room_retry.store(true);
-        for (const auto& mp : models_) {
-            const Model& o = *mp;
-            if (&o == &m) continue;
-            if (std::find(excl.begin(), excl.end(), o.entry.name) != excl.end() &&
-                (o.starting.load() || o.op.load() == kLoad || o.op.load() == kRestore))
-                m.room_retry.store(true);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            m.room_why = *why;
+        }
+        const int64_t cap = smallest_card(ask.cards);
+        if (cap == INT64_MAX || claim <= cap) {
+            const auto excl = group_partners(m.entry.name, Group::Kind::Exclusive);
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const Reservation& r : reserved_)
+                if (r.m != &m && r.claim > 0 && r.m->starting.load() && touches(r.cards, need))
+                    m.room_retry.store(true);
+            for (const auto& mp : models_) {
+                const Model& o = *mp;
+                if (&o == &m) continue;
+                if (std::find(excl.begin(), excl.end(), o.entry.name) != excl.end() &&
+                    (o.starting.load() || o.op.load() == kLoad || o.op.load() == kRestore))
+                    m.room_retry.store(true);
+            }
         }
         return wrc;
     }
@@ -2439,6 +2486,7 @@ void Fleet::fail(Model& m, const std::string& why, bool planned) {
 bool Fleet::start_op(Model& m, int op) {
     int expect = kIdle;
     if (!m.op.compare_exchange_strong(expect, op)) return false;
+    if (op == kLoad || op == kRestore) front_.loading(m.entry.name);
     if (m.worker.joinable()) m.worker.join();
     m.worker = std::thread([this, &m, op] {
         if (op == kLoad) load_op(m);
@@ -2685,7 +2733,7 @@ void Fleet::load_op(Model& m) {
      * startup-immutable copy, upstream #946). */
     cfg.card_headroom_mib = card_headroom_for(card_headroom_mib_, m.entry);
     if (cfg.proceed_incompatible) Engine::print_unsupported_banner();
-    if (!resolve_hf_model(cfg)) {
+    if (estimate_bus_ < 0 && !resolve_hf_model(cfg)) {
         fail(m, "its repository could not be fetched (see the log)");
         return;
     }
@@ -2821,14 +2869,14 @@ void Fleet::load_op(Model& m) {
     auto watch = std::make_unique<StallWatch>("startup", 120000);
     m.room_retry.store(false);
     const int s = e->start();
-    if (s < 0) {
+    if (s < 0 || estimate_bus_ >= 0) {
         watch.reset();
         /* Brilliance (rc-fixes): --plan-only stopped it on purpose with its plan admitted. */
-        const bool planned = e->plan_only_admitted();
+        const bool planned = e->plan_only_admitted() && (estimate_bus_ < 0 || s == RAD_E_CANCELLED);
         /* Out of memory while other loads were starting beside it: the room it was granted was
          * someone's in flight, so it starts again rather than fail what is queued for it. */
         const bool beside = s == RAD_E_NOMEM && loads_in_flight_.load() > 1;
-        const bool retry = !planned && (m.room_retry.exchange(false) || beside) &&
+        const bool retry = estimate_bus_ < 0 && !planned && (m.room_retry.exchange(false) || beside) &&
                            m.room_retries < 20 && !m.warm.load();
         if (!retry && !m.warm.load()) e->print_startup_report(s);
         drop_reservation();
@@ -2870,6 +2918,7 @@ void Fleet::load_op(Model& m) {
             room = m.room_why;
         }
         if (planned) fail(m, "--plan-only: the plan was admitted and nothing was loaded", true);
+        else if (s >= 0) fail(m, "GPU memory estimate failed to stop at the plan boundary");
         else if (s == RAD_E_NOMEM && !room.empty()) fail(m, "the fleet has no room for it: " + room);
         else fail(m, std::string("startup failed with ") + rad_strerror(s) + " (see the log)");
         return;
@@ -3137,6 +3186,96 @@ void Fleet::xflex_tick() {
     }
 }
 
+void Fleet::pool_tick() {
+    const uint64_t now = rad_mono_ns();
+    if (fc_.virtuals.empty() || now - pool_ns_ < 500ull * 1000 * 1000) return;
+    pool_ns_ = now;
+    std::vector<CardRoom> all;
+    bool have_rooms = false;
+    for (const VirtualEntry& v : fc_.virtuals)
+        for (const std::string& n : v.members)
+            if (Model* m = find(n)) {
+                bool check = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    check = (!m->engine || m->parked) && m->op.load() == kIdle;
+                }
+                if (!check) {
+                    front_.set_room(n, false);
+                    continue;
+                }
+                if (!have_rooms) {
+                    all = rooms();
+                    have_rooms = true;
+                }
+                front_.set_room(n, room_beside_busy(*m, &all));
+            }
+}
+
+bool Fleet::room_beside_busy(Model& m, const std::vector<CardRoom>* cached_rooms) {
+    int64_t claim = 0;
+    std::vector<int> last;
+    bool parked = false;
+    int parked_owner = -1;
+    std::vector<int> parked_cards;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if ((m.engine && !m.parked) || m.op.load() != kIdle) return false;
+        claim = m.claim;
+        last = m.last_cards;
+        if (m.parked && m.engine) {
+            parked = true;
+            parked_owner = m.engine->owner();
+            parked_cards = m.cards;
+        }
+    }
+    const int tp = std::max(m.entry.cfg.tp, 1);
+    std::vector<Resident> res = residents(&m);
+    for (Resident& r : res) r.keep = r.keep || r.busy;
+    keep_partners(m, &res);
+    /* An exclusive partner leaves whatever happens: there is no room while one is busy, or at
+     * work of its own (absent from the residents). */
+    const std::vector<size_t> forced = exclusive_victims(m);
+    for (size_t id : forced) {
+        bool idle = false;
+        for (const Resident& r : res) {
+            const std::vector<size_t> ids = unit_ids(r);
+            if (std::find(ids.begin(), ids.end(), id) != ids.end()) idle = !r.busy;
+        }
+        if (!idle) return false;
+    }
+    const std::vector<CardRoom> owned = cached_rooms ? std::vector<CardRoom>() : rooms();
+    const std::vector<CardRoom>& all = cached_rooms ? *cached_rooms : owned;
+    if (parked && parked_owner >= 0 && !parked_cards.empty()) {
+        const std::map<int, int64_t> need = dev_page_out_bytes(
+            parked_owner, m.entry.park.restore == ParkSpec::Restore::Live);
+        int64_t need_per_card = 0;
+        for (const auto& [c, bytes] : need) need_per_card = std::max(need_per_card, bytes);
+        RoomPlan plan;
+        std::string why;
+        if (plan_room(all, res, (int)parked_cards.size(), need_per_card, m.entry.priority, forced,
+                      last, &parked_cards, &plan, &why))
+            return true;
+    }
+    const int64_t guess = first_guess(claim, m.entry.cfg);
+    for (const std::vector<int>& grp : group_by_arch(cards_of(m))) {
+        std::vector<CardRoom> open;
+        for (const CardRoom& c : all)
+            if (std::find(grp.begin(), grp.end(), c.card) != grp.end()) open.push_back(c);
+        int64_t grp_guess = guess;
+        if (claim == 0) {
+            if (const int64_t smallest = smallest_card(grp); smallest != INT64_MAX)
+                grp_guess = std::min(grp_guess, smallest / 10 * 9);
+        }
+        RoomPlan plan;
+        std::string why;
+        if ((int)open.size() >= tp && plan_room(open, res, tp, grp_guess, m.entry.priority, forced,
+                                                last, nullptr, &plan, &why))
+            return true;
+    }
+    return false;
+}
+
 void Fleet::yield_op(Model& m) {
     std::map<int, int64_t> want;
     std::string who;
@@ -3293,8 +3432,8 @@ std::string Fleet::check(const std::string& text, const std::string& origin, Fle
             if (tp > (int)max_same_arch) {
                 if (tp <= (int)avail.size())
                     return "models." + e.name + ": tp " + std::to_string(tp) + " needs " +
-                           std::to_string(tp) + " cards of one architecture; at most " +
-                           std::to_string(max_same_arch) + " share an architecture among " +
+                           std::to_string(tp) + " cards of one GPU family; at most " +
+                           std::to_string(max_same_arch) + " share a family among " +
                            cards_str(avail);
                 return "models." + e.name + ": tp " + std::to_string(tp) + " needs " +
                        std::to_string(tp) + " cards; " + std::to_string(avail.size()) +
@@ -3473,9 +3612,11 @@ std::string Fleet::reload(bool warm_only, json* report) {
         front_.seed_caps(e.name, caps_cache_.recall(e));
     }
     /* Virtual ids follow the file: (re)register the ones it names, drop the ones it does not. */
-    for (const VirtualEntry& v : nf.virtuals)
+    for (const VirtualEntry& v : nf.virtuals) {
         front_.add(v.name, v.aliases, nf.load_timeout_ms, false, v.members, false, 0, v.balance,
                    {}, {}, v.metadata);
+        front_.set_spill(v.name, v.spill);
+    }
     for (const VirtualEntry& v : fc_.virtuals)
         if (!std::any_of(nf.virtuals.begin(), nf.virtuals.end(),
                          [&](const VirtualEntry& w) { return w.name == v.name; }) &&
@@ -3540,22 +3681,44 @@ std::string Fleet::describe(const std::string& name) {
             json by = json::object();
             const int owner = m.engine->owner();
             if (m.resident || m.parked) {
+                int64_t live_total = 0;
+                json live_by = json::object();
                 for (int c : m.cards) {
                     int64_t n = 0;
                     if (m.parked) {
                         const auto it = m.out.find(c);
                         n = m.charge - (it == m.out.end() ? 0 : it->second);
                     } else {
-                        n = m.charge + m.engine->flex_bytes() -
-                            (m.in_place ? dev_page_live_bytes(owner, c) : 0);
+                        const int64_t live = dev_page_live_bytes(owner, c);
+                        if (live > 0) {
+                            live_total += live;
+                            live_by[std::to_string(c)] = live;
+                        }
+                        n = m.charge + m.engine->flex_bytes() - (m.in_place ? live : 0);
                     }
                     by[std::to_string(c)] = std::max<int64_t>(n, 0);
+                }
+                if (m.resident) {
+                    j["host_read_bytes"] = live_total;
+                    if (!live_by.empty()) j["host_read_bytes_by_card"] = live_by;
                 }
             } else {
                 for (int c : cards_)
                     if (const int64_t n = dev_owner_bytes(owner, c); n > 0) by[std::to_string(c)] = n;
             }
             if (!by.empty()) j["vram_bytes_by_card"] = by;
+        }
+        /* An engine neither serving nor parked is loading: how far its start has come. */
+        if (m.engine && !m.resident && !m.parked) {
+            static const char* const kPhases[] = { "preparing", "reading", "starting" };
+            const LoadProgress& p = m.engine->load_progress();
+            json lp = { { "phase", kPhases[p.phase.load()] } };
+            /* The total before the count: a count read after it is never past it. */
+            if (const int64_t total = p.total.load(); total > 0) {
+                lp["read_bytes"] = p.read.load();
+                lp["total_bytes"] = total;
+            }
+            j["load_progress"] = lp;
         }
         j["parks"] = m.parks;
         j["restores"] = m.restores;
@@ -3678,6 +3841,12 @@ std::string Fleet::metrics() {
                if (!m.resident && !m.parked) return std::string("0");
                return std::to_string(std::max<int64_t>(m.charge - m.most_out(), 0));
            });
+    family("radiance_fleet_host_read_bytes", "gauge",
+           "Bytes of the model's weights currently read from host memory in place.",
+           [](const Model& m) {
+               if (!m.engine || !m.resident) return std::string("0");
+               return std::to_string(std::max<int64_t>(dev_page_live_bytes(m.engine->owner()), 0));
+           });
     return o;
 }
 
@@ -3794,6 +3963,9 @@ json Fleet::status(bool probe_idle_cards) {
         const bool empty = card_empty(c, nullptr);
         const bool skip_probe = suspended || (!probe_idle_cards && empty);
         json o = { { "card", c } };
+        const auto bdf = card_bdf_.find(c);
+        if (bdf != card_bdf_.end() && !bdf->second.empty()) o["bdf"] = bdf->second;
+        o["integrated"] = integrated_cards_.count(c) != 0;
         if (skip_probe) {
             const auto vit = card_vram_.find(c);
             const int64_t total = vit != card_vram_.end() ? vit->second : 0;
@@ -4121,6 +4293,7 @@ void Fleet::loop() {
         fill_tick();
         promote_tick();
         xflex_tick();
+        pool_tick();
     }
     std::deque<std::function<void(bool)>> leftover;
     {
@@ -4191,10 +4364,19 @@ int Fleet::run() {
         RAD_ERR("no usable card");
         return 1;
     }
+    if (estimate_bus_ >= 0 && (rad_dev_count() != 1 || usable.size() != 1 || dev_integrated(usable.front()) ||
+                               diag::link_bus_of(dev_pci_address(usable.front())) != estimate_bus_)) {
+        RAD_ERR("GPU memory estimate requires exactly one visible discrete GPU on PCI bus %d", estimate_bus_);
+        return 2;
+    }
     card_arch_.clear();
     card_name_.clear();
+    card_bdf_.clear();
+    integrated_cards_.clear();
     card_vram_.clear();
     for (int c : usable) {
+        card_bdf_[c] = dev_pci_address(c);
+        if (dev_integrated(c)) integrated_cards_.insert(c);
         RadDeviceProps p{};
         if (rad_dev_props(c, &p) == RAD_OK) {
             card_arch_[c] = p.arch;
@@ -4250,8 +4432,8 @@ int Fleet::run() {
         const int tp = local_cards(e.cfg);   /* Brilliance: a PPC rank holds one card */
         if (tp > (int)max_same_arch) {
             if (tp <= (int)avail.size())
-                RAD_ERR("models.%s: tp %d needs %d cards of one architecture; at most %zu share "
-                        "an architecture among %s", e.name.c_str(), e.cfg.tp, tp, max_same_arch,
+                RAD_ERR("models.%s: tp %d needs %d cards of one GPU family; at most %zu share "
+                        "a family among %s", e.name.c_str(), e.cfg.tp, tp, max_same_arch,
                         cards_str(avail).c_str());
             else
                 RAD_ERR("models.%s: tp %d needs %d cards; %zu are available", e.name.c_str(),
@@ -4290,9 +4472,11 @@ int Fleet::run() {
     /* Brilliance: Ctrl-C, Ctrl-Break and the console closing drain like SIGINT and SIGTERM, and a
      * second one ends the process (os::on_terminate). Windows has no SIGHUP: a named event takes its
      * place (os::on_reload; win\tools\reload-server.ps1 sets it), beside POST /admin/reload. */
-    rad::stoplog::arm_from_env();   /* before the handler: a stop records from its first moment */
-    rad::os::on_terminate(on_stop);
-    rad::os::on_reload(on_hup);
+    if (estimate_bus_ < 0) {
+        rad::stoplog::arm_from_env();   /* before the handler: a stop records from its first moment */
+        rad::os::on_terminate(on_stop);
+        rad::os::on_reload(on_hup);
+    }
 #else
     rad::stoplog::arm_from_env();
     struct sigaction sa {};
@@ -4323,9 +4507,11 @@ int Fleet::run() {
     }
     /* Virtual ids (docs/MULTIMODEL.md §8.5) join after the models: their members must be entries
      * too, and a virtual name of its own loads nothing until a request routes through it. */
-    for (const VirtualEntry& v : fc_.virtuals)
+    for (const VirtualEntry& v : fc_.virtuals) {
         front_.add(v.name, v.aliases, fc_.load_timeout_ms, false, v.members, false, 0, v.balance,
                    {}, {}, v.metadata);
+        front_.set_spill(v.name, v.spill);
+    }
     front_.set_demand([this](const std::string& n) { demand(n); });
     front_.set_caps_learnt([this](const std::string& n, const std::string& caps) {
         caps_cache_.remember(n, caps);
@@ -4361,6 +4547,11 @@ int Fleet::run() {
         m->op.store(kIdle);
         if (m->engine) ++up;
         else if (m->planned.load()) ++planned;
+    }
+    if (estimate_bus_ >= 0) {
+        // A planning process never reaches the listener, even if startup did not run a plan.
+        stop_all();
+        return !g_stop.load() && planned == 1 && up == 0 ? 0 : 1;
     }
     if (g_stop.load() || (!preload.empty() && up == 0)) {
         /* Brilliance (rc-fixes): every model the start needed stopped at --plan-only with its
@@ -4419,11 +4610,17 @@ int Fleet::run() {
 
 }  // namespace
 
-int run(FleetConfig& fc) {
+int run(FleetConfig& fc, int estimate_bus) {
+#if defined(_WIN32)
+    if (estimate_bus >= 0) {
+        rad::stoplog::arm_from_env();
+        rad::os::on_terminate(on_stop);
+    }
+#endif
     /* Brilliance: the terms-of-use page, read before anything loads; a file the operator named
      * that cannot be served stops the start (server::load_terms_page). */
     if (server::load_terms_page(fc.models.front().cfg.terms_file) < 0) return 2;
-    Fleet f(std::move(fc));
+    Fleet f(std::move(fc), estimate_bus);
     return f.run();
 }
 

@@ -254,6 +254,8 @@ param(
   # PROCESS PER CARD (above): plan the profile both ways and print the advice; start nothing.
   [switch]$Advise,
   [string]$AdviseDir = '',
+  # Desktop only: plan one local model on the explicit PCI bus, with no listener.
+  [string]$EstimateDir = '',
   # UPDATING (above): the newest release, or with -Rollback the previous version.
   [switch]$Update,
   [switch]$Rollback,
@@ -269,6 +271,22 @@ param(
 $Bus = $Bus -join ','
 $Device = $Device -join ','
 $ErrorActionPreference = 'Stop'
+$estimating = $PSBoundParameters.ContainsKey('EstimateDir')
+if ($estimating) {
+  $other = @($PSBoundParameters.Keys | Where-Object { $_ -notin 'EstimateDir', 'Profile', 'Model', 'Bus', 'Draft', 'Exe', 'NoPrompt' })
+  $estimateBus = $Bus -join ','
+  if ($other.Count -or -not $EstimateDir -or -not $Profile -or -not $Model -or $estimateBus -notmatch '^[0-9]{1,3}$' -or
+      [int]$estimateBus -gt 255 -or ($Draft -and $Draft -ne 'off')) {
+    throw 'GPU memory estimation takes a profile, a local model and one explicit decimal PCI bus.'
+  }
+  $estimateBus = [int]$estimateBus
+  $NoPrompt = $true
+  $ApiKey = 'off'
+  $Listen = '127.0.0.1'
+  if ($env:BRILLIANCE_SERVE_TEST_NO_START -eq '1') {
+    throw 'GPU memory estimation is disabled by BRILLIANCE_SERVE_TEST_NO_START.'
+  }
+}
 
 # ===================================================================================== -Update
 # libexec\brilliance\update.ps1 in a package (win\libexec\update.ps1 in a checkout, which it refuses
@@ -372,7 +390,7 @@ if ($KeepParts -and -not $Fetch) { throw '-KeepParts keeps the parts -Fetch join
 
 # THE NOTICE (UPDATING above): one line when a newer release is on this install's channel, read
 # from the cache the once-a-day check writes; never a network request here.
-if (-not $service -and $updScript) { & $updScript -Notice -PackageDir $PSScriptRoot }
+if (-not ($service -or $estimating) -and $updScript) { & $updScript -Notice -PackageDir $PSScriptRoot }
 # FIRST RUN: no settings.json yet, a package (not a checkout), a start in this console that a person
 # can answer: one line offers -Setup. Enter goes on with the defaults and writes a settings.json with
 # no values, so it is not asked again. Never under -Background, -Install, -Check, -WhatIf, -Advise or
@@ -928,6 +946,13 @@ function Get-HipDevices([switch]$Whole) {
       # Never ended by force: it has the HIP runtime loaded, and ending a process inside the graphics
       # driver can leave the cards unusable until Windows restarts. It ends when the driver answers.
       $script:hipProbeFatal = $true
+      if ($estimating) {
+        Write-Host "serve: GPU inventory is still waiting for the driver (PID $($p.Id))."
+        # Keep Desktop's operation slot while the helper still has HIP open.
+        $p.WaitForExit()
+        Remove-Item -LiteralPath $outFile, "$outFile.part" -Force -ErrorAction SilentlyContinue
+        throw 'the HIP runtime did not answer in time while listing the cards'
+      }
       throw ("the HIP runtime did not answer within $limitS s while listing the cards (helper pid $($p.Id), left running). " +
              "The graphics driver may be busy: another program (a game, another GPU app) may be holding a card. " +
              "Close it or restart Windows, then try again. (BRILLIANCE_SERVE_HIP_TIMEOUT_S sets the limit.)")
@@ -1035,6 +1060,10 @@ if ($null -ne $devs) {
       $seen += $d[0]
     }
   } else { $seen = $devs }
+}
+if ($estimating -and ($null -eq $seen -or @($seen).Count -ne 1 -or $seen[0].Integrated -or
+    @($devs | Where-Object { $_.Bus -eq $estimateBus }).Count -ne 1)) {
+  throw 'GPU memory estimation needs exactly one unambiguous discrete HIP device on the selected PCI bus.'
 }
 $cardLines = New-Object System.Collections.Generic.List[string]
 $cardLines.Add("cards ($how)$(if ($mask) { ": HIP_VISIBLE_DEVICES=$mask" } else { ': HIP_VISIBLE_DEVICES not set' })")
@@ -1387,7 +1416,7 @@ function Resolve-Companions {
       continue
     }
     $plan = $null
-    if ($c.Source) {
+    if ($c.Source -and -not $estimating) {
       $d = Get-FetchDest $c.Source
       Write-Host "serve:   It comes from $($c.Source.Repo) at $($c.Source.Rev)$(if ($c.Source.File) { ", the file $($c.Source.File)" }), into $($d.Dest). The fetcher's plan:"
       $plan = Invoke-HfGet $c.Source -Plan -Capture
@@ -1395,7 +1424,7 @@ function Resolve-Companions {
       foreach ($l in $plan.Lines) {
         if ($l -match '; ([\d,]+) bytes \(([\d.,]+) GiB\) to fetch') { $size = "$($Matches[1]) bytes, $($Matches[2]) GiB" }
       }
-    } else {
+    } elseif (-not $c.Source) {
       Write-Host "serve:   The profile names no download for it (no brilliance-fetch-draft line in the model's entry)."
     }
     $yes = $null
@@ -1826,6 +1855,31 @@ if ($Check) {
     }
   } finally { Restore-RunEnv; $ErrorActionPreference = 'Stop' }
   exit $rc
+}
+if ($estimating) {
+  $dir = (Resolve-Path -LiteralPath $EstimateDir).Path
+  $base = Join-Path $dir 'plan'
+  $start = @{
+    FilePath = $exePath
+    ArgumentList = "--estimate-gpu-memory $estimateBus --config $(Quote-Arg $yaml)"
+    WindowStyle = 'Hidden'
+    RedirectStandardOutput = (Join-Path $dir 'plan.stdout.log')
+    RedirectStandardError = (Join-Path $dir 'plan.stderr.log')
+    PassThru = $true
+  }
+  Set-RunEnv @{ BRILLIANCE_PLAN_FIGURES = $base }
+  try { $child = Start-Process @start } finally { Restore-RunEnv }
+  if (-not $child.WaitForExit(90000)) {
+    Write-Host "serve: GPU memory estimation timed out; requesting Ctrl-Break (PID $($child.Id))."
+    try {
+      & (Join-Path $PSScriptRoot 'tools\stop-server.ps1') -ProcessId $child.Id -Exe $exePath -WaitS 15
+    } finally {
+      # A stuck process retains the Desktop operation slot until it actually leaves.
+      $child.WaitForExit()
+    }
+    exit 124
+  }
+  exit $child.ExitCode
 }
 if ($Advise) {
   # The advisor's profile half (core\ppc\advise.h): two --plan-only starts of the profile as it is

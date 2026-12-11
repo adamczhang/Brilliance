@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
@@ -90,8 +91,6 @@ __device__ __forceinline__ void embed_lookup_q_body(
         else                  dst[0] = 0;
         return;
     }
-    /* Brilliance: `sc_row`: one scale an entry of the table (a row scale plane, Hy4-flash's
-     * Engram), read at the row's own index; otherwise the table's single scale. */
     const uint32_t si = sc_row ? (uint32_t)id : 0u;
     const float s = !sc ? 1.0f : sc_f32 ? ((const float*)sc)[si] : bf16_to_f32(((const uint16_t*)sc)[si]);
     const size_t at = (size_t)id * n_embd + j;
@@ -305,17 +304,17 @@ __global__ __launch_bounds__(kThreads) void rmsnorm_p_kernel(
 // pairwise; 1 is the plain sum.
 //
 // r4dchain_binary is the chained form (r4d_chain.h), taken at decode heights.
-template <class CH = GenUnchained>
+template <class CH = GenUnchained, typename TB = uint16_t>
 __global__ __launch_bounds__(kThreads) void binary_kernel(
-    const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, uint16_t* __restrict__ y,
+    const uint16_t* __restrict__ a, const TB* __restrict__ b, uint16_t* __restrict__ y,
     uint32_t n, uint32_t a_ld, uint32_t b_ld, uint32_t y_ld, int mul, uint32_t b_step, float div) {
     if constexpr (CH::on) gen_chain_wait_vec();
     const uint32_t m = blockIdx.x;
     const uint16_t* __restrict__ ar = a + (size_t)m * a_ld;
-    const uint16_t* __restrict__ br = b + (size_t)m * b_ld;
+    const TB* __restrict__ br = b + (size_t)m * b_ld;
     uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
     for (uint32_t i = threadIdx.x; i < n; i += kThreads) {
-        const float u = bf16_to_f32(ar[i]), v = bf16_to_f32(br[i * b_step]);
+        const float u = bf16_to_f32(ar[i]), v = act_f32(br[i * b_step]);
         float r = mul ? u * v : u + v;
         if (div != 1.0f) r = bf16_to_f32(f32_to_bf16(r)) / div;
         yr[i] = f32_to_bf16(r);
@@ -326,10 +325,11 @@ __global__ __launch_bounds__(kThreads) void binary_kernel(
 // The f32 form (a video decoder's residual stream, a vocoder's branch mean), with the same
 // broadcast rule and `div`. Flat over the M x n extent: a vocoder's last stages are a few channels
 // over a million rows, which a workgroup a row would leave mostly idle. `y` may be `a` (an
-// in-place residual): each element is read before it is written, by the same thread.
-template <class CH = GenUnchained>
+// in-place residual): each element is read before it is written, by the same thread. `b` may be
+// bf16 (a bf16 projection added into an f32 stream), widened exactly on load as libref reads it.
+template <class CH = GenUnchained, typename TB = float>
 __global__ __launch_bounds__(kThreads) void binary_f32_kernel(
-    const float* __restrict__ a, const float* __restrict__ b, float* y, uint32_t n,
+    const float* __restrict__ a, const TB* __restrict__ b, float* y, uint32_t n,
     uint32_t a_ld, uint32_t b_ld, uint32_t y_ld, int mul, uint32_t b_step, float div,
     uint64_t total) {
     if (CH::on) gen_chain_wait_vec();
@@ -337,7 +337,7 @@ __global__ __launch_bounds__(kThreads) void binary_f32_kernel(
          t += (uint64_t)gridDim.x * kThreads) {
         const uint64_t m = t / n;
         const uint32_t i = (uint32_t)(t - m * n);
-        const float u = a[m * a_ld + i], v = b[m * b_ld + (size_t)i * b_step];
+        const float u = a[m * a_ld + i], v = act_f32(b[m * b_ld + (size_t)i * b_step]);
         float r = mul ? u * v : u + v;
         if (div != 1.0f) r = r / div;
         y[m * y_ld + i] = r;
@@ -405,16 +405,16 @@ __global__ __launch_bounds__(kThreads) void mul_weight_f32_kernel(
 // head of an interleaved [tokens, heads, 2*head_dim] projection, `n` wide inside a stride of 2n.
 //
 // r4dchain_sigmoid is the chained form (r4d_chain.h), taken at decode heights.
-template <class CH = GenUnchained>
+template <class CH = GenUnchained, typename TY = uint16_t>
 __global__ __launch_bounds__(kThreads) void sigmoid_kernel(
-    const uint16_t* __restrict__ x, uint16_t* __restrict__ y, uint32_t n, uint32_t x_ld,
+    const uint16_t* __restrict__ x, TY* __restrict__ y, uint32_t n, uint32_t x_ld,
     uint32_t y_ld) {
     if constexpr (CH::on) gen_chain_wait_vec();
     const uint32_t m = blockIdx.x;
     const uint16_t* __restrict__ xr = x + (size_t)m * x_ld;
-    uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
+    TY* __restrict__ yr = y + (size_t)m * y_ld;
     for (uint32_t i = threadIdx.x; i < n; i += kThreads)
-        yr[i] = f32_to_bf16(1.0f / (1.0f + expf(-bf16_to_f32(xr[i]))));
+        st_act(yr + i, 1.0f / (1.0f + expf(-bf16_to_f32(xr[i]))));
     if constexpr (CH::on) gen_chain_done();
 }
 
@@ -793,6 +793,7 @@ extern "C" int gen_rmsnorm_p_bf16(long long x, long long y, int M, int n, float 
     return rmsnorm_p_bf16_emit(x, y, M, n, eps, x_ld, y_ld, stream, false);
 }
 
+template <typename TB = uint16_t>
 static int binary_bf16_emit(long long a, long long b, long long y, int M, int n, int op, int a_ld, int b_ld,
                             int y_ld, long long stream, bool chain) {
     if (!a || !b || !y) return -1;
@@ -802,26 +803,27 @@ static int binary_bf16_emit(long long a, long long b, long long y, int M, int n,
     const uint32_t b_step = b_ld < 0 ? 0u : 1u;
     if (b_ld < 0) b_ld = 0;
     return emit_rc(gen_emit((RadStream)(uintptr_t)stream,
-                            chain ? binary_kernel<r4dchain> : binary_kernel<GenUnchained>,
+                            chain ? binary_kernel<r4dchain, TB> : binary_kernel<GenUnchained, TB>,
                             dim3((uint32_t)M), dim3(kThreads), 0, (const uint16_t*)a,
-                            (const uint16_t*)b, (uint16_t*)y, (uint32_t)n, (uint32_t)a_ld,
+                            (const TB*)b, (uint16_t*)y, (uint32_t)n, (uint32_t)a_ld,
                             (uint32_t)b_ld, (uint32_t)y_ld, op, b_step, 1.0f));
 }
 
 extern "C" int gen_binary_bf16(long long a, long long b, long long y, int M, int n, int op,
                                int a_ld, int b_ld, int y_ld, long long stream) {
-    return binary_bf16_emit(a, b, y, M, n, op, a_ld, b_ld, y_ld, stream, false);
+    return binary_bf16_emit<uint16_t>(a, b, y, M, n, op, a_ld, b_ld, y_ld, stream, false);
 }
 
+template <typename TY = uint16_t>
 static int sigmoid_emit(long long x, long long y, int M, int n, int x_ld, int y_ld, long long stream, bool chain) {
     if (!x || !y) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (!x_ld) x_ld = n;
     if (!y_ld) y_ld = n;
     return emit_rc(gen_emit((RadStream)(uintptr_t)stream,
-                            chain ? sigmoid_kernel<r4dchain> : sigmoid_kernel<GenUnchained>,
+                            chain ? sigmoid_kernel<r4dchain, TY> : sigmoid_kernel<GenUnchained, TY>,
                             dim3((uint32_t)M), dim3(kThreads), 0, (const uint16_t*)x,
-                            (uint16_t*)y, (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld));
+                            (TY*)y, (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld));
 }
 
 template<typename T, class CH = GenUnchained>   /* Brilliance: CH, the chained form */
@@ -870,6 +872,17 @@ extern "C" int gen_fill_bf16(long long y, int M, int n, int y_ld, float value, l
 extern "C" int gen_fill_f32(long long y, int M, int n, int y_ld, float value, long long stream) {
     uint32_t bits;
     std::memcpy(&bits, &value, sizeof bits);
+    return fill_emit<uint32_t>(y, M, n, y_ld, bits, stream);
+}
+
+extern "C" int gen_fill_i32(long long y, int M, int n, int y_ld, float value, long long stream) {
+    int32_t iv = 0;
+    if (value == value) {
+        const float r = std::nearbyintf(value);
+        iv = r >= 2147483648.0f ? INT32_MAX : (r < -2147483648.0f ? INT32_MIN : (int32_t)r);
+    }
+    uint32_t bits;
+    std::memcpy(&bits, &iv, sizeof bits);
     return fill_emit<uint32_t>(y, M, n, y_ld, bits, stream);
 }
 
@@ -1036,8 +1049,6 @@ extern "C" int gen_rad_embed_lookup_q(const RadArgs* a, RadStream stream) {
     if (sc && gen_numel(sc) < 1) return GEN_NO(RAD_E_SHAPE);
     long long M, n_embd, n_vocab, voff, x_ld;
     GEN_NEED(rad_embed_geom(a, tok, wte, x, &M, &n_embd, &n_vocab, &voff, &x_ld));
-    /* Brilliance: one scale entry a table row (n_vocab of them, indexed by the row after the
-     * vocabulary offset), or a single entry for the table; any other count is libref's E_SHAPE. */
     const bool sc_row = sc && n_vocab > 1 && gen_numel(sc) == n_vocab;
     if (sc && gen_numel(sc) > 1 && !sc_row) return GEN_NO(RAD_E_SHAPE);
     if (sc_row && !gen_contig(sc)) return GEN_NO(RAD_E_STRIDE);
@@ -1216,12 +1227,17 @@ extern "C" int gen_rad_cast(const RadArgs* a, RadStream s) {
 /* ------------------------------------------------------------------ rmsnorm */
 enum { RN_X = 0, RN_W, RN_Y };
 
+// An f32 residual's norm (a decoder that keeps its stream in f32), chained as the bf16 form is.
 static int rmsnorm_x_f32(const float* x, const void* w, uint16_t* y, int M, int n, float eps,
-                         float wadd, float mult, int w_f32, int x_ld, int y_ld, RadStream stream) {
+                         float wadd, float mult, int w_f32, int x_ld, int y_ld, RadStream stream,
+                         bool chain) {
+    const bool ch = chain && M <= 64;
     return dispatch_thr(gen_act_threads(M, n), [&](auto tag) {
         constexpr uint32_t T = decltype(tag)::value;
-        auto* kern = w_f32 ? rmsnorm_kernel<true, T, GenUnchained, float>
-                           : rmsnorm_kernel<false, T, GenUnchained, float>;
+        auto* kern = w_f32 ? (ch ? rmsnorm_kernel<true, T, r4dchain, float>
+                                 : rmsnorm_kernel<true, T, GenUnchained, float>)
+                           : (ch ? rmsnorm_kernel<false, T, r4dchain, float>
+                                 : rmsnorm_kernel<false, T, GenUnchained, float>);
         return gen_emit(stream, kern, dim3((uint32_t)M), dim3(T), 0, x, w, y, (uint32_t)n, eps,
                         wadd, mult, (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)M);
     });
@@ -1255,7 +1271,8 @@ static int rmsnorm_emit(const RadArgs* a, RadStream s, bool rows_form) {
     const float mult = (float)gen_getf(a, "mult", 1.0);
     if (x_f32)
         return rmsnorm_x_f32((const float*)x->data, w->data, (uint16_t*)y->data, (int)M, (int)n,
-                             eps, wadd, mult, w_f32, (int)x_ld, (int)y_ld, s);
+                             eps, wadd, mult, w_f32, (int)x_ld, (int)y_ld, s,
+                             gen_geti_or(a, "chain", 0) != 0);
     return rmsnorm_mult_launch(gen_addr(x), gen_addr(w), gen_addr(y), (int)M, (int)n, eps, wadd,
                                mult, w_f32, (int)x_ld, (int)y_ld, (long long)(uintptr_t)s,
                                gen_geti_or(a, "chain", 0) != 0, rows_form) == 0
@@ -1319,8 +1336,12 @@ static int binary(const RadArgs* a, int mul, RadStream s) {
     const RadTensor* A = gen_opt(a, BI_A), *B = gen_opt(a, BI_B), *Y = gen_opt(a, BI_Y);
     if (!A || !B || !Y) return GEN_NO(RAD_E_INVAL);
     const bool f32 = Y->dtype == RAD_F32, i32 = Y->dtype == RAD_I32;
+    const bool mul_bf32 = mul && A->dtype == RAD_BF16 && Y->dtype == RAD_BF16 && B->dtype == RAD_F32;
+    /* The f32 form also takes a bf16 `b`, read at its own dtype as libref reads every operand. */
+    const bool b16 = f32 && B->dtype == RAD_BF16;
     const uint32_t dt = f32 ? (uint32_t)RAD_F32 : i32 ? (uint32_t)RAD_I32 : (uint32_t)RAD_BF16;
-    if (A->dtype != dt || B->dtype != dt || Y->dtype != dt) return GEN_NO(RAD_E_DTYPE);
+    if (!mul_bf32 && (A->dtype != dt || (B->dtype != dt && !b16) || Y->dtype != dt))
+        return GEN_NO(RAD_E_DTYPE);
     const double div = mul ? 1.0 : gen_getf(a, "div", 1.0);
     if (!(div != 0.0) || !std::isfinite(div)) return GEN_NO(RAD_E_INVAL);
     long long M, n, a_ld, y_ld;
@@ -1342,19 +1363,30 @@ static int binary(const RadArgs* a, int mul, RadStream s) {
         return i32 ? gen_emit(s, binary_i32_kernel, grid, dim3(kThreads), 0, (const int32_t*)A->data,
                               (const int32_t*)B->data, (int32_t*)Y->data, (uint32_t)n, (uint32_t)a_ld,
                               (uint32_t)b_ld, (uint32_t)y_ld, mul, (float)div, total)
-                   : gen_emit(s, chain ? binary_f32_kernel<r4dchain> : binary_f32_kernel<GenUnchained>,
-                              grid, dim3(kThreads), 0, (const float*)A->data,
-                              (const float*)B->data, (float*)Y->data, (uint32_t)n, (uint32_t)a_ld,
-                              (uint32_t)b_ld, (uint32_t)y_ld, mul, 1u, (float)div, total);
+               : b16 ? gen_emit(s, chain ? binary_f32_kernel<r4dchain, uint16_t>
+                                         : binary_f32_kernel<GenUnchained, uint16_t>,
+                                grid, dim3(kThreads), 0, (const float*)A->data,
+                                (const uint16_t*)B->data, (float*)Y->data, (uint32_t)n,
+                                (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld, mul, 1u, (float)div,
+                                total)
+                     : gen_emit(s, chain ? binary_f32_kernel<r4dchain> : binary_f32_kernel<GenUnchained>,
+                                grid, dim3(kThreads), 0, (const float*)A->data,
+                                (const float*)B->data, (float*)Y->data, (uint32_t)n, (uint32_t)a_ld,
+                                (uint32_t)b_ld, (uint32_t)y_ld, mul, 1u, (float)div, total);
     }
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
+    if (mul_bf32)
+        return binary_bf16_emit<float>(gen_addr(A), gen_addr(B), gen_addr(Y), (int)M, (int)n, mul,
+                                       (int)a_ld, (int)b_ld, (int)y_ld, (long long)(uintptr_t)s,
+                                       chain) == 0 ? RAD_OK : RAD_E_DEVICE;
     if (div != 1.0)
         return gen_emit(s, binary_kernel<GenUnchained>, dim3((uint32_t)M), dim3(kThreads), 0,
                         (const uint16_t*)A->data, (const uint16_t*)B->data, (uint16_t*)Y->data,
                         (uint32_t)n, (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld, mul, 1u,
                         (float)div);
-    return binary_bf16_emit(gen_addr(A), gen_addr(B), gen_addr(Y), (int)M, (int)n, mul, (int)a_ld,
-                            (int)b_ld, (int)y_ld, (long long)(uintptr_t)s,
-                            gen_geti_or(a, "chain", 0) != 0 && M <= 64) == 0 ? RAD_OK : RAD_E_DEVICE;
+    return binary_bf16_emit<uint16_t>(gen_addr(A), gen_addr(B), gen_addr(Y), (int)M, (int)n, mul,
+                                      (int)a_ld, (int)b_ld, (int)y_ld, (long long)(uintptr_t)s,
+                                      chain) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
 extern "C" int gen_rad_add(const RadArgs* a, RadStream s) { return binary(a, 0, s); }
@@ -1398,18 +1430,22 @@ extern "C" int gen_rad_mul_weight(const RadArgs* a, RadStream s) {
 extern "C" int gen_rad_sigmoid(const RadArgs* a, RadStream s) {
     const RadTensor* x = gen_opt(a, 0), *y = gen_opt(a, 1);
     if (!x || !y) return GEN_NO(RAD_E_INVAL);
-    GEN_NEED(dt_bf16(x)); GEN_NEED(dt_bf16(y));
+    GEN_NEED(dt_bf16(x));
+    if (y->dtype != RAD_BF16 && y->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
     long long M, n, x_ld, y_ld;
     GEN_NEED(rad_xy_rows(a, x, y, y, true, &M, &n, &x_ld, &y_ld));
-    return sigmoid_emit(gen_addr(x), gen_addr(y), (int)M, (int)n, (int)x_ld, (int)y_ld,
-                        (long long)(uintptr_t)s, gen_geti_or(a, "chain", 0) != 0 && M <= 64) == 0
-               ? RAD_OK : RAD_E_DEVICE;
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
+    if (y->dtype == RAD_F32)
+        return sigmoid_emit<float>(gen_addr(x), gen_addr(y), (int)M, (int)n, (int)x_ld, (int)y_ld,
+                                   (long long)(uintptr_t)s, chain) == 0 ? RAD_OK : RAD_E_DEVICE;
+    return sigmoid_emit<uint16_t>(gen_addr(x), gen_addr(y), (int)M, (int)n, (int)x_ld, (int)y_ld,
+                                  (long long)(uintptr_t)s, chain) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
 extern "C" int gen_rad_fill(const RadArgs* a, RadStream s) {
     const RadTensor* y = gen_opt(a, 0);
     if (!y) return GEN_NO(RAD_E_INVAL);
-    if (y->dtype != RAD_BF16 && y->dtype != RAD_F32 && y->dtype != RAD_I32)   /* Brilliance: i32 */
+    if (y->dtype != RAD_BF16 && y->dtype != RAD_F32 && y->dtype != RAD_I32)
         return GEN_NO(RAD_E_DTYPE);
     const long long n = gen_geti_or(a, "n", gen_dim(y, (int)y->rank - 1));
     if (n <= 0) return GEN_NO(RAD_E_SHAPE);

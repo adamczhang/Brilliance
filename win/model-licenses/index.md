@@ -34,6 +34,7 @@ operator has replaced them).
 | DeepSeek-V4.1-Flash-1017 (the stock UD-IQ1_S container) | MIT License, Copyright (c) 2023 DeepSeek; the container's repository states MIT and carries DeepSeek's `LICENSE` | `/terms/licenses/deepseek-mit` (from `deepseek-ai/DeepSeek-V4.1-Flash-1017`; the same text as the container repository's `LICENSE`) |
 | Mistral Medium 3.5 | Modified MIT License, Mistral AI (no rights for a company whose monthly revenue exceeds US$20 million) | `/terms/licenses/mistral-modified-mit` (from `mistralai/Mistral-Medium-3.5-128B-EAGLE`, Mistral's release of the draft head; Mistral states the same licence for the model) |
 | Ministral 3 3B | Apache 2.0 | `/terms/licenses/apache-2.0` |
+| Ideogram 4.6 Dev (pictures) | Ideogram Non-Commercial Model Agreement, Ideogram, Inc. | `/terms/licenses/ideogram-4.6-non-commercial`. The quantized container's notice is at `/terms/licenses/ideogram-4.6-iq8r-v4-notice`. |
 | Qwen-Image 2.1 (pictures) | Qwen RESEARCH LICENSE AGREEMENT, Hangzhou Tongyi Laboratory Technology Co., Ltd. (non-commercial) | `/terms/licenses/qwen-research`. Its notice: "Qwen is licensed under the Qwen RESEARCH LICENSE AGREEMENT, Copyright (c) 2026 Hangzhou Tongyi Laboratory Technology Co., Ltd. All Rights Reserved." The container is a modified copy: its linear weights are re-encoded as rotated int8 |
 
 The texts are copied from each model's repository on Hugging Face. Apache 2.0 is the Apache

@@ -530,10 +530,13 @@ public:
     RadImageFilterDecl filter{};
     std::string        filt_name;
     bool is_image_filter() const { return filter.scale != 0; }
-    /* Driven by passes, not token steps: any generator, and the image filter. */
+    /* A native restoration engine (rad_declare_restoration), served as an image filter. */
+    RadRestorationDecl restoration{};
+    bool is_restoration() const { return restoration.output != RAD_NULL_HANDLE; }
+    /* Driven by passes, not token steps: any generator, the image filter and restoration. */
     bool is_pass_driven() const {
         return is_generator() || is_audio_generator() || is_video_generator() ||
-               is_shape_generator() || is_image_filter();
+               is_shape_generator() || is_image_filter() || is_restoration();
     }
 
     /* Two arenas, because a host-site activation cannot index device memory. The buffer plan
@@ -1052,6 +1055,11 @@ struct SamplingParams {
     bool                        grammar_defer_think = false;
     std::vector<std::string>    grammar_defer_think_breaks;
     std::vector<GrammarTrigger> grammar_triggers;
+    /* A lazy grammar does not see the reply while its reasoning block (`reasoning`) is open, so a
+     * trigger word written while thinking (a call quoted in the reasoning) arms nothing, as in
+     * llama.cpp's sampler. Set by the server for a reply format that holds a call opener in an
+     * open block until the block's fate is known (ReplyParser::holds_calls_in_reasoning). */
+    bool                        grammar_after_reasoning = false;
 
     /* Text the grammar has already seen: a chat template's grammar describes the whole assistant
      * turn, generation prompt included, but those bytes are in the prompt rather than in what is
@@ -1126,6 +1134,12 @@ struct Request {
     int32_t              cvec_offset2 = 0;
     bool                 cvec_add2 = false;
     std::shared_ptr<void> cvec_hold2;
+    /* Per-request reasoning_effort (e.g. "low", "medium", "high") for think_exit_by_effort;
+     * empty falls back to server-global Config::reasoning_effort. */
+    std::string          reasoning_effort;
+    /* True when the request supplied non-empty `tools`; used by CAST to bypass Answer-phase
+     * (phase 4) expert steering while keeping <think>-phase (phase 2/3) steering active. */
+    bool                 has_tools = false;
     std::vector<int32_t> prompt;
     std::vector<int32_t> output;
     SamplingParams       sp;
@@ -1560,6 +1574,10 @@ struct Config {
     /* --checkpoint-io direct|buffered: I/O mode for --checkpoint-dir. direct (default) uses
      * O_DIRECT to bypass the page cache; buffered intentionally uses the Linux page cache. */
     std::string checkpoint_io = "direct";
+    /* --checkpoint-staging-slots N: pinned staging ring depth for --checkpoint-dir (default 2,
+     * range 2..32). Larger rings avoid dropped disk checkpoints under fast prefill or concurrent
+     * requests when the background writer is busy. */
+    int64_t checkpoint_staging_slots = 2;
     /* --checkpoint-dtype f32|bf16|f16: the precision a snapshot stores an f32 recurrent state in.
      * f32 (the default) stores it as it is; bf16 and f16 halve a slot's bytes for that state, so
      * the same pinned memory holds about twice the snapshots, at one rounding of the state per
@@ -1988,6 +2006,10 @@ struct Config {
     /* Brilliance: --override-add-bos true|false. -1 (not given) keeps the container's add-BOS rule;
      * 0 or 1 replaces it at load (vocab_override_add_bos, core/text/tokenizer.h). */
     int     override_add_bos = -1;
+    /* --voice-dir: a speech model's voice library, audio.cpp's layout: `<name>.wav` clips and a
+     * `prompt_text` file of `<name>|<transcript>` lines. A request's `voice` naming one clips the
+     * voice from it (server/audio_gen.cpp). Empty: none. */
+    std::string voice_dir;
 
     bool    debug_graph = false;
     bool    debug_selection = false;

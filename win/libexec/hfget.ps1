@@ -87,6 +87,7 @@ param(
   [Parameter(Position = 2)][string]$Rev = 'main',
   [Parameter(Position = 3)][string]$Only = '',
   [switch]$Plan,
+  [switch]$PlanJson,
   [switch]$KeepParts
 )
 
@@ -101,8 +102,9 @@ trap {
   exit 1
 }
 $ProgressPreference = 'SilentlyContinue'   # the progress bar makes Invoke-WebRequest crawl
-$downloadState = $env:BRILLIANCE_FETCH_STATE
-$downloadGate = $env:BRILLIANCE_FETCH_GATE
+# The Desktop review needs metadata only. Skip all cache planning and transfer state in this mode.
+$downloadState = if (-not $PlanJson) { $env:BRILLIANCE_FETCH_STATE }
+$downloadGate = if (-not $PlanJson) { $env:BRILLIANCE_FETCH_GATE }
 $downloadClock = [Diagnostics.Stopwatch]::StartNew()
 $downloaded = [int64]0
 $downloadTotal = [int64]0
@@ -219,7 +221,7 @@ $api = "$hub/api/models/$Repo/tree/$at`?recursive=true&expand=true"
 $listing = New-Object System.Collections.Generic.List[object]
 $page = 0
 $listingLimits = @{}
-if ($downloadGate) { $listingLimits.TimeoutSec = 6 }
+if ($downloadGate -or $PlanJson) { $listingLimits.TimeoutSec = 6 }
 while ($api) {
   if ($downloadGate) { Assert-DownloadContinues }
   try {
@@ -343,6 +345,17 @@ $entries = @(foreach ($f in $files) {
   if ($oid -match '^(sha256:)?([0-9a-fA-F]{64})$') { $sha = $Matches[2].ToLowerInvariant() }
   [pscustomobject]@{ Size = [int64]$f.size; Key = $(if ($oid) { $oid } else { [string]$f.size }); Sha = $sha; Path = [string]$f.path }
 })
+
+if ($PlanJson) {
+  $quotedFiles = @($entries | ForEach-Object { @{ path = $_.Path; bytes = $_.Size } })
+  # Escape non-ASCII so Windows PowerShell's console code page cannot change the path.
+  $metadata = ConvertTo-Json -InputObject @{ files = $quotedFiles } -Compress -Depth 4
+  Write-Output ('hfget-json: ' + [regex]::Replace($metadata, '[^\x00-\x7f]', {
+    param($m)
+    '\u{0:x4}' -f [int][char]$m.Value[0]
+  }))
+  exit 0
+}
 
 # An absolute provider path: curl and the .NET calls below resolve a relative one against the
 # process directory, which is not PowerShell's, and Resolve-Path's .Path gives a UNC one back as

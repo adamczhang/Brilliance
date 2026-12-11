@@ -498,6 +498,11 @@ It has not been measured on Windows yet.
 
 ### The dashboard: drafts by request (guide §6.1)
 
+For a Desktop-managed server, use **Local Models → Open live monitor** to open the Fleet page
+on loopback. **Loopback monitor access** explains how to authenticate. The Fleet model page
+includes **Engine Sandbox** for quick requests. The Desktop app's **Sandbox** manages Goose chats
+and their history. [Desktop guide](../win/DASHBOARD.md#load-a-model)
+
 **Drafts by request**: each row of the request table (`requests` on `/stats`) carries
 `draft`, the drafts standing for its next step, and `draft_steps`, `draft_tokens` and
 `draft_accepted`, the verify steps that carried drafts for it, the drafts they carried and the drafts

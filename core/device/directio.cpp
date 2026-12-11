@@ -20,6 +20,13 @@ constexpr int64_t kBounceBytes = 1 << 20;
 
 int64_t align_down(int64_t v, int64_t a) { return v / a * a; }
 
+void note_read_progress(uint64_t bytes) {
+    dio_progress.fetch_add(bytes, std::memory_order_relaxed);
+    const int owner = rad::engine_owner();
+    if (owner > 0)
+        dio_progress_owner[(unsigned)owner % kDioOwnerSlots].fetch_add(bytes, std::memory_order_relaxed);
+}
+
 #if defined(_WIN32)
 /* Brilliance: the same three primitives over an os::File, ReadFile/WriteFile at 64-bit offsets.
  * EINTR does not exist there, and os::File already moves any length in pieces. */
@@ -29,7 +36,7 @@ int64_t pread_some(const os::File& f, void* dst, int64_t bytes, int64_t off) {
 }
 int pread_exact(const os::File& f, void* dst, int64_t bytes, int64_t off) {
     if (f.read_exact(dst, bytes, off) != 0) return RAD_E_IO;
-    dio_progress.fetch_add((uint64_t)bytes, std::memory_order_relaxed);
+    note_read_progress((uint64_t)bytes);
     return RAD_OK;
 }
 int pwrite_exact(const os::File& f, const void* src, int64_t bytes, int64_t off) {
@@ -58,7 +65,7 @@ int pread_exact(int fd, void* dst, int64_t bytes, int64_t off) {
     const int64_t got = pread_some(fd, dst, bytes, off);
     if (got < 0) return (int)got;
     if (got != bytes) return RAD_E_IO;
-    dio_progress.fetch_add((uint64_t)bytes, std::memory_order_relaxed);
+    note_read_progress((uint64_t)bytes);
     return RAD_OK;
 }
 

@@ -1443,26 +1443,99 @@ AVX_KERNEL(embed_lookup_planes) { return embed_planes_impl(a); }
  * look up one code at a time.
  *
  * Every row is a cache miss, so each row's lines are prefetched kAhead rows before its decode. */
-static void decode_e4m3_rows(const uint8_t* const* src, uint16_t* const* dst, int64_t count,
-                             int64_t n, const DecodeTab* tab) {
+static void decode_e4m3_rows(const uint8_t* const* src, uint16_t* const* dst, const int64_t* dm,
+                             int64_t count, int64_t n, const DecodeTab* tab) {
     constexpr int64_t kAhead = 8;
     const uint16_t* lut = tab->lut;
     if (tab->per_row) {
-        /* A scale a row: bf16(decode(code) * scale[id]), the product in f32 rounded once. */
-        static const std::vector<float> flut = [] {
-            std::vector<float> t(256);
-            for (int b = 0; b < 256; ++b) t[(size_t)b] = rad_fp8e4m3_to_f32((uint8_t)b);
-            return t;
-        }();
+        /* A scale a row: bf16(decode(code) * scale[id]), the product in f32 rounded once.
+         * Decoded directly in registers (no f32 scratch bounce), with dm[r] eliminating the
+         * per-row 64-bit division and kAhead software prefetching on both rows and scales. */
         const RowScale& rs = *tab->per_row;
-        float* tmp = scratch_f32((size_t)n + 16);
+        const size_t sc_bytes = (size_t)(rad_dtype_bits(rs.dtype) / 8);
+        const auto load_scale = [&](int64_t idx) -> float {
+            if (rs.dtype == RAD_F32)  return ((const float*)rs.scale)[idx];
+            if (rs.dtype == RAD_BF16) return rad_bf16_to_f32(((const uint16_t*)rs.scale)[idx]);
+            return rad_load_f32(rs.scale, rs.dtype, idx);
+        };
+#if AVX_LEVEL == 3
+        const __m512i c7f   = _mm512_set1_epi32(0x7f);
+        const __m512i cbias = _mm512_set1_epi32(120 << 23);
+        const __m512i c8    = _mm512_set1_epi32(8);
+        const __m512i c80   = _mm512_set1_epi32(0x80);
+        const __m512  chalf = _mm512_set1_ps(0.0078125f);
+        const __m512  ctwo  = _mm512_set1_ps(2.0f);
+        const __m512  cnan  = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fc00000));
+#elif AVX_LEVEL == 2
+        const __m256i c7f   = _mm256_set1_epi32(0x7f);
+        const __m256i cbias = _mm256_set1_epi32(120 << 23);
+        const __m256i c8    = _mm256_set1_epi32(8);
+        const __m256i c80   = _mm256_set1_epi32(0x80);
+        const __m256  chalf = _mm256_set1_ps(0.0078125f);
+        const __m256  ctwo  = _mm256_set1_ps(2.0f);
+        const __m256  cnan  = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fc00000));
+#endif
         for (int64_t r = 0; r < count; ++r) {
-            const int64_t m = (int64_t)(dst[r] - rs.out) / rs.x_ld;
-            const int64_t id = (int64_t)rs.ids[m] - rs.voff;
-            const float sc = rad_load_f32(rs.scale, rs.dtype, id * rs.stride);
+            if (r + kAhead < count) {
+                const uintptr_t p = (uintptr_t)src[r + kAhead];
+                for (uintptr_t q = p & ~(uintptr_t)63; q < p + (uintptr_t)n; q += 64)
+                    __builtin_prefetch((const void*)q);
+                const int64_t pid = (int64_t)rs.ids[dm[r + kAhead]] - rs.voff;
+                __builtin_prefetch((const uint8_t*)rs.scale + (size_t)(pid * rs.stride) * sc_bytes);
+            }
+            const int64_t id = (int64_t)rs.ids[dm[r]] - rs.voff;
+            const float sc = load_scale(id * rs.stride);
             const uint8_t* s = src[r];
-            for (int64_t i = 0; i < n; ++i) tmp[i] = flut[s[i]] * sc;
-            cvt_f32_to_bf16(tmp, dst[r], n);
+            uint16_t*      d = dst[r];
+            int64_t i = 0;
+#if AVX_LEVEL == 3
+            const __m512 vsc = _mm512_set1_ps(sc);
+            for (; i + 16 <= n; i += 16) {
+                const __m512i b = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(s + i)));
+                const __m512i mag = _mm512_and_si512(b, c7f);
+                const __m512i u = _mm512_add_epi32(_mm512_slli_epi32(mag, 20), cbias);
+                __m512 f = _mm512_castsi512_ps(u);
+                const __mmask16 sub = _mm512_cmplt_epi32_mask(mag, c8);
+                f = _mm512_mask_blend_ps(sub, f, _mm512_mul_ps(_mm512_sub_ps(f, chalf), ctwo));
+                f = _mm512_mask_blend_ps(_mm512_cmpeq_epi32_mask(mag, c7f), f, cnan);
+                const __m512i sign = _mm512_slli_epi32(_mm512_and_si512(b, c80), 24);
+                f = _mm512_mul_ps(_mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(f), sign)), vsc);
+                const __m512i w = bf16_round_bits(f);
+                _mm256_storeu_si256((__m256i*)(d + i), _mm512_cvtepi32_epi16(w));
+            }
+#elif AVX_LEVEL == 2
+            const __m256 vsc = _mm256_set1_ps(sc);
+            for (; i + 8 <= n; i += 8) {
+                const __m256i b = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(s + i)));
+                const __m256i mag = _mm256_and_si256(b, c7f);
+                const __m256i u = _mm256_add_epi32(_mm256_slli_epi32(mag, 20), cbias);
+                __m256 f = _mm256_castsi256_ps(u);
+                const __m256i sub = _mm256_cmpgt_epi32(c8, mag);
+                f = _mm256_blendv_ps(f, _mm256_mul_ps(_mm256_sub_ps(f, chalf), ctwo),
+                                     _mm256_castsi256_ps(sub));
+                f = _mm256_blendv_ps(f, cnan, _mm256_castsi256_ps(_mm256_cmpeq_epi32(mag, c7f)));
+                const __m256i sign = _mm256_slli_epi32(_mm256_and_si256(b, c80), 24);
+                f = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_or_si256(_mm256_castps_si256(f), sign)), vsc);
+                const __m256i w = bf16_round_bits(f);
+                _mm_storeu_si128((__m128i*)(d + i),
+                                 _mm_packus_epi32(_mm256_castsi256_si128(w),
+                                                  _mm256_extracti128_si256(w, 1)));
+            }
+#elif AVX_LEVEL == 1
+            const __m256 vsc = _mm256_set1_ps(sc);
+            for (; i + 8 <= n; i += 8) {
+                const __m256 f = _mm256_mul_ps(
+                    _mm256_setr_ps(avx_fp8e4m3_tab[s[i]],     avx_fp8e4m3_tab[s[i + 1]],
+                                   avx_fp8e4m3_tab[s[i + 2]], avx_fp8e4m3_tab[s[i + 3]],
+                                   avx_fp8e4m3_tab[s[i + 4]], avx_fp8e4m3_tab[s[i + 5]],
+                                   avx_fp8e4m3_tab[s[i + 6]], avx_fp8e4m3_tab[s[i + 7]]),
+                    vsc);
+                const __m128i lo = bf16_round_bits128(_mm256_castps256_ps128(f));
+                const __m128i hi = bf16_round_bits128(_mm256_extractf128_ps(f, 1));
+                _mm_storeu_si128((__m128i*)(d + i), _mm_packus_epi32(lo, hi));
+            }
+#endif
+            for (; i < n; ++i) d[i] = rad_f32_to_bf16(avx_fp8e4m3_tab[s[i]] * sc);
         }
         return;
     }
@@ -1507,8 +1580,8 @@ static void decode_e4m3_rows(const uint8_t* const* src, uint16_t* const* dst, in
 }
 
 /* A bf16 table's rows are the output: the decode is a copy. */
-static void decode_bf16_rows(const uint8_t* const* src, uint16_t* const* dst, int64_t count,
-                             int64_t n, const DecodeTab*) {
+static void decode_bf16_rows(const uint8_t* const* src, uint16_t* const* dst, const int64_t*,
+                             int64_t count, int64_t n, const DecodeTab*) {
     for (int64_t r = 0; r < count; ++r) std::memcpy(dst[r], src[r], (size_t)n * sizeof(uint16_t));
 }
 
@@ -1558,8 +1631,6 @@ static bool rows_form(const RadArgs* a, RowGather* g, RowScale* rs) {
     if (per_row) {
         rs->ids = g->ids;
         rs->voff = g->voff;
-        rs->out = g->out;
-        rs->x_ld = ld;
         rs->scale = sc->data;
         rs->dtype = sc->dtype;
         rs->stride = 1;

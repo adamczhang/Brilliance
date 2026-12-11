@@ -5,6 +5,8 @@
 
 #include "rad_yarn.h"
 
+#include <algorithm>
+
 using namespace avx;
 
 AVX_KERNEL(pixtral_rope) {

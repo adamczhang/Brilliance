@@ -166,8 +166,10 @@ export function createHistory({ showSaved, openHistory, historyStatus, refreshCh
     searchTimer = setTimeout(() => void refreshList(), 180);
   });
   dialog.addEventListener("close", () => {
+    if (dialog.open) return;
     clearTimeout(searchTimer);
     historyRequest++;
+    list.replaceChildren();
   });
 
   async function refreshRecent() {

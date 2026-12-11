@@ -838,22 +838,51 @@ const func_builtins & value_string_t::get_builtins() const {
         }},
         /* str.format with positional fields: "{}" (auto-numbered), "{0}", and "{{" / "}}" for
          * the braces. Names, attribute access and format specs are refused by name, not guessed
-         * at. Hy4's template builds every special token with it ('<｜hy_start{}｜>'.format(HYTK)). */
+         * at. Preserves jinja::string per-part is_input taint and enforces the 64 MiB output cap. */
         {"format", [](const func_args & args) -> value {
             value val_input = args.get_pos(0);
             if (!is_val<value_string>(val_input)) {
                 throw raised_exception("format() first argument must be a string");
             }
-            const std::string fmt = val_input->as_string().str();
+            constexpr size_t kMaxFormatBytes = 64ull * 1024 * 1024;
+            const jinja::string fmt_js = val_input->as_string();
+            std::string fmt;
+            std::vector<uint8_t> fmt_taint;
+            fmt.reserve(fmt_js.length());
+            fmt_taint.reserve(fmt_js.length());
+            for (const auto & p : fmt_js.parts) {
+                fmt.append(p.val);
+                fmt_taint.insert(fmt_taint.end(), p.val.size(), p.is_input ? 1u : 0u);
+            }
             const size_t n_args = args.count() - 1;
-            std::string out;
+            jinja::string out;
+            size_t out_bytes = 0;
+            auto append_lit = [&](char ch, bool is_in) {
+                if (out_bytes + 1 > kMaxFormatBytes) {
+                    throw std::runtime_error("format() result exceeds 64 MiB limit");
+                }
+                if (!out.parts.empty() && out.parts.back().is_input == is_in) {
+                    out.parts.back().val.push_back(ch);
+                } else {
+                    out.parts.push_back({is_in, std::string(1, ch)});
+                }
+                ++out_bytes;
+            };
             size_t next_auto = 0;
             for (size_t i = 0; i < fmt.size(); ++i) {
                 const char c = fmt[i];
-                if (c == '{' && i + 1 < fmt.size() && fmt[i + 1] == '{') { out += '{'; ++i; continue; }
-                if (c == '}' && i + 1 < fmt.size() && fmt[i + 1] == '}') { out += '}'; ++i; continue; }
+                if (c == '{' && i + 1 < fmt.size() && fmt[i + 1] == '{') {
+                    append_lit('{', fmt_taint[i] || fmt_taint[i + 1]);
+                    ++i;
+                    continue;
+                }
+                if (c == '}' && i + 1 < fmt.size() && fmt[i + 1] == '}') {
+                    append_lit('}', fmt_taint[i] || fmt_taint[i + 1]);
+                    ++i;
+                    continue;
+                }
                 if (c == '}') throw raised_exception("format(): single '}' encountered in the string");
-                if (c != '{') { out += c; continue; }
+                if (c != '{') { append_lit(c, fmt_taint[i] != 0); continue; }
                 const size_t close = fmt.find('}', i + 1);
                 if (close == std::string::npos)
                     throw raised_exception("format(): expected '}' before end of string");
@@ -862,15 +891,28 @@ const func_builtins & value_string_t::get_builtins() const {
                 if (field.empty()) {
                     idx = next_auto++;
                 } else if (field.find_first_not_of("0123456789") == std::string::npos) {
+                    if (field.size() > 9)
+                        throw raised_exception("format(): replacement index " + field + " out of range for positional args");
                     idx = static_cast<size_t>(std::stoull(field));
                 } else {
                     throw not_implemented_exception("format(): only positional fields are implemented, got '{" + field + "}'");
                 }
                 if (idx >= n_args) throw raised_exception("format(): replacement index " + std::to_string(idx) + " out of range for positional args");
-                out += args.get_pos(idx + 1)->as_string().str();
+                jinja::string arg_js = args.get_pos(idx + 1)->as_string();
+                const size_t arg_len = arg_js.length();
+                if (arg_len > kMaxFormatBytes || out_bytes > kMaxFormatBytes - arg_len) {
+                    throw std::runtime_error("format() result exceeds 64 MiB limit");
+                }
+                bool brace_tainted = false;
+                for (size_t k = i; k <= close; ++k) {
+                    if (fmt_taint[k]) { brace_tainted = true; break; }
+                }
+                if (brace_tainted) arg_js.mark_input();
+                out.append(arg_js);
+                out_bytes += arg_len;
                 i = close;
             }
-            return mk_val<value_string>(out);
+            return mk_val<value_string>(std::move(out));
         }},
         {"split", [](const func_args & args) -> value {
             args.ensure_count(1, 3);

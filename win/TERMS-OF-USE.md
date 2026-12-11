@@ -50,6 +50,7 @@ The full text of each licence is at `/terms/licenses` on this server.
 | Muse Glimmer 30B | Apache 2.0, with Meta's Muse Glimmer Usage Policy | Yes, below: the usage policy's prohibited uses |
 | FLUX.3 [klein] (pictures) | FLUX Kommunity License | Yes, below: non-commercial use, except Qualifying Users; section 4's restrictions |
 | Krea 2 Turbo (pictures) | Krea 2 Community License Agreement | Yes, below: commercial use under US$1M a year in revenue; section 4's restrictions and Krea's Acceptable Use Policy |
+| Ideogram 4.6 Dev (pictures) | Ideogram Non-Commercial Model Agreement | Yes, below: non-commercial and limited small-business use, redistribution conditions and the Acceptable Use Policy |
 | Qwen-Image 2.1 (pictures) | Qwen RESEARCH LICENSE AGREEMENT | Yes, below: non-commercial use only |
 | DeepSeek-V4.1-Flash-1017 | MIT | None |
 | Hy4-flash | Tencent Hy License 1.0 | Yes, below: a separate licence for large Model-as-a-Service businesses; the licence and notices kept with copies |
@@ -520,6 +521,16 @@ What they mean in practice:
 The licence also says: "THE USE OF THE SOFTWARE MUST COMPLY WITH APPLICABLE LAWS AND REGULATIONS,
 AND MUST NOT INFRINGE THE INTELLECTUAL PROPERTY RIGHTS OF ANY THIRD PARTY." By using
 Qwen3.8-Flash-Next here you agree to do so.
+
+## Ideogram 4.6 Dev (pictures)
+
+By using Ideogram 4.6 here, you agree to the Ideogram Non-Commercial Model Agreement and its
+Acceptable Use Policy. The agreement permits non-commercial use and describes limited commercial
+rights for qualifying businesses under USD $1 million in annual revenue. Commercial Model Services
+and charging for copies of the weights require a separate written agreement with Ideogram.
+The agreement governs use restrictions, redistribution, safety measures, attribution and liability.
+The full agreement and the modified container's notice are at `/terms/licenses/ideogram-4.6-non-commercial`
+and `/terms/licenses/ideogram-4.6-iq8r-v4-notice`. [Acceptable Use Policy](https://ideogram.ai/legal/usage-policy)
 
 ## Qwen-Image 2.1 (pictures)
 

@@ -38,10 +38,7 @@ uint32_t rnd() {
 int8_t code() { return (int8_t)((int)(rnd() % 255u) - 127); }
 float bfr(float f) { return rad_bf16_to_f32(rad_f32_to_bf16(f)); }
 
-bool have_vnni() {
-    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-           __builtin_cpu_supports("avx512vnni");
-}
+bool have_vnni() { return ct_isa() > 0; }
 
 /* One expert's slice on a rank: gate_up [2 * fc, E] and down [E, fc], int8 codes with a bf16
  * scale per row and 128 of K. */
@@ -243,7 +240,7 @@ Pass make_pass(int rows, int top_k, int64_t E, int a_group, int n_ex) {
 }  // namespace
 
 TEST(the_pool_answers_every_mailbox_with_the_tails_rows) {
-    if (!have_vnni()) SKIP("the host has no AVX-512 VNNI");
+    if (!have_vnni()) SKIP("the host has neither AVX-512 VNNI nor AVX-VNNI");
     /* Two parity classes of different widths (128 and 256 of an expert on this rank), 256 wide,
      * activation scales a group of 128 and of 256, from one token to the 16-token bound. */
     const int64_t E = 256;
@@ -271,7 +268,7 @@ TEST(the_pool_answers_every_mailbox_with_the_tails_rows) {
 }
 
 TEST(an_idle_pool_sleeps_and_a_kick_wakes_it) {
-    if (!have_vnni()) SKIP("the host has no AVX-512 VNNI");
+    if (!have_vnni()) SKIP("the host has neither AVX-512 VNNI nor AVX-VNNI");
     const int64_t E = 128;
     std::vector<Expert> ex = { make_expert(128, E), make_expert(128, E) };
     Pool p(2);
@@ -305,31 +302,6 @@ TEST(an_idle_pool_sleeps_and_a_kick_wakes_it) {
     CHECK(rel < 1e-2);
     CHECK(p.x.t0_sleeps >= 1);
     CHECK(ms < 500.0);
-}
-
-/* Regression test: weights equal to int8_t(-128) (valid under libquant clamp=full) paired with
- * negative activations must not overflow 8-bit signed negation and flip the product sign. */
-TEST(the_pool_handles_int8_min_weights_without_sign_flip) {
-    if (!have_vnni()) SKIP("the host has no AVX-512 VNNI");
-    const int64_t E = 256;
-    std::vector<Expert> ex = { make_expert(128, E), make_expert(128, E) };
-    /* Populate gate_up and down weights heavily with -128 (0x80) and activations with negative codes. */
-    for (Expert& e : ex) {
-        for (size_t i = 0; i < e.gu.size(); ++i) e.gu[i] = (i % 3 == 0) ? (int8_t)-128 : code();
-        for (size_t i = 0; i < e.dn.size(); ++i) e.dn[i] = (i % 3 == 0) ? (int8_t)-128 : code();
-    }
-    Pool p(2);
-    const int layer = 2;
-    p.x.layers[(size_t)layer].wq[0] = p.x.layers[(size_t)layer].wq[1] = p.x.layers[(size_t)layer].wmax = 128;
-    p.start();
-    Pass ps = make_pass(4, 2, E, 128, 2);
-    for (size_t i = 0; i < ps.aq.size(); ++i)
-        ps.aq[i] = (i % 2 == 0) ? (int8_t)-128 : (int8_t)-64;
-    double rel = 1;
-    run_pass(p, ps, ex, layer, 1, &rel);
-    p.stop();
-    std::printf("  int8(-128) weights + negative activations: rel l2 %.3e\n", rel);
-    CHECK(rel < 1e-2);
 }
 
 TEST(ctbox_in_flight_gate_blocks_repost_until_late_worker_finishes) {
@@ -428,7 +400,7 @@ TEST(ctbox_in_flight_gate_blocks_repost_until_late_worker_finishes) {
 }
 
 TEST(timeout_repost_with_vnni_preserves_box_pointers_and_accuracy) {
-    if (!have_vnni()) SKIP("the host has no AVX-512 VNNI");
+    if (!have_vnni()) SKIP("the host has neither AVX-512 VNNI nor AVX-VNNI");
     const int64_t E = 128;
     std::vector<Expert> ex = { make_expert(128, E), make_expert(128, E) };
     Pool p(3);
@@ -557,6 +529,25 @@ TEST(worker_cpu_affinity_handles_nthr_over_8_without_negatives_or_collisions) {
     CHECK_EQ(ct_worker_cpu(1, 8, 0, INT_MAX, 32), -1);
 }
 
+TEST(cpulist_parses_ranges_and_hybrid_pinning_maps_ranks_in_order) {
+    const std::vector<int> e = ct_parse_cpulist("8-23\n");
+    CHECK_EQ((int)e.size(), 16);
+    CHECK_EQ(e.front(), 8);
+    CHECK_EQ(e.back(), 23);
+    const std::vector<int> m = ct_parse_cpulist("0-1,4,6-7");
+    CHECK_EQ((int)m.size(), 5);
+    CHECK_EQ(m[2], 4);
+    CHECK_EQ(m[4], 7);
+    CHECK(ct_parse_cpulist("").empty());
+    CHECK(ct_parse_cpulist("x").empty());
+    for (int id = 0; id < 7; ++id) {
+        CHECK_EQ(ct_worker_cpu_list(e, 0, 7, id), 8 + id);
+        CHECK_EQ(ct_worker_cpu_list(e, 1, 7, id), 15 + id);
+    }
+    CHECK_EQ(ct_worker_cpu_list(e, 2, 7, 2), -1);   /* past the list: unpinned */
+    CHECK_EQ(ct_worker_cpu_list(e, 0, 7, 7), -1);   /* id out of range */
+}
+
 TEST(watchdog_ticks_scales_with_device_wall_clock_rate) {
     unsigned long long khz = 0;
     /* 100 MHz (RDNA 3/4): 2000 ms = 200,000,000 ticks. */
@@ -638,6 +629,31 @@ TEST(shutdown_during_stalled_layer_does_not_deadlock) {
     CHECK_EQ(__atomic_load_n(p.done, __ATOMIC_ACQUIRE), 1u);
     CHECK_EQ(p.x.n_layers, 1ull);
     CHECK(ms < 2000.0);
+}
+
+/* Regression test: weights equal to int8_t(-128) (valid under libquant clamp=full) paired with
+ * negative activations must not overflow 8-bit signed negation and flip the product sign. */
+TEST(the_pool_handles_int8_min_weights_without_sign_flip) {
+    if (!have_vnni()) SKIP("the host has neither AVX-512 VNNI nor AVX-VNNI");
+    const int64_t E = 256;
+    std::vector<Expert> ex = { make_expert(128, E), make_expert(128, E) };
+    /* Populate gate_up and down weights heavily with -128 (0x80) and activations with negative codes. */
+    for (Expert& e : ex) {
+        for (size_t i = 0; i < e.gu.size(); ++i) e.gu[i] = (i % 3 == 0) ? (int8_t)-128 : code();
+        for (size_t i = 0; i < e.dn.size(); ++i) e.dn[i] = (i % 3 == 0) ? (int8_t)-128 : code();
+    }
+    Pool p(2);
+    const int layer = 2;
+    p.x.layers[(size_t)layer].wq[0] = p.x.layers[(size_t)layer].wq[1] = p.x.layers[(size_t)layer].wmax = 128;
+    p.start();
+    Pass ps = make_pass(4, 2, E, 128, 2);
+    for (size_t i = 0; i < ps.aq.size(); ++i)
+        ps.aq[i] = (i % 2 == 0) ? (int8_t)-128 : (int8_t)-64;
+    double rel = 1;
+    run_pass(p, ps, ex, layer, 1, &rel);
+    p.stop();
+    std::printf("  int8(-128) weights + negative activations: rel l2 %.3e\n", rel);
+    CHECK(rel < 1e-2);
 }
 
 RAD_TEST_MAIN()

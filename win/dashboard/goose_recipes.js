@@ -13,6 +13,7 @@ let selected;
 let baseline;
 let reviewed;
 let reading = 0;
+let afterEditorClose;
 
 function dialog(id, label, markup) {
   const node = document.createElement("dialog");
@@ -361,17 +362,31 @@ window.addEventListener("hashchange", () => {
 });
 if (location.hash === "#recipes") void loadLibrary();
 
-byId("recipes-new").addEventListener("click", () => openEditor());
+export function openNewRecipe(onClose) {
+  afterEditorClose = onClose;
+  openEditor();
+}
+
+byId("recipes-new").addEventListener("click", () => openNewRecipe());
 byId("recipe-add-parameter").addEventListener("click", () => {
   if (byId("recipe-parameters").childElementCount < 32) addParameter({}, true);
 });
+editor.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.isComposing || !afterEditorClose) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (editor.ariaBusy !== "true") editor.close();
+});
 editor.addEventListener("close", () => {
   const id = selected?.id;
+  const onClose = afterEditorClose;
+  afterEditorClose = undefined;
   selected = baseline = null;
   byId("recipe-form").reset();
   byId("recipe-parameters").replaceChildren();
   announceSelection();
-  if (id && !workspace.hidden) {
+  if (onClose) onClose(id);
+  else if (id && !workspace.hidden) {
     const previous = [...list.querySelectorAll(".recipe-list-item")].find((item) => item.dataset.recipeId === id);
     (previous || byId("recipes-new")).focus();
   }

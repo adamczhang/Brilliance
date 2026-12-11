@@ -251,10 +251,9 @@ inline int VisionTower::declare(RadBuilder* b, const RadModelMeta* m, const RadB
     b_out = decl_b(b, nm.f("v.out"), RAD_BF16, { R, n_embd });
     if (!b_x || !b_h || !b_qkv || !b_att || !b_ff || !b_mh || !b_mf || !b_out) return RAD_E_INVAL;
 
-    auto gemm = [&](int64_t rows, int64_t N, int64_t K, const char* a, rad_weight w,
-                    rad_weight bias) -> rad_op {
+    auto gemm = [&](int64_t N, int64_t K, const char* a, rad_weight w, rad_weight bias) -> rad_op {
         return RAD_OP(b, "gemm_nt_bias",
-                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", N), RAD_INT("K", K),
+                      RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("N", N), RAD_INT("K", K),
                                  RAD_STR("dtype", "bf16"), RAD_STR("act", a)),
                       RAD_WEIGHTS(w, bias));
     };
@@ -265,7 +264,7 @@ inline int VisionTower::declare(RadBuilder* b, const RadModelMeta* m, const RadB
                       RAD_WEIGHTS(w, bias));
     };
 
-    op_patch = rw(b, gemm(P, width, patch_dim, "none", w_patch, b_patch), {}, { b_x });
+    op_patch = rw(b, gemm(width, patch_dim, "none", w_patch, b_patch), {}, { b_x });
     op_pos = rw(b, RAD_OP(b, "grid_embed",
                           RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", width),
                                      RAD_INT("side", side), RAD_STR("dtype", "bf16")),
@@ -273,7 +272,7 @@ inline int VisionTower::declare(RadBuilder* b, const RadModelMeta* m, const RadB
                 { b_x }, { b_x });
     for (Layer& l : L) {
         l.ln1  = rw(b, lnorm(P, l.n1w, l.n1b), { b_x }, { b_h });
-        l.qkv  = rw(b, gemm(P, 3 * width, width, "none", l.qkv_w, l.qkv_b), { b_h }, { b_qkv });
+        l.qkv  = rw(b, gemm(3 * width, width, "none", l.qkv_w, l.qkv_b), { b_h }, { b_qkv });
         l.rope = rw(b, RAD_OP(b, "rope",
                               RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("head_dim", head_dim),
                                          RAD_INT("n_head", heads), RAD_INT("n_head_kv", heads),
@@ -291,14 +290,23 @@ inline int VisionTower::declare(RadBuilder* b, const RadModelMeta* m, const RadB
                                          RAD_INT("max_seqlen", max_seg)),
                               RAD_NOWEIGHTS),
                     { b_qkv }, { b_att });
-        l.proj = rw(b, gemm(P, width, width, "none", l.out_w, l.out_b), { b_att, b_x }, { b_x });
+        l.proj = rw(b, gemm(width, width, "none", l.out_w, l.out_b), { b_att, b_x }, { b_x });
         l.ln2  = rw(b, lnorm(P, l.n2w, l.n2b), { b_x }, { b_h });
-        l.up   = rw(b, gemm(P, ff, width, mlp_act, l.up_w, l.up_b), { b_h }, { b_ff });
-        l.down = rw(b, gemm(P, width, ff, "none", l.down_w, l.down_b), { b_ff, b_x }, { b_x });
+        l.up   = rw(b, gemm(ff, width, mlp_act, l.up_w, l.up_b), { b_h }, { b_ff });
+        l.down = rw(b, gemm(width, ff, "none", l.down_w, l.down_b), { b_ff, b_x }, { b_x });
     }
+    /* Keep the tiled accumulation order for the merger's output embeddings. Split-K changes
+     * them at BF16 precision for small images, including Flash-Next's 64-row input. */
+    auto merger_gemm = [&](int64_t N, const char* a, rad_weight w, rad_weight bias) -> rad_op {
+        return RAD_OP(b, "gemm_nt_bias",
+                      RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("N", N), RAD_INT("K", mm * width),
+                                 RAD_STR("dtype", "bf16"), RAD_STR("act", a),
+                                 RAD_INT("allow_split_k", 0)),
+                      RAD_WEIGHTS(w, bias));
+    };
     op_mln = rw(b, lnorm(P, mn_w, mn_b), { b_x }, { b_mh });
-    op_m1  = rw(b, gemm(R, mm * width, mm * width, "gelu", m1_w, m1_b), { b_mh }, { b_mf });
-    op_m2  = rw(b, gemm(R, n_embd, mm * width, "none", m2_w, m2_b), { b_mf }, { b_out });
+    op_m1  = rw(b, merger_gemm(mm * width, "gelu", m1_w, m1_b), { b_mh }, { b_mf });
+    op_m2  = rw(b, merger_gemm(n_embd, "none", m2_w, m2_b), { b_mf }, { b_out });
     /* A deepstack merger normalises after the view, over R rows of merge^2 * width. Its ops are
      * declared after the tower and issued between blocks; their working planes are consumed before
      * the next block. Each tap's output must survive until the language model reads it, so it is
@@ -311,8 +319,8 @@ inline int VisionTower::declare(RadBuilder* b, const RadModelMeta* m, const RadB
                                            RAD_F64("eps", eps), RAD_STR("dtype", "bf16")),
                                 RAD_WEIGHTS(ds_nw[t], ds_nb[t])),
                       { b_x }, { b_mh });
-        ds_1[t] = rw(b, gemm(R, mm * width, mm * width, "gelu", ds_1w[t], ds_1b[t]), { b_mh }, { b_mf });
-        ds_2[t] = rw(b, gemm(R, n_embd, mm * width, "none", ds_2w[t], ds_2b[t]), { b_mf }, { b_ds[t] });
+        ds_1[t] = rw(b, merger_gemm(mm * width, "gelu", ds_1w[t], ds_1b[t]), { b_mh }, { b_mf });
+        ds_2[t] = rw(b, merger_gemm(n_embd, "none", ds_2w[t], ds_2b[t]), { b_mf }, { b_ds[t] });
     }
 
     if (!ctx->shape_probe) {

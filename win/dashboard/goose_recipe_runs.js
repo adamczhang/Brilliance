@@ -62,7 +62,7 @@ function extensionList(parent, extensions) {
   else element(parent, "p", "Extensions: none");
 }
 
-function displayBinding(parent, binding) {
+function displayBinding(parent, binding, cronPreview) {
   const info = element(parent, "dl");
   for (const [name, value] of [
     ["Provider", binding.external ? binding.provider_label || binding.provider : "Local Radiance"],
@@ -81,6 +81,7 @@ function displayBinding(parent, binding) {
   }
   if (binding.cron) {
     element(parent, "p", "Cron " + binding.cron + " · " + binding.timezone);
+    if (cronPreview) element(parent, "p", cronPreview.describe(binding.next_occurrence)).className = "schedule-next-occurrence";
     if (binding.endpoint) {
       element(parent, "p", "Provider endpoint " + binding.endpoint + (binding.api_path ? " · API path " + binding.api_path : ""));
     }
@@ -108,7 +109,7 @@ function displayBinding(parent, binding) {
 
 /** Shared interactive consent view. Schedules supply their own transport and completion action. */
 export function mountRecipeConsent(host, {
-  prepare, bind, approve, cancel, status, onDone, submitLabel = "Run recipe", scheduled = false,
+  prepare, bind, approve, cancel, status, onDone, submitLabel = "Run recipe", scheduled = false, cronPreview,
 }) {
   const dialog = element(host, "dialog");
   dialog.className = "recipes-dialog " + (scheduled ? "schedule-consent" : "recipe-run-dialog");
@@ -136,6 +137,7 @@ export function mountRecipeConsent(host, {
   let busy;
   let priorFocus;
   let inputs;
+  let refreshCron;
   let committing = false;
 
   function setNote(text, failed = false) {
@@ -154,6 +156,7 @@ export function mountRecipeConsent(host, {
     const token = review;
     operation = review = consentId = undefined;
     inputs = [];
+    refreshCron = undefined;
     fields.replaceChildren();
     collect = undefined;
     const previous = priorFocus;
@@ -201,6 +204,7 @@ export function mountRecipeConsent(host, {
       cron.required = true;
       cron.value = data.cron;
       element(fields, "small", "Use minute, hour, day, month and weekday. A sixth field adds seconds at the start.");
+      refreshCron = cronPreview?.attach(fields, cron, "schedule-review-occurrence");
       element(fields, "p", "Working folder " + data.workspace);
     } else {
       workspace = field(fields, "Working folder", "input");
@@ -273,7 +277,7 @@ export function mountRecipeConsent(host, {
         step = "consent";
         consentId = binding.consent;
         fields.replaceChildren();
-        displayBinding(fields, binding);
+        displayBinding(fields, binding, cronPreview);
         dependencyApproval = undefined;
         if (binding.dependencies.length) {
           const acknowledgement = element(fields, "label");
@@ -330,6 +334,7 @@ export function mountRecipeConsent(host, {
   back.addEventListener("click", () => {
     step = "inputs";
     fields.replaceChildren(...inputs);
+    refreshCron?.();
     next.textContent = "Review inputs";
     back.hidden = true;
     setNote("");

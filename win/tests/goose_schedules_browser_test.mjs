@@ -5,7 +5,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-const [edge, url, profile, recipeId, evidence] = process.argv.slice(2);
+const [edge, url, profile, evidence] = process.argv.slice(2);
 const browser = spawn(edge, [
   "--headless", "--disable-gpu", "--disable-gpu-compositing", "--disable-software-rasterizer",
   "--disable-crash-reporter", "--disable-background-networking", "--disable-component-update",
@@ -61,7 +61,7 @@ try {
 
   async function evaluate(expression) {
     const { result, exceptionDetails } = await page.send("Runtime.evaluate", {
-      expression, returnByValue: true, awaitPromise: true,
+      expression, returnByValue: true, awaitPromise: true, userGesture: true,
     });
     assert.equal(exceptionDetails, undefined, exceptionDetails?.exception?.description || exceptionDetails?.text);
     return result.value;
@@ -69,15 +69,61 @@ try {
 
   const mount = "[data-recipes-mount=schedules]";
   const picker = 'dialog[aria-label="Choose a saved recipe"]';
+  const editor = "#recipes-editor";
   const consent = ".schedule-consent";
   const query = selector => "document.querySelector(" + JSON.stringify(selector) + ")";
   const click = selector => evaluate(query(selector) + ".click()");
   const ready = selector => evaluate("!!" + query(selector) + " && !" + query(selector) + ".disabled");
   const choose = (selector, value) => evaluate("(() => { const select = " + query(selector) +
     "; select.value = " + JSON.stringify(value) + "; select.dispatchEvent(new Event('change')); return select.value; })()");
+  const input = (selector, value) => evaluate("(() => { const input = " + query(selector) +
+    "; input.value = " + JSON.stringify(value) + "; input.dispatchEvent(new Event('input')); })()");
+  const text = selector => evaluate(query(selector) + ".textContent");
+  const clickLabel = (selector, label) => evaluate("[..." + query(selector) +
+    ".querySelectorAll('button')].find(b => b.textContent === " + JSON.stringify(label) + ").click()");
+  const get = path => evaluate("fetch(" + JSON.stringify(path) +
+    ", {headers:{'X-Brilliance-Dashboard':'1'}}).then(r => r.json())");
 
   await wait(() => ready(mount + " > .panel-head .primary"), "available schedule pane");
   assert.match(await evaluate(query(mount + " > p") + ".textContent"), /Keep running.*Full Quit/);
+  const addSchedule = mount + " > .panel-head .primary";
+  const createRecipe = picker + " button[aria-haspopup=dialog]";
+  await click(addSchedule);
+  await wait(() => evaluate("document.activeElement === " + query(createRecipe)), "create recipe focus");
+  assert.equal(await text(createRecipe), "Create a recipe");
+  await click(createRecipe);
+  assert(await evaluate(query(editor) + ".open && document.activeElement.id === 'recipe-title'"));
+  await input("#recipe-title", "Discard this recipe");
+  await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  await page.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await wait(() => evaluate("!" + query(editor) + ".open && document.activeElement === " + query(createRecipe)),
+    "picker focus after Escape").catch(async error => {
+    const state = await evaluate(`[${query(editor)}.open, ${query(picker)}.open, document.activeElement.outerHTML.slice(0, 160)]`);
+    throw new Error(error.message + ": " + JSON.stringify(state));
+  });
+  assert.deepEqual((await get("/api/goose/recipes")).recipes, []);
+  assert.deepEqual((await get("/api/goose/schedules")).jobs, []);
+  await click(createRecipe);
+  assert.equal(await evaluate(query("#recipe-title") + ".value"), "");
+  await input("#recipe-title", "External schedule fixture");
+  await input("#recipe-description", "Controlled scheduler fixture.");
+  await input("#recipe-prompt", "Acknowledge {{ topic }}.");
+  await evaluate(query(editor + " details") + ".open = true");
+  await click("#recipe-add-parameter");
+  await input('#recipe-parameters [data-field="key"]', "topic");
+  await input('#recipe-parameters [data-field="description"]', "Subject");
+  await click('#recipe-parameters [data-field="useDefault"]');
+  await input('#recipe-parameters [data-field="default"]', "the fixture");
+  await click("#recipe-form button[type=submit]");
+  await wait(async () => (await text("#recipe-editor-status")) === "Recipe saved.", "saved recipe");
+  await click(editor + " [data-close]");
+  const recipeId = await wait(() => evaluate(query(picker + " select") + ".value"), "new recipe preselected");
+  assert(await evaluate("document.activeElement === " + query(picker + " select")));
+  assert.deepEqual((await get("/api/goose/schedules")).jobs, []);
+  await clickLabel(picker, "Cancel");
+  await wait(() => evaluate("document.activeElement === " + query(addSchedule)), "schedule trigger focus");
+
   const keys = 'dialog[aria-label="Scheduled provider access"]';
   const enable = keys + ' button[aria-label="Enable Optional key fixture for schedules"]';
   const revoke = keys + ' button[aria-label="Remove schedule access for Optional key fixture"]';
@@ -97,11 +143,30 @@ try {
       assert.equal(await choose(picker + " select", recipeId), recipeId);
       await click(picker + " button[type=submit]");
       await wait(() => ready(consent + " input[name=cron]"), "schedule review");
+      const scheduleCron = consent + " input[name=cron]";
+      const occurrence = consent + " .schedule-next-occurrence";
+      await wait(async () => /Next occurrence is .*UTC \(UTC\+0000\)/.test(await text(occurrence)), "default timing preview");
+      await input(scheduleCron, "0 25 * * *");
+      await wait(async () => (await text(occurrence)).includes("Invalid cron expression"), "invalid timing preview");
+      assert.equal(await evaluate(query(scheduleCron) + '.getAttribute("aria-invalid")'), "true");
+      await input(scheduleCron, "0 9 1 * *");
+      await wait(async () => (await text(occurrence)).includes("unavailable"), "unsupported timing preview");
+      assert.equal(await evaluate(query(scheduleCron) + '.getAttribute("aria-invalid")'), null);
+      await input(scheduleCron, "0 8 * * MON-FRI");
+      await wait(async () => (await text(occurrence)).startsWith("Next occurrence is"), "weekly timing preview");
       assert.equal(await evaluate(query(consent + " select") + ".value"), "");
       assert.equal(await choose(consent + " select", "custom_stage13_fake"), "custom_stage13_fake");
       assert.equal(await choose(consent + " label:nth-of-type(2) select", "fake-model"), "fake-model");
       await click(consent + " [type=submit]");
       await wait(() => ready(consent + " .recipe-run-confirm input"), "approval checkbox");
+      assert.match(await text(occurrence), /Next occurrence is .*UTC \(UTC\+0000\)/);
+      await clickLabel(consent, "Back");
+      assert.equal(await evaluate(query(scheduleCron) + ".value"), "0 8 * * MON-FRI");
+      assert.equal(await evaluate(query(consent + " select") + ".value"), "custom_stage13_fake");
+      assert.equal(await evaluate(query(consent + " label:nth-of-type(2) select") + ".value"), "fake-model");
+      assert.deepEqual((await get("/api/goose/schedules")).jobs, []);
+      await click(consent + " [type=submit]");
+      await wait(() => ready(consent + " .recipe-run-confirm input"), "approval checkbox after Back");
       await click(consent + " [type=submit]");
       assert(await evaluate(query(consent) + ".open"), "Unchecked consent must keep the review open.");
       assert.match(await evaluate(query(consent) + ".innerText"), /Auto mode.*without asking/);
@@ -123,6 +188,15 @@ try {
       }
     }
   }
+  await clickLabel(".schedule-detail", "Edit cron");
+  const edit = 'dialog[aria-label="Edit cron"]';
+  await wait(async () => (await text(edit + " .schedule-next-occurrence")).startsWith("Next occurrence is"),
+    "saved timing preview");
+  await input(edit + " input", "0 25 * * *");
+  await wait(async () => (await text(edit + " .schedule-next-occurrence")).includes("Invalid cron expression"),
+    "invalid edit timing preview");
+  await clickLabel(edit, "Cancel");
+  assert.equal((await get("/api/goose/schedules")).jobs[0].cron, "0 8 * * MON-FRI");
   await click(mount + " .schedule-detail button");
   await wait(async () => (await evaluate(query(".schedule-detail") + ".innerText")).includes("Goose reported completion"),
     "completed Run now");
@@ -131,6 +205,24 @@ try {
   await wait(async () => (await evaluate(query(".schedule-transcript") + ".textContent")).includes("Fake provider ready."),
     "read-only native preview");
   assert.equal(await evaluate(query(".schedule-transcript") + ".querySelectorAll('*').length"), 0);
+  await clickLabel('dialog[aria-label="Scheduled session preview"]', "Close");
+
+  await evaluate("location.hash = '#benchmarks'");
+  await wait(async () => (await text("#bench-results")).includes("Combined decode:") && await ready("#bench-launch"),
+    "BetterBench fixture render");
+  assert.equal(await text('label[for="bench-profile"]'), "Benchmark model");
+  assert.match(await text("#bench-results"), /Synthetic example/);
+  assert(await evaluate(`(() => {
+    document.dispatchEvent(new CustomEvent("brilliance:status", { detail: { can_stop: true, stage: "ready" } }));
+    const link = document.getElementById("bench-running-model");
+    return document.getElementById("bench-launch").disabled && !link.hidden && link.hash === "#running-model";
+  })()`));
+  await evaluate(query("#bench-running-model") + ".focus()");
+  for (const type of ["rawKeyDown", "keyUp"]) {
+    await page.send("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  }
+  await wait(() => evaluate("location.hash === '#running-model' && document.activeElement.id === 'running-model'"),
+    "BetterBench keyboard route to the running model");
   console.log("RESULT schedules-browser pass 390px and 1050px in dark and light");
 } finally {
   page?.close();

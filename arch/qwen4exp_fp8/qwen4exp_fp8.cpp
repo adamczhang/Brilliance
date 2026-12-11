@@ -305,6 +305,7 @@ struct Model {
     bool      span_on = false;
     bool      pipe_on = false;
     bool      tp2_host_pipe = false;  /* Brilliance: wide mixers, sliced mailbox reductions/write */
+    bool      cvec_has_pid = false;
     /* The rows of a piece of a spanned step: one checkpoint interval's, what the routed block's
      * pass is without --prefill-span-pass step (`moecfg.rows`). The connections' reads, the
      * indexer's windows, the delta net's pieces and the pipelined step's pieces are a piece tall
@@ -1064,14 +1065,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.pipe_on       = full.pipe_on;
         m.tp2_host_pipe = full.tp2_host_pipe;
         m.pass_step     = full.pass_step;
+        m.cvec_has_pid  = full.cvec_has_pid;
     } else {
         m.span_on = ctx->max_mixed_tok > 0 && ctx->max_mixed_tok < g.max_tok &&
                     g.max_tok > m.piece_rows;
         /* Only where the blocks issue their own all-reduce at a step wider than a pass: at two
          * ranks the gated residual's fused write takes every step's (ar_exact_write_rows), so such
-         * a step runs serially. */
-        const bool pid_gates = ctx->cvec && ctx->cvec->tgate_has_pid;
-        m.pipe_on = m.span_on && g.world > 1 && ar_exact_write_rows(g) < g.max_tok && !pid_gates;
+         * a step runs serially. PID token gates require full-batch step order on decode and mixed
+         * steps, so step() falls back to step_serial there while keeping pure prefill steps
+         * pipelined (prefill rows have phase < 2, where hc_token_gate_pid is a no-op). */
+        m.cvec_has_pid = (ctx->cvec && ctx->cvec->tgate_has_pid != 0);
+        m.pipe_on = m.span_on && g.world > 1 && ar_exact_write_rows(g) < g.max_tok;
 #if defined(_WIN32)
         if (const char* flag = std::getenv("BRILLIANCE_TP2_PIPELINE"); flag && g.world == 2) {
             const char* reason = nullptr;
@@ -1082,7 +1086,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             else if (ctx->span_pass_step != 0)           reason = "whole-step MoE pass requested";
             else if (m.moecfg.calib || (ctx->calib_dir && *ctx->calib_dir) || dbg_resid_on())
                                                          reason = "calibration or residual debug";
-            else if (pid_gates)                          reason = "PID token gates";
+            else if (m.cvec_has_pid)                          reason = "PID token gates";
             else if (m.pipe_stages > 1)                  reason = "the 2xTP2 pipeline prototype";
             m.tp2_host_pipe = !reason;
             m.pipe_on |= m.tp2_host_pipe;
@@ -2730,7 +2734,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
 
     const int32_t* pcu = pipe_bounds(c, batch, m);
-    if (pipelined(m, batch)) {
+    const bool pid_serial =
+        m.cvec_has_pid &&
+        (batch->phase != RAD_PHASE_PREFILL || batch->n_tok_decode > 0 || batch->control_vector != 0);
+    if (pipelined(m, batch) && !pid_serial) {
         if (!step_pipelined(c, batch, m, pcu)) return;
     } else {
         step_serial(c, batch, m, pcu);

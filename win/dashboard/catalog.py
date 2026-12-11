@@ -91,8 +91,12 @@ def windows_adapters():
                             memory = int.from_bytes(memory, "little")
                 except OSError:
                     pass
+            memory = memory if type(memory) is int and memory > 0 else None
+            # Windows reports the small dedicated carve-out, not the shared-memory budget.
+            # This is also the distinction used by the Windows PPC inventory.
+            integrated = memory is not None and memory < 2 * 1024**3
             devices.append({"bus": int.from_bytes(bus, "little"), "name": name,
-                            "bytes": memory if type(memory) is int and memory > 0 else None})
+                            "bytes": memory, "integrated": integrated})
     finally:
         api.SetupDiDestroyDeviceInfoList(group)
     return sorted(devices, key=lambda item: item["bus"])
@@ -198,11 +202,16 @@ class Profile:
                         except (OSError, ValueError):
                             continue
             model = MODEL_ENTRY.fullmatch(lines[start])[1].strip("\"'")
+            try:
+                detected_bytes = selected.stat().st_size if selected is not None else None
+            except OSError:
+                selected, detected_bytes = None, None
             entries.append({
                 "id": model,
                 "capability": NON_CHAT.get(model) if self.source == "Built-in" else None,
                 "configured": target,
                 "detected": str(selected) if selected is not None else None,
+                "detected_bytes": detected_bytes,
                 "defaults": {k: options[k] for k in ("tp", "max-model-len", "max-num-seqs") if k in options},
             })
         return {"title": self.title, "source": self.source, "entries": entries,
@@ -318,6 +327,7 @@ class Catalog:
             matches = [item for item in local_models if item["name"].casefold() == name]
             if len(matches) == 1:
                 entry["detected"] = matches[0]["path"]
+                entry["detected_bytes"] = matches[0]["bytes"]
         return info
 
     def list(self):

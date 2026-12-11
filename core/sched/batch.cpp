@@ -701,20 +701,20 @@ void BatchBuilder::fini() {
 
 /* ------------------------------------------------------------------ derivations */
 int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out,
-                                  const int32_t*& tail) {
+                                  int32_t ckpt_cut, const int32_t*& tail) {
     if (derived_.empty()) return RAD_OK;
 
     DeriveInput in;
     in.plan = &plan;
-    in.n_out = n_out;
-    in.out_ids = s.h_out;
-    in.rope_pos = mm_on_ ? s.h_rope : nullptr;
-    in.ckpt_cut = s.h_ckcu[1];
     in.cu_seqlens = s.h_cu;
     in.positions = s.h_pos;
+    in.out_ids = s.h_out;
+    in.rope_pos = mm_on_ ? s.h_rope : nullptr;
     in.n_tok = plan.n_tok;
     in.n_seq = (int64_t)plan.e.size();
+    in.n_out = n_out;
     in.state_chunk = geo_.state_chunk;
+    in.ckpt_cut = ckpt_cut;
     in.cvec_cast = cvec_cast_;
     in.step = step;
 
@@ -1441,7 +1441,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
 
     /* Derivations read the host staging: after the fills, before the event. */
     const int32_t* tail = nullptr;
-    if (const int st = run_derivations(plan, s, step, n_out, tail); st < 0) {
+    if (const int st = run_derivations(plan, s, step, n_out, ck_cut, tail); st < 0) {
         drain_staged_ranks(ranks_.size());
         RAD_ERR("step batch: run_derivations -> %s", rad_strerror(st));
         return fail(st, 0, "step derivations failed");

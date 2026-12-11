@@ -1,4 +1,5 @@
 import { json } from "./dashboard.js";
+import { openNewRecipe } from "./goose_recipes.js";
 import { mountRecipeConsent } from "./goose_recipe_runs.js";
 
 const api = "/api/goose/schedules";
@@ -36,6 +37,52 @@ function status(parent) {
 function date(value) {
   const parsed = new Date(value);
   return value && Number.isFinite(parsed.getTime()) ? parsed.toLocaleString() : "Time unavailable";
+}
+
+function occurrenceText(occurrence) {
+  if (occurrence?.state === "invalid") return "Invalid cron expression. " + occurrence.message;
+  if (occurrence?.state === "available") {
+    // Format the scheduler's wall-clock time without converting it to the viewer's zone.
+    const when = new Date(occurrence.wall_time + "Z");
+    const readable = new Intl.DateTimeFormat(undefined, {
+      dateStyle: "full", timeStyle: when.getUTCSeconds() ? "medium" : "short", timeZone: "UTC",
+    }).format(when);
+    return "Next occurrence is " + readable + " · " + occurrence.timezone;
+  }
+  return "Next occurrence unavailable for preview.";
+}
+
+function attachCronPreview(parent, input, id) {
+  const note = status(parent);
+  note.id = id;
+  note.classList.add("schedule-next-occurrence");
+  input.setAttribute("aria-describedby", id);
+  let timer;
+  let generation = 0;
+
+  function update() {
+    const request = ++generation;
+    const value = input.value.trim();
+    clearTimeout(timer);
+    input.removeAttribute("aria-invalid");
+    note.textContent = value ? "Checking next occurrence…" : "Enter a cron expression to preview the next occurrence.";
+    if (!value) return;
+    timer = setTimeout(async () => {
+      let occurrence;
+      try {
+        occurrence = await json(api + "/cron-preview?" + new URLSearchParams({ cron: value }));
+      } catch {
+        occurrence = { state: "unavailable" };
+      }
+      if (generation !== request || !input.closest("dialog")?.open) return;
+      note.textContent = occurrenceText(occurrence);
+      if (occurrence?.state === "invalid") input.setAttribute("aria-invalid", "true");
+    }, 250);
+  }
+
+  input.addEventListener("input", update);
+  if (input.value) update();
+  return update;
 }
 
 const runLabels = {
@@ -149,18 +196,33 @@ async function changeProvider(provider, enabled) {
 
 const picker = dialog("Choose a saved recipe");
 const pickerForm = element(picker, "form");
-const recipes = element(element(pickerForm, "label", "Recipe"), "select");
+const recipesLabel = element(pickerForm, "label", "Recipe");
+const recipes = element(recipesLabel, "select");
 recipes.required = true;
 const pickerNote = status(pickerForm);
 const pickerActions = element(pickerForm, "div", "", "recipe-actions");
 const reviewButton = element(pickerActions, "button", "Review schedule", "primary");
 reviewButton.type = "submit";
-button(pickerActions, "Cancel", () => picker.close());
+const createRecipe = button(pickerActions, "Create a recipe", () => {
+  openNewRecipe(id => {
+    if (!picker.open) return;
+    if (!id) {
+      createRecipe.focus();
+      return;
+    }
+    cancelPicker.focus();
+    void loadPicker(id);
+  });
+}, "primary");
+createRecipe.setAttribute("aria-haspopup", "dialog");
+const cancelPicker = button(pickerActions, "Cancel", () => picker.close());
 let pickerReturn;
 let changing;
+let pickerRequest = 0;
 
 const consent = mountRecipeConsent(mount, {
   scheduled: true,
+  cronPreview: { attach: attachCronPreview, describe: occurrenceText },
   submitLabel: "Approve and schedule",
   prepare: request => json(api + "/prepare", request, 25_000),
   bind: (review, values) => json(api + "/bind", { review, ...values }, 25_000),
@@ -174,28 +236,42 @@ const consent = mountRecipeConsent(mount, {
 });
 pickerForm.addEventListener("submit", event => {
   event.preventDefault();
-  void consent.open({ id: recipes.value, replaces: changing?.id }, reviewButton);
+  if (recipes.value) void consent.open({ id: recipes.value, replaces: changing?.id }, reviewButton);
 });
 picker.addEventListener("close", () => pickerReturn?.focus());
 
-async function chooseRecipe(job, trigger) {
+function chooseRecipe(job, trigger) {
   pickerReturn = trigger;
   changing = job;
+  void loadPicker(job?.recipe_id);
+  picker.showModal();
+}
+
+async function loadPicker(preferred) {
+  const request = ++pickerRequest;
   recipes.replaceChildren();
   reviewButton.disabled = true;
+  recipesLabel.hidden = reviewButton.hidden = createRecipe.hidden = true;
   pickerNote.textContent = "Loading saved recipes…";
-  picker.showModal();
   try {
     const data = await json("/api/goose/recipes");
-    if (!picker.open || changing !== job) return;
+    if (!picker.open || pickerRequest !== request) return;
+    if (!data.recipes.length) {
+      pickerNote.textContent = "Save a recipe to use it in this schedule.";
+      createRecipe.hidden = false;
+      createRecipe.focus();
+      return;
+    }
     recipes.add(new Option("Choose a recipe", ""));
     for (const item of data.recipes) recipes.add(new Option(item.title, item.id));
-    recipes.value = data.recipes.some(item => item.id === job?.recipe_id) ? job.recipe_id : "";
-    reviewButton.disabled = !data.recipes.length;
-    pickerNote.textContent = data.recipes.length ? "" : "Save a recipe in Recipes before creating a schedule.";
+    recipes.value = data.recipes.some(item => item.id === preferred) ? preferred : "";
+    recipesLabel.hidden = reviewButton.hidden = reviewButton.disabled = false;
+    pickerNote.textContent = "";
     recipes.focus();
   } catch (error) {
-    if (picker.open) pickerNote.textContent = error.message;
+    if (!picker.open || pickerRequest !== request) return;
+    pickerNote.textContent = error.message;
+    cancelPicker.focus();
   }
 }
 
@@ -207,6 +283,7 @@ timingLabel.append(timingText);
 const cron = element(timingLabel, "input");
 cron.required = true;
 cron.maxLength = 120;
+const updateTimingPreview = attachCronPreview(timingForm, cron, "schedule-timing-occurrence");
 const timingNote = status(timingForm);
 const timingActions = element(timingForm, "div", "", "recipe-actions");
 const saveTiming = element(timingActions, "button", "Save timing", "primary");
@@ -258,6 +335,7 @@ function openTiming() {
   cron.value = current.cron;
   timingNote.textContent = "";
   timing.showModal();
+  updateTimingPreview();
   cron.focus();
 }
 

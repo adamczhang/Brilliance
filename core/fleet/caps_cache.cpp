@@ -45,6 +45,7 @@ std::string CapsCache::identity(const ModelEntry& e) {
     nsec = st.st_mtim.tv_nsec;
 #endif
     Json id = Json::object();
+    id["engine"] = RAD_VERSION;
     id["args"] = e.args;
     id["cards"] = e.cards;
     if (!e.cfg.plugin_options.empty()) {

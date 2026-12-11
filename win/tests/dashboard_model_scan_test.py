@@ -29,7 +29,7 @@ def wait_for_scan(scan):
 
 @unittest.skipUnless(os.name == "nt", "Windows scanner")
 class ScanTest(unittest.TestCase):
-    def test_first_launch_uses_scoped_settings_and_preserves_catalog(self):
+    def test_scoped_scan_checks_headers_and_preserves_catalog(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             models = root / "only"
@@ -62,14 +62,14 @@ class ScanTest(unittest.TestCase):
 
             try:
                 with patch.object(model_scan, "header_stream", observe_header):
-                    scan.start(first_launch=True)
+                    scan.start("folders")
                     self.assertEqual(wait_for_scan(scan)["phase"], "complete")
                 self.assertCountEqual(opened, [valid.name, "bad.rad"])
                 self.assertEqual(scan.catalog(), [{"path": str(valid), "name": valid.name, "bytes": 2**20}])
                 self.assertEqual(json.loads(scan.file.read_bytes())["models"], scan.catalog())
                 restarted = model_scan.ModelScan(scan.data)
-                restarted.start(first_launch=True, already_scanned=scan.data.read()["preferences"]["model_scan_started"])
                 self.assertEqual(restarted.snapshot()["phase"], "idle")
+                self.assertEqual(restarted.catalog(), scan.catalog())
                 valid.unlink()
                 self.assertEqual(restarted.catalog(), [])
                 self.assertEqual(model_scan.scan_roots([alias], []), [])
@@ -81,14 +81,32 @@ class ScanTest(unittest.TestCase):
             root = Path(tmp)
             scan = model_scan.ModelScan(UserData(root / "user"))
             scan.configure([str(root)], [])
-            scan.start()
+            scan.start("folders")
             self.assertEqual(wait_for_scan(scan)["phase"], "complete")
             saved = scan.file.read_bytes()
             (root / "new.rad").write_bytes(b"RAD1")
             with patch.object(scan, "progress", side_effect=lambda *_: scan.cancel()):
-                scan.start()
+                scan.start("folders")
                 self.assertEqual(wait_for_scan(scan)["phase"], "cancelled")
             self.assertEqual(scan.file.read_bytes(), saved)
+
+    def test_broad_scans_require_explicit_scope_even_after_save(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scan = model_scan.ModelScan(UserData(root / "user"), lambda: [Path(root.anchor), root])
+            (root / "known.rad").write_bytes(b"RAD1")
+            with self.assertRaisesRegex(ValueError, "explicitly scan"):
+                scan.start("drives")
+            scan.start("known")
+            result = wait_for_scan(scan)
+            self.assertEqual((result["phase"], result["roots"]), ("complete", [str(root)]))
+            scan.configure([], [], "drives")
+            with self.assertRaisesRegex(ValueError, "explicitly scan"):
+                scan.start(None)
+            with patch.object(model_scan, "scan_roots", return_value=[root]) as roots:
+                scan.start("drives")
+                self.assertEqual(wait_for_scan(scan)["phase"], "complete")
+                roots.assert_called_once_with([], [], fixed_drives=True)
 
 
 def scan_local_roots(paths, exclude):

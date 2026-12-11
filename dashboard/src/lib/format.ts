@@ -1,5 +1,12 @@
 // Number formats shared by every view. A value that is missing prints as a dash, never as zero.
+import type { FleetCard } from "./api"
+
 export const DASH = "–"
+export function gpuName(card: FleetCard | undefined, ordinal: number): string {
+  const bus = /^(?:[\da-f]{4}:)?([\da-f]{2}):[\da-f]{2}\.[0-7]$/i.exec(card?.bdf ?? "")?.[1]
+  return [card?.name || `GPU ${ordinal}`, card?.integrated ? "integrated graphics" : "",
+    bus ? `PCI bus ${parseInt(bus, 16)}` : ""].filter(Boolean).join(" · ")
+}
 export const fin = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v)
 
 export function fBytes(b: number | null | undefined): string {

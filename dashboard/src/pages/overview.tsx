@@ -5,7 +5,7 @@ import { Empty, Kpi, Panel, PartBar, PartLegend, StateBadge, StateDot, STATE_OF_
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { Fleet, FleetModel } from "@/lib/api"
-import { bytesParts, fBytes, fClock, fDur, fin, fNum } from "@/lib/format"
+import { bytesParts, fBytes, fClock, fDur, fin, fNum, gpuName } from "@/lib/format"
 import { fleet as fleetScope, useScope, type Series } from "@/lib/store"
 import { hrefOf, useRange } from "@/lib/ui"
 
@@ -96,7 +96,7 @@ export function Overview() {
               <TableHead>State</TableHead>
               {hasGroups && <TableHead>Groups</TableHead>}
               <TableHead className="text-right">Priority</TableHead>
-              <TableHead>Accelerators</TableHead>
+              <TableHead>GPUs</TableHead>
               <TableHead className="text-right">VRAM</TableHead>
               <TableHead className="text-right">Host</TableHead>
               <TableHead className="text-right">Active</TableHead>
@@ -143,7 +143,9 @@ export function Overview() {
                   </TableCell>
                 )}
                 <TableCell className="num text-right">{fNum(m.priority)}{m.pinned ? " · pinned" : ""}</TableCell>
-                <TableCell className="num text-muted-foreground">{m.cards?.length ? m.cards.join(", ") : "–"}</TableCell>
+                <TableCell className="text-muted-foreground">
+                  {m.cards?.length ? m.cards.map((ordinal) => gpuName(f.cards.find((c) => c.card === ordinal), ordinal)).join(" / ") : "–"}
+                </TableCell>
                 <TableCell className="num text-right">{held(m) > 0 ? fBytes(held(m)) : "–"}</TableCell>
                 <TableCell className="num text-right">{(m.host_bytes ?? 0) + (m.host_pinned_bytes ?? 0) > 0 ? fBytes((m.host_bytes ?? 0) + (m.host_pinned_bytes ?? 0)) : "–"}</TableCell>
                 <TableCell className="num text-right">{m.in_flight ? fNum(m.in_flight) : "–"}{m.waiting ? ` +${m.waiting}` : ""}</TableCell>
@@ -172,8 +174,8 @@ function CardPanel({ fleet: f, card, hueOf, data, version, range }: { fleet: Fle
   if (rest > 64 << 20) parts.push({ key: "~other", label: "Model buffers and driver", value: rest, color: "var(--muted-foreground)", text: fBytes(rest) })
   const lines: Line[] = f.models.map((m, i) => ({ key: `c${card}:${m.id}`, label: m.id, color: i + 1 }))
   return (
-    <Panel title={<span className="flex items-baseline gap-2">Accelerator {card}<span className="text-xs font-normal text-muted-foreground">{c.name}</span></span>}
-      action={<span className="num text-xs text-muted-foreground">{fBytes(c.free_bytes)} free of {fBytes(c.vram_bytes)}</span>}>
+    <Panel title={gpuName(c, card)}
+      action={<span className="num text-xs text-muted-foreground">{fBytes(c.free_bytes)} free of {fBytes(c.vram_bytes)} {c.integrated ? "GPU memory" : "VRAM"}</span>}>
       <div className="flex flex-col gap-3">
         <PartBar parts={parts} total={c.vram_bytes} className="h-3" />
         <PartLegend parts={parts} className="content-start xl:min-h-10" />

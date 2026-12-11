@@ -2,6 +2,7 @@
  * into an exit code. The file's format is fleet/config.h (docs/MULTIMODEL.md §4).
  */
 #include "engine.h"
+#include "device/device.h"
 #include "fleet/config.h"
 #include "fleet/fleet.h"
 #include "hf_model.h"
@@ -13,7 +14,9 @@
 #include "util/stallwatch.h"
 #include "util/stoplog.h"
 
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 
 #if defined(_WIN32)
@@ -45,12 +48,36 @@ static int radiance_main(int argc, char** argv) {
 int main(int argc, char** argv) {
 #endif
     std::string path;
+    int first_arg = 1;
+#if defined(_WIN32)
+    int estimate_bus = -1;
+    // This entry point accepts exactly one plan invocation. Never reparse it as a server command.
+    if (argc > 1 && !std::strcmp(argv[1], "--estimate-gpu-memory")) {
+        char* end = nullptr;
+        const long bus = argc == 5 ? std::strtol(argv[2], &end, 10) : -1;
+        if (bus < 0 || bus > 255 || end == argv[2] || *end || std::strcmp(argv[3], "--config")) {
+            RAD_ERR("usage: radiance --estimate-gpu-memory PCI-BUS --config FILE");
+            return 2;
+        }
+        estimate_bus = (int)bus;
+        path = argv[4];
+        first_arg = argc;
+        const char* visible = std::getenv("HIP_VISIBLE_DEVICES");
+        const std::string mask = visible ? visible : "";
+        const char* device = std::getenv("BRILLIANCE_DEVICE");
+        if (mask.empty() || mask.find_first_not_of("0123456789") != std::string::npos ||
+            (device && *device)) {
+            RAD_ERR("GPU memory estimate requires a single-device HIP visibility mask");
+            return 2;
+        }
+    }
+#endif
     bool check = false;
     bool plan_only_flag = false;
     bool machine_report = false, json = false;
     std::string advise_dir;   /* Brilliance, PPC-1 ppc6: --ppc-advise DIR (core/ppc/advise.h) */
     int ppc_rank = -1;   /* Brilliance, PPC-1: --ppc-rank r, a job's rank process (core/ppc/job.h) */
-    for (int i = 1; i < argc; ++i) {
+    for (int i = first_arg; i < argc; ++i) {
         /* Brilliance, PPC-1 (core/ppc/supervise.h): the supervisor's probe child names the cards;
          * the advisor's machine report reads RAM and the cards' budgets with no GPU touched. */
         if (!std::strcmp(argv[i], "--ppc-probe")) return rad::ppc::probe_main();
@@ -123,6 +150,33 @@ int main(int argc, char** argv) {
     /* plugin-options are checked against what the plugins declare before anything is served or
      * loaded, so a misspelt key stops the process here, as it does at --check. */
     if (rad::fleet::check_plugin_options(fleet, check) != RAD_OK) return 2;
+#if defined(_WIN32)
+    if (estimate_bus >= 0) {
+        if (fleet.models.size() != 1 || !fleet.virtuals.empty()) {
+            RAD_ERR("GPU memory estimate requires a single-model profile");
+            return 2;
+        }
+        auto& model = fleet.models.front();
+        auto& c = model.cfg;
+        std::string bad;
+        const bool ppc = rad::ppc::ppc_wanted(c.process_per_card, std::getenv(rad::ppc::kEnvPpc), nullptr, &bad);
+        if (c.tp != 1 || ppc || !bad.empty() || std::getenv(rad::ppc::kEnvRank) || c.plan_only ||
+            c.kld() || c.calib() || c.diagnose_mode() || c.debug_graph || !c.prefill_model.empty() ||
+            model.preload == rad::fleet::ModelEntry::Preload::No) {
+            RAD_ERR("GPU memory estimate requires a TP1 serving profile that preloads its local model");
+            return 2;
+        }
+        const std::filesystem::path file(rad::os::widen(c.model));
+        std::error_code ec;
+        const char* figures = std::getenv(rad::ppc::kEnvPlanFigures);
+        if (!file.is_absolute() || !std::filesystem::is_regular_file(file, ec) || !figures || !*figures) {
+            RAD_ERR("GPU memory estimate requires an existing local model and a plan figures destination");
+            return 2;
+        }
+        c.plan_only = true;
+        return rad::fleet::run(fleet, estimate_bus);
+    }
+#endif
     /* Brilliance, PPC-1 ppc6: the advisor's profile half reads the plan-only figures in DIR
      * (win\serve.ps1 -Advise wrote them) with the machine and this configuration; no card. */
     if (!advise_dir.empty()) {
@@ -266,7 +320,13 @@ int main(int argc, char** argv) {
         /* Brilliance: the stop journal's last record from the server's own code (util/stoplog.h);
          * its CLOSE at exit follows, then the runtime libraries unload. */
         rad::stoplog::note("process.main_return", "status %d", rc);
+#if defined(_WIN32)
         return rc;
+#else
+        rad::rad_dev_flush_stamps();
+        fflush(nullptr);
+        std::_Exit(rc);
+#endif
     }
     if (fleet.models.size() != 1) {
         RAD_ERR("%s: an offline mode or the graph dump runs one model; the file names %zu",
@@ -282,6 +342,8 @@ int main(int argc, char** argv) {
 
     if (!rad::resolve_hf_model(cfg)) return 1;   /* a repo id: fetched, and `model` points at it */
 
+    int rc = 0;
+    {
     rad::Engine engine(std::move(cfg));
 
     /* A startup that stops logging reports where it waits (util/stallwatch.h). Two minutes
@@ -293,18 +355,37 @@ int main(int argc, char** argv) {
     if (s < 0) {
         /* start() logged the error; the report adds the machine and the decisions made so far. */
         engine.print_startup_report(s);
-        return 1;
+        rc = 1;
+        goto out;
     }
 
-    if (engine.config().debug_graph) return engine.dump();
-    s = engine.serve(std::move(watch));
-    if (s < 0) {
-        /* serve() can also refuse before listening (e.g. a template default the template
-         * rejects, an unholdable thinking budget). */
-        if (!engine.startup_report_printed()) engine.print_startup_report(s);
-        return 1;
+    if (engine.config().debug_graph) {
+        rc = engine.dump();
+    } else {
+        s = engine.serve(std::move(watch));
+        if (s < 0) {
+            /* serve() can also refuse before listening (e.g. a template default the template
+             * rejects, an unholdable thinking budget). */
+            if (!engine.startup_report_printed()) engine.print_startup_report(s);
+            rc = 1;
+        }
     }
-    return 0;
+    out:
+        ;
+    }
+#if defined(_WIN32)
+    rad::stoplog::note("process.main_return", "status %d", rc);
+    return rc != 0 ? 1 : 0;
+#else
+    /* ~Engine() has now run: the device fences drained, the stats files and reports are closed.
+     * Returning through exit() runs libamdhip64's atexit destructors, which can deadlock on a
+     * runtime mutex held by parked HIP worker threads after a tiered model run. Since the engine
+     * already fenced the devices and the OS reclaims device state on fd close, flush buffered
+     * RADIANCE_AQL_STAMP rows and stdio here and exit directly. */
+    rad::rad_dev_flush_stamps();
+    fflush(nullptr);
+    std::_Exit(rc != 0 ? 1 : 0);
+#endif
 }
 
 #if defined(_WIN32)

@@ -1211,6 +1211,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "I/O mode for --checkpoint-dir: direct (default, O_DIRECT)\n"
                 "                                    or buffered (Linux page cache)",
                 &Config::checkpoint_io, { "direct", "buffered" }, "direct or buffered"),
+        opt_int("--checkpoint-staging-slots", "N",
+                "pinned staging ring depth for --checkpoint-dir (2..32,\n"
+                "                                    default 2); larger rings prevent dropped checkpoints under\n"
+                "                                    fast prefill or concurrent requests",
+                &Config::checkpoint_staging_slots, 2, 32),
         opt_flag("--no-prefix-cache", "disable prefix caching", &Config::prefix_cache, false,
                 [](const Config& c) { return std::string(c.prefix_cache ? "not given: prefix caching on" : "prefix caching off"); }),
         opt_flag("--checkpoint-draft-window",
@@ -1529,6 +1534,11 @@ const std::vector<ConfigOpt>& config_opts() {
                     return c.override_add_bos < 0 ? std::string("the container's")
                                                   : std::string(c.override_add_bos ? "true" : "false");
                 }),
+        opt_str("--voice-dir", "PATH",
+                "a speech model's voice library: <name>.wav clips and a prompt_text file\n"
+                "                                    of <name>|<transcript> lines. A request's `voice` naming one\n"
+                "                                    clones it; GET /v1/audio/voices lists them",
+                &Config::voice_dir, "none"),
         opt_samp_f("--temp", "F", "default temperature for requests that do not set one",
                 "temperature", &Config::sample_temp),
         opt_custom("--top-k", "N",

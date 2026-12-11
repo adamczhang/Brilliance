@@ -108,9 +108,9 @@ $version = 'dev'
 $m = Select-String -Path $cache -Pattern '^BRILLIANCE_VERSION:INTERNAL=(.+)$' | Select-Object -First 1
 if ($m) { $version = $m.Matches[0].Groups[1].Value }
 # The upstream pin, as the binaries report it (win/cmake/RadWindows.cmake, BRILLIANCE_UPSTREAM).
-$upstreamPin = 'v2.8.0 ac71a0538be072024d22ee0847165c34c3335b47'
 $m = Select-String -Path $cache -Pattern '^BRILLIANCE_UPSTREAM:INTERNAL=(.+)$' | Select-Object -First 1
-if ($m) { $upstreamPin = $m.Matches[0].Groups[1].Value }
+if (-not $m) { throw "$BuildDir has no BRILLIANCE_UPSTREAM identity; configure the build again" }
+$upstreamPin = $m.Matches[0].Groups[1].Value
 $sha = (& git -C $repo rev-parse HEAD).Trim()
 $short = $sha.Substring(0, 7)
 $dirty = [bool](& git -C $repo status --porcelain --untracked-files=no)

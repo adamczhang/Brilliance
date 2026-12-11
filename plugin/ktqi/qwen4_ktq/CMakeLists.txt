@@ -1,4 +1,4 @@
-# plugins/qwen4_ktq/CMakeLists.txt -- Qwen4-Exp, Qwen4-MoE, and Qwen4 dense KTQ multi-claim plugin (ABI 49).
+# plugins/qwen4_ktq/CMakeLists.txt -- Qwen4-Exp, Qwen4-MoE, and Qwen4 dense KTQ multi-claim plugin.
 
 if(RADIANCE_INCLUDE_DIR)
   set(qwen4_ple_dir "${RADIANCE_INCLUDE_DIR}/arch/qwen4exp_fp8")

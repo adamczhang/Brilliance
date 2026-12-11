@@ -76,6 +76,13 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ("brl-serve-launcher-test-" + [Guid]
 New-Item -ItemType Directory $tmp | Out-Null
 try {
   $model = 'C:/nonexistent/a.rad'
+  $estimateArgs = @('unused', '-EstimateDir', $tmp, '-Model', $model, '-Bus', '3')
+  foreach ($flag in '-Fetch', '-Background', '-Cpu', '-Ppc') {
+    $r = Serve ($estimateArgs + $flag)
+    Check ($r.Rc -ne 0 -and (Has $r.Out 'GPU memory estimation takes a profile')) "estimate refuses $flag before launch:`n$($r.Out)"
+  }
+  $r = Serve $estimateArgs @{ BRILLIANCE_SERVE_TEST_NO_START = '1' }
+  Check ($r.Rc -ne 0 -and (Has $r.Out 'disabled by BRILLIANCE_SERVE_TEST_NO_START')) "estimate honours the no-start fixture guard:`n$($r.Out)"
   # ======================================================================= the listener and the key
   # The profile layouts the old line rewrite misread; radiance's reader takes each the same way.
   $layouts = [ordered]@{

@@ -1,17 +1,19 @@
 /* kernel_table_selftest.cpp -- Fast host-only table, constraint, tunable, and schema-parity
- * audit over EVERY built kernel plugin (.so): libgeneric (57 .hip units), libr2d, libv20,
+ * audit over EVERY built kernel plugin: libgeneric (57 .hip units), libr2d, libv20,
  * libcdna, libr3d, libhalo, libr4d, spechub, glm, libavx, libref.
  *
  * Catches broken constraint keys, invalid tunable defaults, missing launches/fini hooks,
- * duplicate row names, and schema drift against libref in milliseconds without needing a GPU. */
+ * duplicate row names, and schema drift across plugins in milliseconds without needing a GPU. */
 #include "rad_abi.h"
 
 #include <dlfcn.h>
 
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -45,17 +47,13 @@ struct PluginView {
     }
 
     ~PluginView() { if (handle) dlclose(handle); }
-
-    const RadOpSchema* find_schema(const char* op) const {
-        if (!op) return nullptr;
-        const int n = scount();
-        for (int i = 0; i < n; ++i) {
-            const RadOpSchema* s = sat(i);
-            if (s && s->op && !std::strcmp(s->op, op)) return s;
-        }
-        return nullptr;
-    }
 };
+
+struct SchemaEntry {
+    const RadOpSchema* schema;
+    const PluginView* plugin;
+};
+using SchemaMap = std::map<std::string_view, SchemaEntry>;
 
 const RadParamSpec* find_param(const RadOpSchema* s, const char* key) {
     if (!s || !key) return nullptr;
@@ -64,7 +62,7 @@ const RadParamSpec* find_param(const RadOpSchema* s, const char* key) {
     return nullptr;
 }
 
-int audit_plugin(const PluginView& pv, const PluginView* ref) {
+int audit_plugin(const PluginView& pv, const SchemaMap& schemas) {
     int fails = 0;
     auto fail = [&](const std::string& msg) {
         std::fprintf(stderr, "FAIL %s: %s\n", pv.path.c_str(), msg.c_str());
@@ -88,11 +86,11 @@ int audit_plugin(const PluginView& pv, const PluginView* ref) {
             fail("row '" + rn + "' has device init without fini");
         if (!k->op || !*k->op) fail("row '" + rn + "' has empty op");
 
-        const RadOpSchema* s = pv.find_schema(k->op);
-        if (!s && ref) s = ref->find_schema(k->op);
-        if (!s) {
+        const auto it = k->op ? schemas.find(k->op) : schemas.end();
+        if (it == schemas.end()) {
             fail("row '" + rn + "' implements '" + (k->op ? k->op : "(null)") + "' with no schema");
         } else {
+            const RadOpSchema* s = it->second.schema;
             for (int c = 0; c < k->n_constraints; ++c) {
                 const RadConstraint& x = k->constraints[c];
                 if (x.key && std::strncmp(x.key, "device.", 7) == 0) continue;
@@ -135,39 +133,38 @@ int audit_plugin(const PluginView& pv, const PluginView* ref) {
         }
     }
 
-    /* Cross-check every schema this plugin declares against libref's schema (if shared). */
-    if (ref && ref != &pv) {
-        for (int i = 0; i < n_sch; ++i) {
-            const RadOpSchema* mine = pv.sat(i);
-            if (!mine || !mine->op) continue;
-            const RadOpSchema* theirs = ref->find_schema(mine->op);
-            if (!theirs) continue;
-            if (mine->n_params != theirs->n_params) {
-                fail(std::string("op '") + mine->op + "' param count disagrees with libref");
-                continue;
+    /* As in the loader, every declaration of a shared op must agree with the first. */
+    for (int i = 0; i < n_sch; ++i) {
+        const RadOpSchema* mine = pv.sat(i);
+        if (!mine || !mine->op || !*mine->op) continue;
+        const SchemaEntry& shared = schemas.at(mine->op);
+        const RadOpSchema* theirs = shared.schema;
+        if (mine == theirs) continue;
+        const std::string op = std::string("op '") + mine->op + "' ";
+        const std::string mismatch = " disagrees with " + shared.plugin->path;
+        if (mine->n_params != theirs->n_params) {
+            fail(op + "param count" + mismatch);
+            continue;
+        }
+        for (int q = 0; q < mine->n_params; ++q) {
+            const RadParamSpec& x = mine->params[q];
+            const RadParamSpec& y = theirs->params[q];
+            if (!x.key || !y.key || std::strcmp(x.key, y.key) || x.type != y.type ||
+                x.required != y.required || x.role != y.role) {
+                fail(op + "param " + std::to_string(q) + mismatch);
+                break;
             }
-            for (int q = 0; q < mine->n_params; ++q) {
-                const RadParamSpec& x = mine->params[q];
-                const RadParamSpec& y = theirs->params[q];
-                if (!x.key || !y.key || std::strcmp(x.key, y.key) || x.type != y.type ||
-                    x.required != y.required || x.role != y.role) {
-                    fail(std::string("op '") + mine->op + "' param " + std::to_string(q) +
-                         " disagrees with libref");
-                    break;
-                }
-            }
-            if (mine->n_operands != theirs->n_operands) {
-                fail(std::string("op '") + mine->op + "' operand count disagrees with libref");
-                continue;
-            }
-            for (int q = 0; q < mine->n_operands; ++q) {
-                const RadOperandSpec& x = mine->operands[q];
-                const RadOperandSpec& y = theirs->operands[q];
-                if (x.role != y.role || x.optional != y.optional) {
-                    fail(std::string("op '") + mine->op + "' operand " + std::to_string(q) +
-                         " disagrees with libref");
-                    break;
-                }
+        }
+        if (mine->n_operands != theirs->n_operands) {
+            fail(op + "operand count" + mismatch);
+            continue;
+        }
+        for (int q = 0; q < mine->n_operands; ++q) {
+            const RadOperandSpec& x = mine->operands[q];
+            const RadOperandSpec& y = theirs->operands[q];
+            if (x.role != y.role || x.optional != y.optional) {
+                fail(op + "operand " + std::to_string(q) + mismatch);
+                break;
             }
         }
     }
@@ -178,25 +175,30 @@ int audit_plugin(const PluginView& pv, const PluginView* ref) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: kernel_table_selftest <plugin1.so> [plugin2.so ...]\n");
+        std::fprintf(stderr, "usage: kernel_table_selftest <plugin1> [plugin2 ...]\n");
         return 2;
     }
     std::vector<PluginView> views((size_t)(argc - 1));
     int fails = 0;
-    const PluginView* ref = nullptr;
+    SchemaMap schemas;
     for (int i = 1; i < argc; ++i) {
-        if (!views[(size_t)(i - 1)].open(argv[i])) {
+        PluginView& pv = views[(size_t)(i - 1)];
+        if (!pv.open(argv[i])) {
             ++fails;
             continue;
         }
-        const std::string p(argv[i]);
-        if (p.size() >= 9 && p.compare(p.size() - 9, 9, "libref.so") == 0)
-            ref = &views[(size_t)(i - 1)];
+        /* Collect schemas from every plugin before checking rows, as Registry::check_complete
+         * allows a row to use an op declared by any loaded kernel plugin. */
+        const int n_sch = pv.scount();
+        for (int j = 0; j < n_sch; ++j) {
+            const RadOpSchema* s = pv.sat(j);
+            if (s && s->op && *s->op) schemas.emplace(s->op, SchemaEntry{s, &pv});
+        }
     }
     int checked = 0;
     for (const PluginView& pv : views) {
         if (!pv.handle) continue;
-        fails += audit_plugin(pv, ref);
+        fails += audit_plugin(pv, schemas);
         ++checked;
     }
     if (checked == 0) return 77;

@@ -118,10 +118,13 @@ export function createConversation({ openHistory, refreshChat }) {
     if (committing) event.preventDefault();
   });
   dialog.addEventListener("close", async () => {
+    if (dialog.open) return;
     const target = opener;
-    if (dialog.open || !target?.isConnected) return;
+    opener = null;
+    if (!target?.isConnected) return;
+    const id = request;
     if (target.disabled) await refreshChat();
-    if (!dialog.open && target === opener) target.focus({ preventScroll: true });
+    if (!dialog.open && id === request && target.isConnected) target.focus({ preventScroll: true });
   });
   submit.addEventListener("click", async () => {
     if (!review || committing) return;

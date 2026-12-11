@@ -19,8 +19,7 @@
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(ktqi LANGUAGES C CXX)
-  # Radiance 2.8 still uses plugin ABI 49.
-  find_package(radiance 49 CONFIG REQUIRED)
+  find_package(radiance 50 CONFIG REQUIRED)
   if(RAD_HIP_FOUND)
     enable_language(HIP)
   endif()

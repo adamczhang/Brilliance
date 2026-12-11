@@ -38,6 +38,10 @@ struct RankFigures {
     int64_t ram_budget = 0;    /* this rank's share of expert-ram-mib */
     bool    planned = false;   /* the planner ran for this rank (false: refused before it) */
     int64_t off_card() const { return pool + ram + drive + mapped; }
+    std::string bdf;
+    bool integrated = false;
+    int64_t weights_pool_bytes = 0, kv_budget_bytes = 0, arena_and_scratch_bytes = 0;
+    int64_t batch_and_tier_staging_bytes = 0, expert_prefetch_bytes = 0;
 };
 
 /* What one --plan-only process saw. */
@@ -56,6 +60,7 @@ struct PlanFigures {
     int64_t     job_pins = 0, job_peak = 0, job_left = -1, job_limit = -1;
     std::string job_why;
     std::vector<RankFigures> ranks;
+    int64_t max_model_len = 0, max_num_seqs = 0;
 };
 
 std::string plan_figures_json(const PlanFigures& f);

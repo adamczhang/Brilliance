@@ -146,17 +146,8 @@ class UserData:
             prefs["theme"] = value
             store_json(self.folder / "preferences.json", prefs)
 
-    def mark_first_scan(self):
-        with disk_lock(self.folder):
-            prefs = self.load("preferences")
-            if prefs.get("model_scan_started"):
-                return False
-            prefs["model_scan_started"] = True
-            store_json(self.folder / "preferences.json", prefs)
-            return True
-
     def view(self, page):
-        if page not in ("chat", "models", "monitor", "updates", "benchmarks", "recipes"):
+        if page not in ("chat", "models", "monitor", "running-model", "updates", "benchmarks", "recipes"):
             raise ValueError("Choose a Dashboard page.")
         with disk_lock(self.folder):
             prefs = self.load("preferences")

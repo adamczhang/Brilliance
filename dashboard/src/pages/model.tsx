@@ -1,8 +1,8 @@
 // One model: what it is and how it is doing, in four views under Monitoring, and a Sandbox to try it.
 import { Empty, StateBadge } from "@/components/bits"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import type { FleetModel } from "@/lib/api"
-import { fBytes, fDur } from "@/lib/format"
+import type { FleetCard, FleetModel } from "@/lib/api"
+import { fBytes, fDur, gpuName } from "@/lib/format"
 import { modelScope, useScope } from "@/lib/store"
 import { hrefOf, type Tab } from "@/lib/ui"
 import { Details } from "./details"
@@ -21,7 +21,9 @@ function kindOf(c: Record<string, unknown> | undefined): [Kind, string] {
 const DOES: [string, string][] = [["chat", "Chat"], ["tools", "Tools"], ["reasoning", "Reasoning"], ["image", "Reads images"], ["video", "Reads video"], ["audio", "Reads audio"], ["embedding", "Embeddings"],
   ["image_generation", "Makes images"], ["image_edit", "Edits images"], ["audio_generation", "Makes audio"], ["video_generation", "Makes video"], ["shape_generation", "Makes meshes"]]
 
-export function ModelPage({ id, tab, model, models, local }: { id: string; tab: Tab; model: FleetModel | undefined; models: FleetModel[]; local: boolean }) {
+export function ModelPage({ id, tab, model, models, fleetCards, local }: {
+  id: string; tab: Tab; model: FleetModel | undefined; models: FleetModel[]; fleetCards?: FleetCard[]; local: boolean
+}) {
   const scope = useScope(modelScope(id))
   const [kind, noun] = kindOf(model?.capabilities)
   const tabs: [Tab, string][] = kind === "chat" ? [["performance", "Performance"], ["requests", "Requests"], ["sessions", "Sessions"], ["details", "Details"]] : [["performance", "Performance"], ["details", "Details"]]
@@ -30,7 +32,7 @@ export function ModelPage({ id, tab, model, models, local }: { id: string; tab: 
   const s = scope.live
   const serving = model?.state === "resident" && !!s
   const slots = typeof s?.max_num_seqs === "number" ? s.max_num_seqs : undefined
-  const where = model?.cards?.length ? `accelerator${model.cards.length > 1 ? "s" : ""} ${model.cards.join(" and ")}` : null
+  const where = model?.cards?.map((ordinal) => gpuName(fleetCards?.find((c) => c.card === ordinal), ordinal)).join(" / ")
   return (
     <div className="flex flex-col gap-4 p-4 md:p-6">
       <div className="flex flex-col gap-3">
@@ -43,7 +45,7 @@ export function ModelPage({ id, tab, model, models, local }: { id: string; tab: 
         </div>
         {model?.error && <div className="rounded-lg border border-bad/40 bg-bad/10 px-3 py-2 text-sm">{model.error}</div>}
         <Tabs value={sandbox ? "sandbox" : "monitoring"} onValueChange={(v) => { location.hash = hrefOf(id, v === "sandbox" ? "sandbox" : "performance") }}>
-          <TabsList><TabsTrigger value="monitoring" className="px-3">Monitoring</TabsTrigger><TabsTrigger value="sandbox" className="px-3">Sandbox</TabsTrigger></TabsList>
+          <TabsList><TabsTrigger value="monitoring" className="px-3">Monitoring</TabsTrigger><TabsTrigger value="sandbox" className="px-3">Engine Sandbox</TabsTrigger></TabsList>
         </Tabs>
         {!sandbox && <div className="flex flex-wrap items-center justify-between gap-3">
           <Tabs value={shown} onValueChange={(v) => { location.hash = hrefOf(id, v as Tab) }}>

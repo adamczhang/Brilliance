@@ -110,6 +110,24 @@
           ]
         }
       },
+    "ideogram-46-dev-iq8r-v4": {
+      "file": "dad-vibes/Ideogram-4.6-dev-IQ8R-V4-Radiance/ideogram-4.6-dev-iq8r-v4-radiance-2.9.rad",
+      "licence": "ideogram-4.6-non-commercial",
+      "notices": ["ideogram-4.6-iq8r-v4-notice"],
+      "gated": false,
+      "index_row": "Ideogram 4.6 Dev (pictures)",
+      "use_restrictions": [
+        "Non-commercial use and the limited small-business commercial use in section 2 of the agreement.",
+        "Follow the redistribution conditions, section 4's use restrictions, and Ideogram's Acceptable Use Policy."
+      ],
+      "terms": {
+        "heading": "Ideogram 4.6 Dev (pictures)",
+        "required_text": [
+          "By using Ideogram 4.6 here, you agree to the Ideogram Non-Commercial Model Agreement and its Acceptable Use Policy.",
+          "/terms/licenses/ideogram-4.6-iq8r-v4-notice"
+        ]
+      }
+    },
     "qwen4-35b-iq4r-v4-df2": {
       "file": "davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2/qwen4-35b-a3b-iq4r-v4-df2.rad",
       "licence": "apache-2.0",
@@ -568,6 +586,12 @@
         "krea-2": "krea-2-turbo"
       }
     },
+    "ideogram-46-dev-iq8r-v4-1card": {
+      "support": "Qualified",
+      "models": {
+        "ideogram-4.6-dev": "ideogram-46-dev-iq8r-v4"
+      }
+    },
     "qwen4-35b-1card-df2": {
       "support": "Preview",
       "models": {
@@ -907,6 +931,7 @@
         "ministral3-3b-1card": "ministral3-3b-vision-bf16",
         "flux3-klein-1card": "flux-3-klein",
         "krea2-turbo-1card": "krea-2-turbo",
+        "ideogram-46-dev-iq8r-v4-1card": "ideogram-46-dev-iq8r-v4",
         "qwen4-35b-1card-df2": "qwen4-35b-iq4r-v4-df2",
         "qwen4-35b-1card-df2-fixed": "qwen4-35b-iq4r-v4-df2",
         "qwen4-35b-1card-mtp": "qwen4-35b-iq4r-v4-mtp",

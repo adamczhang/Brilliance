@@ -39,7 +39,7 @@
       <button class="nav-item" id="open-welcome" type="button"><span class="nav-icon welcome-icon" aria-hidden="true"></span>Welcome</button>
       <button class="nav-item" id="open-settings" type="button"><span class="nav-icon settings-icon" aria-hidden="true"></span>Settings</button>
     </nav>
-    <a class="server-status" href="#models">
+    <a class="server-status" href="#running-model">
       <span class="status-dot" id="connection-dot" aria-hidden="true"></span>
       <span><strong>Radiance</strong><span id="connection" role="status">Connecting</span></span>
     </a>
@@ -54,7 +54,7 @@
       <section>
         <h2><span class="brand-word">Brilliance<span aria-hidden="true">!</span></span> Desktop App</h2>
         <p>Run, discover, and test Radiance models using a sandbox powered by Goose Agent</p>
-        <button id="welcome-start" class="primary" type="button">Open the desktop app</button>
+        <button id="welcome-start" class="primary" type="button">Start in Sandbox</button>
       </section>
       <section>
         <h2>Agent-driven</h2>
@@ -84,14 +84,14 @@
   <main class="workspace">
     <section class="view chat-view" id="chat" aria-labelledby="chat-title">
       <header class="view-header sandbox-header">
-        <h1 id="chat-title">Sandbox</h1>
+        <h1 id="chat-title" tabindex="-1">Sandbox</h1>
         <div class="header-actions">
           <div data-sandbox-mount="models" hidden></div>
           <label class="sr-only" for="chat-model">Goose model</label>
           <select id="chat-model" disabled><option value="">No model loaded</option></select>
           <button id="open-goose-settings" class="secondary" type="button">Goose settings</button>
           <button id="open-history" class="secondary" type="button">History</button>
-          <button id="clear-chat" class="secondary" type="button" disabled>New chat</button>
+          <button id="clear-chat" class="secondary" type="button" aria-haspopup="dialog" disabled>New chat</button>
         </div>
         <div id="sandbox-history-actions" hidden></div>
       </header>
@@ -124,7 +124,7 @@
                 extract <code>goose-acp-x86_64-pc-windows-msvc.zip</code>, then restart with
                 <code>-Goose "C:\path\to\goose-acp.exe"</code>.
               </p>
-              <a class="secondary button-link" href="#models" id="chat-open-models">Browse models</a>
+              <a class="primary button-link" href="#models" id="chat-open-models">Go to Local Models</a>
             </div>
           </div>
         </div>
@@ -142,6 +142,7 @@
               <label class="sr-only" for="prompt">Message</label>
               <textarea id="prompt" rows="2" placeholder="Message Goose · / commands · @ files" maxlength="64000" disabled></textarea>
               <ul id="attachment-previews" class="attachment-previews" aria-label="Attachments to send" hidden></ul>
+              <p id="stop-context-note" class="hint" hidden>Stopping starts the next turn with fresh context. Earlier messages stay in the transcript.</p>
               <div class="composer-footer">
                 <input type="file" id="attachment-picker" aria-label="Choose attachments" multiple hidden>
                 <button type="button" id="attach-files" class="secondary" aria-describedby="attachment-status" disabled>Attach files</button>
@@ -153,7 +154,7 @@
               </div>
             </div>
             <p id="attachment-status" class="hint" role="status" hidden></p>
-            <p id="chat-state" class="hint chat-state" role="status">Waiting for Radiance.</p>
+            <p id="chat-state" class="hint chat-state" role="status">Load a model to enable chat.</p>
             <p id="chat-error" class="hint" role="status"></p>
           </form>
         </div>
@@ -180,11 +181,35 @@
       <header class="view-header">
         <h1 id="models-title">Local Models</h1>
         <div class="header-actions">
-          <button type="button" class="secondary" id="rescan">Detect local models</button>
-          <button type="button" class="quiet" id="scan-settings-open">Scan settings</button>
+          <button type="button" class="secondary" id="scan-settings-open">Detect local models…</button>
           <a class="button-link quiet" href="https://github.com/adamczhang/Brilliance#recommended-models" target="_blank" rel="noreferrer">Official model list ↗</a>
         </div>
       </header>
+      <section class="running-server" id="running-model" aria-labelledby="running-title" tabindex="-1">
+        <div>
+          <h2 id="running-title">Running Radiance server</h2>
+          <p id="running-identity">Checking server…</p>
+          <p class="hint" id="running-placement" hidden></p>
+        </div>
+        <div class="running-actions">
+          <button class="secondary" type="button" id="stop" hidden>Stop</button>
+          <button class="secondary" type="button" id="open-chat" hidden>Chat in Desktop Sandbox</button>
+          <button class="secondary" type="button" id="open-monitor" hidden>Open live monitor</button>
+        </div>
+        <details id="monitor-access" hidden>
+          <summary>Loopback monitor access</summary>
+          <p class="hint"><code id="monitor-address"></code></p>
+          <p class="hint" id="monitor-instructions"></p>
+          <button class="secondary" type="button" id="copy-monitor-key" hidden>Copy this server’s API key</button>
+        </details>
+        <p class="hint" id="running-message" role="status" hidden></p>
+        <div class="download-progress" id="download-progress" hidden>
+          <p id="download-stage"></p>
+          <progress id="download-meter" aria-label="Model download progress"></progress>
+          <p class="hint" id="download-rate"></p>
+          <button class="secondary" type="button" id="cancel-download">Cancel download</button>
+        </div>
+      </section>
       <div class="model-workbench">
         <div class="catalog">
           <div class="catalog-controls">
@@ -197,6 +222,7 @@
               <button type="button" data-filter="all" aria-pressed="false">All</button>
             </div>
             <div id="scan-activity" class="scan-activity" hidden>
+              <p id="scan-scope" class="hint"></p>
               <p id="scan-progress" class="hint" role="status"></p>
               <button type="button" class="secondary" id="scan-cancel" hidden>Cancel scan</button>
             </div>
@@ -208,33 +234,46 @@
           <section class="model-selection" aria-labelledby="profile-title">
             <div class="detail-heading">
               <div><h2 id="profile-title">Select a model profile</h2><p class="hint" id="profile-name"></p></div>
-              <span class="profile-badge" id="profile-state" hidden></span>
             </div>
             <p class="hint" id="launch-message" role="status"></p>
-            <div class="model-section download-progress" id="download-progress" hidden>
-              <p id="download-stage"></p>
-              <progress id="download-meter" aria-label="Model download progress"></progress>
-              <p class="hint" id="download-rate"></p>
-              <button class="secondary" type="button" id="cancel-download">Cancel download</button>
-            </div>
-            <form id="launch">
-              <div class="model-section">
+            <form id="launch" hidden>
+              <p class="hint file-info" id="model-info" aria-live="polite"></p>
+              <div class="model-load-actions">
+                <details id="device-picker">
+                  <summary id="selected-devices">GPU selection</summary>
+                  <div id="bus-options" class="root-list" aria-label="Detected GPUs"></div>
+                  <label for="buses">PCI buses</label>
+                  <input id="buses" placeholder="Profile default" spellcheck="false" autocomplete="off">
+                  <p id="profile-fit" class="hint"></p>
+                </details>
+                <div class="actions">
+                  <button class="primary" id="start" type="submit" disabled>Load model</button>
+                  <button class="primary" id="review-download" type="button" hidden>Review download…</button>
+                </div>
+              </div>
+              <p id="load-blocked" class="hint"></p>
+              <div id="memory-estimate" class="model-section" hidden>
+                <button class="secondary" id="estimate-memory" type="button" aria-describedby="estimate-status" disabled>Estimate GPU memory</button>
+                <p id="estimate-status" class="hint" role="status"></p>
+                <details id="estimate-figures" hidden>
+                  <summary id="estimate-summary">Planned GPU memory</summary>
+                  <dl class="endpoint-details" id="estimate-components"></dl>
+                  <p class="hint">KV capacity is a budget. Model-held memory is reported after loading.</p>
+                </details>
+              </div>
+              <details class="model-section">
+                <summary>Choose a different model file</summary>
                 <label for="model-path">Model file</label>
                 <div class="input-row"><input id="model-path" placeholder="Paste a local .rad path" spellcheck="false"><button type="button" id="browse" class="secondary">Browse</button></div>
-                <p class="hint file-info" id="model-info" aria-live="polite"></p>
-                <div id="source-links" class="source-links"></div>
-              </div>
-              <details class="load-settings" id="load-settings" open hidden>
-                <summary>Load settings</summary>
+              </details>
+              <details class="load-settings" id="load-settings">
+                <summary>Advanced load settings</summary>
                 <div class="tuning">
-                  <label>PCI buses <input id="buses" placeholder="Profile default" spellcheck="false" autocomplete="off"></label>
                   <label>Context tokens <input id="context" type="number" min="1" max="1048576" placeholder="Profile default"></label>
                   <label>Parallel requests <input id="parallel" type="number" min="1" max="256" placeholder="Profile default"></label>
                   <label>Engine port <input id="engine-port" type="number" min="1" max="65535" placeholder="Launcher default"></label>
                   <label>Drafting <select id="drafting"><option value="default">Profile default</option><option value="off">Off</option></select></label>
                 </div>
-                <div id="bus-options" class="root-list" aria-label="Detected PCI buses"></div>
-                <p id="profile-fit" class="hint"></p>
                 <div class="model-section">
                   <label><input type="checkbox" id="api-mode"> Enable local API</label>
                   <div id="api-auth-fields" hidden>
@@ -245,22 +284,16 @@
                   </div>
                 </div>
               </details>
-              <section id="client-api" class="model-section" aria-labelledby="client-api-title" hidden>
+              <div id="source-links" class="source-links"></div>
+            </form>
+            <section id="client-api" class="model-section" aria-labelledby="client-api-title" hidden>
                 <h3 id="client-api-title">Local OpenAI-compatible API</h3>
                 <dl class="endpoint-details">
                   <dt>Base URL</dt><dd><code id="client-base-url"></code> <span id="copy-base-url"></span></dd>
                   <dt>Model ID</dt><dd><code id="client-model-id"></code> <span id="copy-model-id"></span></dd>
                 </dl>
                 <p class="hint">Configure your API client with your bearer key.</p>
-              </section>
-              <div class="actions">
-                <button class="primary" id="start" type="submit" disabled>Load model</button>
-                <button class="primary" id="review-download" type="button" hidden>Download &amp; load</button>
-                <button class="secondary" type="button" id="stop" disabled>Stop model</button>
-                <a class="button-link secondary" id="open-chat" href="#chat" hidden>Open Sandbox</a>
-              </div>
-              <p id="load-blocked" class="hint"></p>
-            </form>
+            </section>
             <p id="connected-version" class="hint" hidden></p>
             <details id="log-section" hidden><summary>Startup log</summary><pre id="log"></pre></details>
             <section id="observed-resources" class="model-section" aria-labelledby="observed-resources-title" hidden>
@@ -279,9 +312,9 @@
         <section aria-labelledby="bench-config-title">
           <h2 id="bench-config-title">Configure a run</h2>
           <form id="bench-config">
-            <label for="bench-profile">Model profile</label>
+            <label for="bench-profile">Benchmark model</label>
             <select id="bench-profile" required></select>
-            <label for="bench-model">Model file</label>
+            <label for="bench-model">Benchmark model file</label>
             <div class="input-row"><input id="bench-model" placeholder="Use the detected model or paste a local .rad path" spellcheck="false">
               <button id="bench-browse" class="secondary" type="button">Browse</button></div>
             <p class="hint" id="bench-model-status"></p>
@@ -302,6 +335,7 @@
               <label>Estimated minutes <input id="bench-minutes" type="number" min="1" max="1440" value="5"></label>
             </div>
             <p id="bench-notice" class="hint" role="status"></p>
+            <a id="bench-running-model" href="#running-model" hidden>Go to running model</a>
             <p id="bench-error" class="error" role="alert" hidden></p>
             <div class="actions"><button id="bench-launch" class="primary" type="submit" disabled>Launch benchmark</button></div>
           </form>
@@ -369,6 +403,15 @@
     <p class="hint" id="settings-status" role="status"></p>
   </dialog>
 
+  <dialog id="new-chat-dialog" aria-labelledby="new-chat-title" aria-describedby="new-chat-description">
+    <div class="panel-head"><h2 id="new-chat-title">Start a new chat in Brilliance Desktop?</h2></div>
+    <p id="new-chat-description">The current conversation stays in History.</p>
+    <form method="dialog" class="actions">
+      <button type="submit" value="cancel" class="secondary" autofocus>Cancel</button>
+      <button type="submit" value="start" class="primary">Start new chat</button>
+    </form>
+  </dialog>
+
   <dialog id="goose-settings" aria-labelledby="goose-settings-title">
     <div class="panel-head">
       <h2 id="goose-settings-title">Goose settings</h2>
@@ -378,17 +421,17 @@
     <div data-sandbox-mount="settings" hidden></div>
     <div id="goose-settings-fields" hidden>
       <form id="goose-mode-form">
-        <label>GOOSE_MODE
-          <select id="goose-mode"></select>
+        <label>Tool approval
+          <select id="goose-mode" aria-describedby="goose-mode-description"></select>
         </label>
         <p id="goose-mode-description" class="hint"></p>
-        <label class="extension-toggle"><input type="checkbox" id="goose-disable-naming"> GOOSE_DISABLE_SESSION_NAMING</label>
-        <button class="secondary" type="submit">Save mode</button>
+        <label class="extension-toggle"><input type="checkbox" id="goose-auto-naming"> Automatically name chats</label>
+        <button class="secondary" type="submit">Save chat settings</button>
       </form>
       <form id="goose-defaults-form" class="model-section">
-        <label>active_provider <select id="goose-provider"></select></label>
+        <label>Default provider <select id="goose-provider"></select></label>
         <p id="goose-provider-description" class="hint"></p>
-        <label id="goose-model-label">model <input id="goose-default-model" list="goose-model-options" maxlength="1024"></label>
+        <label id="goose-model-label">Default model <input id="goose-default-model" list="goose-model-options" maxlength="1024"></label>
         <datalist id="goose-model-options"></datalist>
         <div id="goose-provider-fields"></div>
         <button class="primary" type="submit">Save provider and model</button>
@@ -422,10 +465,28 @@
       <form method="dialog"><button class="secondary" type="submit">Close</button></form>
     </div>
     <form id="scan-settings-form">
-      <p class="hint">Enter one absolute folder per line. With no scan folders, the scan visits fixed local drives.</p>
-      <label>Scan only these folders <textarea id="scan-folders" rows="3" spellcheck="false"></textarea></label>
-      <label>Exclude these folders <textarea id="scan-exclusions" rows="3" spellcheck="false"></textarea></label>
-      <button class="primary" type="submit">Save scan settings</button>
+      <label for="scan-scope-choice">Where to look</label>
+      <select id="scan-scope-choice">
+        <option value="known">Known model folders</option>
+        <option value="folders">Folders I choose</option>
+        <option value="drives">All fixed local drives</option>
+      </select>
+      <div id="scan-known">
+        <p class="hint" id="scan-known-folders"></p>
+      </div>
+      <div id="scan-custom" hidden>
+        <label>Scan folders <textarea id="scan-folders" rows="3" spellcheck="false" placeholder="One absolute path per line"></textarea></label>
+        <button class="secondary" type="button" id="choose-scan-folder">Choose a folder…</button>
+      </div>
+      <p class="hint" id="scan-broad" hidden>This searches fixed local drives recursively and may take several minutes. System folders and junctions are skipped.</p>
+      <details>
+        <summary>Exclude folders</summary>
+        <label>Excluded folders <textarea id="scan-exclusions" rows="3" spellcheck="false" placeholder="One absolute path per line"></textarea></label>
+      </details>
+      <div class="actions">
+        <button class="primary" type="submit" id="rescan" value="scan">Save and scan</button>
+        <button class="secondary" type="submit" value="save">Save scope</button>
+      </div>
       <p id="scan-error" class="hint" role="status"></p>
     </form>
   </dialog>
@@ -534,7 +595,7 @@
     <div class="folder-list" id="folder-list"></div>
   </dialog>
   <dialog id="download" aria-labelledby="download-title">
-    <div class="panel-head"><h2 id="download-title">Download model</h2><button id="close-download" type="button" class="quiet">Cancel</button></div>
+    <div class="panel-head"><h2 id="download-title">Review download</h2><button id="close-download" type="button" class="quiet">Cancel</button></div>
     <label for="download-destination">Download folder</label>
     <div class="input-row">
       <input id="download-destination" spellcheck="false">

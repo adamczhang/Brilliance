@@ -709,7 +709,7 @@ int read_and_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
         }
         rc.notify_published();
         if (!g.bsrc.empty())
-            decode(g.bsrc.data(), g.bdst.data(), (int64_t)g.bsrc.size(), ne, lut);
+            decode(g.bsrc.data(), g.bdst.data(), g.bdm.data(), (int64_t)g.bsrc.size(), ne, lut);
         b += cnt;
     }
     return RAD_OK;
@@ -874,7 +874,7 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
     if (!g.src.empty()) {
         /* The seqlock, as gather_rows reads it: a row whose word changed during the decode was
          * taken over, and is read again directly. */
-        decode(g.src.data(), g.dst.data(), (int64_t)g.src.size(), ne, lut);
+        decode(g.src.data(), g.dst.data(), g.dm.data(), (int64_t)g.src.size(), ne, lut);
         std::atomic_thread_fence(std::memory_order_acquire);
         for (size_t i = 0; i < g.dm.size(); ++i)
             if (rc.word[g.slot[g.dm[i]]].load(std::memory_order_relaxed) != g.dw[i])
@@ -973,7 +973,7 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
         g.dw.push_back(w1);
     }
     if (!g.src.empty())
-        decode(g.src.data(), g.dst.data(), (int64_t)g.src.size(), ne, lut);
+        decode(g.src.data(), g.dst.data(), g.dm.data(), (int64_t)g.src.size(), ne, lut);
     std::atomic_thread_fence(std::memory_order_acquire);
     for (size_t i = 0; i < g.dm.size(); ++i)
         if (rc.word[g.slot[g.dm[i]]].load(std::memory_order_relaxed) != g.dw[i])
@@ -1616,11 +1616,12 @@ int avx::row_gather(const RowGather& q, RowDecode decode) {
 
     /* bf16 value of every E4M3 code at this call's scale, built with the ABI's converters (so it
      * matches libref); the decode is a table lookup. */
-    avx::DecodeTab tab;
-    for (int b = 0; b < 256; ++b)
-        tab.lut[b] = rad_f32_to_bf16(rad_fp8e4m3_to_f32((uint8_t)b) * q.scale);
+    DecodeTab tab;
     tab.per_row = q.row_scale;
-    const avx::DecodeTab* lut = &tab;
+    if (!tab.per_row) {
+        for (int b = 0; b < 256; ++b)
+            tab.lut[b] = rad_f32_to_bf16(rad_fp8e4m3_to_f32((uint8_t)b) * q.scale);
+    }
 
     /* File-backed tables go through the shared cache; others are read from memory. The caller
      * has already refused ids past the table, which matters once they become file offsets. */
@@ -1642,7 +1643,7 @@ int avx::row_gather(const RowGather& q, RowDecode decode) {
         if (!rc) return RAD_E_NOMEM;
         const long long ws    = q.world_size > 1 ? q.world_size : 1;
         const long long first = q.rank > 0 && q.rank < ws ? q.M * q.rank / ws : 0;
-        const int rs = gather_rows(*tfile, *rc, *rr, q, first, decode, lut);
+        const int rs = gather_rows(*tfile, *rc, *rr, q, first, decode, &tab);
         if (rs != RAD_OK) return rs;
         /* Queue the rows a later call will gather, after this call's own rows. */
         if (q.ahead && q.n_ahead > 0) read_ahead(*tfile, *rc, q);
@@ -1668,7 +1669,8 @@ int avx::row_gather(const RowGather& q, RowDecode decode) {
         g.dst.push_back(dst);
         g.dm.push_back(m);
     }
-    if (!g.src.empty()) decode(g.src.data(), g.dst.data(), (int64_t)g.src.size(), q.n_embd, lut);
+    if (!g.src.empty())
+        decode(g.src.data(), g.dst.data(), g.dm.data(), (int64_t)g.src.size(), q.n_embd, &tab);
 #if defined(_WIN32)
     /* Brilliance: the rows a later call will gather go to the read-ahead, after this call's own. */
     if (q.ahead && q.n_ahead > 0 && !prefetch_off()) pf_read_ahead(q);

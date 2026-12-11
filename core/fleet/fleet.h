@@ -20,8 +20,8 @@
 
 namespace rad::fleet {
 
-/* Serve every model until SIGINT or SIGTERM. The process's exit code. */
-int run(FleetConfig& fc);
+/* Serve until stopped. With an explicit PCI bus, run just the preloaded model's plan. */
+int run(FleetConfig& fc, int estimate_bus = -1);
 
 /* Check every model's plugin-options against what the plugins declare, reading the declarations
  * from each model's radiance-home and kernels as the engine will (rad_tools_scan_plugin_options),

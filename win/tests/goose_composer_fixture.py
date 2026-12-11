@@ -23,17 +23,24 @@ COMMANDS = [
 def main():
     held = last = steer = None
     count = 0
+    config = Path(os.environ["GOOSE_PATH_ROOT"]) / "config" / "config.yaml"
 
     def finish(reason="end_turn"):
         nonlocal held
         if held:
-            wire, session, _ = held
+            wire, session, text = held
             held = None
             update(session, "session_info_update", _meta={"goose": {"activeRunId": None}})
             if reason == "error":
                 send(id=wire, error={"code": -32603, "message": "Fixture provider failure"})
             else:
                 chunk(session, "agent", "Fixture response", f"a{count}", count)
+                if text == "hold diagnostics":
+                    update(session, "usage_update", used=18, size=4096)
+                    update(session, "message_usage", True, messageId=f"a{count}", usage={
+                        "inputTokens": 15, "outputTokens": 3, "totalTokens": 18,
+                        "cacheReadTokens": 4, "cacheWriteTokens": 0,
+                    })
                 reply(wire, stopReason=reason)
 
     def applied(session):
@@ -93,13 +100,27 @@ def main():
             finish("cancelled")
         elif method in ("session/close", "session/delete"):
             reply(wire)
+        elif method == "session/set_mode":
+            assert params["sessionId"] == session
+            assert params["modeId"] == "smart_approve"
+            reply(wire)
         elif method == "_goose/unstable/defaults/read":
             reply(wire, providerId="fixture", modelId="fixture")
         elif method == "_goose/unstable/providers/list":
             reply(wire, entries=[{"providerId": "fixture", "providerName": "Fixture",
                                   "configured": True, "available": True}])
+        elif method == "_goose/unstable/providers/config/read":
+            reply(wire, fields=[])
+        elif method == "_goose/unstable/config/extensions/list":
+            reply(wire, extensions=[])
         elif method == "_goose/unstable/config/read":
-            reply(wire, value=None)
+            settings = json.loads(config.read_text(encoding="utf-8")) if config.is_file() else {}
+            reply(wire, value=settings.get(params["key"]))
+        elif method == "_goose/unstable/config/upsert":
+            settings = json.loads(config.read_text(encoding="utf-8"))
+            settings[params["key"]] = params["value"]
+            config.write_text(json.dumps(settings), encoding="utf-8")
+            reply(wire)
         else:
             send(id=wire, error={"code": -32601, "message": "Fixture method unavailable"})
 

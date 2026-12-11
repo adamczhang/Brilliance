@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from concurrent.futures import Future
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -95,6 +96,52 @@ def model_file(raw):
     if path.suffix.lower() != ".rad" or not path.is_file():
         raise ValueError("Select an existing local .rad file.")
     return path
+
+
+def file_identity(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def plan_budget(run, returncode, bus, context, parallel):
+    if returncode == 124:
+        raise ValueError("The GPU memory estimate timed out while planning.")
+    path = run / "plan.rank0.json"
+    try:
+        plan = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        plan = None
+    if returncode or not isinstance(plan, dict) or plan.get("admitted") is not True:
+        reason = plan.get("refusal") if isinstance(plan, dict) else None
+        # A refusal before placement, such as malformed YAML, can precede the figures file.
+        log_error = re.search(r"(?m)^E(?:\[[^\]\r\n]*\])? +([^\r\n]+)", tail(run / "plan.stderr.log"))
+        launcher_error = re.search(r"(?m)^([^\r\n]+)\r?\nAt .+:\d+ char:\d+",
+                                   tail(run / "launcher.log"))
+        detail = next((m[1] for m in (log_error, launcher_error) if m), reason)
+        raise ValueError(f"GPU memory estimate refused. {detail or 'See the estimate logs in ' + str(run)}")
+    budget = plan.get("device_budgets")
+    if (plan.get("shape") != "one" or type(plan.get("world")) is not int or plan["world"] != 1
+            or not isinstance(budget, dict)
+            or type(budget.get("version")) is not int or budget["version"] != 1):
+        raise ValueError("Radiance did not report supported GPU memory budgets.")
+    ranks = budget.get("ranks")
+    if not isinstance(ranks, list) or len(ranks) != 1 or not isinstance(ranks[0], dict):
+        raise ValueError("Radiance did not report a one-card GPU memory budget.")
+    rank = ranks[0]
+    bdf = rank.get("bdf")
+    address = re.fullmatch(r"(?:[a-f0-9]{4}:)?([a-f0-9]{2}):[a-f0-9]{2}\.[0-7]", bdf or "", re.I) if isinstance(bdf, str) else None
+    if (type(rank.get("rank")) is not int or rank["rank"] != 0 or rank.get("integrated") is not False or not address
+            or int(address[1], 16) != bus):
+        raise ValueError("Radiance did not plan on the selected discrete PCI bus.")
+    for key, expected in (("max_model_len", context), ("max_num_seqs", parallel)):
+        value = budget.get(key)
+        if type(value) is not int or value <= 0 or expected is not None and value != expected:
+            raise ValueError("Radiance reported different context or parallel settings for this plan.")
+    for key in ("weights_pool_bytes", "kv_budget_bytes", "arena_and_scratch_bytes",
+                "batch_and_tier_staging_bytes", "expert_prefetch_bytes"):
+        if type(rank.get(key)) is not int or not 0 <= rank[key] < 2**53:
+            raise ValueError("Radiance returned incomplete GPU memory budgets.")
+    return budget
 
 
 def working_folder(raw):
@@ -286,18 +333,23 @@ class Dashboard:
         self.lifecycle = threading.Lock()
         self.tray_results = {}
         self.process = None
+        self.estimating = False
+        self.lingering_estimate = None
         self.worker = None
         self.download = None
         self.adapters = None
         self.stage = "observing" if self.observe else "idle"
         self.message = ""
         self.profile_name = ""
+        self.profile_model = ""
+        self.profile_title = ""
+        self.requested_buses = []
         self.logs = None
         self.closing = False
         self.generation = 0
         chat_data = self.user / "dashboard"
         self.data = UserData(chat_data)
-        self.model_scan = ModelScan(self.data)
+        self.model_scan = ModelScan(self.data, self.catalog.roots)
         self.catalog.model_scan = self.model_scan
         self.chat = GooseChat(goose_command(options.goose, WIN / "tools/goose"),
                               chat_data / "goose", f"http://{LOOPBACK}:{options.port}", History(chat_data),
@@ -452,7 +504,96 @@ class Dashboard:
             raise ValueError("Enter a reference in the form env:VARIABLE or file:PATH.")
         return name, profile, source, info, buses, context, parallel, drafting, requested_port, api_enabled, api_source
 
-    def review_download(self, options, folder=None):
+    def estimate_running(self):
+        # The caller holds self.lock. A timed-out launcher can still own a HIP child.
+        if self.lingering_estimate and self.lingering_estimate.poll() is not None:
+            self.lingering_estimate = None
+        return self.estimating or self.lingering_estimate is not None
+
+    def estimate(self, body):
+        if not self.desktop or self.observe:
+            raise ValueError("GPU memory estimates are available in managed Brilliance Desktop.")
+        if body.keys() - {"profile", "model_path", "buses", "context", "parallel", "drafting", "generation"}:
+            raise ValueError("GPU memory estimates take only local model and GPU settings.")
+        name, profile, source, info, buses, context, parallel, drafting, *_ = self.launch_options(body)
+        entry = info["entries"][0]
+        if profile.source != "Built-in" or entry["defaults"].get("tp", "1") != "1" or not entry["detected"]:
+            raise ValueError("Choose a built-in one-GPU profile with its local model detected.")
+        raw_path = body.get("model_path", "")
+        if not isinstance(raw_path, str) or len(raw_path) > 1024:
+            raise ValueError("Enter a local .rad model path.")
+        path = model_file(raw_path.strip() or entry["detected"])
+        if path != model_file(entry["detected"]):
+            raise ValueError("Use the detected file for this profile to estimate GPU memory.")
+        if not buses or "," in buses:
+            raise ValueError("Select one discrete PCI bus explicitly before estimating GPU memory.")
+        bus = int(buses)
+        generation = body.get("generation")
+        with self.lock:
+            self.refresh()
+            if type(generation) is not int or generation != self.generation:
+                raise ValueError("The engine generation changed. Estimate again for the current selection.")
+            if self.process:
+                raise ValueError("Stop the running model to estimate GPU memory.")
+            if self.closing or self.stage not in ("idle", "failed") or self.estimate_running():
+                raise ValueError("Wait for the current Desktop operation to finish before estimating.")
+            if self.benchmarks.active():
+                raise ValueError("Finish or cancel BetterBench before estimating GPU memory.")
+            self.estimating = True
+        try:
+            return self.run_estimate(name, profile, source, path, bus, context, parallel, drafting, generation)
+        finally:
+            with self.lock:
+                self.estimating = False
+
+    def run_estimate(self, name, profile, source, path, bus, context, parallel, drafting, generation):
+        adapters = windows_adapters()
+        with self.lock:
+            self.adapters = adapters
+        match = [device for device in adapters if device["bus"] == bus]
+        if len(match) != 1 or match[0]["integrated"]:
+            raise ValueError("Select a detected discrete GPU with a unique PCI bus.")
+        identity = file_identity(path)
+        settings = user_dir(WIN) / "settings.json"
+        settings_identity = file_identity(settings) if settings.is_file() else None
+        run = self.root / secrets.token_hex(8)
+        run.mkdir(parents=True)
+        config = profile.path
+        if context is not None or parallel is not None:
+            config = run / profile.path.name
+            config.write_text(profile.tuned(source, context, parallel), encoding="utf-8")
+        args = ["-Profile", str(config), "-Model", str(path), "-Bus", str(bus), "-EstimateDir", str(run)]
+        if drafting == "off":
+            args += ["-Draft", "off"]
+        if self.exe:
+            args += ["-Exe", str(self.exe)]
+        with (run / "launcher.log").open("wb") as log:
+            launcher = subprocess.Popen(self.powershell(WIN / "serve.ps1", args), cwd=WIN,
+                                        stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                        env=self.child_environment(), creationflags=subprocess.CREATE_NO_WINDOW)
+            try:
+                returncode = launcher.wait(timeout=145)
+            except subprocess.TimeoutExpired:
+                with self.lock:
+                    self.lingering_estimate = launcher
+                raise ValueError("GPU memory estimation is still waiting for the driver to stop. "
+                                 "Desktop will allow another GPU operation after it exits.") from None
+        current_adapters = windows_adapters()
+        with self.lock:
+            self.adapters = current_adapters
+            if self.generation != generation or self.closing:
+                raise ValueError("The engine changed while planning. Estimate again for the current selection.")
+        current = self.catalog.profiles().get(name)
+        if (current != profile or current_adapters != adapters or file_identity(path) != identity
+                or profile.path.read_text(encoding="utf-8-sig") != source
+                or (file_identity(settings) if settings.is_file() else None) != settings_identity):
+            raise ValueError("The model file, profile settings or GPU inventory changed. Estimate again.")
+        detected = self.catalog.profile_info(current, self.catalog.roots(), source)["entries"][0]["detected"]
+        if not detected or model_file(detected) != path:
+            raise ValueError("The detected model file changed. Estimate again.")
+        return {"generation": generation, **plan_budget(run, returncode, bus, context, parallel)}
+
+    def review_download(self, options, folder=None, *, resolve_sizes=False):
         if self.closing:
             raise ValueError("Brilliance is closing.")
         name, _, source, info, buses, context, parallel, drafting, requested_port, api_enabled, api_source = options
@@ -469,8 +610,45 @@ class Dashboard:
         files = [entry for entry in info["downloads"] if drafting != "off" or entry["kind"] != "draft"]
         proof = json.dumps([name, source, destination, files, buses, context, parallel, drafting, requested_port,
                             api_enabled, api_source])
-        return {"destination": destination, "free_bytes": free, "files": files, "model_gib": info["download_gib"],
-                "confirmation": hmac.digest(self.review_key, proof.encode(), "sha256").hex()}
+        review = {"destination": destination, "free_bytes": free, "files": files,
+                  "model_gib": info["download_gib"],
+                  "confirmation": hmac.digest(self.review_key, proof.encode(), "sha256").hex()}
+        if resolve_sizes:
+            review.update(self.download_sizes(files, path))
+        return review
+
+    def download_sizes(self, sources, destination):
+        # Use the fetcher's own file selection, including split containers and their checksums.
+        fetcher = next((p for p in (WIN / "libexec/brilliance/hfget.ps1", WIN / "libexec/hfget.ps1")
+                        if p.is_file()), None)
+        known = {}
+        files = []
+        deadline = time.monotonic() + 15
+        for source in sources:
+            sizes = {}
+            repo, revision = source["repo"], source["revision"]
+            remaining = deadline - time.monotonic()
+            if fetcher and os.name == "nt" and remaining > 0:
+                args = [repo, str(destination / repo), revision]
+                if source["file"]:
+                    args.append(source["file"])
+                try:
+                    run = subprocess.run(self.powershell(fetcher, [*args, "-PlanJson"]), cwd=WIN,
+                                         stdin=subprocess.DEVNULL, capture_output=True,
+                                         creationflags=subprocess.CREATE_NO_WINDOW,
+                                         timeout=min(6, remaining), check=True)
+                    line = next(line for line in run.stdout.splitlines() if line.startswith(b"hfget-json: "))
+                    entries = json.loads(line.removeprefix(b"hfget-json: "))["files"]
+                    sizes = {(repo, revision, item["path"]): item["bytes"] for item in entries}
+                    if any(not isinstance(p, str) or type(n) is not int or n < 0
+                           for (_, _, p), n in sizes.items()):
+                        sizes = {}
+                except (OSError, ValueError, TypeError, KeyError, StopIteration, subprocess.SubprocessError):
+                    pass
+            files.append({**source, "bytes": sum(sizes.values()) if sizes else None})
+            known.update(sizes)
+        return {"files": files, "known_bytes": sum(known.values()),
+                "unknown_sources": sum(item["bytes"] is None for item in files)}
 
     def start(self, body, benchmark_options=None):
         if self.observe:
@@ -498,8 +676,12 @@ class Dashboard:
         engine_key = client_api_key(self.user, api_source) if api_enabled else secrets.token_urlsafe(32)
         with self.lock:
             self.refresh()
+            if "expected_generation" in body and body["expected_generation"] != self.generation:
+                raise ValueError("The running server changed. Review your model selection and try again.")
             if self.closing or self.process or self.stage in ("launching", "downloading", "stopping"):
                 raise ValueError("Stop the current model before loading another.")
+            if self.estimate_running():
+                raise ValueError("Wait for GPU memory estimation to finish before loading a model.")
             if benchmark_options is None and self.benchmarks.active():
                 raise ValueError("Finish or cancel the current BetterBench run before loading a model.")
             with socket.socket() as probe:
@@ -507,7 +689,7 @@ class Dashboard:
                     probe.bind((LOOPBACK, requested_port))
                 except OSError as error:
                     raise ValueError(f"Engine port {requested_port} is unavailable. "
-                                     "Choose another Engine port in Load settings, then try again.") from error
+                                     "Choose another Engine port in Advanced load settings, then try again.") from error
             self.root.mkdir(parents=True, exist_ok=True)
             run = self.root / secrets.token_hex(8)
             run.mkdir()
@@ -535,6 +717,9 @@ class Dashboard:
             if benchmark_options is None:
                 self.data.remember("models", {"profile": name, "path": str(path) if not fetch else ""})
             self.profile_name = name
+            self.profile_model = entry["id"]
+            self.profile_title = info["title"]
+            self.requested_buses = list(map(int, buses.split(","))) if buses else []
             self.engine_port = requested_port
             self.logs = (launcher_log, engine_log)
             self.advance_engine_generation()
@@ -553,6 +738,8 @@ class Dashboard:
                 raise ValueError("Open the local Dashboard in managed mode to launch BetterBench.")
             if self.closing or self.process or self.stage in ("launching", "downloading", "stopping"):
                 raise ValueError("Stop the managed model before launching BetterBench.")
+            if self.estimate_running():
+                raise ValueError("Wait for GPU memory estimation to finish before launching BetterBench.")
             return self.benchmarks.enqueue(body)
 
     def powershell(self, script, args):
@@ -589,7 +776,7 @@ class Dashboard:
                 with self.lock:
                     if download.cancelled:
                         self.stage = "idle"
-                        self.message = "Download cancelled. Download & load will resume the partial files."
+                        self.message = "Download cancelled. Start another download review to resume the partial files."
                         return
             pid = next((line.strip() for line in reversed(tail(log).splitlines())
                         if re.fullmatch(r"[0-9]+", line.strip())), None)
@@ -624,11 +811,13 @@ class Dashboard:
             if self.chat.current and self.chat.current.local:
                 self.chat.current.invalidate_engine()
 
-    def stop(self):
+    def stop(self, expected_generation=None):
         with self.lock:
             if self.closing:
                 raise ValueError("Brilliance is closing.")
             self.refresh()
+            if expected_generation is not None and expected_generation != self.generation:
+                raise ValueError("The running server changed. Review it before stopping.")
             if not self.process or self.stage == "stopping":
                 raise ValueError("There is no running dashboard-managed model to stop.")
             self.stage = "stopping"
@@ -637,6 +826,29 @@ class Dashboard:
             self.message = "Stopping Radiance after active requests finish."
             self.worker = threading.Thread(target=self.drain, args=(self.process,))
             self.worker.start()
+            return self.generation
+
+    def live_monitor(self, body):
+        if body.get("action") not in ("open", "copy-key"):
+            raise ValueError("Choose a live monitor action.")
+        with self.lock:
+            self.refresh()
+            if (body.get("generation") != self.generation or self.closing or self.stage == "stopping"
+                    or not (self.observe or self.process)):
+                raise ValueError("The Radiance server changed. Open the live monitor from the current server.")
+            port = self.engine_port
+            if body["action"] == "copy-key":
+                if self.observe or self.api_enabled or not self.key:
+                    raise ValueError("Use the API key you configured for this Radiance server.")
+                return {"key": self.key}
+        # The companion alone selects the destination. Credentials stay out of the command and URL.
+        try:
+            opened = webbrowser.open(f"http://{LOOPBACK}:{port}/dashboard")
+        except (OSError, webbrowser.Error):
+            opened = False
+        if not opened:
+            raise ValueError("The browser did not open. Use the loopback monitor address shown in Desktop.")
+        return {"ok": True}
 
     def drain(self, process):
         error = ""
@@ -722,10 +934,12 @@ class Dashboard:
             return []
         return [kind for kind in ("image", "video", "audio") if caps.get(kind) is True]
 
-    def chat_session(self, model, workspace=None, saved=None, provider_selection=None):
+    def chat_session(self, model, workspace=None, saved=None, provider_selection=None, *, local_engine=None):
         record = self.chat.saved(saved) if saved is not None else None
         choosing = bool(record and record.get("needs_provider") is True)
-        if record and not choosing:
+        if local_engine is not None:
+            provider = LOCAL_PROVIDER
+        elif record and not choosing:
             model, workspace = record["model"], record["workspace"]
             provider = LOCAL_PROVIDER if record.get("local", True) else record["provider"]
         else:
@@ -747,6 +961,8 @@ class Dashboard:
         folder = working_folder(workspace)
         selection = Selection(provider, model)
         relay = self.model_routes.relay()
+        if local_engine is not None and relay.generation != local_engine:
+            raise GooseError("The running Radiance model changed. Open the current model.")
         if record and not choosing and selection.local and model not in relay.models:
             media = ()
         else:
@@ -760,7 +976,8 @@ class Dashboard:
                 raise ValueError("Radiance or the Dashboard changed. Try again.")
             self.chat.bind(model, relay.key if selection.local else "", context, folder, record,
                            local=selection.local, provider=provider, vision="image" in media, media=media,
-                           engine_generation=relay.generation if selection.local else None, relay=relay)
+                           engine_generation=relay.generation if selection.local else None, relay=relay,
+                           if_empty=local_engine is not None)
 
     def status(self):
         if self.adapters is None:
@@ -811,6 +1028,9 @@ class Dashboard:
                     if self.chat.current is bound:
                         bound.invalidate_engine()
             download = self.download
+            estimating = self.estimate_running()
+            generation, port = self.generation, self.engine_port
+            profile_model, profile_title, requested_buses = self.profile_model, self.profile_title, self.requested_buses
         ready = bool(ids)
         if stage in ("starting", "observing"):
             if ready:
@@ -835,20 +1055,43 @@ class Dashboard:
             if not isinstance(card, dict):
                 continue
             cards.append({key: card[key] for key in (
-                "card", "name", "bdf", "vram_bytes", "free_bytes", "power_w", "temp_c", "busy") if key in card})
+                "card", "name", "bdf", "integrated", "vram_bytes", "free_bytes", "power_w", "temp_c",
+                "busy") if key in card})
         recent = "\n\n".join(part for log in logs or () if (part := tail(log)))
         if key:
             recent = recent.replace(key, "[redacted]")
-        client_api = {"base_url": f"http://{LOOPBACK}:{self.engine_port}/v1", "model": ids[0]} if api_enabled and running and ready else None
+        client_api = {"base_url": f"http://{LOOPBACK}:{port}/v1", "model": ids[0]} if api_enabled and running and ready else None
         progress = download.snapshot() if download and stage == "downloading" else None
         if progress and not progress["can_cancel"] and not progress["cancelling"]:
             stage, message, progress = "launching", "Starting Radiance.", None
+        active = None
+        if running or stage in ("launching", "downloading") or self.observe:
+            active_id = profile_model if not self.observe else ids[0] if ids else ""
+            fleet_models = fleet.get("models")
+            model = next((m for m in fleet_models if isinstance(m, dict) and m.get("id") == active_id),
+                         {}) if isinstance(fleet_models, list) else {}
+            assigned = model.get("cards")
+            footprint = model.get("vram_bytes_by_card")
+            footprint = {c: n for c, n in footprint.items() if type(n) is int and n >= 0
+                         } if isinstance(footprint, dict) else {}
+            devices = [card for card in cards if (card.get("card") in assigned if isinstance(assigned, list)
+                                                  else str(card.get("card")) in footprint)]
+            capabilities = (model_cards or {}).get(active_id, {}).get("capabilities")
+            can_chat = not isinstance(capabilities, dict) or capabilities.get("chat") is True
+            active = {"profile": profile, "model": active_id, "title": profile_title or active_id,
+                      "requested_buses": requested_buses, "port": port,
+                      "devices": devices, "model_vram": footprint,
+                      "chat_model": active_id if active_id in ids and can_chat else "",
+                      "monitor": f"http://{LOOPBACK}:{port}/dashboard" if ready else "",
+                      "monitor_key": ("configured" if self.observe or api_enabled else "temporary") if key else ""}
         return {"stage": stage, "message": message, "profile": profile, "client_api": client_api,
                 "observe": self.observe,
+                "active": active, "generation": generation,
+                "estimating": estimating, "desktop": self.desktop,
                 "download": progress,
                 "adapters": self.adapters,
-                "can_start": not self.closing and not self.observe and not running and stage in ("idle", "failed"),
-                "can_stop": running and stage != "stopping", "ready": ready, "engine_port": self.engine_port,
+                "can_start": not self.closing and not self.observe and not running and not estimating and stage in ("idle", "failed"),
+                "can_stop": running and stage != "stopping", "ready": ready, "engine_port": port,
                 "models": ids, "attachment_models": {name: self.media_inputs(model_cards[name]) for name in ids},
                 "memory": host_memory(), "cards": cards, "log": recent,
                 "engine_version": engine_version if isinstance(engine_version, str) else None}
@@ -869,6 +1112,9 @@ class Dashboard:
 
     def start_drain(self):
         with self.lock:
+            if self.estimate_running():
+                print("GPU memory estimation is still stopping. Close again after it finishes.", file=sys.stderr)
+                return False
             self.closing = True
             self.advance_engine_generation()
             worker = self.worker
@@ -1135,7 +1381,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(200, browse(parse_qs(path.query).get("folder", [""])[0]))
                 return
             if path.path == "/api/model-file":
-                self.json(200, {"path": str(model_file(parse_qs(path.query).get("path", [""])[0]))})
+                file = model_file(parse_qs(path.query).get("path", [""])[0])
+                self.json(200, {"path": str(file), "bytes": file.stat().st_size})
                 return
             if path.path == "/api/working-folder":
                 folder = working_folder(parse_qs(path.query).get("path", [""])[0])
@@ -1153,9 +1400,6 @@ class Handler(BaseHTTPRequestHandler):
                 if not instructions.is_file():
                     instructions = welcome_document("/api/guide/agent")
                 saved = app.data.read()
-                if app.desktop:
-                    app.model_scan.start(first_launch=True,
-                                         already_scanned=saved["preferences"].get("model_scan_started", False))
                 self.json(200, {**saved, "desktop": app.desktop, "install_path": str(install),
                                 "agent_instructions": str(instructions),
                                 "keep_running": (app.data.folder / "tray-enabled").is_file()})
@@ -1218,11 +1462,11 @@ class Handler(BaseHTTPRequestHandler):
         elif path.path in ("/api/model-scan/start", "/api/model-scan/cancel", "/api/model-scan/settings"):
             body = self.read_body()
             if path.path.endswith("/start"):
-                app.model_scan.start()
+                app.model_scan.start(body.get("scope"))
             elif path.path.endswith("/cancel"):
                 app.model_scan.cancel()
             else:
-                app.model_scan.configure(body.get("folders"), body.get("exclude"))
+                app.model_scan.configure(body.get("folders"), body.get("exclude"), body.get("scope"))
             self.json(202, app.model_scan.snapshot())
             return
         elif path.path in ("/api/benchmarks/start", "/api/benchmarks/cancel"):
@@ -1232,6 +1476,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 app.benchmarks.cancel(body.get("id"))
                 self.json(202, {"ok": True})
+            return
+        elif path.path == "/api/model-memory-estimate":
+            self.json(200, app.estimate(self.read_body()))
             return
         elif path.path == "/api/preferences/tray":
             enabled = self.read_body().get("enabled")
@@ -1275,17 +1522,21 @@ class Handler(BaseHTTPRequestHandler):
                 app.updates.schedule(action, body)
                 self.json(202, {"ok": True})
             return
-        elif path.path in ("/api/launch", "/api/stop", "/api/download-review", "/api/download-cancel", "/api/chat/session",
+        elif path.path in ("/api/launch", "/api/stop", "/api/live-monitor", "/api/download-review", "/api/download-cancel", "/api/chat/session",
                           "/api/chat/prompt", "/api/chat/cancel", "/api/chat/permission",
                           "/api/chat/resume", "/api/chat/delete"):
             body = self.read_body(MAX_PROMPT_BODY if path.path == "/api/chat/prompt" else MAX_BODY)
             if path.path == "/api/download-review":
-                self.json(200, app.review_download(app.launch_options(body), body.get("download_dir")))
+                self.json(200, app.review_download(app.launch_options(body), body.get("download_dir"), resolve_sizes=True))
+                return
+            if path.path == "/api/live-monitor":
+                self.json(200, app.live_monitor(body))
                 return
             if path.path == "/api/launch":
                 app.start(body)
             elif path.path == "/api/stop":
-                app.stop()
+                self.json(202, {"ok": True, "generation": app.stop(body.get("expected_generation"))})
+                return
             elif path.path == "/api/download-cancel":
                 app.cancel_download()
             elif path.path in ("/api/chat/session", "/api/chat/resume"):
@@ -1295,7 +1546,10 @@ class Handler(BaseHTTPRequestHandler):
                         History.validate(saved)
                         app.chat_session(None, saved=saved, provider_selection=body.get("providerSelection"))
                     else:
-                        app.chat_session(body.get("model"), body.get("workspace"))
+                        engine = body.get("local_engine")
+                        if "local_engine" in body and (type(engine) is not int or body.get("provider") != LOCAL_PROVIDER):
+                            raise ValueError("Choose the current local Radiance model.")
+                        app.chat_session(body.get("model"), body.get("workspace"), local_engine=engine)
                 except PermissionError as error:
                     self.json(403, {"error": str(error)})
                     return

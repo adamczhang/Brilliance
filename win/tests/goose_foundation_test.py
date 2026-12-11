@@ -157,9 +157,11 @@ class FoundationTests(unittest.TestCase):
         self.assertEqual(chat.saved(identifier)["locator"], initial)
         self.assertEqual([m["text"] for m in ready["messages"]], ["hello", "Fixture answer", "disconnect"])
         chat.action({"session": identifier, "text": "permission"}, "prompt")
-        wait_for(chat.snapshot, lambda s: s["tools"] and "permission" in s["tools"][-1])
+        pending = wait_for(chat.snapshot, lambda s: s["tools"] and "permission" in s["tools"][-1])
+        self.assertTrue(pending["cancel_resets_context"])
         chat.action({"session": identifier}, "stop")
         stopped = wait_for(chat.snapshot, lambda s: s["state"] == "ready" and s["context_reset"])
+        self.assertFalse(stopped["cancel_resets_context"])
         self.assertEqual(stopped["messages"][-1]["status"], "cancelled")
         self.assertNotEqual(chat.saved(identifier)["locator"], initial)
 

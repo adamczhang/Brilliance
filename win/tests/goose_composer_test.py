@@ -322,6 +322,12 @@ class ComposerTests(unittest.TestCase):
     @unittest.skipUnless(os.getenv("BRILLIANCE_COMPOSER_TEST_CHROME"), "Headless Chromium executable not supplied")
     def test_dashboard_keyboard_shortcuts_queue_and_steer_in_both_themes(self):
         self.bind()
+        # Exercise the facade's legacy `chat` mode and persisted inverse naming flag.
+        self.chat.settings.prepare()
+        config = self.chat.settings.config
+        settings = json.loads(config.read_text(encoding="utf-8"))
+        settings["GOOSE_MODE"] = "chat"
+        config.write_text(json.dumps(settings), encoding="utf-8")
         (self.workspace / "résumé notes.txt").touch()
         recipe = self.save_recipe()
 
@@ -329,6 +335,10 @@ class ComposerTests(unittest.TestCase):
             action = body["action"]
             if action in ("apply", "release"):
                 self.native(action)
+            if action == "diagnostics":
+                with self.chat.lock:
+                    self.chat.current.context = 4096
+                    self.chat.current.record_metrics({"prompt": 15, "completion": 3, "decode": 21.5})
             return {"ok": True}
 
         self.app.register_feature_route("POST", "/api/goose/composer-test", fixture_action)
@@ -338,6 +348,9 @@ class ComposerTests(unittest.TestCase):
                               capture_output=True, text=True, encoding="utf-8", timeout=100,
                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         self.assertEqual(call.returncode, 0, call.stdout + call.stderr)
+        saved = json.loads(config.read_text(encoding="utf-8"))
+        self.assertEqual(saved["GOOSE_MODE"], "smart_approve")
+        self.assertIs(saved["GOOSE_DISABLE_SESSION_NAMING"], False)
 
 
 if __name__ == "__main__":

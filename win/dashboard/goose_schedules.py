@@ -6,8 +6,10 @@ import re
 import secrets
 import threading
 import time
+from bisect import bisect_left
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from itertools import product
 from urllib.parse import urlsplit
 
 from goose_extensions import checked_url
@@ -23,6 +25,7 @@ ROOT = "/api/goose/schedules"
 HISTORY_LIMIT = 30
 RECORD_LIMIT = 512
 CRON_FIELD = re.compile(r"[a-zA-Z0-9*?/,#-]+")
+CRON_WEEKDAYS = dict(zip(("SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"), range(7)))
 EXTENSION_FIELDS = {"name", "type", "description", "timeout", "available_tools", "bundled"}
 RUN_STATES = {"starting", "completed", "cancelled", "interrupted", "unknown", "skipped", "failed"}
 SKIP_REASONS = {
@@ -40,9 +43,104 @@ def cron_expression(value):
     return " ".join(fields)
 
 
-def machine_timezone():
-    now = datetime.now().astimezone()
-    return f"{now.tzname()} (UTC{now:%z})"
+def machine_timezone(local=None):
+    local = local if local is not None else datetime.now().astimezone()
+    return f"{local.tzname()} (UTC{local:%z})"
+
+
+def preview_clock_field(field, limit):
+    if field == "*":
+        return range(limit + 1)
+    if field.isdecimal():
+        value = int(field)
+        if value <= limit:
+            return (value,)
+        raise ValueError
+    if field.startswith("*/") and field[2:].isdecimal():
+        step = int(field[2:])
+        if 1 <= step <= limit + 1:
+            return range(0, limit + 1, step)
+        if step == 0:
+            raise ValueError
+    return None
+
+
+def preview_weekdays(field):
+    if field == "*":
+        return range(7)
+    parts = field.upper().split("-")
+    if len(parts) > 2:
+        return None
+    if len(parts) == 2 and parts[1] == "SUN":
+        parts[1] = "7"  # Croner expands a range ending in SUN through day 7.
+    days = [int(part) if part.isdecimal() else CRON_WEEKDAYS.get(part) for part in parts]
+    if any(day is None for day in days):
+        return None
+    if not 0 <= days[0] <= days[-1] <= 7:
+        raise ValueError
+    return {day % 7 for day in range(days[0], days[-1] + 1)}
+
+
+def unique_local_time(wall, zone):
+    def resolve(fold):
+        candidate = wall.replace(tzinfo=zone, fold=fold)
+        return candidate.astimezone() if zone is None else candidate
+
+    first, second = resolve(0), resolve(1)
+    instant = first.astimezone(timezone.utc)
+    if instant == second.astimezone(timezone.utc) and instant.astimezone(zone).replace(tzinfo=None) == wall:
+        return first
+    return None
+
+
+def next_cron_occurrence(value, *, now=None, zone=None):
+    """Read-only preview of a verified subset of the pinned Goose cron format."""
+    unavailable = {"state": "unavailable"}
+    try:
+        fields = cron_expression(value).split()
+    except SchedulerError as error:
+        return {"state": "invalid", "message": str(error)}
+    if len(fields) == 5:
+        fields.insert(0, "0")
+    second, minute, hour, day_of_month, month, weekday = fields
+    try:
+        seconds = preview_clock_field(second, 59)
+        minutes = preview_clock_field(minute, 59)
+        hours = preview_clock_field(hour, 23)
+        days = preview_weekdays(weekday)
+    except ValueError:
+        return {"state": "invalid", "message": "Check the cron field values."}
+    if day_of_month != "*" or month != "*" or None in (seconds, minutes, hours, days):
+        return unavailable
+
+    # Goose 1.62 uses Croner with seconds and the machine's local timezone.
+    # Decline to predict across a clock change, skipped hour or repeated hour.
+    try:
+        local = (now if now is not None else datetime.now(timezone.utc)).astimezone(zone)
+        wall = local.replace(tzinfo=None)
+        if unique_local_time(wall, zone) is None:
+            return unavailable
+        minimum = wall.replace(microsecond=0) + timedelta(seconds=1)
+        for delta in range(8):
+            day = minimum.date() + timedelta(days=delta)
+            if (day.weekday() + 1) % 7 not in days:
+                continue
+            cutoff = (minimum.hour, minimum.minute, minimum.second) if delta == 0 else (0, 0, 0)
+            for h, m in product(hours, minutes):
+                if (h, m) < cutoff[:2]:
+                    continue
+                index = bisect_left(seconds, cutoff[2]) if (h, m) == cutoff[:2] else 0
+                if index == len(seconds):
+                    continue
+                candidate = datetime(day.year, day.month, day.day, h, m, seconds[index])
+                occurrence = unique_local_time(candidate, zone)
+                if occurrence is None or occurrence.utcoffset() != local.utcoffset():
+                    return unavailable
+                return {"state": "available", "wall_time": candidate.isoformat(),
+                        "timezone": machine_timezone(occurrence)}
+    except (OSError, OverflowError, ValueError):
+        return unavailable
+    return unavailable
 
 
 def valid_id(value, pattern, label):
@@ -319,6 +417,13 @@ class Schedules:
             raise SchedulerError("The schedule review expired. Open it again.")
         return review
 
+    def cron_preview(self, value):
+        try:
+            self.runtime
+        except SchedulerError:
+            return {"state": "unavailable"}
+        return next_cron_occurrence(value)
+
     def bind(self, body):
         with self.lock:
             runtime = self.runtime
@@ -342,6 +447,7 @@ class Schedules:
             )
             review.cron, review.selection, review.provider = cron, selection, definition
             return {**binding, "cron": cron, "timezone": machine_timezone(), "replaces": review.replaces is not None,
+                    "next_occurrence": next_cron_occurrence(cron),
                     "provider_label": public["label"], "endpoint": definition["base_url"] if definition else None,
                     "api_path": definition.get("base_path") if definition else None, "keyed": public.get("keyed", False)}
 
@@ -563,6 +669,8 @@ def register_schedules(app):
     app.register_feature_route("GET", ROOT + "/detail",
                                lambda query, _: schedules.detail(query.get("id", [""])[0]))
     app.register_feature_route("GET", ROOT + "/preview", lambda query, _: schedules.preview(query))
+    app.register_feature_route("GET", ROOT + "/cron-preview",
+                               lambda query, _: schedules.cron_preview(query.get("cron", [""])[0]))
     app.register_feature_route("GET", ROOT + "/provider-access", lambda *_: schedules.provider_access())
     actions = {"prepare": schedules.prepare, "bind": schedules.bind, "approve": schedules.approve,
                "cancel-review": schedules.cancel_review, "run-now": schedules.run_now,

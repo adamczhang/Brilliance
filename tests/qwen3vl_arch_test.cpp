@@ -96,6 +96,39 @@ TEST(qwen3vl_refuses_incomplete_deepstack_instead_of_silently_omitting_it) {
     RadCtx c; c.b = &b; c.batch = &batch;
     qwen3vl::step(&c, &batch); CHECK(!c.step_fail.empty()); CHECK(c.issues.empty());
 }
+
+TEST(qwen3vl_uses_unsplit_accumulation_for_main_and_deepstack_mergers) {
+    RadBuilder b; formats(b, false);
+    auto meta = model_meta(); auto ctx = build_ctx(); ctx.max_enc_patches = 324;
+    REQUIRE_EQ(qwen3vl::declare(&b, &meta, &ctx), (int)RAD_OK);
+    const auto& vit = qwen3vl::g_model[rad_build_slot(&ctx)].vit;
+
+    auto check_gemm = [&](rad_op op, bool merger) {
+        const RecOp* decl = b.op_of(op);
+        REQUIRE(decl != nullptr);
+        CHECK_EQ(decl->op, std::string("gemm_nt_bias"));
+        const auto policy = std::find_if(decl->p.begin(), decl->p.end(), [](const RecParam& p) {
+            return p.key == "allow_split_k";
+        });
+        if (merger) {
+            REQUIRE(policy != decl->p.end());
+            CHECK_EQ(policy->kind, (int)RAD_P_INT);
+            CHECK_EQ(policy->ival, 0LL);
+        } else {
+            CHECK(policy == decl->p.end());
+        }
+    };
+    check_gemm(vit.op_m1, true);
+    check_gemm(vit.op_m2, true);
+    CHECK_EQ(vit.n_ds, 3);
+    for (int tap = 0; tap < vit.n_ds; ++tap) {
+        check_gemm(vit.ds_1[tap], true);
+        check_gemm(vit.ds_2[tap], true);
+    }
+    check_gemm(vit.op_patch, false);
+    check_gemm(vit.L.front().qkv, false);
+}
+
 TEST(row_int4_column_spans_use_scale_group_units_and_reject_partial_groups) {
     using namespace rad::arch;
     for (bool aligned : {true, false}) {

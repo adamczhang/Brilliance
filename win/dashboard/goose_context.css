@@ -82,6 +82,16 @@ details[open] > summary.xray-segment span:first-child::before {
   padding: 0.35rem 0;
 }
 
+.context-message-details { margin-block-start: 0.4rem; }
+.context-message-details dl {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+  gap: 0.2rem 0.8rem;
+  margin: 0.4rem 0 0;
+  font-variant-numeric: tabular-nums;
+}
+.context-message-details dd { margin: 0; }
+
 .context-notice {
   border-inline-start: 2px solid var(--line);
   padding-inline-start: 0.6rem;
