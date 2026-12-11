@@ -1,8 +1,8 @@
-# Brilliance 0.4.4 for Windows
+# Brilliance 0.4.5 for Windows
 
 Brilliance is a Windows build of [Radiance](https://codeberg.org/StillDeadcode/radiance), an LLM
-server for **AMD Radeon AI PRO R9700** cards. Brilliance 0.4.4 uses Radiance 2.9.0
-and AMD's ROCm 10.2.0. The support guide includes speed measurements from Brilliance 0.4.2.
+server for **AMD Radeon AI PRO R9700** cards. Brilliance 0.4.5 uses Radiance 2.9.0
+and AMD's ROCm 10.2.0. The support guide includes speed measurements from Brilliance 0.4.5.
 
 **Desktop and server**
 
@@ -50,7 +50,8 @@ known limits and speed.
 |---|---|
 | AMD Radeon AI PRO R9700 (gfx1201, 32 GB) | The card it is built for and tested on. |
 | AMD Radeon RX 9070 family (gfx1201) | Same GPU target, so it may start, but **Not run**. These cards have 16 GB or less: the 17.42 GiB starter model does not fit on one. |
-| Other AMD GPUs (gfx1200, RDNA3, Strix Halo), NVIDIA, Intel | **Not supported**: the package carries GPU code for gfx1201 only. Upstream Radiance serves some of these AMD cards on Linux. |
+| AMD Radeon RX 9060 family (gfx1200) | **Preview, in this package** (it carries gfx1200 code beside gfx1201). Community-tested on an RX 9060 XT, not run by the maintainers. These cards have 16 GB or less: start with `minicpm5-2b-1card`. `docs\VALIDATE-GFX1200.md` is a ten-minute check you can report as an issue. |
+| Other AMD GPUs (RDNA3, Strix Halo), NVIDIA, Intel | **Not supported**: the package carries GPU code for gfx1201 and gfx1200 only. Upstream Radiance serves some of these AMD cards on Linux. |
 | No usable GPU | `-Cpu` serves on the CPU, much slower. MiniCPM5-2B IQ8R is a **Preview** there, with drafting off. |
 
 You also need Windows 11 and AMD Adrenalin 26.11.2 (driver 32.0.32029.2010), the version it was
@@ -382,7 +383,7 @@ are not checked. One that lets you set the base URL and model name may work.
 Report bugs and ask questions in the issue tracker at github.com/adamczhang/Brilliance. Check the
 [known issues](SUPPORT.md#known-issues) first. Include:
 
-- the release (`0.4.4`, or the commit in `MANIFEST.json`) and the Adrenalin driver version;
+- the release (`0.4.5`, or the commit in `MANIFEST.json`) and the Adrenalin driver version;
 - the cards and the `-Bus` you gave;
 - the profile and anything you changed in it;
 - the exact command, with any key removed;

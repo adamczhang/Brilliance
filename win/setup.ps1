@@ -12,7 +12,8 @@
                            the ROCm SDK wheels
     .toolchain\cmake       CMake 4.4.5
     .toolchain\ninja       Ninja 1.13.2
-    .toolchain\rocm-venv   ROCm 10.2.0 (TheRock wheels) with the gfx1201 device libraries
+    .toolchain\rocm-venv   ROCm 10.2.0 (TheRock wheels) with the device libraries of every GPU
+                           target (gfx1201 and gfx1200 by default)
     .toolchain\ffmpeg      FFmpeg 8.1.3, Brilliance's own LGPL-2.1-or-later shared build
                            (win\ffmpeg, built with vcpkg): the image, video and audio decoding
                            upstream gets from the distribution's libavformat (8.1 in upstream's
@@ -37,11 +38,19 @@
   Report only. Download, install and change nothing.
 .PARAMETER Force
   Re-extract and recreate everything under .toolchain\ (the downloads are kept when they match).
+.PARAMETER GpuTarget
+  The card architectures the device libraries and kernels are built for, one or both of gfx1201
+  (Radeon AI PRO R9700, RX 9070 series) and gfx1200 (RX 9060 series; preview), as a list
+  (-GpuTarget gfx1201,gfx1200, or "gfx1201;gfx1200"). The released package is built for both: each
+  GPU module then holds a code object per chip and the engine loads the card's own. One target
+  makes a smaller, faster developer toolchain. Without it, the targets already in
+  .toolchain\toolchain.json are kept; a fresh setup uses both.
 #>
 [CmdletBinding()]
 param(
   [switch]$CheckOnly,
-  [switch]$Force
+  [switch]$Force,
+  [string[]]$GpuTarget
 )
 
 # 'Continue', not 'Stop': under Windows PowerShell 5.1 a native command's stderr becomes an error
@@ -55,9 +64,40 @@ $Toolchain = Join-Path $Repo '.toolchain'
 $Downloads = Join-Path $Toolchain 'downloads'
 $Manifest  = Join-Path $Toolchain 'toolchain.json'
 
+# THE GPU TARGETS, in a fixed order (gfx1201 first: the package's primary chip). A list may come as
+# an array or as one string split on commas or semicolons (powershell -File joins an array into one
+# comma-joined argument).
+$KnownTargets = @('gfx1201', 'gfx1200')
+function ConvertTo-TargetList([string[]]$Names) {
+  $want = @($Names | ForEach-Object { "$_" -split '[,; ]+' } | Where-Object { $_ } | ForEach-Object { $_.Trim().ToLowerInvariant() })
+  foreach ($t in $want) { if ($KnownTargets -notcontains $t) { throw "-GpuTarget: '$t' is not one of $($KnownTargets -join ', ')" } }
+  return @($KnownTargets | Where-Object { $want -contains $_ })
+}
+# No -GpuTarget: keep the targets this toolchain was set up for, so re-running setup (or an update)
+# never changes them. The manifest's gpu_targets (0.4.5 on), or its older single gpu_target. A fresh
+# setup uses both.
+if ($GpuTarget) { $GpuTargets = @(ConvertTo-TargetList $GpuTarget) }
+else {
+  $GpuTargets = $KnownTargets
+  if (Test-Path $Manifest) {
+    try {
+      $prevM = Get-Content -Raw -Path $Manifest | ConvertFrom-Json
+      $prev = $(if ($prevM.PSObject.Properties['gpu_targets'] -and $prevM.gpu_targets) { @($prevM.gpu_targets) } else { @("$($prevM.gpu_target)") })
+      $prevList = @(ConvertTo-TargetList $prev)
+      if ($prevList.Count) { $GpuTargets = $prevList }
+    } catch { }
+  }
+}
+if (-not $GpuTargets -or $GpuTargets.Count -eq 0) { throw '-GpuTarget names no target' }
+
 # ------------------------------------------------------------------------------------------ pins
 $RocmVersion = '10.2.0'
-$GpuTarget   = 'gfx1201'
+# The device wheel's pin, per architecture (-GpuTarget): one wheel per target. gfx1200's was computed
+# from the file as downloaded (2026-12-10), the same way as the others.
+$DeviceSha = @{
+  gfx1201 = '1a002f3552287c49886f57afc8868db34603cd7189fd3431256dc7c724e57577'
+  gfx1200 = '7f1145898c2c7789c96696dcfa7fba2b94326e97fdbfb677ddc6ac6b11c4d3d0'
+}
 # AMD's index moved under core/ (the old .../rocm/whl-next answers with a 301 to it). The index
 # publishes no SHA-256: the ROCm pins below were computed from the files as downloaded (2026-12-01).
 $AmdIndex    = 'https://stable.repo.amd.com/rocm/core/whl-next'
@@ -83,9 +123,6 @@ $Pins = @(
   @{ key='rocm-libraries'; file="rocm_sdk_libraries-$RocmVersion-py3-none-win_amd64.whl"
      url="$AmdIndex/rocm-sdk-libraries/rocm_sdk_libraries-$RocmVersion-py3-none-win_amd64.whl"
      sha='68371e193500750f3b6b5f441097457c15204dc6edccd6dc808e8aa40c9d0ca6' },
-  @{ key='rocm-device'; file="rocm_sdk_device_$GpuTarget-$RocmVersion-py3-none-win_amd64.whl"
-     url="$AmdIndex/rocm-sdk-device-$GpuTarget/rocm_sdk_device_$GpuTarget-$RocmVersion-py3-none-win_amd64.whl"
-     sha='1a002f3552287c49886f57afc8868db34603cd7189fd3431256dc7c724e57577' },
   @{ key='rocm-devel'; file="rocm_sdk_devel-$RocmVersion-py3-none-win_amd64.whl"
      url="$AmdIndex/rocm-sdk-devel/rocm_sdk_devel-$RocmVersion-py3-none-win_amd64.whl"
      sha='96715919ce8089884c0e2c799f4934fefc80e41712a199fcfdd0fb4bc76f3566' },
@@ -99,6 +136,11 @@ $Pins = @(
      local='artifacts\ffmpeg\brilliance-ffmpeg-8.1.3-win64-lgpl-20261118.zip'
      sha='1ebb1bdab0a56d1a47b342a5e4abbd9c7db21f507c7a7c711a11077e9e4a7f18' }
 )
+foreach ($t in $GpuTargets) {
+  $Pins += @{ key="rocm-device-$t"; file="rocm_sdk_device_$t-$RocmVersion-py3-none-win_amd64.whl"
+              url="$AmdIndex/rocm-sdk-device-$t/rocm_sdk_device_$t-$RocmVersion-py3-none-win_amd64.whl"
+              sha=$DeviceSha[$t] }
+}
 $FfmpegInner = 'brilliance-ffmpeg-8.1.3-win64-lgpl-20261118'
 # The system half: Visual Studio Build Tools. The toolset is selected by this version prefix
 # (vcvars64 -vcvars_ver), so a VS update that adds a newer toolset does not change the build.
@@ -267,6 +309,14 @@ if (-not $CheckOnly -and $script:Problems.Count -eq 0) {
   if ((Test-Path $VenvPy) -and -not $Force) {
     $v = (& $VenvPy -c "import importlib.metadata as m; print(m.version('rocm'))" 2>$null)
     $venvOk = ($LASTEXITCODE -eq 0 -and $v -and $v.Trim() -eq $RocmVersion)
+    if ($venvOk) {
+      # A venv made for other targets lacks a device wheel this list needs, or holds one it does
+      # not: rebuild it, so the venv holds exactly the listed targets.
+      foreach ($t in $KnownTargets) {
+        & $VenvPy -c "import importlib.metadata as m; m.version('rocm-sdk-device-$t')" 2>$null
+        if (($LASTEXITCODE -eq 0) -ne ($GpuTargets -contains $t)) { $venvOk = $false }
+      }
+    }
   }
   if (-not $venvOk) {
     if (Test-Path $Venv) { Remove-Item -Recurse -Force $Venv }
@@ -274,8 +324,9 @@ if (-not $CheckOnly -and $script:Problems.Count -eq 0) {
     if ($LASTEXITCODE -ne 0) { throw 'python -m venv failed' }
     # From the checked archives only: --no-index, the downloads directory as the one source. The
     # rocm sdist builds with the pinned setuptools wheel from the same directory.
-    Say-Info "pip install rocm[libraries,devel,device-$GpuTarget]==$RocmVersion from .toolchain\downloads"
-    & $VenvPy -m pip install --no-index --find-links $Downloads --disable-pip-version-check "rocm[libraries,devel,device-$GpuTarget]==$RocmVersion"
+    $extras = (@('libraries', 'devel') + @($GpuTargets | ForEach-Object { "device-$_" })) -join ','
+    Say-Info "pip install rocm[$extras]==$RocmVersion from .toolchain\downloads"
+    & $VenvPy -m pip install --no-index --find-links $Downloads --disable-pip-version-check "rocm[$extras]==$RocmVersion"
     if ($LASTEXITCODE -ne 0) { throw "pip install of ROCm $RocmVersion failed" }
     # 'devel' is expanded on first init (and again whenever a device wheel is added).
     & $VenvPy -m rocm_sdk init
@@ -286,6 +337,7 @@ if (-not $CheckOnly -and $script:Problems.Count -eq 0) {
 
 # ------------------------------------------------------------------------------------------ verify
 Say-Step 'Toolchain'
+Say-Info ("GPU targets: {0}" -f ($GpuTargets -join ', '))
 $RocmRoot = $null
 if (Test-Path $VenvPy) {
   $RocmRoot = (& $VenvPy -m rocm_sdk path --root 2>$null)
@@ -307,7 +359,10 @@ if ($RocmRoot) {
 if (-not $CheckOnly -and $script:Problems.Count -eq 0) {
   $m = [ordered]@{
     rocm_version = $RocmVersion
-    gpu_target   = $GpuTarget
+    # gpu_targets is the list; gpu_target the same list as one CMake-style string, for readers
+    # older than 0.4.5 (win\env.ps1 passes it as BRILLIANCE_GPU_TARGETS either way).
+    gpu_targets  = @($GpuTargets)
+    gpu_target   = ($GpuTargets -join ';')
     rocm_root    = $RocmRoot
     clang        = $clang
     cmake        = $Cmake

@@ -24,6 +24,10 @@ if(NOT R4D_GPU_TARGETS)
   return()
 endif()
 
+# rad_plugin_info's build_target is this build's own target list, as libr3d's and libhalo's are, so
+# the loader's target_covers check (core/plugin/loader.cpp) is true on every card it was built for.
+string(REPLACE ";" " " R4D_BUILD_TARGET "${R4D_GPU_TARGETS}")
+
 # R4D_UNITS is the definitive list of libr4d's device translation units, as "unit|extra flags".
 # The GDN chunk scan needs -mcumode. The quantised GEMMs' group sizes are source constants, not
 # build options: the host packer reads r4d_args.h and the units their own defaults, which must
@@ -304,6 +308,7 @@ rad_add_plugin(libr4d kernels
   GPU_TARGETS ${R4D_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(libr4d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
+target_compile_definitions(libr4d PRIVATE R4D_BUILD_TARGET="${R4D_BUILD_TARGET}")
 if(R4D_HAVE_GGML)
   target_compile_definitions(libr4d PRIVATE R4D_HAVE_GGML=1)
   target_include_directories(libr4d PRIVATE ${R4D_GGML_DIR})

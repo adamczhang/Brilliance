@@ -248,6 +248,27 @@ What `kill -HUP` does on Linux: the running server rereads its `--config` (as `P
 | `-PlanJson` | Lists file paths and sizes in bytes as JSON for the Desktop download review, then exits before transferring files. | off | switch | internal | `win/libexec/hfget.ps1:90` |
 | `-KeepParts` | a split container (`.rad.part-NN` with `SHA256SUMS`): keep the parts after they are checked and joined | off (the parts are deleted once the joined file checks) | switch | user | `win/libexec/hfget.ps1:91` |
 
+### `tools\validate-gfx1200.ps1`: check the package on an RX 9060 (gfx1200) card
+
+Runs the checks `docs\VALIDATE-GFX1200.md` describes on one card, in order, one process at a time: the
+card and its architecture, `device_test`, named `r4d_selftest` cases, and (with `-Model`) a MiniCPM5-2B
+load, one chat request and a Ctrl-Break stop. It stops before running anything on a card the package is
+not built for (exit 2). On a gfx1201 card it says it is meant for RX 9060 owners and runs the same steps
+as a general check, offering no issue. It writes `report.md` with personal details removed and, for a
+gfx1200 card, prints how to file it as a GitHub issue. It downloads nothing, posts nothing and never ends
+a process by force.
+
+<!-- settings: ps:validate-gfx1200.ps1 -->
+
+| Setting | Meaning | Default | Values | Who | Read at |
+|---|---|---|---|---|---|
+| `-Bus` | the PCI bus of the card to check, as Device Manager shows it | the only discrete card; required with several | decimal bus | user | `win/gfx1200/validate-gfx1200.ps1:68` |
+| `-Model` | `minicpm5-2b-iq8r.rad` for the model, chat and stop steps | none: those steps are skipped | path | user | `win/gfx1200/validate-gfx1200.ps1:69` |
+| `-Port` | the loopback port the model step serves on; it must be free | 8000 | TCP port | user | `win/gfx1200/validate-gfx1200.ps1:70` |
+| `-Out` | the folder for `report.md` and every step's log | `user\validation\<date-time>` in the package | folder | user | `win/gfx1200/validate-gfx1200.ps1:71` |
+| `-StepTimeoutMin` | how long one test process may run before the kit stops waiting (exit 4). **Safety:** the process is left running, never ended by force | 20 | whole minutes | user | `win/gfx1200/validate-gfx1200.ps1:72` |
+| `-IgnoreOtherProcesses` | start although a `radiance`, `r4d_selftest` or `device_test` process is running; only when they use other cards | off | switch | user | `win/gfx1200/validate-gfx1200.ps1:73` |
+
 ## The YAML profile
 
 A profile (`profiles\<name>.yaml`) is radiance's whole configuration. `radiance --help` prints these keys
@@ -704,7 +725,7 @@ Each one is read once at startup. Put one in a profile with a `# brilliance-env:
 | `RADIANCE_PIPE_SPIN_US` | EXPERIMENTAL: how long a pipeline wait spins before it sleeps on its doorbell | 500 | 0-20000 | developer | `arch/common/rad_pipe_link.h:129` |
 | `RADIANCE_PIPE_SHM` | EXPERIMENTAL, off Windows only: the path base of the pipeline's shared files (on Windows the sections are named, `BRILLIANCE_PIPE_JOB`) | `/dev/shm/radiance-pipe` | a path | developer | `arch/common/rad_pipe_link.h:114` |
 | `RADIANCE_PIPE_DEBUG` | EXPERIMENTAL: `1` logs the pipeline's hand-offs and the step loop's points in time (`PP` and `PPM` lines) | off | `1` | developer | `core/engine.cpp:2197` |
-| `BRILLIANCE_EXACT_VERIFY` | `1` makes speculative decoding verify the 5-bit row-scaled IQR layers exactly, so a drafted run matches plain decoding there; costs DFlash2 decode speed (SUPPORT known issue 5). | unset (off) | `1`/`on`/`true`/`yes`; `0`/`off`/`false`/`no`; anything else is off with a warning | operator | `libr4d/r4d_rows.cpp:6132` |
+| `BRILLIANCE_EXACT_VERIFY` | `1` makes speculative decoding verify the 5-bit row-scaled IQR layers exactly, so a drafted run matches plain decoding there; costs DFlash2 decode speed (SUPPORT known issue 5). | unset (off) | `1`/`on`/`true`/`yes`; `0`/`off`/`false`/`no`; anything else is off with a warning | operator | `libr4d/r4d_rows.cpp:6137` |
 | `BRILLIANCE_D09` | `1` turns on D-09 (ported from RadianceHy4Flash, new in 0.4.2, experimental): with adaptive-depth block drafting, the step streams its accepted tokens before the depth decision instead of waiting for the drafter's walk laws. Not measured on Windows; no shipped profile sets it | unset (off) | `1`; anything else is off | developer | `core/engine.cpp:2994` |
 | `BRILLIANCE_SDMA` | `1` keeps the HIP runtime's SDMA copy engines (radiance otherwise sets `PAL_DISABLE_SDMA=1`). With them on, small copies run as kernels (`BRILLIANCE_COPY_KERNELS`). No shipped profile sets it (`flashnext-2card-fast` did until 0.4.1). | off | `1`/`on` (the `env_on` rule: empty, `0`, `off`, `false`, `no` are off) | operator | `win/device/hipnative.cpp:162` |
 | `BRILLIANCE_COPY_KERNELS` | how the engine's small copies and the step batch's uploads run: `auto` follows the copy engines (kernels when SDMA is on), `on` always as kernels, `off` never (the runtime's copies only, for an A/B) | auto | `auto` \| `on`/`1` \| `off`/`0` | developer | `win/device/hipnative.cpp:2054` |
@@ -713,7 +734,7 @@ Each one is read once at startup. Put one in a profile with a `# brilliance-env:
 | `BRILLIANCE_CPUS` | the logical processors the process runs on: `l3:N` (the Nth L3 domain), `vcache` (the domain with the largest L3), or a list such as `0-7,16-23` | unset (every processor) | `l3:N` \| `vcache` \| a CPU list | operator | `win/os/os_win32.cpp:1587` |
 | `BRILLIANCE_H264_ENCODER` | the H.264 encoders video generation may use, in order. Only AMD's and Microsoft's are allowed. | `h264_amf,h264_mf` | comma-separated subset of `h264_amf`, `h264_mf` | operator | `core/mm/mp4.cpp:42` |
 | `BRILLIANCE_SERVE_HIP_TIMEOUT_S` | read by `serve.ps1` itself, in the shell that runs it (not a profile's `# brilliance-env:` or `-Env`): the seconds its card probe (the HIP runtime asked for each card's PCI bus) may take. Past it the start stops with an error naming the probe's process, which is left running, never ended by force; a busy graphics driver (a game holding a card) can stall the probe. | 60 | 1-3600 | operator | `win/serve.ps1:920` |
-| `BRILLIANCE_NO_UPDATE_CHECK` | read by `serve.ps1` in the shell that runs it: `1` turns off the launch notice and its once-a-day check of GitHub's release list, over `settings.json`'s `update_check`. The check never downloads anything and is silent offline; `serve.ps1 -Update` is unaffected | unset (the check is on) | `1` | user | `win/libexec/update.ps1:239` |
+| `BRILLIANCE_NO_UPDATE_CHECK` | read by `serve.ps1` in the shell that runs it: `1` turns off the launch notice and its once-a-day check of GitHub's release list, over `settings.json`'s `update_check`. The check never downloads anything and is silent offline; `serve.ps1 -Update` is unaffected | unset (the check is on) | `1` | user | `win/libexec/update.ps1:246` |
 | `BRILLIANCE_PIN_LIMIT_GIB` | lowers the per-card limit on pinned host memory, in GiB. The limit is computed from the Windows shared-memory budget (budget / cards - 2 GiB); a value above it is capped with a warning, an invalid one ignored. **Safety:** never raise it, or test where the limit is, without the explicit approval of the machine's owner; pinned memory past the budget pages and can hang the machine. | the computed limit | whole GiB above 0 | operator | `win/device/hipnative.cpp:473` |
 | `BRILLIANCE_PINNED_COHERENT` | `0` allocates every pinned host allocation non-coherent instead of coherent, process-wide, including words the host polls while kernels run; a diagnostic switch (the mailbox's own choice is `BRILLIANCE_MAILBOX_MEM`; the expert pools' is `host-pool-noncoherent`) | on (coherent) | the `env_on` rule | developer | `win/device/hipnative.cpp:585` |
 | `BRILLIANCE_EVENT_SPIN` | `1` makes host waits on events spin instead of blocking (`hipEventBlockingSync` off) | off | the `env_on` rule | developer | `win/device/hipnative.cpp:1905` |
@@ -792,7 +813,7 @@ radiance sets the first five before the runtime starts, only where they are unse
 | `GPU_MAX_HEAP_SIZE` | the heap share of a card | 100 (set by radiance) | percent | developer | `win/device/hipnative.cpp:155` |
 | `PAL_DISABLE_SDMA` | `1` turns off the SDMA copy engines (a gfx1201 copy-ordering bug, rocm-systems#12571). `BRILLIANCE_SDMA=1` keeps them. | 1 (set by radiance unless `BRILLIANCE_SDMA` is on) | `0` \| `1` | developer | `win/device/hipnative.cpp:162` |
 | `GPU_RESOURCE_CACHE_SIZE` | PAL's cache of freed allocations; radiance turns it off so freed VRAM is free at once (reload, park) | 0 (set by radiance) | bytes | developer | `win/device/hipnative.cpp:188` |
-| `GPU_MAX_HW_QUEUES` | hardware queues per card. The selftests raise it to 16 for eight ranks on one card. | the runtime's | whole number | developer | `libr4d/r4d_selftest.cpp:47760` |
+| `GPU_MAX_HW_QUEUES` | hardware queues per card. The selftests raise it to 16 for eight ranks on one card. | the runtime's | whole number | developer | `libr4d/r4d_selftest.cpp:47773` |
 | `GPU_FLUSH_ON_EXECUTION` | the runtime submits after every launch; logged only | the runtime's | `0` \| `1` | developer | `win/device/hipnative.cpp:194` |
 | `AMD_OPT_FLUSH` | a runtime flush mode; logged only | the runtime's | the runtime's | developer | `win/device/hipnative.cpp:194` |
 | `AMD_SERIALIZE_KERNEL` | the runtime serialises kernels; logged only | the runtime's | the runtime's | developer | `win/device/hipnative.cpp:194` |
@@ -800,7 +821,7 @@ radiance sets the first five before the runtime starts, only where they are unse
 | `AMD_DIRECT_DISPATCH` | the runtime's direct dispatch; logged only | the runtime's | the runtime's | developer | `win/device/hipnative.cpp:195` |
 | `HIP_VISIBLE_DEVICES` | the cards HIP shows the process, by HIP index. **Safety:** choose cards with `serve.ps1 -Bus` (by PCI bus) instead; HIP's numbering changes across boots, and `serve.ps1 -Env` refuses this name. radiance sets `-1` itself for `BRILLIANCE_DEVICE=host`. | unset: `serve.ps1` sets every discrete card | HIP indices, comma-separated; `-1` none | operator | `core/main.cpp:135` |
 | `ROCR_VISIBLE_DEVICES` | ROCm's device mask on Linux; named in the diagnostics report only | unset | the runtime's | developer | `core/diag/diagnose.cpp:1043` |
-| `CUDA_VISIBLE_DEVICES` | the selftest's fallback when `HIP_VISIBLE_DEVICES` is unset | unset | indices | developer | `libr4d/r4d_selftest.cpp:47377` |
+| `CUDA_VISIBLE_DEVICES` | the selftest's fallback when `HIP_VISIBLE_DEVICES` is unset | unset | indices | developer | `libr4d/r4d_selftest.cpp:47390` |
 
 ### Radiance engine (from upstream)
 
@@ -864,7 +885,7 @@ Each slows the engine or writes large files. Never on a server people use.
 | `RADIANCE_DEBUG_MM_BUFFERS` | with `RADIANCE_DEBUG_MM_DUMP`: also these named encoder buffers | unset | comma-separated names | developer | `core/engine_mm.cpp:59` |
 | `RADIANCE_DEBUG_NEMOTRONH_DUMP` | writes Nemotron-H's per-layer hidden states into this folder | unset | folder | developer | `arch/nemotronh/nemotronh.cpp:1136` |
 | `RADIANCE_LING_DUMP` | writes the Ling (bailing hybrid) model's per-layer states into this folder | unset | folder | developer | `arch/bailing_hybrid/bailing_hybrid.cpp:1277` |
-| `BRILLIANCE_COMPOSER_TEST_CHROME` | headless Chromium executable for the Windows Composer browser test | unset | path | developer | `win/tests/goose_composer_test.py:322` |
+| `BRILLIANCE_COMPOSER_TEST_CHROME` | headless Chromium executable for the Windows Dashboard browser tests (Composer, click races) | unset | path | developer | `win/tests/goose_composer_test.py:322` |
 | `BRILLIANCE_RECIPES_RUN_BROWSER` | headless Chromium executable for the Windows Recipes browser test | unset | path | developer | `win/tests/goose_recipe_runs_test.py:235` |
 | `BRILLIANCE_SANDBOX_RELAY_TOKEN` | credential supplied locally to the Sandbox test fixture for its test relay | unset | text | developer | `win/tests/goose_conversation_acp_fixture.py:55` |
 | `RADIANCE_DEBUG_QSA` | prints the first few sparse-attention selections; synchronises the stream | off | set | developer | `arch/qwen4exp_fp8/rad_qsa.h:557` |
@@ -967,9 +988,9 @@ Each slows the engine or writes large files. Never on a server people use.
 | `RADIANCE_DF2_REPL` | `0` turns off Qwen4's DFlash2 drafter replicating its layers at a world above one (small drafters only) | on | `0` | developer | `arch/qwen4exp_fp8/qwen4exp_fp8.cpp:450` |
 | `RADIANCE_DS41_AR_PCN3` | `1` lets DeepSeek V4.1 fuse its all-reduce with the mHC collapse and norm at three ranks on the exact wire (four ranks always do) | off | `1` | developer | `arch/deepseek41/deepseek41.cpp:2170` |
 | `RADIANCE_DS41_STEP_TRIM` | DeepSeek V4.1 step trims, a bit mask: 1 the shared router's rows, 2 the route table, 4 one fill of the shared arm's ones plane a step | 0 | 0 to 7 | developer | `arch/deepseek41/deepseek41.cpp:2171` |
-| `RADIANCE_DS41_CHAIN` | `1` chains DeepSeek V4.1's decode rows (the GGML-coded linears, the lm_head and the embedding) | off | `1` | developer | `libr4d/r4d_rows.cpp:6580` |
+| `RADIANCE_DS41_CHAIN` | `1` chains DeepSeek V4.1's decode rows (the GGML-coded linears, the lm_head and the embedding) | off | `1` | developer | `libr4d/r4d_rows.cpp:6585` |
 | `RADIANCE_DS41_ATTN_WIDE` | `1` runs DeepSeek V4.1's decode attention over an E4M3 latent (`kv-cache-dtype: fp8`) in 1024-thread tiled forms instead of the 512-thread ones, each falling back to its 512-thread twin on an LDS refusal; byte-identical (upstream PR #899) | off | `1` | developer | `libr4d/r4d_ds41_sparse.hip:2032` |
-| `RADIANCE_R4D_CHAIN_SKIP` | rows kept plain (not chained) for one run, to measure a row's chained form against its plain one without a rebuild | unset | row names separated by `,` | developer | `libr4d/r4d_rows.cpp:6358` |
+| `RADIANCE_R4D_CHAIN_SKIP` | rows kept plain (not chained) for one run, to measure a row's chained form against its plain one without a rebuild | unset | row names separated by `,` | developer | `libr4d/r4d_rows.cpp:6363` |
 | `RADIANCE_R4D_MOE_LIVE` | the routed GGML MoE product walks only the experts that have rows, with at least N blocks of rows; measured on one shape (three cards) | 0 (off) | whole number | developer | `libr4d/r4d_ggml_wmma.hip:730` |
 | `RADIANCE_HC_G` | `0` turns off the mHC fused kernel's eight-group form (n = 8 x the block) | on | `0` | developer | `libr4d/r4d_hc_bf16.hip:7089` |
 | `RADIANCE_HC_QUANT_E4M3` | `1` quantizes bf16 mHC mixing matrices to E4M3 at load, where the kernel declares E4M3 | off | `1` | developer | `core/build/rad_builder.cpp:216` |
@@ -986,28 +1007,28 @@ Each slows the engine or writes large files. Never on a server people use.
 | `RAD_R4D_TRACE` | libr4d says where it refuses an op (file:line) | off | not `0` | developer | `libr4d/r4d_args.h:194` |
 | `R4D_SELFTEST_ONE_CARD` | `r4d_selftest` runs every rank on one card | off | not `0` | developer | `libr4d/r4d_selftest.cpp:623` |
 | `R4D_PERF_POINTS` | `r4d_selftest`: points an interactive tuning sweep walks | 64 | whole number | developer | `libr4d/r4d_selftest.cpp:904` |
-| `R4D_PERF_ONLY` | `r4d_selftest`: time this row alone | unset | row name | developer | `libr4d/r4d_selftest.cpp:19527` |
-| `R4D_PERF_ARM` | `r4d_selftest`: pin the row's tile arm | unset | whole number | developer | `libr4d/r4d_selftest.cpp:7786` |
-| `R4D_PERF_RAND_SCRATCH` | `r4d_selftest`: fill scratch with random bytes | off | set | developer | `libr4d/r4d_selftest.cpp:19544` |
-| `R4D_PERF_ROUTE_FILE` | `r4d_selftest`: draw experts by a measured routing histogram (one weight a line) | uniform | file | developer | `libr4d/r4d_selftest.cpp:9476` |
-| `R4D_PERF_IQR_B` | `r4d_selftest`: time only this IQR batch | 0 (all) | whole number | developer | `libr4d/r4d_selftest.cpp:9545` |
-| `R4D_PERF_IQR_PROJ` | `r4d_selftest`: time only this IQR projection | -1 (all) | whole number | developer | `libr4d/r4d_selftest.cpp:9546` |
-| `R4D_PERF_IQR_PINS` | `r4d_selftest`: the IQR prefill maps timed in turn | `4,0` | comma-separated values | developer | `libr4d/r4d_selftest.cpp:9557` |
-| `R4D_PERF_IQR_TPW` | `r4d_selftest`: the decode grid's weight tiles a narrow-K wave takes (r4d_moe_iqr_pin_tpw), timed in turn instead of the prefill maps, each output compared byte for byte with the first | unset (the maps) | comma-separated 0 (the rule), 1, 2, 4 | developer | `libr4d/r4d_selftest.cpp:9554` |
-| `R4D_PERF_IQR_SHAPE` | `r4d_selftest`: `qwen4` times Qwen4-35B-A3B's expert shapes (gate_up 1024 x 2048 in two parts, down 2048 x 512) instead of Flash-Next's | Flash-Next's | `qwen4` | developer | `libr4d/r4d_selftest.cpp:9574` |
-| `R4D_PERF_IQR_COLD` | `r4d_selftest`: flush the cache between IQR launches, so each reads its weights from VRAM as a decode step does | off | set | developer | `libr4d/r4d_selftest.cpp:9743` |
-| `R4D_PERF_HC_ITERS` | `r4d_selftest`: time hc_read's rows too, over 16 copies of the mixers in turn (read cold), this many iterations, and print the times | 0 (not timed) | whole number | developer | `libr4d/r4d_selftest.cpp:23947` |
-| `R4D_PERF_IQR_ALIAS` | `r4d_selftest`: every IQR expert the same bytes (launch cost without weight traffic) | off | set | developer | `libr4d/r4d_selftest.cpp:9635` |
-| `R4D_PERF_IQR_GAP_MS` | `r4d_selftest`: a pause between IQR launches, in ms | unset (back to back) | whole number | developer | `libr4d/r4d_selftest.cpp:9724` |
-| `R4D_PERF_MOE_ONLY` | `r4d_selftest`: only the MoE rows of this name | unset | row name | developer | `libr4d/r4d_selftest.cpp:20451` |
-| `R4D_PERF_MOE_MT` | `r4d_selftest`: the MoE down tile's M tiles a block | `2` | comma-separated 2, 4 | developer | `libr4d/r4d_selftest.cpp:20458` |
-| `R4D_PERF_MOE_ALIAS` | `r4d_selftest`: `1` every expert the first one's bytes, `0` each its own | unset | `0` \| `1` | developer | `libr4d/r4d_selftest.cpp:20545` |
-| `R4D_USEL_KIND` | `r4d_selftest --perfusel`: `2` rows of unrelated sequences | unset | `2` | developer | `libr4d/r4d_selftest.cpp:5234` |
-| `R4D_USEL_SEL` | `r4d_selftest --perfusel`: a selection table file (with `R4D_USEL_SEQU`) | unset | file | developer | `libr4d/r4d_selftest.cpp:5210` |
-| `R4D_USEL_SEQU` | `r4d_selftest --perfusel`: the sequence file that goes with `R4D_USEL_SEL` | unset | file | developer | `libr4d/r4d_selftest.cpp:5211` |
-| `R4D_WFAULT_KEEP` | `r4d_selftest`: `1` keeps the four-rank fault record between launches | off | `1` | developer | `libr4d/r4d_selftest.cpp:37440` |
-| `R4D_ATTN_GQ_CHAIN` | `1` runs the gated split-KV merge in its chained form (r4d_attn_paged_gqa8.hip). No effect in the Windows build, whose backend never chains launches. | off | `1` | developer | `libr4d/r4d_rows.cpp:6339` |
-| `BRL_SELFTEST_CRASH_PROBE` | `r4d_selftest` on Windows, `--case` children only: `1` prints how far the main thread got and, on the first access violation in any thread, runs `brl-stacks` on the process so the log holds every thread's stack | off | `1` | developer | `libr4d/r4d_selftest.cpp:48469` |
+| `R4D_PERF_ONLY` | `r4d_selftest`: time this row alone | unset | row name | developer | `libr4d/r4d_selftest.cpp:19540` |
+| `R4D_PERF_ARM` | `r4d_selftest`: pin the row's tile arm | unset | whole number | developer | `libr4d/r4d_selftest.cpp:7799` |
+| `R4D_PERF_RAND_SCRATCH` | `r4d_selftest`: fill scratch with random bytes | off | set | developer | `libr4d/r4d_selftest.cpp:19557` |
+| `R4D_PERF_ROUTE_FILE` | `r4d_selftest`: draw experts by a measured routing histogram (one weight a line) | uniform | file | developer | `libr4d/r4d_selftest.cpp:9489` |
+| `R4D_PERF_IQR_B` | `r4d_selftest`: time only this IQR batch | 0 (all) | whole number | developer | `libr4d/r4d_selftest.cpp:9558` |
+| `R4D_PERF_IQR_PROJ` | `r4d_selftest`: time only this IQR projection | -1 (all) | whole number | developer | `libr4d/r4d_selftest.cpp:9559` |
+| `R4D_PERF_IQR_PINS` | `r4d_selftest`: the IQR prefill maps timed in turn | `4,0` | comma-separated values | developer | `libr4d/r4d_selftest.cpp:9570` |
+| `R4D_PERF_IQR_TPW` | `r4d_selftest`: the decode grid's weight tiles a narrow-K wave takes (r4d_moe_iqr_pin_tpw), timed in turn instead of the prefill maps, each output compared byte for byte with the first | unset (the maps) | comma-separated 0 (the rule), 1, 2, 4 | developer | `libr4d/r4d_selftest.cpp:9567` |
+| `R4D_PERF_IQR_SHAPE` | `r4d_selftest`: `qwen4` times Qwen4-35B-A3B's expert shapes (gate_up 1024 x 2048 in two parts, down 2048 x 512) instead of Flash-Next's | Flash-Next's | `qwen4` | developer | `libr4d/r4d_selftest.cpp:9587` |
+| `R4D_PERF_IQR_COLD` | `r4d_selftest`: flush the cache between IQR launches, so each reads its weights from VRAM as a decode step does | off | set | developer | `libr4d/r4d_selftest.cpp:9756` |
+| `R4D_PERF_HC_ITERS` | `r4d_selftest`: time hc_read's rows too, over 16 copies of the mixers in turn (read cold), this many iterations, and print the times | 0 (not timed) | whole number | developer | `libr4d/r4d_selftest.cpp:23960` |
+| `R4D_PERF_IQR_ALIAS` | `r4d_selftest`: every IQR expert the same bytes (launch cost without weight traffic) | off | set | developer | `libr4d/r4d_selftest.cpp:9648` |
+| `R4D_PERF_IQR_GAP_MS` | `r4d_selftest`: a pause between IQR launches, in ms | unset (back to back) | whole number | developer | `libr4d/r4d_selftest.cpp:9737` |
+| `R4D_PERF_MOE_ONLY` | `r4d_selftest`: only the MoE rows of this name | unset | row name | developer | `libr4d/r4d_selftest.cpp:20464` |
+| `R4D_PERF_MOE_MT` | `r4d_selftest`: the MoE down tile's M tiles a block | `2` | comma-separated 2, 4 | developer | `libr4d/r4d_selftest.cpp:20471` |
+| `R4D_PERF_MOE_ALIAS` | `r4d_selftest`: `1` every expert the first one's bytes, `0` each its own | unset | `0` \| `1` | developer | `libr4d/r4d_selftest.cpp:20558` |
+| `R4D_USEL_KIND` | `r4d_selftest --perfusel`: `2` rows of unrelated sequences | unset | `2` | developer | `libr4d/r4d_selftest.cpp:5247` |
+| `R4D_USEL_SEL` | `r4d_selftest --perfusel`: a selection table file (with `R4D_USEL_SEQU`) | unset | file | developer | `libr4d/r4d_selftest.cpp:5223` |
+| `R4D_USEL_SEQU` | `r4d_selftest --perfusel`: the sequence file that goes with `R4D_USEL_SEL` | unset | file | developer | `libr4d/r4d_selftest.cpp:5224` |
+| `R4D_WFAULT_KEEP` | `r4d_selftest`: `1` keeps the four-rank fault record between launches | off | `1` | developer | `libr4d/r4d_selftest.cpp:37453` |
+| `R4D_ATTN_GQ_CHAIN` | `1` runs the gated split-KV merge in its chained form (r4d_attn_paged_gqa8.hip). No effect in the Windows build, whose backend never chains launches. | off | `1` | developer | `libr4d/r4d_rows.cpp:6344` |
+| `BRL_SELFTEST_CRASH_PROBE` | `r4d_selftest` on Windows, `--case` children only: `1` prints how far the main thread got and, on the first access violation in any thread, runs `brl-stacks` on the process so the log holds every thread's stack | off | `1` | developer | `libr4d/r4d_selftest.cpp:48482` |
 | `HALO_GEMMCFG` | prints each distinct GEMM tuning resolution once. No effect in the Windows build: the libhalo library is built for other GPUs only (gfx11), not the R9700's gfx12. | off | not `0` | developer | `libhalo/halo_gemm_args.h:186` |
 | `RAD_HALO_TRACE` | says where the library refuses an op. No effect in the Windows build: the libhalo/libr3d library is built for other GPUs only (gfx11), not the R9700's gfx12. | off | not `0` | developer | `libhalo/halo_args.h:194` |
 | `RAD_R3D_TRACE` | says where libr3d refuses an op. No effect in the Windows build: the libr3d library is built for other GPUs only (gfx11), not the R9700's gfx12. | off | not `0` | developer | `libr3d/r3d_args.h:203` |
@@ -1027,21 +1048,26 @@ Each slows the engine or writes large files. Never on a server people use.
 
 | Variable | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `BRILLIANCE_GPU_TARGETS` | the GPU targets a HIP build compiles for (`RAD_GPU_TARGETS`) | the manifest's (`gfx1201`) | gfx names | build | `win/build.ps1:45` |
+| `BRILLIANCE_GPU_TARGETS` | the GPU targets a HIP build compiles for (`RAD_GPU_TARGETS`), a semicolon list | the manifest's (`gfx1201;gfx1200`), or `win\build.ps1 -GpuTargets` | gfx names | build | `win/build.ps1:52` |
 | `BRILLIANCE_FFMPEG_ROOT` | the FFmpeg build the configure links | the manifest's (`.toolchain\ffmpeg`) | folder | build | `win/cmake/RadWindows.cmake:190` |
 | `BRILLIANCE_LIBOMP_DIR` | the folder holding `lib\libomp.lib` and `bin\libomp.dll` | the manifest's | folder | build | `win/cmake/RadWindowsPlugin.cmake:78` |
 | `BRILLIANCE_VCVARS_DONE` | marks a shell where the pinned MSVC toolset's vcvars already ran | unset | the toolset version | build | `win/env.ps1:30` |
-| `HIP_PATH` | the HIP SDK; `env.ps1` sets it per shell, and `setup.ps1` warns about a machine-wide one | set by `env.ps1` | folder | build | `win/setup.ps1:152` |
+| `HIP_PATH` | the HIP SDK; `env.ps1` sets it per shell, and `setup.ps1` warns about a machine-wide one | set by `env.ps1` | folder | build | `win/setup.ps1:194` |
 | `VCToolsInstallDir` | the MSVC toolset (from vcvars) | set by vcvars | folder | build | `win/env.ps1:37` |
 | `VCToolsVersion` | the MSVC toolset version (from vcvars) | set by vcvars | version | build | `win/env.ps1:37` |
-| `VCToolsRedistDir` | where `package.ps1` takes the VC++ runtime DLLs (from vcvars) | set by vcvars | folder | build | `win/package.ps1:168` |
+| `VCToolsRedistDir` | where `package.ps1` takes the VC++ runtime DLLs (from vcvars) | set by vcvars | folder | build | `win/package.ps1:195` |
 | `VCINSTALLDIR` | Visual Studio's VC folder, where the plugin build looks for libomp (from vcvars) | set by vcvars | folder | build | `win/cmake/RadWindowsPlugin.cmake:80` |
 | `VSINSTALLDIR` | Visual Studio's folder (from vcvars) | set by vcvars | folder | build | `win/cmake/RadWindowsPlugin.cmake:80` |
-| `WindowsSDKVersion` | the Windows SDK version (from vcvars) | set by vcvars | version | build | `win/env.ps1:62` |
+| `WindowsSDKVersion` | the Windows SDK version (from vcvars) | set by vcvars | version | build | `win/env.ps1:65` |
 | `ProgramW6432` | the 64-bit Program Files folder: the default install prefix (`Program Files\Brilliance`) | set by Windows | folder | system | `win/cmake/RadWindows.cmake:25` |
 | `ProgramFiles` | Program Files; `serve.ps1 -Install` notes a service run from outside it, and `build.ps1` finds tools there | set by Windows | folder | system | `win/serve.ps1:1771` |
 | `PATH` | the search path; `env.ps1` and `build.ps1` put the toolchain first, `serve.ps1` the HIP runtime | set by Windows | folders | system | `win/serve.ps1:735` |
-| `COMPUTERNAME` | recorded in the toolchain manifest by `setup.ps1` | set by Windows | name | system | `win/setup.ps1:324` |
+| `COMPUTERNAME` | recorded in the toolchain manifest by `setup.ps1` | set by Windows | name | system | `win/setup.ps1:379` |
+| `USERPROFILE` | the user's home folder; `validate-gfx1200.ps1` replaces it with `<home>` in its report | set by Windows | folder | system | `win/gfx1200/validate-gfx1200.ps1:117` |
+| `APPDATA` | the roaming data folder; `validate-gfx1200.ps1` replaces it with `<appdata>` in its report | set by Windows | folder | system | `win/gfx1200/validate-gfx1200.ps1:116` |
+| `OneDrive` | the OneDrive folder, when set; `validate-gfx1200.ps1` replaces it with `<onedrive>` in its report | set by Windows | folder | system | `win/gfx1200/validate-gfx1200.ps1:117` |
+| `USERNAME` | the signed-in user; `validate-gfx1200.ps1` replaces it with `<user>` in its report | set by Windows | name | system | `win/gfx1200/validate-gfx1200.ps1:129` |
+| `USERDOMAIN` | the user's domain or computer; `validate-gfx1200.ps1` replaces it with `<domain>` in its report | set by Windows | name | system | `win/gfx1200/validate-gfx1200.ps1:131` |
 
 ### rad-export
 
@@ -1077,8 +1103,8 @@ Set by Windows or by the scripts themselves. Never set these.
 | `BRILLIANCE_SERVE_TEST_INTERACTIVE` | tests only: `1` makes `serve.ps1`'s drafter check, `-Setup` and the first-run line ask even without a console, reading the answers from the redirected input (and `-Setup` never sets the account's variables) | unset | `1` | developer | `win/serve.ps1:1348` |
 | `BRILLIANCE_SERVE_TEST_NO_START` | tests only: `1` makes a start decide everything (the cards, the drafter answers, the variables), print it as `-WhatIf` does and start nothing | unset | `1` | developer | `win/serve.ps1:1648` |
 | `BRILLIANCE_SUPPORT_ENDPOINT` | test and maintainer override for the private support service base URL. The reserved production URL is `https://brilliance.azhang.me/api/support/v1/`. | unset (private upload dormant in 0.4.2) | HTTPS base URL or HTTP loopback URL | developer | `win/tools/support-report.ps1:520` |
-| `BRILLIANCE_UPDATE_API` | tests only: the release list `serve.ps1 -Update` and the notice read in place of GitHub's API (a `file:` URI works) | unset (`api.github.com`) | URL | developer | `win/libexec/update.ps1:283` |
-| `BRILLIANCE_UPDATE_TEST_PROCS` | tests only: stands in for the running processes `-Update` checks (`none`, or `pid\|path;...`, `?` for a path that cannot be read) | unset | list | developer | `win/libexec/update.ps1:495` |
+| `BRILLIANCE_UPDATE_API` | tests only: the release list `serve.ps1 -Update` and the notice read in place of GitHub's API (a `file:` URI works) | unset (`api.github.com`) | URL | developer | `win/libexec/update.ps1:290` |
+| `BRILLIANCE_UPDATE_TEST_PROCS` | tests only: stands in for the running processes `-Update` checks (`none`, or `pid\|path;...`, `?` for a path that cannot be read) | unset | list | developer | `win/libexec/update.ps1:505` |
 | `BRILLIANCE_SERVE_TEST_HIP_PROBE` | tests only: a program `serve.ps1` runs in place of `radiance --list-cards` (its card probe), with the same arguments, so a test can stand in a probe that answers or stalls without loading the HIP runtime | unset | path | developer | `win/serve.ps1:914` |
 
 ## Tools
@@ -1209,8 +1235,9 @@ Checks the machine and installs the build toolchain into `.toolchain\`, each arc
 
 | Setting | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `-CheckOnly` | report only: download, install and change nothing | off | switch | developer | `win/setup.ps1:43` |
-| `-Force` | re-extract and recreate everything under `.toolchain\` (matching downloads are kept) | off | switch | developer | `win/setup.ps1:44` |
+| `-CheckOnly` | report only: download, install and change nothing | off | switch | developer | `win/setup.ps1:51` |
+| `-Force` | re-extract and recreate everything under `.toolchain\` (matching downloads are kept) | off | switch | developer | `win/setup.ps1:52` |
+| `-GpuTarget` | the card architectures the ROCm device libraries and the kernels are built for: `gfx1201` (Radeon AI PRO R9700, RX 9070 series) and `gfx1200` (RX 9060 series, preview), one or both. One pinned device wheel is installed per target. The list goes into the toolchain manifest (`gpu_targets`), so `win\env.ps1` sets `BRILLIANCE_GPU_TARGETS` from it; a venv made for another list is rebuilt. The package needs both; one target makes a smaller developer toolchain. Re-run without it and the toolchain keeps its targets | the toolchain's current targets; both on a fresh setup | `gfx1201`, `gfx1200`, or both (`gfx1201,gfx1200`) | developer | `win/setup.ps1:53` |
 
 ### `win\build.ps1`: configure and build (source checkout)
 
@@ -1220,28 +1247,29 @@ Makes the shell a build shell (`win\env.ps1`), configures `build-win\<flavor>` a
 
 | Setting | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `-Flavor` | `host` (no GPU: the host backend, tools and host tests) or `hip` (the GPU build) | host | `host` \| `hip` | developer | `win/build.ps1:28` |
-| `-Test` | run ctest afterwards | off | switch | developer | `win/build.ps1:29` |
-| `-Jobs` | parallel jobs for the build and the tests | the logical processor count | whole number | developer | `win/build.ps1:30` |
-| `-Reconfigure` | delete the CMake cache first | off | switch | developer | `win/build.ps1:31` |
-| `-Target` | build only these targets | all | target names | developer | `win/build.ps1:32` |
-| `-KeepGoing` | keep building past failures (`ninja -k 0`) | off | switch | developer | `win/build.ps1:33` |
+| `-Flavor` | `host` (no GPU: the host backend, tools and host tests) or `hip` (the GPU build) | host | `host` \| `hip` | developer | `win/build.ps1:32` |
+| `-Test` | run ctest afterwards | off | switch | developer | `win/build.ps1:33` |
+| `-Jobs` | parallel jobs for the build and the tests | the logical processor count | whole number | developer | `win/build.ps1:34` |
+| `-Reconfigure` | delete the CMake cache first | off | switch | developer | `win/build.ps1:35` |
+| `-Target` | build only these targets | all | target names | developer | `win/build.ps1:36` |
+| `-KeepGoing` | keep building past failures (`ninja -k 0`) | off | switch | developer | `win/build.ps1:37` |
+| `-GpuTargets` | `hip` only: build device code for these targets instead of the toolchain's, for example `gfx1201` for a faster one-chip developer build. `win\package.ps1` refuses such a tree | the toolchain's targets | gfx names, comma or semicolon separated | developer | `win/build.ps1:38` |
 
 ### `win\package.ps1`: zip a built tree (source checkout)
 
-Builds the desktop host from the checkout and packages the engine built in the supplied tree. Refuses a tree whose binaries report another commit, a missing DLL, unpinned FFmpeg, or an audit error.
+Builds the desktop host from the checkout and packages the engine built in the supplied tree. Refuses a tree whose binaries report another commit, a missing DLL, unpinned FFmpeg, or an audit error. The GPU tree must be built for exactly `gfx1201` and `gfx1200`, as the toolchain is set up (one package for both chips; `MANIFEST.json` lists them as `toolchain.gpu_targets`); a one-chip tree, or one whose targets differ from the toolchain's, is refused. The GPU package carries the RX 9060 validation kit: `docs\VALIDATE-GFX1200.md`, `tools\validate-gfx1200.ps1` and `bin\device_test.exe`.
 
 <!-- settings: ps:package.ps1 -->
 
 | Setting | Meaning | Default | Values | Who | Read at |
 |---|---|---|---|---|---|
-| `-BuildDir` | the built tree | `build-win\hip` | folder | developer | `win/package.ps1:63` |
-| `-Out` | where the zip goes | `dist\` | folder | developer | `win/package.ps1:64` |
-| `-WebView2Sdk` | extracted WebView2 SDK used for the desktop host and loader | `.toolchain/webview2` | folder | developer | `win/package.ps1:65` |
-| `-GooseAcp` | pinned Windows x64 Goose ACP executable | `.toolchain/goose/goose-acp.exe` | path | developer | `win/package.ps1:66` |
-| `-GooseServerArchive` | pinned Goose server runtime archive | pinned archive under `.toolchain/goose` | path | developer | `win/package.ps1:69` |
-| `-GooseLicense` | the pinned Goose ACP license text | `LICENSE.txt` beside Goose ACP | path | developer | `win/package.ps1:67` |
-| `-BetterBenchDir` | local checkout with the pinned BetterBench source and its NumPy install | `BetterBench` beside the Brilliance checkout | folder | developer | `win/package.ps1:68` |
+| `-BuildDir` | the built tree | `build-win\hip` | folder | developer | `win/package.ps1:70` |
+| `-Out` | where the zip goes | `dist\` | folder | developer | `win/package.ps1:71` |
+| `-WebView2Sdk` | extracted WebView2 SDK used for the desktop host and loader | `.toolchain/webview2` | folder | developer | `win/package.ps1:72` |
+| `-GooseAcp` | pinned Windows x64 Goose ACP executable | `.toolchain/goose/goose-acp.exe` | path | developer | `win/package.ps1:73` |
+| `-GooseServerArchive` | pinned Goose server runtime archive | pinned archive under `.toolchain/goose` | path | developer | `win/package.ps1:76` |
+| `-GooseLicense` | the pinned Goose ACP license text | `LICENSE.txt` beside Goose ACP | path | developer | `win/package.ps1:74` |
+| `-BetterBenchDir` | local checkout with the pinned BetterBench source and its NumPy install | `BetterBench` beside the Brilliance checkout | folder | developer | `win/package.ps1:75` |
 
 ## Keeping this page right
 

@@ -22,6 +22,10 @@
   Build only these targets.
 .PARAMETER KeepGoing
   Keep building past failures (ninja -k 0), to collect every error in one pass.
+.PARAMETER GpuTargets
+  hip only: build device code for these targets instead of the toolchain's (win\setup.ps1
+  -GpuTarget), for example -GpuTargets gfx1201 for a faster one-chip developer build. A list may be
+  comma or semicolon separated. A package (win\package.ps1) needs the toolchain's full list.
 #>
 [CmdletBinding()]
 param(
@@ -30,7 +34,8 @@ param(
   [int]$Jobs = [Environment]::ProcessorCount,
   [switch]$Reconfigure,
   [string[]]$Target,
-  [switch]$KeepGoing
+  [switch]$KeepGoing,
+  [string[]]$GpuTargets
 )
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -42,6 +47,10 @@ $hip = $(if ($Flavor -eq 'hip') { 'ON' } else { 'OFF' })
 $cfg = @('-S', $repo, '-B', $build, '-G', 'Ninja',
          "-DCMAKE_TOOLCHAIN_FILE=$repo\win\cmake\windows-rocm.cmake",
          '-DCMAKE_BUILD_TYPE=RelWithDebInfo', "-DRAD_WITH_HIP=$hip")
+if ($GpuTargets) {
+  $env:BRILLIANCE_GPU_TARGETS = (@($GpuTargets | ForEach-Object { "$_" -split '[,; ]+' } | Where-Object { $_ }) -join ';')
+  Write-Host "GPU targets for this build: $env:BRILLIANCE_GPU_TARGETS (-GpuTargets)" -ForegroundColor Yellow
+}
 if ($Flavor -eq 'hip') { $cfg += "-DRAD_GPU_TARGETS=$env:BRILLIANCE_GPU_TARGETS" }
 & cmake @cfg
 if ($LASTEXITCODE -ne 0) { Write-Host 'configure failed' -ForegroundColor Red; exit 1 }

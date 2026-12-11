@@ -53,6 +53,7 @@ KINDS = ("identity", "manifest", "command", "log", "checks", "criteria")
 CLASSES = ("C", "D", "F", "M", "S")
 CREATE_NO_WINDOW = 0x08000000
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# One package for every chip (0.4.5 on); the gfx1200 preview ZIP's "-gfx1200-preview" suffix is retired.
 ZIP_NAME_RE = re.compile(r"^Brilliance-(?P<ver>.+)-(?P<short>[0-9a-f]{7,12})-win64\.zip$")
 
 
@@ -540,6 +541,8 @@ class Runner:
                     problems.append("ZIP name's commit %s is not MANIFEST's %s" % (mm.group("short"), commit[:12]))
                 if mm.group("ver") != m.get("brilliance"):
                     problems.append("ZIP name's version %s is not MANIFEST's %s" % (mm.group("ver"), m.get("brilliance")))
+                if "variant" in m:
+                    problems.append("MANIFEST names a package variant %r; one package covers every chip" % m.get("variant"))
                 if m.get("package") and m["package"] + ".zip" != c.zip_name:
                     problems.append("MANIFEST package %s does not name this ZIP" % m["package"])
         exp = self.inputs.get("expect", {})

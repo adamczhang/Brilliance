@@ -1497,7 +1497,7 @@ class Handler(BaseHTTPRequestHandler):
             if path.path.endswith("/welcome"):
                 app.data.set_welcome_hidden(body.get("hidden"))
             elif path.path.endswith("/view"):
-                app.data.view(body.get("view"))
+                app.data.view(body.get("view"), body.get("client"), body.get("sequence"))
             elif path.path.endswith("/theme"):
                 app.data.theme(body.get("theme"))
             else:

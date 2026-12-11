@@ -480,6 +480,31 @@ class HistoryTests(unittest.TestCase):
             data.remember("workspaces", "")
             self.assertEqual(data.read()["workspaces"], {"schema": 1, "selected": "", "recent": ["test"]})
 
+    def test_navigation_view_writes_skip_repeats_and_stale_sequences(self):
+        # Code review 0.4.4, finding 4: every hash change rewrote and flushed preferences.json, and
+        # requests racing through the threaded companion could store an earlier view last.
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            data = UserData(folder)
+            data.read()
+            saved = lambda: json.loads((folder / "preferences.json").read_text(encoding="utf-8"))["view"]
+            with patch("user_data.store_json", wraps=store_json) as stores:
+                self.assertTrue(data.view("models", "a1", 1))
+                self.assertFalse(data.view("models", "a1", 2), "the saved page is not rewritten")
+                self.assertTrue(data.view("recipes", "a1", 4))
+                self.assertFalse(data.view("chat", "a1", 3), "an older navigation arriving late is ignored")
+                self.assertFalse(data.view("chat", "a1", 4), "a repeated sequence is ignored")
+                self.assertTrue(data.view("chat", "b2", 1), "another page has its own sequence")
+                self.assertTrue(data.view("models"), "requests without a sequence still work")
+            self.assertEqual(stores.call_count, 4)
+            self.assertEqual(saved(), "models")
+            for client, sequence in (("a1", None), (None, 3), ("a/1", 5), ("a1", True), ("a1", -1),
+                                     ("x" * 65, 9), (7, 9)):
+                with self.subTest(client=client, sequence=sequence), \
+                        self.assertRaisesRegex(ValueError, "Dashboard page"):
+                    data.view("chat", client, sequence)
+            self.assertEqual(saved(), "models")
+
 
 class UpdateStatusTests(unittest.TestCase):
     def test_idle_reads_spawn_updater_only_when_cache_or_preferences_change(self):

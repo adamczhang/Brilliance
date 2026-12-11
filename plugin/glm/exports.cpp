@@ -28,12 +28,16 @@ int          r4d_dispatch_cap = 0;
 int          r4d_dispatch_n   = 0;
 #endif
 
+#ifndef RAD_GLM_BUILD_TARGET
+#define RAD_GLM_BUILD_TARGET "gfx1201"
+#endif
+
 namespace {
 const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL, "glm", "0.1.0",
     "GLM-5.3-Flash's own kernels beside libr4d: the clamped SwiGLU and its rotated int8 quantiser "
     "in one pass, and mla_attn over an int8 latent cache",
-    "gfx1201",
+    RAD_GLM_BUILD_TARGET,
 };
 
 RadKernelInfo ref_row(int op, RadLaunchFn launch, const char* name) {

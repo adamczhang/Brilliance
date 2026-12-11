@@ -18,6 +18,11 @@ set(CMAKE_HIP_COMPILER "${BRL_ROCM_ROOT}/lib/llvm/bin/clang++.exe")
 set(CMAKE_HIP_PLATFORM amd)
 set(CMAKE_HIP_COMPILER_ROCM_ROOT "${BRL_ROCM_ROOT}")
 # hip-config-amd.cmake's own architecture detection looks for a layout TheRock does not have;
-# naming the targets keeps it from guessing.
-set(GPU_TARGETS "gfx1201" CACHE STRING "")
+# naming the targets keeps it from guessing. The build shell's BRILLIANCE_GPU_TARGETS (win\env.ps1,
+# from setup.ps1 -GpuTarget, a list such as "gfx1201;gfx1200") names them; both chips without it.
+if(DEFINED ENV{BRILLIANCE_GPU_TARGETS} AND NOT "$ENV{BRILLIANCE_GPU_TARGETS}" STREQUAL "")
+  set(GPU_TARGETS "$ENV{BRILLIANCE_GPU_TARGETS}" CACHE STRING "")
+else()
+  set(GPU_TARGETS "gfx1201;gfx1200" CACHE STRING "")
+endif()
 list(PREPEND CMAKE_PREFIX_PATH "${BRL_ROCM_ROOT}")

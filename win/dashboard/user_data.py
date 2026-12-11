@@ -5,6 +5,7 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 from contextlib import contextmanager
 
 
@@ -93,6 +94,9 @@ class UserData:
 
     def __init__(self, folder):
         self.folder = folder
+        # The newest navigation sequence seen from each open Dashboard page.
+        self.view_lock = threading.Lock()
+        self.view_sequences = {}
 
     def load(self, name):
         path = self.folder / f"{name}.json"
@@ -146,13 +150,34 @@ class UserData:
             prefs["theme"] = value
             store_json(self.folder / "preferences.json", prefs)
 
-    def view(self, page):
+    def view(self, page, client=None, sequence=None):
+        """Remember the last page. Returns whether preferences.json was rewritten.
+
+        A page sends its own client token and an increasing sequence. Requests can reach the
+        companion's threads out of order, so a lower sequence than one already applied is stale
+        and ignored. Choosing the page that is already saved writes nothing.
+        """
         if page not in ("chat", "models", "monitor", "running-model", "updates", "benchmarks", "recipes"):
             raise ValueError("Choose a Dashboard page.")
-        with disk_lock(self.folder):
-            prefs = self.load("preferences")
-            prefs["view"] = page
-            store_json(self.folder / "preferences.json", prefs)
+        if (client is None) != (sequence is None) or client is not None and (
+                not isinstance(client, str) or not 1 <= len(client) <= 64 or not client.isalnum()
+                or type(sequence) is not int or sequence < 0):
+            raise ValueError("Choose a Dashboard page.")
+        with self.view_lock:
+            if client is not None:
+                if sequence <= self.view_sequences.get(client, -1):
+                    return False
+                self.view_sequences.pop(client, None)
+                self.view_sequences[client] = sequence
+                while len(self.view_sequences) > 64:
+                    self.view_sequences.pop(next(iter(self.view_sequences)))
+            with disk_lock(self.folder):
+                prefs = self.load("preferences")
+                if prefs.get("view") == page:
+                    return False
+                prefs["view"] = page
+                store_json(self.folder / "preferences.json", prefs)
+                return True
 
     def remember(self, name, choice):
         with disk_lock(self.folder):

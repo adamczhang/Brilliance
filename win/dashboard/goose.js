@@ -39,6 +39,7 @@ let refreshing;
 
 let savedChat;
 let deletePending = false;
+let transcriptStale = false;
 let detailRequest = 0;
 let historyUI;
 let findPage;
@@ -344,6 +345,7 @@ function updateHistoryActions(locked, available) {
   $("history-load-model").hidden = !savedChat || choosing || savedChat.local === false ||
     state.localModels.includes(savedChat.model);
   $("delete-chat").disabled = Boolean(state.acting || !savedChat || savedChat.id === state.chat?.session);
+  $("rename-saved-chat").disabled = $("export-saved-chat").disabled = !savedChat;
 }
 
 function controls() {
@@ -500,6 +502,13 @@ function historyStatus(message, failed = false) {
 
 function resetHistoryDetail() {
   detailRequest++;
+  clearHistoryDetail();
+}
+
+// Drop the shown chat as an action target, synchronously. Resume, Delete (and its pending
+// confirmation), Rename, Export and Find model then can't reach it while another chat loads,
+// or after that load fails.
+function clearHistoryDetail() {
   savedChat = undefined;
   deletePending = false;
   historyUI.select(null);
@@ -567,6 +576,12 @@ async function showSavedChat(id, { start, anchor } = {}) {
   if (!$("history").open) return;
   const request = ++detailRequest;
   historyStatus("");
+  if (savedChat?.id !== id) {
+    clearHistoryDetail();
+    for (const row of $("history-list").querySelectorAll("button")) {
+      row.setAttribute("aria-pressed", String(row.dataset.chat === id));
+    }
+  }
   try {
     const params = new URLSearchParams({ id });
     if (anchor) params.set("anchor", anchor);
@@ -649,8 +664,10 @@ function render(chat) {
     workspaceStatus(`Goose is working in ${chat.workspace}`);
   }
   if (chat.session !== previous?.session) findPage = null;
-  renderMessages(findPage?.messages || chat.messages);
-  toolPermissionEditor.refresh();
+  // State, controls and listeners stay current (Stop and cancellation work from any page), but
+  // the transcript is painted only while Sandbox is on screen. paintSandbox catches up on return.
+  if (sandboxShown()) paintTranscript();
+  else transcriptStale = true;
   conversationUI.update(chat);
   controls();
   $("chat").dispatchEvent(new CustomEvent("sandboxchange", { detail: chat }));
@@ -669,9 +686,33 @@ async function refresh(fresh = false) {
 
 $("chat").addEventListener("sandboxrefresh", () => void refresh(true));
 
+function sandboxShown() {
+  return !document.hidden && !$("chat").hidden;
+}
+
+function paintTranscript() {
+  transcriptStale = false;
+  renderMessages(findPage?.messages || state.chat.messages);
+  toolPermissionEditor.refresh();
+}
+
+function paintSandbox() {
+  if (!sandboxShown()) return;
+  if (transcriptStale && state.chat) {
+    paintTranscript();
+    controls();
+  }
+  void refresh();
+}
+new MutationObserver(paintSandbox).observe($("chat"), { attributes: true, attributeFilter: ["hidden"] });
+document.addEventListener("visibilitychange", paintSandbox);
+
+// The fast cadence is only for a reply streaming on screen. Hidden, chat state still refreshes
+// at the idle rate so cancellation and busy state stay current for the other pages.
 async function poll() {
   if (!document.hidden) await refresh();
-  setTimeout(poll, state.chat?.busy || state.chat?.state === "starting" ? 220 : 1_100);
+  const fast = sandboxShown() && (state.chat?.busy || state.chat?.state === "starting");
+  setTimeout(poll, fast ? 220 : 1_100);
 }
 
 async function bind(workspace = state.workspace) {

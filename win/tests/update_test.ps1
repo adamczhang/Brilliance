@@ -50,7 +50,7 @@ New-Item -ItemType Directory $env:LOCALAPPDATA | Out-Null
 $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
 
 # A package folder of version $ver: what -Update checks for, and the scripts under test.
-function New-Package([string]$dir, [string]$ver, [switch]$MissingScheduler) {
+function New-Package([string]$dir, [string]$ver, [switch]$MissingScheduler, [string]$Variant = '') {
   WriteText (Join-Path $dir 'bin\radiance.exe') "stub radiance $ver"
   WriteText (Join-Path $dir 'bin\amdhip64_7.dll') "stub runtime $ver"
   WriteText (Join-Path $dir 'profiles\alpha.yaml') "# alpha $ver`nserver:`n  port: 8000`n"
@@ -73,17 +73,23 @@ function New-Package([string]$dir, [string]$ver, [switch]$MissingScheduler) {
   foreach ($f in (Get-ChildItem -LiteralPath $dir -Recurse -File | Sort-Object FullName)) {
     $files[$f.FullName.Substring($dir.Length + 1).Replace('\', '/')] = Sha $f.FullName
   }
-  [IO.File]::WriteAllText((Join-Path $dir 'MANIFEST.json'), (([ordered]@{ package = "Brilliance-$ver-abcdef1-win64"; brilliance = $ver; files = $files }) | ConvertTo-Json -Depth 4), $utf8)
+  $m = [ordered]@{ package = "Brilliance-$ver-abcdef1-win64$(if ($Variant) { "-$Variant" })"; brilliance = $ver; files = $files }
+  if ($Variant) { $m.Insert(1, 'variant', $Variant) }
+  [IO.File]::WriteAllText((Join-Path $dir 'MANIFEST.json'), ($m | ConvertTo-Json -Depth 4), $utf8)
 }
 # A release: its ZIP and .sha256 in releases\, and its entry for the release list.
 # -BadSha: the .sha256 names another hash; -NoSha: none published; -ClaimVer: the package inside says
-# another version.
+# another version. -Variant: the variant package's asset (...-win64-<variant>.zip); -AddAsset: added to the
+# release already listed for that version; -InsideVariant: the variant the package inside claims, when
+# it differs from its asset's name ('none' for the normal package).
 $script:releases = @()
 function Add-Release([string]$ver, [switch]$Pre, [switch]$BadSha, [switch]$NoSha, [string]$ClaimVer = '',
-                     [string]$Tag = '', [switch]$MissingScheduler) {
-  $name = "Brilliance-$ver-abcdef1-win64.zip"
+                     [string]$Tag = '', [switch]$MissingScheduler, [string]$Variant = '', [switch]$AddAsset,
+                     [string]$InsideVariant = '') {
+  $name = "Brilliance-$ver-abcdef1-win64$(if ($Variant) { "-$Variant" }).zip"
   $stage = Join-Path $tmp "stage-$ver-$([Guid]::NewGuid().ToString('N').Substring(0, 6))"
-  New-Package $stage $(if ($ClaimVer) { $ClaimVer } else { $ver }) -MissingScheduler:$MissingScheduler
+  $inside = $(if ($InsideVariant -eq 'none') { '' } elseif ($InsideVariant) { $InsideVariant } else { $Variant })
+  New-Package $stage $(if ($ClaimVer) { $ClaimVer } else { $ver }) -MissingScheduler:$MissingScheduler -Variant $inside
   $sub = Join-Path $rel ([Guid]::NewGuid().ToString('N').Substring(0, 6))
   New-Item -ItemType Directory $sub | Out-Null
   $zip = Join-Path $sub $name
@@ -97,6 +103,8 @@ function Add-Release([string]$ver, [switch]$Pre, [switch]$BadSha, [switch]$NoSha
     [IO.File]::WriteAllText("$zip.sha256", "$h  $name`n", $utf8)
     $assets += [ordered]@{ name = "$name.sha256"; size = 100; browser_download_url = ([Uri]"$zip.sha256").AbsoluteUri }
   }
+  $prior = @($script:releases | Where-Object { $_.tag_name -eq "v$ver" })
+  if ($AddAsset -and $prior.Count) { $assets = @($prior[0].assets) + $assets }
   $script:releases = @($script:releases | Where-Object { $_.tag_name -ne "v$ver" })
   $script:releases += [ordered]@{ tag_name = $(if ($Tag) { $Tag } else { "v$ver" }); draft = $false; prerelease = [bool]$Pre
                                   html_url = "https://github.com/adamczhang/Brilliance/releases/tag/v$ver"; assets = $assets }
@@ -329,6 +337,32 @@ try {
   Check ($r.Rc -eq 1 -and (Has $r.Out 'scoop update brilliance')) "-Update under Scoop points at scoop:`n$($r.Out)"
   $r = Upd "$S\Brilliance" @('-Notice')
   Check ($r.Out -eq 'Brilliance 0.4.6 is available: scoop update brilliance') "the notice under Scoop says scoop update:`n$($r.Out)"
+
+  # ============================================================== a variant package (gfx1200-preview)
+  # A release carries both ZIPs. The variant install takes only its own asset, keeps its own check
+  # cache, and refuses a download that holds another variant; the normal install never takes it.
+  $script:releases = @()
+  Add-Release '0.5.0'
+  Add-Release '0.5.0' -Variant 'gfx1200-preview' -AddAsset
+  $V = Join-Path $tmp 'variant pkg'
+  New-Package $V '0.4.9' -Variant 'gfx1200-preview'
+  $N = Join-Path $tmp 'normal pkg'
+  New-Package $N '0.4.9'
+  $r = Run "$V\serve.ps1" @('-Update', '-WhatIf')
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'update: package Brilliance-0.5.0-abcdef1-win64-gfx1200-preview.zip')) "a variant install offers its own asset:`n$($r.Out)"
+  $r = Run "$N\serve.ps1" @('-Update', '-WhatIf')
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'update: package Brilliance-0.5.0-abcdef1-win64.zip') -and -not (Has $r.Out 'gfx1200-preview.zip')) "the normal install never takes the variant's asset:`n$($r.Out)"
+  Add-Release '0.5.1'
+  $r = Run "$V\serve.ps1" @('-Update', '-WhatIf')
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'Brilliance 0.4.9 -> 0.5.0') -and -not (Has $r.Out '0.5.1')) "a release without the variant's asset is not offered to it:`n$($r.Out)"
+  $null = Upd $V @('-Refresh')
+  $vc = Join-Path $env:LOCALAPPDATA 'Brilliance\update-check-gfx1200-preview.json'
+  Check ((Test-Path -LiteralPath $vc) -and "$((ReadJson $vc).stable.asset)" -eq 'Brilliance-0.5.0-abcdef1-win64-gfx1200-preview.zip') 'the variant keeps its own check cache, with its own asset'
+  $r = Run "$V\serve.ps1" @('-Update')
+  Check ($r.Rc -eq 0 -and (ReadJson "$V\current\MANIFEST.json").variant -eq 'gfx1200-preview' -and (ReadJson "$V\current\MANIFEST.json").brilliance -eq '0.5.0') "the variant updates to its own package:`n$($r.Out)"
+  Add-Release '0.5.2' -Variant 'gfx1200-preview' -InsideVariant 'none'
+  $r = Run "$V\serve.ps1" @('-Update')
+  Check ($r.Rc -eq 1 -and (Has $r.Out 'it is the normal package and this install is the gfx1200-preview one') -and (ReadJson "$V\current\MANIFEST.json").brilliance -eq '0.5.0') "a variant asset that holds the normal package is refused:`n$($r.Out)"
 } finally {
   foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
   # Junctions are unlinked before the folder goes, so nothing is deleted through one.

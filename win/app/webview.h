@@ -8,11 +8,19 @@
 namespace app {
 class WebView {
 public:
+    // A WebView2 process the page depends on stopped after the page opened.
+    enum class Failure { renderer_exited, renderer_unresponsive, browser_exited };
+
     // Empty folder selects Evergreen. A nonempty folder selects a private Fixed Version.
     WebView(const Package& package, bool simulate_missing);
     const std::wstring& runtime() const;
     void open(HWND window, const std::wstring& origin, const fs::path& profile,
               std::function<void(std::wstring)> completed);
+    // Called on the window thread for each failure. Frame, GPU and utility process failures are
+    // left to WebView2, which restarts those itself.
+    void on_failure(std::function<void(Failure)> failed);
+    // Reload the page in a new renderer after a renderer failure.
+    void reload();
     void resize();
     void visible(bool show);
     void focus();

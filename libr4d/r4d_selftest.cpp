@@ -1866,7 +1866,7 @@ static const SplitGeo kSplitG6 = { 6, 2, 16, "r4d_attn_prefill_h256_gqa6" };
  * merge, at geometry `g`. `seqs` are {q_len, ctx} each, ragged (cu_seqlens, q_len at the band's bound
  * 2048 as the engine issues it) when there are two or more. The row runs three times on the same
  * operands: unsplit (`splits` 1), at `force` segments, and at the law's own count, which must be
- * what the law hook says (and above one when `law_splits`). Both split runs are checked against the
+ * what the law hook says (and above one when `law_splits` and the card has room). Both split runs are checked against the
  * oracle on sampled rows (every head of each sequence's rows 0, bq - 2, bq - 1, bq, middle and
  * last, bq = 384 / gqa the workgroup's query positions, so both sides of a query tile's edge) at
  * attn_numeric_case's tolerance, and against the unsplit run on every element; the largest
@@ -1992,12 +1992,25 @@ static void attn_split_case(const Plugin& pl, const SplitGeo& g, const char* nam
     const int s_lw = run(0, d_o[2]);
     int law_ctx = decl_max_ctx > 0 ? (int)decl_max_ctx : (int)(mb * bs);
     if (used_max_h > 0 && used_max_h < law_ctx) law_ctx = used_max_h;
-    const int want = law((int)(ragged ? std::min<int64_t>(2048, total_q) : qmax), (int)total_q,
-                         (int)ns, (int)kv_heads, law_ctx);
-    ok((tag + ": splits 1 / forced / law").c_str(),
-       s_un == 1 && s_fo == force && s_lw == want && (!law_splits || want > 1),
-       fmt("launched %d / %d / %d, the law says %d%s", s_un, s_fo, s_lw, want,
-           law_splits ? " and must split" : ""));
+    const int64_t law_q = ragged ? std::min<int64_t>(2048, total_q) : qmax;
+    const int want = law((int)law_q, (int)total_q, (int)ns, (int)kv_heads, law_ctx);
+    /* `law_splits` shapes were sized for a 32-WGP card (the R9700, the RX 9070 XT). The split only
+     * pays where the launch leaves the card idle: one round of S1 = wgps / units >= 2 segments, or
+     * two rounds of S2 = 2 wgps / units >= 3, so at most two thirds of the WGPs busy unsplit. A
+     * smaller card (the RX 9060 XT's 16) is already full at some of those shapes, and 1 is right
+     * there. The workgroups that do work, counted as the law counts them: one a (KV head, query
+     * tile), a ragged batch bounded by its rows. At 32 WGPs every `law_splits` shape is at most 20,
+     * so there every one of them must still split. */
+    const int64_t qt_grid = ns * ((law_q + bq - 1) / bq);
+    const int64_t qt_rows = (total_q + (bq - 1) * ns) / bq;
+    const int64_t units = kv_heads * std::max<int64_t>(1, std::min(qt_grid, qt_rows));
+    const bool must_split = law_splits && 3 * units <= 2 * (int64_t)wgp_count;
+    ok((tag + (must_split ? ": splits 1 / forced / law, must split" : ": splits 1 / forced / law")).c_str(),
+       s_un == 1 && s_fo == force && s_lw == want && (!must_split || want > 1),
+       fmt("launched %d / %d / %d, the law says %d%s (%lld workgroups, %d WGPs)", s_un, s_fo, s_lw,
+           want, must_split ? " and must split"
+                            : law_splits ? ", which fill the card unsplit" : "",
+           (long long)units, wgp_count));
 
     std::vector<uint16_t> o[3];
     for (int k = 0; k < 3; ++k) {

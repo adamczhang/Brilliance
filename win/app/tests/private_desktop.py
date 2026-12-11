@@ -1,4 +1,11 @@
-"""Run a Python script on a private Windows desktop without touching the owner's desktop."""
+"""Run a Python script on a private Windows desktop without touching the owner's desktop.
+
+The script's log is echoed to this process's stdout when it ends, so a scheduled job sees its RESULT
+lines. A wrapper that starts this with CREATE_NO_WINDOW must pass its own stdout handle
+(stdout=sys.stdout): otherwise the child gets a hidden console of its own and the echo never
+reaches the job log (a job once recorded exit 1 with no arms that way). The echo is
+written as UTF-8 whatever the pipe's code page.
+"""
 import ctypes as c
 from ctypes import wintypes as w
 import os
@@ -64,6 +71,9 @@ def main():
         u.CloseDesktop(desktop)
 
     if log_file.exists():
+        # A pipe's default code page (cp1252) cannot encode every note (an arrow did once):
+        # the echo then raised and the job log lost every RESULT line.
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         print(log_file.read_text(encoding="utf-8", errors="replace"), flush=True)
     sys.exit(code.value)
 

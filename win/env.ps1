@@ -49,7 +49,10 @@ $env:HIP_DEVICE_LIB_PATH = Join-Path $root 'lib\llvm\amdgcn\bitcode'
 $env:HIP_CLANG_PATH      = Join-Path $root 'lib\llvm\bin'
 $env:LLVM_PATH           = Join-Path $root 'lib\llvm'
 $env:BRILLIANCE_ROCM     = $root
-$env:BRILLIANCE_GPU_TARGETS = $tc.gpu_target
+# The GPU targets as a CMake list ("gfx1201;gfx1200"): the manifest's gpu_targets (0.4.5 on), or
+# its single gpu_target from an older setup.
+$targets = $(if ($tc.PSObject.Properties['gpu_targets'] -and $tc.gpu_targets) { @($tc.gpu_targets) -join ';' } else { "$($tc.gpu_target)" })
+$env:BRILLIANCE_GPU_TARGETS = $targets
 if ($tc.libomp_dir) { $env:BRILLIANCE_LIBOMP_DIR = $tc.libomp_dir }
 # The pinned FFmpeg (win\setup.ps1), which win\cmake\RadWindows.cmake makes the media target from.
 if ($tc.PSObject.Properties['ffmpeg_root'] -and $tc.ffmpeg_root) { $env:BRILLIANCE_FFMPEG_ROOT = $tc.ffmpeg_root }
@@ -58,6 +61,6 @@ $prepend = @((Join-Path $root 'bin'), (Join-Path $root 'lib\llvm\bin'), (Split-P
 $rest = @($env:PATH -split ';' | Where-Object { $_ -and ($prepend -notcontains $_) })
 $env:PATH = ($prepend + $rest) -join ';'
 
-Write-Host ("Brilliance build shell: ROCm {0} ({1}), {2}" -f $tc.rocm_version, $tc.gpu_target, (& $tc.clang --version | Select-Object -First 1)) -ForegroundColor Green
+Write-Host ("Brilliance build shell: ROCm {0} ({1}), {2}" -f $tc.rocm_version, ($targets -replace ';', ', '), (& $tc.clang --version | Select-Object -First 1)) -ForegroundColor Green
 Write-Host ("  MSVC {0}, Windows SDK {1}, {2}, ninja {3}" -f $env:VCToolsVersion, $env:WindowsSDKVersion, (& $tc.cmake --version | Select-Object -First 1), (& $tc.ninja --version))
 }

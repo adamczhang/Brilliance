@@ -1776,7 +1776,10 @@ endif()
 #     beside a HIP build (2026-11-19; 1.9 s at -j 16); server_test 13.59 s at -j 32 (2026-11-20;
 #     1.0 s at -j 16, 2.7 s wall alone): both have threads that yield in a loop while they wait.
 #     At -j 16 on 2026-11-20: gbnf_test_shard1 6.4 s, gbnf_test_shard3 4.5 s,
-#     bailing_hybrid_arch_test 5.2 s, shape_test 4.6 s, each against 10.
+#     bailing_hybrid_arch_test 5.2 s, shape_test 4.6 s, each against 10. At -j 32 on 2026-12-11
+#     (suites run at every logical processor since that day): ernie55_test failed at 10.08 s, then
+#     10.70 and 11.72 s against 10 (4.8-5.0 s alone); glm5next_test 19.5 and 19.7 s against 20;
+#     arch_test 10.9 and 11.7 s against 15.
 #   - a ratio or bound of cycles or wall time inside a unit case (perf_ cases already run alone in
 #     <bin>_perf). On Windows radtest::work() counts the thread's cycles (work_counter.h), not
 #     instructions, so a neighbour on the core moves it: trigger_test (scanner work linear in the
@@ -1794,7 +1797,7 @@ if(WIN32)
   set_tests_properties(
     # CPU-time budgets
     gbnf_test_shard0 gbnf_test_shard1 gbnf_test_shard2 gbnf_test_shard3 quant_ggml_test
-    lora_test server_test bailing_hybrid_arch_test shape_test
+    lora_test server_test bailing_hybrid_arch_test shape_test ernie55_test glm5next_test arch_test
     # cycle and wall-time checks in unit cases
     trigger_test stream_test tokenizer_perf_test chatparse_test sched_test runtime_test
     PROPERTIES RUN_SERIAL TRUE)

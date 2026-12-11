@@ -21,6 +21,20 @@ def manifest_identity(package):
     return {"version": version, "commit": commit, "dirty": dirty, "kind": "package"}
 
 
+def manifest_variant(package):
+    """MANIFEST.json's "variant" ("" for the normal package): update.ps1 keeps a variant's check cache
+    in update-check-<variant>.json, and treats a malformed name as "invalid-variant" as here."""
+    try:
+        variant = json.loads((package / "MANIFEST.json").read_text(encoding="utf-8-sig")).get("variant", "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    if not variant:
+        return ""
+    if not isinstance(variant, str) or not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", variant):
+        return "invalid-variant"
+    return variant
+
+
 def app_identity(package):
     checkout = package.parent
     if not (checkout / ".git").exists():
@@ -58,7 +72,9 @@ class Updates:
         self.updater = package / "libexec/brilliance/update.ps1"
         self.settings_file = self.root / "user/settings.json"
         local = app.user / "dashboard/cache" if desktop else os.environ.get("LOCALAPPDATA")
-        self.cache_file = Path(local) / "Brilliance/update-check.json" if local else None
+        variant = manifest_variant(package)
+        leaf = "update-check-%s.json" % variant if variant else "update-check.json"
+        self.cache_file = Path(local) / "Brilliance" / leaf if local else None
         self.offer_stamp = None
         self.install_progress = ""
 

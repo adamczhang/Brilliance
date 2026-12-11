@@ -49,6 +49,13 @@
   stays: radiance --model <owner/repo> fetches with it. rad-convert.exe ships; on Windows it uses no
   GPU. rad-export ships with its .cmd and the recipes.
 
+  ONE PACKAGE FOR BOTH CHIPS (0.4.5 on): the tree must be built for gfx1201 (Radeon AI PRO R9700,
+  RX 9070 series) and gfx1200 (RX 9060 series, a preview), the toolchain's default (win\setup.ps1).
+  Every GPU module then holds a code object for each, and the engine loads the card's own
+  (core/device/aql_code.cpp). MANIFEST.json lists them (toolchain.gpu_targets). The package carries
+  the RX 9060 validation kit: docs\VALIDATE-GFX1200.md, tools\validate-gfx1200.ps1 and
+  bin\device_test.exe, which the kit runs. A one-chip developer build is refused here.
+
   The build must be current (win\build.ps1 first): this installs it, it does not build it, and a
   tree whose binaries report another commit than the checkout's HEAD is refused. Every DLL
   a packaged module imports must be in the package or in Windows, or the package is refused. So is
@@ -117,6 +124,25 @@ $dirty = [bool](& git -C $repo status --porcelain --untracked-files=no)
 $hip = [bool](Select-String -Path $cache -Pattern '^RAD_HIP_FOUND:INTERNAL=(1|TRUE|ON)$' -Quiet) -or
        (Test-Path (Join-Path $BuildDir 'radiance_home\kernels\libr4d.dll'))
 $flavor = if ($hip) { 'win64' } else { 'win64-cpu' }
+# THE GPU TARGETS. The package is built for exactly gfx1201 and gfx1200, as the build tree's
+# RAD_GPU_TARGETS and the toolchain's targets (whose device wheels it was built against) both say.
+# A one-chip tree (win\build.ps1 -GpuTargets, or an older one-target toolchain) is refused.
+$PackageTargets = @('gfx1201', 'gfx1200')
+$gpuTargets = @()
+if ($hip) {
+  $m = Select-String -Path $cache -Pattern '^RAD_GPU_TARGETS:[A-Z]+=(.*)$' | Select-Object -First 1
+  $gpuTargets = @($(if ($m) { $m.Matches[0].Groups[1].Value } else { '' }) -split '[;, ]+' | Where-Object { $_ })
+  $tcj = [IO.File]::ReadAllText($toolchain) | ConvertFrom-Json
+  $tcTargets = @($(if ($tcj.PSObject.Properties['gpu_targets'] -and $tcj.gpu_targets) { @($tcj.gpu_targets) } else { "$($tcj.gpu_target)" -split '[;, ]+' }) | Where-Object { $_ })
+  $sameSet = { param($a, $b) (@($a | Sort-Object -Unique) -join ';') -eq (@($b | Sort-Object -Unique) -join ';') }
+  if (-not (& $sameSet $gpuTargets $PackageTargets)) {
+    throw "$BuildDir is built for GPU targets '$($gpuTargets -join ';')'; the package needs exactly $($PackageTargets -join ' and ') (win\setup.ps1 -GpuTarget gfx1201,gfx1200, then win\build.ps1 -Flavor hip without -GpuTargets)"
+  }
+  if (-not (& $sameSet $tcTargets $PackageTargets)) {
+    throw "the toolchain is set up for '$($tcTargets -join ';')' and $BuildDir for '$($gpuTargets -join ';')': run win\setup.ps1 -GpuTarget gfx1201,gfx1200 and rebuild"
+  }
+  $gpuTargets = $PackageTargets
+}
 # THE BINARIES ARE FROM THIS COMMIT. The package is named after HEAD, but this installs what the
 # tree last built; the commit the binaries report (/version, the startup report, a video's tag)
 # is the one win/cmake/brl_identity.cmake wrote at that build. A tree built at another commit, or
@@ -259,6 +285,14 @@ Copy-Item (Join-Path $PSScriptRoot 'SUPPORT-UPLOADS.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot 'TERMS-OF-USE.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot '..\REFERENCE.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot 'app\README.txt') $stage
+if ($hip) {
+  # The RX 9060 (gfx1200) validation kit and device_test, which the kit runs on the card.
+  Copy-Item (Join-Path $PSScriptRoot 'gfx1200\VALIDATE-GFX1200.md') $docs.FullName
+  Copy-Item (Join-Path $PSScriptRoot 'gfx1200\validate-gfx1200.ps1') (Join-Path $stage 'tools')
+  $deviceTest = Join-Path $BuildDir 'tests\device_test.exe'
+  if (-not (Test-Path -LiteralPath $deviceTest)) { throw "no tests\device_test.exe in $BuildDir -- the package ships it for the gfx1200 validation kit; build it (win\build.ps1 -Flavor hip)" }
+  Copy-Item -LiteralPath $deviceTest $bin
+}
 Copy-Item -Recurse (Join-Path $PSScriptRoot 'model-licenses') (Join-Path $stage 'share\doc\radiance\model-licenses')
 Copy-Item (Join-Path $PSScriptRoot 'tools\reload-server.ps1') (Join-Path $stage 'tools')
 Copy-Item (Join-Path $PSScriptRoot 'serve.ps1') $stage
@@ -365,7 +399,7 @@ $manifest = [ordered]@{
   source_dirty   = $dirty
   upstream       = "radiance $upstreamPin"
   built          = (Get-Date).ToString('s')
-  toolchain      = [ordered]@{ rocm = $tc.rocm_version; gpu_target = $tc.gpu_target; clang = $clangv;
+  toolchain      = [ordered]@{ rocm = $tc.rocm_version; gpu_targets = @($gpuTargets); clang = $clangv;
                                msvc = $tc.msvc_toolset; windows_sdk = $tc.windows_sdk; archives = $tc.archives }
   ffmpeg         = [ordered]@{ archive = $ffFile; sha256 = $ffSha }
   betterbench    = $betterbench

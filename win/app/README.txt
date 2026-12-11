@@ -1,5 +1,9 @@
 Brilliance runs local AI models on Windows with AMD Radeon GPUs.
 
+One package for Radeon AI PRO R9700 and RX 9070 series cards (gfx1201) and, as a preview, RX 9060 series
+cards (gfx1200), which the maintainers have not tested and which fit small models only (16 GB or less).
+RX 9060 owners: docs\VALIDATE-GFX1200.md is a ten-minute check whose report you can file as a GitHub issue.
+
 Double-click Brilliance Desktop.exe for the desktop sandbox. Load a model, chat with Goose agents, run benchmarks and monitor your system.
 For the production API server, open Command Prompt here and run ".\Brilliance Server.cmd" <profile>.
 In PowerShell, run & ".\Brilliance Server.cmd" <profile>. Double-click Brilliance Server.cmd for recommended profiles.

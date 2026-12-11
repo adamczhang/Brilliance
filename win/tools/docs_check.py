@@ -49,6 +49,7 @@ RELEASE_DOCS = [
     ("win/SERVICE.md", "docs/SERVICE.md"),
     ("win/DASHBOARD.md", "docs/DASHBOARD.md"),
     ("win/AGENT-INSTRUCTIONS.md", "docs/AGENT-INSTRUCTIONS.md"),
+    ("win/gfx1200/VALIDATE-GFX1200.md", "docs/VALIDATE-GFX1200.md"),
     ("win/SERVER.md", "docs/SERVER.md"),
     ("win/TERMS-OF-USE.md", "docs/TERMS-OF-USE.md"),
     ("win/model-licenses/index.md", "share/doc/radiance/model-licenses/index.md"),
@@ -57,6 +58,10 @@ RELEASE_DOCS = [
     ("NOTICE", "share/doc/radiance/NOTICE"),
 ]
 PACKAGE_DOC_PATHS = {d: pkg for d, pkg in RELEASE_DOCS if pkg}
+# The GPU targets the package is built for (0.4.5 on: one package, a code object per chip in every
+# GPU module; MANIFEST.json's toolchain.gpu_targets). win/tools/package_audit.py holds the package to
+# exactly these. The separate gfx1200 preview ZIP (a "variant") is retired.
+PACKAGE_GPU_TARGETS = ("gfx1201", "gfx1200")
 PROFILE_DIR = "win/profiles"          # shipped as profiles/; their comments are checked too
 
 # What the package carries, by package path, mapped to its source in the repository. Paths under
@@ -74,6 +79,8 @@ PACKAGE_FILES = {
     "tools/pipe_proxy.py": "win/tools/pipe_proxy.py",
     "tools/reload-server.ps1": "win/tools/reload-server.ps1",
     "tools/support-report.ps1": "win/tools/support-report.ps1",
+    # The RX 9060 (gfx1200) validation kit (its guide is docs/VALIDATE-GFX1200.md, a release document).
+    "tools/validate-gfx1200.ps1": "win/gfx1200/validate-gfx1200.ps1",
     "tools/goose/LICENSE.txt": None,
     "libexec/brilliance/support-v1.json": "win/support/contract/v1/policy.json",
     "libexec/brilliance/hfget.ps1": "win/libexec/hfget.ps1",
@@ -96,6 +103,7 @@ BIN_NAMES = {
     "radiance.exe", "radiance.map", "brl-stacks.exe", "rad-export", "rad-export.cmd", "rad-convert.exe",
     "amdhip64_7.dll", "amd_comgr.dll", "rocm_kpack.dll", "libomp.dll", "avcodec-62.dll",
     "avformat-62.dll", "avutil-60.dll", "swresample-6.dll", "swscale-9.dll",
+    "device_test.exe",   # the GPU package's gfx1200 validation kit runs it
 }
 
 # Internal material: (pattern, what it is). Matched against each line, case-sensitive.
@@ -318,6 +326,7 @@ SCRIPTS = {
     "serve-pipe.ps1": "win/tools/serve-pipe.ps1",
     "reload-server.ps1": "win/tools/reload-server.ps1",
     "hfget.ps1": "win/libexec/hfget.ps1",
+    "validate-gfx1200.ps1": "win/gfx1200/validate-gfx1200.ps1",
 }
 # serve.ps1's own libraries (-Update and the notice; user/settings.json and -Setup): their parameters
 # are serve.ps1's, but the variables they read are listed like the scripts'.
@@ -663,7 +672,7 @@ def shipped_docs_from_package(root):
     p = os.path.join(root, "win/package.ps1")
     with open(p, encoding="utf-8") as f:
         for line in f:
-            if not line.startswith("Copy-Item"):
+            if not line.lstrip().startswith("Copy-Item"):
                 continue
             m = re.search(r"'([^']+\.md)'", line)    # the first is the source; a second, the name in the package
             if m:
@@ -776,7 +785,8 @@ def main():
     profile_names = {f[:-5] for f in profiles}
     # Every variable the code names, and those the settings scan finds read (the test trees too).
     vars_in_code = code_vars(root) | set(settings_in_code(root).get("env", {}))
-    docs = [(d, False) for d, _ in RELEASE_DOCS] + [("%s/%s" % (PROFILE_DIR, f), True) for f in profiles]
+    docs = [(d, False) for d, _ in RELEASE_DOCS] + \
+        [("%s/%s" % (PROFILE_DIR, f), True) for f in profiles]
     pending_seen = set()
 
     for doc, is_profile in docs:

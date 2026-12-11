@@ -52,9 +52,13 @@ def private_notification_area():
         raise RuntimeError("The private desktop already has a notification area.")
     signals = Queue()
     packets = Queue()
+    # Set to make the fixture refuse registrations, like a notification area that is not ready yet.
+    refuse = threading.Event()
 
     @PROC
     def procedure(hwnd, message, wparam, lparam):
+        if message == COPYDATA and refuse.is_set():
+            return 0
         if message == COPYDATA:
             copy = ct.cast(lparam, ct.POINTER(CopyData)).contents
             if copy.kind == 1 and copy.size >= ct.sizeof(TrayPacket):
@@ -109,6 +113,7 @@ def private_notification_area():
         desktop.post(callback, ident, 0x0203)  # WM_LBUTTONDBLCLK
         return True
 
+    reopen.refuse = refuse
     try:
         yield reopen
     finally:

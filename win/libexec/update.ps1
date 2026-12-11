@@ -51,6 +51,13 @@
   silent. BRILLIANCE_NO_UPDATE_CHECK=1 or "update_check": false in user\settings.json turns both
   off. Nothing is ever downloaded unasked.
 
+  A VARIANT PACKAGE (MANIFEST.json's "variant": a separate ZIP built for another GPU target)
+  updates only from the release asset with the same suffix,
+  Brilliance-<version>-<commit>-win64-<variant>.zip, and keeps its own check cache
+  (update-check-<variant>.json); a downloaded package of another variant is refused, and the normal
+  package never takes a variant's. No variant is built today: from 0.4.5 one package carries GPU code
+  for gfx1201 and gfx1200 (the gfx1200 preview ZIP this was made for was never published). The
+  logic stays for any later per-target package; for the normal package it changes nothing.
   For tests: BRILLIANCE_UPDATE_API names the release list (a file: URI works), and
   BRILLIANCE_UPDATE_TEST_PROCS stands in for the running processes ("none", or pid|path;... with
   path ? for one whose path cannot be read).
@@ -296,7 +303,9 @@ function Select-UpdRelease($rels, [bool]$pre) {
     if ($r.prerelease -and -not $pre) { continue }
     $v = ConvertTo-UpdVersion "$($r.tag_name)"
     if (-not $v) { continue }
-    $rx = '^Brilliance-' + [regex]::Escape($v.Text) + '-[0-9a-f]{7,40}-win64\.zip$'
+    # A variant package takes only its own asset; the normal one, only the plain name.
+    $suffix = $(if ($UpdVariant) { '-' + [regex]::Escape($UpdVariant) } else { '' })
+    $rx = '^Brilliance-' + [regex]::Escape($v.Text) + '-[0-9a-f]{7,40}-win64' + $suffix + '\.zip$'
     $zip = @($r.assets | Where-Object { "$($_.name)" -match $rx }) | Select-Object -First 1
     if (-not $zip) { continue }
     $sha = @($r.assets | Where-Object { "$($_.name)" -eq "$($zip.name).sha256" }) | Select-Object -First 1
@@ -310,7 +319,8 @@ function Select-UpdRelease($rels, [bool]$pre) {
 # ============================================================================== the notice
 function Get-UpdCachePath {
   if (-not $env:LOCALAPPDATA) { return $null }
-  return (Join-Path $env:LOCALAPPDATA 'Brilliance\update-check.json')
+  $leaf = $(if ($UpdVariant) { "update-check-$UpdVariant.json" } else { 'update-check.json' })
+  return (Join-Path $env:LOCALAPPDATA "Brilliance\$leaf")
 }
 function Get-UpdOffer($b, [string]$channel) {
   if (-not $b) { return $null }
@@ -405,7 +415,7 @@ function Invoke-UpdNotice($L) {
   # A runspace of this process runs this script's -Refresh: no other process, no window, and the
   # launch goes on at once. It ends with the process if the server stops first.
   $ps = [PowerShell]::Create()
-  [void]$ps.AddCommand($PSCommandPath).AddParameter('Refresh')
+  [void]$ps.AddCommand($PSCommandPath).AddParameter('Refresh').AddParameter('PackageDir', $L.Package)
   $h = $ps.BeginInvoke()
   $global:BrillianceUpdateRefresh = @{ PowerShell = $ps; Handle = $h }
   if ($WaitRefresh) { try { [void]$ps.EndInvoke($h) } catch { }; $ps.Dispose() }
@@ -860,6 +870,11 @@ function Invoke-UpdUpdate($L) {
     Expand-UpdZip $zipPath $newDir
     [IO.File]::Delete($zipPath)
     $bad = @(Test-UpdPackage $newDir $v -Hashes)
+    $newMan = Read-UpdJson (Join-Path $newDir 'MANIFEST.json')
+    $newVariant = $(if ($newMan -and $newMan.PSObject.Properties['variant']) { "$($newMan.variant)" } else { '' })
+    if ($newVariant -ne $UpdVariant) {
+      $bad += "it is the $(if ($newVariant) { $newVariant } else { 'normal' }) package and this install is the $(if ($UpdVariant) { $UpdVariant } else { 'normal' }) one"
+    }
     if ($ExpectedUpdate) {
       $bad += @($UpdDesktopFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $newDir $_) -PathType Leaf) } |
                 ForEach-Object { "desktop file $_ is missing" })
@@ -904,6 +919,17 @@ function Invoke-UpdRollback($L) {
 }
 
 # ============================================================================== main
+# This package's variant (MANIFEST.json "variant"; '' for the normal package): which release asset it
+# updates from and which check cache it keeps. A name that is not lower-case words and hyphens is
+# not trusted: such a package is offered no update.
+$UpdVariant = ''
+if ($PackageDir) {
+  $vm = Read-UpdJson (Join-Path $PackageDir 'MANIFEST.json')
+  if ($vm -and $vm.PSObject.Properties['variant'] -and "$($vm.variant)") {
+    $UpdVariant = "$($vm.variant)"
+    if ($UpdVariant -notmatch '^[a-z0-9]+(-[a-z0-9]+)*$') { $UpdVariant = 'invalid-variant' }
+  }
+}
 if ($Refresh) { try { Invoke-UpdRefresh } catch { }; exit 0 }
 if (-not $PackageDir) { throw 'update.ps1 is run by serve.ps1 (-Update)' }
 if ($DashboardStatus -or $DashboardCheck) {

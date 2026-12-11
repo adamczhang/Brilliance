@@ -33,6 +33,8 @@ const std::wstring& WebView::runtime() const {
     return missing;
 }
 void WebView::open(HWND, const std::wstring&, const fs::path&, std::function<void(std::wstring)>) {}
+void WebView::on_failure(std::function<void(Failure)>) {}
+void WebView::reload() {}
 void WebView::resize() {}
 void WebView::visible(bool) {}
 void WebView::focus() {}
@@ -72,6 +74,7 @@ struct WebView::Impl : std::enable_shared_from_this<WebView::Impl> {
     HWND window = nullptr;
     std::wstring origin;
     std::function<void(std::wstring)> completed;
+    std::function<void(Failure)> failed;
 
     ~Impl() {
         if (controller) controller->Close();
@@ -153,6 +156,32 @@ struct WebView::Impl : std::enable_shared_from_this<WebView::Impl> {
             });
         code = page->add_NavigationCompleted(navigation_completed.Get(), &token);
         if (FAILED(code)) return code;
+
+        // Without this the window stays open on a crashed page (or none at all) while the
+        // companion keeps running. The host decides how to recover.
+        const auto process_failed = Callback<ICoreWebView2ProcessFailedEventHandler>(
+            [weak = weak_from_this()](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* event) -> HRESULT {
+                const auto self = weak.lock();
+                if (!self || !self->failed) return S_OK;
+                COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
+                if (FAILED(event->get_ProcessFailedKind(&kind))) return S_OK;
+                switch (kind) {
+                case COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED:
+                    self->failed(Failure::renderer_exited);
+                    break;
+                case COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE:
+                    self->failed(Failure::renderer_unresponsive);
+                    break;
+                case COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED:
+                    self->failed(Failure::browser_exited);
+                    break;
+                default:
+                    break;
+                }
+                return S_OK;
+            });
+        code = page->add_ProcessFailed(process_failed.Get(), &token);
+        if (FAILED(code)) return code;
         controller->put_IsVisible(FALSE);
         resize();
         return page->Navigate(prefix.c_str());
@@ -223,6 +252,12 @@ void WebView::open(HWND window, const std::wstring& origin, const fs::path& prof
     const auto folder = impl_->folder.empty() ? nullptr : impl_->folder.c_str();
     const HRESULT code = impl_->create(folder, profile.c_str(), nullptr, environment.Get());
     if (FAILED(code)) impl_->complete(L"Could not start WebView2 (" + error_code(code) + L").");
+}
+
+void WebView::on_failure(std::function<void(Failure)> failed) { impl_->failed = std::move(failed); }
+
+void WebView::reload() {
+    if (impl_->page) impl_->page->Reload();
 }
 
 void WebView::resize() { impl_->resize(); }

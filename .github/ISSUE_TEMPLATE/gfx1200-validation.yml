@@ -1,0 +1,57 @@
+name: gfx1200 validation
+description: The result of the RX 9060 validation kit (docs\VALIDATE-GFX1200.md in the package) on a Radeon RX 9060 series card (gfx1200).
+title: "gfx1200 validation: "
+labels: ["gfx1200"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for checking Brilliance on an RX 9060 card (gfx1200, a preview). The kit (`tools\validate-gfx1200.ps1`) wrote `report.md`
+        and printed a link to this form with the first fields filled in. Read the report before you paste
+        it: the kit removes personal paths, names, addresses and anything shaped like a key, but you know
+        what else you would rather not post. A failing report is as useful as a passing one.
+  - type: input
+    id: package
+    attributes:
+      label: Package
+      description: The ZIP's name, as MANIFEST.json gives it (e.g. Brilliance-0.4.5-abc1234-win64).
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU
+      description: e.g. AMD Radeon RX 9060 XT (16 GB).
+    validations:
+      required: true
+  - type: input
+    id: driver
+    attributes:
+      label: AMD driver
+      description: The driver version the report gives (e.g. 32.0.32029.2010), or the Adrenalin version.
+  - type: input
+    id: windows
+    attributes:
+      label: Windows
+      description: The edition and build the report gives.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Results
+      description: One line per step (preflight, cards, target, device_test, selftest, model, chat, stop).
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Report
+      description: Paste the whole report.md here.
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Anything that happened outside the kit (a driver reset, a black screen, a hang), other models you tried, and what you were doing at the time.

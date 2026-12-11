@@ -17,8 +17,39 @@ let estimatePending = false;
 let estimateRevision = 0;
 const workspaces = [...document.querySelectorAll(".workspace > .view")];
 const nav = [...document.querySelectorAll(".nav-item")];
+// Counts route changes, so a slow handler can tell the user has moved on before it opens anything.
+let navigation = 0;
+
+// Navigation saves only the view the user settles on. Bursts of clicks collapse into one write,
+// and each write carries this page's sequence number so the companion never stores an older view
+// after a newer one.
+const viewWrite = {
+  client: [...crypto.getRandomValues(new Uint8Array(8))].map((byte) => byte.toString(16).padStart(2, "0")).join(""),
+  sequence: 0, pending: "", sent: "", timer: 0,
+};
+function saveView(view) {
+  viewWrite.pending = view;
+  clearTimeout(viewWrite.timer);
+  viewWrite.timer = setTimeout(flushView, 400);
+}
+function flushView(leaving = false) {
+  clearTimeout(viewWrite.timer);
+  const view = viewWrite.pending;
+  viewWrite.pending = "";
+  if (!view || view === viewWrite.sent) return;
+  viewWrite.sent = view;
+  const body = JSON.stringify({ view, client: viewWrite.client, sequence: ++viewWrite.sequence });
+  void fetch("/api/preferences/view", {
+    method: "POST", body, keepalive: leaving,
+    headers: { "X-Brilliance-Dashboard": "1", "Content-Type": "application/json" },
+  }).then((response) => { if (!response.ok) throw new Error(response.statusText); }).catch(() => {
+    if (viewWrite.sent === view) viewWrite.sent = "";
+  });
+}
+window.addEventListener("pagehide", () => flushView(true));
 
 function showWorkspace(event) {
+  if (event) navigation++;
   if (location.hash === "#monitor") history.replaceState(null, "", "#running-model");
   const runningRoute = location.hash === "#running-model";
   const name = runningRoute ? "models" : location.hash.slice(1);
@@ -38,7 +69,7 @@ function showWorkspace(event) {
     heading.tabIndex = -1;
     heading.focus({ preventScroll: true });
   }
-  if (event) void json("/api/preferences/view", { view: runningRoute ? "running-model" : active.id }).catch(() => {});
+  if (event) saveView(runningRoute ? "running-model" : active.id);
 }
 
 window.addEventListener("hashchange", showWorkspace);
@@ -505,6 +536,7 @@ void preferences.then((saved) => {
     welcomeHide.disabled = false;
     if (saved.desktop && !welcomeHide.checked) openWelcome();
   }
+  if (saved && !viewWrite.sent) viewWrite.sent = saved.preferences.view;
   const view = saved?.preferences.view === "monitor" ? "running-model" : saved?.preferences.view;
   if (!location.hash && view && view !== "chat" &&
       (view === "running-model" || workspaces.some((entry) => entry.id === view))) {
@@ -637,13 +669,18 @@ function updateScanScope() {
 
 scanScope.addEventListener("change", updateScanScope);
 const scanFolders = () => $("scan-folders").value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+// The opener's page must still be the one showing when the reads finish. Otherwise the dialog
+// would open over whatever page the user moved to (#chat after Detect local models → Sandbox).
+const scanOpenerShown = (route) => route === navigation && !$("scan-settings-open").closest(".view").hidden;
 $("scan-settings-open").addEventListener("click", async () => {
   const opener = $("scan-settings-open");
+  const route = navigation;
   opener.disabled = true;
   showError($("scan-error"), "");
   try {
     const saved = (await json("/api/preferences")).preferences.model_scan;
     await loadCatalog();
+    if (!scanOpenerShown(route) || scanSettings.open) return;
     const known = (state.catalog?.roots || []).filter((path) => !/^[a-z]:[\\/]$/i.test(path));
     $("scan-known-folders").textContent = known.join(" · ") || "No known model folders were found. Choose a folder to scan.";
     $("scan-folders").value = (saved.folders || []).join("\n");
@@ -657,6 +694,10 @@ $("scan-settings-open").addEventListener("click", async () => {
   } finally {
     opener.disabled = scanPhase === "scanning";
   }
+});
+window.addEventListener("hashchange", () => {
+  // A dialog already open when the user leaves Local Models (keyboard routes, links) closes with it.
+  if (scanSettings.open && $("scan-settings-open").closest(".view").hidden) scanSettings.close();
 });
 $("choose-scan-folder").addEventListener("click", () => {
   openPicker(scanFolders().at(-1) || "", (folder) => {
@@ -681,7 +722,10 @@ $("scan-settings-form").addEventListener("submit", async (event) => {
     scanSubmitting = false;
   }
 });
-scanSettings.addEventListener("close", () => $("scan-settings-open").focus());
+scanSettings.addEventListener("close", () => {
+  const opener = $("scan-settings-open");
+  if (!opener.closest(".view").hidden) opener.focus();
+});
 $("scan-cancel").addEventListener("click", () => {
   $("scan-cancel").disabled = true;
   void scanAction("cancel");
@@ -813,6 +857,10 @@ function launchOptions() {
   };
 }
 
+// The launch options the memory estimate reads. Its cache key and its request both use this.
+const estimateInputs = ({ profile, model_path, buses, context, parallel, drafting }) =>
+  ({ profile, model_path, buses, context, parallel, drafting });
+
 const pathKey = (path) => path.replaceAll("/", "\\").toLowerCase();
 
 function displayMemoryEstimate(item, status) {
@@ -823,7 +871,9 @@ function displayMemoryEstimate(item, status) {
   const buses = pickedBuses();
   const adapters = status?.adapters || [];
   const matching = adapters.filter((card) => String(card.bus) === buses[0]);
-  const key = panel.hidden ? null : JSON.stringify([options, entry, fileCheck, adapters, status.generation]);
+  // Only what the estimate request sends decides whether a result still applies. The engine port,
+  // API mode and API key don't change the plan, so editing them keeps a finished or pending estimate.
+  const key = panel.hidden ? null : JSON.stringify([estimateInputs(options), entry, fileCheck, adapters, status.generation]);
   if (estimateKey !== key) {
     estimateKey = key;
     estimateRevision++;
@@ -874,15 +924,14 @@ async function estimateMemory() {
   if ($("estimate-memory").disabled || !$("launch").reportValidity()) return;
   const revision = estimateRevision;
   const generation = state.status.generation;
-  const { profile, model_path, buses, context, parallel, drafting } = launchOptions();
+  const inputs = estimateInputs(launchOptions());
   estimatePending = true;
   estimateReply = null;
   $("estimate-components").replaceChildren();
   updateButtons();
   let reply;
   try {
-    const budget = await json("/api/model-memory-estimate",
-      { profile, model_path, buses, context, parallel, drafting, generation }, 150_000);
+    const budget = await json("/api/model-memory-estimate", { ...inputs, generation }, 150_000);
     if (budget.generation === generation) reply = { budget };
   } catch (error) {
     reply = { error: errorText(error) };

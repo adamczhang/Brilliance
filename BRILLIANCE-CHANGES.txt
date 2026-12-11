@@ -4,10 +4,10 @@ Brilliance is a fork of Radiance (https://codeberg.org/StillDeadcode/radiance), 
 Apache License 2.0 (LICENSE; NOTICE credits Radiance's authors). This tree is upstream's
 commit acd90986892f8c6da16342989a24fc4850191d2a plus the Windows port.
 As section 4(b) of the licence asks, this file states which of upstream's files Brilliance
-has changed: the 605 listed under "Modified" carry changes made for Brilliance. Files under
+has changed: the 607 listed under "Modified" carry changes made for Brilliance. Files under
 "Added" are Brilliance's own. Every other file is upstream's, unchanged.
 
-Modified (605)
+Modified (607)
 
   .gitignore
   CMakeLists.txt
@@ -510,6 +510,8 @@ Modified (605)
   libref/ref_quant.cpp
   libref/ref_registry.cpp
   libref/ref_shapes.cpp
+  plugin/glm/CMakeLists.txt
+  plugin/glm/exports.cpp
   plugin/glm/glm_mla.hip
   scripts/experiments/spark25_validation.py
   tests/ARTIFACTS
@@ -615,12 +617,13 @@ Modified (605)
   vendor/UPSTREAM
   vendor/llama/src/unicode.cpp
 
-Added (780)
+Added (785)
 
   .gitattributes
   .github/ISSUE_TEMPLATE/bug_report.yml
   .github/ISSUE_TEMPLATE/config.yml
   .github/ISSUE_TEMPLATE/feature_request.yml
+  .github/ISSUE_TEMPLATE/gfx1200-validation.yml
   RADIANCE-README.md
   REFERENCE.md
   arch/common/rad_block_pixtral.h
@@ -1103,6 +1106,8 @@ Added (780)
   win/ffmpeg/ports/ffmpeg/vcpkg.json
   win/ffmpeg/triplets/x64-windows-brl.cmake
   win/ffmpeg/vcpkg.json
+  win/gfx1200/VALIDATE-GFX1200.md
+  win/gfx1200/validate-gfx1200.ps1
   win/libexec/hfget.ps1
   win/libexec/rad-export.cmd
   win/libexec/settings.ps1
@@ -1273,6 +1278,8 @@ Added (780)
   win/tests/dashboard_benchmarks_test.py
   win/tests/dashboard_goose_settings_test.py
   win/tests/dashboard_model_scan_test.py
+  win/tests/dashboard_races_browser_test.mjs
+  win/tests/dashboard_races_test.py
   win/tests/dashboard_test.py
   win/tests/deprecated_models_test.ps1
   win/tests/docs_check_known_issues_test.py

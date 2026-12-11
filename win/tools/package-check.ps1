@@ -22,7 +22,7 @@
        a LAN address would make Windows Firewall ask about every new package folder
     6. stopped with tools\stop-server.ps1 (Ctrl-Break), exit status 0 in the log
 
-  The GPU package serves on the CPU only without its gfx1201 kernel libraries. Step 5's -Cpu sets
+  The GPU package serves on the CPU only without its gfx1201/gfx1200 kernel libraries. Step 5's -Cpu sets
   the CPU kernels (libavx,libref) itself, so -Kernels is not needed; if given, it is written into
   the test profile (server.kernels). -NoServe stops after step 4.
 
@@ -150,7 +150,21 @@ $want = 'bin\brl-stacks.exe', 'bin\radiance.map', 'bin\rad-convert.exe', 'bin\ra
         'docs\PREVIEW.md', 'docs\SERVICE.md', 'docs\SUPPORT.md', 'docs\SUPPORT-UPLOADS.md', 'docs\MEMORY.md',
         'docs\REFERENCE.md', 'docs\TERMS-OF-USE.md', 'README.txt', 'MANIFEST.json'
 $rootFiles = @(Get-ChildItem -LiteralPath $root -File -Force | ForEach-Object Name)
-$expectedRoot = 'Brilliance Desktop.exe', 'Brilliance Server.cmd', 'serve.ps1', 'README.txt', 'MANIFEST.json'
+$expectedRoot = @('Brilliance Desktop.exe', 'Brilliance Server.cmd', 'serve.ps1', 'README.txt', 'MANIFEST.json')
+# The GPU package (0.4.5 on) is one package for gfx1201 and gfx1200: MANIFEST lists both chips, names
+# no variant (the separate gfx1200 preview ZIP is retired), and it carries the RX 9060 validation kit
+# and the device test the kit runs.
+if (Test-Path -LiteralPath (Join-Path $root 'MANIFEST.json')) {
+  $pm = [IO.File]::ReadAllText((Join-Path $root 'MANIFEST.json')) | ConvertFrom-Json
+  if ($pm.PSObject.Properties['variant']) { Result $false "MANIFEST names a package variant ($($pm.variant)); one package covers every chip" }
+  if ("$($pm.package)" -notlike '*-cpu') {
+    $chips = @($pm.toolchain.gpu_targets)
+    Result ((@($chips | Sort-Object) -join ';') -eq 'gfx1200;gfx1201') "GPU targets in MANIFEST: $($chips -join ', ')"
+    $kit = @('docs\VALIDATE-GFX1200.md', 'tools\validate-gfx1200.ps1', 'bin\device_test.exe')
+    $noKit = @($kit | Where-Object { -not (Test-Path -LiteralPath (Join-Path $root $_) -PathType Leaf) })
+    Result ($noKit.Count -eq 0) "gfx1200 validation kit and device test present$(if ($noKit.Count) { '; missing: ' + ($noKit -join ', ') })"
+  }
+}
 Result (-not (Compare-Object $expectedRoot $rootFiles)) "package root files ($($rootFiles -join ', '))"
 $quickStart = Join-Path $root 'README.txt'
 if (Test-Path -LiteralPath $quickStart) {
