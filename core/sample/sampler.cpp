@@ -445,6 +445,9 @@ int Sampler::stage_alloc() {
 }
 
 void Sampler::stage_free() {
+    if (packet_copy_) rad_event_destroy(packet_copy_);
+    packet_copy_ = nullptr;
+    packet_copy_armed_ = false;
     if (params_stage_) rad_dev_free(params_stage_, RAD_MEM_HOST_PINNED);
     if (greedy_stage_) rad_dev_free(greedy_stage_, RAD_MEM_HOST_PINNED);
     if (late_stage_)   rad_dev_free(late_stage_,   RAD_MEM_HOST_PINNED);
@@ -1588,6 +1591,11 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
         RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_trav_), trav_stage_,
                                  n_seq_ * 2 * (int64_t)sizeof(int32_t), s));
 
+    if (packet_copy_ && cur_stage_ == params_stage_) {
+        RAD_TRY(rad_event_record(packet_copy_, s));
+        packet_copy_armed_ = true;
+    }
+
     const RadOperand o_logits = opd_rows(logits, n_seq_);
     const RadOperand o_params = opd_rows(buf_params_, n_seq_);
     const RadOperand o_hist = opd_rows(buf_hist_, n_seq_);
@@ -1863,8 +1871,10 @@ int64_t Sampler::packet_bound(int peer) const {
     if (peer < 0 || peer >= (int)peers_.size()) return 0;
     const int64_t rows = rows_for(cfg_);
     const int64_t words = peers_[(size_t)peer].w.words;
+    const int64_t extra = trav_ ? sizeof(RadMtpCoupleState) + 2 * sizeof(int32_t) : 0;
     return (int64_t)sizeof(ppc::SampHdr) +
-           rows * (2 * (int64_t)sizeof(DeviceSampleParams) + cfg_.max_hist * 5 + 8 + 2 * words * 4);
+           rows * (2 * (int64_t)sizeof(DeviceSampleParams) + cfg_.max_hist * 5 + 8 + 2 * words * 4 +
+                   extra);
 }
 
 /* The packet's planes, in wire.h's order. */
@@ -1886,13 +1896,10 @@ int64_t Sampler::write_packet(int peer, uint8_t* dst, int64_t cap, uint64_t seq,
         std::memcpy(dst, &h, sizeof h);
         return (int64_t)sizeof h;
     }
-    /* A coupled build carries bound states each rank's sampler keeps per request, which no
-     * packet carries; process-per-card refuses --draft-coupling before it gets here. */
-    if (any_couple_) {
-        RAD_ERR("sampler: a coupled build (--draft-coupling) cannot be sent to a follower "
-                "(process-per-card does not carry the bound states)");
-        return RAD_E_UNSUPPORTED;
-    }
+    /* Only traversal has a coupled packet layout. Never attach stale states. */
+    if (any_couple_ && (!trav_ || cfg_.draft_verify_block)) return RAD_E_UNSUPPORTED;
+    if (any_couple_ && (cur_stage_ != params_stage_ || couple_build_.step != step ||
+                        !couple_stage_ || !trav_stage_)) return RAD_E_STATE;
     /* ppcdraft-041: a drafter pass's greedy build is the header alone; the follower makes the
      * same build itself (load_packet). Nothing of the step's staging rides it. */
     if (cur_stage_ == greedy_stage_) {
@@ -1922,6 +1929,8 @@ int64_t Sampler::write_packet(int peer, uint8_t* dst, int64_t cap, uint64_t seq,
     h.any_wl = any_wl;
     h.logprobs = staged_logprobs();
     h.greedy = 0;
+    h.traversal = any_couple_;
+    if (cap < (int64_t)sizeof h) return RAD_E_FULL;
     uint8_t* const body = dst + sizeof h;
     int64_t at = 0;
     auto put = [&](const void* src, int64_t bytes) -> bool {
@@ -1942,7 +1951,11 @@ int64_t Sampler::write_packet(int peer, uint8_t* dst, int64_t cap, uint64_t seq,
             ok = put(pe.mask.data() + i * pe.w.words, pe.w.words * 4);
             ++masked;
         }
-    if (!ok) {
+    if (ok && h.traversal) {
+        ok = put(couple_stage_, n * (int64_t)sizeof(*couple_stage_)) &&
+             put(trav_stage_, n * 2 * (int64_t)sizeof(*trav_stage_));
+    }
+    if (!ok || at > UINT32_MAX) {
         RAD_ERR("sampler: the packet for follower window at %lld does not fit its %lld-byte "
                 "section", (long long)pe.w.off, (long long)cap);
         return RAD_E_FULL;
@@ -1954,7 +1967,8 @@ int64_t Sampler::write_packet(int peer, uint8_t* dst, int64_t cap, uint64_t seq,
     return (int64_t)sizeof h + at;
 }
 
-int Sampler::load_packet(const uint8_t* src, int64_t cap, uint64_t want_seq, bool* skip) {
+int Sampler::load_packet(const uint8_t* src, int64_t cap, uint64_t want_seq, bool* skip,
+                         const RadBatch* batch) {
     if (skip) *skip = false;
     if (!declared_) return RAD_E_STATE;
     ppc::SampHdr h{};
@@ -1964,11 +1978,16 @@ int Sampler::load_packet(const uint8_t* src, int64_t cap, uint64_t want_seq, boo
                 (unsigned long long)want_seq, why ? why : "?");
         return RAD_E_STATE;
     }
+    if (batch && h.step != batch->step) return RAD_E_STATE;
     if (h.status < 0) {
         if (skip) *skip = true;
         return RAD_OK;
     }
     const int64_t n = h.n_seq;
+    if (h.traversal && (!trav_ || cfg_.draft_verify_block || !couple_stage_ || !trav_stage_))
+        return RAD_E_STATE;
+    if (trav_ && batch && ((h.greedy != 0) != (batch->draft_pass != 0) ||
+                           (h.greedy ? n != 0 : n != batch->n_out))) return RAD_E_STATE;
     /* ppcdraft-041: a drafter pass's greedy build, made here as rank 0 made its own: into the
      * greedy stage, leaving params_stage_ to the step's sampler upload still queued behind it. */
     if (h.greedy) {
@@ -1987,6 +2006,13 @@ int Sampler::load_packet(const uint8_t* src, int64_t cap, uint64_t want_seq, boo
                 (long long)n, (long long)h.max_hist, (long long)h.mask_words,
                 (long long)rows_for(cfg_), (long long)cfg_.max_hist, (long long)mask_words_);
         return RAD_E_STATE;
+    }
+    /* A new trunk packet may arrive before this stream has read the last one.
+     * Greedy drafter packets above never touch the pinned trunk staging. */
+    if (trav_ && !packet_copy_) RAD_TRY(rad_event_create(&packet_copy_));
+    if (packet_copy_armed_) {
+        RAD_TRY(rad_event_sync(packet_copy_));
+        packet_copy_armed_ = false;
     }
     const uint8_t* const body = src + sizeof h;
     int64_t at = 0;
@@ -2008,6 +2034,26 @@ int Sampler::load_packet(const uint8_t* src, int64_t cap, uint64_t want_seq, boo
             ok = take(mask_stage_ + i * mask_words_, mask_words_ * 4);
             ++masked;
         }
+    if (ok && h.traversal) {
+        ok = take(couple_stage_, n * (int64_t)sizeof(*couple_stage_)) &&
+             take(trav_stage_, n * 2 * (int64_t)sizeof(*trav_stage_));
+        /* Only a linear chain is carried. Each bound row verifies its immediate
+         * child at this row's sampling coordinate. */
+        int64_t root = 0, bound = 0;
+        for (int64_t i = 0; ok && i < n; ++i) {
+            const int32_t parent = trav_stage_[2 * i];
+            if (parent == -1) root = i;
+            else if (parent != i - 1 || i - root > cfg_.max_spec) return RAD_E_STATE;
+            const auto& c = couple_stage_[i];
+            if (!c.status) continue;
+            if (i + 1 >= n || trav_stage_[2 * (i + 1)] != i || c.blk || c.nkids > 1 ||
+                c.pos != params_stage_[i].pos || c.draw.seed != params_stage_[i].seed ||
+                c.round != i - root + 1 || c.x != trav_stage_[2 * (i + 1) + 1] ||
+                !rad_mtp_couple_state_valid(c, cfg_.n_vocab)) return RAD_E_STATE;
+            ++bound;
+        }
+        ok = ok && bound > 0;
+    }
     if (!ok || at != (int64_t)h.payload_bytes || masked != h.n_masked) {
         RAD_ERR("sampler: rank %d: a sampler packet's planes do not match its header", cfg_.rank);
         return RAD_E_STATE;
@@ -2017,7 +2063,8 @@ int Sampler::load_packet(const uint8_t* src, int64_t cap, uint64_t want_seq, boo
     any_brk_ = h.any_brk != 0;
     any_ngram_ = h.any_ngram != 0;
     any_ngram_wl_ = h.any_wl != 0;
-    any_couple_ = false;
+    any_couple_ = h.traversal != 0;
+    if (any_couple_) couple_build_.step = h.step;
     cur_stage_ = params_stage_;
     lp_rows_.clear();
     lp_loaded_ = h.logprobs != 0;

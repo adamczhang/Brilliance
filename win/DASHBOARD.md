@@ -152,6 +152,11 @@ Local Models.
    browsing. It reports actual placement and model-held GPU memory when available. The size
    beside the detected path is the file's size on disk. **Held by model** reports what the engine
    accounts for at runtime. The KV figure from **Planned GPU memory** is a capacity budget.
+   Check **Reduced plan** before loading and **Serving less than requested** after startup.
+   Desktop compares context tokens per request and concurrent slots against the settings used
+   for that launch. Editing the next load leaves the running figures unchanged. The live view
+   also shows the batch budget, any lower concurrency cap and the single-card prefill staging
+   ring size when the engine reports them. An absent reading means the value is unknown.
    **Switch** checks the replacement profile, local files, API key reference, port and estimated
    host RAM before stopping the current server. The current port can be reused. If a check fails,
    the current model stays available and the app explains why. The estimate uses currently available

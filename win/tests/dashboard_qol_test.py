@@ -119,7 +119,12 @@ class FailureCauseTests(unittest.TestCase):
                       "E The smaller GPU layout still needs more system memory: 17.44 GiB available"):
             self.assertEqual(explain(error + hint)["cause"], "host-ram")
         row = "    1304 x expert (4.86 GiB): the host pool is full and no --weights-disk-tier was given"
-        self.assertEqual(explain("  DID NOT FIT\n" + row + hint)["cause"], "host-pool")
+        result = explain("  DID NOT FIT\n" + row + hint)
+        self.assertEqual(result["cause"], "host-pool")
+        self.assertIn("1304 weight units (4.86 GiB)", result["summary"])
+        result = explain("E host admission refused: host memory check [host-floor]: room for pins: 5.95 GiB." + hint)
+        self.assertEqual(result["cause"], "host-ram")
+        self.assertIn("5.95 GiB", result["summary"])
         self.assertIsNone(explain("I example\n" + row))
 
     def test_a_missing_plugin_is_named(self):

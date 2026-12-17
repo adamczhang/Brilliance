@@ -132,6 +132,13 @@ try {
   const raw = await evalPage(`[...document.querySelectorAll("#model-list .catalog-row")].filter((row) =>
     row.querySelector("strong").textContent === (row.dataset.profile || "").split("/").pop()).map((row) => row.dataset.profile)`);
   assert.deepEqual(raw.filter((name) => name !== "sandbox"), []);
+  for (const variant of ["pool36", "heat36"]) {
+    assert(await clickRow((variant === "heat36" ? "" : "experimental/") + "deepseek41-4card-" + variant));
+    assert(await visible("#profile-summary strong"));
+    assert.match(await text("#profile-summary"), /36 GiB.*98 GiB/);
+  }
+  assert(await clickRow("deepseek41-4card-wave4"));
+  assert.match(await text("#profile-summary"), /44 GiB.*90 GiB/);
   pass("family-groups", `${mistral.length} Mistral rows: ${mistral.map((row) => row.label).join(", ")}`);
 
   // 2. A pipeline profile shows its serve-pipe command with Copy, not load controls it can't use. Its model is

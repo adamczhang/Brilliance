@@ -71,6 +71,9 @@ TEST(ppc_identity_effective_config) {
     m.args = {"--model", "ab", "c"};
     auto& c = m.cfg;
     c.tp = 2;
+    c.n_spec = 0;
+    c.model = "D:/fixture/deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad";
+    c.override_chat_template = "D:/fixture/deepseek41-1214-minja.jinja";
     c.radiance_home = "C:/fixture";
     c.kernel_hierarchy = {"libr4d", "libref"};
     Digest a{}, b{};
@@ -106,6 +109,107 @@ TEST(ppc_identity_effective_config) {
     CHECK(!d::settings(fleet, env, b));
     m.args.back() = std::string(32768, 'a');
     CHECK(!d::settings(fleet, env, b));
+}
+
+TEST(ppc_identity_ds1214_settings) {
+    d::Environment env;
+    REQUIRE(d::parse_environment(block({home, sections}), env));
+    rad::fleet::FleetConfig fleet;
+    auto& m = fleet.models.emplace_back();
+    m.args = {"--model", "fixture"};
+    auto& c = m.cfg;
+    c.model = "D:/fixture/deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad";
+    c.override_chat_template = "D:/fixture/deepseek41-1214-minja.jinja";
+    c.radiance_home = "C:/fixture";
+    c.tp = 2;
+    c.n_spec = 0;
+    c.kernel_hierarchy = {"libr4d", "libref"};
+    Digest base{}, profiled{}, fp8{}, draft{}, other{};
+    REQUIRE(d::settings(fleet, env, base));
+    c.expert_profile = "D:/fixture/ds41-1214-live-expert-profile-43l.json";
+    REQUIRE(d::settings(fleet, env, profiled));
+    CHECK(profiled != base);
+    c.kv_cache_dtype = "fp8";
+    REQUIRE(d::settings(fleet, env, fp8));
+    CHECK(fp8 != profiled);
+    c.n_spec = 5;
+    c.draft_coupling = c.draft_verify_traversal = true;
+    CHECK(!d::settings(fleet, env, other));  // missing spechub
+    c.kernel_hierarchy = {"libr4d", "spechub", "libref"};
+    REQUIRE(d::settings(fleet, env, draft));
+    CHECK(draft != fp8);
+    c.ppc_rank = 1;
+    REQUIRE(d::settings(fleet, env, other));
+    CHECK(other == draft);
+    const auto* layout = d::dspark_layout(c);
+    REQUIRE(layout);
+    REQUIRE(layout->kernels.size() == 4);
+    CHECK(layout->kernels[0] == L"libr4d.dll");
+    CHECK(layout->kernels[1] == L"libgeneric.dll");
+    CHECK(layout->kernels[2] == L"spechub.dll");
+    CHECK(layout->kernels[3] == L"libref.dll");
+    c.kernel_hierarchy = {"libr4d", "libref", "spechub"};
+    CHECK(!d::settings(fleet, env, other));
+    c.kernel_hierarchy = {"libr4d", "spechub", "libref"};
+    c.expert_profile = "D:/fixture/wrong.json";
+    CHECK(!d::settings(fleet, env, other));
+}
+
+std::string expert_fixture() {
+    std::string widths, rows;
+    for (int i = 0; i < 43; ++i) {
+        if (i) { widths += ','; rows += ','; }
+        widths += i < 40 ? "384" : "2";
+        rows += "[1";
+        for (int e = 1; e < (i < 40 ? 384 : 2); ++e) rows += ",0";
+        rows += ']';
+    }
+    return R"({"format":"radiance-expert-stats/1","tp":4,"n_trunk_layers":40,"n_layers":43,)"
+           R"("layer_experts":[)" + widths + R"(],"counts":{"decode":[)" + rows + "]}}";
+}
+
+TEST(ppc_identity_ds1214_locked_expert) {
+    const auto root = scratch();
+    const auto path = root / std::wstring(d::kExpert);
+    const auto u8 = path.u8string();
+    rad::Config c;
+    c.expert_profile.assign(reinterpret_cast<const char*>(u8.data()), u8.size());
+    const auto text = expert_fixture();
+    REQUIRE(d::expert_shape(text));
+    for (const auto& [from, to] : std::vector<std::pair<std::string, std::string>>{
+        {"\"tp\":4", "\"tp\":2"}, {"\":40", "\":39"}, {"\":43", "\":42"},
+        {"384", "383"}, {"[1,0", "[0,0"}, {"[1,0", "[1,-1"}, {"[1,0", "[1"}}) {
+        auto bad = text;
+        bad.replace(bad.find(from), from.size(), to);
+        CHECK(!d::expert_shape(bad));
+    }
+    REQUIRE(write_bytes(path, text));
+    uint64_t left = d::kTotal;
+    // Correct shape alone cannot replace the pinned recording. Exercise
+    // retention and descriptor framing independently with synthetic bytes.
+    d::Companions wrong, a, b;
+    CHECK(!wrong.acquire_expert(c, left));
+    REQUIRE(wrong.extra.size() == 1);
+    CHECK(wrong.extra.front().sha != d::kExpertSha);
+    REQUIRE(a.extra.emplace_back().acquire(Role::Profile, path.native(), left, &a.expert_bytes));
+    REQUIRE(b.extra.emplace_back().acquire(Role::Profile, path.native(), left, &b.expert_bytes));
+    CHECK(a.expert_bytes == text);
+    CHECK(b.expert_bytes == text);
+    CHECK(!write_bytes(path, "{}"));
+    d::File dummy;
+    Digest first{}, second{}, absent{};
+    REQUIRE(d::configuration(dummy, dummy, dummy, dummy, {}, absent));
+    REQUIRE(d::configuration(dummy, dummy, dummy, dummy, {}, first, &a));
+    REQUIRE(d::configuration(dummy, dummy, dummy, dummy, {}, second, &b));
+    CHECK(first == second);
+    CHECK(first != absent);
+    b.extra.front().sha[0] ^= 1;
+    REQUIRE(d::configuration(dummy, dummy, dummy, dummy, {}, second, &b));
+    CHECK(first != second);
+    b.extra.front().sha = a.extra.front().sha;
+    b.extra.front().stamp.id[0] ^= 1;
+    REQUIRE(d::configuration(dummy, dummy, dummy, dummy, {}, second, &b));
+    CHECK(first != second);
 }
 
 TEST(ppc_identity_bound_tp4_layouts) {
@@ -231,6 +335,10 @@ TEST(ppc_identity_activation_inventory) {
     REQUIRE(write_bytes(kernel / "libgeneric.dll"));
     REQUIRE(d::inventory(root.native(), bin.native(), files));
     REQUIRE(files.size() == 6);
+    CHECK(!d::inventory(root.native(), bin.native(), more, true));
+    REQUIRE(write_bytes(kernel / "spechub.dll"));
+    REQUIRE(d::inventory(root.native(), bin.native(), more, true));
+    REQUIRE(fs::remove(kernel / "spechub.dll"));
     CHECK(d::leaf(files[0].name) == L"libr4d.dll");
     CHECK(d::leaf(files[1].name) == L"libgeneric.dll");
     CHECK(d::leaf(files[2].name) == L"libref.dll");

@@ -685,9 +685,10 @@ int Engine::follow() {
             break;
         }
         const RadBatch* b = follower_batch();
-        if (!b || b->step != h.step) {
-            RAD_ERR("rank %d: step record %llu names step %d, but this rank's batch is step %d", index,
-                    (unsigned long long)h.seq, (int)h.step, b ? b->step : -1);
+        if (!b || b->step != h.step || b->draft_pass != h.draft_pass) {
+            RAD_ERR("rank %d: record %llu names step %d pass %d, batch has step %d pass %d", index,
+                    (unsigned long long)h.seq, (int)h.step, (int)h.draft_pass,
+                    b ? b->step : -1, b ? (int)b->draft_pass : 0);
             fail(RAD_E_STATE, h.step);
             break;
         }
@@ -712,7 +713,7 @@ int Engine::follow() {
                 break;
             }
             bool skip = false;
-            const int ls = r.sampler.load_packet(src, n, ppc_samp_seq_ + 1, &skip);
+            const int ls = r.sampler.load_packet(src, n, ppc_samp_seq_ + 1, &skip, b);
             ppc_->ring_done();
             if (ls < 0) { fail(ls, h.step); break; }
             ++ppc_samp_seq_;

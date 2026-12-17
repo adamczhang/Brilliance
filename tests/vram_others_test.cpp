@@ -79,9 +79,9 @@ TEST(the_11_22_four_card_start_is_refused_naming_t3_code) {
                                                     known({ kT3, kHold }), known({ t3, kHold }));
     CHECK(v.refuse);
     CHECK_EQ(v.grew, 256 * MiB);
-    CHECK(has(v.message, "card 3 (0000:20:00.0): other processes took 256.00 MiB more of its VRAM after "
-                         "the budget read the card"));
-    CHECK(has(v.message, "leaves 0 B for a kernel's first launch"));
+    CHECK(has(v.message, "card 3 (0000:20:00.0): increases in other processes' VRAM charges total "
+                         "256.00 MiB since the budget read the card"));
+    CHECK(has(v.message, "The card has 0 B for a kernel's first launch"));
     CHECK(has(v.message, "under the 160.00 MiB this engine needs"));
     CHECK(has(v.message, "T3 Code (Nightly).exe (pid 19340) holds 976.00 MiB now, 256.00 MiB more"));
     CHECK(!has(v.message, "red-linkhold"));   /* it did not grow */
@@ -209,11 +209,16 @@ static VramHolders issue22_display_card(int64_t self) {
     return h;
 }
 
-TEST(issue30_shared_process_charges_are_bounded_only_with_credible_adapter_evidence) {
-    const int64_t cap = 32625 * MiB, held = 1075 * MiB;
+static VramHolders issue30_capture() {
     auto h = known({{1, "sunshine.exe", 21637 * MiB}, {2, "dwm.exe", 1500 * MiB},
                     {3, "other", 5883 * MiB}});
     h.self = 183 * MiB;
+    return h;
+}
+
+TEST(issue30_shared_process_charges_are_bounded_only_with_credible_adapter_evidence) {
+    const int64_t cap = 32625 * MiB, held = 1075 * MiB;
+    auto h = issue30_capture();
     const auto raw = vram_holders_total(h);
     CHECK_EQ(raw, 29020 * MiB);
     for (int64_t bad : {int64_t(-1), int64_t(0), h.self - 1, h.self, cap + 1, cap}) {
@@ -231,6 +236,69 @@ TEST(issue30_shared_process_charges_are_bounded_only_with_credible_adapter_evide
     auto display = issue22_display_card(183 * MiB);
     display.adapter = display.self + 1772 * MiB;
     CHECK_EQ(vram_held_call(kCap9070, kCap9070 - kHeld22, display).hidden, 1772 * MiB);
+}
+
+TEST(issue30_the_process_sum_is_diagnostic_and_only_the_bounded_charge_reaches_the_budget) {
+    auto h = issue30_capture();
+    Config cfg;
+    cfg.max_seqs = 1;
+    cfg.max_ctx = 32768;
+    cfg.gpu_headroom_mib = 96;
+    VramFacts f;
+    f.capacity = 32625 * MiB;
+    const int64_t free = f.capacity - 1075 * MiB;
+    // Synthetic fixed costs reproduce the reported 527 MiB before 3.37 GiB of weights.
+    f.arena = 1891 * MiB;
+    f.statics = 3451 * MiB;
+    f.kv_ceiling = f.kv_one = 512 * MiB;
+    const auto missing = vram_held_call(f.capacity, free, h);
+    f.others_hidden = missing.hidden;
+    f.free = free - missing.hidden;
+    VramBudget refused;
+    REQUIRE_EQ(vram_budget_trial(cfg, {f}, &refused), RAD_E_NOMEM);
+    CHECK_EQ(refused.claimable, 527 * MiB);
+    CHECK(has(missing.why, "No usable same-sample adapter total"));
+    CHECK(!has(missing.why, "capped at"));
+
+    // The reported desktop figure alone is insufficient. Supply a same-sample adapter here.
+    h.adapter = h.self + 5120 * MiB;
+    const auto bounded = vram_held_call(f.capacity, free, h);
+    CHECK_EQ(bounded.others, vram_holders_total(h, f.capacity));  // machine report
+    CHECK_EQ(bounded.hidden, 5184 * MiB);
+    f.others_hidden = bounded.hidden;
+    f.free = free - bounded.hidden;
+    VramBudget b;
+    REQUIRE_OK(vram_budget_trial(cfg, {f}, &b));
+    CHECK_EQ(b.already_held, 1075 * MiB + bounded.hidden);
+    CHECK_EQ(b.claimable, refused.claimable + missing.hidden - bounded.hidden);
+    CHECK_EQ(b.headroom, 96 * MiB);
+    CHECK_EQ(b.statics, f.statics);
+    CHECK_EQ(b.kv, f.kv_one);
+    CHECK(has(bounded.why, "process sum of 28.34 GiB is capped at 5.06 GiB"));
+    CHECK(has(bounded.why, "plus 64.00 MiB sampling allowance"));
+    const auto report = vram_holders_report({0}, {""}, {h}, {96});
+    CHECK(has(report, "28.34 GiB: sunshine.exe"));
+    CHECK(has(report, "See 'already held' for the budget charge"));
+    CHECK(!has(report, "The budget counts it as already held"));
+    const auto hint = vram_others_nomem_hint({RAD_E_NOMEM, true}, {0}, {""}, {h});
+    CHECK(has(hint, "process sum 28.34 GiB"));
+    CHECK(has(hint, "adapter total"));
+}
+
+TEST(issue30_overlapping_process_growth_does_not_change_the_launch_allowance) {
+    auto before = issue30_capture();
+    before.adapter = before.self + 5120 * MiB;
+    auto now = before;
+    now.procs.front().bytes += 256 * MiB;
+    const auto settle = [&](int64_t room) {
+        return vram_settle_verdict(0, "", room, 160 * MiB, 256 * MiB, 416, before, now);
+    };
+    CHECK(!settle(160 * MiB).refuse);
+    const auto short_card = settle(159 * MiB);
+    CHECK(short_card.refuse);
+    CHECK_EQ(short_card.grew, 256 * MiB);
+    CHECK(has(short_card.message, "These charges can overlap"));
+    CHECK(has(short_card.message, "sunshine.exe"));
 }
 
 TEST(issue22_others_hidden_from_the_free_reading_are_counted_on_top) {
@@ -720,6 +788,53 @@ TEST(busy_auto_uses_the_resident_payload_only_when_the_whole_layer_fits) {
     CHECK_EQ(fit(), RAD_E_NOMEM);
     CHECK(shortfall && has(notice, "16384 tokens") && !ram && !c.weights_disk_tier);
     CHECK(notice.find("falls short by " + humanb(1)) != std::string::npos);
+}
+
+TEST(issue29_busy_9070_keeps_the_custom_single_request_limits_and_reserve) {
+    // A 2.85 GiB desktop charge with no overlap. Exercise the VRAM split only.
+    // Pin and checkpoint admission require separate host readings.
+    auto h = known({{1, "dwm.exe", 550 * MiB}, {2, "other", 2368 * MiB}});
+    h.self = 183 * MiB;
+    h.adapter = h.self + 2918 * MiB;
+    const int64_t free = kCap9070 - 1055 * MiB;
+    const auto call = vram_held_call(kCap9070, free, h);
+    REQUIRE_EQ(call.hidden, 2918 * MiB);
+    DisplayCard card(true, call.others);
+    auto& cfg = card.cfg;
+    cfg.placement = "auto";
+    cfg.gpu_memory_mib = 0;
+    cfg.gpu_headroom_mib = 1024;
+    cfg.host_pool_mib = 11264;
+    cfg.max_seqs = 1;
+    cfg.max_ctx = 153600;
+    cfg.kv_cache_dtype = "i8";
+    cfg.prefix_cache_mib = 0;
+    cfg.checkpoint_slots = 16;
+    cfg.given["--checkpoint-slots"] = "command line";
+    cfg.draft_window = DraftWindow::Adaptive;
+    cfg.n_spec = 7;  // Use the shipped Qwen4 DF2 depth to charge both linear-state copies.
+    for (auto& group : card.groups)
+        if (group.decl.kind == RAD_KV_FULL && !group.layers.empty()) group.decl.dtype = RAD_I8;
+    auto& f = card.facts;
+    f.capacity = kCap9070;
+    f.free = free - call.hidden;
+    f.others_hidden = call.hidden;
+    f.expert_floor = expert_vram_floor(card.weights, cfg.host_pool_mib * MiB);
+    REQUIRE_OK(card.fit());
+    CHECK(card.notice.empty());
+    CHECK_EQ(cfg.max_seqs, 1);
+    CHECK_EQ(cfg.max_ctx, 153600);
+    CHECK_EQ(cfg.host_pool_mib, 11264);
+    CHECK_EQ(cfg.prefix_cache_mib, 0);
+    CHECK_EQ(cfg.checkpoint_slots, 16);
+    CHECK(cfg.draft_window == DraftWindow::Adaptive);
+    CHECK_EQ(cfg.kv_cache_dtype, "i8");
+    VramBudget b;
+    REQUIRE_OK(vram_budget_trial(cfg, {f}, &b));
+    CHECK_EQ(b.already_held, 1055 * MiB + call.hidden);
+    CHECK_EQ(b.headroom, 1024 * MiB);
+    CHECK(b.experts >= f.expert_floor);
+    CHECK(b.kv >= std::min(f.kv_one, f.kv_ceiling));
 }
 
 /* Issue #29: a profile that names no placement is auto, which serves an overflowing routed model

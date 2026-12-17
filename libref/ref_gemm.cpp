@@ -16,6 +16,7 @@
  */
 #include <algorithm>
 #if defined(_WIN32)
+#include <brl_plane_prefetch.h>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -731,7 +732,7 @@ static bool plane_prefetch_off() {
 
 static void prefetch_plane_rows(const RadArgs* a, const RadTensor& cd, const RadTensor& sc,
                                 int64_t rb, int64_t sc_cols, int64_t V, int64_t voff, int64_t M) {
-    if (plane_prefetch_off() || V * rb < ((int64_t)1 << 30)) return;
+    if (plane_prefetch_off() || !brl::bulk_plane_rows(V, rb)) return;
     const RadTensor& tok = a->t[0];
     const int64_t sbytes = rad_dtype_bytes(sc.dtype, sc_cols);
     const bool sc_rows = laststride(&sc) == 1 && sbytes > 0;

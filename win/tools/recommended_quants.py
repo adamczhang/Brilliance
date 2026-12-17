@@ -14,7 +14,7 @@ a gate whose `smokes` is "readme") and the release kits both call this.
 The rule, per family row of the section's first table:
   - the profiles are the backticked names in the "Profile" cell that are profiles in win/profiles (a
     repository or file name is not), one entry each: a family recommended on two card counts names
-    both, as `deepseek41-4card` (4), `deepseek41-2card` (2);
+    both, as `deepseek41-4card-wave4` (4), `deepseek41-2card` (2);
   - each one's cards are the profile's `tp:` (1 when it has none);
   - each recommended profile must be in win/tools/profile-scope.json;
   - with --red, four-card layouts use the test machine's bus-32 variants when they need extra headroom

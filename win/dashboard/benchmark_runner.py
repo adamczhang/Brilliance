@@ -122,7 +122,11 @@ def run(folder):
                 raise ValueError("The private benchmark server rejected its temporary API key.")
             if engine["stage"] == "failed":
                 cause = engine.get("cause") or {}
-                raise ValueError(cause.get("summary") or engine["message"])
+                # Only use the classified explanation, never a raw log line or command.
+                detail = cause.get("summary") or engine["message"]
+                if cause.get("cause") in ("host-pool", "host-ram") and cause.get("next"):
+                    detail += " " + cause["next"]
+                raise ValueError(detail)
             time.sleep(0.5)
         if not selected_id:
             raise ValueError("The benchmark model did not become ready.")

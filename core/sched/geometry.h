@@ -12,6 +12,13 @@
 
 namespace rad {
 
+/* A step no wider than one checkpoint interval cannot span a boundary.
+ * Decide before plugin declaration so the scheduler, KV scratch and plugin
+ * all use ordinary prefill in this case. A wider final piece may be partial. */
+inline bool prefill_span_enabled(const Config& cfg) {
+    return cfg.prefill_span > 1 && cfg.max_tok > cfg.checkpoint_interval;
+}
+
 struct ChunkGeometry {
     /* Attention block size, the lcm across every paged KV group. libr4d's paged attention is
      * compiled for 16 only. */

@@ -165,6 +165,7 @@ class ReadinessTests(unittest.TestCase):
                 "integrated": False, "vram_bytes": 32 << 30}
         responses = {
             "/v1/models": {"data": [{"id": "tiny", "state": "resident", "capabilities": {"chat": True}}]},
+            "/server_info?model=tiny": None,
             "/admin/fleet": {"models": [{"id": "tiny", "cards": [0], "vram_bytes_by_card": {"0": 14 << 30}}],
                              "cards": [card]},
         }
@@ -189,6 +190,76 @@ class ReadinessTests(unittest.TestCase):
         app.api_enabled = True
         with self.assertRaisesRegex(ValueError, "key you configured"):
             app.live_monitor({"action": "copy-key", "generation": 5})
+
+    def test_live_limits_follow_the_ready_model_and_ignore_stale_or_missing_readings(self):
+        app = self.dashboard(False)
+        app.profile_model = "a/b"
+        app.requested_limits = {"max_model_len": 156000, "max_num_seqs": 1}
+        notice = ("Other programs use 1.81 GiB of VRAM. Serving 1 request at a time with 89900 tokens "
+                  "of context instead of 1 x 156000.")
+        card = {"id": "a/b", "state": "resident", "max_model_len": 89900,
+                "capabilities": {"max_num_seqs": 1, "vram_fit_notice": notice}}
+        fleet = {"id": "a/b", "state": "resident", "max_num_seqs": 1}
+        info = {"server": {"model": "a/b", "max_model_len": 89900, "max_num_seqs": 1},
+                "engine": {"max_num_batched_tokens": 2048, "container": "private-path"}}
+        replies = {"/v1/models": {"data": [{"id": "other", "state": "ready"}, card]},
+                   "/admin/fleet": {"models": [fleet]}, "/server_info?model=a%2Fb": info}
+        app.read_engine = Mock(side_effect=lambda route, *_: replies[route])
+        status = app.status()
+        self.assertIn(notice, status["message"])
+        expected = {"requested": app.requested_limits, "max_model_len": 89900, "max_num_seqs": 1,
+                    "max_num_batched_tokens": 2048, "max_in_flight": None}
+        self.assertEqual(status["active"]["limits"], expected)
+        self.assertNotIn("private-path", repr(status))
+        for size in (0, 460 * 1024 ** 2):
+            info["engine"]["prefill_staging_bytes"] = size
+            self.assertEqual(app.status()["active"]["limits"], {**expected, "prefill_staging_bytes": size})
+        del info["engine"]["prefill_staging_bytes"]
+        # The notice need not survive. The numbers do, and the notice alone never supplies them.
+        card["capabilities"] = {}
+        self.assertEqual(app.status()["active"]["limits"], expected)
+        info["server"]["model"] = "other"
+        self.assertEqual(app.status()["active"]["limits"], {**expected, "max_num_batched_tokens": None})
+        fleet["state"] = "cold"
+        card.update(max_model_len=True, capabilities={"max_num_seqs": "1", "vram_fit_notice": notice})
+        self.assertEqual(app.status()["active"]["limits"], {**expected, "max_num_batched_tokens": None,
+                                                          "max_model_len": None, "max_num_seqs": None})
+        card["state"] = "loading"
+        status = app.status()
+        self.assertTrue(status["ready"])  # only the other model
+        self.assertIsNone(status["active"]["limits"])
+        self.assertNotIn(notice, status["message"])
+
+    def test_switch_during_server_info_discards_both_sides_of_the_comparison(self):
+        app = self.dashboard(False)
+        app.profile_model = "tiny"
+        app.requested_limits = {"max_model_len": 230000, "max_num_seqs": 2}
+
+        def read(route, *_):
+            if route == "/v1/models":
+                return {"data": [{"id": "tiny", "state": "resident", "max_model_len": 110000}]}
+            if route == "/admin/fleet":
+                return {}
+            self.assertEqual(route, "/server_info?model=tiny")
+            app.advance_engine_generation()
+            return {"server": {"model": "tiny", "max_num_seqs": 1}, "engine": {"max_num_batched_tokens": 512}}
+
+        app.read_engine = read
+        status = app.status()
+        self.assertEqual(status["generation"], 1)
+        self.assertIsNone(status["active"]["limits"])
+        self.assertIsNone(app.requested_limits)
+
+    def test_observe_has_no_launch_request_and_distinguishes_slots_from_the_live_cap(self):
+        app = self.dashboard(True)
+        app.read_engine = lambda route, *_: {
+            "/v1/models": {"data": [{"id": "tiny", "state": "ready"}]},
+            "/server_info?model=tiny": {"server": {"model": "tiny", "max_num_seqs": 2, "max_in_flight": 1,
+                                                  "max_model_len": 125000}, "engine": {"max_num_batched_tokens": -1}},
+        }.get(route)
+        self.assertEqual(app.status()["active"]["limits"],
+                         {"requested": None, "max_model_len": 125000, "max_num_seqs": 2,
+                          "max_in_flight": 1, "max_num_batched_tokens": None})
 
     def test_switch_checks_before_stop_without_loading_or_reserving_the_current_port(self):
         app = self.dashboard(False)
@@ -1556,6 +1627,18 @@ class MemoryEstimateTests(unittest.TestCase):
         self.assertEqual(result["generation"], 0)
         self.assertFalse(self.app.estimating)
 
+    def test_launch_freezes_overrides_and_profile_defaults_independently(self):
+        with patch("dashboard.check_engine_port"), patch("dashboard.threading.Thread"):
+            self.app.start({**self.body, "context": 156000, "parallel": None})
+        self.profile.write_text("changed after launch", encoding="utf-8")
+        self.app.stage, self.app.process = "starting", FakeEngine()
+        self.app.read_engine = lambda route, *_: {"data": [
+            {"id": "tiny", "state": "resident", "max_model_len": 89900, "capabilities": {"max_num_seqs": 1}}
+        ]} if route == "/v1/models" else None
+        limits = self.app.status()["active"]["limits"]
+        self.assertEqual(limits["requested"], {"max_model_len": 156000, "max_num_seqs": 8})
+        self.assertEqual((limits["max_model_len"], limits["max_num_seqs"]), (89900, 1))
+
     def test_plan_and_load_share_local_inputs_but_not_launch_state(self):
         stale = {"BRILLIANCE_FIRST_START_STATE", "BRILLIANCE_FETCH_GATE", "BRILLIANCE_FETCH_STATE",
                  "BRILLIANCE_DASHBOARD_ENGINE_KEY"}
@@ -1716,13 +1799,38 @@ class MemoryEstimateTests(unittest.TestCase):
     def test_the_reply_adds_the_plan_report_to_the_same_fields(self):
         result = self.run_with_fixture(self.plan_launcher(report_plan()))
         self.assertEqual(result.keys(), {"generation", "version", "max_model_len", "max_num_seqs", "ranks",
-                                         "plan_state", "plan"})
+                                         "plan_state", "plan", "requested"})
+        self.assertEqual(result["requested"], {"max_model_len": 16384, "max_num_seqs": 4})
         self.assertEqual((result["generation"], result["max_num_seqs"], result["plan_state"]), (0, 4, "ok"))
         self.assertIs(result["plan"]["verdict"]["ok"], True)
         legacy = self.run_with_fixture(self.launcher)
         self.assertEqual((legacy["plan_state"], legacy["plan"], legacy["ranks"]), ("legacy", None, [self.rank]))
         future = self.run_with_fixture(self.plan_launcher(edited(report_plan(), *REPORT, "schema", "major", value=2)))
         self.assertEqual((future["plan_state"], future["plan"], future["max_num_seqs"]), ("unsupported-major", None, 4))
+
+    def test_estimate_reports_both_reductions_without_changing_live_settings(self):
+        self.body.update(context=156000, parallel=2)
+        plan = report_plan(context=156000, parallel=2, effective=1)
+        plan["plan_report"]["settings"][1] = setting("--max-model-len", "tokens", 156000, 89900,
+                                                     changed_by="busy-card-fit")
+        plan["device_budgets"]["max_model_len"] = 89900
+        plan["plan_report"]["fit_notice"] = None
+        result = self.run_with_fixture(self.plan_launcher(plan))
+        self.assertEqual(result["requested"], {"max_model_len": 156000, "max_num_seqs": 2})
+        self.assertEqual((result["max_model_len"], result["max_num_seqs"]), (89900, 1))
+        self.assertNotIn("max_num_batched_tokens", result)
+        self.assertIsNone(self.app.requested_limits)
+
+    def test_legacy_estimate_keeps_explicit_profile_requests_but_does_not_guess_auto_context(self):
+        self.body.update(context=None, parallel=None)
+        plan = report_plan(context=89900, parallel=1)
+        del plan["plan_report"]
+        result = self.run_with_fixture(self.plan_launcher(plan))
+        self.assertEqual(result["requested"], {"max_model_len": 32768, "max_num_seqs": 8})
+        self.profile.write_text(self.profile.read_text(encoding="utf-8").replace("32768", "0"), encoding="utf-8")
+        self.body["parallel"] = 1
+        result = self.run_with_fixture(self.plan_launcher(plan))
+        self.assertEqual(result["requested"], {"max_model_len": None, "max_num_seqs": 1})
 
     def test_an_attributed_busy_card_fit_answers_with_the_adjusted_setting(self):
         result = self.run_with_fixture(self.plan_launcher(report_plan(effective=2)))
@@ -1738,7 +1846,7 @@ class MemoryEstimateTests(unittest.TestCase):
         status, reply = self.reply_with_fixture(self.plan_launcher(plan, returncode=1))
         self.assertEqual(status, 400)
         self.assertEqual(reply.keys(), {"error", "generation", "refused", "plan_state", "plan"})
-        self.assertEqual(reply["error"], f"GPU memory estimate refused. {REFUSAL}")
+        self.assertEqual(reply["error"], f"Memory estimate refused. {REFUSAL}")
         self.assertEqual((reply["generation"], reply["refused"], reply["plan_state"]), (0, True, "ok"))
         self.assertEqual(reply["plan"]["limiting"], {"resource": "host-ram", "code": "host-floor"})
         self.assertEqual(reply["plan"]["shortfall"], 10 * GIB)
@@ -1772,7 +1880,7 @@ class MemoryEstimateTests(unittest.TestCase):
                 background.join()
         (status, refused), (plain_status, plain), (ok_status, ok) = replies
         self.assertEqual((status, plain_status, ok_status), (400, 400, 200))
-        self.assertEqual(plain, {"error": f"GPU memory estimate refused. {REFUSAL}"})
+        self.assertEqual(plain, {"error": f"Memory estimate refused. {REFUSAL}"})
         self.assertEqual(refused["error"], plain["error"])
         self.assertEqual((refused["refused"], refused["plan_state"], refused["generation"]), (True, "ok", 0))
         self.assertFalse(refused.keys() & {"version", "max_model_len", "max_num_seqs", "ranks"})
@@ -2113,7 +2221,7 @@ class PlanReportTests(unittest.TestCase):
         plan["refusal"] = plan["plan_report"]["verdict"]["text"] = PREFIXED_REFUSAL
         error = self.error(lambda: self.read(plan, returncode=1))
         self.assertIsInstance(error, EstimateRefused)
-        self.assertEqual(str(error), f"GPU memory estimate refused. {PREFIXED_REFUSAL}")
+        self.assertEqual(str(error), f"Memory estimate refused. {PREFIXED_REFUSAL}")
         self.assertEqual(str(error), str(self.error(lambda: self.legacy(plan, returncode=1))))
         self.assertEqual((error.plan["verdict"], error.plan["fit_notice"]),
                          ({"ok": False, "code": "host-floor", "stage": "before-the-pools"}, RAM_FALLBACK_NOTICE))
@@ -2234,7 +2342,7 @@ class PlanReportTests(unittest.TestCase):
         error = self.error(lambda: self.read(plan, returncode=1))
         self.assertIsInstance(error, EstimateRefused)
         self.assertEqual(str(error), str(legacy))
-        self.assertEqual(str(error), f"GPU memory estimate refused. {REFUSAL}")
+        self.assertEqual(str(error), f"Memory estimate refused. {REFUSAL}")
         self.assertEqual(error.plan, {
             "minor": 0, "snapshot_to": "2026-12-14T21:05:38.031Z", "cards": {"pci-bus:3": {"other_processes": 0}},
             "required_available": 24 * GIB, "available": 14 * GIB, "shortfall": 10 * GIB, "pins_lower_bound": False,
@@ -2252,7 +2360,16 @@ class PlanReportTests(unittest.TestCase):
         error = self.error(lambda: self.read(plan, returncode=3))
         self.assertIsInstance(error, EstimateRefused)
         self.assertEqual(str(error), str(legacy))
-        self.assertEqual(str(error), "GPU memory estimate refused. host memory check failed")
+        self.assertEqual(str(error), "Memory estimate refused. host memory check failed")
+
+    def test_host_floor_survives_generic_card_advice_when_only_plan_has_detail(self):
+        (self.run_dir / "plan.stderr.log").write_text(
+            "E out of VRAM with other processes holding some of it\n", encoding="utf-8")
+        plan = report_plan(admitted=False, others=0)
+        plan["refusal"] = "host memory check [host-floor]: room for pins: 5.95 GiB"
+        error = self.error(lambda: self.legacy(plan, returncode=1))
+        self.assertIn("5.95 GiB", str(error))
+        self.assertNotIn("VRAM", str(error))
 
     def test_pool_placement_detail_survives_generic_card_advice(self):
         row = "1304 x expert (4.86 GiB): the host pool is full and no --weights-disk-tier was given"
@@ -2287,7 +2404,7 @@ class PlanReportTests(unittest.TestCase):
                 error = self.error(lambda: self.read(plan, returncode=returncode))
                 self.assertIs(type(error), ValueError)
                 self.assertEqual(str(error), str(legacy))
-                self.assertTrue(str(error).startswith("GPU memory estimate refused. "))
+                self.assertTrue(str(error).startswith("Memory estimate refused. "))
         error = self.error(lambda: self.read(refused, returncode=124))
         self.assertIs(type(error), ValueError)
         self.assertEqual(str(error), "The GPU memory estimate timed out while planning.")
@@ -2339,7 +2456,7 @@ class PlanReportTests(unittest.TestCase):
         refused = edited(report_plan(admitted=False, others=0), *SEQS, "requested", value=8)
         error = self.error(lambda: self.read(refused, returncode=1, parallel=4))
         self.assertIs(type(error), ValueError)
-        self.assertEqual(str(error), f"GPU memory estimate refused. {REFUSAL}")
+        self.assertEqual(str(error), f"Memory estimate refused. {REFUSAL}")
         self.assertIsInstance(self.error(lambda: self.read(refused, returncode=1, parallel=None)), EstimateRefused)
         # A value the engine did not report is unknown, not a disagreement.
         for steps in (SEQS + ("effective",), SEQS + ("requested",)):
@@ -2435,7 +2552,7 @@ class PlanReportTests(unittest.TestCase):
         refused = uncaptured(report_plan(admitted=False, others=0))
         error = self.error(lambda: self.read(refused, returncode=1))
         self.assertIsInstance(error, EstimateRefused)
-        self.assertEqual(str(error), f"GPU memory estimate refused. {REFUSAL}")
+        self.assertEqual(str(error), f"Memory estimate refused. {REFUSAL}")
         self.assertEqual((error.plan["changed"], error.plan["shortfall"]), (None, 10 * GIB))
         # Anything short of the whole rule is malformed, as before.
         layout = REPORT + ("layout",)
@@ -2464,7 +2581,7 @@ class PlanReportTests(unittest.TestCase):
         def shown(plan):
             error = self.error(lambda: self.read(plan, returncode=1))
             self.assertIsInstance(error, EstimateRefused)
-            self.assertEqual(str(error), f"GPU memory estimate refused. {REFUSAL}")
+            self.assertEqual(str(error), f"Memory estimate refused. {REFUSAL}")
             return error.plan["required_available"], error.plan["available"], error.plan["shortfall"]
 
         self.assertEqual(shown(refused), (24 * GIB, 14 * GIB, 10 * GIB))
@@ -2675,7 +2792,7 @@ class CapturedPlanReportTests(unittest.TestCase):
         with self.assertRaises(EstimateRefused) as caught:
             self.read("routed", plan, returncode=1)
         self.assertEqual(str(caught.exception), str(legacy))
-        self.assertEqual(str(caught.exception), f"GPU memory estimate refused. {REFUSAL}")
+        self.assertEqual(str(caught.exception), f"Memory estimate refused. {REFUSAL}")
         facts = caught.exception.plan
         self.assertEqual(
             (facts["required_available"], facts["available"], facts["shortfall"], facts["pins_lower_bound"]),

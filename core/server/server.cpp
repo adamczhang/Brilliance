@@ -1315,6 +1315,12 @@ void Server::record(const OaiRequest& r, const std::vector<Generation>& gens, Fi
      * cached prompt, reasoning tokens when known, TTFT, decode rate, total time). */
     const TimingsOut t = timings_of(gens, r.t_received_ns);
     const UsageOut u = usage_of(r, gens);
+    // A failed step also closes unrelated waiting requests. Bind each failed
+    // response to its scheduler sequences without logging user text or keys.
+    if (overall == Finish::Error)
+        for (const auto& g : gens)
+            if (g.id) RAD_INFO("req %s choice %d sequence %llu", r.id.c_str(), g.index,
+                               (unsigned long long)g.id);
     const double rate = (decode > 0.0 && n_gen > 1) ? (double)(n_gen - 1) / decode : -1.0;
     char reason[32] = "";
     if (u.reasoning >= 0) std::snprintf(reason, sizeof reason, " reason=%lld", (long long)u.reasoning);

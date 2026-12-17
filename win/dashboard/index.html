@@ -157,6 +157,7 @@
           </div>
         </div>
         <div class="chat-dock">
+          <p id="chat-limits" class="hint" hidden></p>
           <p id="chat-engine-status" class="hint" role="status" hidden></p>
           <div data-sandbox-mount="tools" hidden></div>
           <div id="tool-permissions" aria-label="Pending tool requests"></div>
@@ -226,6 +227,7 @@
           <button class="secondary" type="button" id="open-monitor" title="Opens Fleet in your browser" hidden>Server dashboard ↗</button>
           <button class="secondary" type="button" id="stop" hidden>Stop</button>
         </div>
+        <p id="running-limits" class="hint" role="status" hidden></p>
         <details id="monitor-access" hidden>
           <summary>Key for the server dashboard</summary>
           <p class="hint"><code id="monitor-address"></code></p>

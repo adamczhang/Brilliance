@@ -1,0 +1,43 @@
+# Brilliance profile: DeepSeek-V4.1-Flash-1214, TP4 DSpark with expert heat
+# Recommended for four 32 GB cards. Allow 90 GiB of available host RAM.
+# Use the matching 1214 template. Earlier 1017 weights are incompatible with this profile.
+# DSpark adds routed experts. A 44 GiB pool kept them out of ordinary RAM on four R9700s.
+# The file tier serves experts that do not fit in the host pool. N-grams stay on disk.
+# brilliance-fetch: Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD cd73f9f5c06d1c2306aa2d1e39595fd897af76db
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,spechub,libref
+  process-per-card: true
+scheduler:
+  load-timeout: 1200s
+models:
+  deepseek-v4.1-flash:
+    model: D:/models/hf/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad
+    # brilliance-fetch-template: Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD cd73f9f5c06d1c2306aa2d1e39595fd897af76db deepseek41-1214-minja.jinja
+    override-chat-template: D:/models/hf/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/deepseek41-1214-minja.jinja
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 45056
+    weights-disk-tier: true
+    expert-ram-mib: 8192
+    expert-profile: ./ds41-1214-live-expert-profile-43l.json
+    expert-pin-top: 0.0245
+    max-model-len: 32768
+    max-num-seqs: 1
+    max-num-batched-tokens: 512
+    kv-cache-dtype: fp8
+    num-speculative-tokens: 5
+    draft-coupling: on
+    draft-depth: fixed
+    draft-verify: traversal
+    checkpoint-draft-window: true
+    ngram-placement: disk
+    deterministic: true
+    override-add-bos: true
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    weight-prefetch: off

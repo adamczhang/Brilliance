@@ -74,11 +74,15 @@
 #define R4D_AR_OP_W_GHC     21u   // ar_gather_hc_write_4rank
 #define R4D_AR_OP_W_GATHER  22u   // ar_gather_4rank
 #define R4D_AR_OP_W_NORM    23u
+// PCN identifies its own faults but uses the exact one-shot transport's counters.
+// Keep the existing section layout and the public counter vector unchanged.
+#define R4D_AR_OP_W_PCN     24u
 #define R4D_ARW_OPS 8u
 // The entries of r4d_ar_mailbox_counters (r4d_ar_entry.hip): the two-rank host twins' 31, then W1's
 // 22 (to 53), then the four-rank exchange's 28 (W2/W3, to 81), then the coded two-shot's 6 (W4, to 87).
 #define R4D_AR_MB_COUNTERS 87
 __host__ __device__ __forceinline__ unsigned int r4d_arw_op_index(unsigned int op) {
+  if (op == R4D_AR_OP_W_PCN) op = R4D_AR_OP_W_ONESHOT;
   return op >= R4D_AR_OP_W_ONESHOT && op < R4D_AR_OP_W_ONESHOT + R4D_ARW_OPS ? op - R4D_AR_OP_W_ONESHOT
                                                                              : 0u;
 }

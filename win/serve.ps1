@@ -179,8 +179,9 @@
   -Install, go into the service's environment beside the cards.
 
   AS A SERVICE (docs/SERVICE.md in the ZIP has the whole story and the qualification steps). -Install copies the
-  profile as it is to %ProgramData%\Brilliance\<Name>\<Name>.yaml (the file to edit before a
-  reload; the profile itself is not read again) and registers the service <Name>
+  profile to %ProgramData%\Brilliance\<Name>\<Name>.yaml (the experimental DeepSeek expert
+  profile path becomes absolute in this copy). Edit that YAML before a reload. The original is
+  not read again. -Install registers the service <Name>
   (default Brilliance-<profile>) to run, as LocalSystem,
       radiance.exe --service <Name> --config <that YAML> [--env-from-file VAR=<key file>]
   with a delayed automatic start (-Manual: on demand), and its log beside the YAML. -ApiKey env:NAME
@@ -684,7 +685,7 @@ $fnInstead = "StillDeadcode/qwen3.8-next-flash-iqr-v4 (qwen3.8-next-flash-iqr-v4
 $deprecatedModels = @(
   @{ Files = @('deepseek-v4.1-flash-1017-ud-iq1_s-dspark-q8_0.rad'); Repos = @('dad-vibes/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-rad'); Act = 'warn'
      What = 'the deprecated DeepSeek-V4.1-Flash-1017 UD-IQ1_S container'
-     Instead = 'Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD (deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad) and deepseek41-1214-minja.jinja with deepseek41-2card or deepseek41-4card' }
+     Instead = 'Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD (deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad) and deepseek41-1214-minja.jinja with deepseek41-2card or deepseek41-4card-wave4' }
   @{ Files = @('inkling-2-mini-iq8r.rad'); Repos = @('StillDeadcode/inkling-2-mini-iq8r'); Act = 'refuse'; Since = '0.3.2 (Radiance 2.3)'
      What = "Inkling 2 Mini IQ8R (StillDeadcode/inkling-2-mini-iq8r: int8 routed experts)"; Instead = $inklingInstead }
   @{ Files = @('inkling2-mini-i8-vl-dspark.rad'); Repos = @('gostar77/inkling2-mini-i8-dspark-radiance'); Act = 'refuse'; Since = '0.3.2 (Radiance 2.3)'
@@ -710,7 +711,7 @@ $deprecatedModels = @(
      What = 'a .rad container of an older format version (this build reads version 2 only)'; Instead = "the model's current container from its repository, or a fresh conversion with bin\rad-convert.exe" }
   @{ Files = @('deepseek-v4.1-flash-1017-exl3-2.25bpw.rad'); Repos = @('mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad'); Act = 'refuse'; Since = '0.3.3 (Radiance 2.4)'
      What = "mikoskinen's EXL3 DeepSeek-V4.1-Flash-1017 container (mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad: its routed experts use radiance-exl3's format-14 encoding, which Radiance 2.4 removed)"
-     Instead = 'Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD (deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad, 251.94 GiB) with deepseek41-2card or deepseek41-4card' }
+     Instead = 'Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD (deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad, 251.94 GiB) with deepseek41-2card or deepseek41-4card-wave4' }
 )
 # The profiles this release no longer ships, by name, and what replaces each.
 $removedProfiles = @{
@@ -722,7 +723,10 @@ foreach ($n in 'qwen3.8-27b-exl3', 'qwen3.8-27b-fp8', 'qwen3.8-27b-iq8r') { $rem
 foreach ($n in 'flashnext', 'flashnext-standard', 'flashnext-uncensored') { $removedProfiles[$n] = "it $old022 Use instead StillDeadcode/qwen3.8-next-flash-iqr-v4 (113.32 GiB) with the profile flashnext-2card (two cards)." }
 foreach ($n in 'flashnext-tp4', 'flashnext-tp2x2') { $removedProfiles[$n] = "it $old022 Use instead StillDeadcode/qwen3.8-next-flash-iqr-v4 (113.32 GiB) with the profile flashnext-4card (four cards)." }
 $removedProfiles['deepseek41'] = "it $old022 Use instead the profile deepseek41-2card, with Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD (deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad)."
-foreach ($n in 'deepseek41-tp4', 'deepseek41-tp2x2') { $removedProfiles[$n] = "it $old022 Use instead the profile deepseek41-4card, with Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD (deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad)." }
+foreach ($n in 'deepseek41-4card', 'deepseek41-4card-heat', 'deepseek41-4card-b32') {
+  $removedProfiles[$n] = 'The 16 GiB DeepSeek pool was retired. Choose deepseek41-4card-wave4 (44 GiB, DSpark) or deepseek41-4card-heat36 (36 GiB, BF16).'
+}
+foreach ($n in 'deepseek41-tp4', 'deepseek41-tp2x2') { $removedProfiles[$n] = "it $old022 Use instead the profile deepseek41-4card-wave4, with Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD (deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad)." }
 $removedProfiles['glm53-flash-tp4'] = "it $old022 GLM-5.3-Flash is served from glm53-flash-iqr-v4.rad (animusnull/glm-5.3-flash-iqr-v4) with the profile glm53-flash-4card."
 $removedProfiles['gemma4-26b-a4b-fp8'] = "it $old022 There is no Gemma 4 26B-A4B profile; the profiled Gemma 4 models are gemma4-31b-1card and gemma4-12b-1card."
 # The profiles removed in 0.4.1, measurement variants and duplicates whose models still load: name =
@@ -853,6 +857,11 @@ function Find-BrlProfile([string]$Name) {
   if (Test-Path -LiteralPath $packaged -PathType Leaf) { return $packaged }
   $red = Join-Path $PSScriptRoot "profiles\red\$Name.yaml"
   if (Test-Path -LiteralPath $red -PathType Leaf) { return $red }
+  # Only these opt-in names also work without the experimental\ prefix.
+  if ($Name -in 'deepseek41-2card-wave4', 'deepseek41-4card-pool36') {
+    $experiment = Join-Path $PSScriptRoot "profiles\experimental\$Name.yaml"
+    if (Test-Path -LiteralPath $experiment -PathType Leaf) { return $experiment }
+  }
 }
 
 $yaml = if (Test-Path -LiteralPath $Profile -PathType Leaf) { $Profile } else { Find-BrlProfile $Profile }
@@ -880,6 +889,38 @@ if (-not $yaml) {
 $yaml = (Resolve-Path $yaml).Path
 
 $lines = [IO.File]::ReadAllLines($yaml)
+
+# Match the settings, since Desktop can copy the profile under another name.
+if (($lines -match '^\s+deepseek-v4\.1-flash:\s*$') -and ($lines -match '^\s+tp:\s*4\s*$') -and
+    ($lines -match '^\s+host-pool-mib:\s*(36864|45056)\s*$')) {
+  if ($lines -match '^\s+host-pool-mib:\s*45056\s*$') {
+    Write-Host 'DeepSeek TP4 44 GiB host pool. Allow 90 GiB available RAM.'
+  } else {
+    Write-Host 'DeepSeek TP4 36 GiB host pool. Allow 98 GiB available RAM.'
+  }
+}
+
+# This routing profile ships with the YAML. Check it before any model transfer.
+# Desktop writes the absolute path in a tuned copy. Fleet resolves the original beside its YAML.
+$dsExpertLine = $null
+foreach ($line in $lines) {
+  if ($line -match '^\s+expert-profile:\s*"?((?:\.\.?/|[A-Za-z]:/.*/)ds41-1214-live-expert-profile-43l\.json)"?\s*$') {
+    $expertPath = $Matches[1]
+    if (-not [IO.Path]::IsPathRooted($expertPath)) {
+      $dsExpertLine = $line
+      $expertPath = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $yaml) $expertPath))
+    }
+    Write-Host "serve: using the DeepSeek 1214 expert recording"
+    if (-not (Test-Path -LiteralPath $expertPath -PathType Leaf)) {
+      throw "Missing expert-profile for $yaml at $expertPath. Restore the file from the matching package."
+    }
+    # A service starts bin/radiance.exe directly. Only the runtime supervisor
+    # can lock this recording for all ranks before they read the model.
+    if ($Install -and ($Ppc -or ($lines -match '^\s*process-per-card:\s*(true|on|1)\b'))) {
+      throw 'This DeepSeek profile needs the bound Brilliance Runtime supervisor. Use the packaged serve.ps1 without -Install.'
+    }
+  }
+}
 
 # ---- the listener and the key, as asked: for radiance's own YAML reader (core\fleet\config.cpp),
 # which applies them over the profile's server: block. The profile itself is what radiance reads,
@@ -2133,7 +2174,11 @@ if ($Install) {
     Add-ProtectDir $keyDir $false
   }
   $profileText = [IO.File]::ReadAllText($yaml, [Text.Encoding]::UTF8)
-  Add-Note "the YAML the service runs: a copy of the profile $yaml as it is. Edit this copy and reload (docs/SERVICE.md in the ZIP) to change a model"
+  if ($dsExpertLine) {
+    # The service YAML moves to ProgramData. Keep pointing at the packaged routing file.
+    $profileText = $profileText.Replace($dsExpertLine, ('    expert-profile: "' + $expertPath.Replace('\', '/') + '"'))
+  }
+  Add-Note "the YAML the service runs: a copy of the profile $yaml. Edit this copy and reload (docs/SERVICE.md in the ZIP) to change a model"
   Add-ReplaceFile $svcYaml $profileText '<the profile below>' $profileText
   if ($keyVar) {
     Add-Note "the key: this shell's `$env:$keyVar, never printed; the service sets $keyVar from this file"

@@ -361,7 +361,8 @@ try {
     let shown = await panel();
     assert.equal(shown.figures, true);
     assert.equal(shown.error, false);
-    assert.match(shown.status, /^PCI bus 3 · 32,768 context tokens · 2 parallel requests$/);
+    assert.equal(shown.status, "PCI bus 3 · Reduced plan · 32,768 context tokens per request · 2 concurrent slots (4 requested)");
+    assert(await evalPage($("#estimate-status") + ".classList.contains('reduced-limits')"));
     assert.deepEqual(shown.changes, [
       "Parallel requests: 4 requested, 2 planned (the engine lowered it because other programs use memory on this card).",
       "Engine: other programs hold 2.0 GiB on this card: serving 2 concurrent requests instead of 4"]);
@@ -509,6 +510,8 @@ try {
     assert.equal(await evalPage($("#estimate-refresh") + ".textContent"), "Checking memory…");
     await edit("#context", "16384");
     await wait(async () => (await panel()).state === null && !(await panel()).figures, "an input change clears the estimate");
+    assert(!await evalPage($("#estimate-status") + ".classList.contains('reduced-limits')"));
+    assert.doesNotMatch((await panel()).status, /requested/);
     await queue(`window.__plan.later(${sample({ growth: 0 })})`);
     await estimate(budget(`max_model_len: 16384, plan_state: "ok", plan: ${facts()}`), "second plan");
     await wait(async () => await evalPage("window.__plan.deferred.length") === 2, "second reading requested");
@@ -676,6 +679,18 @@ try {
     }
     await delay(300);
     assert.equal((await panel()).snapshots, readingsBefore, "a legacy or unsupported plan read the machine");
+
+    // An admitted budget can show a reduction against its own request without any notice or change list.
+    shown = await estimate(budget(`max_model_len: 89900, max_num_seqs: 1,
+      requested: { max_model_len: 156000, max_num_seqs: 2 }, plan_state: "legacy"`), "reduced budget");
+    assert.equal(shown.status, "PCI bus 3 · Reduced plan · 89,900 context tokens per request (156,000 requested) · " +
+      "1 concurrent slot (2 requested)");
+    assert.equal(shown.load, loadBefore);
+    shown = await estimate(budget(`requested: { max_model_len: 32768, max_num_seqs: 2 },
+      max_num_batched_tokens: 512, plan_state: "legacy"`), "matching budget");
+    assert.equal(shown.status, "PCI bus 3 · Planned · 32,768 context tokens per request · 2 concurrent slots · " +
+      "Batch budget of 512 tokens per step");
+    assert(!await evalPage($("#estimate-status") + ".classList.contains('reduced-limits')"));
 
     // Phone and narrow widths in the dark theme: everything readable, details open, nothing scrolls sideways.
     await setNow(700_000);
@@ -980,14 +995,33 @@ try {
     await go("#models", "models");
     await page.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 800, deviceScaleFactor: 1, mobile: false });
     await evalPage(`window.__engine = { stage: 'ready', ready: true, can_stop: true, can_start: false,
-      generation: 1, active: { title: 'Tiny', port: 8111, requested_buses: [] },
+      generation: 1, active: { title: 'Tiny', model: 'tiny', port: 8111, requested_buses: [], devices: [],
+        limits: { requested: { max_model_len: 156000, max_num_seqs: 2 },
+          max_model_len: 89900, max_num_seqs: 1, max_num_batched_tokens: 2048, prefill_staging_bytes: 0 } },
       client_api: { base_url: 'fixture', model: 'tiny' }, engine_version: 'test', log: 'fixture' }`);
     await wait(() => evalPage("!" + $("#client-api") + ".hidden"), "connected API");
+    const liveLimits = "Serving less than requested · 89,900 context tokens per request (156,000 requested) · " +
+      "1 concurrent slot (2 requested) · Batch budget of 2,048 tokens per step" + " \u00b7 No prefill staging ring";
+    assert.equal(await evalPage($("#running-limits") + ".textContent"), liveLimits);
+    assert.equal(await evalPage($("#chat-limits") + ".textContent"), "Tiny · " + liveLimits);
+    assert(await evalPage($("#running-limits") + ".classList.contains('reduced-limits')"));
+    await evalPage(`${$("#context")}.value = "230000"; ${$("#parallel")}.value = "8";
+      ${$("#context")}.dispatchEvent(new Event("input", { bubbles: true }))`);
     assert(await evalPage("document.documentElement.scrollWidth <= innerWidth"));
     await evalPage(`window.__changes = 0; new MutationObserver(() => window.__changes++)
       .observe(${$("#connection")}, { childList: true })`);
     await delay(2300);
     assert.equal(await evalPage("window.__changes"), 0);
+    assert.equal(await evalPage($("#running-limits") + ".textContent"), liveLimits, "next load edits changed this load");
+    await evalPage("window.__engine.stage = 'loading'; window.__engine.ready = false");
+    await wait(() => evalPage($("#running-limits") + ".hidden && " + $("#chat-limits") + ".hidden"), "stale limits cleared");
+    await evalPage(`Object.assign(window.__engine, { stage: "ready", ready: true });
+      window.__engine.active.limits = { max_model_len: 125000, max_num_seqs: 2, max_in_flight: 1,
+        max_num_batched_tokens: "2048" }`);
+    await wait(() => evalPage("!" + $("#running-limits") + ".hidden"), "new limits");
+    assert.equal(await evalPage($("#running-limits") + ".textContent"),
+      "Serving · 125,000 context tokens per request · 2 concurrent slots · Live cap of 1 request at a time");
+    assert(await evalPage($("#chat-limits") + ".hidden"));
     await hold("^/api/status$");
     await wait(() => held("^/api/status$"), "old poll");
     await evalPage($("#stop") + ".click()");
@@ -1001,7 +1035,7 @@ try {
     await wait(() => held("^/api/status$"), "next poll");
     await release("^/api/status$", true);
     await wait(() => evalPage($("#connection") + ".textContent === 'Desktop offline'"), "offline");
-    for (const selector of ["#client-api", "#connected-version", "#log-section", "#download-progress"]) {
+    for (const selector of ["#client-api", "#connected-version", "#log-section", "#download-progress", "#running-limits", "#chat-limits"]) {
       assert(await evalPage($(selector) + ".hidden"), selector);
     }
     await evalPage("window.__engine = { stage: 'failed', message: 'The server exited. See the server log.' }");

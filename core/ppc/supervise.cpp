@@ -18,6 +18,7 @@
 #include "rad_internal.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <climits>
 #include <cstdio>
@@ -41,6 +42,7 @@
 #include "os/host_probe.h"
 #include "device/pin_cap.h"
 #include "brt/ppc_launch.h"
+#include "brt/ppc_identity_win32.h"
 #include "brt/ppc_release.h"
 #include <windows.h>
 #include "os/os.h"
@@ -517,7 +519,14 @@ std::vector<std::string> config_refusals(const Config& c) {
     if (c.spec_ngram > 0)
         no.push_back("prompt lookup alone (--spec-ngram) is not carried; serve the model's own "
                      "drafter (num-speculative-tokens) or set spec-ngram: 0");
-    if (c.draft_coupling || c.draft_verify_traversal)
+    bool coupled = false;
+#if defined(_WIN32)
+    // Config-only preflight. The bound launcher checks the model and
+    // hierarchy, and the engine must check the declared DSpark planes.
+    coupled = c.n_spec == 5 && c.draft_coupling && c.draft_verify_traversal &&
+              c.tp_wire_exact && (c.tp == 2 || c.tp == 4);
+#endif
+    if ((c.draft_coupling || c.draft_verify_traversal) && !coupled)
         no.push_back("--draft-coupling (and --draft-verify traversal) is not carried; set "
                      "draft-coupling: off");
     if (c.prefix_cache_mib > 0)
@@ -648,6 +657,23 @@ struct ChildEnvironment {
     }
 };
 
+// Each GPU process loads its own OpenMP runtime. A short host Engram gather
+// otherwise wakes a whole-machine team per rank, which can spin between layers.
+// Respect the caller's team and wait controls independently, including libomp's.
+static void ds_rank_workers(ChildEnvironment& child, int world) {
+    auto& vars = child.vars;
+    const bool passive = !vars.count(L"KMP_BLOCKTIME") && !vars.count(L"KMP_LIBRARY") &&
+        vars.try_emplace(L"OMP_WAIT_POLICY", L"PASSIVE").second;
+    DWORD_PTR allowed = 0, system = 0;
+    const int cpus = GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system) && allowed
+        ? std::popcount(allowed) : 1;
+    const int team = std::max(1, cpus / world);
+    const bool sized = vars.try_emplace(L"OMP_NUM_THREADS", std::to_wstring(team)).second;
+    RAD_INFO("process-per-card: DS1214 OpenMP per rank: team %s, wait %s",
+             sized ? std::to_string(team).c_str() : "inherited",
+             passive ? "PASSIVE" : "inherited");
+}
+
 namespace launch = brl::brt::ppc_launch;
 
 static bool process_identity(HANDLE process, DWORD pid, launch::Process& out) {
@@ -733,7 +759,9 @@ static bool bind_devices(launch::Descriptor& d, const MachineInfo& machine,
 static BOOL launch_child(const std::string& exe, bool staged, std::string& cmd, DWORD flags,
                          STARTUPINFOA& si, PROCESS_INFORMATION& pi, const wchar_t* env) {
     if (!staged)
-        return CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, flags, nullptr, nullptr, &si, &pi);
+        return CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+                              flags | (env ? CREATE_UNICODE_ENVIRONMENT : 0),
+                              const_cast<wchar_t*>(env), nullptr, &si, &pi);
     STARTUPINFOW wide{};
     wide.cb = sizeof wide;
     wide.dwFlags = si.dwFlags;
@@ -938,6 +966,11 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
                 "false (or BRILLIANCE_PPC=0)", no.size(), config_path.c_str());
         return 2;
     }
+    if (!binding && (cfg.draft_coupling || cfg.draft_verify_traversal ||
+                     brl::brt::ppc_identity::detail::requires_binding(cfg))) {
+        RAD_ERR("process-per-card: DS1214 expert profile, drafting or FP8 requires the bound supervisor");
+        return 2;
+    }
     const char* dev = std::getenv("BRILLIANCE_DEVICE");
     const bool host = dev && !std::strcmp(dev, "host");
 
@@ -975,7 +1008,11 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
     Probe pr;
     const auto& buses = pr.buses;
     ChildEnvironment inherited;
-    if (staged && !inherited.capture()) {
+    namespace id = brl::brt::ppc_identity::detail;
+    const bool ds_workers = !host && (world == 2 || world == 4) &&
+        id::equal(id::leaf(id::path(cfg.model, true)), id::kModel);
+    const bool private_env = staged || ds_workers;
+    if (private_env && !inherited.capture()) {
         RAD_ERR("process-per-card: could not freeze the launch environment");
         return 1;
     }
@@ -1174,7 +1211,8 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
     std::vector<HANDLE> threads, logs;
     std::string said;
     std::vector<std::wstring> prepared;
-    if (staged) {
+    if (private_env) {
+        if (ds_workers) ds_rank_workers(inherited, world);
         for (int r = 0; r < world; ++r) {
             auto child = inherited;
             child.vars[L"HIP_VISIBLE_DEVICES"] = std::to_wstring(phys[r]);
@@ -1219,7 +1257,7 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
     }
     int failed_at = -1;
     for (int r = 0; r < world; ++r) try {
-        if (!staged) {
+        if (!private_env) {
             if (!host) SetEnvironmentVariableA("HIP_VISIBLE_DEVICES", std::to_string(phys[(size_t)r]).c_str());
             if (!vmm_set && !host) SetEnvironmentVariableA("BRILLIANCE_VMM", "0");
             SetEnvironmentVariableA(kEnvJob, job.c_str());
@@ -1251,7 +1289,7 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
         const char* fail = std::getenv("BRILLIANCE_TEST_PPC_FAIL_LAUNCH");
         const bool test_fail = fail && *fail && std::atoi(fail) == r;
         if (test_fail || !launch_child(exe, staged, cmd, CREATE_SUSPENDED, si, pi,
-                                       staged ? blocks[r].data() : nullptr)) {
+                                       private_env ? blocks[r].data() : nullptr)) {
             RAD_ERR("process-per-card: could not start rank %d (%s)", r,
                     test_fail ? "BRILLIANCE_TEST_PPC_FAIL_LAUNCH" : ("error " + std::to_string(GetLastError())).c_str());
             failed_at = r;
@@ -1311,7 +1349,7 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
             if (failed_at < 0) failed_at = world;
         }
     }
-    if (!staged) {
+    if (!private_env) {
         for (const char* v : { kEnvJob, kEnvRank, kEnvWorld, kEnvSupervisor }) SetEnvironmentVariableA(v, nullptr);
         if (!vmm_set && !host) SetEnvironmentVariableA("BRILLIANCE_VMM", nullptr);
         if (!host) SetEnvironmentVariableA("HIP_VISIBLE_DEVICES", nullptr);

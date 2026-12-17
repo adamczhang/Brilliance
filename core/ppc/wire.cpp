@@ -2,6 +2,7 @@
 #include "wire.h"
 
 #include "rad_types.h"
+#include "rad_spechub.h"
 
 namespace rad {
 namespace ppc {
@@ -118,6 +119,13 @@ int64_t CmdWriter::encode(uint8_t* dst, int64_t cap, uint16_t kind, uint64_t seq
     return need;
 }
 
+bool CmdWriter::coupled_advance(const SecAdvance& a, const RadMtpCoupleDraw* draws) {
+    if (!draws || a.rows <= 0 || (size_t)a.rows > (UINT32_MAX - sizeof a) / sizeof(*draws))
+        return false;
+    section(kSecAdvance, &a, sizeof a, draws, (size_t)a.rows * sizeof(*draws));
+    return true;
+}
+
 /* ------------------------------------------------------------------ decoding */
 
 int decode_cmd(const uint8_t* src, int64_t cap, uint64_t want_seq, CmdView* out,
@@ -129,7 +137,7 @@ int decode_cmd(const uint8_t* src, int64_t cap, uint64_t want_seq, CmdView* out,
     if (h.version != kWireVersion)  { set_why(why, "wrong version");  return RAD_E_STATE; }
     if (want_seq && h.seq != want_seq) { set_why(why, "out of sequence"); return RAD_E_STATE; }
     if (h.kind > kCmdPost)          { set_why(why, "unknown kind");   return RAD_E_STATE; }
-    if ((int64_t)h.payload_bytes > cap - (int64_t)sizeof h) {
+    if (h.payload_bytes > (uint64_t)(cap - (int64_t)sizeof h)) {
         set_why(why, "payload past the section");
         return RAD_E_STATE;
     }
@@ -153,6 +161,15 @@ int decode_cmd(const uint8_t* src, int64_t cap, uint64_t want_seq, CmdView* out,
     }
     if (at != h.payload_bytes) { set_why(why, "bytes after the last section"); return RAD_E_STATE; }
     return RAD_OK;
+}
+
+bool read_advance(const CmdSection& s, int64_t draws, SecAdvance* out, const uint8_t** data) {
+    if (s.tag != kSecAdvance || !s.data || !out || !data || draws < 0 || draws > INT32_MAX ||
+        s.bytes != sizeof(*out) + (uint64_t)draws * sizeof(RadMtpCoupleDraw)) return false;
+    std::memcpy(out, s.data, sizeof(*out));
+    if (draws && out->rows != draws) return false;
+    *data = draws ? s.data + sizeof(*out) : nullptr;
+    return true;
 }
 
 bool read_clears(const CmdSection& s, std::vector<SecClear>* out) {
@@ -199,6 +216,9 @@ int check_samp(const uint8_t* src, int64_t cap, uint64_t want_seq, SampHdr* out,
     if (h.magic != kSampMagic)      { set_why(why, "bad magic");      return RAD_E_STATE; }
     if (h.version != kWireVersion)  { set_why(why, "wrong version");  return RAD_E_STATE; }
     if (want_seq && h.seq != want_seq) { set_why(why, "out of sequence"); return RAD_E_STATE; }
+    if (h.traversal > 1 || (h.traversal && (h.greedy || h.status || h.n_seq <= 0))) {
+        set_why(why, "invalid traversal packet"); return RAD_E_STATE;
+    }
     if ((int64_t)h.payload_bytes > cap - (int64_t)sizeof h) { set_why(why, "payload past the section"); return RAD_E_STATE; }
     if (fnv1a(src + sizeof h, h.payload_bytes) != h.checksum) { set_why(why, "checksum mismatch"); return RAD_E_STATE; }
     *out = h;

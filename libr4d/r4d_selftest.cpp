@@ -35184,7 +35184,8 @@ static void ar_mhc_post_case(const Plugin& pl, const std::vector<int>& devs, con
  * rank (x, out, xc, y) must match that pair bit for bit, at DeepSeek-V4.1-Flash's shape (n 5120, four
  * streams, f32 gain) and every height the forms split at: the one-shot at 1..4 rows, the two-shot
  * with the junction as its tail at 5..32 (`tail` 1, the default), and the one-shot again at 5..32
- * with `tail` 0. Steps alternate `chain` as ar_mhc_post_case does. No guard is raised. */
+ * with `tail` 0. Steps alternate `chain` as ar_mhc_post_case does. Windows TP4 host
+ * stays plain and one-shot through 96. Only the named injection cases request a lost push. */
 struct ArPcn {
     const RadKernelInfo* row = nullptr;
     int rank = 0, dev = 0, world = 4;
@@ -35278,7 +35279,9 @@ static void ar_pcn_worker(ArPcn* t) {
     for (void* p : { dx, dh, dpost, dcomb, dout, dpre, dxc, dw, dy }) if (p) st_free(p);
 }
 
-static void ar_pcn_case(const Plugin& pl, const std::vector<int>& devs, const char* name, int world) {
+enum class PcnProbe { Normal, Recover, Stuck, StopOnly };
+static void ar_pcn_case(const Plugin& pl, const std::vector<int>& devs, const char* name, int world,
+                        PcnProbe probe = PcnProbe::Normal) {
     const RadKernelInfo* row = find(pl, name);
     const RadKernelInfo* ref = find(pl, "mhc_post_collapse_rmsnorm_bf16");
     if (!row) { ok(name, false, "row absent"); return; }
@@ -35291,11 +35294,24 @@ static void ar_pcn_case(const Plugin& pl, const std::vector<int>& devs, const ch
         skip(name, "no peer path between the cards (device.p2p)");
         return;
     }
-    const int64_t n = 5120, hc = 4, M_max = 32;
+#if defined(_WIN32)
+    const bool checked = !g_halo && std::strstr(name, "_host") != nullptr;
+#else
+    const bool checked = false;
+#endif
+    const int64_t n = 5120, hc = 4, M_max = checked ? 96 : 32;
     std::vector<int64_t> ms;
     std::vector<int> tails;
     for (int64_t M : { 1, 2, 3, 4, 5, 8, 18, 26, 32 }) { ms.push_back(M); tails.push_back(1); }
     for (int64_t M : { 5, 8, 18, 32 }) { ms.push_back(M); tails.push_back(0); }
+    // Cross the thread-width and sequence-capacity boundaries, then alternate
+    // a narrow grid and a full message on the same instance.
+    if (checked) {
+        for (int64_t M : { 33, 64, 65, 1, 96 }) { ms.push_back(M); tails.push_back(1); }
+    }
+    const bool inject = probe != PcnProbe::Normal;
+    const bool expect_fault = probe == PcnProbe::Stuck || probe == PcnProbe::StopOnly;
+    if (inject) { ms = { 96 }; tails = { 1 }; }  // never reuse an instance after a fault
     const size_t ns = ms.size();
     std::vector<std::vector<uint16_t>> h_in(ns);
     std::vector<std::vector<float>> post_in(ns), comb_in(ns), pre_in(ns);
@@ -35327,6 +35343,23 @@ static void ar_pcn_case(const Plugin& pl, const std::vector<int>& devs, const ch
             for (auto& v : x.x_in[s]) v = h_to_bf16(((int64_t)(rnd() % 2001) - 1000) / 512.0f);
         }
     }
+    int (*poll)(char*, int) = nullptr;
+    int (*pin)(const char*) = nullptr;
+    void (*resend)(int) = nullptr;
+    int (*counters)(long long*, int) = nullptr;
+    if (checked && !sym(pl.h, "r4d_ar_fault_poll", &poll)) {
+        ok(name, false, "missing W1 fault poll"); return;
+    }
+    if (inject) {
+        if (!checked || !sym(pl.h, "r4d_ar_inject_pin", &pin) ||
+            !sym(pl.h, "r4d_ar_resend_pin", &resend) ||
+            !sym(pl.h, "r4d_ar_mailbox_counters", &counters)) {
+            ok(name, false, "missing W1 injection hooks"); return;
+        }
+        const char* spec = probe == PcnProbe::Stuck ? "pcn4:stuck:1:1:2" : "pcn4:lose:1:1:2";
+        if (pin(spec) != 1) { pin(nullptr); ok(name, false, spec); return; }
+        resend(probe == PcnProbe::StopOnly ? 0 : 1);
+    }
     std::vector<std::thread> th;
     for (int r = 0; r < world; ++r) th.emplace_back(ar_pcn_worker, &t[(size_t)r]);
     for (std::thread& x : th) x.join();
@@ -35340,8 +35373,32 @@ static void ar_pcn_case(const Plugin& pl, const std::vector<int>& devs, const ch
                    std::to_string(tails[(size_t)a.failed_at]);
         rcs += " ";
     }
-    ok((std::string(name) + " init and launch, M 1..32, tail 1 and 0").c_str(), up, rcs);
-    if (up) {
+    ok((std::string(name) + " init and launch through M=" + std::to_string(M_max)).c_str(), up, rcs);
+    if (checked) {
+        // Poll before fini drops the instance from the collective cache. A clean
+        // output alone cannot prove that a flag or hash deadline did not expire.
+        char fault[4096] = {};
+        const int nf = poll(fault, (int)sizeof fault);
+        if (inject) {
+            long long cv[81] = {};
+            const int nc = counters(cv, 81);
+            pin(nullptr);
+            resend(-1);
+            ok("PCN damaged one push", nc == 81 && cv[34] == 1);
+            if (probe == PcnProbe::StopOnly)
+                ok("PCN W1 without resend", cv[53] == 0 && cv[54] == 0);
+            else
+                ok("PCN requested and served a resend", cv[53] > 0 && cv[54] > 0);
+        }
+        if (expect_fault) {
+            ok("PCN recorded the damaged push on rank 2",
+               nf == 1 && std::strstr(fault, "rank 2, instance") && std::strstr(fault, name) &&
+               std::strstr(fault, "from rank 1") && std::strstr(fault, "push check failed"), fault);
+        } else {
+            ok("PCN clean W1 fault poll", nf == 0, fault);
+        }
+    }
+    if (up && !expect_fault) {
         /* the unfused pair: the exact sum on the host, the single-card row on the first card */
         if (st_set_device(devs[0]) != hipSuccess) { ok(name, false, "hipSetDevice"); return; }
         void *dx = nullptr, *dh = nullptr, *dpost = nullptr, *dcomb = nullptr, *dout = nullptr,
@@ -35389,7 +35446,7 @@ static void ar_pcn_case(const Plugin& pl, const std::vector<int>& devs, const ch
                 const int rc = ref->launch(&a, nullptr);
                 st_stream_sync(nullptr);
                 const std::string what = std::string(name) + " M=" + std::to_string(M) + " " +
-                                         (M <= 4 || tails[s] == 0 ? "one-shot" : "two-shot tail") +
+                                         (checked || M <= 4 || tails[s] == 0 ? "one-shot" : "two-shot tail") +
                                          ": x, out, xc, y bit for bit against all_reduce + "
                                          "mhc_post_collapse_rmsnorm_bf16 on every rank";
                 if (rc != RAD_OK) { ok(what.c_str(), false, "reference rc " + std::to_string(rc)); continue; }
@@ -47709,6 +47766,15 @@ static void device_phase(const Plugin& pl) {
         if (!g_case) std::printf("\ncross-rank mhc_post_collapse_rmsnorm, 4\n");
         ar_pcn_case(pl, devs, n, 4);
     }
+#if defined(_WIN32)
+    // Fault injection only by explicit case name, never in a normal sweep.
+    if (g_case) {
+        const char* host = "ar_mhc_post_collapse_rmsnorm_4rank_host";
+        if (sel("ar_wresend_lose_pcn4")) ar_pcn_case(pl, devs, host, 4, PcnProbe::Recover);
+        if (sel("ar_wresend_stuck_pcn4")) ar_pcn_case(pl, devs, host, 4, PcnProbe::Stuck);
+        if (sel("ar_wfault_lose_pcn4")) ar_pcn_case(pl, devs, host, 4, PcnProbe::StopOnly);
+    }
+#endif
     for (const char* base : { "ar_mhc_post_3rank", "ar_mhc_post_4rank" }) {
         for (const std::string& n : { std::string(base), std::string(base) + "_host" }) {
             if (!sel(n.c_str())) continue;

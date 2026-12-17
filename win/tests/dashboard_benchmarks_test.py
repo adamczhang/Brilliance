@@ -354,6 +354,17 @@ class BenchmarksTests(unittest.TestCase):
         self.assertNotIn(self.app.key, message)
         self.assertNotIn("private", message)
 
+    def test_host_refusal_keeps_the_correct_remedy_without_raw_logs(self):
+        folder = self.direct_worker()
+        self.app.status.return_value = {"stage": "failed", "ready": False, "message": "Server exited.",
+            "cause": {"cause": "host-ram", "summary": "Insufficient system RAM.",
+                      "next": "Close memory-heavy programs.", "line": "private log"}}
+        with patch("benchmark_runner.subprocess.run", return_value=SimpleNamespace(returncode=0)):
+            self.assertEqual(run(folder), 1)
+        message = self.app.benchmarks.snapshot(folder)["message"]
+        self.assertIn("Insufficient system RAM. Close memory-heavy programs.", message)
+        self.assertNotIn("private log", message)
+
     def test_measurement_needs_summary_even_with_zero_exit(self):
         folder = self.direct_worker()
         with patch("benchmark_runner.subprocess.run", return_value=SimpleNamespace(returncode=0)) as cli:

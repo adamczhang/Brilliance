@@ -1284,7 +1284,7 @@ win/os/service_win32.cpp	A	native	brilliance
 win/package.ps1	A	package	brilliance
 win/profiles/deepseek41-2card-oneproc.yaml	A	launch	brilliance
 win/profiles/deepseek41-2card.yaml	A	launch	brilliance
-win/profiles/deepseek41-4card.yaml	A	launch	brilliance
+win/profiles/deepseek41-4card-wave4.yaml	A	launch	brilliance
 win/profiles/embeddinggemma2-1card.yaml	A	launch	brilliance
 win/profiles/ernie55-2card-iqr.yaml	A	launch	brilliance
 win/profiles/ernie55-4card-iq3rs-dspark.yaml	A	launch	brilliance

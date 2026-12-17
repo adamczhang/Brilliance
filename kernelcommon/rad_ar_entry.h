@@ -2594,12 +2594,13 @@ static int mhc_ti8_nbt(const RAD_AR_CFG_T& cfgv, const ArInst* in, long long num
 
 static int mhc_tail_nbt(const RadArgs* a, const RAD_AR_CFG_T& cfgv, const ArInst* in, long long rows,
                         long long n) {
-    if (!RAD_AR_FN(cfg_ar_tail)(a) || rows < 5 || rows > 32 || in->host) return 0;
+    if (!RAD_AR_FN(cfg_ar_tail)(a) || rows < 5 || rows > 96 || in->host) return 0;
     const long long words16 = rows * n / 8;
     int nbt = cfgv.nblocks > 0 ? cfgv.nblocks
                                : nb_for_shard(words16 / in->world,
                                               in->nb_cap > 24 ? 24 : in->nb_cap);
-    const int max_nbt = in->max_blocks - (int)rows;
+    const int ep = rows < in->max_blocks / 2 ? (int)rows : in->max_blocks / 2;
+    const int max_nbt = in->max_blocks - (ep > 0 ? ep : 1);
     if (nbt > max_nbt) nbt = max_nbt;
     return nbt < 1 ? 0 : nbt;
 }
@@ -2630,7 +2631,8 @@ extern "C" int RAD_AR_FN(rad_ar_mhc_post_collapse_rmsnorm)(const RadArgs* a, Rad
     if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 || cb.dtype != RAD_F32 ||
         o.dtype != RAD_BF16 || pre.dtype != RAD_F32 || xc.dtype != RAD_BF16 || y.dtype != RAD_BF16)
         return RAD_E_DTYPE;
-    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 32) return RAD_E_SHAPE;
+    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > (wire == 0 && in->world == 4 ? 96 : 32))
+        return RAD_E_SHAPE;
     const long long rows = xi.shape[0];
     if (rows * n > in->max_numel) return RAD_E_SHAPE;
 

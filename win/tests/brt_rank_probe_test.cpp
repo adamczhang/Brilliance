@@ -379,6 +379,27 @@ void margins() {
     auto live = shared.open();
     VERIFY_PROBE(live.live.admission.ok && live.live.capacity.cards[1].vram_free == Bytes::known(room));
     shared.finish(live);
+    // #30: raw process charges can exceed the whole card. Subtract self from the
+    // adapter reading once. Keep the launch margin and any tighter DXGI limit.
+    const rad::VramHolders capture{true, {{42, "sunshine.exe", 21 * GiB}, {43, "dwm.exe", 7 * GiB}},
+                                   183 * MiB, 183 * MiB + 5 * GiB};
+    for (bool tighter_dxgi : {false, true}) {
+        Fixture f;
+        f.rig.other = capture;
+        if (tighter_dxgi) f.rig.after_budget = 9 * GiB;
+        const auto expected =
+            (tighter_dxgi ? 9 * GiB - 2 * MiB : 10 * GiB - rad::kVramHiddenSlack) - 32 * MiB;
+        f.request.ranks[0].vram_committed = expected;
+        auto r = f.open();
+        VERIFY_PROBE(r.live.admission.ok && r.live.capacity.cards[1].vram_free == Bytes::known(expected));
+        f.finish(r);
+    }
+    for (auto bad : {std::int64_t(-1), capture.self, 16 * GiB + 1}) {
+        Fixture invalid;
+        invalid.rig.other = capture;
+        invalid.rig.other.adapter = bad;
+        invalid.refuse("vram");
+    }
     Fixture short_by_one;
     short_by_one.request.ranks[0].vram_committed = 15 * GiB - 32 * MiB + 1;
     short_by_one.refuse("vram");

@@ -386,7 +386,12 @@ int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
         sa.rows = rows;
         sa.from_proposal = from_proposal ? 1u : 0u;
         sa.build = sched_.builds();
-        for (size_t g = 1; g < seam_links_.size(); ++g) seam_links_[g]->pending.advance(sa);
+        for (size_t g = 1; g < seam_links_.size(); ++g) {
+            auto& cmd = seam_links_[g]->pending;
+            if (mtp_couple_ && mode == ADV_BLOCK) {
+                if (!cmd.coupled_advance(sa, couple_draw_stage_)) return RAD_E_STATE;
+            } else cmd.advance(sa);
+        }
     }
     return RAD_OK;
 }
@@ -1122,6 +1127,9 @@ int Engine::bind_couple(uint64_t seq, int i, int done, bool drafted, int32_t car
                  (unsigned long long)seq, n_malformed);
     }
     for (auto& rk : ranks_) {
+        /* Only the leader owns requests under PPC. Its next sampler packet carries
+         * the states that actually bind, in verify order. */
+        if (seam_follower(rk->index)) continue;
         const int st = rk->sampler.set_mtp_couple(seq, couple_bound_, drafted ? n_bound : 0);
         if (st < 0 && st != RAD_E_NOTFOUND) return st;
     }
@@ -1180,18 +1188,41 @@ int Engine::stage_couple_draws(const Row* rows, int n) {
         RAD_ERR("MTP coupled: %s", why.c_str());
         return stg;
     }
-    for (auto& rk : ranks_) {
-        const size_t ri = (size_t)rk->index;
-        void* dst = rk->ctx.buf_ptr(couple_draws_rank_[ri]);
-        if (!dst) return RAD_E_STATE;
-        RAD_TRY(rad_memcpy_async(dst, couple_draw_stage_,
-                                 n * (int64_t)sizeof(RadMtpCoupleDraw), rk->ctx.stream()));
-        if (ri < couple_copy_ev_.size() && couple_copy_ev_[ri]) {
-            RAD_TRY(rad_event_record(couple_copy_ev_[ri], rk->ctx.stream()));
-            couple_copy_armed_[ri] = 1;
-        }
-    }
+    for (size_t i = 0; i < ranks_.size(); ++i)
+        if (!seam_follower(ranks_[i]->index)) RAD_TRY(upload_couple_draws(i, n));
     return RAD_OK;
+}
+
+/* Handles and copy events are indexed by local slot. In a process per card the
+ * only slot is zero, including on ranks whose global index is nonzero. */
+int Engine::upload_couple_draws(size_t local, int n) {
+    Rank& rk = *ranks_[local];
+    void* dst = rk.ctx.buf_ptr(couple_draws_rank_[local]);
+    if (!dst || !couple_copy_ev_[local]) return RAD_E_STATE;
+    RAD_TRY(rad_memcpy_async(dst, couple_draw_stage_, n * (int64_t)sizeof(RadMtpCoupleDraw),
+                             rk.ctx.stream()));
+    RAD_TRY(rad_event_record(couple_copy_ev_[local], rk.ctx.stream()));
+    couple_copy_armed_[local] = 1;
+    return RAD_OK;
+}
+
+int Engine::follow_couple_draws(size_t local, const uint8_t* data, int n) {
+    if (!data || !couple_draw_stage_ || n <= 0 || n > cfg_.max_seqs) return RAD_E_STATE;
+    const size_t bytes = (size_t)n * sizeof(RadMtpCoupleDraw);
+    if (ppc_) {
+        /* The ring can be reused as soon as seam_sections returns. Keep the
+         * upload source pinned and wait before reusing it for another query. */
+        if (couple_copy_armed_[local]) RAD_TRY(rad_event_sync(couple_copy_ev_[local]));
+        std::memcpy(couple_draw_stage_, data, bytes);
+    } else if (std::memcmp(couple_draw_stage_, data, bytes)) {
+        /* In-process followers share the leader's pinned source, read-only. */
+        return RAD_E_STATE;
+    }
+    for (int i = 0; i < n; ++i) {
+        const auto& d = couple_draw_stage_[i];
+        if (d.card < 0 || d.card >= cfg_.max_seqs || (d.mode & 0xffu) > 1) return RAD_E_STATE;
+    }
+    return upload_couple_draws(local, n);
 }
 
 /* ------------------------------------------------------------------ the block driver
@@ -1344,7 +1375,9 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     /* --draft-coupling: stage draws only once a query batch will actually run. */
     if (mtp_couple_) RAD_TRY(stage_couple_draws(block_row_.data(), n));
     if (seam_) RAD_TRY(seam_upload());
-    RAD_TRY(advance_all(ADV_BLOCK, 0, false));
+    /* Attach the draws to the advance of this exact query build. */
+    if (mtp_couple_ && seam_ && qb->n_seq != n) return RAD_E_STATE;
+    RAD_TRY(advance_all(ADV_BLOCK, 0, false, mtp_couple_ && seam_ ? n : -1));
     RAD_TRY(block_pass(qb, "query", step));
     RAD_TRY(advance_all(ADV_BTAKE, steps, true, n));
     Rank& r0 = *ranks_[0];

@@ -4,10 +4,10 @@ Brilliance is a fork of Radiance (https://codeberg.org/StillDeadcode/radiance), 
 Apache License 2.0 (LICENSE; NOTICE credits Radiance's authors). This tree is upstream's
 commit fb0b4a3cfdf4f810592f1bdb3d02dd1f10fa8949 plus the Windows port.
 As section 4(b) of the licence asks, this file states which of upstream's files Brilliance
-has changed: the 674 listed under "Modified" carry changes made for Brilliance. Files under
+has changed: the 678 listed under "Modified" carry changes made for Brilliance. Files under
 "Added" are Brilliance's own. Every other file is upstream's, unchanged.
 
-Modified (674)
+Modified (678)
 
   .gitignore
   CMakeLists.txt
@@ -180,6 +180,8 @@ Modified (674)
   core/sched/draft.cpp
   core/sched/draft.h
   core/sched/draft_depth.h
+  core/sched/geometry.cpp
+  core/sched/geometry.h
   core/sched/mem_iface.h
   core/sched/metrics.h
   core/sched/metrics_common.h
@@ -245,6 +247,7 @@ Modified (674)
   kernelcommon/rad_gpu_ar_twoshot_Nrank_ti8.h
   kernelcommon/rad_gpu_ar_wide.h
   kernelcommon/rad_gpu_fp8_layout.h
+  kernelcommon/rad_gpu_fuse.h
   kernelcommon/rad_gpu_shapes.h
   libavx/CMakeLists.txt
   libavx/README.md
@@ -478,6 +481,7 @@ Modified (674)
   libr4d/r4d_chain.h
   libr4d/r4d_dflash_conv_body.h
   libr4d/r4d_ds41_elem.hip
+  libr4d/r4d_ds41_elem_shapes.inc
   libr4d/r4d_ds41_gg_mr_forms.h
   libr4d/r4d_ds41_ggml.hip
   libr4d/r4d_ds41_ggml.inc
@@ -684,7 +688,7 @@ Modified (674)
   vendor/UPSTREAM
   vendor/llama/src/unicode.cpp
 
-Added (1132)
+Added (1141)
 
   .gitattributes
   .github/ISSUE_TEMPLATE/bug_report.yml
@@ -778,6 +782,7 @@ Added (1132)
   docs/TP4.md
   docs/WINDOWS-CORE.md
   docs/img/banner.png
+  docs/img/contributors.svg
   libavx/avx_ngram_pf.h
   libr4d/r4d_ar4_weights.h
   libr4d/r4d_ar_arc2.h
@@ -1192,6 +1197,7 @@ Added (1132)
   win/brt/card_store.h
   win/brt/card_tables.h
   win/brt/card_worker_backing.h
+  win/brt/copy_list.h
   win/brt/device_binding.cpp
   win/brt/device_binding.h
   win/brt/device_snapshot.h
@@ -1268,6 +1274,7 @@ Added (1132)
   win/compat/include/arpa/inet.h
   win/compat/include/brl_compat.h
   win/compat/include/brl_path.h
+  win/compat/include/brl_plane_prefetch.h
   win/compat/include/brl_prelude.h
   win/compat/include/dirent.h
   win/compat/include/dlfcn.h
@@ -1489,9 +1496,12 @@ Added (1132)
   win/os/service.h
   win/os/service_win32.cpp
   win/package.ps1
+  win/profiles/DeepSeek-1214-NOTICE.txt
   win/profiles/deepseek41-2card-oneproc.yaml
   win/profiles/deepseek41-2card.yaml
-  win/profiles/deepseek41-4card.yaml
+  win/profiles/deepseek41-4card-heat36.yaml
+  win/profiles/deepseek41-4card-wave4.yaml
+  win/profiles/ds41-1214-live-expert-profile-43l.json
   win/profiles/embeddinggemma2-1card.yaml
   win/profiles/ernie55-2card-iqr.yaml
   win/profiles/ernie55-4card-iq3rs-dspark.yaml
@@ -1501,6 +1511,8 @@ Added (1132)
   win/profiles/ernie55-expert-profile.json
   win/profiles/ernie55-u21-2card-verify3.yaml
   win/profiles/ernie55-u21-2card.yaml
+  win/profiles/experimental/deepseek41-2card-wave4.yaml
+  win/profiles/experimental/deepseek41-4card-pool36.yaml
   win/profiles/experimental/flashnext-pp2tp2.yaml
   win/profiles/experimental/hy4-2card-m300-batch2048.yaml
   win/profiles/experimental/qwen4-35b-1card-ktq-m464.yaml
@@ -1602,6 +1614,7 @@ Added (1132)
   win/tests/api_check_test.py
   win/tests/brt_card_attempt.cpp
   win/tests/brt_card_observe.cpp
+  win/tests/brt_copy_list_test.cpp
   win/tests/brt_entry_cli_test.cmake
   win/tests/brt_entry_inventory_test.cmake
   win/tests/brt_host_test.cpp

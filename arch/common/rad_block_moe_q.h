@@ -2042,7 +2042,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* A bf16 external norm can still feed rotated int8 experts. Only the routed gate
      * must produce codes here. Keep the shared arm and the trunk's geometry unchanged. */
     Geom gate_geom = g;
-    if (ext_in && a8) gate_geom.w_bf16 = false;
+    if (ext_in && (a8 || c.expert_mx)) gate_geom.w_bf16 = false;
     RAD_ARCH_TRY(gq_exp.declare(b, gate_geom, w.egu, down_eff, c.n_ff_exp, gact, c.rows * c.top_k,
                                 false, rot && (!a8 || down_codebook_fp8), c.swiglu_limit,
                                 c.swiglu_step != 0, c.swiglu_alpha));

@@ -327,6 +327,7 @@ function updateSelection() {
     detected ? `${bytes == null ? "" : `${fileSize(bytes)} · `}on this PC` :
     `${item?.download_gib == null ? "" : `${item.download_gib} GiB · `}not downloaded`;
   $("profile-summary").textContent = item ? [model.capability, countOf(tp, "GPU"), where].filter(Boolean).join(" · ") : "";
+  if (item?.profile_warning) append($("profile-summary"), "strong", " " + item.profile_warning);
   $("file-summary").textContent = manualNative && !manual ? "Model file · Browse or paste a path" :
     `Model file · ${community ? "From Hugging Face" : manual ? "Your file" : detected ? "On this PC" : "Not downloaded"}`;
   $("discover-choice").hidden = !community;
@@ -1370,6 +1371,39 @@ const PLANNED_ONLY = new Set(["--vram-weights-mib", "--vram-kv-mib"]);
 // request, so either shows the planned size alone.
 const EXPLICIT_ONLY = new Set(["--host-pool-mib"]);
 const explicitRequest = (value) => Number.isSafeInteger(value) && value > 0;
+
+// Compare the launch or estimate snapshot, never the editable fields for the next load.
+function limitSummary(limits, plan = null) {
+  const parts = [];
+  let reduced = false;
+  function add(key, flag, label) {
+    const value = limits?.[key];
+    const row = plan?.changed.find((item) => item.key === flag && item.effective === value);
+    const asked = explicitRequest(row?.requested) ? row.requested : limits?.requested?.[key];
+    if (!explicitRequest(value)) {
+      if (explicitRequest(asked)) parts.push(`${label} not reported (${asked.toLocaleString()} requested)`);
+      return;
+    }
+    const differs = explicitRequest(asked) && asked !== value;
+    if (differs && value < asked) reduced = true;
+    const text = key === "max_num_seqs" ? countOf(value, "concurrent slot") :
+      `${value.toLocaleString()} context tokens per request`;
+    parts.push(text + (differs ? ` (${asked.toLocaleString()} requested)` : ""));
+  }
+  add("max_model_len", "--max-model-len", "Context");
+  add("max_num_seqs", "--max-num-seqs", "Concurrent slots");
+  const cap = limits?.max_in_flight;
+  if (explicitRequest(cap) && (!explicitRequest(limits.max_num_seqs) || cap < limits.max_num_seqs)) {
+    parts.push(`Live cap of ${countOf(cap, "request")} at a time`);
+  }
+  const batch = limits?.max_num_batched_tokens;
+  if (explicitRequest(batch)) parts.push(`Batch budget of ${batch.toLocaleString()} tokens per step`);
+  const ring = limits?.prefill_staging_bytes;
+  if (ring === 0) parts.push("No prefill staging ring");
+  else if (explicitRequest(ring)) parts.push(`Prefill staging ring of ${(ring / 1048576).toFixed(1)} MiB`);
+  return { text: parts.join(" · "), reduced };
+}
+
 // The plan's RAM need leaves out pins the plan makes (pins_lower_bound true), or the report does not say (unknown).
 // Either way it is a minimum: never shown as an exact total or as proof that memory is sufficient.
 const PIN_NOTES = {
@@ -1723,9 +1757,11 @@ function displayMemoryEstimate(item, status) {
   const budget = !blocked && estimateReply?.budget;
   const refusal = !blocked && estimateReply?.refusal;
   showError($("estimate-status"), estimateReply?.error || "");
+  const summary = limitSummary(budget, estimateReply?.facts);
+  $("estimate-status").classList.toggle("reduced-limits", summary.reduced);
   if (!estimateReply?.error) {
     $("estimate-status").textContent = budget
-      ? `PCI bus ${buses[0]} · ${budget.max_model_len.toLocaleString()} context tokens · ${countOf(budget.max_num_seqs, "parallel request")}`
+      ? `PCI bus ${buses[0]} · ${summary.reduced ? "Reduced plan" : "Planned"} · ${summary.text}`
       : blocked;
   }
   $("estimate-figures").hidden = !budget;
@@ -2018,6 +2054,15 @@ function displayRunningServer(status, phase) {
     status.client_api ? `Port ${active.port}` : "", patch].filter(Boolean).join(" · ") : phase;
   $("running-identity").title = active ? [active.model && `Model ID ${active.model}`,
     active.profile && `Profile ${active.profile}`, active.model_path].filter(Boolean).join(" · ") : "";
+  const limits = limitSummary(status?.stage === "ready" && status.ready ? active?.limits : null);
+  const served = limits.text ? `${limits.reduced ? "Serving less than requested" : "Serving"} · ${limits.text}` : "";
+  for (const [id, text] of [["running-limits", served],
+    ["chat-limits", limits.reduced ? `${title || "Local model"} · ${served}` : ""]]) {
+    const node = $(id);
+    if (node.textContent !== text) node.textContent = text;
+    node.hidden = !text;
+    node.classList.toggle("reduced-limits", limits.reduced);
+  }
   const placement = (active?.devices || []).map((card) => {
     const held = active.model_vram[String(card.card)];
     return gpuLabel(card, pciBus(card.bdf), card.vram_bytes) +

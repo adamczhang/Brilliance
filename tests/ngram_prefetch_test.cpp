@@ -20,6 +20,7 @@
 #include "../libavx/avx_ngram_pf.h"
 
 #if defined(_WIN32)
+#include <brl_plane_prefetch.h>
 #include <fcntl.h>
 #include <sys/mman.h>   /* brl_prefetch_ranges (win/compat) */
 #include <unistd.h>
@@ -258,6 +259,18 @@ TEST(a_call_is_covered_only_by_its_own_ids) {
 /* ---- the system call (Windows) ----------------------------------------------------------- */
 
 #if defined(_WIN32)
+TEST(large_reference_plane_prefetch_has_one_owner) {
+    constexpr int64_t rows = 1 << 23;
+    const char* kernel = "ref_embed_lookup_planes";
+    CHECK(brl::reference_prefetch("libref", kernel, rows, 128));
+    CHECK(brl::reference_prefetch("libref", kernel, INT64_MAX, 128));
+    CHECK(!brl::reference_prefetch("libref", kernel, rows - 1, 128));
+    CHECK(!brl::reference_prefetch("libref", kernel, rows, 0));
+    CHECK(!brl::reference_prefetch("libref", kernel, -1, 128));
+    CHECK(!brl::reference_prefetch("libavx", kernel, rows, 128));
+    CHECK(!brl::reference_prefetch("libref", "ref_embed_lookup_q", rows, 128));
+}
+
 TEST(prefetch_ranges_reads_a_mapped_file) {
     CHECK_EQ(brl_prefetch_ranges(nullptr, 0, nullptr, 0), 0);   /* nothing asked: nothing to do */
     char why[256] = "";

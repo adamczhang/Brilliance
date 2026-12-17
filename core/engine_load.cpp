@@ -26,6 +26,7 @@
 #include "brt/card_scratch_slots.h"
 #ifndef RAD_LOADER_INTERNALS_TEST
 #include "brt/card_loader_walk.h"
+#include "brt/ppc_rank_win32.h"
 #include "brt/card_request.h"
 #endif
 #include <new>
@@ -1938,7 +1939,11 @@ static int fill_from_sidecar(const RadFile& side, const RadFileEntry& se, const 
 int Engine::expert_profile_load() {
     if (cfg_.expert_profile.empty() || !expert_profile_.empty()) return RAD_OK;
     int32_t trunk = -1;
+#if defined(_WIN32) && !defined(RAD_LOADER_INTERNALS_TEST)
+    const int pr = brl::brt::ppc_rank::load_expert(cfg_, &expert_profile_, &trunk);
+#else
     const int pr = xs_profile_load(cfg_.expert_profile, &expert_profile_, &trunk);
+#endif
     if (pr < 0) return pr;
     return validate_expert_profile(trunk);
 }

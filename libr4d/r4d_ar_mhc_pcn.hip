@@ -8,7 +8,10 @@
 // carries far fewer interconnect bytes than split-reduce + all-gather while keeping the reduced sum
 // in `x` byte-for-byte identical to the standalone pair.
 //
-// In both modes:
+// On Windows the TP4 host twin always takes the checked one-shot below. Its
+// grid is capped independently of M and never runs a device handshake or tail.
+//
+// In both device modes:
 //   * The reduction folds the 4 ranks in ascending rank order in fp32 from 0.0f (`r4d_ar_to_f` ->
 //     `r4d_ar_from_f`), storing the exact standalone `all_reduce` bf16 word into `x`.
 //   * One-shot wide (`ar_mhc_pcn_wide_kernel`, nb blocks of r4d_act_threads(M, n) threads): each block
@@ -17,8 +20,8 @@
 //     re-read of `x` and needing only `lds_barrier()`), then runs the exact `post_collapse_norm`
 //     arithmetic (`f32_to_bf16` for `out` and `y`, NaN-quieted RNE `pcn_bf16` for `xc`, and
 //     `pcn_block_sum` wave-by-wave reduction).
-//   * Two-shot tail (`ar_mhc_pcn_tail_kernel`, nbt transport blocks + M epilogue blocks of 1024
-//     threads for M in [5, 32]): blocks `[0, nbt)` run the exact two-shot over `x`, release the
+//   * Two-shot tail (`ar_mhc_pcn_tail_kernel`, nbt transport blocks + up to M epilogue blocks of 1024
+//     threads for M in [5, 96]): blocks `[0, nbt)` run the exact two-shot over `x`, release the
 //     link gate, write all shards to `x`, and release `tail[0]`; blocks `[nbt, nbt + M)` wait for
 //     `tail[0] >= nbt`, acquire, and run `post_collapse_norm` on row `b - nbt`.
 //
@@ -28,6 +31,10 @@
 #include "r4d_common.h"
 #include "r4d_ar_seq.h"
 #include "r4d_ar_wide.h"
+#if defined(_WIN32)
+#include "r4d_args.h"
+#include "r4d_ar_wide_host.h"
+#endif
 #include "r4d_ar_ti8.h"
 #include "r4d_chain.h"
 #include <cstdint>
@@ -158,6 +165,112 @@ __device__ __forceinline__ void ar_mhc_pcn_row(
         }
     }
 }
+
+#if defined(_WIN32)
+// The Windows host twin always exchanges whole rows in one shot. The same [start,end)
+// covers the push, recheck, resend and fold, even when the block cap is below M.
+// Keep x unreduced until the exchange has finished serving this block's requests.
+__device__ __forceinline__ void pcn_host_exchange(const ArwArgs& A, bool resend,
+                                                  const int4* x, int start, int end,
+                                                  unsigned int hs, unsigned int slot) {
+    constexpr int WS = ARW_WS, NP = ARW_NP;
+    constexpr unsigned int OP = R4D_AR_OP_W_PCN;
+    const int b = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
+    int4* dst[NP];
+    const int4* src[NP];
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+        dst[p] = A.peers.scratch[p] + ((size_t)slot * WS + A.rank) * A.slot_stride16;
+        src[p] = arw_slot(A, slot, A.peers.rank[p]);
+    }
+    auto msg = [&](int k) { return x[k]; };
+    R4dArwInj ij{ -1, 0, 0, 0, start, end, true, 0u };
+    if (A.iw)
+        ij = r4d_arw_inj_bcast(A.iw, b, 0u, start, end, dst[arw_inj_peer(A.iw)], arw_ctl(A), msg);
+    unsigned int sum = 0u;
+    for (int k = start + tid; k < end; k += nt) {
+        const int4 v = x[k];
+#pragma unroll
+        for (int p = 0; p < NP; ++p) {
+            if (A.iw) r4d_arw_inj_put(ij, p, dst[p], k, v, msg);
+            else dst[p][k] = v;
+        }
+        sum += r4d_archk_u4(v, 4u * k);
+    }
+    const unsigned int hashes[NP] = { sum, sum, sum };
+    unsigned int saved[NP];
+    r4d_arw_put_t<WS, NP>(A.peers, b, A.rank, 0u, slot, hashes, hs, saved);
+    auto rehash = [&](unsigned int mask, unsigned int (&h)[NP]) {
+        arw_rehash_slots(src, A.md, start, end, mask, h);
+    };
+    if (!resend) {
+        r4d_arw_handshake<WS, NP>(A.peers, A.my_flags, b, A.rank, hs, A.drain, A.acq,
+                                  A.pub, ij.noflag, OP, 0u, slot);
+        r4d_arw_check<WS, NP>(A.my_flags, A.peers, 0u, slot, b, hs, OP, rehash);
+        return;
+    }
+    r4d_arw_publish<WS, NP>(A.peers, b, A.rank, hs, A.drain, A.pub, ij.noflag);
+    // Only W1 injections are admitted here. A stuck line stays lost on every retry.
+    auto repush = [&](unsigned int mask, bool) {
+        for (int k = start + tid; k < end; k += nt) {
+            const int4 v = x[k];
+#pragma unroll
+            for (int p = 0; p < NP; ++p) {
+                if (!(mask & (1u << p))) continue;
+                if ((A.iw & 15u) == R4D_AR_INJ_STUCK && p == ij.peer && k >= ij.lo && k < ij.hi)
+                    continue;
+                dst[p][k] = v;
+            }
+        }
+    };
+    r4d_arw_exchange<WS, NP, false>(A.peers, A.my_flags, b, A.rank, hs, 0u, slot, OP,
+                                    saved, A.drain, rehash, repush, []() {}, []() {},
+                                    r4d_arw_injx_none(start, end));
+}
+
+template <bool WF32, uint32_t THR, int HCM>
+__global__ __launch_bounds__(THR) void ar_mhc_pcn_host_kernel(
+    ArwArgs A, bool resend, uint16_t* x, const uint16_t* h, long long hp,
+    const float* post, long long ptp, const float* comb, long long cbp, uint16_t* out,
+    long long op, const float* pre, long long pp, long long pst, uint16_t* xc, uint32_t xc_ld,
+    const void* w, uint16_t* y, uint32_t y_ld, int M, uint32_t n, int hc,
+    float eps, float wadd, float mult) {
+    extern __shared__ __attribute__((aligned(16))) uint16_t x_lds[];
+    __shared__ float lds_sum[THR / kPcnWave];
+    __shared__ unsigned int seq, slot;
+    const int b = blockIdx.x, nb = gridDim.x, wpr = (int)(n >> 3);
+    const int r0 = b * M / nb, r1 = (b + 1) * M / nb;
+    r4d_ar_seq_take(A.seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, seq, slot);
+    pcn_host_exchange(A, resend, (const int4*)x, r0 * wpr, r1 * wpr, 2u * seq, slot);
+
+    // Do not fold a failed check's last copy. Only this block exits. The others
+    // still serve their peers, and the engine observes the sticky fault via W1.
+    __shared__ unsigned int failed;
+    if (threadIdx.x == 0) failed = r4d_arw_faulted(A.my_flags, ARW_WS, R4D_AR_WIDE_MAX_BLOCKS);
+    __syncthreads();
+    if (failed) return;
+
+    // Peer operands come exclusively from the VRAM mirror populated by the check.
+    const int4* src[ARW_WS];
+#pragma unroll
+    for (int r = 0; r < ARW_WS; ++r)
+        src[r] = r == A.rank ? (const int4*)x : r4d_archk_moved(arw_slot(A, slot, r), A.md);
+    for (int row = r0; row < r1; ++row) {
+        for (int k = (int)threadIdx.x; k < wpr; k += (int)THR) {
+            const int i = row * wpr + k;
+            const int4 v = pcn_fold_word8<ARW_WS>(src, i);
+            ((int4*)x)[i] = v;
+            ((int4*)x_lds)[k] = v;
+        }
+        lds_barrier();
+        ar_mhc_pcn_row<WF32, THR, HCM>(
+            x_lds, h + row * hp, post + row * ptp, comb + row * cbp, out + row * op,
+            pre + row * pp, pst, xc + (size_t)row * xc_ld, w, y + (size_t)row * y_ld,
+            n, hc, eps, wadd, mult, lds_sum);
+        if (row + 1 < r1) __syncthreads();
+    }
+}
+#endif
 
 #define R4D_ARMHC_ARGS_DECL                                                                        \
     uint16_t *__restrict__ x, const uint16_t *__restrict__ h, long long hp,                             \
@@ -558,6 +671,43 @@ __global__ __launch_bounds__(512) void r4dchain_ar_mhc_pcn_ti8(
 
 }  // namespace
 
+#if defined(_WIN32)
+// The entry shim validated all nine operands and the W1 instance. Host slots can
+// be registered views, so use the instance's capacities as in r4d_arw_oneshot.
+int arw_mhc_pcn(const ArwArgs& A, bool resend, const RadArgs* a, RadStream stream,
+                int nb, int n, int hc, long long y_ld) {
+    const RadTensor* t = a->t;
+    const int M = (int)t[0].shape[0];
+    if (M < 1 || M > 96 || nb < 1 || nb > M || nb > R4D_AR_WIDE_MAX_BLOCKS)
+        return RAD_E_SHAPE;
+    const int thr = r4d_act_threads(M, n);
+    const float eps = (float)r4d_getf(a, "eps", 1e-6), wadd = (float)r4d_getf(a, "wadd", 0.0);
+    const float mult = (float)r4d_getf(a, "mult", 1.0);
+#define PCN_HOST_L(WF, T, HM)                                                                      \
+    hipLaunchKernelGGL((ar_mhc_pcn_host_kernel<WF, T, HM>), dim3(nb), dim3(T),                    \
+                       (size_t)n * sizeof(uint16_t), (hipStream_t)stream, A, resend,              \
+                       (uint16_t*)t[0].data, (const uint16_t*)t[1].data, (long long)t[1].stride[0],\
+                       (const float*)t[2].data, (long long)t[2].stride[0],                        \
+                       (const float*)t[3].data, (long long)t[3].stride[0],                        \
+                       (uint16_t*)t[4].data, (long long)t[4].stride[0],                           \
+                       (const float*)t[5].data, (long long)t[5].stride[0], (long long)t[5].stride[1],\
+                       (uint16_t*)t[6].data, (uint32_t)t[6].stride[0], (const void*)t[7].data,    \
+                       (uint16_t*)t[8].data, (uint32_t)y_ld, M, (uint32_t)n, hc, eps, wadd, mult)
+#define PCN_HOST_T(WF, HM)                                                                         \
+    do { if (thr == 1024) PCN_HOST_L(WF, 1024, HM);                                                \
+         else if (thr == 512) PCN_HOST_L(WF, 512, HM);                                             \
+         else PCN_HOST_L(WF, 256, HM); } while (0)
+#define PCN_HOST_W(WF)                                                                             \
+    do { if (hc <= 4) PCN_HOST_T(WF, 4); else PCN_HOST_T(WF, 8); } while (0)
+    if (t[7].dtype == RAD_F32) PCN_HOST_W(true);
+    else PCN_HOST_W(false);
+#undef PCN_HOST_W
+#undef PCN_HOST_T
+#undef PCN_HOST_L
+    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+#endif
+
 #define R4D_AMP_REST_DECL                                                                          \
     long long my_scratch, long long my_flags, long long seq_ctrs, long long slot_stride16, long long x, long long h, long long hp,    \
     long long post, long long ptp, long long comb, long long cbp, long long out, long long op, long long pre, long long pp, long long pst,      \
@@ -578,7 +728,7 @@ static int ar_mhc_pcn_launch(const long long* ps, const long long* pf, R4D_AMP_R
     if (!my_scratch || !my_flags || !seq_ctrs) return -1;
     if (gate && !gate_ctr) return -1;
     if (rank < 0 || rank >= WS) return -1;
-    if (M <= 0 || M > 32 || n <= 0 || n > 16384 || hc < 2 || hc > 8) return -2;
+    if (M <= 0 || M > (WS == 4 ? 96 : 32) || n <= 0 || n > 16384 || hc < 2 || hc > 8) return -2;
     if (n % 16) return -3;
     if ((long long)M * n / 8 > slot_stride16) return -7;
     if (!xc_ld) xc_ld = n;
@@ -614,8 +764,10 @@ static int ar_mhc_pcn_launch(const long long* ps, const long long* pf, R4D_AMP_R
     const int thr = r4d_act_threads(M, n);
     const long long n16 = ((long long)M * n) >> 3;
     const long long sh_max = n16 / WS + (n16 % WS ? 1 : 0);
-    if (tail_nbt > 0 && tail_ctr && thr == 1024 && M <= 32 &&
-        tail_nbt + M <= R4D_AR_WIDE_MAX_BLOCKS && 2LL * sh_max <= slot_stride16) {
+    if (tail_nbt > 0 && tail_ctr && thr == 1024 && M >= 5 &&
+        tail_nbt < R4D_AR_WIDE_MAX_BLOCKS && 2LL * sh_max <= slot_stride16) {
+        // Each epilogue block strides through the rows. Bound the entire cooperative grid.
+        const int ep = tail_nbt + M <= R4D_AR_WIDE_MAX_BLOCKS ? M : R4D_AR_WIDE_MAX_BLOCKS - tail_nbt;
         try {
             r4d_ar_check_extent(my_flags, (long long)tail_nbt * WS * (long long)sizeof(unsigned int),
                                 "ar_mhc_post_collapse_rmsnorm", "my_flags");
@@ -629,7 +781,7 @@ static int ar_mhc_pcn_launch(const long long* ps, const long long* pf, R4D_AMP_R
         }
 #define R4D_AMPT_L(FN)                                                                             \
         hipLaunchKernelGGL(FN,                                                                     \
-                           dim3((uint32_t)(tail_nbt + M)), dim3(1024), 0, (hipStream_t)stream,     \
+                           dim3((uint32_t)(tail_nbt + ep)), dim3(1024), 0, (hipStream_t)stream,    \
                            (uint16_t*)x, (const uint16_t*)h, hp, (const float*)post, ptp,          \
                            (const float*)comb, cbp, (uint16_t*)out, op, (const float*)pre, pp,     \
                            pst, (uint16_t*)xc, (uint32_t)xc_ld, (const void*)w, (uint16_t*)y,      \

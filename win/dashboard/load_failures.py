@@ -115,6 +115,15 @@ def explain(log_text, limit=400):
             if match:
                 if key == "plugin":
                     summary, step = plugin_summary(match, summary, step)
+                elif key == "host-pool":
+                    missing = re.search(r"^(\d+) x .*?\((\d+(?:\.\d+)? [KMGT]iB)\): the host pool", line)
+                    if missing:
+                        summary = (f"{missing[1]} weight units ({missing[2]}) could not fit in the GPU "
+                                   "and host pool. Disk offload is disabled.")
+                elif key == "host-ram":
+                    room = re.search(r"room for pins: (\d+(?:\.\d+)? [KMGT]iB)\b", line)
+                    if room:
+                        summary += f" Only {room[1]} is available for pinned memory at startup."
                 return {"cause": key, "summary": summary, "next": step, "line": line[:300]}
     return None
 

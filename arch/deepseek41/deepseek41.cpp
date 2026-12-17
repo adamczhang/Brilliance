@@ -29,6 +29,7 @@
 #include "rad_deepseek41_chat.h"
 #include <arch/rad_expert_split.h>
 #include <rad_kv_fp8.h>
+#include <rad_spechub.h>
 
 #include "ds41_walk_geom.h"
 #include "ds41_vision.h"
@@ -308,7 +309,8 @@ struct Layer {
      * layer's ids before the first block runs (see there). */
     rad_buf ids = 0;
     rad_op mix_a = 0, col_a = 0, norm_a = 0;
-    rad_op q_a = 0, q_an = 0, q_b = 0, q_rope = 0;
+    rad_op q_a = 0, q_an = 0, q_b = 0, q_rope = 0, qkv_multi = 0, qkv_multi_q = 0, qb_multi = 0, qb_multi_q = 0;
+    bool qkv_multi_has_c = false;
     rad_op kv_g = 0, kv_n = 0, kv_rope = 0, kv_q = 0, kv_st = 0;
     rad_op c_gemm = 0, c_work = 0, c_pool = 0, c_norm = 0, c_tab = 0;
     rad_op k_gemm = 0, k_norm = 0, k_rope = 0, k_q = 0, k_st = 0;
@@ -333,14 +335,14 @@ struct Layer {
     /* The same form for pcn_f at three ranks, opted in: the attention's all-reduce with it. */
     rad_op ar_pcn_f = 0;
     rad_weight ffn_norm = 0;
-    rad_op mix_f = 0, col_f = 0, norm_f = 0, post_f = 0;
+    rad_op mix_f = 0, col_f = 0, norm_f = 0, quant_f = 0, post_f = 0;
     MoeQ moe{};
     /* A DSpark target layer: the hc mean of its input streams (after its Engram) into column slice
      * `tap_col` of the drafter's source rows. */
     rad_op tap = 0;
     int tap_col = -1;
     /* A DSpark stage's context pass: its window key from the projected trunk rows. */
-    rad_op d_kv = 0, d_kvn = 0, d_kvrope = 0, d_kvq = 0, d_kvst = 0;
+    rad_op d_kv = 0, d_kvf = 0, d_kvn = 0, d_kvrope = 0, d_kvq = 0, d_kvst = 0;
 };
 
 /* The DSpark block drafter (the checkpoint's mtp.0 .. mtp.{n-1}; official inference/model.py DSparkBlock,
@@ -382,12 +384,15 @@ struct Dsp {
     rad_buf x = 0, xn = 0, h0 = 0, h1 = 0, pre_a = 0, pre_f = 0, post = 0, comb = 0;
     rad_buf qr = 0, qrn = 0, q = 0, kv_ = 0, kvn = 0, o = 0, oa = 0, attn_out = 0, poff = 0, apos = 0;
     rad_buf fin = 0, rows = 0, logits = 0, cand_ = 0, unary = 0, pairs = 0, gath = 0, tokens = 0;
+    rad_buf couple_draws = 0, couple_state = 0;
     ActQ act{};
     MoeQ::Wire mw{};
+
     rad_weight fc = 0, main_norm = 0, norm = 0, mk1 = 0, mk2 = 0;
     rad_op c_tab = 0, c_fc = 0, c_norm = 0, sizing = 0;
-    rad_op embed = 0, embed_ar = 0, expand = 0, pre0 = 0, pre1 = 0, q_tab = 0, poff_op = 0, apos_op = 0;
-    rad_op contract = 0, fnorm = 0, gather = 0, head = 0, topk = 0, pgather = 0, merge = 0, select = 0;
+    rad_op embed = 0, embed_ar = 0, expand = 0, pre0 = 0, pre1 = 0, shared_one = 0, q_tab = 0, poff_op = 0, apos_op = 0;
+    rad_op contract = 0, fnorm = 0, cn_fin = 0, pcn_fin = 0, ar_pcn_fin = 0, gather = 0, head = 0, topk = 0, pgather = 0, merge = 0, select = 0,
+           couple = 0;
     /* The full-vocabulary walk (dspark-walk; dsp_walk_form). world > 1: a
      * dspark_walk_step a step (wstep[0 .. block - 1], at `wform`) + the last merge (wstep[block]); the
      * keys a step [block * wseqs, 4] f32 (a u64 in a 16-byte slot, ds41_walk_geom.h) zeroed by wfill and
@@ -439,6 +444,7 @@ struct Model {
     /* This rank owns router labels [ne_base, ne_base + ne_rank). A nonempty layer order
      * maps every global router label to its checkpoint expert. */
     int64_t ne_rank = 0, ne_base = 0;
+    bool ar_pcn4 = false, dedup_q = false, qkv_multi = false;
     bool tp_iqr = false;  /* mixed-rate routed IQR with an architecture-owned order */
     std::vector<std::vector<int32_t>> ep_order;
     /* buffers */
@@ -451,6 +457,7 @@ struct Model {
     rad_buf final_hidden = 0, logit_input = 0, logits = 0;
     ActQ act{};
     MoeQ::Wire mw{};
+
     /* KV groups */
     rad_kvgroup win = 0, tok = 0;
     std::map<int64_t, rad_kvgroup> comp, index, tail;
@@ -483,6 +490,7 @@ struct Model {
     rad_op contract = 0, fnorm = 0, gather = 0, head_op = 0, embed_ar = 0;
     rad_op cn_fin = 0;   /* contract + fnorm fused (fused()), or 0 */
     rad_op pcn_fin = 0;  /* the last post_f + contract + fnorm fused, or 0 */
+    rad_op ar_pcn_fin = 0; /* four-rank all-reduce + last post_f + contract + fnorm fused, or 0 */
     Dsp dsp{};
     /* The checkpoint is DeepSeek's release (is_release): the name map reads its tensors by
      * inference/model.py's names (ckpt_name), `n_stage` DSpark stages (mtp.*) after the trunk. */
@@ -794,13 +802,13 @@ static rad_op linear(RadBuilder* b, Model& m, int64_t rows, rad_weight w, int64_
 }
 /* The quantiser and GEMM see identical rows of the same pair. */
 static void lin_issue(RadCtx* x, Model& m, rad_op h, int64_t rows, RadOperand a, rad_weight w,
-                      RadOperand y) {
+                      RadOperand y, bool reuse_q = false) {
     const auto q = m.qops.find(h);
     if (q != m.qops.end()) {
         const auto& p = q->second;
         const RadOperand codes = brows(p.q8, rows), scales = brows(p.s8, rows);
         const RadOperand out = p.packed ? brows(p.packed, rows) : y;
-        RAD_ISSUE_N(x, p.op, rows, a, codes, scales);
+        if (!reuse_q) RAD_ISSUE_N(x, p.op, rows, a, codes, scales);
         RAD_ISSUE_N(x, h, rows, codes, scales, RAD_W(w), RAD_W(p.ws), out, RAD_NONE, RAD_NONE);
         if (p.copy) RAD_ISSUE_N(x, p.copy, rows, out, out, y);
         return;
@@ -888,24 +896,27 @@ static rad_op collapse_norm(RadBuilder* b, const Model& m, int64_t rows, rad_wei
  * op. */
 static rad_op post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows, rad_weight w,
                                  rad_buf in, rad_buf h, rad_buf out, rad_buf pre, rad_buf x,
-                                 rad_buf y) {
+                                 rad_buf y, rad_buf post = 0, rad_buf comb = 0) {
     return fused(b, "mhc_post_collapse_rmsnorm",
                  { RAD_RANGE("M", 1, rows), RAD_INT("n", m.c.n_embd), RAD_INT("hc", m.c.hc),
                    RAD_F64("eps", m.c.eps), RAD_STR("dtype", "bf16") },
-                 { w }, { in, h, m.post, m.comb, pre }, { out, x, y });
+                 { w }, { in, h, post ? post : m.post, comb ? comb : m.comb, pre }, { out, x, y });
 }
 
 /* Row cap of libr4d's ar_mhc_post_collapse_rmsnorm. Declaration and the row the MoE block hands
  * off share this bound, so a prefill wider than it keeps the separate all-reduce. */
 static constexpr int64_t kArPcnMaxRows = 32;
+static int64_t ar_pcn_rows(const Model& m) {
+    return m.ar_pcn4 ? 96 : kArPcnMaxRows;
+}
 
 /* The worlds the fused form below runs at: four, and three on the exact wire (the three-rank row
  * has no lossy form, and its fold is the three-rank all_reduce's). A test clears ar_pcn3 for the
  * separate all-reduce at three ranks. */
 static bool ar_pcn3 = true;
 static bool ar_pcn_world(const Model& m) {
-    /* Mixed-rate TP4 needs a separate exact reduction on the first row too. */
-    if (m.tp_iqr && m.g.world == 4) return false;
+    // The undrafted BF16 profile keeps the separately qualified exact path.
+    if (m.tp_iqr) return m.ar_pcn4;
     return m.g.world == 4 || (m.g.world == 3 && ar_pcn3 && m.g.wire_exact);
 }
 
@@ -923,7 +934,7 @@ static rad_op ar_post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows,
                       (m.c.n_embd % 32) != 0))
         return 0;
     if (wire == 0 && ar_wide_write_rows(m.g) < 1) return 0;
-    const int64_t ar_rows = std::min<int64_t>(rows, kArPcnMaxRows);
+    const int64_t ar_rows = std::min<int64_t>(rows, ar_pcn_rows(m));
     if (ar_rows < 1) return 0;
     return fused(b, "ar_mhc_post_collapse_rmsnorm",
                  { RAD_RANGE("M", 1, ar_rows), RAD_INT("n", m.c.n_embd), RAD_INT("hc", m.c.hc),
@@ -1176,6 +1187,7 @@ static int buffers(RadBuilder* b, Model& m) {
     m.kvn = bf("window_kv_normed", { T, c.head_dim });
     m.o = bf("attn_o", { T, HD });
     m.oa = bf("attn_o_lora", { T, m.gr * c.o_rank });
+
     m.attn_out = bf("attn_out", { T, D });
     m.kvs = decl_b(b, nm.f("comp_kv_score"), RAD_F32, { T, 2 * c.head_dim });
     m.stage = decl_b(b, nm.f("comp_stage"), RAD_F32, { 2 * W, 2 * c.head_dim });
@@ -1256,11 +1268,13 @@ static int buffers(RadBuilder* b, Model& m) {
     mw.sorted = decl_b(b, nm.f("expert_sorted"), RAD_I32, { T * c.top_k });
     mw.egu = bf("expert_gate_up", { T * c.top_k, 2 * c.n_ff });
     mw.eff.x = bf("expert_ff", { T * c.top_k, c.n_ff });
+
     mw.edn = bf("expert_down", { T * c.top_k, D });
     /* the shared expert: this rank's width; none where its slice is empty (shared_slice) */
     if (g.n_ff > 0) {
         mw.sgu = bf("shared_gate_up", { T, 2 * g.n_ff });
         mw.sff.x = bf("shared_ff", { T, g.n_ff });
+
     }
     mw.sout = bf("shared_out", { T, D });
     mw.sgate = bf("shared_one", { T, 1 });
@@ -1344,11 +1358,29 @@ static int declare_moe(RadBuilder* b, Model& m, Layer& L, int l, MoeQ::Wire& sto
                        MoeQ::Src& s, const char* prefix) {
     auto& nm = m.nm;
     auto& moe = L.moe;
+    // The embedded DSpark head may use MXFP4 even when every trunk layer uses IQR.
+    s.cfg.allow_mxfp4 = m.tp_iqr && l >= m.c.n_layer;
     DS_TRY(MoeQ::probe(b, nm, l, s, &s.cfg));
     const auto& c = s.cfg;
     if (c.router_order && !c.expert_iqr) {
         fprintf(stderr, "radiance: deepseek41: layer %d expert probe disagrees with IQR order\n", l);
         return RAD_E_UNSUPPORTED;
+    }
+    if (c.expert_mx) {
+        const int64_t D = m.g.n_embd;
+        if (D % RAD_MX_GROUP || c.n_ff_exp % RAD_MX_GROUP) return RAD_E_INVAL;
+        auto planes = [&](ActQ& pair, const char* tag, int64_t rows, int64_t width) {
+            pair.group = RAD_MX_GROUP;
+            if (!pair.q) pair.q = decl_b(b, nm.f("%s%s.q", prefix, tag), RAD_F8E4M3, { rows, width });
+            if (!pair.s) pair.s = decl_b(b, nm.f("%s%s.s", prefix, tag), RAD_F32,
+                                          { rows, width / RAD_MX_GROUP });
+            return pair.q && pair.s;
+        };
+        if (!planes(storage.h, "mx_in", c.rows, D) ||
+            !planes(storage.eff, "mx_ff", c.rows * c.top_k, c.n_ff_exp)) return RAD_E_INVAL;
+        L.quant_f = decl_quant_act_ex(b, "quant_act_fp8", c.rows, D, RAD_MX_GROUP, "bf16", true,
+                                      storage.h.x, storage.h.q, storage.h.s);
+        if (!L.quant_f) return RAD_E_INVAL;
     }
     const bool routed_i8 = c.expert_iqr || c.expert_i8;
     if (routed_i8) {
@@ -1538,9 +1570,11 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         if (l > 0 && !L.e_ids)
             L.pcn_a = post_collapse_norm(b, m, T, L.attn_norm, m.act.x, m.h1, m.h0, m.pre_f,
                                          m.xcol, m.xn);
-        if (l > 0 && !L.e_ids && ar_pcn_world(m))
-            L.ar_pcn_a = ar_post_collapse_norm(b, m, T, 0, L.attn_norm, m.act.x, m.h1, m.post,
+        if (l > 0 && !L.e_ids && ar_pcn_world(m)) {
+            const int wmode = (!g.wire_exact && g.world == 4) ? 6 : 0;
+            L.ar_pcn_a = ar_post_collapse_norm(b, m, T, wmode, L.attn_norm, m.act.x, m.h1, m.post,
                                                m.comb, m.h0, m.pre_f, m.xcol, m.xn);
+        }
         if (!L.pcn_a) L.cn_a = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn);
     } else if (l > 0 && !L.e_ids && m.g.world == 3 && ar_pcn_world(m)) {
         /* The fused form is a collective: every rank launches that kernel or none does. So three
@@ -1761,6 +1795,61 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         }
 
         /* ---- the sparse attention and the output projection */
+        if (m.qkv_multi && rad_op_declared(b, "gemm_nt_q_multi")) {
+            auto plain_i8h = [&](const char* wn, rad_weight wt, int64_t nn, int64_t kk) {
+                RadEncoding enc{};
+                return wt && m.wsc.count(wt) && m.qops.count(wt == L.wq_a ? L.q_a : wt == L.wkv ? L.kv_g : wt == L.comp_w ? L.c_gemm : wt == L.iq_w ? L.i_q : L.q_b) &&
+                       (nn % 16) == 0 && (kk % RAD_SCALE_GROUP) == 0 &&
+                       weight_enc(b, wn, &enc) && lora_plain_view_enc(enc);
+            };
+            const int64_t m_hi = std::min<int64_t>(T, 16);
+            if (m_hi >= 1 &&
+                plain_i8h(nm.f("blk.%d.attn_q_a.weight", l), L.wq_a, c.q_lora, D) &&
+                plain_i8h(nm.f("blk.%d.attn_kv.weight", l), L.wkv, hd, D)) {
+                const bool has_c = L.src && r == 1 &&
+                                   plain_i8h(nm.f("blk.%d.attn_compressor_kv.weight", l), L.comp_w, hd, D);
+                std::vector<RadParam> mp = {
+                    RAD_RANGE("M", 1, m_hi), RAD_INT("K", D), RAD_INT("group", RAD_SCALE_GROUP),
+                    RAD_STR("dtype", "i8a8h"), RAD_INT("N0", c.q_lora), RAD_INT("N1", hd),
+                    RAD_INT("src0", 0), RAD_INT("src1", 0)
+                };
+                std::vector<rad_weight> mwts = { L.wq_a, m.wsc.at(L.wq_a), L.wkv, m.wsc.at(L.wkv) };
+                if (has_c) {
+                    mp.push_back(RAD_INT("N2", hd));
+                    mp.push_back(RAD_INT("src2", 0));
+                    mwts.push_back(L.comp_w);
+                    mwts.push_back(m.wsc.at(L.comp_w));
+                    L.qkv_multi = fused(b, "gemm_nt_q_multi", mp, mwts,
+                                        { m.dense_i8.at(D).q8, m.dense_i8.at(D).s8 }, { m.qr, m.kv, m.pooled });
+                } else {
+                    L.qkv_multi = fused(b, "gemm_nt_q_multi", mp, mwts,
+                                        { m.dense_i8.at(D).q8, m.dense_i8.at(D).s8 }, { m.qr, m.kv });
+                }
+                if (L.qkv_multi) {
+                    L.qkv_multi_has_c = has_c;
+                    L.qkv_multi_q = op(b, "had_quant_act_i8g",
+                                       { RAD_RANGE("M", 1, m_hi), RAD_INT("n", D),
+                                         RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "bf16") },
+                                       {}, { m.xn }, { m.dense_i8.at(D).q8, m.dense_i8.at(D).s8 });
+                }
+            }
+            if (m_hi >= 1 && L.i_score &&
+                plain_i8h(nm.f("blk.%d.indexer.attn_q_b.weight", l), L.iq_w, c.ih * c.idim, c.q_lora) &&
+                plain_i8h(nm.f("blk.%d.attn_q_b.weight", l), L.wq_b, HD, c.q_lora)) {
+                L.qb_multi = fused(
+                    b, "gemm_nt_q_multi",
+                    { RAD_RANGE("M", 1, m_hi), RAD_INT("K", c.q_lora), RAD_INT("group", RAD_SCALE_GROUP),
+                      RAD_STR("dtype", "i8a8h"), RAD_INT("N0", c.ih * c.idim), RAD_INT("N1", HD),
+                      RAD_INT("src0", 0), RAD_INT("src1", 0) },
+                    { L.iq_w, m.wsc.at(L.iq_w), L.wq_b, m.wsc.at(L.wq_b) },
+                    { m.dense_i8.at(c.q_lora).q8, m.dense_i8.at(c.q_lora).s8 }, { m.iq, m.q });
+                if (L.qb_multi)
+                    L.qb_multi_q = op(b, "had_quant_act_i8g",
+                                      { RAD_RANGE("M", 1, m_hi), RAD_INT("n", c.q_lora),
+                                        RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "bf16") },
+                                      {}, { m.qrn }, { m.dense_i8.at(c.q_lora).q8, m.dense_i8.at(c.q_lora).s8 });
+            }
+        }
         L.sinks = wts(b, g, nm.f("blk.%d.attn_sinks.weight", l), RAD_F32, { g.n_head }, grp, RAD_SHARD_ROW,
                       m.ar * g.n_head, (m.ar + 1) * g.n_head);
         std::vector<RadParam> aps = { RAD_RANGE("M", 1, T), RAD_INT("heads", g.n_head), RAD_INT("dim", hd),
@@ -1815,10 +1904,8 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     L.ffn_norm = w("blk.%d.ffn_norm.weight", RAD_F32, { D });
     L.pcn_f = post_collapse_norm(b, m, T, L.ffn_norm, m.attn_out, m.h0, m.h1, m.pre_a, m.xcol,
                                  m.act.x);
-    /* Three ranks, opted in (ar_pcn_world), the attention's all-reduce goes into it as the MoE's
-     * goes into ar_pcn_a. Every rank declares pcn_f, so every rank declares this collective.
-     * Not at four ranks, whose program stays the stock one. */
-    if (L.pcn_f && L.ar_attn && g.world == 3)
+    // Pair attention with the next collapse only where the exact kernel resolved.
+    if (L.pcn_f && L.ar_attn && (g.world == 3 || m.ar_pcn4))
         L.ar_pcn_f = ar_post_collapse_norm(b, m, T, 0, L.ffn_norm, m.attn_out, m.h0, m.post,
                                            m.comb, m.h1, m.pre_a, m.xcol, m.act.x);
     if (!L.pcn_f) L.cn_f = collapse_norm(b, m, T, L.ffn_norm, m.h1, m.pre_a, m.xcol, m.act.x);
@@ -1893,6 +1980,7 @@ static int dsp_config(RadBuilder* b, Model& m, const RadModelMeta* meta, const R
     d.rank = gi(meta, "dspark.markov_rank", 0);
     d.noise = gi(meta, "dspark.noise_token_id", -1);
     d.cand = gi(meta, "dspark.markov_top_k", 16);
+
     d.taps = gl(meta, "dspark.target_layers");
     std::sort(d.taps.begin(), d.taps.end());
     bool ok = !d.taps.empty() && d.noise >= 0 && d.noise < c.n_vocab && d.rank > 0 && d.rank % 32 == 0 &&
@@ -1992,7 +2080,8 @@ static int dsp_stage_weights(RadBuilder* b, Model& m, Layer& L, int s) {
 
 /* One stage's query-pass block: Layer::layer()'s window-only path over the drafter's rows, its
  * attention over the drafter's cache. */
-static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
+static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
+    auto& nm = m.nm;
     auto& g = m.g;
     const auto& c = m.c;
     auto& d = m.dsp;
@@ -2004,21 +2093,57 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
     const std::vector<RadParam> hcp = { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_INT("hc", c.hc),
                                         RAD_STR("dtype", "bf16") };
     L.mix_a = op(b, "mhc_mix", mixp, { L.hc_a_fn, L.hc_a_scale, L.hc_a_base }, { d.h0 }, { d.pre_a, d.post, d.comb });
-    L.col_a = op(b, "mhc_collapse", hcp, {}, { d.h0, d.pre_f }, { d.x });
+    if (!m.zero) {
+        if (st_idx > 0)
+            L.pcn_a = post_collapse_norm(b, m, Q, L.attn_norm, d.act.x, d.h1, d.h0, d.pre_f,
+                                         d.x, d.xn, d.post, d.comb);
+        if (st_idx > 0 && L.pcn_a && g.world == 4 && m.ar_pcn4) {
+            const int wmode = (!g.wire_exact && g.world == 4) ? 6 : 0;
+            L.ar_pcn_a = ar_post_collapse_norm(b, m, Q, wmode, L.attn_norm, d.act.x, d.h1, d.post,
+                                               d.comb, d.h0, d.pre_f, d.x, d.xn);
+        }
+        if (!L.pcn_a) L.cn_a = collapse_norm(b, m, Q, L.attn_norm, d.h0, d.pre_f, d.x, d.xn);
+    }
+    if (!L.cn_a && !L.pcn_a) L.col_a = op(b, "mhc_collapse", hcp, {}, { d.h0, d.pre_f }, { d.x });
     if (m.zero) {
         L.attn_fill = op(b, "fill", { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_STR("dtype", "bf16"),
                                       RAD_F64("value", 0.0) },
                          {}, {}, { d.attn_out });
     } else {
-        L.norm_a = rmsnorm(b, m, Q, L.attn_norm, D, d.x, d.xn);
+        if (!L.cn_a && !L.pcn_a) L.norm_a = rmsnorm(b, m, Q, L.attn_norm, D, d.x, d.xn);
         L.q_a = linear(b, m, Q, L.wq_a, c.q_lora, D, d.xn, d.qr);
         L.q_an = rmsnorm(b, m, Q, L.q_norm, c.q_lora, d.qr, d.qrn);
         L.q_b = linear(b, m, Q, L.wq_b, HD, c.q_lora, d.qrn, d.q);
         L.q_rope = rope_rows(b, m, Q, g.n_head, hd, 0, d.q, m.cs_a);
         L.kv_g = linear(b, m, Q, L.wkv, hd, D, d.xn, d.kv_);
-        L.kv_n = rmsnorm(b, m, Q, L.kv_norm, hd, d.kv_, d.kvn);
-        L.kv_rope = rope_rows(b, m, Q, 1, hd, 0, d.kvn, m.cs_a);
-        L.kv_q = roundtrip(b, Q, hd, 32, "fp8_e4m3", "ue8m0", d.kvn);
+        if (m.qkv_multi && rad_op_declared(b, "gemm_nt_q_multi")) {
+            RadEncoding eq{}, ek{};
+            const int64_t m_hi = std::min<int64_t>(Q, 16);
+            if (m_hi >= 1 && m.wsc.count(L.wq_a) && m.wsc.count(L.wkv) &&
+                m.qops.count(L.q_a) && m.qops.count(L.kv_g) &&
+                (c.q_lora % 16) == 0 && (hd % 16) == 0 && (D % RAD_SCALE_GROUP) == 0 &&
+                weight_enc(b, nm.f("blk.%d.attn_q_a.weight", l), &eq) && lora_plain_view_enc(eq) &&
+                weight_enc(b, nm.f("blk.%d.attn_kv.weight", l), &ek) && lora_plain_view_enc(ek)) {
+                L.qkv_multi = fused(
+                    b, "gemm_nt_q_multi",
+                    { RAD_RANGE("M", 1, m_hi), RAD_INT("K", D), RAD_INT("group", RAD_SCALE_GROUP),
+                      RAD_STR("dtype", "i8a8h"), RAD_INT("N0", c.q_lora), RAD_INT("N1", hd),
+                      RAD_INT("src0", 0), RAD_INT("src1", 0) },
+                    { L.wq_a, m.wsc.at(L.wq_a), L.wkv, m.wsc.at(L.wkv) },
+                    { m.dense_i8.at(D).q8, m.dense_i8.at(D).s8 }, { d.qr, d.kv_ });
+                if (L.qkv_multi)
+                    L.qkv_multi_q = op(b, "had_quant_act_i8g",
+                                       { RAD_RANGE("M", 1, m_hi), RAD_INT("n", D),
+                                         RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "bf16") },
+                                       {}, { d.xn }, { m.dense_i8.at(D).q8, m.dense_i8.at(D).s8 });
+            }
+        }
+        L.kv_f = norm_rope_rt(b, m, Q, L.kv_norm, hd, 32, "fp8_e4m3", "ue8m0", d.kv_, d.kvn, m.cs_a);
+        if (!L.kv_f) {
+            L.kv_n = rmsnorm(b, m, Q, L.kv_norm, hd, d.kv_, d.kvn);
+            L.kv_rope = rope_rows(b, m, Q, 1, hd, 0, d.kvn, m.cs_a);
+            L.kv_q = roundtrip(b, Q, hd, 32, "fp8_e4m3", "ue8m0", d.kvn);
+        }
         L.kv_st = op(b, "kv_store",
                      { RAD_RANGE("M", 1, Q), RAD_INT("head_dim", hd / 2), RAD_INT("n_head_kv", 1),
                        RAD_INT("block_size", d.kv_bs), RAD_STR("kv_dtype", "bf16") },
@@ -2037,7 +2162,7 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
             L.o_a.push_back(linear(b, m, Q, L.wo_a[(size_t)j], c.o_rank, gd, d.o, d.oa,
                                    m.gr * c.o_rank));
         L.o_b = linear(b, m, Q, L.wo_b, D, m.gr * c.o_rank, d.oa, d.attn_out);
-        if (!L.norm_a || !L.q_a || !L.q_an || !L.q_b || !L.q_rope || !L.kv_g || !L.kv_n || !L.kv_rope ||
+        if ((!L.pcn_a && !L.cn_a && !L.norm_a) || !L.q_a || !L.q_an || !L.q_b || !L.q_rope || !L.kv_g || (!L.kv_f && (!L.kv_n || !L.kv_rope)) ||
             !L.kv_st || !L.attn || !L.o_rope || !L.o_b)
             return RAD_E_INVAL;
     }
@@ -2048,8 +2173,17 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
                        {}, { d.attn_out }, { d.attn_out });
     L.post_a = op(b, "mhc_post", hcp, {}, { d.attn_out, d.h0, d.post, d.comb }, { d.h1 });
     L.mix_f = op(b, "mhc_mix", mixp, { L.hc_f_fn, L.hc_f_scale, L.hc_f_base }, { d.h1 }, { d.pre_f, d.post, d.comb });
-    L.col_f = op(b, "mhc_collapse", hcp, {}, { d.h1, d.pre_a }, { d.x });
-    L.norm_f = rmsnorm(b, m, Q, L.ffn_norm, D, d.x, d.act.x);
+    L.pcn_f = post_collapse_norm(b, m, Q, L.ffn_norm, d.attn_out, d.h0, d.h1, d.pre_a, d.x, d.act.x, d.post, d.comb);
+    if (L.pcn_f && L.ar_attn && g.world == 4 && m.ar_pcn4) {
+        const int wmode = (!g.wire_exact && g.world == 4) ? 6 : 0;
+        L.ar_pcn_f = ar_post_collapse_norm(b, m, Q, wmode, L.ffn_norm, d.attn_out, d.h0, d.post,
+                                           d.comb, d.h1, d.pre_a, d.x, d.act.x);
+    }
+    if (!L.pcn_f) L.cn_f = collapse_norm(b, m, Q, L.ffn_norm, d.h1, d.pre_a, d.x, d.act.x);
+    if (!L.pcn_f && !L.cn_f) {
+        L.col_f = op(b, "mhc_collapse", hcp, {}, { d.h1, d.pre_a }, { d.x });
+        L.norm_f = rmsnorm(b, m, Q, L.ffn_norm, D, d.x, d.act.x);
+    }
     MoeQ::Src s;
     s.norm = nullptr;
     moe_names(m, l, &s);
@@ -2069,9 +2203,12 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L) {
     s.cfg.route_scale = c.route_scale;
     s.cfg.swiglu_limit = c.swiglu_limit;
     s.cfg.shared_ungated = 1;
+    s.cfg.shared_one_external = d.shared_one != 0;
     DS_TRY(declare_moe(b, m, L, l, d.mw, s, "dspark_"));
     L.post_f = op(b, "mhc_post", hcp, {}, { d.act.x, d.h1, d.post, d.comb }, { d.h0 });
-    return L.mix_a && L.col_a && L.post_a && L.mix_f && L.col_f && L.norm_f && L.post_f ? RAD_OK : RAD_E_INVAL;
+    return L.mix_a && (L.pcn_a || L.cn_a || L.col_a) && L.post_a && L.mix_f &&
+           (L.pcn_f || L.cn_f || (L.col_f && L.norm_f)) && L.post_f &&
+           (g.world == 1 || L.ar_attn) ? RAD_OK : RAD_E_INVAL;
 }
 
 /* Everything of the drafter past the trunk's head (declaration order is the buffer planner's
@@ -2111,13 +2248,17 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     d.kvn = bf("dspark_kv_normed", { Q, hd });
     d.o = bf("dspark_attn_o", { Q, HD });
     d.oa = bf("dspark_attn_o_lora", { Q, m.gr * c.o_rank });
+
     d.attn_out = bf("dspark_attn_out", { Q, D });
     d.poff = decl_b(b, nm.f("dspark_pos_offset"), RAD_I32, { Q, 1 });
     d.apos = decl_b(b, nm.f("dspark_attn_pos"), RAD_I32, { Q, 1 });
+
     d.act.x = bf("dspark_ffn_normed", { Q, D });
+
     auto& mw = d.mw;
     mw.x = d.x;
     mw.h = d.act;
+
     mw.logits = decl_b(b, nm.f("dspark_router_logits"), RAD_F32, { Q, d.n_expert });
     mw.ids = decl_b(b, nm.f("dspark_expert_ids"), RAD_I32, { Q, d.top_k });
     mw.ew = decl_b(b, nm.f("dspark_expert_weights"), RAD_F32, { Q, d.top_k });
@@ -2127,10 +2268,12 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     mw.sorted = decl_b(b, nm.f("dspark_expert_sorted"), RAD_I32, { Q * d.top_k });
     mw.egu = bf("dspark_expert_gate_up", { Q * d.top_k, 2 * c.n_ff });
     mw.eff.x = bf("dspark_expert_ff", { Q * d.top_k, c.n_ff });
+
     mw.edn = bf("dspark_expert_down", { Q * d.top_k, D });
     if (g.n_ff > 0) {
         mw.sgu = bf("dspark_shared_gate_up", { Q, 2 * g.n_ff });
         mw.sff.x = bf("dspark_shared_ff", { Q, g.n_ff });
+
     }
     mw.sout = bf("dspark_shared_out", { Q, D });
     mw.sgate = bf("dspark_shared_one", { Q, 1 });
@@ -2186,12 +2329,15 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
         d.c_norm = rmsnorm(b, m, T, d.main_norm, D, d.c, d.cn);
         for (auto& L : d.st) {
             L.d_kv = linear(b, m, T, L.wkv, hd, D, d.cn, d.ckv);
-            L.d_kvn = rmsnorm(b, m, T, L.kv_norm, hd, d.ckv, d.ckvn);
-            L.d_kvrope = rope_rows(b, m, T, 1, hd, 0, d.ckvn, m.cs_a);
-            L.d_kvq = roundtrip(b, T, hd, 32, "fp8_e4m3", "ue8m0", d.ckvn);
+            L.d_kvf = norm_rope_rt(b, m, T, L.kv_norm, hd, 32, "fp8_e4m3", "ue8m0", d.ckv, d.ckvn, m.cs_a);
+            if (!L.d_kvf) {
+                L.d_kvn = rmsnorm(b, m, T, L.kv_norm, hd, d.ckv, d.ckvn);
+                L.d_kvrope = rope_rows(b, m, T, 1, hd, 0, d.ckvn, m.cs_a);
+                L.d_kvq = roundtrip(b, T, hd, 32, "fp8_e4m3", "ue8m0", d.ckvn);
+            }
             if (!d.kv && !(d.kv = rad_decl_kv_group(b, nm.f("kv_dspark"), &kd))) return RAD_E_INVAL;
             L.d_kvst = op(b, "kv_store", stp, {}, { d.ckvn }, {});
-            if (!L.d_kv || !L.d_kvn || !L.d_kvrope || !L.d_kvst) return RAD_E_INVAL;
+            if (!L.d_kv || (!L.d_kvf && (!L.d_kvn || !L.d_kvrope)) || !L.d_kvst) return RAD_E_INVAL;
         }
         if (!d.c_tab || !d.c_fc || !d.c_norm) return RAD_E_INVAL;
     }
@@ -2223,6 +2369,10 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                 {}, {}, { d.pre_f });
     d.pre1 = op(b, "fill", { RAD_RANGE("M", 1, Q), RAD_INT("n", 1), RAD_STR("dtype", "f32"), RAD_F64("value", 1.0) },
                 {}, {}, { d.pre_f });
+    if ((m.trim & kTrimOnes) && g.n_ff > 0)
+        d.shared_one = op(b, "fill", { RAD_RANGE("M", 1, Q), RAD_INT("n", 1),
+                                       RAD_STR("dtype", g.dtype), RAD_F64("value", 1.0) },
+                          {}, {}, { d.mw.sgate });
     d.q_tab = op(b, "rope_table",
                  { RAD_RANGE("M", 1, Q), RAD_INT("rot", c.rope), RAD_F64("theta", c.theta), RAD_F64("scale", 1.0),
                    RAD_STR("dtype", "f32") },
@@ -2234,12 +2384,36 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     d.apos_op = op(b, "add", { RAD_RANGE("M", 1, Q), RAD_INT("n", 1), RAD_STR("dtype", "i32") }, {}, { d.poff },
                    { d.apos });
     if (!d.embed || !d.expand || !d.pre0 || !d.pre1 || !d.q_tab || !d.poff_op || !d.apos_op) return RAD_E_INVAL;
-    for (auto& L : d.st) DS_TRY(dsp_stage_ops(b, m, L));
+    for (size_t si = 0; si < d.st.size(); ++si) DS_TRY(dsp_stage_ops(b, m, d.st[si], (int)si));
 
     /* ---- the head: the last stage's ffn gates collapse the streams, its norm, the trunk's lm_head */
-    d.contract = op(b, "mhc_collapse", { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_INT("hc", c.hc), RAD_STR("dtype", "bf16") },
-                    {}, { d.h0, d.pre_f }, { d.x });
-    d.fnorm = rmsnorm(b, m, Q, d.norm, D, d.x, d.fin);
+    if (!d.st.empty()) {
+        d.pcn_fin = post_collapse_norm(b, m, Q, d.norm, d.act.x, d.h1, d.h0, d.pre_f, d.x,
+                                       d.fin, d.post, d.comb);
+        if (d.pcn_fin && !m.zero && g.world == 4 && m.ar_pcn4) {
+            const int wmode = (!g.wire_exact && g.world == 4) ? 6 : 0;
+            d.ar_pcn_fin = ar_post_collapse_norm(b, m, Q, wmode, d.norm, d.act.x, d.h1, d.post,
+                                                 d.comb, d.h0, d.pre_f, d.x, d.fin);
+        }
+    }
+    if (!d.pcn_fin) d.cn_fin = collapse_norm(b, m, Q, d.norm, d.h0, d.pre_f, d.x, d.fin);
+    if (!d.pcn_fin && !d.cn_fin) {
+        d.contract = op(b, "mhc_collapse", { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_INT("hc", c.hc), RAD_STR("dtype", "bf16") },
+                        {}, { d.h0, d.pre_f }, { d.x });
+        d.fnorm = rmsnorm(b, m, Q, d.norm, D, d.x, d.fin);
+    }
+    if (!m.zero && g.world == 4 && m.ar_pcn4) {
+        const bool ti8 = !g.wire_exact && g.world == 4;
+        const int64_t ar_cap = std::min<int64_t>(Q, ar_pcn_rows(m));
+        for (size_t si = 0; si < d.st.size(); ++si) {
+            const bool has_next_ar = (si + 1 < d.st.size()) ? (d.st[si + 1].ar_pcn_a != 0)
+                                                            : (d.ar_pcn_fin != 0);
+            if (!has_next_ar) continue;
+            d.st[si].moe.ar_out = true;
+            d.st[si].moe.ar_out_take = ti8 ? kArOutBoth : kArOutExact;
+            d.st[si].moe.ar_out_rows = ar_cap;
+        }
+    }
     d.gather = op(b, "gather_rows", { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_STR("dtype", "bf16") }, {},
                   { d.fin }, { d.rows });
     const auto ht = m.wty.find(m.head);
@@ -2276,7 +2450,35 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                     RAD_INT("rank", d.rank), RAD_INT("n_vocab", c.n_vocab), RAD_INT("anchor_stride", d.block),
                     RAD_STR("dtype", "bf16") },
                   { d.mk1, d.mk2 }, { d.cand_, d.unary }, { d.tokens });
-    if (!d.contract || !d.fnorm || !d.gather || !d.head || !d.topk || !d.select) return RAD_E_INVAL;
+    if ((!d.pcn_fin && !d.cn_fin && (!d.contract || !d.fnorm)) || !d.gather || !d.head || !d.topk || !d.select)
+        return RAD_E_INVAL;
+    if (ctx->draft_coupling) {
+        if (d.block > RAD_MTP_COUPLE_MAX_ROUNDS || R > RAD_DFLASH_COUPLE_MAX_K ||
+            d.rank % RAD_DFLASH_EDGE_PARTS || d.rank > RAD_DFLASH_COUPLE_MAX_R) {
+            rad_note(b, "--draft-coupling on: DSpark's coupled walk takes at most %d drafts, %d "
+                        "candidates and a Markov rank that is a multiple of %d up to %d",
+                     RAD_MTP_COUPLE_MAX_ROUNDS, RAD_DFLASH_COUPLE_MAX_K, RAD_DFLASH_EDGE_PARTS,
+                     RAD_DFLASH_COUPLE_MAX_R);
+            return RAD_E_UNSUPPORTED;
+        }
+        constexpr double q_temp = 0.95;
+        d.couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
+                                { g.max_seqs, (int64_t)RAD_MTP_COUPLE_DRAW_WORDS }, RAD_BUF_PERSIST);
+        d.couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
+                                { d.block, g.max_seqs, (int64_t)RAD_MTP_COUPLE_STATE_WORDS },
+                                RAD_BUF_PERSIST);
+        d.couple = op(b, "dflash_couple_propose",
+                      { RAD_RANGE("M", 1, g.max_seqs), RAD_INT("steps", d.block),
+                        RAD_INT("top_k", R), RAD_INT("rank", d.rank),
+                        RAD_INT("n_vocab", c.n_vocab), RAD_INT("anchor_stride", d.block),
+                        RAD_INT("max_rounds", d.block), RAD_F64("q_temp", q_temp) },
+                      { d.mk1, d.mk2 }, { d.cand_, d.unary, d.couple_draws, d.tokens },
+                      { d.tokens, d.couple_state });
+        if (!d.couple_draws || !d.couple_state || !d.couple) return RAD_E_INVAL;
+        rad_note(b, "DSpark coupled: the walk samples x~Q (FP64 softmax / %g over top 8 of %lld) "
+                    "at each of %lld positions; maximal coupling at verify",
+                 q_temp, (long long)R, (long long)d.block);
+    }
     /* The full-vocabulary walk beside it, under dspark-walk (dsp_walk_form). Every
      * rank scores its own vocabulary shard (the head's logits are vocab-sharded) and the ranks agree on each
      * step's token through one all_gather of a u64 key (in a 16-byte slot) a sequence: the score's ordered bits
@@ -2285,7 +2487,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
      * reference op dflash_markov_greedy_f32 over the whole vocabulary. Declared after the top-K walk, so the
      * planner keeps the logits live to the last step. Where no loaded kernel serves it, nothing is issued and
      * the top-K walk runs. */
-    if (const int wform = dsp_walk_form(ctx); wform >= 0) {
+    if (const int wform = dsp_walk_form(ctx); !ctx->draft_coupling && wform >= 0) {
         d.wseqs = Q / d.block;
         d.wform = wform;
         const int64_t KR = ds41walk::plane_rows(d.block, d.wseqs);
@@ -2444,15 +2646,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     } else if (g.world == 2 || g.world == 4) {
         DS_TRY(ep_order_build(b, m, ctx->expert_split));
     }
-    if (m.tp_iqr && (g.attn_world != g.world || !g.wire_exact || g.max_spec || m.dsp.on ||
-                     (ctx->kv_dtype && ctx->kv_dtype != RAD_BF16) ||
+    if (m.tp_iqr && (g.attn_world != g.world || !g.wire_exact ||
+                     (g.max_spec && (!m.dsp.on || g.max_spec != 5 || !ctx->draft_coupling)) ||
                      c.n_embd % RAD_SCALE_GROUP || c.n_ff % RAD_SCALE_GROUP ||
                      g.n_ff % RAD_SCALE_GROUP || m.sh_lo % RAD_SCALE_GROUP ||
                      m.sh_hi % RAD_SCALE_GROUP)) {
         fprintf(stderr, "radiance: deepseek41: mixed-rate IQR needs full attention, exact reductions, "
-                        "bf16 KV, no drafting and aligned shared expert slices\n");
+                        "BF16/FP8 KV, aligned shared slices and either no draft or five coupled DSpark tokens\n");
         return RAD_E_UNSUPPORTED;
     }
+    // Derive the same program from locked settings on all processes, including sizing.
+    m.dedup_q = m.tp_iqr;
+    m.qkv_multi = m.tp_iqr && (m.dsp.on || ctx->kv_dtype == RAD_F8E4M3);
+    m.ar_pcn4 = m.qkv_multi && g.world == 4;
+    if (m.tp_iqr && m.dsp.on) m.dsp.cand = 32;
     DS_TRY(buffers(b, m));
     /* The drafter's source rows, one hc-mean row a target layer, written by the trunk step. */
     if (m.dsp.on && !m.zero &&
@@ -2581,26 +2788,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.calib_hi = ctx->calib_layer_hi > ctx->calib_layer_lo ? ctx->calib_layer_hi : (int)c.n_layer;
     }
     for (int l = 0; l < c.n_layer; ++l) DS_TRY(layer(b, m, m.layers[(size_t)l], l));
-    /* A layer whose next consumer declared the fused form can hand it the sum. The MoE block
-     * skips its own all-reduce only while the step is inside that form's row cap, so a wide
-     * prefill still reduces on its own and the plain post_collapse_norm runs. */
-    if (ar_pcn_world(m)) {
-        for (size_t i = 0; i + 1 < m.layers.size(); ++i) {
-            if (!m.layers[i + 1].ar_pcn_a) continue;
-            m.layers[i].moe.ar_out = true;
-            m.layers[i].moe.ar_out_take = kArOutExact;
-            /* The block is told the fused form's own bound at every world. Brilliance (dsar4,
-             * 2026-12-13): this was set only off four ranks, on the view that ar_exact_write_takes
-             * hands the sum over at four. It does, but only up to ar_wide_write_rows (max-num-seqs
-             * x (1 + spec), 2 on the four-card profile), while the step issues ar_pcn_a up to
-             * kArPcnMaxRows. A step of 3..32 rows then had the block reduce x and ar_pcn_a reduce
-             * it again: every layer's delta four times over, and diffuse first tokens on short
-             * prompts. With the same bound on both sides exactly one of them reduces. */
-            m.layers[i].moe.ar_out_rows = kArPcnMaxRows;
-        }
-    }
     m.pcn_fin = post_collapse_norm(b, m, T, m.final_gain, m.act.x, m.h1, m.h0, m.pre_f, m.xcol,
                                    m.final_hidden);
+    if (m.pcn_fin && m.ar_pcn4)
+        m.ar_pcn_fin = ar_post_collapse_norm(b, m, T, 0, m.final_gain, m.act.x, m.h1, m.post,
+                                             m.comb, m.h0, m.pre_f, m.xcol, m.final_hidden);
+    // One owner for each reduction. A wider prefill keeps its separate all-reduce.
+    if (ar_pcn_world(m)) {
+        for (size_t i = 0; i < m.layers.size(); ++i) {
+            if (!(i + 1 < m.layers.size() ? m.layers[i + 1].ar_pcn_a : m.ar_pcn_fin)) continue;
+            auto& moe = m.layers[i].moe;
+            moe.ar_out = true;
+            moe.ar_out_take = kArOutExact;
+            moe.ar_out_rows = ar_pcn_rows(m);
+        }
+    }
     if (!m.pcn_fin)
         m.cn_fin = collapse_norm(b, m, T, m.final_gain, m.h0, m.pre_f, m.xcol, m.final_hidden);
     if (!m.pcn_fin && !m.cn_fin) {
@@ -2660,12 +2862,31 @@ static void dsp_context(RadCtx* x, Model& m, const RadBatch* batch) {
     RAD_ISSUE_N(x, d.c_norm, T, brows(d.c, T), RAD_W(d.main_norm), brows(d.cn, T));
     for (const auto& L : d.st) {
         lin_issue(x, m, L.d_kv, T, brows(d.cn, T), L.wkv, brows(d.ckv, T));
-        RAD_ISSUE_N(x, L.d_kvn, T, brows(d.ckv, T), RAD_W(L.kv_norm), brows(d.ckvn, T));
-        RAD_ISSUE_N(x, L.d_kvrope, T, brows(d.ckvn, T), brows(m.cs_a, g.max_ctx), pos);
-        if (L.d_kvq) RAD_ISSUE_N(x, L.d_kvq, T, brows(d.ckvn, T));
+        if (L.d_kvf) {
+            RAD_ISSUE_N(x, L.d_kvf, T, brows(d.ckv, T), RAD_W(L.kv_norm), brows(d.ckvn, T),
+                        brows(m.cs_a, g.max_ctx), pos);
+        } else {
+            RAD_ISSUE_N(x, L.d_kvn, T, brows(d.ckv, T), RAD_W(L.kv_norm), brows(d.ckvn, T));
+            RAD_ISSUE_N(x, L.d_kvrope, T, brows(d.ckvn, T), brows(m.cs_a, g.max_ctx), pos);
+            if (L.d_kvq) RAD_ISSUE_N(x, L.d_kvq, T, brows(d.ckvn, T));
+        }
         RAD_ISSUE_N(x, L.d_kvst, T, bcol(d.ckvn, 0, hd / 2, T), bcol(d.ckvn, hd / 2, hd / 2, T),
                     praw(kb->slot_mapping, RAD_I32, T), kv_cache(d.kv, L.l));
     }
+}
+
+struct DspMixBeside {
+    const Layer* L;
+    const Dsp* d;
+    int64_t T;
+};
+static void dsp_mix_f_beside(RadCtx* x, void* a) {
+    const DspMixBeside& p = *(const DspMixBeside*)a;
+    const Layer& L = *p.L;
+    const Dsp& d = *p.d;
+    const int64_t T = p.T;
+    RAD_ISSUE_N(x, L.mix_f, T, brows(d.h1, T), RAD_W(L.hc_f_fn), RAD_W(L.hc_f_scale),
+                RAD_W(L.hc_f_base), brows(d.pre_f, T), brows(d.post, T), brows(d.comb, T));
 }
 
 /* The drafter's query pass (draft_pass > 0): `block` rows a drafting sequence, the anchor first. */
@@ -2693,54 +2914,143 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     for (int64_t i = 0; i < c.hc; ++i) RAD_ISSUE_N(x, d.expand, T, brows(d.x, T), bcol(d.h0, i * D, D, T));
     RAD_ISSUE_N(x, d.pre0, T, brows(d.pre_f, T));
     RAD_ISSUE_N(x, d.pre1, T, bcol(d.pre_f, 0, 1, T));
+    if (d.shared_one) RAD_ISSUE_N(x, d.shared_one, T, brows(d.mw.sgate, T));
     RAD_ISSUE_N(x, d.q_tab, T, pos, brows(m.cs_a, g.max_ctx));
     RAD_ISSUE_N(x, d.poff_op, T, brows(d.poff, T));
     RAD_ISSUE_N(x, d.apos_op, T, pos, brows(d.poff, T), brows(d.apos, T));
 
-    for (const auto& L : d.st) {
-        RAD_ISSUE_N(x, L.mix_a, T, brows(d.h0, T), RAD_W(L.hc_a_fn), RAD_W(L.hc_a_scale), RAD_W(L.hc_a_base),
-                    brows(d.pre_a, T), brows(d.post, T), brows(d.comb, T));
-        RAD_ISSUE_N(x, L.col_a, T, brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T));
+    for (size_t si = 0; si < d.st.size(); ++si) {
+        const auto& L = d.st[si];
+        const bool late = !m.zero;
+        const auto mix_a = [&] {
+            RAD_ISSUE_N(x, L.mix_a, T, brows(d.h0, T), RAD_W(L.hc_a_fn), RAD_W(L.hc_a_scale),
+                        RAD_W(L.hc_a_base), brows(d.pre_a, T), brows(d.post, T), brows(d.comb, T));
+        };
+        if (L.cn_a)
+            RAD_ISSUE_N(x, L.cn_a, T, brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T),
+                        RAD_W(L.attn_norm), brows(d.xn, T));
+        else if (L.col_a)
+            RAD_ISSUE_N(x, L.col_a, T, brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T));
+        if (!late) mix_a();
         if (m.zero) {
             RAD_ISSUE_N(x, L.attn_fill, T, brows(d.attn_out, T));
         } else {
-            RAD_ISSUE_N(x, L.norm_a, T, brows(d.x, T), RAD_W(L.attn_norm), brows(d.xn, T));
-            lin_issue(x, m, L.q_a, T, brows(d.xn, T), L.wq_a, brows(d.qr, T));
-            RAD_ISSUE_N(x, L.q_an, T, brows(d.qr, T), RAD_W(L.q_norm), brows(d.qrn, T));
-            lin_issue(x, m, L.q_b, T, brows(d.qrn, T), L.wq_b, brows(d.q, T));
-            RAD_ISSUE_N(x, L.q_rope, T, brows(d.q, T), brows(m.cs_a, g.max_ctx), pos);
-            lin_issue(x, m, L.kv_g, T, brows(d.xn, T), L.wkv, brows(d.kv_, T));
-            RAD_ISSUE_N(x, L.kv_n, T, brows(d.kv_, T), RAD_W(L.kv_norm), brows(d.kvn, T));
-            RAD_ISSUE_N(x, L.kv_rope, T, brows(d.kvn, T), brows(m.cs_a, g.max_ctx), pos);
-            if (L.kv_q) RAD_ISSUE_N(x, L.kv_q, T, brows(d.kvn, T));
+            if (L.norm_a) RAD_ISSUE_N(x, L.norm_a, T, brows(d.x, T), RAD_W(L.attn_norm), brows(d.xn, T));
+            if (L.qkv_multi && L.qkv_multi_q && T <= 16) {
+                const RadOperand aq = brows(m.dense_i8.at(D).q8, T);
+                const RadOperand as = brows(m.dense_i8.at(D).s8, T);
+                RAD_ISSUE_N(x, L.qkv_multi_q, T, brows(d.xn, T), aq, as);
+                RAD_ISSUE_N(x, L.qkv_multi, T, aq, as, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                            RAD_W(L.wq_a), RAD_W(m.wsc.at(L.wq_a)), RAD_W(L.wkv), RAD_W(m.wsc.at(L.wkv)),
+                            RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                            brows(d.qr, T), brows(d.kv_, T), RAD_NONE, RAD_NONE, RAD_NONE);
+                RAD_ISSUE_N(x, L.q_an, T, brows(d.qr, T), RAD_W(L.q_norm), brows(d.qrn, T));
+                lin_issue(x, m, L.q_b, T, brows(d.qrn, T), L.wq_b, brows(d.q, T));
+                RAD_ISSUE_N(x, L.q_rope, T, brows(d.q, T), brows(m.cs_a, g.max_ctx), pos);
+            } else {
+                lin_issue(x, m, L.q_a, T, brows(d.xn, T), L.wq_a, brows(d.qr, T));
+                if (m.dedup_q) {
+                    const bool rq = m.qops.count(L.q_a) != 0 && m.wdt.count(L.wq_a) != 0 &&
+                                    m.wdt.count(L.wkv) != 0 &&
+                                    std::strcmp(m.wdt.at(L.wq_a), m.wdt.at(L.wkv)) == 0;
+                    lin_issue(x, m, L.kv_g, T, brows(d.xn, T), L.wkv, brows(d.kv_, T), rq);
+                    RAD_ISSUE_N(x, L.q_an, T, brows(d.qr, T), RAD_W(L.q_norm), brows(d.qrn, T));
+                    lin_issue(x, m, L.q_b, T, brows(d.qrn, T), L.wq_b, brows(d.q, T));
+                    RAD_ISSUE_N(x, L.q_rope, T, brows(d.q, T), brows(m.cs_a, g.max_ctx), pos);
+                } else {
+                    RAD_ISSUE_N(x, L.q_an, T, brows(d.qr, T), RAD_W(L.q_norm), brows(d.qrn, T));
+                    lin_issue(x, m, L.q_b, T, brows(d.qrn, T), L.wq_b, brows(d.q, T));
+                    RAD_ISSUE_N(x, L.q_rope, T, brows(d.q, T), brows(m.cs_a, g.max_ctx), pos);
+                    lin_issue(x, m, L.kv_g, T, brows(d.xn, T), L.wkv, brows(d.kv_, T));
+                }
+            }
+            if (L.kv_f) {
+                RAD_ISSUE_N(x, L.kv_f, T, brows(d.kv_, T), RAD_W(L.kv_norm), brows(d.kvn, T),
+                            brows(m.cs_a, g.max_ctx), pos);
+            } else {
+                RAD_ISSUE_N(x, L.kv_n, T, brows(d.kv_, T), RAD_W(L.kv_norm), brows(d.kvn, T));
+                RAD_ISSUE_N(x, L.kv_rope, T, brows(d.kvn, T), brows(m.cs_a, g.max_ctx), pos);
+                if (L.kv_q) RAD_ISSUE_N(x, L.kv_q, T, brows(d.kvn, T));
+            }
             /* The block's keys past the committed end; the next context pass overwrites them. */
             RAD_ISSUE_N(x, L.kv_st, T, bcol(d.kvn, 0, hd / 2, T), bcol(d.kvn, hd / 2, hd / 2, T),
                         praw(kb->slot_mapping, RAD_I32, T), kv_cache(d.kv, L.l));
             RAD_ISSUE_N(x, L.attn, T, brows(d.q, T), kv_cache(d.kv, L.l),
                         praw2(kb->block_table, RAD_I32, S, kb->block_table_pitch), praw(kb->seqused, RAD_I32, S),
                         RAD_NONE, RAD_NONE, RAD_NONE, brows(d.apos, T), cu, RAD_W(L.sinks), brows(d.o, T));
-            RAD_ISSUE_N(x, L.o_rope, T, brows(d.o, T), brows(m.cs_a, g.max_ctx), pos);
-            if (L.o_q) RAD_ISSUE_N(x, L.o_q, T, brows(d.o, T));
+            if (L.o_f) {
+                RAD_ISSUE_N(x, L.o_f, T, brows(d.o, T), brows(m.cs_a, g.max_ctx), pos);
+            } else {
+                RAD_ISSUE_N(x, L.o_rope, T, brows(d.o, T), brows(m.cs_a, g.max_ctx), pos);
+                if (L.o_q) RAD_ISSUE_N(x, L.o_q, T, brows(d.o, T));
+            }
             const int64_t gd = HD / m.gr;
             for (int j = 0; j < m.gr; ++j)
                 lin_issue(x, m, L.o_a[(size_t)j], T, bcol(d.o, j * gd, gd, T), L.wo_a[(size_t)j],
                           bcol(d.oa, j * c.o_rank, c.o_rank, T));
+            if (late) mix_a();
             lin_issue(x, m, L.o_b, T, brows(d.oa, T), L.wo_b, brows(d.attn_out, T));
         }
-        if (L.ar_attn) RAD_ISSUE_N(x, L.ar_attn, T * D, brows(d.attn_out, T), RAD_NONE);
-        RAD_ISSUE_N(x, L.post_a, T, brows(d.attn_out, T), brows(d.h0, T), brows(d.post, T), brows(d.comb, T),
-                    brows(d.h1, T));
-        RAD_ISSUE_N(x, L.mix_f, T, brows(d.h1, T), RAD_W(L.hc_f_fn), RAD_W(L.hc_f_scale), RAD_W(L.hc_f_base),
-                    brows(d.pre_f, T), brows(d.post, T), brows(d.comb, T));
-        RAD_ISSUE_N(x, L.col_f, T, brows(d.h1, T), brows(d.pre_a, T), brows(d.x, T));
-        RAD_ISSUE_N(x, L.norm_f, T, brows(d.x, T), RAD_W(L.ffn_norm), brows(d.act.x, T));
-        L.moe.step(x, batch);
-        RAD_ISSUE_N(x, L.post_f, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T), brows(d.comb, T),
-                    brows(d.h0, T));
+        const bool ar_f = L.ar_pcn_f && T <= ar_pcn_rows(m);
+        if (L.ar_attn && !ar_f) RAD_ISSUE_N(x, L.ar_attn, T * D, brows(d.attn_out, T), RAD_NONE);
+        if (ar_f)
+            RAD_ISSUE_N(x, L.ar_pcn_f, T, brows(d.attn_out, T), brows(d.h0, T), brows(d.post, T),
+                        brows(d.comb, T), brows(d.h1, T), brows(d.pre_a, T), brows(d.x, T),
+                        RAD_W(L.ffn_norm), brows(d.act.x, T));
+        else if (L.pcn_f)
+            RAD_ISSUE_N(x, L.pcn_f, T, brows(d.attn_out, T), brows(d.h0, T), brows(d.post, T),
+                        brows(d.comb, T), brows(d.h1, T), brows(d.pre_a, T), brows(d.x, T),
+                        RAD_W(L.ffn_norm), brows(d.act.x, T));
+        else {
+            RAD_ISSUE_N(x, L.post_a, T, brows(d.attn_out, T), brows(d.h0, T), brows(d.post, T),
+                        brows(d.comb, T), brows(d.h1, T));
+            if (L.cn_f) {
+                RAD_ISSUE_N(x, L.cn_f, T, brows(d.h1, T), brows(d.pre_a, T), brows(d.x, T),
+                            RAD_W(L.ffn_norm), brows(d.act.x, T));
+            } else {
+                RAD_ISSUE_N(x, L.col_f, T, brows(d.h1, T), brows(d.pre_a, T), brows(d.x, T));
+                RAD_ISSUE_N(x, L.norm_f, T, brows(d.x, T), RAD_W(L.ffn_norm), brows(d.act.x, T));
+            }
+        }
+
+        if (L.quant_f)
+            RAD_ISSUE_N(x, L.quant_f, T, brows(d.mw.h.x, T), brows(d.mw.h.q, T), brows(d.mw.h.s, T));
+        DspMixBeside dmb{ &L, &d, T };
+        MoeQ::Beside dbs;
+        dbs.fn = dsp_mix_f_beside;
+        dbs.arg = &dmb;
+        L.moe.step(x, batch, dbs);
+        const Layer* nx = si + 1 < d.st.size() ? &d.st[si + 1] : nullptr;
+        const bool hand_ar = L.moe.ar_out && T <= L.moe.ar_out_rows;
+        if (nx && nx->ar_pcn_a && hand_ar)
+            RAD_ISSUE_N(x, nx->ar_pcn_a, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T),
+                        brows(d.comb, T), brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T),
+                        RAD_W(nx->attn_norm), brows(d.xn, T));
+        else if (nx && nx->pcn_a)
+            RAD_ISSUE_N(x, nx->pcn_a, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T),
+                        brows(d.comb, T), brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T),
+                        RAD_W(nx->attn_norm), brows(d.xn, T));
+        else if (!nx && d.ar_pcn_fin && hand_ar)
+            RAD_ISSUE_N(x, d.ar_pcn_fin, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T),
+                        brows(d.comb, T), brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T),
+                        RAD_W(d.norm), brows(d.fin, T));
+        else if (!nx && d.pcn_fin)
+            RAD_ISSUE_N(x, d.pcn_fin, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T),
+                        brows(d.comb, T), brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T),
+                        RAD_W(d.norm), brows(d.fin, T));
+        else
+            RAD_ISSUE_N(x, L.post_f, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T),
+                        brows(d.comb, T), brows(d.h0, T));
     }
 
-    RAD_ISSUE_N(x, d.contract, T, brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T));
-    RAD_ISSUE_N(x, d.fnorm, T, brows(d.x, T), RAD_W(d.norm), brows(d.fin, T));
+    if (d.pcn_fin) {
+    } else if (d.cn_fin) {
+        RAD_ISSUE_N(x, d.cn_fin, T, brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T),
+                    RAD_W(d.norm), brows(d.fin, T));
+    } else {
+        RAD_ISSUE_N(x, d.contract, T, brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T));
+        RAD_ISSUE_N(x, d.fnorm, T, brows(d.x, T), RAD_W(d.norm), brows(d.fin, T));
+    }
     const int64_t N = batch->n_out;
     if (N <= 0) return;
     RAD_ISSUE_N(x, d.gather, N, brows(d.fin, T), praw(batch->out_ids, RAD_I32, N), brows(d.rows, N));
@@ -2778,6 +3088,11 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     }
     RAD_ISSUE_N(x, d.select, S, brows(d.cand_, N), brows(d.unary, N), RAD_NONE, praw(batch->token_ids, RAD_I32, T),
                 RAD_W(d.mk1), RAD_W(d.mk2), brows(d.tokens, S));
+    if (d.couple)
+        RAD_ISSUE_N(x, d.couple, S, brows(d.cand_, N), brows(d.unary, N), RAD_NONE,
+                    praw(batch->token_ids, RAD_I32, T), RAD_W(d.mk1), RAD_W(d.mk2),
+                    praw(batch->seq_ids, RAD_I32, S), brows(d.couple_draws, S),
+                    brows(d.tokens, S), RAD_B(d.couple_state));
 }
 
 /* The ffn connection's mix, issued by the MoE block behind its routed gate_up (MoeQ::Beside). */
@@ -2932,7 +3247,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                             RAD_W(L.attn_norm), brows(m.xn, T));
             /* 0 under pcn_a: issued for the previous post_f. The attention-zero rank's fused
              * form (three ranks, opted in) has collapsed already on the steps that took it. */
-            else if (L.col_a && !(m.zero && L.ar_pcn_a && T <= kArPcnMaxRows))
+            else if (L.col_a && !(m.zero && L.ar_pcn_a && T <= ar_pcn_rows(m)))
                 RAD_ISSUE_N(x, L.col_a, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T));
         };
         col_a();
@@ -2977,11 +3292,27 @@ static void step(RadCtx* x, const RadBatch* batch) {
              * is in the other chain, so a recorded pass can leave it unordered behind it (the
              * tape's hazard check) and the two chains' dispatches overlap; one after the other,
              * every op but kv_g waits for the one before. Same kernels on the same operands. */
-            const auto q_a = [&] { lin_issue(x, m, L.q_a, T, brows(m.xn, T), L.wq_a, brows(m.qr, T)); };
+            const auto same_q = [&](rad_op h0, rad_weight w0, rad_weight w1) {
+                if (!m.dedup_q || !m.qops.count(h0) || !m.wdt.count(w0) || !m.wdt.count(w1))
+                    return false;
+                const bool rot0 = std::strcmp(m.wdt.at(w0), "i8a8") != 0;
+                const bool rot1 = std::strcmp(m.wdt.at(w1), "i8a8") != 0;
+                return rot0 == rot1;
+            };
+            const auto q_a = [&] {
+                const bool rq = L.src && !ctail && same_q(L.c_gemm, L.comp_w, L.wq_a);
+                lin_issue(x, m, L.q_a, T, brows(m.xn, T), L.wq_a, brows(m.qr, T), rq);
+            };
             const auto q_an = [&] { RAD_ISSUE_N(x, L.q_an, T, brows(m.qr, T), RAD_W(L.q_norm), brows(m.qrn, T)); };
-            const auto q_b = [&] { lin_issue(x, m, L.q_b, T, brows(m.qrn, T), L.wq_b, brows(m.q, T)); };
+            const auto q_b = [&] {
+                const bool rq = L.i_score && same_q(L.i_q, L.iq_w, L.wq_b);
+                lin_issue(x, m, L.q_b, T, brows(m.qrn, T), L.wq_b, brows(m.q, T), rq);
+            };
             const auto q_rope = [&] { RAD_ISSUE_N(x, L.q_rope, T, brows(m.q, T), brows(cs, g.max_ctx), pos); };
-            const auto kv_g = [&] { lin_issue(x, m, L.kv_g, T, brows(m.xn, T), L.wkv, brows(m.kv, T)); };
+            const auto kv_g = [&] {
+                const bool rq = same_q(L.q_a, L.wq_a, L.wkv);
+                lin_issue(x, m, L.kv_g, T, brows(m.xn, T), L.wkv, brows(m.kv, T), rq);
+            };
             /* The window key's norm, rope and round trip: one op (kv_f) where declared, else
              * kv_n here and kv_rope / kv_q at the next two points. */
             const auto kv_n = [&] {
@@ -3117,13 +3448,41 @@ static void step(RadCtx* x, const RadBatch* batch) {
              * over. Beside q_an it would hold up q_b, which is ordered behind q_an and so waits for
              * every dispatch in flight; issued after q_b it joins q_b's dispatches and runs under
              * that GEMV instead. The unfused key norm stays beside q_an, which it does not outlast. */
-            c_gemm();
-            q_a(); kv_g();
+            const bool use_qkv_m = L.qkv_multi && L.qkv_multi_q && T <= 16;
+            const bool use_qb_m = L.qb_multi && L.qb_multi_q && T <= 16;
+            if (use_qkv_m) {
+                if (L.src && !L.qkv_multi_has_c) c_gemm();
+                const RadOperand aq = brows(m.dense_i8.at(D).q8, T);
+                const RadOperand as = brows(m.dense_i8.at(D).s8, T);
+                RAD_ISSUE_N(x, L.qkv_multi_q, T, brows(m.xn, T), aq, as);
+                RAD_ISSUE_N(x, L.qkv_multi, T, aq, as, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                            RAD_W(L.wq_a), RAD_W(m.wsc.at(L.wq_a)), RAD_W(L.wkv), RAD_W(m.wsc.at(L.wkv)),
+                            L.qkv_multi_has_c ? RAD_W(L.comp_w) : RAD_NONE,
+                            L.qkv_multi_has_c ? RAD_W(m.wsc.at(L.comp_w)) : RAD_NONE,
+                            RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                            brows(m.qr, T), brows(m.kv, T),
+                            L.qkv_multi_has_c ? brows(m.pooled, T) : RAD_NONE,
+                            RAD_NONE, RAD_NONE);
+            } else {
+                c_gemm();
+                q_a(); kv_g();
+            }
             i_w(); c_work();
             q_an();
             if (!L.kv_f) kv_n();
-            i_q(); c_pool();
-            q_b();
+            if (use_qb_m) {
+                c_pool();
+                const RadOperand aq = brows(m.dense_i8.at(c.q_lora).q8, T);
+                const RadOperand as = brows(m.dense_i8.at(c.q_lora).s8, T);
+                RAD_ISSUE_N(x, L.qb_multi_q, T, brows(m.qrn, T), aq, as);
+                RAD_ISSUE_N(x, L.qb_multi, T, aq, as, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                            RAD_W(L.iq_w), RAD_W(m.wsc.at(L.iq_w)), RAD_W(L.wq_b), RAD_W(m.wsc.at(L.wq_b)),
+                            RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                            brows(m.iq, T), brows(m.q, T), RAD_NONE, RAD_NONE, RAD_NONE);
+            } else {
+                i_q(); c_pool();
+                q_b();
+            }
             if (L.kv_f) kv_n();
             kv_rope();
             if (!L.src) i_rope();   /* at a source it reads the angles c_tab rewrites */
@@ -3162,8 +3521,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
             if (late) mix_a();
             lin_issue(x, m, L.o_b, T, brows(m.oa, T), L.wo_b, brows(m.attn_out, T));
         }
-        /* A wider step keeps the separate all-reduce, on every rank alike (kArPcnMaxRows). */
-        const bool ar_f = L.ar_pcn_f && T <= kArPcnMaxRows;
+        /* A wider step keeps the separate all-reduce, on every rank alike (ar_pcn_rows(m)). */
+        const bool ar_f = L.ar_pcn_f && T <= ar_pcn_rows(m);
         if (L.ar_attn && !ar_f) RAD_ISSUE_N(x, L.ar_attn, T * D, brows(m.attn_out, T), RAD_NONE);
         if (ar_f)
             RAD_ISSUE_N(x, L.ar_pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
@@ -3192,6 +3551,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
             }
         };
         col_f();
+
         MixBeside mb{ &L, &m, T };
         MoeQ::Beside bs;
         bs.fn = mix_f_beside;
@@ -3199,9 +3559,9 @@ static void step(RadCtx* x, const RadBatch* batch) {
         L.moe.step(x, batch, bs);
         /* post_f, or post_f with the next collapse + norm (the next layer's pcn_a, or pcn_fin). */
         const Layer* nx = L.l + 1 < c.n_layer ? &m.layers[(size_t)L.l + 1] : nullptr;
-        /* The fused form only while the step fits its cap. A wider prefill keeps the plain op,
-         * and the MoE block has not skipped its all-reduce (ar_taken uses the same row bound). */
-        if (nx && nx->ar_pcn_a && T <= kArPcnMaxRows)
+        const bool hand_ar = L.moe.ar_out && T <= L.moe.ar_out_rows;
+        /* The fused form only while the step fits its cap, matching L.moe.issues_ar(T) identically. */
+        if (nx && nx->ar_pcn_a && hand_ar)
             RAD_ISSUE_N(x, nx->ar_pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
                         RAD_W(nx->attn_norm), brows(m.xn, T));
@@ -3209,6 +3569,10 @@ static void step(RadCtx* x, const RadBatch* batch) {
             RAD_ISSUE_N(x, nx->pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
                         RAD_W(nx->attn_norm), brows(m.xn, T));
+        else if (!nx && m.ar_pcn_fin && hand_ar)
+            RAD_ISSUE_N(x, m.ar_pcn_fin, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
+                        brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
+                        RAD_W(m.final_gain), brows(m.final_hidden, T));
         else if (!nx && m.pcn_fin)
             RAD_ISSUE_N(x, m.pcn_fin, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),

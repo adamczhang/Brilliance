@@ -1533,6 +1533,10 @@ struct HostChain {
         }
         const int bs = s.build_step(reqs, step_no++);
         if (bs < 0) return bs;
+        return run_staged(lg, out);
+    }
+
+    int run_staged(const std::vector<float>& lg, std::vector<int32_t>* out) {
         int64_t n = 0;
         s.staged_params(&n);
         if ((int64_t)lg.size() != n * nv) return RAD_E_SHAPE;
@@ -3779,6 +3783,72 @@ TEST(traversal_verification_walks_the_staged_chain_through_the_sampler) {
     CHECK_EQ(tok[1], 22);
     CHECK_EQ(tok[2], 23);
     CHECK_EQ(tok[3], 9);
+}
+
+/* DSpark shape, with no requests on the follower. A greedy row shifts the
+ * chain's root. The bonus and greedy rows must arrive without bound states. */
+TEST(ppc_replays_the_leaders_five_draft_traversal_without_follower_requests) {
+    HostChain leader(64, 2, 5, nullptr, 8, "spechub.so", true, false, true);
+    HostChain follower(64, 2, 5, nullptr, 8, "spechub.so", true, false, true);
+    NEED_CHAIN(leader)
+    NEED_CHAIN(follower)
+    leader.s.set_peer_windows({follower.s.window()});
+    Request greedy = make_req(6, {1}, greedy_params());
+    const int32_t draft[] = {21, 22, 23, 24, 25};
+    Request r = bind_couple_req(leader, 7, {1, 2, 3}, draft, 5);
+    std::vector<float> logits(7 * 64, 0.0f);
+    for (int i = 0; i < 7; ++i) logits[i * 64 + 20 + i] = 20.0f;
+    std::vector<int32_t> expected, actual;
+    REQUIRE_OK(leader.step({&greedy, &r}, logits, &expected));
+    REQUIRE(leader.s.staged_any_couple());
+    std::vector<uint8_t> packet((size_t)leader.s.packet_bound(0));
+    const int64_t cap = (int64_t)packet.size();
+    CHECK_EQ(leader.s.write_packet(0, packet.data(), cap, 1, 1, RAD_OK), RAD_E_STATE);
+    const int64_t n = leader.s.write_packet(0, packet.data(), cap, 1, 0, RAD_OK);
+    REQUIRE(n > 0 && n <= cap);
+    RadBatch batch{};
+    batch.n_out = 7;
+    bool skip = false;
+    REQUIRE_OK(follower.s.load_packet(packet.data(), n, 1, &skip, &batch));
+    CHECK(!skip && !follower.s.has_request(r.id));
+    REQUIRE(follower.s.staged_any_couple());
+    for (int i = 0; i < 7; ++i)
+        CHECK_EQ(std::memcmp(&leader.s.staged_couple(i), &follower.s.staged_couple(i),
+                             sizeof(RadMtpCoupleState)), 0);
+    REQUIRE_OK(follower.run_staged(logits, &actual));
+    CHECK(actual == expected);
+    CHECK_EQ(follower.s.staged_couple_issued_step(), 0);
+    CHECK_EQ(follower.s.staged_couple(0).status, 0);
+    CHECK_EQ(follower.s.staged_couple(6).status, 0);
+    for (int i = 1; i <= 5; ++i) CHECK_EQ(follower.s.staged_couple(i).round, i);
+
+    batch.step = 1;
+    CHECK_EQ(follower.s.load_packet(packet.data(), n, 1, &skip, &batch), RAD_E_STATE);
+    batch.step = 0;
+    CHECK_EQ(follower.s.load_packet(packet.data(), n - 1, 1, &skip, &batch), RAD_E_STATE);
+    /* A checksum-valid packet whose last child names the wrong token. */
+    ppc::SampHdr h{};
+    std::memcpy(&h, packet.data(), sizeof h);
+    packet[(size_t)n - sizeof(int32_t)] ^= 1;
+    h.checksum = ppc::fnv1a(packet.data() + sizeof h, h.payload_bytes);
+    std::memcpy(packet.data(), &h, sizeof h);
+    CHECK_EQ(follower.s.load_packet(packet.data(), n, 1, &skip, &batch), RAD_E_STATE);
+    REQUIRE_OK(leader.s.build_greedy(0));
+    const int64_t ng = leader.s.write_packet(0, packet.data(), cap, 2, 0, RAD_OK);
+    REQUIRE_EQ(ng, (int64_t)sizeof h);
+    batch.draft_pass = 1;
+    REQUIRE_OK(follower.s.load_packet(packet.data(), ng, 2, &skip, &batch));
+    CHECK(!follower.s.staged_any_couple());
+
+    /* A subsequent ordinary trunk build has no traversal payload. */
+    REQUIRE_OK(leader.s.build_step({&greedy}, 1));
+    const int64_t plain = leader.s.write_packet(0, packet.data(), cap, 3, 1, RAD_OK);
+    REQUIRE(plain > 0);
+    batch.step = 1;
+    batch.draft_pass = 0;
+    batch.n_out = 1;
+    REQUIRE_OK(follower.s.load_packet(packet.data(), plain, 3, &skip, &batch));
+    CHECK(!follower.s.staged_any_couple());
 }
 
 /* The planes are sized for the rows a step can sample: one per token the step carries, so never

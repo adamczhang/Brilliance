@@ -1,11 +1,37 @@
 ![Brilliance](docs/img/banner.png)
 
+<p align="center">
+  <a href="#contributors"><img src="docs/img/contributors.svg" alt="THANK YOU CONTRIBUTORS" width="264" height="36"></a>
+</p>
+
 # Brilliance
 
 A native Windows 11 build of [Radiance](https://codeberg.org/StillDeadcode/radiance), the C++/HIP LLM
 inference engine, for AMD Radeon AI PRO R9700 cards (RDNA4, `gfx1201`): no WSL, no Linux, no Docker. It
 serves OpenAI-style Chat Completions and Responses and Anthropic-style Messages, so any client that lets you
 set its base URL and model name can use it ([Connect a client](#connect-a-client)).
+
+## What's new in 2026.12.18
+
+**DeepSeek Hotfix**
+
+For DeepSeek-V4.1-Flash-1214 on four 32 GB cards, we recommend **`deepseek41-4card-wave4`**.
+It uses five-token DSpark, FP8 KV and a 44 GiB pinned pool. Start with at least
+90 GiB of available system RAM. For prose, choose **`deepseek41-4card-heat36`**
+with BF16 KV, drafting off and 98 GiB available. Both use Pearcenator's expert
+recording. The 16 GiB DeepSeek pool profiles have been retired.
+
+On four R9700s, DSpark reached **51.8 tok/s** on a coding prompt versus 34.4 with
+BF16. On a prose prompt, BF16 reached **35.1 tok/s** versus 18.9 with DSpark.
+[Workloads, settings and measurements](win/SUPPORT.md#deepseek-v41-flash-1214-iqr-v4-u2fast)
+
+**RX 9070 XT owners** should avoid loading Qwen4 with `qwen4-35b-1card-16g`
+while we investigate [a Windows blue screen during startup](https://github.com/adamczhang/Brilliance/issues/39)
+reported on 2026.12.17. This hotfix has no verified fix for that crash.
+
+The hotfix also limits CPU worker contention across DeepSeek ranks, sets the 1214
+sampling defaults, and improves Windows memory diagnostics, displayed context limits
+and checkpoint error reporting. The hotfix walkthrough focuses on DeepSeek TP4.
 
 ## What's new in 2026.12.17
 
@@ -25,8 +51,8 @@ GPU executable used for single-card and threaded launches. The extra checks appl
 to DeepSeek 1214 TP2 and TP4 with its matching template and selected exact-wire TP4
 profiles using the stock plugin directory. Stop and restart to change these profiles.
 
-- **DeepSeek 1214** replaces 1017. Keep the profile names `deepseek41-2card` and
-  `deepseek41-4card`, and switch both the model and chat template to the
+- **DeepSeek 1214** replaces 1017. Use `deepseek41-2card` or
+  `deepseek41-4card-wave4` and switch both the model and chat template to the
   [1214 files](#3-get-a-model). Each profile is configured for one 32K session. Both process-per-card profiles completed text generation on Windows.
 - **Upstream updates.** This build uses Radiance 2.10.1, updated KTQ and Qwen4 plugins
   and Brilliance SDK ABI 2 (Radiance ABI 51). Rebuild external plugins with this SDK.
@@ -131,7 +157,7 @@ resolved options its `init` sees, and a negative size refuses the request. The L
 to `plugin/looper/`, and [How it's built](#how-its-built) maps every part to its folder. The bundled
 plugins need no setup. [Plugin SDK](docs/PLUGIN.md)
 
-**Download** `Brilliance-2026.12.17-<sha>-win64.zip` and check its SHA-256 using the
+**Download** `Brilliance-2026.12.18-<sha>-win64.zip` and check its SHA-256 using the
 [installation steps](#2-get-the-package). It is the same download for R9700, RX 9070 and RX 9060 cards.
 
 ## What's new in 2026.12.13
@@ -266,7 +292,7 @@ then start the profile ([step 4](#4-start-a-server)).
 | Mistral Medium 3.5 128B | [Q4_K_M](https://huggingface.co/dad-vibes/Mistral-Medium-3.5-128B-Q4_K_M-rad) and its [EAGLE draft model](https://huggingface.co/dad-vibes/Mistral-Medium-3.5-128B-EAGLE-rad) | `mistral-medium-35-4card` | — | — | 27.8 · 2 streams: 37.1 total |
 | ERNIE-5.5-Flash-Preview | 4 cards: [gostar77's IQ3R-S](https://huggingface.co/gostar77/ernie-5.5-flash-iq8r-dspark-radiance), `ernie55-iq3rs-iq8r-h8-dspark-experimental.rad`; 2 cards: [eniga's IQR-V4](https://huggingface.co/eniga/ernie-5.5-flash-iqr-v4) | `ernie55-4card-iq3rs-ppc-dspark` (4), `ernie55-2card-iqr` (2, preview); its own server, not in the Sandbox | — | 14.2 · 2 streams: 18.7 total | 78.1 |
 | GLM-5.3-Flash | [AustinM731's IQR-V4 + native MTP](https://huggingface.co/AustinM731/glm-5.3-flash-iqr-v4-mtp) | `glm53-flash-4card-ppc-decode-mtp` | — | — | 45.3 |
-| DeepSeek-V4.1-Flash-1214 | [IQR-V4 u2fast](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD) | `deepseek41-4card` (4), `deepseek41-2card` (2) | — | 5.4 | 17.9 |
+| DeepSeek-V4.1-Flash-1214 | [IQR-V4 u2fast](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD) | `deepseek41-4card-wave4` (4), `deepseek41-2card` (2) | — | 5.4 | 18.3 |
 | Hy4-flash | [keptn's EXL3](https://huggingface.co/keptn/hy4-flash-exl3): `hy4-flash-exl3-v3-m410.rad` (4 cards), `hy4-flash-exl3-v3-m300.rad` (2 cards) | `hy4-4card-m410` (4), `hy4-2card-m300` (2) | — | 59.3 · 2 streams: 108.4 total | 75.6 · 8 streams: 315.7 total |
 | Qwen3.8-Flash-Next | [IQR-V4](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4) | `flashnext-4card` (4), `flashnext-2card` (2) | — | 165.0 · 8 streams: 612.0 total | 222.8 · 8 streams: 642.2 total |
 | Qwen4-35B-A3B | [davetha's IQ4R-V4 + DFlash2](https://huggingface.co/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2) | `qwen4-35b-1card-df2` (1), `qwen4-35b-2card-df2` (2) | 188.5 · 4 streams: 515.2 total | 281.8 · 8 streams: 1,051.8 total | — |
@@ -473,7 +499,7 @@ behind a tested contract. [Plugins](win/SUPPORT.md#plugins) · [Plugin SDK](docs
 
 ## Status
 
-This guide covers Brilliance 2026.12.17. Each model's status word (Qualified, Soak-clean, Supported, Preview, Runs, Qualification pending, Not run) is in
+This guide covers Brilliance 2026.12.18. Each model's status word (Qualified, Soak-clean, Supported, Preview, Runs, Qualification pending, Not run) is in
 [Supported models](#supported-models); what each word means, and every known issue, is in
 [win/SUPPORT.md](win/SUPPORT.md#known-issues). The ones you are most likely to meet:
 
@@ -517,8 +543,8 @@ have answers 404; a missing key or malformed request is refused before any model
 
 ### 2. Get the package
 
-The 2026.12.17 release package is `Brilliance-2026.12.17-<sha>-win64.zip`. For a copy from the
-[v2026.12.17 release page](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.17), compare
+The 2026.12.18 release package is `Brilliance-2026.12.18-<sha>-win64.zip`. For a copy from the
+[v2026.12.18 release page](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.18), compare
 `Get-FileHash <zip>` with the `.sha256` beside the ZIP. Unzip it into a short writable folder
 (146 characters maximum, including drive and parents; avoid `!` and `%`). Nothing else is
 installed: no ROCm, no VC++ redistributable. A CPU-only package (`-win64-cpu.zip`) can be
@@ -617,7 +643,7 @@ Use the repository listed for your container. Archived sources require a local c
 | `ideogram-4.6-dev-iq8r-v4-radiance-2.9.rad` | [`dad-vibes/Ideogram-4.6-dev-IQ8R-V4-Radiance`](https://huggingface.co/dad-vibes/Ideogram-4.6-dev-IQ8R-V4-Radiance/tree/5c5cf6a783a116b7b74f184b01c2113699e29f17) | 23.61 GiB | `ideogram-46-dev-iq8r-v4-1card` |
 | `ltx-2.5-distilled-iq8r.rad` | [`StillDeadcode/radiance-ltx-2.5-distilled-iq8r`](https://huggingface.co/StillDeadcode/radiance-ltx-2.5-distilled-iq8r) (gated: accept its licence with your own account) | 36.86 GiB | `ltx-2.5-1card` |
 | `qwen3.8-next-flash-iqr-v4.rad` | [`StillDeadcode/qwen3.8-next-flash-iqr-v4`](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4) | 113.32 GiB | `flashnext-4card`, `flashnext-2card`, `flashnext-2card-512k` |
-| `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` (requires `deepseek41-1214-minja.jinja`) | [`Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD`](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD) | 251.94 GiB | `deepseek41-4card` (4), `deepseek41-2card` (2), `deepseek41-2card-oneproc` |
+| `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` (requires `deepseek41-1214-minja.jinja`) | [`Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD`](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD) | 251.94 GiB | `deepseek41-4card-wave4` (4), `deepseek41-4card-heat36` (4), `deepseek41-2card` (2), `deepseek41-2card-oneproc` |
 | `hy4-flash-exl3-v3-m300.rad` | [`keptn/hy4-flash-exl3`](https://huggingface.co/keptn/hy4-flash-exl3) | 120.89 GiB | `hy4-2card-m300`, `hy4-2card-m300-batch2048`, `hy4-2card-m300-verify3`, `hy4-2card-m300-batch2048-verify3` |
 | `hy4-flash-exl3-v3-m410.rad` | [`keptn/hy4-flash-exl3`](https://huggingface.co/keptn/hy4-flash-exl3) | 139.88 GiB | `hy4-4card-m410` |
 | `hy4-flash-iqr-v4-u3.rad` | [`keptn/hy4-flash-iqr`](https://huggingface.co/keptn/hy4-flash-iqr) | 128.61 GiB | `hy4-2card` |
@@ -1001,7 +1027,7 @@ text only.
 | FLUX.3 [klein] IQ8R, Krea 2 Turbo IQ8R (new in 0.4.0) | **Preview** | `flux3-klein-1card`, `krea2-turbo-1card` (1) |
 | Muse Glimmer 30B IQ8R + DFlash (new in 0.4.0) | **Preview** | `muse-glimmer-30b-2card` (2) |
 | LTX-2.5 distilled IQ8R | **Qualified** for standalone jobs with `h264_mf` | `ltx-2.5-1card` (1) |
-| DeepSeek-V4.1-Flash-1214 (IQR-V4 u2fast) | **Runs** with one process per card. [TP4 uses earlier test results](win/SUPPORT.md#deepseek-v41-flash-1214-iqr-v4-u2fast). Threaded profile unverified | `deepseek41-4card` (4), `deepseek41-2card` (2), `deepseek41-2card-oneproc` (2) |
+| DeepSeek-V4.1-Flash-1214 (IQR-V4 u2fast) | **Runs** with one process per card. [TP4 settings and measurements](win/SUPPORT.md#deepseek-v41-flash-1214-iqr-v4-u2fast). Threaded profile unverified | `deepseek41-4card-wave4` (4), `deepseek41-4card-heat36` (4), `deepseek41-2card` (2), `deepseek41-2card-oneproc` (2) |
 | Hy4-flash EXL3-V3 m410 and m300 (new in 0.4.1) | **Preview** | `hy4-4card-m410` (4, recommended); `hy4-2card-m300` (2, recommended), `hy4-2card-m300-batch2048` (2, smaller prefill batches) |
 | Hy4-flash IQR-V4 u3 and u4 | **Preview** | `hy4-4card-dfly-u4` (4); `hy4-2card` (2) |
 | ERNIE-5.5-Flash-Preview | **Preview**, four cards only | `ernie55-4card-ppc` (4, one process a card, faster), `ernie55-4card` (4); runs as its own server, not in the Sandbox |
@@ -1033,11 +1059,11 @@ before any download.
 | Brilliance 0.2.2's Qwen3.8-27B containers: `qwen3.8-27b-exl3-6.00bpw-plain.rad` (EXL3), `qwen3.8-27b-fp8.rad` (FP8). 0.2.2's profiles `qwen3.8-27b-exl3`, `qwen3.8-27b-fp8`, `qwen3.8-27b-iq8r` | 0.3.0 | [`StillDeadcode/qwen3.8-27b-iqr-v4`](https://huggingface.co/StillDeadcode/qwen3.8-27b-iqr-v4): `qwen3.8-27b-iq4r-l-v4.rad` (17.42 GiB) with `qwen27-preview`, or `qwen3.8-27b-iq8r-v4.rad` (27.58 GiB) with `qwen27-iq8r-1card` or `qwen27-iq8r-2card` |
 | Qwen's block-FP8 checkpoint `Qwen/Qwen3.8-27B-FP8`, and any other checkpoint folder whose `config.json` says `quant_method: fp8` with 128 x 128 blocks | 0.3.0 | For Qwen3.8-27B, the containers in the row above. For another model, its published IQ8R or IQR-V4 `.rad`, or a conversion with an IQ8R recipe (`bin\rad-convert.exe`, CPU only on Windows) |
 | Brilliance 0.2.2's Qwen3.8-Flash-Next containers: `qwen3.8-next-flash-fp8-iq4r-moe.rad` and `qwen3.8-next-flash-uncensored-fp8-iq4r-moe.rad`. 0.2.2's profiles `flashnext`, `flashnext-standard`, `flashnext-uncensored`, `flashnext-tp4`, `flashnext-tp2x2` | 0.3.0 | `qwen3.8-next-flash-iqr-v4.rad` (113.32 GiB) from [`StillDeadcode/qwen3.8-next-flash-iqr-v4`](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4), profile `flashnext-2card` (two cards) or `flashnext-4card` (four) |
-| Brilliance 0.2.2's DeepSeek-V4.1 profiles `deepseek41`, `deepseek41-tp4`, `deepseek41-tp2x2` | 0.3.0 | Use `deepseek41-4card` (4), `deepseek41-2card` (2) with `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` and its matching template. |
+| Brilliance 0.2.2's DeepSeek-V4.1 profiles `deepseek41`, `deepseek41-tp4`, `deepseek41-tp2x2` | 0.3.0 | Use `deepseek41-4card-wave4` (4), `deepseek41-2card` (2) with `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` and its matching template. |
 | Brilliance 0.2.2's GLM-5.3-Flash MXFP4 container `glm-5.3-flash-mxfp4.rad`. 0.2.2's profile `glm53-flash-tp4` | 0.3.0 | `glm53-flash-iqr-v4.rad` (158.94 GiB) from [`animusnull/glm-5.3-flash-iqr-v4`](https://huggingface.co/animusnull/glm-5.3-flash-iqr-v4) with `glm53-flash-4card-ppc` or `glm53-flash-4card` (four cards) |
 | Brilliance 0.2.2's Gemma 4 26B-A4B FP8 container `gemma4-26b-a4b-dflash-fp8.rad`. 0.2.2's profile `gemma4-26b-a4b-fp8` | 0.3.0 | No Gemma 4 26B-A4B profile. The profiled Gemma 4 models are `gemma4-31b-a4.rad` (`gemma4-31b-1card`) and `gemma4-12b-i8g.rad` (`gemma4-12b-1card`) |
 | A `.rad` of an older format version (from Radiance before 2.x) | 0.3.0 | The model's current container from its repository |
-| DeepSeek-V4.1-Flash-1017 UD-IQ1_S | Deprecated in 2026.12.17 | Use `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` and `deepseek41-1214-minja.jinja` from `Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD` with `deepseek41-2card` or `deepseek41-4card`. |
+| DeepSeek-V4.1-Flash-1017 UD-IQ1_S | Deprecated in 2026.12.17 | Use `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` and `deepseek41-1214-minja.jinja` from `Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD` with `deepseek41-2card` or `deepseek41-4card-wave4`. |
 | mikoskinen's EXL3 DeepSeek-V4.1-Flash-1017 container: `deepseek-v4.1-flash-1017-exl3-2.25bpw.rad` from `mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad` | 0.3.3 (Radiance 2.4) | Use the current 1214 model and template listed above. Radiance removed format-14 support. |
 
 Radiance also refuses any container whose weights are block FP8, MXFP4, M2XFP4 or ParoQuant
@@ -1259,26 +1285,6 @@ are theirs; Brilliance adds the Windows port. To support the development of Radi
 - **The experimental PP2×TP2 pipeline** comes from **hugypufy**'s radiance fork, branch `pp2xtp2`
   ([codeberg.org/hugypufy/radiance](https://codeberg.org/hugypufy/radiance), Apache-2.0).
 
-Thanks to **Roberto Franchetti** for one-to-one testing of Brilliance 0.2 on a four-R9700 machine of their
-own. Those runs traced the earlier port's pinned-memory limit to the integrated GPU left visible to the
-runtime.
-
-Brilliance's public history has one commit per release, so contributors' names don't appear in it.
-Thanks to the people who contributed through GitHub:
-
-- **aresstokrat**: issue #1, which led to the 512K two-card Flash-Next profile (0.3.1); issue #4, the
-  fix for KV tier transfer staging running out of memory on two cards (0.4.0); and issue #5, which led to
-  the startup host-link check, `link-probe` (0.4.0).
-- **brianfu9**: the fallback to a newer MSVC 14.x toolset when 14.51 is not installed (PR #2, in 0.3.1).
-- **coldslaw1**: the RX 9060 preview: issue #18 and PR #19, the opt-in `gfx1200` build target that
-  Brilliance took in (0.4.5), and issue #20, the validation kit's first report from an RX 9060 XT, a pass
-  on the released 0.4.5 package.
-- **huytrang90**: measurements and two setup pitfalls for the two-card Flash-Next profile (issue #1, 0.3.1).
-- **ldissing**: the dashboard's Mean speed weighted by output tokens (PR #3, in 0.3.2).
-- **Rico1911**: PRs #9 and #10, ports of upstream Radiance fixes
-  [#917](https://codeberg.org/StillDeadcode/radiance/pulls/917) and
-  [#882](https://codeberg.org/StillDeadcode/radiance/pulls/882), which Brilliance took in from upstream.
-
 ### H.264
 
 What ships for H.264 ([THIRD-PARTY.md, "H.264"](win/licenses/THIRD-PARTY.md#h264), has the whole of it):
@@ -1305,3 +1311,55 @@ What ships for H.264 ([THIRD-PARTY.md, "H.264"](win/licenses/THIRD-PARTY.md#h264
   [v0.3.0-alpha.1 release](https://github.com/adamczhang/Brilliance/releases/tag/v0.3.0-alpha.1): the FFmpeg
   zip, pinned by its SHA-256, whose `source\` folder holds the recipe and patches, and FFmpeg's own `n8.1.3`
   source archive.
+
+## Contributors
+
+Thank you to everyone who helped bring Brilliance to Windows. Our release snapshots capture only part of that work.
+
+### Patches and ports
+
+| Contributor | Contribution |
+| --- | --- |
+| <a href="https://github.com/a935027590"><img src="https://github.com/a935027590.png?size=80" width="40" height="40" alt=""><br>a935027590</a> | Contributed experimental RX 7900 builds and Qwen4 DFlash2 kernels, tested on RX 7900 XT and adapted for 2026.12.17. [PR #32](https://github.com/adamczhang/Brilliance/pull/32) |
+| <a href="https://github.com/brianfu9"><img src="https://github.com/brianfu9.png?size=80" width="40" height="40" alt=""><br>brianfu9</a> | Added a newer MSVC 14.x fallback for missing 14.51 (0.3.1). [PR #2](https://github.com/adamczhang/Brilliance/pull/2) |
+| <a href="https://github.com/coldslaw1"><img src="https://github.com/coldslaw1.png?size=80" width="40" height="40" alt=""><br>coldslaw1</a> | Added the RX 9060 target and validated it on a 9060 XT (0.4.5). [#18](https://github.com/adamczhang/Brilliance/issues/18) · [PR #19](https://github.com/adamczhang/Brilliance/pull/19) · [#20](https://github.com/adamczhang/Brilliance/issues/20) |
+| <a href="https://github.com/ldissing"><img src="https://github.com/ldissing.png?size=80" width="40" height="40" alt=""><br>ldissing</a> | Weighted dashboard mean speed by output tokens (0.3.2). [PR #3](https://github.com/adamczhang/Brilliance/pull/3) |
+| <a href="https://github.com/Rico1911"><img src="https://github.com/Rico1911.png?size=80" width="40" height="40" alt=""><br>Rico1911</a> | Tested Qwen4 on two R9700s and ported memory and DFlash2 fixes adopted from upstream [#917](https://codeberg.org/StillDeadcode/radiance/pulls/917) and [#882](https://codeberg.org/StillDeadcode/radiance/pulls/882). Proposed async vision and IQ8R docs. [#8](https://github.com/adamczhang/Brilliance/issues/8) · [PR #9](https://github.com/adamczhang/Brilliance/pull/9) · [PR #10](https://github.com/adamczhang/Brilliance/pull/10) · [PR #11](https://github.com/adamczhang/Brilliance/pull/11) · [PR #12](https://github.com/adamczhang/Brilliance/pull/12) |
+
+### Hardware testing and benchmarks
+
+| Contributor | Contribution |
+| --- | --- |
+| <a href="https://github.com/aresstokrat"><img src="https://github.com/aresstokrat.png?size=80" width="40" height="40" alt=""><br>aresstokrat</a> | Helped shape Flash-Next 512K (0.3.1), KV staging and host link checks (0.4.0). Reported TP2 restore failures. [#1](https://github.com/adamczhang/Brilliance/issues/1) · [#4](https://github.com/adamczhang/Brilliance/issues/4) · [#5](https://github.com/adamczhang/Brilliance/issues/5) · [#37](https://github.com/adamczhang/Brilliance/issues/37) |
+| <a href="https://github.com/HeXDeMoN"><img src="https://github.com/HeXDeMoN.png?size=80" width="40" height="40" alt=""><br>HeXDeMoN</a> | Distinguished Qwen4 RAM limits from Inkling placement failures on RX 9070 XT. [#28](https://github.com/adamczhang/Brilliance/issues/28) |
+| <a href="https://github.com/huytrang90"><img src="https://github.com/huytrang90.png?size=80" width="40" height="40" alt=""><br>huytrang90</a> | Benchmarked dual-R9700 Flash-Next, compared Qwen4 quants, reported coding loops and shared setup and display tips. [#1](https://github.com/adamczhang/Brilliance/issues/1) · [Discussion #15](https://github.com/adamczhang/Brilliance/discussions/15) · [Discussion #16](https://github.com/adamczhang/Brilliance/discussions/16) · [Discussion #17](https://github.com/adamczhang/Brilliance/discussions/17) · [Discussion #25](https://github.com/adamczhang/Brilliance/discussions/25) |
+| <a href="https://github.com/jasyuiop"><img src="https://github.com/jasyuiop.png?size=80" width="40" height="40" alt=""><br>jasyuiop</a> | Measured prefill across 11 Qwen4 IQ4R-S-V4 configurations on RX 9070 XT. [#35](https://github.com/adamczhang/Brilliance/issues/35) |
+| <a href="https://github.com/JunchaoLi"><img src="https://github.com/JunchaoLi.png?size=80" width="40" height="40" alt=""><br>JunchaoLi</a> | Benchmarked Qwen4 on RX 9070 XT and shared a 256K streamed KV setup. [#36](https://github.com/adamczhang/Brilliance/issues/36) |
+| <a href="https://github.com/negbie"><img src="https://github.com/negbie.png?size=80" width="40" height="40" alt=""><br>negbie</a> | Measured display VRAM use on two RX 9070 XTs and confirmed a loading workaround. [#22](https://github.com/adamczhang/Brilliance/issues/22) |
+| <a href="https://github.com/sreerag8710"><img src="https://github.com/sreerag8710.png?size=80" width="40" height="40" alt=""><br>sreerag8710</a> | Retested RX 9070 XT releases and shared a stable 153,600-token workaround. [#23](https://github.com/adamczhang/Brilliance/issues/23) · [#24](https://github.com/adamczhang/Brilliance/issues/24) · [#27](https://github.com/adamczhang/Brilliance/issues/27) · [#29](https://github.com/adamczhang/Brilliance/issues/29) |
+| **[Pearcenator](https://huggingface.co/Pearcenator)** | Provided the [1214 model, expert recording and Wave 4 patch](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/tree/cd73f9f5c06d1c2306aa2d1e39595fd897af76db) used for the Windows DeepSeek port. |
+| **Roberto Franchetti** | Helped trace a pinned-memory limit to the iGPU in four-R9700 tests (0.2). Tested DeepSeek 1214 pool sizes and reviewed the Windows port for 2026.12.18. |
+
+### Bug reports and diagnostics
+
+| Contributor | Contribution |
+| --- | --- |
+| <a href="https://github.com/765pro72"><img src="https://github.com/765pro72.png?size=80" width="40" height="40" alt=""><br>765pro72</a> | Proposed HIP copy, KV residency and eviction fixes for RX 9070 XT memory pressure. [#34](https://github.com/adamczhang/Brilliance/issues/34) |
+| <a href="https://github.com/codeon89"><img src="https://github.com/codeon89.png?size=80" width="40" height="40" alt=""><br>codeon89</a> | Narrowed down a VRAM accounting regression across R9700 releases. [#30](https://github.com/adamczhang/Brilliance/issues/30) |
+| <a href="https://github.com/driftingkiwi"><img src="https://github.com/driftingkiwi.png?size=80" width="40" height="40" alt=""><br>driftingkiwi</a> | Flagged missing i4r and i6r KV docs and shared Windows i4r results. [#14](https://github.com/adamczhang/Brilliance/issues/14) |
+| <a href="https://github.com/gpe3169"><img src="https://github.com/gpe3169.png?size=80" width="40" height="40" alt=""><br>gpe3169</a> | Documented Qwen4 failures under sustained load and a separate Windows startup crash on RX 9070 XT. [#38](https://github.com/adamczhang/Brilliance/issues/38) · [#39](https://github.com/adamczhang/Brilliance/issues/39) |
+| <a href="https://github.com/pppetroff"><img src="https://github.com/pppetroff.png?size=80" width="40" height="40" alt=""><br>pppetroff</a> | Compared antivirus scans and submitted the ZIP detection to Elastic. [#7](https://github.com/adamczhang/Brilliance/issues/7) |
+| <a href="https://github.com/TANGyAAAA"><img src="https://github.com/TANGyAAAA.png?size=80" width="40" height="40" alt=""><br>TANGyAAAA</a> | Traced Claude Code failures to tool references and grammar masks. Verified fixes in 2026.12.14. [#23](https://github.com/adamczhang/Brilliance/issues/23#issuecomment-7677404265) · [#26](https://github.com/adamczhang/Brilliance/issues/26) |
+
+### Feature requests and community feedback
+
+| Contributor | Contribution |
+| --- | --- |
+| <a href="https://github.com/AlexBar"><img src="https://github.com/AlexBar.png?size=80" width="40" height="40" alt=""><br>AlexBar</a> | Requested Qwen4-35B-A3B and identified Windows port requirements. [#6](https://github.com/adamczhang/Brilliance/issues/6) |
+| <a href="https://github.com/felikcat"><img src="https://github.com/felikcat.png?size=80" width="40" height="40" alt=""><br>felikcat</a> | Proposed the Desktop profile picker for unmatched local models. [#31](https://github.com/adamczhang/Brilliance/issues/31) |
+| <a href="https://github.com/huangguanguan2021"><img src="https://github.com/huangguanguan2021.png?size=80" width="40" height="40" alt=""><br>huangguanguan2021</a> | Requested RX 7900 XT support. [Discussion #21](https://github.com/adamczhang/Brilliance/discussions/21#discussioncomment-20359619) |
+| <a href="https://github.com/imniko"><img src="https://github.com/imniko.png?size=80" width="40" height="40" alt=""><br>imniko</a> | Shared RX 9070 gaming GPU feedback on Windows. [#18](https://github.com/adamczhang/Brilliance/issues/18#issuecomment-7617282305) |
+
+For the people and projects behind Radiance, the plugins, models and tools, see [Licence and credits](#licence-and-credits).
+
+[Back to the top](#brilliance)

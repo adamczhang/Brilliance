@@ -1,6 +1,6 @@
-# What Brilliance 2026.12.17 does on Windows
+# What Brilliance 2026.12.18 does on Windows
 
-The support record for Brilliance 2026.12.17, the Windows build of Radiance 2.10.1. This guide records
+The support record for Brilliance 2026.12.18, the Windows build of Radiance 2.10.1. This guide records
 which models run on how many cards, the recommended profiles, Windows feature coverage, known
 issues and changes for Brilliance 0.2.2 users. `PREVIEW.md` is the quick start.
 
@@ -169,7 +169,7 @@ concurrency levels. The first number is one request. Totals in this table use th
 | Ideogram 4.6 Dev IQ8R-V4 (23.61 GiB) | **Qualified** for generation and one-reference editing | `ideogram-46-dev-iq8r-v4-1card` (1) | 26.46 GiB peak VRAM in the Windows check | One image per request and up to 1,048,576 output pixels. [Setup and licence](#ideogram-46-dev-iq8r-v4) | - |
 | Qwen-Image 2.1 IQ8R (16.13 GiB) | **Qualified** for generation | `qwen-image-1card` (1) | None beyond the card | Some edits come out with colour noise (issue 13). Non-commercial licence | - |
 | LTX-2.5 distilled IQ8R (36.86 GiB) | **Qualified** for standalone jobs with `h264_mf` | `ltx-2.5-1card` (1) | About 15.9 GiB pinned | AMD AMF encoding unverified. At most 161 frames (6.7 s) | - |
-| DeepSeek-V4.1-Flash-1214, IQR-V4 u2fast (251.94 GiB) | **Runs** with one process per card | `deepseek41-4card` (4, one process a card) **R**, `deepseek41-2card` (2, one process a card) **R**, `deepseek41-2card-oneproc` (2) | 16 GiB host pool on TP4 or 40 GiB on TP2, plus 24 GiB expert RAM and startup overhead | Requires `deepseek41-1214-minja.jinja`. One 32K session, drafting off | TP2 5.4 · TP4 17.9 |
+| DeepSeek-V4.1-Flash-1214, IQR-V4 u2fast (251.94 GiB) | **Runs** with one process per card | `deepseek41-4card-wave4` (4) **R**, `deepseek41-4card-heat36` (4), `deepseek41-2card` (2) **R**, `deepseek41-2card-oneproc` (2) | TP4 DSpark 44 GiB pool + 8 GiB expert RAM, TP4 BF16 36 + 24 GiB, TP2 40 + 24 GiB, plus startup overhead | Requires `deepseek41-1214-minja.jinja`. One 32K session | TP2 5.4 · TP4 18.3 |
 | Hy4-flash EXL3-V3 m410 (139.88 GiB), new in 0.4.1 | **Preview** | `hy4-4card-m410` (4) **R** | None beyond the cards; Available falls about 15 GiB | Text and tools. Not soaked. Drafting changes greedy text; `BRILLIANCE_EXACT_VERIFY=1` makes it match drafting off (issue 5). Mean KL 0.0073 against bf16 | 76.0 · 8 streams: 312.5 total. Prefill 3,344 at 8K (separate benchmark) |
 | Hy4-flash EXL3-V3 m300 (120.89 GiB), new in 0.4.1 | **Preview** | `hy4-2card-m300` (2) **R**, `hy4-2card-m300-batch2048` (2) **R** | 17,408 MiB pinned; Available falls about 25 GiB | Text and tools. Not soaked. Drafting changes greedy text, also with `BRILLIANCE_EXACT_VERIFY=1`; `-Draft off` for plain decoding's text (issue 5). Mean KL 0.0239 against bf16 (u3: 0.0178) | `hy4-2card-m300` 59.5 · 2 streams: 112.5 total / `hy4-2card-m300-batch2048` 76.4 · 2 streams: 128.7 total. Prefill 2,817 at 8K (separate benchmark) |
 | Hy4-flash IQR-V4 u3 (128.61 GiB) | **Preview** | `hy4-2card` (2) | 17,408 MiB pinned | Text and tools. Not soaked. No drafting | Decode about 57 |
@@ -225,7 +225,7 @@ measured at or below the shipped slot count.
 | Ling 3.0 Flash Sante | `ling-sante-exl3-m300-2card` (2), `ling-sante-w4a8-4card` (4) | 2 cards: [EXL3-V3 m300](https://huggingface.co/keptn/ling-3.0-flash-sante-exl3). 4 cards: [W4A8](https://huggingface.co/keptn/ling-3.0-flash-sante-w4a8), embedded MTP depth 3 | 2 cards: 184.7 · 4 streams: 422.1 total. 4 cards: 201.5 · 8 streams: 727.3 total | On two cards m300 is 16.40 GiB smaller, keeps all experts in VRAM and backs four 96K sessions. W4A8 backs one 64K session at 120.0 tok/s. On four cards, in the earlier screen, W4A8 reached 724.2 tok/s at eight streams and the smaller m300 file 543.4. |
 | Qwen3.8-Flash-Next | `flashnext-4card` (4), `flashnext-2card` (2) | IQR-V4, MTP on | 2 cards: 165.0 · 8 streams: 612.0 total. 4 cards: 222.8 · 8 streams: 642.2 total | Swift-1.5 `-tier-l` and `-tier-s`: not run, no profile |
 | Hy4-flash | `hy4-4card-m410` (4), `hy4-2card-m300` (2) | keptn's EXL3-V3 m410 and m300, [`keptn/hy4-flash-exl3`](https://huggingface.co/keptn/hy4-flash-exl3), DFly2 on | 2 cards: 59.3 · 2 streams: 108.4 total. 4 cards: 75.6 · 8 streams: 315.7 total | IQR-V4 u4 on 4 cards (`hy4-4card-dfly-u4`): about 6% faster decode but about 20% slower prefill at 8K, and further from bf16. IQR-V4 u3 on 2 cards (`hy4-2card`, no drafting): about 57, slightly closer to bf16 |
-| DeepSeek-V4.1-Flash-1214 | `deepseek41-4card` (4), `deepseek41-2card` (2) | IQR-V4 u2fast from `Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD` | 2 cards: 5.4. 4 cards: 17.9 | Requires `deepseek41-1214-minja.jinja`. The 1017 weights are incompatible. |
+| DeepSeek-V4.1-Flash-1214 | `deepseek41-4card-wave4` (4), `deepseek41-2card` (2) | IQR-V4 u2fast from `Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD` | 2 cards: 5.4. 4 cards: 18.3 | Requires `deepseek41-1214-minja.jinja`. The 1017 weights are incompatible. |
 | ERNIE-5.5-Flash-Preview | `ernie55-4card-iq3rs-ppc-dspark` (4, one process a card), `ernie55-2card-iqr` (2) | 4 cards: gostar77's IQ3R-S + DSpark (`ernie55-iq3rs-iq8r-h8-dspark-experimental.rad`, 120.12 GiB, experimental), DSpark on. 2 cards: eniga's IQR-V4 | 2 cards: 14.2 · 2 streams: 18.7 total. 4 cards: 78.1 | The MXFP4 container (`ernie55-4card-ppc`, `ernie55-4card`): higher fidelity, about 27-29. IQ3R-S's greedy text matched MXFP4 on 4 of 20 prompts; every checkable answer was correct on both |
 | GLM-5.3-Flash | `glm53-flash-4card-ppc-decode-mtp` (4, one process a card) | AustinM731's IQR-V4 with native MTP depth 2 | 45.3 | `glm53-flash-4card-ppc-decode`: faster prompts and a smaller download (158.9 vs 162.6 GiB). `glm53-flash-4card` also takes pictures |
 
@@ -754,19 +754,61 @@ Hy4-flash m410 peaked at 29.96 GiB with the reserve.
 ### DeepSeek-V4.1-Flash-1214, IQR-V4 u2fast
 
 Use `Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD`, `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` (251.94 GiB) and `deepseek41-1214-minja.jinja` from revision `cd73f9f5c06d1c2306aa2d1e39595fd897af76db`.
-**Runs** on TP2 and TP4 with one process per card. Profiles: `deepseek41-2card`, `deepseek41-4card`.
-TP2 completed single-request and concurrent text tests. The shipped TP4 profile uses a
-16 GiB host pool. An earlier build passed all 28 TP4 walkthrough checks with that pool,
-including tool round trips and recovery after an unsupported image. This release includes
-the profile without repeating the TP4 load. Keep the 16 GiB setting. The four-card test
-system restarted with experimental 36 and 40 GiB pools. Power delivery is suspected,
-but the cause has not been isolated. Reducing the pool from 40 to 16 GiB lowered the
-planned host peak from 95.27 to 71.27 GiB. Single-stream throughput fell
-from 32.5 to 17.9 tok/s. Concurrent throughput has not been measured with the smaller pool.
+**Runs** on two or four cards with one process per card. Profiles: `deepseek41-2card`, `deepseek41-4card-heat36`, `deepseek41-4card-wave4`.
 
 **Not run** on 1214 in a single process. Profile: `deepseek41-2card-oneproc`.
 
-All three profiles specify exact reductions, a 32,768-token context, a 512-token batch and disk-backed expert placement. The 1017 measurements do not apply.
+For four 32 GB cards, choose **`deepseek41-4card-wave4`** with at least 90 GiB
+available system RAM. It uses FP8 KV, five coupled DSpark proposals, traversal
+verification, a 44 GiB pinned pool and an 8 GiB ordinary expert RAM allowance.
+It keeps the hottest 2.45% of experts resident. The measured host plan peaked
+at 82.99 GiB before the 6 GiB safety floor.
+
+For prose, try **`deepseek41-4card-heat36`** with 98 GiB available. It uses BF16 KV,
+drafting off, a 36 GiB pinned pool and 24 GiB ordinary expert RAM allowance.
+Its plan allowed 91.27 GiB plus the floor. Both profiles use a 43-layer expert
+recording. N-grams stay on SSD. Check each rank's routed experts line for placement.
+
+The 1214 profiles default to temperature 1.0, top-p 0.95 and top-k 20.
+The recommended two-card profile uses BF16 KV with drafting off.
+
+**TP4 speed tests.** On four R9700s at −20% power, −20 mV, 2518 MHz and 1,536 MiB
+headroom, the hotfix development build ran three 256-token greedy story prompts per
+setting after warmup. Rates count decode time after the first token. The timed
+streams spent their output budget on reasoning. These are decode rates, not
+time to a finished story. TP2 figures are from earlier tests.
+
+| Recorded expert activity, TP4 | Routed experts in ordinary RAM | Decode tok/s |
+| --- | ---: | ---: |
+| BF16 KV, 36 GiB pool, drafting off | 0 | 35.1 |
+| FP8 KV, 36 GiB pool, DSpark 5 | 7.00 GiB | 9.5 |
+| FP8 KV, 44 GiB pool, DSpark 5 | 0 | 18.3 |
+
+No routed experts were placed on disk. DSpark accepted 209 of 2,780 proposals
+at each pool size. The larger pool eliminated staging on these cards. Acceptance
+depends on the prompt. Roberto's four-card tests also found that the 36 GiB
+pool with heat kept routed experts in VRAM or pinned RAM.
+
+With the profile sampling defaults and thinking off, DSpark accepted 33.1% of
+proposals across six short prompts (seed 42, up to 256 tokens each). The two
+profiles measured 33.9 tok/s with DSpark and 34.5 with BF16 overall. On one
+coding prompt DSpark reached 51.8 versus 34.4 with BF16. On one prose prompt
+it reached 18.9 versus 35.1 with BF16. These examples illustrate how the
+workload changes the result.
+
+**Experimental profiles.** `deepseek41-2card-wave4` uses a separate two-card
+DSpark layout. `deepseek41-4card-pool36` uses 36 GiB without the recording.
+
+For example, run `.\serve.ps1 -Profile deepseek41-4card-wave4` from the
+Windows package. Profiles that use the expert recording require the packaged
+supervisor and cannot be installed as a Windows service. Keep the bundled
+`ds41-1214-live-expert-profile-43l.json` in `profiles`. The supervisor checks its
+SHA-256 and all ranks must agree on the
+same recording and kernel files. Use the matching supervisor and workers together.
+The recording and Wave 4 changes come from [Pearcenator's 1214 repository](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/tree/cd73f9f5c06d1c2306aa2d1e39595fd897af76db).
+Windows uses checked host exchange in place of Linux chained launches.
+
+All packaged 1214 profiles specify exact reductions, a 32,768-token context, a 512-token batch and a drive tier for experts that do not fit in memory. The 1017 measurements do not apply.
 
 For TP2 on a host with at least 104 GiB **available before launch**, try setting
 `expert-ram-mib: 38912` in a copy of the profile. On the test machine this raised
@@ -870,7 +912,7 @@ Not ported: the two-rank and four-rank all-reduce wire changes (coded_u4, wht12,
 
 ### DeepSeek-V4.1-Flash-1214, one process a card
 
-`deepseek41-4card` (4), `deepseek41-2card` (2) use the Brilliance Runtime supervisor. The threaded two-card alternative is `deepseek41-2card-oneproc`. Stop the current process before switching.
+`deepseek41-4card-wave4` (4), `deepseek41-2card` (2) use the Brilliance Runtime supervisor. The threaded two-card alternative is `deepseek41-2card-oneproc`. Stop the current process before switching.
 
 ### ERNIE-5.5-Flash-Preview, one process a card
 
@@ -982,6 +1024,19 @@ Check the resolved context and the expert tier line after loading. If it shows z
 on the drive, leave `expert-ram-mib` unset. Extra ordinary RAM can exceed the host startup
 budget. Disk-backed n-grams can still cause reads.
 
+**RX 9070 XT reports.** [IQ4R-S-V4](https://github.com/adamczhang/Brilliance/issues/35)
+and [IQ4R-V4](https://github.com/adamczhang/Brilliance/issues/36) are different quantizations.
+The latter report includes a custom single-request 262,144-token configuration with streamed KV
+and no spare VRAM in one reading. Keep the shipped 16 GB settings as the starting point.
+Increasing the batch budget can shrink the served context and leave no room for the prefill
+staging ring. Compare the running limits with the request after loading.
+
+**Startup refusals.** A host-floor refusal means available system RAM cannot cover the planned
+peak while preserving the floor. The pinned pool is only part of the peak. A full host pool
+with disk offload disabled is a separate limit. For Inkling on a 16 GB card, check that the
+profile is `inkling2-mini-iqr-v4-1card-16g` before changing its memory settings. BetterBench
+lists single-model profiles saved under `user/profiles` as **Custom** in **Model profile**.
+
 **Preview** on one 16 GB card. Measurements here use R9700s capped at 14 GiB. Physical 16 GB performance remains unverified. Profiles: `qwen4-35b-1card-16g`, `ornith-1.5-35b-1card-16g`, `inkling2-mini-iqr-v4-1card-16g`, `nemotron-bolt-e4b-i8g-1card-16g`, `ornith-1.5-9b-1card-16g`
 
 ## Qualification evidence
@@ -1021,7 +1076,7 @@ precision (`model:` names the folder).
 | `qwen3.8-next-flash-iqr-v4.rad` | `StillDeadcode/qwen3.8-next-flash-iqr-v4` | **Supported** on `flashnext-2card` (safe) and `flashnext-4card`. **Runs** on `flashnext-2card-512k` (512K, static YaRN). 1 card: **Preview** on `flashnext-1card` | Chat, streaming; upstream 2.2's drafting options and control vectors |
 | `minicpm5-2b-iq8r.rad` | `StillDeadcode/minicpm5-2b-iq8r` | 1 card **Qualified** for the local first run and tested text and tool APIs. CPU kernels **Preview** with drafting off (`-Cpu`). Profile `minicpm5-2b-1card`. [Qualification evidence](#qualification-evidence) | Chat Completions, Responses, Messages, streaming and tools. Cancelling an active decode is unverified |
 | `ltx-2.5-distilled-iq8r.rad` | `StillDeadcode/radiance-ltx-2.5-distilled-iq8r` | 1 card **Qualified** with Windows Media Foundation H.264 (`h264_mf`). AMD AMF encoding is not yet qualified. Profile `ltx-2.5-1card`. [Qualification evidence](#qualification-evidence) | Standalone `/v1/videos` text and image-reference jobs, including in-progress cancellation |
-| `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` | [`Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD`](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD) (MIT) with `deepseek41-1214-minja.jinja` | **Runs** on `deepseek41-4card` (4), `deepseek41-2card` (2), `deepseek41-2card-oneproc` (2, unverified) | 1214 text generation checked on TP2 and TP4 with one process per card |
+| `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` | [`Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD`](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD) (MIT) with `deepseek41-1214-minja.jinja` | **Runs** on `deepseek41-4card-wave4` (4), `deepseek41-2card` (2), `deepseek41-2card-oneproc` (2, unverified) | 1214 text generation checked on TP2 and TP4 with one process per card |
 | `inkling-2-mini-iq4r-v4.rad` | `StillDeadcode/inkling-2-mini-iq4r-v4` | 1 card: **Preview**, with its DFlash2 drafter. Profile `inkling2-mini-iqr-v4-1card` | Chat Completions, Responses, Messages, streaming, tools, pictures in |
 | `hy4-flash-exl3-v3-m410.rad` | `keptn/hy4-flash-exl3` | 4 cards: **Preview**, recommended. Profiles `hy4-4card-m410`. 2 cards: not run | Chat Completions, streaming, tools |
 | `hy4-flash-exl3-v3-m300.rad` | `keptn/hy4-flash-exl3` | 2 cards: **Preview**, recommended. Profiles `hy4-2card-m300` and `hy4-2card-m300-batch2048`. 4 cards: not run | Chat Completions, streaming, tools |
@@ -1102,11 +1157,12 @@ started directly refuses them too, with its own reason.
 | 0.2.2's `qwen3.8-27b-exl3-6.00bpw-plain.rad` and `qwen3.8-27b-fp8.rad`; 0.2.2's profiles `qwen3.8-27b-exl3`, `qwen3.8-27b-fp8`, `qwen3.8-27b-iq8r` | 0.3.0 | `StillDeadcode/qwen3.8-27b-iqr-v4`: `qwen3.8-27b-iq4r-l-v4.rad` with `qwen27-preview`, or `qwen3.8-27b-iq8r-v4.rad` with `qwen27-iq8r-1card` / `qwen27-iq8r-2card` |
 | A block-FP8 checkpoint folder (`quant_method: fp8`, 128 x 128 blocks), such as `Qwen/Qwen3.8-27B-FP8` | 0.3.0 | Its published IQ8R or IQR-V4 `.rad` (for Qwen3.8-27B, the row above), or a conversion with an IQ8R recipe |
 | 0.2.2's `qwen3.8-next-flash-fp8-iq4r-moe.rad` and `qwen3.8-next-flash-uncensored-fp8-iq4r-moe.rad`; 0.2.2's profiles `flashnext`, `flashnext-standard`, `flashnext-uncensored`, `flashnext-tp4`, `flashnext-tp2x2` | 0.3.0 | `qwen3.8-next-flash-iqr-v4.rad` (`StillDeadcode/qwen3.8-next-flash-iqr-v4`) with `flashnext-2card` or `flashnext-4card` |
-| 0.2.2's profiles `deepseek41`, `deepseek41-tp4`, `deepseek41-tp2x2` | 0.3.0 | Use `deepseek41-4card` (4), `deepseek41-2card` (2) with `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` and its matching template. |
+| 0.2.2's profiles `deepseek41`, `deepseek41-tp4`, `deepseek41-tp2x2` | 0.3.0 | Use `deepseek41-4card-wave4` (4), `deepseek41-2card` (2) with `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` and its matching template. |
 | 0.2.2's `glm-5.3-flash-mxfp4.rad`; profile `glm53-flash-tp4` | 0.3.0 | `glm53-flash-iqr-v4.rad` (`animusnull/glm-5.3-flash-iqr-v4`) with `glm53-flash-4card-ppc` or `glm53-flash-4card` |
 | 0.2.2's `gemma4-26b-a4b-dflash-fp8.rad`; profile `gemma4-26b-a4b-fp8` | 0.3.0 | No 26B-A4B profile; `gemma4-31b-1card` or `gemma4-12b-1card` |
 | A `.rad` of an older format version | 0.3.0 | The model's current container |
-| DeepSeek-V4.1-Flash-1017 UD-IQ1_S | Deprecated in 2026.12.17 | Use `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` and `deepseek41-1214-minja.jinja` from `Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD` with `deepseek41-2card` or `deepseek41-4card`. |
+| DeepSeek 1214 TP4 with a 16 GiB host pool | 2026.12.18 | Choose `deepseek41-4card-wave4` for DSpark or `deepseek41-4card-heat36` for BF16. Check available system RAM before switching. |
+| DeepSeek-V4.1-Flash-1017 UD-IQ1_S | Deprecated in 2026.12.17 | Use `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` and `deepseek41-1214-minja.jinja` from `Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD` with `deepseek41-2card` or `deepseek41-4card-wave4`. |
 | mikoskinen's EXL3 DeepSeek-V4.1-Flash-1017 container, `deepseek-v4.1-flash-1017-exl3-2.25bpw.rad` (`mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad`) | 0.3.3 (Radiance 2.4) | Use the current 1214 model and template listed above. Radiance removed format-14 support. |
 
 ### Profiles removed in 0.4.1
@@ -1333,7 +1389,7 @@ means a measured characteristic or numeric tolerance, not an open defect.
 | Cancelling an active MiniCPM5-2B IQ8R decode on one card is unverified. The local first run and tested text and tool APIs are qualified. | Model qualification | [Qualification evidence](#qualification-evidence) | open | Disconnect a streaming client while generation is still active, confirm the engine records an abort and verify that the next request succeeds. |
 | LTX-2.5 videos are at most 161 frames (6.7 s) on Windows, as in 0.3.0. Upstream Radiance now allows 321 (13.4 s), but the activation arena is sized from that ceiling, and at 321 frames it does not fit beside LTX-2.5 on one 32 GB card, so the Windows build keeps the lower ceiling and `ltx-2.5-1card` starts as before. | Video generation | [Video generation](#upstream-features) | explained | Raise it when the arena is sized per request, or for a card with more memory. |
 | AMD AMF encoding, encoder fallback and refusal with neither encoder available are unverified in the RC4 LTX qualification. Standalone one-card jobs are qualified with Windows Media Foundation H.264. | Video pipeline and packaging | [Qualification evidence](#qualification-evidence), [Video feature checks](#upstream-features) | open | Run the one-card jobs with `h264_amf` selected, then verify the default fallback to `h264_mf` and clean refusal when both encoders are unavailable. |
-| DeepSeek-V4.1-Flash-1214 TP2 and TP4 are configured for one 32K session with drafting off. Earlier DeepSeek profiles used 4K before v2026.12.13. | DeepSeek model qualification | [DeepSeek profile settings](#deepseek-v41-flash-1214-iqr-v4-u2fast) | preview | Verify same-container parity, cancellation, stop, admission and queue behavior within the one-request limit. |
+| DeepSeek-V4.1-Flash-1214 serves one 32K session. The recommended TP4 profile uses five-token DSpark. The recommended TP2 profile keeps drafting off. | DeepSeek model qualification | [DeepSeek profile settings](#deepseek-v41-flash-1214-iqr-v4-u2fast) | preview | Verify same-container parity, cancellation, stop, admission and queue behavior within the one-request limit. |
 | DeepSeek TP2 dry planning has a separate verification gap. | Windows launcher and DeepSeek placement | [DeepSeek memory placement contract](https://github.com/adamczhang/Brilliance/blob/main/arch/deepseek41/CONTRACT.md) | open | Check that `--plan-only` prints the complete plan and guard verdict or gives a specific refusal without loading the model. |
 | Flash-Next's lossy `tp-wire: wht6` (set by hand; no shipped profile uses it) and the opt-in two-card pipelining apply to eligible prefill steps only. | GPU collectives and model qualification | [Wire and pipeline checks](#models-and-card-counts) | preview | Repeat the parity and fault-recovery probes on eligible steps and qualify a full serving profile. |
 | Flash-Next layouts at TP3 and TP8 have no Windows run evidence. (One card, `flashnext-1card`, is a preview since 0.3.2.) | Tensor parallel qualification | [Model and card coverage](#models-and-card-counts), [Tensor parallel coverage](#upstream-features) | open | Check admission within the applicable pin and VRAM budgets, then verify serving and stopping at each claimed card count. |
@@ -1601,8 +1657,8 @@ means a measured characteristic or numeric tolerance, not an open defect.
     seed.
 14. **Historical 1017 result.** These figures do not describe the 1214 profiles.
     **DeepSeek-V4.1 on two cards matches four cards in distribution, within a measured numeric
-    tolerance (explained).** `deepseek41-2card`, `deepseek41-2card-oneproc` and `deepseek41-4card`
-    serve the same container. These measurements were taken with the one-process two-card profile
+    tolerance (explained).** The following results cover the earlier BF16 layouts with drafting off.
+    They do not establish parity for the new FP8 DSpark profile. These measurements were taken with the one-process two-card profile
     (now `deepseek41-2card-oneproc`). The process-per-card `deepseek41-2card` gives the same greedy
     text as it on prompts that fit one 512-token prefill pass, and is not bit-identical on longer
     prompts: it prefills 2,048 tokens a pass, so they are summed in a different order (a

@@ -363,23 +363,19 @@ void CheckpointStore::release_buf_if_idle_locked(StagingBuf& b) {
     }
 }
 
-void CheckpointStore::reap_restores_locked() {
+int CheckpointStore::reap_restores_locked() {
     for (StagingBuf& b : staging_) {
         if (!b.restore_ev_pending || b.active_restores > 0) continue;
-        bool all_done = true;
-        for (size_t i = 0; i < b.restore_ev.ev.size(); ++i) {
-            if (i < b.restore_ev.on.size() && b.restore_ev.on[i] && b.restore_ev.ev[i] &&
-                rad_event_query(b.restore_ev.ev[i]) == 0) {
-                all_done = false;
-                break;
-            }
-        }
-        if (all_done) {
+        const int ready = ckpt_detail::restore_ready(b.restore_ev.ev, b.restore_ev.on, rad_event_query);
+        // Surface device faults distinctly from a missing slot or disk read failure.
+        if (ready < 0) return RAD_E_DEVICE;
+        if (ready > 0) {
             b.restore_ev_pending = false;
             b.restore_ev.clear_active();
             release_buf_if_idle_locked(b);
         }
     }
+    return RAD_OK;
 }
 
 int CheckpointStore::record_event(int32_t buf_idx, bool for_restore, size_t rank_idx,
@@ -437,7 +433,7 @@ int CheckpointStore::begin_save(int32_t slot, SaveHandle* out) {
         backpressure_skips_.fetch_add(1, std::memory_order_relaxed);
         return RAD_E_FULL;
     }
-    reap_restores_locked();
+    RAD_TRY(reap_restores_locked());
     const int32_t picked = find_free_buf_locked();
     if (picked < 0) {
         backpressure_skips_.fetch_add(1, std::memory_order_relaxed);
@@ -484,8 +480,10 @@ void CheckpointStore::abort_save(const SaveHandle& h) {
         if (b.state != BufState::SaveBuilding) return;
         b.save_ev.collect(to_sync);
     }
-    /* Wait for any already-enqueued rank D2H copies outside mu_ before returning the buffer. */
-    for (RadEvent ev : to_sync) (void)rad_event_sync(ev);
+    /* A failed fence leaves the uncommitted buffer held for engine teardown.
+     * The originating error must already have been reported by the caller. */
+    for (RadEvent ev : to_sync)
+        if (rad_event_sync(ev) < 0) return;
     {
         std::lock_guard<std::mutex> lk(mu_);
         StagingBuf& b = staging_[(size_t)h.buf_idx];
@@ -530,7 +528,7 @@ int CheckpointStore::acquire_restore(int32_t slot, RestoreHandle* out) {
                 return RAD_OK;
             }
 
-            reap_restores_locked();
+            RAD_TRY(reap_restores_locked());
             picked = find_free_buf_locked();
             if (picked >= 0) {
                 StagingBuf& b = staging_[(size_t)picked];
@@ -554,7 +552,8 @@ int CheckpointStore::acquire_restore(int32_t slot, RestoreHandle* out) {
             }
             if (!to_sync.empty()) {
                 lk.unlock();
-                for (RadEvent ev : to_sync) (void)rad_event_sync(ev);
+                for (RadEvent ev : to_sync)
+                    if (rad_event_sync(ev) < 0) return RAD_E_DEVICE;
                 lk.lock();
                 continue;
             }
@@ -580,7 +579,8 @@ int CheckpointStore::record_restore_event(const RestoreHandle& h, size_t rank_id
     return record_event(h.buf_idx, /*for_restore=*/true, rank_idx, stream);
 }
 
-void CheckpointStore::finish_restore(const RestoreHandle& h) {
+void CheckpointStore::finish_restore(const RestoreHandle& h, int enqueue_status) {
+    if (enqueue_status < 0) return;  // teardown owns the hold, even on a staging hit
     if (!disk_mode_ || h.buf_idx < 0 || (size_t)h.buf_idx >= staging_.size()) return;
     std::lock_guard<std::mutex> lk(mu_);
     StagingBuf& b = staging_[(size_t)h.buf_idx];
@@ -604,7 +604,7 @@ void CheckpointStore::drain() {
     lk.unlock();
     for (RadEvent ev : to_sync) (void)rad_event_sync(ev);
     lk.lock();
-    reap_restores_locked();
+    (void)reap_restores_locked();
 }
 
 void CheckpointStore::set_write_delay_hook(std::function<void(int32_t)> hook) {

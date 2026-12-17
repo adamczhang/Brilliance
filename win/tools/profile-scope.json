@@ -725,7 +725,13 @@
         "deepseek-v4.1-flash": "deepseek-v4.1-flash"
       }
     },
-    "deepseek41-4card": {
+    "deepseek41-4card-wave4": {
+      "support": "Runs",
+      "models": {
+        "deepseek-v4.1-flash": "deepseek-v4.1-flash"
+      }
+    },
+    "deepseek41-4card-heat36": {
       "support": "Runs",
       "models": {
         "deepseek-v4.1-flash": "deepseek-v4.1-flash"

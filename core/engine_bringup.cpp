@@ -2273,10 +2273,10 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.max_out_rows = cfg_.kld() ? max_tok + cfg_.max_seqs : 0;
     /* Under --prefill-span every step but a lone prefill is planned at the shared budget
      * (Scheduler::step), so a wider step is one sequence; 0 without a span. */
-    bc.max_mixed_tok = cfg_.prefill_span > 1 ? std::min(max_tok, prefill_shared_tok(cfg_)) : 0;
+    bc.max_mixed_tok = prefill_span_enabled(cfg_) ? std::min(max_tok, prefill_shared_tok(cfg_)) : 0;
     /* --prefill-span-pass step: the routed block's pass is the whole spanned step where the plugin
      * runs such a step serially. */
-    bc.span_pass_step = cfg_.prefill_span_step ? 1 : 0;
+    bc.span_pass_step = prefill_span_enabled(cfg_) && cfg_.prefill_span_step ? 1 : 0;
     /* --kv-resident in tokens, raised to kStreamFloorTokens as kvstream_ring_shape raises it: the
      * arch declares kv_resolve's ring depth from this, and the kernel refuses a carve deeper than
      * the declared table. */
@@ -3448,7 +3448,7 @@ void Engine::probe_arena_levels() {
     std::vector<int64_t> want;
     for (int64_t R = lo; R < cfg_.max_tok; R *= 4) want.push_back(R);
     arena_span_rows_ = 0;
-    const int64_t span_rows = cfg_.prefill_span > 1 ? prefill_shared_tok(cfg_) : 0;
+    const int64_t span_rows = prefill_span_enabled(cfg_) ? prefill_shared_tok(cfg_) : 0;
     if (span_rows >= lo && span_rows < cfg_.max_tok &&
         std::find(want.begin(), want.end(), span_rows) == want.end()) {
         want.push_back(span_rows);

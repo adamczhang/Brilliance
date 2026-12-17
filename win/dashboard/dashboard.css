@@ -249,6 +249,13 @@ input, select, textarea {
 ::placeholder { color: var(--muted); opacity: 1; }
 .hint { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .hint:empty { display: none; }
+.hint.reduced-limits {
+  color: var(--ink);
+  background: var(--red-soft);
+  border-inline-start: 3px solid var(--red-dark);
+  padding: 4px 8px;
+  font-weight: 600;
+}
 .error { color: var(--red-dark); }
 summary { font-weight: 630; }
 

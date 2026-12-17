@@ -553,7 +553,7 @@ set_tests_properties(brt_ledger_test PROPERTIES
 # a stale plan rechecked, and a dry run that reserves nothing. No GPU and no machine reading.
 set(_brt_rank_tests brt_tower_pin_test.cpp rank_cpu_test.cpp io_event_test.cpp brt_rank_probe_test.cpp brt_rank_transport_test.cpp brt_rank_session_test.cpp brt_rank_tiers_test.cpp brt_rank_tower_test.cpp brt_rank_backing_test.cpp brt_rank_mover_file_test.cpp brt_rank_ngram_test.cpp brt_rank_page_test.cpp brt_ppc_launch_test.cpp brt_ppc_identity_test.cpp brt_ppc_rank_test.cpp brt_ppc_mailbox_evidence_test.cpp)
 list(APPEND _brt_rank_tests brt_ppc_order_test.cpp brt_ppc_inputs_test.cpp brt_ppc_agreement_test.cpp
-            brt_ppc_consume_test.cpp)
+            brt_ppc_consume_test.cpp brt_copy_list_test.cpp)
 # The private qualification job supplies the fixture root explicitly. Public
 # builds have no dependency on machine-specific profiles. Require the complete
 # set when selected, even if an earlier build staged copies of these files.

@@ -7,6 +7,7 @@
 #include "rad_test.h"
 #include "ppc/wire.h"
 #include "rad_types.h"
+#include "rad_spechub.h"
 
 #include <cstddef>
 #include <cstring>
@@ -226,10 +227,39 @@ TEST(a_sampler_packet_header_is_checked) {
     CHECK_EQ(check_samp(pk.data(), (int64_t)pk.size(), 5, &out), RAD_E_STATE);
 }
 
-/* ppcdraft-041: version 2 (drafter passes cross as records, a greedy build as a header alone);
- * a version-1 record or packet is refused, never read with the new meaning. */
-TEST(a_version_1_record_or_packet_is_refused) {
-    CHECK_EQ(kWireVersion, (uint16_t)2);
+TEST(coupled_advance_carries_one_draw_per_query_row) {
+    CmdWriter w;
+    SecAdvance a{6, 0, 2, 0, 41};
+    const RadMtpCoupleDraw rows[] = {{7, 17, 81, 3, 1}, {99, 0, 82, 0, 0}};
+    CHECK(!w.coupled_advance(a, nullptr));
+    REQUIRE(w.coupled_advance(a, rows));
+    std::vector<uint8_t> sec((size_t)w.bytes());
+    REQUIRE(w.encode(sec.data(), w.bytes(), kCmdAll, 3, 4, 1) > 0);
+    CmdView v;
+    REQUIRE_OK(decode_cmd(sec.data(), w.bytes(), 3, &v));
+    REQUIRE_EQ(v.sec.size(), (size_t)1);
+    SecAdvance copy{};
+    const uint8_t* data = nullptr;
+    REQUIRE(read_advance(v.sec[0], 2, &copy, &data));
+    CHECK_EQ(copy.build, a.build);
+    CHECK_EQ(std::memcmp(data, rows, sizeof rows), 0);
+    CHECK(!read_advance(v.sec[0], 0, &copy, &data));
+    CHECK(!read_advance(v.sec[0], 1, &copy, &data));
+    CHECK(!read_advance(v.sec[0], 3, &copy, &data));
+    sec.back() ^= 1;
+    CHECK_EQ(decode_cmd(sec.data(), w.bytes(), 3, &v), RAD_E_STATE);
+    w.reset();
+    w.advance(a);
+    REQUIRE(w.encode(sec.data(), w.bytes(), kCmdAll, 4, 5, 1) > 0);
+    REQUIRE_OK(decode_cmd(sec.data(), w.bytes(), 4, &v));
+    CHECK(!read_advance(v.sec[0], 2, &copy, &data));
+    CHECK(read_advance(v.sec[0], 0, &copy, &data));
+    CHECK(data == nullptr);
+}
+
+/* Never interpret an earlier writer's packet with the new meaning. */
+TEST(an_old_record_or_packet_is_refused) {
+    CHECK_EQ(kWireVersion, (uint16_t)3);
     CmdWriter w;
     w.reset();
     w.kv_marks(42);
@@ -240,26 +270,31 @@ TEST(a_version_1_record_or_packet_is_refused) {
     CHECK_EQ(v.hdr.draft_pass, 1);
     CmdHdr h{};
     std::memcpy(&h, sec.data(), sizeof h);
-    h.version = 1;
-    std::memcpy(sec.data(), &h, sizeof h);
-    CHECK_EQ(decode_cmd(sec.data(), (int64_t)sec.size(), 1, &v), RAD_E_STATE);
+    for (h.version = 1; h.version < kWireVersion; ++h.version) {
+        std::memcpy(sec.data(), &h, sizeof h);
+        CHECK_EQ(decode_cmd(sec.data(), (int64_t)sec.size(), 1, &v), RAD_E_STATE);
+    }
 
     SampHdr g{};
     g.magic = kSampMagic;
-    g.version = 1;
     g.seq = 1;
     g.greedy = 1;
     g.n_seq = 2;
     g.checksum = fnv1a(nullptr, 0);
     std::vector<uint8_t> pk(sizeof g);
-    std::memcpy(pk.data(), &g, sizeof g);
     SampHdr out{};
-    CHECK_EQ(check_samp(pk.data(), (int64_t)pk.size(), 1, &out), RAD_E_STATE);
+    for (g.version = 1; g.version < kWireVersion; ++g.version) {
+        std::memcpy(pk.data(), &g, sizeof g);
+        CHECK_EQ(check_samp(pk.data(), (int64_t)pk.size(), 1, &out), RAD_E_STATE);
+    }
     g.version = kWireVersion;
     std::memcpy(pk.data(), &g, sizeof g);
     CHECK_OK(check_samp(pk.data(), (int64_t)pk.size(), 1, &out));
     CHECK_EQ((int)out.greedy, 1);
     CHECK_EQ(out.n_seq, 2);
+    g.traversal = 1;
+    std::memcpy(pk.data(), &g, sizeof g);
+    CHECK_EQ(check_samp(pk.data(), (int64_t)pk.size(), 1, &out), RAD_E_STATE);
 }
 
 RAD_TEST_MAIN()

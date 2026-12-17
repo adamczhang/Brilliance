@@ -1019,6 +1019,28 @@ TEST(a_follow_up_turn_resumes_where_the_history_ended) {
     }
 }
 
+TEST(a_span_without_room_to_cross_an_interval_uses_ordinary_prefill) {
+    for (int budget : { 1024, 2048, 8192 }) {
+        Fixture f(/*blocks=*/4096, /*states=*/64, budget);
+        f.cfg.checkpoint_interval = 2048;
+        f.cfg.prefill_span = 4;
+        f.cfg.prefill_span_step = true;
+        f.cfg.prefill_span_first = true;
+        CHECK_OK(f.start());
+        const bool full = budget == 8192;
+        CHECK_EQ(f.sch.geometry().span, full ? 4 : 1);
+        CHECK_EQ(f.sch.geometry().shared_tok, full ? 2048 : budget);
+        int64_t ck = -1;
+        CHECK_EQ(f.sch.plan_chunk(0, 16384, budget, &ck), budget);
+        if (!full) {
+            f.submit(100, 3);
+            f.submit(100, 3);
+            REQUIRE(f.sch.step() != nullptr);
+            CHECK_EQ(f.sch.plan().e.size(), (size_t)2);
+        }
+    }
+}
+
 TEST(prefill_chunks_span_intervals_on_the_same_pieces) {
     Fixture f;                            /* interval 256, budget 512 */
     f.cfg.prefill_span = 2;

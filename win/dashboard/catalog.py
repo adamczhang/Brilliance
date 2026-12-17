@@ -240,6 +240,8 @@ VARIANT_WORDS = {
     "dfly": "DFly drafter", "dspark": "DSpark drafter", "vision": "pictures", "16g": "16 GB cards",
     "b32": "bus 32 trimmed", "ppc": "process per card", "decode": "decode split", "oneproc": "one process",
     "looper": "Looper", "ktq": "KTQ", "pp2tp2": "PP2xTP2 pipeline", "fixed": "fixed draft", "hc": "",
+    "wave4": "Experimental DSpark",
+    "pool36": "Experimental 36 GiB host pool", "heat36": "36 GiB BF16, drafting off",
     "cascade": "cascade", "nodraft": "no drafting", "preview": "preview",
 }
 CARD_WORD = re.compile(r"\d+card")
@@ -772,6 +774,11 @@ class Catalog:
         if source is None:
             source = profile.path.read_text(encoding="utf-8-sig")
         info = profile.info(roots, self.win, source)
+        pool = info["host_pool_mib"]
+        if (pool in (36864, 45056) and info["gpus"] == 4
+                and info["entries"][0]["id"] == "deepseek-v4.1-flash"):
+            available = 90 if pool == 45056 else 98
+            info["profile_warning"] = f"{pool // 1024} GiB host pool. Allow {available} GiB available RAM."
         if local_models is None:
             local_models = self.model_scan.catalog() if self.model_scan else []
         for entry in info["entries"]:

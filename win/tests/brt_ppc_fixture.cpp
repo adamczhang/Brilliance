@@ -90,6 +90,9 @@ int main(int argc, char** argv) {
     const HANDLE ctl = OpenFileMappingA(FILE_MAP_READ, FALSE, name.c_str());
     if (!ctl) return 12;
     CloseHandle(ctl);
+    const auto policy = env("FIXTURE_OMP");
+    if (!policy.empty() && policy != env("OMP_NUM_THREADS") + "/" + env("OMP_WAIT_POLICY") +
+                                      "/" + env("KMP_BLOCKTIME") + "/" + env("KMP_LIBRARY")) return 16;
     const auto report = job + " " + env("BRILLIANCE_PPC_SUPERVISOR") + " " + visible;
     return receipt("rank" + rank, report) ? 0 : 13;
 }

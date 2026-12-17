@@ -7,6 +7,7 @@
 #include "brt/brt.h"
 #include "brt/ppc_identity_win32.h"
 #include "ppc/life.h"
+#include "place/xstats.h"
 #include <tlhelp32.h>
 
 #include <atomic>
@@ -141,11 +142,9 @@ inline bool eligible(const rad::Config& c) {
         return !c.debug_graph && !c.pipe_remote_drafter &&
                (c.devices.empty() || (c.devices.size() == 1 && c.devices.front() == 0)) &&
                job::config_refusals(c).empty();
-    return (c.tp == 2 || c.tp == 4) && c.tp_wire_exact && c.p2p == rad::RAD_P2P_OFF &&
-           c.deterministic && c.n_spec == 0 && c.ngram_placement == rad::TablePlacement::Disk &&
+    return id::detail::ds1214(c) && c.tp_wire_exact && c.p2p == rad::RAD_P2P_OFF &&
+           c.deterministic && c.ngram_placement == rad::TablePlacement::Disk &&
            !c.debug_graph && !c.pipe_remote_drafter && !c.kv_resident && !c.kv_streams &&
-           c.prefill_model.empty() && c.plugin_options.empty() && c.weight_sidecar.empty() &&
-           c.draft_model.empty() && c.expert_profile.empty() &&
            (c.devices.empty() || (c.devices.size() == 1 && c.devices.front() == 0)) &&
            job::config_refusals(c).empty();
 }
@@ -321,6 +320,32 @@ struct Launch {
 // Published before Fleet starts workers. The rank owns this guard to process
 // exit, including failure returns. Never share this state with a plugin DLL.
 inline std::unique_ptr<Launch> active;
+
+// Windows entry point for Engine::expert_profile_load in place of
+// xs_profile_load. DS1214 must not reopen a path after IDENT. Other profiles
+// retain the existing loader, including the separate TP4 matrix.
+inline int load_expert(const rad::Config& c, std::vector<RadFileProfile>* out, int32_t* trunk) {
+    if (!out || !trunk) return RAD_E_INVAL;
+    if (active) {
+        if (active->profile.models.size() != 1 || active->phase != Launch::Phase::Agreed ||
+            active->rejected.load()) return RAD_E_STATE;
+        const auto& agreed = active->profile.models.front().cfg;
+        if (id::detail::ds1214(agreed)) {
+            if (c.model != agreed.model || c.ppc_rank != active->facts.rank || c.tp != agreed.tp ||
+                c.expert_profile != agreed.expert_profile) return RAD_E_STATE;
+            const auto* bytes = active->frozen.expert(c.expert_profile);
+            std::vector<RadFileProfile> parsed;
+            int32_t n = -1;
+            if (!bytes || rad::xs_profile_parse(c.expert_profile, *bytes, &parsed, &n) != RAD_OK ||
+                n != 40 || parsed.empty()) return RAD_E_INVAL;
+            *trunk = n;
+            out->swap(parsed);
+            return RAD_OK;
+        }
+    }
+    if ((active || c.ppc_rank >= 0) && id::detail::requires_binding(c)) return RAD_E_STATE;
+    return rad::xs_profile_load(c.expert_profile, out, trunk);
+}
 
 // Callback for RadFile::open_checked. Keep the mapping receipt in the
 // process owner so it survives both startup refusal and engine destruction.

@@ -41,8 +41,10 @@
 # The process pins 10.9 GiB of system RAM (the host pool, the token embedding and vision tower beside it,
 # and the checkpoints). Windows lets one process pin about half of RAM less 2.75 GiB, and a load keeps
 # 1 GiB of that for itself, so a PC with 32 GB (31.1-31.9 GiB usable) leaves 11.8-12.2 GiB; this file
-# stays 1 GiB under the low end. The PC needs 32 GB of RAM or more, with about 11 GiB free beyond
-# Windows and its other programs. With 48 GB or more, a larger host-pool-mib (up to 10240) and a
+# stays 1 GiB under the low end. The PC needs 32 GB of RAM or more. The 10.9 GiB pin estimate
+# excludes startup scratch, the system RAM floor and any extra expert spill on a busy GPU.
+# Check available RAM and the resolved plan before loading. With 48 GB or more, a larger
+# host-pool-mib (up to 10240) and a
 # prefix-cache-mib keep more experts off the drive on a display card and cache returning conversations.
 #
 #   .\serve.ps1 qwen4-35b-1card-16g -Advise      the plan only: what goes where; loads nothing

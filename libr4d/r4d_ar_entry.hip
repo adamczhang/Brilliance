@@ -27,6 +27,9 @@
 #include "r4d_ar4_weights.h"  /* tp4-link-weight: the four-rank two-shot's shard weights */
 #include "r4d_ar_seq.h"     /* the two-rank flags layout (R4D_AR2_*) and the fault record */
 #include "r4d_ar_wide_x.h"  /* the wide host flags layout (R4D_ARW_*), W1 */
+#if defined(_WIN32)
+#include "r4d_ar_wide_host.h"
+#endif
 #include "r4d_ihc.h"         // ar_rmsnorm_ihc_junction's operands
 #include "r4d_chain.h"
 #include "r4d_mbsec.h"     /* Brilliance, ppc3-mailbox: host mailboxes in named sections */
@@ -243,8 +246,7 @@ struct ArInst {
      * four-rank one on Windows (`wide_x`); 0 otherwise. */
     long long my_stage = 0;
     /* Brilliance, W1: a four-rank host instance on Windows with the wide control words (R4D_ARW_*,
-     * r4d_ar_wide_x.h) and the mirror, whose five reached collectives run the kernels with the loud
-     * stop (r4d_ar_wide_host.hip). */
+     * r4d_ar_wide_x.h) and the mirror for checked collectives, including the fused PCN one-shot. */
     int  wide_x = 0;
     long long peer_scratch[R4D_MAX_PEERS] = { 0 };
     long long peer_flags  [R4D_MAX_PEERS] = { 0 };
@@ -3441,6 +3443,7 @@ static const char* arf_op_name(unsigned int op) {
     case R4D_AR_OP_HC_WHT6:   return "ar_hc_write (wht6)";
     case R4D_AR_OP_GHC_WHT6:  return "ar_gather_hc_write (wht6)";
     case R4D_AR_OP_W_ONESHOT: return "ar_oneshot_4rank_exact";
+    case R4D_AR_OP_W_PCN:     return "ar_mhc_post_collapse_rmsnorm_4rank_host";
     case R4D_AR_OP_W_TWOSHOT: return "ar_twoshot_4rank_exact";
     case R4D_AR_OP_W_CODED:   return "ar_twoshot_4rank_exact (coded)";
     case R4D_AR_OP_W_HC:      return "ar_hc_write_4rank";
@@ -4147,7 +4150,8 @@ static int ar_gather_wide_setup(const RadArgs* a, int ws, const ArInst** out_in,
  * noflag (ctl-flag), and from W2/W3 the exchange's pair, late, ctl-ack and ctl-rq and the two of
  * width, multi and cross (r4d_ar_wide_x.h; ar_inj_parse below); <rank> the writer, 0-3 (1 by
  * default); <peer> the rank whose push from it is damaged (the next rank by default). Launches are
- * counted per instance.
+ * counted per instance. The fused PCN host row takes pcn4:lose|dup|stuck|noflag with
+ * the same cadence, writer and peer fields, rotating through whole-row blocks.
  * r4d_ar_inject_pin sets the same from a test. Unset, each launch site pays one relaxed load. */
 static std::atomic<int> g_inj_state{ -1 };   /* -1 not read yet, 0 off, 1 on */
 static std::mutex g_inj_cfg_mu;
@@ -4175,6 +4179,7 @@ static bool ar_inj_parse(const char* v, ArInjCfg* c) {
     else if (!std::strcmp(op, "ghc6")) r.op = R4D_AR_OP_GHC_WHT6;
     else if (!std::strcmp(op, "hc4")) { r.op = R4D_AR_OP_W_HC; r.wide = true; }
     else if (!std::strcmp(op, "ghc4")) { r.op = R4D_AR_OP_W_GHC; r.wide = true; }
+    else if (!std::strcmp(op, "pcn4")) { r.op = R4D_AR_OP_W_PCN; r.wide = true; }
     else if (!std::strcmp(op, "exact4")) { r.op = R4D_AR_OP_W_ONESHOT; r.wide = true; }
     else if (!std::strcmp(op, "gather4")) { r.op = R4D_AR_OP_W_GATHER; r.wide = true; }
     else if (!std::strcmp(op, "ts4a")) { r.op = R4D_AR_OP_W_TWOSHOT; r.wide = true; r.phase = 0; }
@@ -4199,6 +4204,9 @@ static bool ar_inj_parse(const char* v, ArInjCfg* c) {
     else if (r.wide && !std::strcmp(mode, "multi")) r.mode = R4D_AR_INJ_MULTI;
     else if (r.wide && !std::strcmp(mode, "cross")) r.mode = R4D_AR_INJ_CROSS;
     else return false;
+    // PCN targets one whole-row block with W1's data or flag injections only.
+    if (r.op == R4D_AR_OP_W_PCN && r.mode != R4D_AR_INJ_LOSE && r.mode != R4D_AR_INJ_DUP &&
+        r.mode != R4D_AR_INJ_STUCK && r.mode != R4D_AR_INJ_NOFLAG) return false;
     /* The exchange's own modes (pair, late, ctl-ack, ctl-rq) need the exchange, which every op's
      * host twin has from stage 4 on (ar_hc_write stage 2, ar_gather_hc_write stage 3, the exact
      * all-reduce and the all-gather stage 4). Under BRILLIANCE_AR_RESEND=0 they act on stage 1's
@@ -4239,7 +4247,8 @@ static int ar_inj_set(const char* spec, bool from_env) {
                     "pair|late|ctl-ack|ctl-rq, every >= 1, rank 0|1) or <op>:<mode>:<every>[:<rank>"
                     "[:<peer>]] (op hc4|ghc4|exact4|gather4|ts4a|ts4b|ts4ca|ts4cb, mode lose|dup|stuck|noflag|"
                     "ctl-flag|pair|late|ctl-ack|ctl-rq|multi|cross, rank 0-3, peer 0-3 not the "
-                    "rank); no injection", v);
+                    "rank) or pcn4 with lose|dup|stuck|noflag|ctl-flag and the same rank and peer; "
+                    "no injection", v);
         else if (c.wide && c.rank2 >= 0)
             r4d_log(1, "r4d: fault injection ON (BRILLIANCE_AR_INJECT=%s): ranks %d's and %d's "
                     "pushes to rank %d, in the same block, every %lld-th launch of the op on each "
@@ -5607,6 +5616,12 @@ static int mhc_tail_nbt(const RadArgs* a, const R4dArCfg& cfgv, const ArInst* in
     return nbt < 1 ? 0 : nbt;
 }
 
+#if defined(_WIN32)
+// Private launcher in r4d_ar_mhc_pcn.hip. Only a validated W1 instance may enter it.
+int arw_mhc_pcn(const ArwArgs& A, bool resend, const RadArgs* a, RadStream stream,
+                int nb, int n, int hc, long long y_ld);
+#endif
+
 /* Four ranks, wire 0 exact or wire 6 tiered-int8: `all_reduce` of `x` fused with
  * `mhc_post_collapse_rmsnorm` (r4d_ar_mhc_pcn.hip) on an instance from r4d_rad_ar_mhc_wide_init. */
 extern "C" int r4d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream s) {
@@ -5632,7 +5647,7 @@ extern "C" int r4d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream 
     if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 || cb.dtype != RAD_F32 ||
         o.dtype != RAD_BF16 || pre.dtype != RAD_F32 || xc.dtype != RAD_BF16 || y.dtype != RAD_BF16)
         return RAD_E_DTYPE;
-    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 32) return RAD_E_SHAPE;
+    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > (wire == 0 ? 96 : 32)) return RAD_E_SHAPE;
     const long long rows = xi.shape[0];
     if (rows * n > in->max_numel) return RAD_E_SHAPE;
 
@@ -5687,6 +5702,45 @@ extern "C" int r4d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream 
     if (nblocks > (int)rows) nblocks = (int)rows;
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     if (nblocks < 1) nblocks = 1;
+#if defined(_WIN32)
+    if (in->host) {
+        // No fallback to the P2P handshake. W1's layout and mirror are fixed at init,
+        // including for section-backed mailboxes with distinct CPU and GPU addresses.
+        if (!in->wide_x || in->flag_nbw != R4D_AR_WIDE_MAX_BLOCKS || !in->my_stage ||
+            !in->my_flags || !in->my_flags_h || !in->my_scratch || !in->my_seq ||
+            in->my_stage == in->my_scratch || in->rank < 0 || in->rank >= ARW_WS ||
+            in->nb_cap < 1 || in->max_blocks < 1)
+            return RAD_E_STATE;
+        if (in->slot16 < rows * n / 8 || in->slot16 > 0x7fffffffLL ||
+            in->slot_bytes != 16LL * in->slot16) return RAD_E_SCRATCH;
+        if (xc.stride[0] > 0xffffffffLL || y_ld > 0xffffffffLL) return RAD_E_STRIDE;
+        if (nblocks > in->nb_cap) nblocks = in->nb_cap;
+        ArwArgs A{};
+        for (int p = 0; p < ARW_NP; ++p) {
+            if (!in->peer_scratch[p] || !in->peer_flags[p]) return RAD_E_STATE;
+            A.peers.scratch[p] = (int4*)in->peer_scratch[p];
+            A.peers.flags[p] = (unsigned int*)in->peer_flags[p];
+            A.peers.rank[p] = p < in->rank ? p : p + 1;
+        }
+        A.my_base = (const int4*)in->my_scratch;
+        A.my_flags = (unsigned int*)in->my_flags;
+        A.seq_ctrs = (unsigned int*)in->my_seq;
+        A.md = in->my_stage - in->my_scratch;
+        A.slot_stride16 = (int)in->slot16;
+        A.rank = in->rank;
+        A.drain = cfgv.drain;
+        A.acq = cfgv.acq == 2 ? 0 : cfgv.acq;  // as in arw_args, host needs system acquire
+        A.pub = cfgv.pub;
+        const long long inj = ar_inj_take_w(in, R4D_AR_OP_W_PCN, 0);
+        if (inj) {
+            const int peer = (int)((inj >> 4) & 7);
+            const unsigned int b = (unsigned int)(((unsigned long long)inj >> 8) % nblocks);
+            A.iw = r4d_arw_inj_word((unsigned int)inj & 15u, b, peer < A.rank ? peer : peer - 1, 0u, 0u);
+        }
+        // Plain host kernel. The engine releases the link at its barrier and polls W1.
+        return arw_mhc_pcn(A, ar_resend_on(), a, s, nblocks, (int)n, (int)hc, y_ld);
+    }
+#endif
     const int tail_nbt = mhc_tail_nbt(a, cfgv, in, rows, n);
     const int e = r4d_ar_mhc_pcn_4rank(
         in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2], in->peer_flags[0],

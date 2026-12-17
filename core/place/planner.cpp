@@ -1427,8 +1427,10 @@ int Planner::plan(Plan* out) {
     }
 
     int rc = assign(out);
-    /* Earlier mapping and host pin refusals take precedence in the return below. */
-    out->vram_shortfall = mrc >= 0 && hrc >= 0 && rc == RAD_E_NOMEM;
+    /* A unit stranded by HostFall has exhausted the placement tiers. Keep
+     * its detailed pool/file refusal instead of blaming unrelated VRAM
+     * holders. Earlier mapping and pin failures also have their own advice. */
+    out->vram_shortfall = mrc >= 0 && hrc >= 0 && rc == RAD_E_NOMEM && out->unfit.empty();
     const int arc = enforce_op_site_agreement(prog, out);
     if (rc >= 0) rc = arc;
     schedule_prefetch(out);

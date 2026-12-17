@@ -104,6 +104,37 @@ try {
   Check (-not (Has $o 'keys')) 'no key, no key folder'
   Check (-not (Has $o 'MultiString')) 'no environment to set'
 
+  # The routing file stays in profiles when the service YAML moves to ProgramData.
+  $experimental = New-Item -ItemType Directory -Path (Join-Path $tmp 'experimental')
+  $heat = Join-Path $tmp 'ds41-1214-live-expert-profile-43l.json'
+  $heatYaml = Join-Path $experimental.FullName 'heat.yaml'
+  $setting = '    expert-profile: ../ds41-1214-live-expert-profile-43l.json'
+  [IO.File]::WriteAllText($heatYaml, [IO.File]::ReadAllText($profile) + $setting + [Environment]::NewLine)
+  $heatArgs = @($heatYaml, '-Install', '-WhatIf', '-Exe', $Exe, '-Device', '2')
+  $r = Serve $heatArgs
+  Check ($r.Rc -ne 0 -and (Has $r.Out 'Missing expert-profile')) "missing routing file refused: $($r.Out)"
+  [IO.File]::WriteAllText($heat, '{}')
+  $r = Serve $heatArgs
+  $absolute = '    expert-profile: "' + $heat.Replace('\', '/') + '"'
+  Check ($r.Rc -eq 0 -and (Has $r.Out $absolute)) "service copy keeps the routing file: $($r.Out)"
+  $r = Serve ($heatArgs + @('-Ppc'))
+  Check ($r.Rc -ne 0 -and (Has $r.Out 'bound Brilliance Runtime supervisor')) "service cannot bypass the supervisor: $($r.Out)"
+
+  # The two 36 GiB profiles resolve by short name and flag the larger pool before launch.
+  foreach ($variant in 'pool36', 'heat36') {
+    $r = Serve @("deepseek41-4card-$variant", '-WhatIf', '-Exe', $Exe, '-Bus', '3,6,9,32')
+    Check ($r.Rc -eq 0 -and (Has $r.Out 'DeepSeek TP4 36 GiB') -and
+           (Has $r.Out 'nothing was started')) "36 GiB $variant warning and dry run: $($r.Out)"
+  }
+
+  $r = Serve @('deepseek41-4card-wave4', '-WhatIf', '-Exe', $Exe, '-Bus', '3,6,9,32')
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'DeepSeek TP4 44 GiB') -and
+         (Has $r.Out 'nothing was started')) "DSpark warning and dry run: $($r.Out)"
+  foreach ($old in 'deepseek41-4card', 'deepseek41-4card-heat') {
+    $r = Serve @($old, '-WhatIf', '-Exe', $Exe)
+    Check ($r.Rc -ne 0 -and (Has $r.Out 'deepseek41-4card-wave4')) "retired $old requires explicit choice: $($r.Out)"
+  }
+
   # ---- refusals
   $r = Serve @($profile, '-Install', '-WhatIf', '-Exe', $Exe, '-ApiKey', 'env:BRL_SVC_TEST_UNSET') @{ BRL_SVC_TEST_UNSET = $null }
   Check ($r.Rc -ne 0 -and (Has $r.Out 'is not set in this shell')) "an unset key variable is refused:`n$($r.Out)"

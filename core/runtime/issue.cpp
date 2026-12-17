@@ -24,6 +24,7 @@
 #include "util/simd.h"
 #include "wtab.h"
 #if defined(_WIN32)
+#include <brl_plane_prefetch.h>
 #include "device/coll_trace.h"   /* Brilliance: win/device, the collective trace a stall prints */
 #endif
 
@@ -1238,6 +1239,16 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     if (dom == RAD_DOMAIN_HOST && p.row_gather && row_prefetch_on_ &&
         !(ip.row && ip.row->fetches_rows)) {
         row_prefetch_plan(ip.args, opd, n_opd, t, &rowpf);
+#if defined(_WIN32)
+        // libref still reads the mapping (not a fetches_rows kernel), but
+        // already batches large Engram hints. Do not first submit each run
+        // separately, or defeat BRILLIANCE_NGRAM_PREFETCH=off on replay.
+        if (rowpf.n && rowpf.opd[0] == 1 && ip.row && ip.row->reference &&
+            ip.row->info && ip.row->info->name && t[1].rank == 2 &&
+            brl::reference_prefetch(ip.row->plugin, ip.row->info->name, rowpf.rows,
+                                    rad_dtype_bytes(t[1].dtype, t[1].shape[1])))
+            rowpf.n = 0;
+#endif
         if (rowpf.n) {
             if (profiling_) {
                 const auto r0 = std::chrono::steady_clock::now();

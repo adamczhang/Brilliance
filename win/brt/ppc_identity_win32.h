@@ -5,6 +5,7 @@
 #if defined(_WIN32)
 #include "brt/ppc_launch.h"
 #include "fleet/config.h"
+#include "util/json.h"
 #include "brl_plugin_sdk.h"
 #include "brt/card_file_win32.h"
 #include <bcrypt.h>
@@ -37,6 +38,13 @@ using Stamp = card_file::detail::Stamp;
 constexpr size_t kPath = 4096, kBlock = 262144, kFiles = 256;
 constexpr uint64_t kText = 8ull << 20, kImage = 1ull << 30, kTotal = 4ull << 30;
 constexpr wstring_view kModel = L"deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad";
+constexpr wstring_view kExpert = L"ds41-1214-live-expert-profile-43l.json";
+inline constexpr Digest kExpertSha{
+    0xd3, 0x8a, 0xca, 0xb2, 0xe9, 0x79, 0xd2, 0x6e,
+    0x18, 0x24, 0xff, 0x30, 0x6c, 0x7e, 0xd0, 0xc9,
+    0x77, 0xee, 0x6c, 0xf4, 0xc0, 0x77, 0x8a, 0x01,
+    0x5d, 0x44, 0x5e, 0x04, 0x80, 0x5f, 0xb3, 0xf0
+};
 constexpr wstring_view kTemplate = L"deepseek41-1214-minja.jinja";
 
 static_assert(sizeof(wchar_t) == 2 && std::endian::native == std::endian::little);
@@ -152,7 +160,7 @@ struct File {
     bool stable() const {
         return matches(handle.get()) && matches(open(name).get());
     }
-    bool acquire(Role r, const wstring& p, uint64_t& left) {
+    bool acquire(Role r, const wstring& p, uint64_t& left, std::string* bytes = nullptr) {
         if (handle) return false;
         role = r;
         name = p;
@@ -162,6 +170,7 @@ struct File {
             auto remaining = static_cast<uint64_t>(stamp.bytes);
             if (remaining > left) return false;
             left -= remaining;
+            if (bytes) bytes->clear();
             Sha hash;
             unsigned char buf[65536];
             while (remaining) {
@@ -169,6 +178,7 @@ struct File {
                 DWORD got = 0;
                 if (!ReadFile(handle.get(), buf, want, &got, nullptr) || got != want ||
                     !hash.raw(buf, got)) return false;
+                if (bytes) bytes->append(reinterpret_cast<const char*>(buf), got);
                 remaining -= got;
             }
             if (!hash.finish(sha)) return false;
@@ -243,13 +253,13 @@ inline bool scan(Inventory& files, Role role, const wstring& dir) {
     return true;
 }
 
-// DS1214 names libr4d,libref. Registry::load_dirs inserts libgeneric
-// immediately after its importer libr4d. Bind that exact registration order
-// independently of the two configured names checked by settings().
+// Baseline DS1214 names libr4d,libref. Registry::load_dirs inserts libgeneric
+// after its importer libr4d. With DSpark, dspark_layout also binds spechub's
+// position. Preserve one inventory order independent of the selected subset.
 inline constexpr wstring_view kKernelOrder[] = {L"libr4d.dll", L"libgeneric.dll", L"libref.dll"};
 
 // Include every DLL in the digest, even kernels filtered out after staging.
-inline bool inventory(const wstring& home, const wstring& bin, Inventory& out) {
+inline bool inventory(const wstring& home, const wstring& bin, Inventory& out, bool draft = false) {
     if (!local(home) || !local(bin)) return false;
     Inventory files;
     if (!scan(files, Role::Kernel, home + L"\\kernels") ||
@@ -261,7 +271,8 @@ inline bool inventory(const wstring& home, const wstring& bin, Inventory& out) {
             return f.role == r && equal(leaf(f.name), n);
         });
     };
-    if (find(Role::Architecture, L"deepseek41.dll") == files.end()) return false;
+    if (find(Role::Architecture, L"deepseek41.dll") == files.end() ||
+        (draft && find(Role::Kernel, L"spechub.dll") == files.end())) return false;
     size_t count = 0;
     const auto promote = [&](Role role, wstring_view name) {
         auto it = find(role, name);
@@ -385,7 +396,9 @@ inline const Layout* layout(const rad::Config& c) {
     static const Layout looper{L"qwen3.8-next-flash-iqr-v4.rad", L"qwen4exp_fp8.dll", 121678372864ull,
         {L"glm.dll", L"ktqi.dll", L"libavx.dll", L"libr4d.dll", L"loopk.dll", L"spechub.dll",
          L"libgeneric.dll", L"libref.dll"}};
-    if (c.tp != 4 || !c.process_per_card || !c.tp_wire_exact || c.ppc_pin_limit_gib > 0 ||
+    if (c.draft_coupling || c.draft_verify_traversal ||
+        equal(leaf(path(c.expert_profile)), kExpert) ||
+        c.tp != 4 || !c.process_per_card || !c.tp_wire_exact || c.ppc_pin_limit_gib > 0 ||
         !c.weight_sidecar.empty() || !c.draft_model.empty() || !c.prefill_model.empty()) return nullptr;
     const auto p = path(c.model);
     for (const auto& row : rows) {
@@ -405,27 +418,106 @@ inline const Layout* layout(const rad::Config& c) {
     return nullptr;
 }
 
-// Shared by the launcher preflight and the supervisor's locked profile.
-// Only the effective PPC setting may differ from the profile.
+// Refuse a downgrade even when another input (template, hierarchy, TP)
+// fails the binding checks. The recording's TP is independent of serving TP.
+inline bool requires_binding(const rad::Config& c) {
+    auto named = [](std::string_view s, wstring_view name) {
+        s.remove_prefix(s.find_last_of("/\\") + 1);
+        while (!s.empty() && (s.back() == '.' || s.back() == ' ')) s.remove_suffix(1);
+        // Both reserved leaves are ASCII. Match even if the directory
+        // spelling would be refused by the local-only bound reader.
+        return s.size() == name.size() && equal(wstring(s.begin(), s.end()), name);
+    };
+    return named(c.expert_profile, kExpert) ||
+        (named(c.model, kModel) &&
+         (!c.expert_profile.empty() || c.n_spec != 0 || c.draft_coupling ||
+          c.draft_verify_traversal || c.kv_cache_dtype == "fp8"));
+}
+
+inline const Layout* dspark_layout(const rad::Config& c) {
+    static const Layout coupled{kModel, L"deepseek41.dll", kModelBytes,
+        {L"libr4d.dll", L"libgeneric.dll", L"spechub.dll", L"libref.dll"}};
+    return c.kernel_hierarchy == std::vector<std::string>{"libr4d", "spechub", "libref"}
+        ? &coupled : nullptr;
+}
+
+inline bool ds1214(const rad::Config& c) {
+    if ((c.tp != 2 && c.tp != 4) || !equal(leaf(path(c.model)), kModel) ||
+        !equal(leaf(path(c.override_chat_template)), kTemplate) ||
+        (!c.expert_profile.empty() && !equal(leaf(path(c.expert_profile)), kExpert)) ||
+        !c.plugin_options.empty() || !c.weight_sidecar.empty() || !c.prefill_model.empty() ||
+        !c.draft_model.empty() || (c.kv_cache_dtype != "bf16" && c.kv_cache_dtype != "fp8") ||
+        c.draft_verify_block || c.draft_depth_adaptive || c.draft_window != rad::DraftWindow::Fixed ||
+        c.draft_suffix || c.draft_hybrid || c.draft_hybrid_max || c.draft_depth0 ||
+        c.draft_max_lanes || c.draft_min_accept != 0 || c.draft_short_from > 0 ||
+        c.spec_ngram || c.dspark_walk || c.pipe_remote_drafter || !c.debug_draft_oracle.empty()) return false;
+    if (c.n_spec == 0)
+        return !c.draft_coupling && !c.draft_verify_traversal &&
+               c.kernel_hierarchy == std::vector<std::string>{"libr4d", "libref"};
+    return c.n_spec == 5 && c.tp_wire_exact && c.draft_coupling && c.draft_verify_traversal && dspark_layout(c);
+}
+
 inline bool supports_binding(const rad::Config& c) {
-    return layout(c) || ((c.tp == 2 || c.tp == 4) &&
-        equal(leaf(path(c.model)), kModel) &&
-        equal(leaf(path(c.override_chat_template)), kTemplate) &&
-        c.plugin_options.empty() && c.weight_sidecar.empty() &&
-        c.expert_profile.empty() && c.draft_model.empty() &&
-        c.kernel_hierarchy == std::vector<std::string>{"libr4d", "libref"});
+    return layout(c) || ds1214(c);
+}
+
+// Validate the bounded bytes that were hashed. Never accept the generic
+// parser's empty-profile fallback, or infer draft-layer widths from the trunk.
+inline bool expert_shape(const std::string& text) {
+    bool over = false, deep = false;
+    const auto j = rad::Json::parse_container(text, &over, &deep);
+    if (over || deep || !j.is_object() || !j.contains("format") ||
+        j["format"] != "radiance-expert-stats/1" || !j.contains("counts")) return false;
+    auto field = [&](const char* key, uint64_t expected) {
+        return j.contains(key) && j[key].is_number_unsigned() && j[key].get<uint64_t>() == expected;
+    };
+    if (!field("tp", 4) || !field("n_trunk_layers", 40) || !field("n_layers", 43) ||
+        !j.contains("layer_experts") || !j["layer_experts"].is_array() ||
+        j["layer_experts"].size() != 43) return false;
+    const auto& counts = j["counts"];
+    if (!counts.contains("decode")) return false;
+    for (const char* key : {"decode", "draft"}) {
+        if (!counts.contains(key)) continue;
+        const auto& rows = counts[key];
+        if (!rows.is_array() || rows.size() != 43) return false;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto& width = j["layer_experts"][i];
+            const auto& row = rows[i];
+            if (!row.is_array() || !width.is_number_unsigned() ||
+                width.get<uint64_t>() != row.size() || (i < 40 && row.size() != 384)) return false;
+            uint64_t sum = 0;
+            for (const auto& v : row) {
+                if (!v.is_number_unsigned() || v.get<uint64_t>() > UINT64_MAX - sum) return false;
+                sum += v.get<uint64_t>();
+            }
+            if (i < 40 && std::string_view(key) == "decode" && !sum) return false;
+        }
+    }
+    return true;
 }
 
 // Keep every companion open with FILE_SHARE_READ through rank exit.
 // Digest the exact ordered files on both sides of the launch descriptor.
 struct Companions {
     const Layout* row{};
+    const Layout* draft{};
     std::vector<File> extra;
+    std::string expert_bytes;
+    bool acquire_expert(const rad::Config& c, uint64_t& left) {
+        const auto p = path(c.expert_profile);
+        return equal(leaf(p), kExpert) &&
+               extra.emplace_back().acquire(Role::Profile, p, left, &expert_bytes) &&
+               extra.back().sha == kExpertSha && expert_shape(expert_bytes);
+    }
     bool acquire(const rad::Config& c, File& model, File& chat, uint64_t& left) {
         row = layout(c);
         const auto m = path(c.model), t = path(c.override_chat_template);
-        if (!row) return equal(leaf(m), kModel) && equal(leaf(t), kTemplate) &&
-            model.acquire(Role::Model, m, left) && chat.acquire(Role::Template, t, left);
+        if (!row) {
+            draft = dspark_layout(c);
+            return ds1214(c) && model.acquire(Role::Model, m, left) &&
+                   chat.acquire(Role::Template, t, left) &&
+                   (c.expert_profile.empty() || acquire_expert(c, left));
+        }
         if (!model.acquire(Role::MatrixModel, m, left) ||
             static_cast<uint64_t>(model.stamp.bytes) != row->bytes ||
             (!t.empty() && !chat.acquire(Role::Template, t, left)) ||
@@ -453,13 +545,10 @@ inline bool settings(const rad::fleet::FleetConfig& fleet, const Environment& en
     const auto& m = fleet.models.front();
     const auto& c = m.cfg;
     const auto* matrix = layout(c);
-    if ((!matrix && ((c.tp != 2 && c.tp != 4) || !c.plugin_options.empty() ||
-        !c.weight_sidecar.empty() || !c.expert_profile.empty() || !c.draft_model.empty() ||
-        c.kernel_hierarchy.size() != 2 || c.kernel_hierarchy[0] != "libr4d" ||
-        c.kernel_hierarchy[1] != "libref")) || !equal(path(c.radiance_home), env.home) ||
+    if ((!matrix && !ds1214(c)) || !equal(path(c.radiance_home), env.home) ||
         m.args.empty() || m.args.size() > 2048) return false;
     Sha h;
-    h.text(matrix ? "brt/tp4/settings/1" : "brt/ds1214/settings/1");
+    h.text(matrix ? "brt/tp4/settings/1" : "brt/ds1214/settings/2");
     h.digest(env.digest);
     h.number(m.args.size());
     size_t left = 1u << 20;
@@ -470,6 +559,16 @@ inline bool settings(const rad::fleet::FleetConfig& fleet, const Environment& en
         return true;
     };
     for (const auto& arg : m.args) if (!add(arg)) return false;
+    if (!matrix) {
+        h.number(c.kernel_hierarchy.size());
+        if (!add(c.expert_profile) || !add(c.expert_split)) return false;
+        h.number(static_cast<uint64_t>(c.draft_window));
+        h.number(c.draft_coupling);
+        h.number(c.draft_verify_traversal);
+        h.number(c.draft_verify_block);
+        h.number(c.draft_depth_adaptive);
+        h.number(c.dspark_walk);
+    }
     if (matrix) {
         h.number(c.kernel_hierarchy.size());
         if (!add(c.expert_profile)) return false;
@@ -525,7 +624,13 @@ inline bool configuration(const File& exe, const File& profile, const File& mode
         if (chat.handle) chat.write(h);
         h.number(companions->extra.size());
         for (const auto& f : companions->extra) f.write(h);
-    } else chat.write(h);
+    } else {
+        chat.write(h);
+        if (companions && !companions->extra.empty()) {
+            h.text("brt/ds1214/expert/1");
+            for (const auto& f : companions->extra) f.write(h);
+        }
+    }
     h.digest(effective);
     return h.finish(out);
 }
@@ -602,7 +707,8 @@ class Frozen final {
             !exe_.acquire(Role::Exe, exe, left_) ||
             !exe_.mapped(GetModuleHandleW(nullptr))) return Error::Executable;
         bin_ = exe.substr(0, exe.rfind(L'\\'));
-        if (!detail::inventory(env_.home, bin_, list_)) return Error::Inventory;
+        if (!detail::inventory(env_.home, bin_, list_, companions_.draft != nullptr))
+            return Error::Inventory;
         images_.reserve(list_.size());
         for (const auto& e : list_) {
             auto& f = images_.emplace_back();
@@ -684,6 +790,14 @@ public:
     } catch (...) { return Error::Resource; }
 
     std::int64_t model_bytes() const noexcept { return model_.stamp.bytes; }
+    // Parse the same immutable bytes that contributed to IDENT, after agreement.
+    const std::string* expert(const std::string& path) const {
+        if (phase_ != Phase::Rank || companions_.row || companions_.extra.size() != 1 ||
+            companions_.expert_bytes.empty()) return nullptr;
+        const auto& f = companions_.extra.front();
+        return detail::path(path) == f.name && f.sha == detail::kExpertSha && f.stable()
+            ? &companions_.expert_bytes : nullptr;
+    }
     bool external_chat() const noexcept { return !!chat_.handle; }
     const wstring& executable() const noexcept { return exe_.name; }
 
@@ -737,7 +851,7 @@ public:
         if (phase_ != Phase::Rank) return Error::State;
         if (!stable()) return Error::Changed;
         if (!selected || plugins.size() > images_.size() || !modules(hip)) return Error::Module;
-        if (const auto* row = companions_.row) {
+        if (const auto* row = companions_.row ? companions_.row : companions_.draft) {
             size_t index = 0;
             bool found = false;
             auto consume = [&](const File& file, unsigned kind) {

@@ -354,6 +354,25 @@ TEST(planner_shards_under_world_size_2) {
     CHECK_EQ(p1.rank, 1);
 }
 
+TEST(a_full_host_pool_without_disk_is_not_a_card_only_shortfall) {
+    Fixture f;
+    std::vector<rad_weight> ex;
+    build_moe(f, 8, 1 * MiB, &ex);
+    Config c = make_config("expert_tiered", 5, 1);
+    Plan p;
+    CHECK_EQ(run_plan(f.prog, c, &p), RAD_E_NOMEM);
+    CHECK(!p.vram_shortfall);
+    CHECK(!p.unfit.empty());
+    CHECK(p.report(f.prog).find("the host pool is full and no --weights-disk-tier") != std::string::npos);
+
+    Fixture d;
+    build_dense(d, 8, 1 * MiB, /*host_kernel=*/true);
+    Config layers = make_config("layer_offload", 5, 1);
+    CHECK_EQ(run_plan(d.prog, layers, &p), RAD_E_NOMEM);
+    CHECK(!p.vram_shortfall);
+    CHECK(!p.unfit.empty());
+}
+
 TEST(planner_spills_experts_before_dense_weights) {
     Fixture f;
     std::vector<rad_weight> ex;

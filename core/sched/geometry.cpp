@@ -35,7 +35,7 @@ static void note(std::string& why, const char* what, int64_t v, const char* from
 }
 
 int64_t prefill_shared_tok(const Config& cfg) {
-    if (cfg.prefill_span <= 1 || cfg.checkpoint_interval <= 0) return cfg.max_tok;
+    if (!prefill_span_enabled(cfg) || cfg.checkpoint_interval <= 0) return cfg.max_tok;
     const int64_t I = cfg.checkpoint_interval;
     return std::max(std::min(cfg.max_tok, I), cfg.max_tok - (cfg.prefill_span - 1) * I);
 }
@@ -152,7 +152,7 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
     g.window_ckpt = !has_linear && g.checkpoint_interval > 0;
     g.window_periodic = g.window_ckpt && cfg.checkpoint_policy != "tip-only";
     /* Window checkpoints do not support skipping snapshots inside a prefill span. */
-    g.span = (g.checkpoint_interval > 0 && !g.window_ckpt && cfg.prefill_span > 1)
+    g.span = (g.checkpoint_interval > 0 && !g.window_ckpt && prefill_span_enabled(cfg))
            ? cfg.prefill_span : 1;
     g.shared_tok = prefill_shared_tok(cfg);
 
@@ -229,7 +229,14 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
         /* What the span does here, said once: the intervals the budget holds can be fewer than
          * the flag asks for, and a model without an interval grid spans nothing. */
         const int64_t held = g.span > 1 ? std::min(g.span, cfg.max_tok / g.checkpoint_interval) : 0;
-        if (g.span <= 1)
+        if (!prefill_span_enabled(cfg) && g.checkpoint_interval > 0 && !g.window_ckpt)
+            RAD_WARN("--prefill-span %lld disabled: --max-num-batched-tokens %lld cannot cross "
+                     "a checkpoint interval of %lld tokens. Using ordinary prefill. A full span "
+                     "would require %lld tokens.",
+                     (long long)cfg.prefill_span, (long long)cfg.max_tok,
+                     (long long)g.checkpoint_interval,
+                     (long long)(cfg.prefill_span * g.checkpoint_interval));
+        else if (g.span <= 1)
             RAD_WARN("--prefill-span %lld: this model has no checkpoint interval grid (%s), so no "
                      "chunk spans; a prefill alone in its step may still take the whole budget, "
                      "and every other step is planned at %lld tokens", (long long)cfg.prefill_span,
@@ -237,7 +244,7 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
                                                : "it keeps no linear state",
                      (long long)g.shared_tok);
         else if (held < 2)
-            RAD_WARN("--prefill-span %lld does nothing: --max-num-batched-tokens %lld holds one "
+            RAD_WARN("--prefill-span %lld: --max-num-batched-tokens %lld holds at most one "
                      "checkpoint interval of %lld tokens, and a span of %lld needs %lld",
                      (long long)cfg.prefill_span, (long long)cfg.max_tok,
                      (long long)g.checkpoint_interval, (long long)cfg.prefill_span,

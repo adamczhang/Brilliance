@@ -1,6 +1,7 @@
 /* kv.cpp -- see kv.h. */
 #include "mem/kv.h"
 #include "mem/parcel.h"
+#include "sched/geometry.h"
 
 #include "kvstream/carve.h"
 #include "kvstream/plan.h"
@@ -340,7 +341,7 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
          * checkpoint_stage_out narrows it on the way to the host slot. */
         int64_t lin = 0;
         for (const auto& p : plans_) if (p.stateful() && !p.zero) lin += p.bytes_per_state;
-        if (cfg.ckpt_stage && cfg.prefill_span > 1 && cfg.prefill_tail_snapshot &&
+        if (cfg.ckpt_stage && prefill_span_enabled(cfg) && cfg.prefill_tail_snapshot &&
             cfg.prefix_cache && cfg.checkpoint_slots != 0 && window_ck_bytes_ == 0 && lin > 0 &&
             lin == checkpoint_live_bytes_)
             stage_bytes_ = lin;

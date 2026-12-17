@@ -96,8 +96,8 @@
       "wire": "exact",
       "sdma": false
     },
-    "deepseek41-4card": {
-      "config": "profiles/deepseek41-4card.yaml",
+    "deepseek41-4card-wave4": {
+      "config": "profiles/deepseek41-4card-wave4.yaml",
       "model": "deepseek_v41",
       "card_set": "tp4",
       "wire": "exact",
@@ -1310,7 +1310,7 @@
     },
     {
       "id": "deepseek_tp4",
-      "profile": "deepseek41-4card",
+      "profile": "deepseek41-4card-wave4",
       "protocol": "deepseek_probe",
       "comparison": "previous_release",
       "mode": "historical",

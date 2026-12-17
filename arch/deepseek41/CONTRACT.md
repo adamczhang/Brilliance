@@ -5,7 +5,10 @@ vision tower, the IQ1_S / IQ2_XXS containers, llama.cpp's blocks for the linears
 DSpark drafter). Brilliance's own adaptation of the earlier PR #266 tree, which this file used to
 describe, was replaced by it in the merge of upstream's main at 855c1b07. What stays Brilliance's is how the model is placed on Windows cards and host memory.
 
-## The container the profiles name
+For current 1214 profiles, see [Windows placement and measurements](../../win/SUPPORT.md#deepseek-v41-flash-1214-iqr-v4-u2fast).
+The 1017 layouts below are historical and predate the 1214 DSpark recommendation.
+
+## Historical 1017 container
 
 bakon3's `DeepSeek-V4.1-Flash-1017-uncensored-rad/deepseek-v4.1-flash-1017-uncensored.rad`: a
 269,650,269,832-byte RAD2 file, architecture `deepseek41`, IQ1_S and IQ2_XXS routed experts, Q6_K /

@@ -559,6 +559,30 @@ TEST(memcpy_list_async_copies_every_segment_and_nothing_else) {
     CHECK_EQ(smashed, 0);
 }
 
+/* #37: a restore-sized copy list from pinned memory, with a gap between
+ * adjacent destinations. Exercise the submission path without a model. */
+TEST(checkpoint_list_712_segments_round_trip) {
+    constexpr int count = 712, stride = 8192, bytes = stride - 16;
+    constexpr int64_t total = count * stride;
+    Stream st;
+    DevBuf<uint8_t> src(total, RAD_MEM_HOST_PINNED);
+    DevBuf<uint8_t> dev(total, RAD_MEM_DEVICE);
+    DevBuf<uint8_t> back(total, RAD_MEM_HOST_PINNED);
+    REQUIRE(src && dev && back);
+    fill(src, total, 0x712u);
+    std::vector<RadCopySeg> list;
+    for (int i = 0; i < count; ++i)
+        list.push_back({src + (count - 1 - i) * stride, dev + i * stride, bytes});
+    CHECK_OK(rad_memset_async(dev, 0xAC, total, st.s));
+    CHECK_OK(rad_memcpy_list_async(list.data(), count, 0, st.s));
+    CHECK_OK(rad_memcpy_async(back, dev, total, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    for (int i = 0; i < count; ++i) {
+        CHECK_EQ(std::memcmp(back + i * stride, list[i].src, bytes), 0);
+        for (int j = bytes; j < stride; ++j) CHECK_EQ(back[i * stride + j], 0xAC);
+    }
+}
+
 /* The DMA queue's ring wraps. Thousands of small-copy lists write several rings' worth of packets,
  * so lists straddle the wrap and wait behind a full ring; every copy must still land in place.
  * Every other list yields, so the gate's checks wrap too. */

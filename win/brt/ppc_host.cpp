@@ -116,7 +116,7 @@ public:
             !exe_.acquire(Role::Exe, exe, left_)) return false;
         home_ = inherited.home;
         bin_ = exe.substr(0, exe.rfind(L'\\'));
-        if (!id::inventory(home_, bin_, list_)) return false;
+        if (!id::inventory(home_, bin_, list_, companions_.draft != nullptr)) return false;
         for (const auto& e : list_) {
             auto& f = images_.emplace_back();
             if (!f.acquire(e.role, e.name, left_)) return false;

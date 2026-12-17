@@ -34,6 +34,10 @@ std::vector<VramHolders> read_vram_holders(const std::vector<std::string>& bdfs)
     return out;
 }
 
+static bool usable_adapter(const VramHolders& h, int64_t capacity) {
+    return h.known && h.self >= 0 && h.adapter > h.self && h.adapter <= capacity;
+}
+
 int64_t vram_holders_total(const VramHolders& h, int64_t capacity) {
     int64_t t = 0;
     for (const VramHolder& p : h.procs) {
@@ -42,7 +46,7 @@ int64_t vram_holders_total(const VramHolders& h, int64_t capacity) {
     }
     /* The adapter counts a shared allocation once. Preserve the driver reserve and #22's
      * display rule. A missing, zero, ambiguous or inconsistent adapter sample cannot relax it. */
-    if (h.known && h.self >= 0 && h.adapter > h.self && h.adapter <= capacity) {
+    if (usable_adapter(h, capacity)) {
         const int64_t other = h.adapter - h.self;
         if (t - other > kVramHiddenSlack) return other + kVramHiddenSlack;
     }
@@ -128,21 +132,30 @@ VramHeldCall vram_held_call(int64_t capacity, int64_t free, const VramHolders& h
                     "Windows' counters is counted on top of the %s it accounts for",
                     humanb(counted).c_str(), humanb(dwm->bytes).c_str(),
                     humanb(c.others).c_str(), humanb(c.measured).c_str());
-        return c;
-    }
-    if (gap <= kVramHiddenSlack) {
+    } else if (gap <= kVramHiddenSlack) {
         c.why = fmt("%s measured, which already covers the %s other processes hold (this process "
                     "%s + others %s per Windows' counters is not more than the free reading "
                     "accounts for)", humanb(c.measured).c_str(), humanb(c.others).c_str(),
                     humanb(c.own).c_str(), humanb(c.others).c_str());
+    } else {
+        c.hidden = c.others;
+        c.why = fmt("%s counted: the free reading accounts for %s, but Windows' counters have this "
+                    "process at %s and other processes at %s, more than that, so the reading left them "
+                    "out and the %s they hold is counted on top",
+                    humanb(counted).c_str(), humanb(c.measured).c_str(), humanb(c.own).c_str(),
+                    humanb(c.others).c_str(), humanb(c.hidden).c_str());
+    }
+    if (!usable_adapter(h, capacity)) {
+        c.why += ". No usable same-sample adapter total was available to bound the process sum";
         return c;
     }
-    c.hidden = c.others;
-    c.why = fmt("%s counted: the free reading accounts for %s, but Windows' counters have this "
-                "process at %s and other processes at %s, more than that, so the reading left them "
-                "out and the %s they hold is counted on top",
-                humanb(counted).c_str(), humanb(c.measured).c_str(), humanb(c.own).c_str(),
-                humanb(c.others).c_str(), humanb(c.hidden).c_str());
+    const int64_t raw = vram_holders_total(h);
+    if (raw > c.others) {
+        c.why += fmt(". Shared allocations can overlap. The process sum of %s is capped at %s "
+                     "(adapter %s minus this process %s plus %s sampling allowance)",
+                     humanb(raw).c_str(), humanb(c.others).c_str(), humanb(h.adapter).c_str(),
+                     humanb(c.own).c_str(), humanb(kVramHiddenSlack).c_str());
+    }
     return c;
 }
 
@@ -157,7 +170,8 @@ std::string vram_others_nomem_hint(StartupStatus status, const std::vector<int>&
         if (!s.empty()) s += "; ";
         s += fmt("card %d", i < cards.size() ? cards[i] : (int)i);
         if (i < bdfs.size() && !bdfs[i].empty()) s += " (" + bdfs[i] + ")";
-        s += fmt(" %s: %s", humanb(t).c_str(), vram_holders_text(h[i]).c_str());
+        s += fmt(" %s%s: %s", h[i].adapter > 0 ? "process sum " : "",
+                 humanb(t).c_str(), vram_holders_text(h[i]).c_str());
     }
     if (s.empty()) return "";
     return "out of VRAM with other processes holding some of it: " + s +
@@ -190,10 +204,12 @@ VramSettleVerdict vram_settle_verdict(int card, const std::string& bdf, int64_t 
         names += fmt("%s holds %s now, %s more", who(x.now).c_str(), humanb(x.now.bytes).c_str(),
                      humanb(x.grew).c_str());
     }
+    // Positive per-PID deltas are evidence for the existing shortfall guard. They
+    // cannot measure unique growth across samples with changing shared surfaces.
     v.message = fmt(
-        "card %d%s: other processes took %s more of its VRAM after the budget read the card, which "
-        "leaves %s for a kernel's first launch to load its code object and size its scratch in -- "
-        "under the %s this engine needs: %s. Startup stops here rather than fail on a later "
+        "card %d%s: increases in other processes' VRAM charges total %s since the budget read the card. "
+        "These charges can overlap. The card has %s for a kernel's first launch to load its code object "
+        "and size its scratch in -- under the %s this engine needs: %s. Startup stops here rather than fail on a later "
         "allocation. Close %s, or set %s graphics preference to another GPU (Windows Settings > "
         "System > Display > Graphics) and restart %s; or %s",
         card, bdf.empty() ? "" : fmt(" (%s)", bdf.c_str()).c_str(), humanb(v.grew).c_str(),
@@ -235,12 +251,10 @@ std::string vram_holders_report(const std::vector<int>& cards, const std::vector
     bool uniform = true;
     for (size_t i = 0; i < h.size(); ++i)
         uniform = uniform && !is_named(i) && reserve(i) == reserve(0);
-    std::string out;
+    std::string out = "Windows VRAM charges for other processes on the serving cards (may overlap): " +
+                      s + ". See 'already held' for the budget charge. Later growth comes out of ";
     if (uniform) {
-        out = fmt("VRAM other processes hold on the serving cards: %s. The budget counts it as already "
-                  "held; what they take after this reading comes out of the %lld MiB "
-                  "--gpu-headroom-mib, and startup stops naming them if that leaves a card short",
-                  s.c_str(), (long long)reserve(0));
+        out += fmt("the %lld MiB --gpu-headroom-mib", (long long)reserve(0));
     } else {
         std::string per;
         for (size_t i = 0; i < h.size(); ++i) {
@@ -248,11 +262,9 @@ std::string vram_holders_report(const std::vector<int>& cards, const std::vector
             per += fmt("card %d %lld MiB%s", i < cards.size() ? cards[i] : (int)i, (long long)reserve(i),
                        is_named(i) ? " (memory.card-headroom-mib)" : "");
         }
-        out = fmt("VRAM other processes hold on the serving cards: %s. The budget counts it as already "
-                  "held; what they take after this reading comes out of each card's reserve (%s), "
-                  "and startup stops naming them if that leaves a card short",
-                  s.c_str(), per.c_str());
+        out += "each card's reserve (" + per + ")";
     }
+    out += ", and startup stops naming them if that leaves a card short";
     /* Brilliance (issue #1): on a start of several cards, one card that others use (the one that
      * drives the desktop) can keep more in reserve alone; raising --gpu-headroom-mib would cost
      * every card the same. Said only while no card has its own reserve yet. */

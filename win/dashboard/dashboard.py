@@ -20,7 +20,7 @@ import webbrowser
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from attachments import GooseError, media_urls
 from benchmarks import Benchmarks
@@ -263,7 +263,12 @@ def plan_refused(run, plan, returncode):
     log_error = re.search(r"(?m)^E(?:\[[^\]\r\n]*\])? +([^\r\n]+)", stderr)
     launcher_error = re.search(r"(?m)^([^\r\n]+)\r?\nAt .+:\d+ char:\d+",
                                tail(run / "launcher.log"))
-    detail = pool_refusal(stderr.splitlines()) or next((m[1] for m in (log_error, launcher_error) if m), reason)
+    pool = pool_refusal(stderr.splitlines())
+    detail = pool or next((m[1] for m in (log_error, launcher_error) if m), reason)
+    # An older engine can append generic card advice to a precise host refusal.
+    if not pool and isinstance(reason, str) and "host memory check [" in reason and (
+            not detail or "out of VRAM with other processes" in detail):
+        detail = reason
     if not isinstance(plan, dict):
         return ValueError(f"GPU memory estimate failed. {detail or 'No readable plan.rank0.json was returned.'} "
                           f"Launcher exit code {returncode}. See launcher.log and plan.stderr.log in {run}.")
@@ -273,7 +278,7 @@ def plan_refused(run, plan, returncode):
         else:
             detail = "No refusal reason was returned."
         detail += f" Launcher exit code {returncode}. See launcher.log and plan.stderr.log in {run}."
-    return ValueError(f"GPU memory estimate refused. {detail}")
+    return ValueError(f"Memory estimate refused. {detail}")
 
 
 def plan_budget(run, returncode, bus, context, parallel):
@@ -349,6 +354,43 @@ def plan_block(plan):
 def child(value, key):
     found = value.get(key) if isinstance(value, dict) else None
     return found if isinstance(found, dict) else {}
+
+
+def requested_limits(defaults, context, parallel):
+    """The settings sent for this load or estimate. Zero context asks for automatic sizing."""
+    def requested(key, override):
+        value = defaults.get(key) if override is None else override
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,16}", value):
+            value = int(value)
+        return safe_size(value) or None
+
+    return {"max_model_len": requested("max-model-len", context),
+            "max_num_seqs": requested("max-num-seqs", parallel)}
+
+
+def serving_limits(card, fleet_model, info, requested):
+    """Use only readings for this resident model. Never infer a served value from a profile or log."""
+    context = safe_size(card.get("max_model_len"))
+    slots = safe_size(child(card, "capabilities").get("max_num_seqs"))
+    server = child(info, "server")
+    if (server.get("model") != card["id"]
+            or context and safe_size(server.get("max_model_len")) not in (None, 0, context)
+            or slots and safe_size(server.get("max_num_seqs")) not in (None, 0, slots)):
+        server = info = {}
+    # Fleet also lists configured limits for cold models.
+    slots = slots or safe_size(server.get("max_num_seqs"))
+    if (fleet_model.get("state") not in ("resident", "ready")
+            or slots and safe_size(fleet_model.get("max_num_seqs")) not in (None, 0, slots)):
+        fleet_model = {}
+    engine = child(info, "engine")
+    staging = safe_size(engine.get("prefill_staging_bytes"))
+    return {"requested": requested,
+            **({"prefill_staging_bytes": staging} if staging is not None else {}),
+            "max_model_len": context or safe_size(server.get("max_model_len")) or None,
+            "max_num_seqs": slots or safe_size(fleet_model.get("max_num_seqs")) or None,
+            "max_in_flight": safe_size(server.get("max_in_flight"))
+                             or safe_size(fleet_model.get("max_in_flight")) or None,
+            "max_num_batched_tokens": safe_size(engine.get("max_num_batched_tokens")) or None}
 
 
 def plan_code(value, empty=False):
@@ -919,6 +961,7 @@ class Dashboard:
         self.profile_model = ""
         self.profile_title = ""
         self.requested_buses = []
+        self.requested_limits = None
         self.logs = None
         self.closing = False
         self.generation = 0
@@ -1049,6 +1092,7 @@ class Dashboard:
 
     def advance_engine_generation(self):
         self.generation += 1
+        self.requested_limits = None
         if self.scheduler_relay:
             self.scheduler_relay.invalidate()
 
@@ -1263,13 +1307,13 @@ class Dashboard:
             self.estimating = True
         try:
             return self.run_estimate(name, profile, source, path, bus, context, parallel, drafting, generation,
-                                     scanned=scanned, plugin=plugin)
+                                     scanned=scanned, plugin=plugin, defaults=entry["defaults"])
         finally:
             with self.lock:
                 self.estimating = False
 
     def run_estimate(self, name, profile, source, path, bus, context, parallel, drafting, generation, *,
-                     scanned=False, plugin=""):
+                     scanned=False, plugin="", defaults=None):
         adapters = windows_adapters()
         with self.lock:
             self.adapters = adapters
@@ -1321,8 +1365,9 @@ class Dashboard:
             if not detected or model_file(detected) != path:
                 raise ValueError("The detected model file changed. Estimate again.")
         try:
-            return {"generation": generation,
-                    **plan_estimate(run, returncode, bus, context, parallel, path.name, profile.path.name)}
+            result = plan_estimate(run, returncode, bus, context, parallel, path.name, profile.path.name)
+            result["requested"] = requested_limits(defaults or {}, context, parallel)
+            return {"generation": generation, **result}
         except EstimateRefused as refusal:
             refusal.generation = generation
             raise
@@ -1603,6 +1648,7 @@ class Dashboard:
             self.engine_port = requested_port
             self.logs = (launcher_log, engine_log)
             self.advance_engine_generation()
+            self.requested_limits = requested_limits(entry["defaults"], context, parallel)
             args += ["-DesktopGeneration", str(self.generation)]
             self.key = engine_key
             self.api_enabled = api_enabled
@@ -1983,10 +2029,12 @@ class Dashboard:
             running = self.process is not None
             stage = self.stage
             generation, key, port = self.generation, self.key, self.engine_port
+            profile_model = self.profile_model
             with self.chat.lock:
                 bound = self.chat.current
         models = None
         engine_version = None
+        info = None
         fleet = {}
         failure = ""
         failed_stage = ""
@@ -2002,6 +2050,14 @@ class Dashboard:
                     fleet = self.read_engine("/admin/fleet", key, port) or {}
                 except (PermissionError, ValueError):
                     pass
+                ready_ids = self.available_ids(self.model_cards(models))
+                target = ready_ids[0] if self.observe and ready_ids else profile_model
+                if target in ready_ids:
+                    try:
+                        # A dashboard read does not load a cold model. Keep only the matching limits below.
+                        info = self.read_engine("/server_info?model=" + quote(target, safe=""), key, port)
+                    except (PermissionError, ValueError):
+                        pass
                 if self.observe:
                     try:
                         version = self.read_engine("/version", key, port) or {}
@@ -2015,7 +2071,7 @@ class Dashboard:
             stage, message, profile, logs = self.stage, self.message, self.profile_name, self.logs
             api_enabled = self.api_enabled
             if generation != self.generation:
-                key, models, fleet, engine_version = self.key, None, {}, None
+                key, models, fleet, engine_version, info = self.key, None, {}, None, None
                 failed_stage, failure = "", ""
             model_cards = self.model_cards(models)
             ids = self.available_ids(model_cards)
@@ -2029,6 +2085,7 @@ class Dashboard:
             estimating = self.estimate_running()
             generation, port = self.generation, self.engine_port
             profile_model, profile_title, requested_buses = self.profile_model, self.profile_title, self.requested_buses
+            requested = None if self.observe else self.requested_limits
             loaded_model_path = self.loaded_model_path
             loaded_plugin = self.loaded_plugin
         ready = bool(ids)
@@ -2088,14 +2145,16 @@ class Dashboard:
             devices = [card for card in cards if (card.get("card") in assigned if isinstance(assigned, list)
                                                   else str(card.get("card")) in footprint)]
             load_progress = load_state(model.get("load_progress")) if stage == "loading" else None
-            capabilities = (model_cards or {}).get(active_id, {}).get("capabilities")
-            if stage == "ready" and isinstance(capabilities, dict):
-                notice = capabilities.get("vram_fit_notice")
+            limits = None
+            if stage == "ready" and active_id in ids:
+                card = model_cards[active_id]
+                limits = serving_limits(card, model, info, requested)
+                notice = child(card, "capabilities").get("vram_fit_notice")
                 if isinstance(notice, str) and notice:
                     message = f"{message} {notice}".strip()
             active = {"profile": profile, "model": active_id, "title": profile_title or active_id,
                       "model_path": loaded_model_path, "plugin": loaded_plugin,
-                      "requested_buses": requested_buses, "port": port,
+                      "requested_buses": requested_buses, "port": port, "limits": limits,
                       "devices": devices, "model_vram": footprint,
                       "chat_model": active_id if active_id in chat_ids else "",
                       "monitor": f"http://{LOOPBACK}:{port}/dashboard" if ready else "",

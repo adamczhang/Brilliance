@@ -43,6 +43,7 @@ def regression(root, host, fixture):
     env = os.environ.copy()
     for key in list(env):
         if key.startswith(("BRILLIANCE_MODEL_", "BRILLIANCE_SERVER_", "RADIANCE_PIPE_")) or key in {
+            "OMP_NUM_THREADS", "OMP_WAIT_POLICY", "KMP_BLOCKTIME", "KMP_LIBRARY", "FIXTURE_OMP",
             "BRL_BRT_PPC_BOUND", "BRL_BRT_PPC_GENERATION", "BRILLIANCE_MAILBOX_SECTIONS",
             "BRILLIANCE_PPC_RING_MIB", "BRILLIANCE_PPC_PIN_LIMIT_GIB", "BRILLIANCE_PPC_RAM_FLOOR_GIB",
             "BRILLIANCE_PIN_LIMIT_GIB",
@@ -129,6 +130,34 @@ def regression(root, host, fixture):
         case(f"bound unrelated profile {tp}", 2, changes=bound,
              config=yaml.replace("tp: 2", f"tp: {tp}"), message="requires DS1214 with its template or a supported TP4 profile")
     shaped = yaml.replace("server:", "server:\n  kernels: libr4d,libref").replace("placeholder.rad", '"@stub@"\n    override-chat-template: "@template@"')
+    shaped += "    num-speculative-tokens: 0\n"
+    children = ("probe", "rank0", "rank1")
+    mask, system = ctypes.c_size_t(), ctypes.c_size_t()
+    require(ctypes.windll.kernel32.GetProcessAffinityMask(
+        ctypes.c_void_p(-1), ctypes.byref(mask), ctypes.byref(system)), "process affinity")
+    team = max(1, bin(mask.value).count("1") // 2)
+    case("ordinary team", 0, changes={"FIXTURE_OMP": "///"}, seen=children)
+    for label, controls, expected in [
+        ("defaults", {}, f"{team}/PASSIVE//"),
+        ("team", {"OMP_NUM_THREADS": "3"}, "3/PASSIVE//"),
+        ("wait", {"OMP_WAIT_POLICY": "ACTIVE"}, f"{team}/ACTIVE//"),
+        ("blocktime", {"KMP_BLOCKTIME": "50"}, f"{team}//50/"),
+        ("library", {"KMP_LIBRARY": "turnaround"}, f"{team}///turnaround"),
+    ]:
+        case("DS1214 workers " + label, 0, config=shaped, seen=children,
+             changes=dict(controls, FIXTURE_OMP=expected))
+    case("unbound DS1214 profile", 2, config=shaped + "    expert-profile: ds41-1214-live-expert-profile-43l.json\n",
+         message="requires the bound supervisor")
+    case("unbound DS1214 fp8", 2, config=shaped + "    kv-cache-dtype: fp8\n",
+         message="requires the bound supervisor")
+    coupled = (shaped.replace("num-speculative-tokens: 0", "num-speculative-tokens: 5") +
+               "    draft-coupling: on\n    draft-window: fixed\n    draft-verify: traversal\n")
+    case("bound DS1214 missing spechub", 2, changes=bound, config=coupled,
+         message="requires DS1214 with its template or a supported TP4 profile")
+    coupled = coupled.replace("libr4d,libref", "libr4d,spechub,libref")
+    case("unbound DS1214 coupled", 2, config=coupled, message="requires the bound supervisor")
+    case("bound DS1214 coupled stub", 1, changes=bound, config=coupled,
+         message="input or image identity unavailable")
     case("bound wrong world", 2, changes=bound, config=shaped.replace("tp: 2", "tp: 3"),
          message="requires DS1214 with its template or a supported TP4 profile")
     for key, value in (("BRL_BRT_PPC_GENERATION", "1"), ("BRILLIANCE_PIN_LIMIT_GIB", "1.5"),

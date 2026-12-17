@@ -1545,6 +1545,8 @@ private:
     int  depth_readback_issue(int round, int n);
     int  depth_observe_upto(int round, int n, const StepOut& so);
     void depth_log_stats(const char* when);
+    int upload_couple_draws(size_t local, int n);
+    int follow_couple_draws(size_t local, const uint8_t* data, int n);
     /* `rows` are serial_row_ or block_row_ (Scheduler::SerialRow / BlockRow). */
     template <class Row> int stage_couple_draws(const Row* rows, int n);
     int  bind_couple(uint64_t seq, int i, int done, bool drafted, int32_t card);

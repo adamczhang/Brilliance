@@ -8,6 +8,7 @@
 #endif
 #if defined(_WIN32)
 #include "brt/card_store.h"
+#include "brt/copy_list.h"
 #include "device/pin_snapshot.h"
 #endif
 #include "place/expert_memory.h"
@@ -1859,7 +1860,7 @@ void Engine::rank_loop(int index) {
                     bool skip = false;
                     const uint64_t want = link->consumed_samp.load(std::memory_order_relaxed) + 1;
                     const int ls = r.sampler.load_packet(link->samp.data(),
-                                                         (int64_t)link->samp.size(), want, &skip);
+                                                         (int64_t)link->samp.size(), want, &skip, b);
                     if (ls < 0) { s = ls; bst = ls; step_status_.store(ls, std::memory_order_release); }
                     else {
                         link->consumed_samp.store(want, std::memory_order_release);
@@ -3721,6 +3722,22 @@ int Engine::ckpt_stage_arm(const RadBatch* b, const StepPlan& plan) {  // PP2XTP
     return RAD_OK;
 }
 
+#if defined(_WIN32)
+// Report on the issuing thread, before a disk abort, a device switch or the final
+// drain can replace the device error. Keep fail_loop's existing device-only policy.
+static void checkpoint_failure(const brl::brt::CheckpointCopy& copy, const StepEntry& e,
+                               bool save, int rank, int status, std::string& fault_exit) {
+    if (copy.detail().empty()) return;
+    const std::string message = fmt("checkpoint %s slot %d on rank %d for sequence %llu: %s",
+                                    save ? "save into" : "restore from",
+                                    save ? e.ckpt_slot : e.ckpt_restore, rank,
+                                    (unsigned long long)e.seq,
+                                    copy.detail().c_str());
+    RAD_ERR("%s", message.c_str());
+    if (status == RAD_E_DEVICE && fault_exit.empty()) fault_exit = message;
+}
+#endif
+
 /* Snapshot after the step that produced the state. Linear state is what the chunk's last token
  * leaves, so the chunker ended the chunk at the checkpoint and copy 0 holds exactly that state; a
  * window snapshot is the window's rows behind the checkpoint, which may lie inside the chunk
@@ -3807,27 +3824,44 @@ int Engine::save_checkpoints() {
                     auto& rk = ranks_[ri];
                     /* PPC-1: a follower saves its own shard from its record (below). */
                     if (seam_follower(rk->index)) continue;
-                    if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
-                    int s = save_on(*rk, inside, ckpt_slots_.data(), (int)ckpt_slots_.size(),
-                                    e.ckpt_slot, &ckpt_win_, disk ? sh.ptr : nullptr);
+#if defined(_WIN32)
+                    brl::brt::CheckpointCopy copy;
+#endif
+                    const int selected = ranks_.size() > 1 ? rad_dev_set(rk->device) : RAD_OK;
+                    int s = selected < 0 ? selected :
+                        save_on(*rk, inside, ckpt_slots_.data(), (int)ckpt_slots_.size(),
+                                e.ckpt_slot, &ckpt_win_, disk ? sh.ptr : nullptr);
                     if (s >= 0 && disk)
                         s = ck_store_.record_save_event(sh, ri, rk->ctx.stream());
                     if (s < 0) {
+#if defined(_WIN32)
+                        if (selected < 0) brl::brt::CheckpointCopy::capture(rad_dev_last_error());
+                        checkpoint_failure(copy, e, true, rk->index, s, fault_exit_);
+#endif
                         /* Rank ri may already have enqueued async D2H copies into sh.ptr before
                          * failing (or before record_save_event failed); drain its stream before
-                         * abort_save marks sh Free. */
-                        if (disk) {
-                            (void)rad_stream_sync(rk->ctx.stream());
+                         * abort_save marks sh Free. If selection failed, leave any earlier
+                         * ranks' uncommitted staging to fenced teardown instead. */
+                        if (disk && selected >= 0 && rad_stream_sync(rk->ctx.stream()) >= 0)
                             ck_store_.abort_save(sh);
-                        }
                         RAD_ERR("rank %d could not snapshot sequence %llu into checkpoint slot "
                                 "%d: %s", rk->index, (unsigned long long)e.seq,
                                 (int)e.ckpt_slot, rad_strerror(s));
-                        if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                        if (ranks_.size() > 1 && (selected >= 0 || ri != 0))
+                            (void)rad_dev_set(ranks_[0]->device);
                         return s;
                     }
                 }
-                if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                if (ranks_.size() > 1) {
+                    const int rc = rad_dev_set(ranks_[0]->device);
+                    if (rc < 0) {
+                        RAD_ERR("could not reselect rank 0 after saving sequence %llu into "
+                                "checkpoint slot %d: %s", (unsigned long long)e.seq,
+                                (int)e.ckpt_slot, rad_strerror(rc));
+                        // No new wait on this path. The uncommitted save stays held until close.
+                        return rc;
+                    }
+                }
                 if (seam_) {
                     ppc::Ckpt c;
                     c.ck_slot = e.ckpt_slot;
@@ -5426,26 +5460,45 @@ int Engine::restore_hits(const StepPlan& plan, std::vector<uint64_t>* cancel) {
             auto& rk = ranks_[ri];
             /* PPC-1: a follower restores its own shard from its record (RESTORES, below). */
             if (seam_follower(rk->index)) continue;
-            if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
-            if (use_p2p_snap) rad_dev_host_wrote();
-            int s = use_p2p_snap
-                ? rk->kv.checkpoint_restore_from_raw(
-                      ckpt_slots_.data(), (int)ckpt_slots_.size(),
-                      pit->second.parcel->p2p_arena->snap_at((int)ri, p2p_slot),
-                      rk->ctx.stream(), &ckpt_win_)
-                : restore_on(*rk, ckpt_slots_.data(), (int)ckpt_slots_.size(), e.ckpt_restore,
-                             &ckpt_win_, rh ? rh->ptr : nullptr);
+#if defined(_WIN32)
+            brl::brt::CheckpointCopy copy;
+#endif
+            const int selected = ranks_.size() > 1 ? rad_dev_set(rk->device) : RAD_OK;
+            int s = selected;
+            if (s >= 0 && use_p2p_snap) {
+                rad_dev_host_wrote();
+                s = rk->kv.checkpoint_restore_from_raw(
+                    ckpt_slots_.data(), (int)ckpt_slots_.size(),
+                    pit->second.parcel->p2p_arena->snap_at((int)ri, p2p_slot),
+                    rk->ctx.stream(), &ckpt_win_);
+            } else if (s >= 0) {
+                s = restore_on(*rk, ckpt_slots_.data(), (int)ckpt_slots_.size(), e.ckpt_restore,
+                               &ckpt_win_, rh ? rh->ptr : nullptr);
+            }
             if (s >= 0 && rh && !use_p2p_snap)
                 s = ck_store_.record_restore_event(*rh, ri, rk->ctx.stream());
             if (s < 0) {
+#if defined(_WIN32)
+                if (selected < 0) brl::brt::CheckpointCopy::capture(rad_dev_last_error());
+                checkpoint_failure(copy, e, false, rk->index, s, fault_exit_);
+#endif
                 RAD_ERR("could not restore sequence %llu from checkpoint slot %d on "
                         "rank %d: %s", (unsigned long long)e.seq,
                         (int)e.ckpt_restore, (int)ri, rad_strerror(s));
-                if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                if (ranks_.size() > 1 && (selected >= 0 || ri != 0))
+                    (void)rad_dev_set(ranks_[0]->device);
                 return s;
             }
         }
-        if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+        if (ranks_.size() > 1) {
+            const int rc = rad_dev_set(ranks_[0]->device);
+            if (rc < 0) {
+                RAD_ERR("could not reselect rank 0 after restoring sequence %llu from "
+                        "checkpoint slot %d: %s", (unsigned long long)e.seq,
+                        (int)e.ckpt_restore, rad_strerror(rc));
+                return rc;
+            }
+        }
         if (seam_) {
             ppc::Ckpt c;
             c.ck_slot = e.ckpt_restore;
@@ -5481,7 +5534,7 @@ int Engine::restore_hits(const StepPlan& plan, std::vector<uint64_t>* cancel) {
             }
             const int rs = sched_.locked([&]() -> int {
                 const int s = restore_one(e, &rh);
-                ck_store_.finish_restore(rh);
+                ck_store_.finish_restore(rh, s);
                 return s;
             });
             if (rs < 0) return rs;
@@ -5558,9 +5611,46 @@ int Engine::seam_init() {
                      "drafter (num-speculative-tokens) or set spec-ngram: 0");
     if (drafter_.kind == RAD_DRAFT_HISTORY)
         no.push_back("the drafter's history calibration runs one process");
-    if (cfg_.draft_coupling || cfg_.draft_verify_traversal)
-        no.push_back("--draft-coupling (and --draft-verify traversal) is not carried: its bound "
-                     "states live in each rank's sampler; set draft-coupling: off");
+    if (cfg_.draft_coupling || cfg_.draft_verify_traversal) {
+        /* The supervisor can check settings only. Check the actual declared head
+         * and the local planes found by step_state_init on every participating rank. */
+        bool supported = cfg_.n_spec == 5 && cfg_.draft_coupling && cfg_.draft_verify_traversal &&
+                         !cfg_.draft_verify_block && cfg_.tp_wire_exact && (cfg_.tp == 2 || cfg_.tp == 4) &&
+                         meta_.arch_id && !std::strcmp(meta_.arch_id, "deepseek41") &&
+                         mtp_couple_ && !tree_ && couple_state_buf_ && couple_draw_stage_ &&
+                         couple_readback_ && couple_draws_rank_.size() == ranks_.size();
+        for (size_t i = 0; supported && i < ranks_.size(); ++i) {
+            const Program& p = ranks_[i]->program;
+            const auto& d = p.drafter;
+            const auto& draw = p.buffers[couple_draws_rank_[i]].decl;
+            bool propose = false, verify = false;
+            for (size_t j = 1; j < p.ops.size(); ++j) {
+                const auto& op = p.ops[j];
+                if (op.op != "dflash_couple_propose" && op.op != "mtp_trav_verify") continue;
+                if (op.optional_declined || op.bands.empty()) continue;
+                const int domain = ranks_[i]->ctx.op_domain((rad_op)j);
+                if (domain < 0 || domain >= RAD_N_DOMAINS ||
+                    !std::all_of(op.bands.begin(), op.bands.end(),
+                                 [domain](const Band& b) { return b.dom[domain].row != nullptr; }))
+                    continue;
+                if (op.op == "dflash_couple_propose") propose = true;
+                else if (j == ranks_[i]->sampler.staged_couple_op()) verify = true;
+            }
+            /* The builder deliberately clears p.drafter.name when copying the declaration. */
+            supported = d.kind == RAD_DRAFT_BLOCK && p.drafter_name == "dspark" && !p.drafter_tree &&
+                        d.depth == 5 && d.block == 5 && d.proposal && d.proposal_pitch >= 5 &&
+                        propose && verify && draw.dtype == RAD_U32 && draw.rank == 2 &&
+                        draw.shape[1] == (int64_t)RAD_MTP_COUPLE_DRAW_WORDS &&
+                        draw.kind == RAD_BUF_PERSIST;
+        }
+        if (supported) {
+            const auto& state = ranks_[0]->program.buffers[couple_state_buf_].decl;
+            supported = state.dtype == RAD_U32 && state.kind == RAD_BUF_PERSIST;
+        }
+        if (!supported)
+            no.push_back("coupling requires DeepSeek 4.1's five-token DSpark block with coupled "
+                         "proposal and traversal verification on exact TP2 or TP4");
+    }
     if (tree_)
         no.push_back(fmt("'%s' proposes a tree, whose accepted path is moved on every rank from "
                          "one process; tree drafters are not carried", drafter_.name ? drafter_.name : "the drafter"));
@@ -5790,8 +5880,12 @@ int Engine::seam_sections(Rank& r, int index, const ppc::CmdView& view,
                           std::vector<ppc::SecClear>* clears, std::vector<ppc::Ckpt>* cks,
                           std::vector<int32_t>* snap_slots) {
     const ppc::CmdHdr& h = view.hdr;
+    const bool coupled_query = mtp_couple_ && h.draft_pass == 1;
+    bool got_draws = false;
     for (const ppc::CmdSection& s : view.sec) {
         int st = RAD_OK;
+        /* No replacement build may intervene between the draws and their query. */
+        if (got_draws && (s.tag == ppc::kSecSpan || s.tag == ppc::kSecUpload)) return RAD_E_STATE;
         switch (s.tag) {
         case ppc::kSecSpan: {
             /* ppc4-engine: rank 0's build, replicated onto this process's slab. */
@@ -5831,13 +5925,21 @@ int Engine::seam_sections(Rank& r, int index, const ppc::CmdView& view,
             cks->clear();
             if (!ppc::read_ckpts(s, cks)) { st = RAD_E_STATE; break; }
             const ppc::Ckpt& c = cks->front();
+#if defined(_WIN32)
+            brl::brt::CheckpointCopy copy;
+#endif
             st = s.tag == ppc::kSecRestores
                 ? restore_on(r, c.slots.data(), (int)c.slots.size(), c.ck_slot, &c.win)
                 : save_on(r, c.inside, c.slots.data(), (int)c.slots.size(), c.ck_slot, &c.win);
-            if (st < 0)
-                RAD_ERR("rank %d could not %s checkpoint slot %d: %s", index,
+            if (st < 0) {
+                const char* detail = "";
+#if defined(_WIN32)
+                detail = copy.detail().c_str();
+#endif
+                RAD_ERR("rank %d could not %s checkpoint slot %d: %s%s%s", index,
                         s.tag == ppc::kSecRestores ? "restore from" : "snapshot into",
-                        (int)c.ck_slot, rad_strerror(st));
+                        (int)c.ck_slot, rad_strerror(st), *detail ? ": " : "", detail);
+            }
             break;
         }
         case ppc::kSecCkptSnap: {
@@ -5850,13 +5952,31 @@ int Engine::seam_sections(Rank& r, int index, const ppc::CmdView& view,
         }
         case ppc::kSecAdvance: {
             ppc::SecAdvance a{};
-            if (!ppc::read_pod(s, &a)) { st = RAD_E_STATE; break; }
+            const uint8_t* draws = nullptr;
+            int64_t n = 0;
+            if (s.bytes > sizeof a) {
+                const RadBatch* b = fbuild_ ? follower_batch() : sched_.batch_for(index);
+                if (!coupled_query || got_draws || h.kind != ppc::kCmdAll || !b ||
+                    b->step != h.step || b->draft_pass != 1 || b->n_seq <= 0 ||
+                    b->n_seq > cfg_.max_seqs) return RAD_E_STATE;
+                n = b->n_seq;
+            }
+            if (!ppc::read_advance(s, n, &a, &draws) ||
+                (draws != nullptr) != (mtp_couple_ && a.mode == ADV_BLOCK)) {
+                st = RAD_E_STATE;
+                break;
+            }
             const uint64_t have = fbuild_ ? fbuild_->builds() : sched_.builds();
             if (a.build != have) {
                 RAD_ERR("rank %d: an advance against build %llu reached build %llu", index,
                         (unsigned long long)a.build, (unsigned long long)have);
                 st = RAD_E_STATE;
                 break;
+            }
+            if (draws) {
+                if (a.round || a.from_proposal) return RAD_E_STATE;
+                RAD_TRY(follow_couple_draws(ppc_ ? 0 : (size_t)index, draws, (int)n));
+                got_draws = true;
             }
             st = advance_on(r, a.mode, a.round, a.from_proposal != 0, a.rows);
             break;
@@ -5874,6 +5994,10 @@ int Engine::seam_sections(Rank& r, int index, const ppc::CmdView& view,
                     ppc::sec_tag_name(s.tag), rad_strerror(st));
             return st;
         }
+    }
+    if (coupled_query && !got_draws) {
+        RAD_ERR("rank %d: missing DSpark draws for step %d", index, h.step);
+        return RAD_E_STATE;
     }
     return RAD_OK;
 }
@@ -6745,6 +6869,11 @@ std::string Engine::engine_info() const {
     e["tp_attn_split"]          = cfg_.tp_attn_rows ? "rows" : "heads";
     e["weight_prefetch"]        = cfg_.weight_prefetch;
     e["max_num_batched_tokens"] = cfg_.max_tok;
+    // A single card has one unambiguous ring size. TP ranks can size theirs differently.
+    if (cfg_.tp == 1 && ranks_.size() == 1 && ranks_[0]) {
+        const auto& stage = ranks_[0]->stager;
+        e["prefill_staging_bytes"] = stage.enabled() ? stage.ring_bytes() : 0;
+    }
     e["placement"]              = cfg_.placement;
     /* Each lookup table's requested and resolved placement. */
     e["embedding_placement"]    = { { "asked", table_placement_name(cfg_.embedding_placement) },

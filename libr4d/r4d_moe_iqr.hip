@@ -905,7 +905,8 @@ constexpr uint32_t kOneWaveMinRows = 20;
 /* The forms the packed map's grid is built for: all 3- to 6-bit 2^16-state computed-trellis
  * forms (Hy4-flash 3-bit, Qwen3.8-Flash-Next 4-bit, Qwen4-35B-A3B 5/6-bit IQ5R/IQ6R, ERNIE 3..6-bit). */
 constexpr bool pack_map_form(uint32_t bits, uint32_t L) {
-    return L == 16u && bits >= 3u && bits <= 6u;
+    return (L == 16u && bits >= 3u && bits <= 6u) ||
+           (bits == 2u && (L == 15u || L == 16u));
 }
 
 struct Launch {
@@ -1190,7 +1191,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
                        (1ull << 32) &&
                    (unsigned long long)Ms * (unsigned long long)as_ld < (1ull << 32) &&
                    a->scratch_bytes >= r4d_moe_blockmap_bytes(capp);
-        const uint32_t auto_pt = (K >= 1024 && T >= n_expert * 64) ? 10u : kPackTiles;
+        const uint32_t auto_pt = (fm.bits != 2u && K >= 1024 && T >= n_expert * 64) ? 10u : kPackTiles;
         g.pack_tiles = (pin == kPackTiles) ? kPackTiles : auto_pt;
         int rc;
         if (g.packed) {

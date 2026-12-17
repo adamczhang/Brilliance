@@ -34,6 +34,20 @@
 
 namespace rad {
 
+namespace ckpt_detail {
+// rad_event_query is tri-state. A failed query cannot release a staging buffer.
+template<class Query>
+int restore_ready(const std::vector<RadEvent>& events, const std::vector<uint8_t>& active,
+                  Query query) {
+    for (size_t i = 0; i < events.size(); ++i) {
+        if (i >= active.size() || !active[i] || !events[i]) continue;
+        const int rc = query(events[i]);
+        if (rc <= 0) return rc;
+    }
+    return 1;
+}
+}  // namespace ckpt_detail
+
 class CheckpointStore {
 public:
     static constexpr int kDefaultStagingSlots = 2;
@@ -138,8 +152,10 @@ public:
     int  record_restore_event(const RestoreHandle& h, size_t rank_idx, RadStream stream);
 
     /* Finish the restore handoff (releases immediately if no H2D events were recorded, otherwise
-     * recycles asynchronously once all recorded events complete). */
-    void finish_restore(const RestoreHandle& h);
+     * recycles asynchronously once all recorded events complete). On a terminal enqueue
+     * failure a partial list may have no event. Keep its hold until the engine fences and
+     * closes the store. */
+    void finish_restore(const RestoreHandle& h, int enqueue_status = RAD_OK);
 
     /* Wait for all in-flight writes and pending H2D restore events to finish. */
     void drain();
@@ -200,7 +216,7 @@ private:
     void release_buf_if_idle_locked(StagingBuf& b);
     int  record_event(int32_t buf_idx, bool for_restore, size_t rank_idx, RadStream stream);
     void maybe_reap_doomed_slot_locked(int32_t slot);
-    void reap_restores_locked();
+    int  reap_restores_locked();
     void writer_loop();
     int  parallel_io(void* buf, int64_t off, int64_t bytes, bool write);
 

@@ -133,8 +133,12 @@ struct Ds41Vision {
          * weight and only from raw_dim; any other stored width is still refused. */
         if (raw_dim != patch_dim)
             RAD_ARCH_TRY(rad_weight_pad_cols(b, nm.f("v.patch.weight"), raw_dim));
-        patch = weight(nm.f("v.patch.weight"), nm.ckpt("vision.patch_embed.proj.weight"), RAD_BF16,
-                       {width, patch_dim}, grp_model());
+        // Pearcenator 1214 supplies a pre-padded alias. Preserve the raw checkpoint fallback.
+        RAD_ARCH_TRY(map_copy_alt(b, nm.f("v.patch.weight"), "engram.vision_patch_embed_padded",
+                                  nm.ckpt("vision.patch_embed.proj.weight")));
+        patch = decl_w(b, nm.f("v.patch.weight"), RAD_BF16, {width, patch_dim},
+                       RAD_ACCESS_PER_REQUEST, RAD_SHARD_NONE, grp_model());
+        if (!patch) return RAD_E_INVAL;
         patch_b = weight(nm.f("v.patch.bias"), nm.ckpt("vision.patch_embed.proj.bias"), RAD_BF16,
                          {width}, grp_model());
         stem = rw(b, gemm(P, width, patch_dim, "none", patch, patch_b), {}, {x});

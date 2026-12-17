@@ -27,6 +27,8 @@
 #include <cstring>
 #include <vector>
 
+struct RadMtpCoupleDraw;
+
 namespace rad {
 namespace ppc {
 
@@ -34,7 +36,9 @@ constexpr uint32_t kCmdMagic   = 0x444d4350u;   /* "PCMD" */
 constexpr uint32_t kSampMagic  = 0x504d5350u;   /* "PSMP" */
 /* 2 (ppcdraft-041): drafter passes are released with records, and a sampler packet may describe a
  * drafter's greedy build (SampHdr::greedy), which version 1 refused. */
-constexpr uint16_t kWireVersion = 2;
+/* 3: a coupled ADV_BLOCK carries the query draws. The sampler packet can carry
+ * the leader's bound states and traversal topology for the subsequent verify. */
+constexpr uint16_t kWireVersion = 3;
 
 /* FNV-1a over `n` bytes, continuing from `h` (the audit's checksum). */
 inline uint64_t fnv1a(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
@@ -180,6 +184,8 @@ public:
     void save(const Ckpt& c) { ckpt(kSecSaves, c); }
     void ckpt_snap(bool armed, const int32_t* slots, size_t n);
     void advance(const SecAdvance& a);
+    /* Same ADVANCE section with exactly a.rows query draws after SecAdvance. */
+    bool coupled_advance(const SecAdvance& a, const RadMtpCoupleDraw* draws);
     /* A section of raw bytes the caller laid out (SPAN). */
     void raw(uint16_t tag, const void* p, size_t n) { section(tag, p, n); }
     /* The record: header + sections. Returns the bytes written, or a negative status when `cap`
@@ -214,6 +220,9 @@ int decode_cmd(const uint8_t* src, int64_t cap, uint64_t want_seq, CmdView* out,
                const char** why = nullptr);
 
 /* Section payload readers; false on a malformed payload. */
+/* Require exactly the draw count expected from the replicated batch (zero for
+ * ordinary advances). Returned bytes are valid only until the ring is released. */
+bool read_advance(const CmdSection& s, int64_t draws, SecAdvance* out, const uint8_t** data);
 bool read_clears(const CmdSection& s, std::vector<SecClear>* out);
 bool read_ckpts(const CmdSection& s, std::vector<Ckpt>* out);
 bool read_ckpt_snap(const CmdSection& s, bool* armed, std::vector<int32_t>* slots);
@@ -230,7 +239,8 @@ template <class T> bool read_pod(const CmdSection& s, T* out) {
  * [n_seq, max_hist] int32 (any_hist); DRY marks [n_seq, max_hist] u8 (any_brk); n-gram pairs
  * [n_seq, 2] int32 (any_ngram); whitelist [n_seq, mask_words] u32 (any_wl); then, for each row
  * with RAD_SP_MASK, its mask [mask_words] u32. Mask and whitelist rows are this follower's own
- * window, cut on rank 0.
+ * window, cut on rank 0. If traversal is set, append RadMtpCoupleState[n_seq]
+ * and int32[n_seq, 2] (parent row, draft token), including unbound and bonus rows.
  *
  * `greedy` (version 2): rank 0 staged a drafter pass's greedy build (Sampler::build_greedy) of
  * n_seq rows. The packet is the header alone; the follower makes the same build itself, into its
@@ -244,7 +254,7 @@ struct SampHdr {                /* 64 B */
     int32_t  n_seq;
     int64_t  max_hist;
     int64_t  mask_words;        /* the follower's window */
-    uint8_t  any_late, any_hist, any_brk, any_ngram, any_wl, logprobs, greedy, rsv0;
+    uint8_t  any_late, any_hist, any_brk, any_ngram, any_wl, logprobs, greedy, traversal;
     uint32_t n_masked;          /* rows with RAD_SP_MASK */
     uint32_t payload_bytes;
     uint64_t checksum;

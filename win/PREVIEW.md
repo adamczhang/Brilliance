@@ -1,7 +1,7 @@
-# Brilliance 2026.12.17 for Windows
+# Brilliance 2026.12.18 for Windows
 
 Brilliance is a Windows build of [Radiance](https://codeberg.org/StillDeadcode/radiance), an LLM
-server for **AMD Radeon AI PRO R9700** cards. Brilliance 2026.12.17 uses Radiance 2.10.1
+server for **AMD Radeon AI PRO R9700** cards. Brilliance 2026.12.18 uses Radiance 2.10.1
 and AMD's ROCm 10.2.0. The support guide includes updated measurements for all 31 recommended profiles.
 
 **Desktop and server**
@@ -534,7 +534,8 @@ KV cache, which can hold fewer tokens than the two multiplied (see the notes bel
 | `hy4-2card-m300` | Hy4-flash EXL3-V3 m300 (text, tools) | 2 | Preview, **recommended** | 32K x 2 | DFly2 |
 | `hy4-4card-dfly-u4` | Hy4-flash IQR-V4 u4 (text, tools) | 4 | Preview | 64K x 8 | DFly2 |
 | `hy4-2card` | Hy4-flash IQR-V4 u3 (text, tools) | 2 | Preview | 8K x 1 | off |
-| `deepseek41-4card` | DeepSeek-V4.1-Flash-1214 IQR-V4 u2fast (text), one process per card | 4 | **Recommended** | 32K x 1 | off |
+| `deepseek41-4card-wave4` | DeepSeek-V4.1-Flash-1214 IQR-V4 u2fast (text), 44 GiB pool with recorded expert activity | 4 | **Recommended** | 32K x 1 | DSpark 5 |
+| `deepseek41-4card-heat36` | DeepSeek-V4.1-Flash-1214 IQR-V4 u2fast (text), 36 GiB pool with recorded expert activity | 4 | Alternative | 32K x 1 | off |
 | `deepseek41-2card` | the same, one process per card | 2 | **Recommended** | 32K x 1 | off |
 | `deepseek41-2card-oneproc` | the same, one process | 2 | Unverified on 1214 | 32K x 1 | off |
 | `ernie55-4card-iq3rs-ppc-dspark` | ERNIE-5.5-Flash-Preview IQ3R-S (text, tools), one process a card | 4 | Preview, **recommended** | 32K x 1 | DSpark |
@@ -597,8 +598,10 @@ KV cache, which can hold fewer tokens than the two multiplied (see the notes bel
   - Use `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` (251.94 GiB) and
     `deepseek41-1214-minja.jinja` from `Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD`.
     If you have a saved 1017 profile, select the new profile and update both paths together.
-  - The recommended two- and four-card profiles run one process per card. Each serves one
-    text request at a time with a 32,768-token context and no drafting. The two-card
+  - Use `deepseek41-4card-wave4` with at least 90 GiB available RAM for five-token DSpark.
+    For prose, use `deepseek41-4card-heat36` with at least 98 GiB available RAM and drafting off.
+  - Both recommended layouts run one process per card and serve one text request at a time
+    with a 32,768-token context. The two-card profile keeps drafting off. Its
     `deepseek41-2card-oneproc` alternative runs both cards in a single process.
   - Keep the model on a fast local SSD. The engine reads n-grams and overflow experts from it.
     Leave at least 6 GiB of host RAM free after the load.

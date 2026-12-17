@@ -365,6 +365,9 @@ models:
     ngram-placement: disk
     deterministic: true
     override-add-bos: true
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
     weight-prefetch: off
   flashnext-2card:              # profiles/flashnext-2card.yaml (its model: qwen3.8-next-flash), 2 cards
     model: D:/models/hf/StillDeadcode/qwen3.8-next-flash-iqr-v4/qwen3.8-next-flash-iqr-v4.rad

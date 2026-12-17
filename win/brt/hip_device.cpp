@@ -46,6 +46,7 @@
 #include "brt/card_attempt_monitor.h"
 #include "brt/card_granule.h"
 #include "brt/card_stall.h"
+#include "brt/copy_list.h"
 #include "brt/runtime.h"
 
 #include <windows.h>
@@ -160,9 +161,7 @@ inline hipError_t launch_error(const char* phase) noexcept {
 
 /* Maps a hipError_t to a coarse RAD_E_* class, as hip.cpp does; the detail goes to
  * rad_dev_last_error(). */
-int hip_fail(hipError_t e, const char* who) {
-    clear_sticky(e);
-    device_set_error("%s: %s (%s)", who, hipGetErrorString(e), hipGetErrorName(e));
+int hip_status(hipError_t e) {
     switch (e) {
         case hipErrorOutOfMemory:      return RAD_E_NOMEM;
         case hipErrorInvalidValue:
@@ -171,6 +170,11 @@ int hip_fail(hipError_t e, const char* who) {
         case hipErrorNotSupported:     return RAD_E_UNSUPPORTED;
         default:                       return RAD_E_DEVICE;
     }
+}
+int hip_fail(hipError_t e, const char* who) {
+    clear_sticky(e);
+    device_set_error("%s: %s (%s)", who, hipGetErrorString(e), hipGetErrorName(e));
+    return hip_status(e);
 }
 #define HIP_TRY(phase, call, ...)                                                \
     do { hipError_t _e = observed(phase, (call) __VA_OPT__(,) __VA_ARGS__);      \
@@ -2549,28 +2553,30 @@ int n_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadC
 int n_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream s) {
     (void)flags;
     if (!s || n < 0 || (n > 0 && !segs)) {
-        device_set_error("rad_memcpy_list_async: %d segments, list %p, stream %p", n,
-                         (const void*)segs, (void*)s);
+        char detail[128];
+        std::snprintf(detail, sizeof detail,
+                      "rad_memcpy_list_async: n=%d null_list=%d null_stream=%d submitted=0",
+                      n, !segs, !s);
+        brl::brt::CheckpointCopy::capture(detail);
+        device_set_error("%s", detail);
         return RAD_E_INVAL;
     }
-    for (int i = 0; i < n; ++i)
-        if (segs[i].bytes < 0 || (segs[i].bytes > 0 && (!segs[i].src || !segs[i].dst))) {
-            device_set_error("rad_memcpy_list_async: segment %d (%p <- %p, %lld bytes)", i,
-                             segs[i].dst, segs[i].src, (long long)segs[i].bytes);
-            return RAD_E_INVAL;
-        }
-    for (int i = 0; i < n; ++i)
-        if (segs[i].bytes > 0 && (!vm_backed(segs[i].dst, segs[i].bytes, "rad_memcpy_list_async") ||
-                                  !vm_backed(segs[i].src, segs[i].bytes, "rad_memcpy_list_async")))
-            return RAD_E_INVAL;
     int64_t total = 0;
-    for (int i = 0; i < n; ++i)
-        if (segs[i].bytes > 0) {
-            HIP_TRY("copy_segment", hipMemcpyAsync(segs[i].dst, segs[i].src, (size_t)segs[i].bytes,
-                                                     hipMemcpyDefault, (hipStream_t)s));
-            slog::note_copy(segs[i].dst, segs[i].bytes, s, 'L');
-            total += segs[i].bytes;
-        }
+    const int status = brl::brt::copy_list(segs, n,
+        [](const void* p, int64_t bytes) { return vm_backed(p, bytes, nullptr); },
+        [s](const RadCopySeg& g) {
+            return observed("copy_segment", hipMemcpyAsync(g.dst, g.src, (size_t)g.bytes,
+                                                           hipMemcpyDefault, (hipStream_t)s));
+        },
+        [](hipError_t rc, int position, int count, int64_t bytes, int submitted) {
+            // Preserve HIP_TRY's sticky-error handling before any other HIP call.
+            clear_sticky(rc);
+            brl::brt::copy_list_error(position, count, bytes, submitted, (int)rc,
+                                      hipGetErrorName(rc), hipGetErrorString(rc));
+            return hip_status(rc);
+        },
+        [s](const RadCopySeg& g) { slog::note_copy(g.dst, g.bytes, s, 'L'); }, total);
+    if (status < 0) return status;
     if (total > 0) (void)slog::note(s, 'L', nullptr, nullptr, 0, total);
     return RAD_OK;
 }
@@ -2654,6 +2660,7 @@ bool vm_backed(const void* p, int64_t bytes, const char* what) {
         }
     }
     if (at >= b) return true;
+    if (!what) return false;  // copy lists report the failing segment and side themselves
     device_set_error("%s(%p, %s): elastic memory that is not backed at %p (nothing is mapped "
                      "there, or it was parked); the copy is refused", what, p, humanb(bytes).c_str(),
                      (void*)at);

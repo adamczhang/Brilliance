@@ -7741,6 +7741,18 @@ TEST(each_rank_restores_its_own_narrowed_shard) {
     rad_stream_destroy(st);
 }
 
+TEST(an_inactive_prefill_span_reserves_no_checkpoint_stage) {
+    if (!host_backend_or_skip("the checkpoint stage")) return;
+    Fixture f;
+    f.cfg.checkpoint_slots = 4;
+    f.cfg.checkpoint_interval = f.cfg.max_tok = 2048;
+    f.cfg.ckpt_stage = f.cfg.prefill_tail_snapshot = true;
+    f.cfg.prefill_span = 4;
+    REQUIRE_EQ(f.build_groups(hybrid_conv_groups()), RAD_OK);
+    CHECK(f.kv.ckpt_stage() == nullptr);
+    CHECK_EQ(f.kv.ckpt_stage_bytes(), 0);
+}
+
 /* A checkpoint taken through the stage (a tail snapshot inside a spanned prefill's last chunk)
  * stores what one taken from the live slots does, byte for byte, at every checkpoint dtype: the
  * stage holds the declared dtypes and narrows on its way to the host slot. */

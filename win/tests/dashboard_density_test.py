@@ -65,6 +65,71 @@ class CatalogFamilyTests(unittest.TestCase):
         self.assertEqual(by["qwen4-35b-1card-df2"]["variant"], "")
         self.assertEqual(by["experimental/qwen4-35b-pp2tp2"]["variant"], "PP2xTP2 pipeline")
 
+    def test_deepseek_1214_sampling(self):
+        for path in (WIN / "profiles").rglob("deepseek41-*.yaml"):
+            with self.subTest(profile=path.name):
+                lines = path.read_text(encoding="utf-8").splitlines()
+                for key, value in (("temp", "1.0"), ("top-p", "0.95"), ("top-k", "20")):
+                    self.assertEqual([line for line in lines if line.strip().startswith(key + ":")],
+                                     [f"    {key}: {value}"])
+
+    def test_deepseek_1214_experiments(self):
+        by = {item["profile"]: item for item in self.items}
+        profiles = Catalog(WIN, WIN / "user").profiles()
+        heat = WIN / "profiles/ds41-1214-live-expert-profile-43l.json"
+        self.assertTrue(heat.is_file(), heat)
+        for removed in ("deepseek41-4card", "experimental/deepseek41-4card-heat", "red/deepseek41-4card-b32"):
+            self.assertNotIn(removed, profiles)
+        for tp, variant, label in ((4, "wave4", ""), (2, "wave4", "Experimental DSpark"),
+                                   (4, "pool36", "Experimental 36 GiB host pool"),
+                                   (4, "heat36", "36 GiB BF16, drafting off")):
+            stock = "deepseek41-4card-heat36" if tp == 4 else "deepseek41-2card"
+            built_in = tp == 4 and variant != "pool36"
+            name = ("" if built_in else "experimental/") + f"deepseek41-{tp}card-{variant}"
+            with self.subTest(profile=name):
+                item = by[name]
+                draft44 = tp == 4 and variant == "wave4"
+                self.assertEqual(item["recommended"], draft44)
+                self.assertEqual((item["source"], item["gpus"]), ("Built-in" if built_in else "Experimental", tp))
+                self.assertEqual(item["variant"], label)
+                if tp == 4:
+                    self.assertIn("90 GiB" if draft44 else "98 GiB", item["profile_warning"])
+                    self.assertEqual(item["host_pool_mib"], 45056 if draft44 else 36864)
+                self.assertEqual(item["host_bytes"], by[stock]["host_bytes"] - (8 if draft44 else 0) * GIB)
+                for key in ("family", "downloads", "pin_ranks"):
+                    self.assertEqual(item[key], by[stock][key], key)
+
+                # Keep the entire stock configuration except for the declared experiment.
+                def settings(profile):
+                    return [line for line in profile.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+                expected = settings(profiles[stock].path.read_text(encoding="utf-8"))
+                if tp == 4:
+                    expected.remove("    expert-profile: ./" + heat.name)
+                if variant != "pool36":
+                    expected.append("    expert-profile: " + ("./" if built_in else "../") + heat.name)
+                if variant == "wave4":
+                    expected[expected.index("  kernels: libr4d,libref")] = "  kernels: libr4d,spechub,libref"
+                    expected.remove("    kv-cache-dtype: bf16")
+                    expected.remove("    num-speculative-tokens: 0")
+                    expected.extend(["    kv-cache-dtype: fp8", "    num-speculative-tokens: 5",
+                                     "    draft-coupling: on", "    draft-depth: fixed",
+                                     "    draft-verify: traversal", "    checkpoint-draft-window: true"])
+                    if tp == 4:
+                        expected[expected.index("    host-pool-mib: 36864")] = "    host-pool-mib: 45056"
+                        expected[expected.index("    expert-ram-mib: 24576")] = "    expert-ram-mib: 8192"
+                        expected.append("    expert-pin-top: 0.0245")
+                profile = profiles[name]
+                source = profile.path.read_text(encoding="utf-8")
+                self.assertCountEqual(settings(source), expected)
+                # Desktop relocates the YAML for a fetch or a context override.
+                tuned = profile.tuned(source, 8192, None)
+                if variant == "pool36":
+                    self.assertNotIn("expert-profile:", tuned)
+                    continue
+                self.assertIn("    expert-profile: " + json.dumps(heat.resolve().as_posix(), ensure_ascii=False),
+                              tuned.splitlines())
+
     def test_fallback_title_strips_name_words(self):
         titles = {"big-4card": "Big Model 100B"}
         self.assertEqual(fallback_title("big-4card-eagle", titles), "Big Model 100B")
