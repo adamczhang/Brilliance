@@ -72,7 +72,7 @@ __global__ __launch_bounds__(kThreads) void brl_copy_ranges(const u32x4* __restr
 }  // namespace
 
 /* One dispatch onto `stream`: the prefix (a multiple of 16 bytes, both bases 16-byte aligned), then
- * the `n` ranges. 0, or -1 with the launch error left for the caller (hipGetLastError). */
+ * the `n` ranges. 0, or the negated HIP status. */
 extern "C" int brl_hip_copy_ranges(void* dst, const void* src, uint64_t prefix,
                                    const RadCopyRange* ranges, int n, void* stream) {
     const uint64_t n16 = prefix / 16;
@@ -80,10 +80,11 @@ extern "C" int brl_hip_copy_ranges(void* dst, const void* src, uint64_t prefix,
     if (pb > kMaxBlocks) pb = kMaxBlocks;
     if (pb == 0 && n <= 0) return 0;
     rad::OnStreamCard on((void*)stream);
+    if (on.status()) return on.status();
     hipLaunchKernelGGL(brl_copy_ranges, dim3((unsigned)pb + (unsigned)(n > 0 ? n : 0)), dim3(kThreads),
                        0, (hipStream_t)stream, (const u32x4*)src, (u32x4*)dst, n16, (unsigned)pb,
                        ranges);
-    return hipPeekAtLastError() == hipSuccess ? 0 : -1;
+    return on.finish();
 }
 
 namespace {
@@ -123,10 +124,11 @@ inline unsigned blocks_for(uint64_t n, uint64_t per_block) {
 }  // namespace
 
 /* A small copy as a kernel on `stream` (hipnative's n_memcpy_async while the copy engines are on):
- * both ends memory the card reaches, device or pinned host. 0, or -1 with the launch error left. */
+ * both ends memory the card reaches, device or pinned host. 0, or the negated HIP status. */
 extern "C" int brl_hip_copy(void* dst, const void* src, uint64_t bytes, void* stream) {
     if (bytes == 0) return 0;
     rad::OnStreamCard on(stream);
+    if (on.status()) return on.status();
     const hipStream_t s = (hipStream_t)stream;
     if ((((uintptr_t)dst | (uintptr_t)src | bytes) & 15u) == 0) {
         const uint64_t n = bytes / 16;
@@ -136,7 +138,7 @@ extern "C" int brl_hip_copy(void* dst, const void* src, uint64_t bytes, void* st
         hipLaunchKernelGGL(brl_copy1, dim3(blocks_for(bytes, kThreads)), dim3(kThreads), 0, s,
                            (const unsigned char*)src, (unsigned char*)dst, bytes);
     }
-    return hipPeekAtLastError() == hipSuccess ? 0 : -1;
+    return on.finish();
 }
 
 /* And a small pitched copy, the same way. */
@@ -144,11 +146,12 @@ extern "C" int brl_hip_copy2d(void* dst, uint64_t dpitch, const void* src, uint6
                               uint64_t width, uint64_t height, void* stream) {
     if (width == 0 || height == 0) return 0;
     rad::OnStreamCard on(stream);
+    if (on.status()) return on.status();
     const unsigned by = (unsigned)(height < 65535 ? height : 65535);
     hipLaunchKernelGGL(brl_copy2d1, dim3(blocks_for(width, kThreads), by), dim3(kThreads), 0,
                        (hipStream_t)stream, (const unsigned char*)src, (unsigned char*)dst, spitch,
                        dpitch, width, height);
-    return hipPeekAtLastError() == hipSuccess ? 0 : -1;
+    return on.finish();
 }
 
 /* THE CONVERTING PITCHED COPY behind rad_memcpy_2d_cvt_async (hipnative's n_memcpy_2d_cvt_async):
@@ -258,12 +261,13 @@ void launch_cvt2d(void* dst, uint64_t dpitch, const void* src, uint64_t spitch, 
 }  // namespace
 
 /* One dispatch onto `stream`. The pair was checked by the caller (rad_cvt::pair_ok), and so were
- * the alignments the element form needs. 0, or -1 with the launch error left for the caller. */
+ * the alignments the element form needs. 0, or the negated HIP status. */
 extern "C" int brl_hip_cvt2d(void* dst, uint64_t dpitch, int dst_dtype, const void* src,
                              uint64_t spitch, int src_dtype, uint64_t n, uint64_t height,
                              void* stream) {
     if (n == 0 || height == 0) return 0;
     rad::OnStreamCard on(stream);
+    if (on.status()) return on.status();
     const hipStream_t s = (hipStream_t)stream;
     const bool narrow = src_dtype == RAD_F32;
     const bool f16 = (narrow ? dst_dtype : src_dtype) == RAD_F16;
@@ -271,5 +275,5 @@ extern "C" int brl_hip_cvt2d(void* dst, uint64_t dpitch, int dst_dtype, const vo
     else if (narrow)         launch_cvt2d<true, false>(dst, dpitch, src, spitch, n, height, s);
     else if (f16)            launch_cvt2d<false, true>(dst, dpitch, src, spitch, n, height, s);
     else                     launch_cvt2d<false, false>(dst, dpitch, src, spitch, n, height, s);
-    return hipPeekAtLastError() == hipSuccess ? 0 : -1;
+    return on.finish();
 }

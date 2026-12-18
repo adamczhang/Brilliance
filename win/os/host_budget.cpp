@@ -5,6 +5,36 @@
 
 namespace rad::hb {
 
+int64_t KvPins::pending(int64_t slot, int64_t count, int64_t disk_ring) const {
+    if (slot < 0 || count < 0 || disk_ring < 0) return -1;
+    int64_t total = 0;
+    for (const auto bytes : {batch, prefix, arenas, handoff, logits}) {
+        if (bytes < 0 || bytes > INT64_MAX - total) return -1;
+        total += bytes;
+    }
+    if (!slot || !count) return total;
+    if (disk_ring) return disk_ring <= INT64_MAX - total ? total + disk_ring : -1;
+    return count <= (INT64_MAX - total) / slot ? total + slot * count : -1;
+}
+
+int64_t job_checkpoint_slots(const std::vector<KvRank>& ranks, int64_t requested) {
+    if (ranks.empty() || requested < 0) return -1;
+    int64_t room = INT64_MAX, pending = 0, slot = 0, ring = 0;
+    for (const auto& r : ranks) {
+        if (r.available < 0 || r.reserve < kDefaultHostFloor ||
+            r.pending < 0 || r.pending > INT64_MAX - pending ||
+            r.slot < 0 || r.slot > INT64_MAX - slot ||
+            r.ring < 0 || r.ring > INT64_MAX - ring) return -1;
+        room = std::min(room, r.available - r.reserve);
+        pending += r.pending;
+        slot += r.slot;
+        ring += r.ring;
+    }
+    if (pending > room) return -1;
+    if (ring > room - pending) return 0;
+    return slot ? std::min(requested, (room - pending - ring) / slot) : requested;
+}
+
 Bytes min(Bytes left, Bytes right) {
     if (left.state == State::Unknown || right.state == State::Unknown) return Bytes::unknown();
     if (left.state == State::Unbounded) return right;

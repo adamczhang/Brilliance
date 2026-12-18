@@ -1190,16 +1190,18 @@ int Planner::pin_embedding(const Program& prog, const Config& cfg, Plan* p) cons
     return rc;
 }
 
-/* --vision-tower-placement ram: every encoder-tower unit goes to the mapped tier before any
+/* --vision-tower-placement ram or disk: every encoder-tower unit goes to the mapped tier before any
  * strategy runs, read in place at the DeviceZeroCopy site once per image or clip; text-only
- * requests never touch it. The load phase pins it once a process for every rank and model that
- * holds the same (mem/tower_share.h), so it takes nothing from the host pool. A tower unit is a
+ * requests never touch it. RAM shares a process pin (mem/tower_share.h), disk borrows a pin
+ * only for an encoder pass. Neither takes space from the host pool. A tower unit is a
  * non-expert unit with access RAD_ACCESS_PER_REQUEST, the same test weight_footprint uses, less
  * a lookup table pin_embedding pins (tower_pin_weights). It is tested by access class, not level,
  * because a tower has both model-level weights (a stem, a merger) and layer units (its blocks).
  * Before build_classes, so the units get no class. */
 int Planner::pin_towers(const Program& prog, const Config& cfg, Plan* p) const {
-    if (cfg.tower_resolved != TablePlacement::Ram) return RAD_OK;
+    const bool disk = cfg.tower_resolved == TablePlacement::Disk;
+    if (!disk && cfg.tower_resolved != TablePlacement::Ram) return RAD_OK;
+    auto& bytes = disk ? p->tower_disk_bytes : p->tower_host_bytes;
     const bool emb = cfg.embedding_resolved == TablePlacement::Ram;
     int64_t n = 0;
     for (MoveUnit& mu : p->units) {
@@ -1208,21 +1210,27 @@ int Planner::pin_towers(const Program& prog, const Config& cfg, Plan* p) const {
             continue;
         if (emb && mu.layer < 0 && is_embedding_table(prog, mu.weights.front())) continue;
         ++n;
-        for (rad_weight w : mu.weights) p->tower_host_bytes += weight_bytes(prog.weights[w]);
+        for (rad_weight w : mu.weights) {
+            const int64_t size = weight_bytes(prog.weights[w]);
+            if (size < 0 || size > INT64_MAX - bytes) return RAD_E_SHAPE;
+            bytes += size;
+        }
         mu.tier = Tier::Mapped;
         mu.site = Site::DeviceZeroCopy;
         mu.movable = false;
-        mu.reason = "--vision-tower-placement ram; pinned once for every model that holds it, read "
-                    "over the link in place";
+        mu.reason = disk ? "--vision-tower-placement disk, pinned only during an encoder pass"
+                         : "--vision-tower-placement ram; pinned once for every model that holds it, read "
+                           "over the link in place";
     }
-    /* Engine::plan resolves Ram only where weight_footprint found a tower by the same test. */
+    const char* mode = disk ? "disk" : "ram";
     if (!n) {
-        RAD_ERR("placement: --vision-tower-placement ram found no weight read once per request");
-        p->notes.push_back("--vision-tower-placement ram: no encoder tower to place");
+        RAD_ERR("placement: --vision-tower-placement %s found no weight read once per request", mode);
+        p->notes.push_back(fmt("--vision-tower-placement %s: no encoder tower to place", mode));
         return RAD_E_STATE;
     }
-    RAD_INFO("placement: the encoder towers, %lld units (%s), in pinned host memory, read in place "
-             "(--vision-tower-placement ram)", (long long)n, humanb(p->tower_host_bytes).c_str());
+    RAD_INFO("placement: the encoder towers, %lld units (%s), %s (--vision-tower-placement %s)",
+             (long long)n, humanb(bytes).c_str(),
+             disk ? "read from the container per pass" : "in pinned host memory, read in place", mode);
     return RAD_OK;
 }
 
@@ -1567,11 +1575,12 @@ std::string Plan::weights_by_tier() const {
     const std::string towers =
         tower_host_bytes > 0
             ? fmt(", encoder towers %s pinned once a process", humanb(tower_host_bytes).c_str())
-            : std::string();
+            : tower_disk_bytes > 0 ? fmt(", encoder towers %s on disk", humanb(tower_disk_bytes).c_str())
+                                   : std::string();
     return fmt("VRAM %s, host pool %s, %scontainer on disk %s, mapped %s%s",
                humanb(totals.bytes[(int)Tier::VRAM]).c_str(), humanb(host).c_str(), store.c_str(),
                humanb(std::max<int64_t>(ssd - ram, 0)).c_str(),
-               humanb(std::max<int64_t>(totals.bytes[(int)Tier::Mapped] - tower_host_bytes, 0)).c_str(),
+               humanb(std::max<int64_t>(totals.bytes[(int)Tier::Mapped] - tower_host_bytes - tower_disk_bytes, 0)).c_str(),
                towers.c_str());
 }
 
@@ -1633,9 +1642,12 @@ std::string Plan::report(const Program& prog) const {
     s += fmt("  ssd tier      %12s  %12s\n", "unbounded",
              humanb(totals.bytes[(int)Tier::SSD]).c_str());
     /* No budget: a mapped weight occupies only page cache, which the OS manages. */
-    if (totals.bytes[(int)Tier::Mapped] > tower_host_bytes)
+    if (totals.bytes[(int)Tier::Mapped] > tower_host_bytes + tower_disk_bytes)
         s += fmt("  mapped        %12s  %12s   (the container's mapping; no pool)\n", "-",
-                 humanb(totals.bytes[(int)Tier::Mapped] - tower_host_bytes).c_str());
+                 humanb(totals.bytes[(int)Tier::Mapped] - tower_host_bytes - tower_disk_bytes).c_str());
+    if (tower_disk_bytes)
+        s += fmt("  encoder tower %12s  %12s   (--vision-tower-placement disk, pinned per pass)\n",
+                 "-", humanb(tower_disk_bytes).c_str());
     /* Taken out of --host-pool-mib before placement, so the `host pinned` budget above is smaller
      * than the flag by this much. */
     if (file_stage_reserve)

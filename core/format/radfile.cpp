@@ -287,6 +287,16 @@ int RadFile::open(const char* path) {
     return open_checked(path, nullptr, nullptr, nullptr);
 }
 
+// Check the open descriptor after junction resolution. Never reopen by path.
+bool RadFile::local_fixed_disk() const noexcept {
+    if (fd_ < 0) return false;
+    brl::brt::card_file::detail::Stamp stamp;
+    const auto handle = _get_osfhandle(fd_);
+    return handle != -1 && handle != -2 &&
+           brl::brt::card_file::detail::Win32{}.read(reinterpret_cast<HANDLE>(handle), stamp) &&
+           stamp.bytes == size_ && !stamp.directory && !stamp.deleting;
+}
+
 // Check every protection region of the borrowed interval without
 // touching a payload page. MEM_COMMIT describes a virtual range here.
 // It says nothing about residency, fault counts or private commit.

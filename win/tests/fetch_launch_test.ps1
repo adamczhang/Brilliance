@@ -706,6 +706,68 @@ try {
     $r = Run $serve @($oprof, '-Check', '-Exe', $Exe)
     Check ($r.Rc -eq 0 -and -not (Has $r.Out 'BRILLIANCE_MODEL_ADAPTER') -and -not (Has $r.Out 'is not there')) "the profile's own adapter wins when it is there:`n$($r.Out)"
   }
+  # Relic uses the published conversion, not the BF16 source checkpoint.
+  Stop-Hub
+  $relicRepo = 'dad-vibes\Relic-Y2K-20B-Chat-IQ8R-V4-rad'
+  $relicFile = 'relic-y2k-20b-chat-iq8r-v4.rad'
+  $relicHub = Join-Path $tmp "hub\$relicRepo"
+  [void][IO.Directory]::CreateDirectory($relicHub)
+  Copy-Item -LiteralPath $src (Join-Path $relicHub $relicFile)
+  Copy-Item -LiteralPath $src (Join-Path $relicHub 'other.rad')
+  Start-Hub -commit 'bfd2e2d36329f412dee3700325c81f053902ef8d'
+  $relicStore = Join-Path $tmp 'relic store'
+  $relicModel = Join-Path $relicStore "$relicRepo\$relicFile"
+  $relicProfile = Join-Path $tmp 'relic-y2k-20b-iq8r-v4-1card.yaml'
+  [IO.File]::WriteAllText($relicProfile, [IO.File]::ReadAllText((Join-Path $win 'profiles\relic-y2k-20b-iq8r-v4-1card.yaml')).Replace('D:/models/hf/', 'C:/brl-no-such-root/hf/'))
+  $r = Run $serve @($relicProfile, '-Fetch', '-ModelDir', $relicStore, '-Check', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "model relicy2k = $relicModel, tp 1") -and
+         (Transfers $relicFile) -eq 1 -and (Transfers 'other.rad') -eq 0) "Relic fetch selects the pinned one-card conversion:`n$($r.Out)"
+
+  # Check the shipped Nano profile against the stand-in Hub. Only the pinned .rad belongs in the store.
+  Stop-Hub
+  $nanoRepo = '1337Hero\nemochonk-nano-native-radiance'
+  $nanoFile = 'nemochonk-nano-iq8r.rad'
+  $nanoHub = Join-Path $tmp "hub\$nanoRepo"
+  [void][IO.Directory]::CreateDirectory($nanoHub)
+  Copy-Item -LiteralPath $src (Join-Path $nanoHub $nanoFile)
+  Copy-Item -LiteralPath $src (Join-Path $nanoHub 'nemochonk-nano-native.rad')
+  Start-Hub -commit '438fad5e92cefd912a5bb40d7d92f74036739767'
+  $nanoStore = Join-Path $tmp 'nano store'
+  $nanoModel = Join-Path $nanoStore "$nanoRepo\$nanoFile"
+  $nanoProfile = Join-Path $tmp 'nemochonk-nano-2card.yaml'
+  [IO.File]::WriteAllText($nanoProfile, [IO.File]::ReadAllText((Join-Path $win 'profiles\nemochonk-nano-2card.yaml')).Replace('D:/models/hf/', 'C:/brl-no-such-root/hf/'))
+  $r = Run $serve @($nanoProfile, '-Fetch', '-ModelDir', $nanoStore, '-Check', '-Exe', $Exe)
+  Check ($r.Rc -eq 0 -and (Has $r.Out "model nemochonk-nano = $nanoModel, tp 2") -and
+         (Has $r.Out 'kernels nano_r4d,libr4d,libgeneric,libavx,libref (server.kernels)') -and
+         (Transfers $nanoFile) -eq 1 -and (Transfers 'nemochonk-nano-native.rad') -eq 0) "Nano fetch selects the IQ8R TP2 file and kernel order:`n$($r.Out)"
+
+  # Each experimental profile pins one text container. A neighbouring file
+  # must not turn the launch into a repository-wide download.
+  foreach ($nemo in @(
+    @{ Route = 'nemochonk-nano-ktq'; Cards = 2; Repo = 'keptn\nemochonk-nano-95B-a7b-preview-ktq'
+       Revision = '640356d15c98956f79b83c9803dcb6bfc53be5c5'; File = 'nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad'
+       Kernels = 'nano_r4d,ktqi,libr4d,libgeneric,libavx,libref' }
+    @{ Route = 'nemochonk-flash'; Cards = 4; Repo = 'EuLocal-Ai\NemoChonk-Flash-422B-A24B-IQ8R-Radiance'
+       Revision = '68675b76221ad90de109982d763fd0b489ea6e60'; File = 'nemochonk-flash-422b-a24b-preview-iq8r.rad'
+       Kernels = 'nano_r4d,libr4d,libgeneric,libavx,libref' }
+  )) {
+    Stop-Hub
+    $folder = Join-Path $tmp "hub\$($nemo.Repo)"
+    [void][IO.Directory]::CreateDirectory($folder)
+    Copy-Item -LiteralPath $src (Join-Path $folder $nemo.File)
+    Copy-Item -LiteralPath $src (Join-Path $folder 'nemo-unselected.rad')
+    Start-Hub -commit $nemo.Revision
+    $leaf = "$($nemo.Route)-$($nemo.Cards)card.yaml"
+    $profilePath = Join-Path $tmp $leaf
+    $sourcePath = Join-Path $win "profiles\experimental\$leaf"
+    [IO.File]::WriteAllText($profilePath, [IO.File]::ReadAllText($sourcePath).Replace('D:/models/hf/', 'C:/brl-no-such-root/hf/'))
+    $expected = Join-Path $nanoStore "$($nemo.Repo)\$($nemo.File)"
+    $r = Run $serve @($profilePath, '-Fetch', '-ModelDir', $nanoStore, '-Check', '-Exe', $Exe)
+    Check ($r.Rc -eq 0 -and (Has $r.Out "model $($nemo.Route) = $expected, tp $($nemo.Cards)") -and
+           (Has $r.Out "kernels $($nemo.Kernels) (server.kernels)") -and (Transfers $nemo.File) -eq 1 -and
+           (Transfers 'nemo-unselected.rad') -eq 0) "$leaf fetch and kernel order:`n$($r.Out)"
+  }
+
   # An ERNIE profile as shipped, its model fetched to a store that is not D:\models\hf: the template comes
   # with it (the 0.4.1 bug: only the .rad was fetched, and the server could not read the template).
   Stop-Hub

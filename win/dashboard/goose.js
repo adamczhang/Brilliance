@@ -635,7 +635,7 @@ function showFound(result) {
 }
 
 function highlightFind(body, { text, ordinal }) {
-  if (!CSS.highlights || !window.Highlight) return null;
+  if (!body || !text || !CSS.highlights || !window.Highlight) return null;
   const iterator = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
   const pieces = [];
   let raw = "";
@@ -648,10 +648,11 @@ function highlightFind(body, { text, ordinal }) {
   const matches = raw.matchAll(new RegExp(escaped, "giu"));
   let hit;
   for (let index = 0; index <= ordinal; index++) hit = matches.next().value;
-  if (!hit) return null;
+  if (!hit || !hit[0].length) return null;
   const start = pieces.findLast(({ offset }) => offset <= hit.index);
   const endOffset = hit.index + hit[0].length;
   const end = pieces.findLast(({ offset }) => offset < endOffset);
+  if (!start || !end) return null;
   const range = new Range();
   range.setStart(start.element, hit.index - start.offset);
   range.setEnd(end.element, endOffset - end.offset);

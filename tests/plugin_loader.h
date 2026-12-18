@@ -120,7 +120,7 @@ struct KernelPlugin {
         at    = (const RadKernelInfo* (*)(int))dlsym(handle, "rad_kernel_at");
         if (load_generic) {
             const std::string p(path);
-            const size_t sl = p.find_last_of('/');
+            const size_t sl = p.find_last_of("/\\");
             const std::string gp =
                 (sl == std::string::npos ? std::string() : p.substr(0, sl + 1)) + "libgeneric.so";
             if ((h_gen = rad::plugin_dlopen(gp.c_str(), RTLD_NOW | RTLD_LOCAL))) {

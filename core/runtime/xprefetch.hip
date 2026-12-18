@@ -292,11 +292,16 @@ extern "C" int rad_xp_logits_launch(const uint16_t* h, const uint16_t* w, float*
                                     uint32_t n_embd, uint32_t ne, void* stream) {
     if (rows == 0 || rows > (uint32_t)rad::kXpMaxRows || n_embd % 256u || n_embd > 256u * kLgJ) return -1;
     #if defined(_WIN32)
-    const rad::OnStreamCard on_card((void*)stream);   /* Brilliance: win/device/stream_card.h */
+    rad::OnStreamCard on_card((void*)stream);   /* Brilliance: win/device/stream_card.h */
+    if (on_card.status()) return on_card.status();
     #endif
     hipLaunchKernelGGL(xp_logits, dim3((ne + kLgE - 1) / kLgE), dim3(256), 0, (hipStream_t)stream, h, w,
                        logits, rows, n_embd, ne);
+#if defined(_WIN32)
+    return on_card.finish();
+#else
     return hipGetLastError() == hipSuccess ? 0 : -1;
+#endif
 }
 
 extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t ne, uint32_t k,
@@ -306,18 +311,28 @@ extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t n
                                   void* stream) {
     if (k == 0 || k > (uint32_t)rad::kXpMaxK || ne > (uint32_t)rad::kXpMaxNe) return -1;
     #if defined(_WIN32)
-    const rad::OnStreamCard on_card((void*)stream);   /* Brilliance: win/device/stream_card.h */
+    rad::OnStreamCard on_card((void*)stream);   /* Brilliance: win/device/stream_card.h */
+    if (on_card.status()) return on_card.status();
     #endif
     hipLaunchKernelGGL(xp_plan, dim3(1), dim3(256), 0, (hipStream_t)stream, logits, rows, ne, k, map, place,
                        cnt, pools, ring, ring_stride, rec, nrec, box, seq, stats);
+#if defined(_WIN32)
+    return on_card.finish();
+#else
     return hipGetLastError() == hipSuccess ? 0 : -1;
+#endif
 }
 
 extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, const rad::XpRec* prec,
                                   const int32_t* pn, const uint32_t* done, uint32_t seq, void* stream) {
     #if defined(_WIN32)
-    const rad::OnStreamCard on_card((void*)stream);   /* Brilliance: win/device/stream_card.h */
+    rad::OnStreamCard on_card((void*)stream);   /* Brilliance: win/device/stream_card.h */
+    if (on_card.status()) return on_card.status();
     #endif
     hipLaunchKernelGGL(xp_step, dim3(1), dim3(128), 0, (hipStream_t)stream, rrec, rn, prec, pn, done, seq);
+#if defined(_WIN32)
+    return on_card.finish();
+#else
     return hipGetLastError() == hipSuccess ? 0 : -1;
+#endif
 }

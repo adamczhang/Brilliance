@@ -225,12 +225,14 @@ try {
     const first = await settings();
     assert.equal(first.mode, "smart_approve");
     assert.equal(first.disable_naming, false);
+    await closed("#goose-provider-setup");
+    await click("#goose-provider-setup > summary");
     await fill("#goose-default-model", "fixture-next");
     await click('#goose-defaults-form button[type="submit"]');
     await wait(async () => (await get("/api/goose/defaults")).model === "fixture-next", "new mock default");
     await saved();
     assert.equal((await chat()).model, "fixture");
-    await click("#goose-settings-fields > details > summary");
+    await click("#goose-hints-settings > summary");
     await fill("#goose-hints", "Fixture hint only");
     await click('#goose-hints-form button[type="submit"]');
     await wait(async () => (await settings()).hints === "Fixture hint only", "persisted hints");
@@ -345,6 +347,7 @@ try {
     await click("#history-choose-provider");
     await closed("#history");
     await settingsReady();
+    await opened("#goose-provider-setup");
     await click(settingsClose);
     await closed("#goose-settings");
     assert.equal((await chat()).session, original);
@@ -398,12 +401,14 @@ try {
     await opened("#recipes-editor");
     await contains("#recipe-editor-title", "Review imported recipe");
     assert.equal(await evalPage($("#recipe-title") + ".value"), "Imported YAML");
+    await opened("#recipe-extras");
     await click("#recipes-editor [data-close]");
     await closed("#recipes-editor");
     assert.deepEqual((await get("/api/goose/recipes")).recipes, []);
     await click("#recipes-new");
     await opened("#recipes-editor");
     await contains("#recipe-editor-title", "New recipe");
+    await closed("#recipe-extras");
     for (const field of ["#recipe-title", "#recipe-description", "#recipe-instructions"]) {
       assert.equal(await evalPage($(field) + ".value"), "", field);
     }

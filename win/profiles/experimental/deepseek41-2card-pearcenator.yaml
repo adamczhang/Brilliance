@@ -1,0 +1,40 @@
+# Brilliance profile: DeepSeek-V4.1-Flash-1214, TP2 Pearcenator prefill with DSpark
+# EXPERIMENTAL. RDNA4 only. Requires pearce_r4d and the bound PPC supervisor.
+# Same model, 32K context, expert recording and memory budgets as TP2 Wave 4.
+# brilliance-fetch: Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD cd73f9f5c06d1c2306aa2d1e39595fd897af76db
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: pearce_r4d,libr4d,spechub,libref
+  process-per-card: true
+scheduler:
+  load-timeout: 1200s
+models:
+  deepseek-v4.1-flash:
+    model: D:/models/hf/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad
+    # brilliance-fetch-template: Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD cd73f9f5c06d1c2306aa2d1e39595fd897af76db deepseek41-1214-minja.jinja
+    override-chat-template: D:/models/hf/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/deepseek41-1214-minja.jinja
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 40960
+    weights-disk-tier: true
+    expert-ram-mib: 24576
+    expert-profile: ../ds41-1214-live-expert-profile-43l.json
+    max-model-len: 32768
+    max-num-seqs: 1
+    max-num-batched-tokens: 512
+    kv-cache-dtype: fp8
+    num-speculative-tokens: 5
+    draft-coupling: on
+    draft-depth: fixed
+    draft-verify: traversal
+    checkpoint-draft-window: true
+    ngram-placement: disk
+    deterministic: true
+    override-add-bos: true
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    weight-prefetch: off

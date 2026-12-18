@@ -40,12 +40,18 @@ const editor = dialog("recipes-editor", "Recipe editor", `
     <ul class="recipe-warnings" id="recipe-warnings" hidden></ul>
     <div class="recipe-fields">
       <label>Title <input id="recipe-title" maxlength="160" required></label>
-      <label>Description <input id="recipe-description" maxlength="4096"></label>
-      <label>Instructions <textarea id="recipe-instructions" rows="5"></textarea></label>
-      <label>Initial prompt <textarea id="recipe-prompt" rows="3"></textarea></label>
-      <label>Activities <textarea id="recipe-activities" rows="3" placeholder="One activity per line"></textarea></label>
+      <label>Instructions <textarea id="recipe-instructions" rows="4" aria-describedby="recipe-message-help"></textarea></label>
+      <label>Initial message <textarea id="recipe-prompt" rows="2" aria-describedby="recipe-message-help"></textarea></label>
+      <span id="recipe-message-help" class="hint">Use instructions, an initial message or both. Without a message, the chat waits for your first prompt.</span>
     </div>
-    <details>
+    <details id="recipe-extras">
+      <summary>Description and activities</summary>
+      <div class="recipe-fields">
+        <label>Description <input id="recipe-description" maxlength="4096"></label>
+        <label>Activities <textarea id="recipe-activities" rows="3" placeholder="One activity per line"></textarea></label>
+      </div>
+    </details>
+    <details id="recipe-parameter-settings">
       <summary>Parameters</summary>
       <div class="recipe-parameters" id="recipe-parameters"></div>
       <button class="secondary" type="button" id="recipe-add-parameter">Add parameter</button>
@@ -326,7 +332,10 @@ function openEditor(data = { fields: initialFields }) {
   showWarnings(byId("recipe-warnings"), data.warnings);
   displayError(byId("recipe-editor-status"));
   baseline = displayFields();
-  for (const details of editor.querySelectorAll("details")) details.open = false;
+  // Reveal existing description and activities without exposing private parameter defaults.
+  for (const details of editor.querySelectorAll("details")) {
+    details.open = details.id === "recipe-extras" && Boolean(fields.description || fields.activities?.length);
+  }
   if (!editor.open) editor.showModal();
   byId("recipe-title").focus();
   announceSelection();

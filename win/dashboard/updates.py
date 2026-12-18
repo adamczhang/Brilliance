@@ -7,7 +7,7 @@ import subprocess
 import threading
 from pathlib import Path
 
-from user_data import disk_lock, store_json
+from user_data import disk_lock, load_json, store_json
 
 
 def manifest_identity(package):
@@ -65,12 +65,24 @@ class Updates:
         self.desktop = desktop
         self.identity = app_identity(package)
         self.lock = threading.Lock()
+        self.status_lock = threading.Lock()
         self.offer = {}
+        self.offer_version = 0
         self.phase = "idle"
         self.error = ""
         self.installed = None
         self.updater = package / "libexec/brilliance/update.ps1"
         self.settings_file = self.root / "user/settings.json"
+        self.notices_file = app.user / "dashboard/update-notifications.json"
+        self.wake = threading.Event()
+        self.notice_lock = threading.Lock()
+        self.notified = set()
+        self.notify = False
+        if desktop:
+            try:
+                self.notify = load_json(self.notices_file, {}).get("enabled") is True
+            except (OSError, ValueError):
+                pass  # An unreadable opt-in never enables a notification.
         local = app.user / "dashboard/cache" if desktop else os.environ.get("LOCALAPPDATA")
         variant = manifest_variant(package)
         leaf = "update-check-%s.json" % variant if variant else "update-check.json"
@@ -90,6 +102,8 @@ class Updates:
 
     def preferences(self, body):
         channel, automatic = body.get("channel"), body.get("automatic")
+        if "notify" in body and (not self.desktop or type(body["notify"]) is not bool):
+            raise ValueError("Choose Windows notifications in Brilliance Desktop.")
         if channel not in ("stable", "prerelease") or type(automatic) is not bool:
             raise ValueError("Choose a release channel and whether to check automatically.")
         with self.lock:
@@ -107,7 +121,16 @@ class Updates:
                     backup.write_bytes(self.settings_file.read_bytes())
                 values.update(schema=1, update_channel=channel, update_check=automatic)
                 store_json(self.settings_file, values)
+            if self.desktop and "notify" in body:
+                with self.notice_lock:
+                    self.notices_file.parent.mkdir(parents=True, exist_ok=True)
+                    data = load_json(self.notices_file, {})
+                    data["enabled"] = automatic and body["notify"]
+                    store_json(self.notices_file, data)
+                    self.notify = data["enabled"]
             self.offer_stamp = None
+            self.offer_version += 1
+            self.wake.set()
 
     def invoke(self, script, args, timeout=None):
         return subprocess.run(self.app.powershell(script, args), cwd=self.root,
@@ -124,7 +147,72 @@ class Updates:
     def background(self):
         if self.identity["kind"] != "package" or os.name != "nt":
             return
-        threading.Thread(target=self.initial_check, daemon=True).start()
+        threading.Thread(target=self._background, daemon=True).start()
+
+    def _background(self):
+        self.initial_check()
+        # A Desktop left in the tray should also learn of new versions. The
+        # updater enforces its daily attempt limit, including failed attempts.
+        while self.desktop and not self.app.closing:
+            self.wake.wait(3600 if self.notify else None)
+            self.wake.clear()
+            if not self.notify or self.app.closing:
+                continue
+            try:
+                with self.lock:
+                    if self.phase != "idle":
+                        continue
+                self.refresh_automatic(self.read_offer("-DashboardStatus"))
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                continue
+
+    def refresh_automatic(self, initial):
+        if not initial.get("automatic"):
+            return
+        result = self.invoke(self.updater, ["-PackageDir", str(self.package), "-StartRefresh", "-WaitRefresh"], 20)
+        if result.returncode or not self.desktop or not self.notify:
+            return
+        # StartRefresh may have been throttled, or written only an attempt
+        # marker. Never turn a previously cached offer into a fresh alert.
+        fresh = self.read_offer("-DashboardStatus")
+        checked, previous = fresh.get("checked"), initial.get("checked", 0)
+        if type(checked) is int and type(previous) is int and checked > previous:
+            self.notify_release(fresh)
+
+    def notify_release(self, offer):
+        if not self.desktop or not self.notify or self.identity["kind"] != "package":
+            return
+        candidate = offer.get("candidate")
+        if (not isinstance(candidate, dict) or offer.get("kind") not in ("flat", "versioned")
+                or offer.get("automatic") is not True or offer.get("outcome") != "available"
+                or offer.get("stale") or offer.get("error") or candidate.get("checksum") is not True
+                or offer.get("channel") not in ("stable", "prerelease")
+                or (candidate.get("prerelease") and offer["channel"] != "prerelease")):
+            return
+        version = candidate.get("version")
+        if (not isinstance(version, str) or len(version) > 64 or
+                not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9a-zA-Z.-]+)?", version)):
+            return
+        try:
+            with self.notice_lock:
+                if (not self.notify or self.phase != "idle" or self.app.closing
+                        or version in self.notified or self.installed):
+                    return
+                # A background refresh may finish after a channel change or opt-out.
+                settings = json.loads(self.settings_file.read_text(encoding="utf-8-sig"))
+                if (not isinstance(settings, dict) or settings.get("update_check") is not True
+                        or settings.get("update_channel") != offer["channel"]):
+                    return
+                data = load_json(self.notices_file, {})
+                seen = data.get("seen", [])
+                if data.get("enabled") is not True or not isinstance(seen, list) or version in seen:
+                    return
+                if self.app.tray_request(f"UPDATE {version}"):
+                    self.notified.add(version)
+                    data["seen"] = [*seen, version]
+                    store_json(self.notices_file, data)
+        except (OSError, ValueError):
+            pass  # Native alerts are optional. The in-app offer still works.
 
     def initial_check(self):
         try:
@@ -135,6 +223,7 @@ class Updates:
             with self.lock:
                 if self.phase != "idle":
                     return
+                self.offer_version += 1
                 self.phase = "checking"
             stamp = self.stamp()
             initial = self.read_offer("-DashboardStatus")
@@ -142,8 +231,7 @@ class Updates:
                 self.offer = initial
                 self.offer_stamp = stamp
                 self.phase = "idle"
-            if initial.get("automatic"):
-                self.invoke(self.updater, ["-PackageDir", str(self.package), "-StartRefresh", "-WaitRefresh"], 20)
+            self.refresh_automatic(initial)
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             self.failed(error, only_if_idle=True)
 
@@ -156,18 +244,24 @@ class Updates:
 
     def snapshot(self):
         if self.identity["kind"] == "package" and os.name == "nt":
-            with self.lock:
-                stamp = self.stamp()
-                if self.phase == "idle" and stamp != self.offer_stamp:
-                    self.offer = self.read_offer("-DashboardStatus")
-                    self.offer_stamp = stamp
+            with self.status_lock:
+                with self.lock:
+                    stamp = self.stamp()
+                    version = self.offer_version
+                    stale = self.phase == "idle" and stamp != self.offer_stamp
+                if stale:
+                    offer = self.read_offer("-DashboardStatus")
+                    with self.lock:
+                        if self.phase == "idle" and self.offer_version == version and self.stamp() == stamp:
+                            self.offer = offer
+                            self.offer_stamp = stamp
         with self.app.lock:
             self.app.refresh()
             owned = bool(self.app.process or self.app.stage in ("launching", "downloading", "stopping"))
         with self.lock:
             return {"app": self.identity, "offer": self.offer, "phase": self.phase, "error": self.error,
                     "owned": owned, "installed": self.installed, "desktop": self.desktop,
-                    "install_progress": self.install_progress,
+                    "install_progress": self.install_progress, "notify": self.notify,
                     "launcher": str(self.root / "Brilliance Desktop.exe")}
 
     def schedule(self, action, body):
@@ -180,6 +274,9 @@ class Updates:
                 if (self.offer.get("kind") not in ("flat", "versioned") or
                         self.offer.get("outcome") != "available" or not token or token != offer.get("confirmation")):
                     raise ValueError("Check for updates and confirm the current offer.")
+            # An older status read may return after this operation is idle
+            # again, even if the on-disk cache stamp did not change.
+            self.offer_version += 1
             self.phase = "checking" if action == "check" else "installing"
             self.error = ""
             self.install_progress = ""
@@ -194,6 +291,7 @@ class Updates:
                 self.offer = offer
                 self.offer_stamp = self.stamp()
                 self.phase = "idle"
+            self.notify_release(offer)
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             self.failed(error)
 
@@ -205,6 +303,7 @@ class Updates:
                 fresh = current.get("candidate") or {}
                 with self.lock:
                     self.offer = current
+                    self.offer_stamp = self.stamp()
                 if current.get("outcome") != "available" or fresh.get("confirmation") != offered["confirmation"]:
                     raise ValueError("The checked offer changed or became unavailable. Review the current result and confirm again.")
                 if self.desktop:
@@ -227,8 +326,10 @@ class Updates:
                     raise ValueError(self.app.message or "A model is still running. Retry after it stops.")
                 result = self.install_package(offered["confirmation"])
                 if result.returncode == 3:
+                    refreshed = self.read_offer("-DashboardCheck")
                     with self.lock:
-                        self.offer = self.read_offer("-DashboardCheck")
+                        self.offer = refreshed
+                        self.offer_stamp = self.stamp()
                     raise ValueError("The checked offer changed. Review and confirm the new offer.")
                 if result.returncode:
                     raise ValueError((result.stdout + "\n" + result.stderr).strip()[-3500:]

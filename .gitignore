@@ -12,5 +12,7 @@ __pycache__/
 /dist/
 # Brilliance: a checkout's own user\ folder (serve.ps1 reads user\settings.json and user\profiles beside it)
 /win/user/
+# Local copy of Desktop's bundled Python and BetterBench
+/win/runtime/python/
 .agentcore/
 .claude/

@@ -615,13 +615,22 @@ directions were measured on, CaryPalmer/Kintsugi-Inkling-2-Mini (a derivative of
 Machines' Inkling-2-Mini, Apache-2.0). radiance's Apache-2.0 grant covers the code that loads and
 applies the file, not the file or its directions.
 
+NemoChonk Nano
+--------------
+
+The NemoChonk Nano text plugin, native converter, Tekken helpers and tests
+derive from hazyumps/radiance, branch mistrallarge5 at 6c2cd2ca35ed30f8b67f7b2fb9a3b9598ab2136c
+(https://codeberg.org/hazyumps/radiance), under Apache-2.0. Brilliance separates
+the new RDNA4 rows into nano_r4d and adapts the host and Windows integration.
+The distribution includes no Nano weights.
+
 Radiance Looper
 ---------------
 
 arch/common/rad_loop_hook.h, plugin/looper/arch/qwen4exp_fp8/loop/ and plugin/looper/loopk/ come from Radiance Looper
 (https://github.com/adamczhang/Radiance-Looper, commit 51df99a0), a fork of radiance under the same
 Apache-2.0 licence, copyright Deadcode and the radiance contributors. The source is retained in
-plugin/looper. The Windows package omits this plugin. The flash-next
+plugin/looper. Windows installs the plugin separately under share/radiance-looper. The flash-next
 mode implements the loop of alesha-pro's Looped-Qwen3.8-Flash-Next adapter
 (https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next, MIT); the hc-cascade mode implements
 0xBakeer's HC-Cascade v4.0 for Qwen4-35B-A3B
@@ -638,3 +647,7 @@ The Brilliance Windows package with HIP includes AMD ROCm Core SDK DLLs. The pac
 third_party/THIRD-PARTY.md records those DLLs and their applicable component notices. The
 MetroHash attributions, HSA loader and libelf notices, and AMD COMGR compiler notices are
 in third_party/ beside that index. In the source tree, these files are under win/licenses/.
+
+The optional pearce_r4d prefill plugin adapts Pearcenator's RadianceDeepSeek41
+kernels (6092f338, Apache License 2.0) for the Windows Radiance plugin interface.
+https://github.com/Pearcenator/RadianceDeepSeek41

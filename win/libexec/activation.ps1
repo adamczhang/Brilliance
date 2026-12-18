@@ -1,11 +1,16 @@
 function Select-BrlActivation([string[]]$Lines, $Catalog, [bool]$Cpu) {
   $stock = $Catalog | Where-Object project -eq 'radiance' | Select-Object -First 1
   $shadows = @($Catalog | Where-Object type -eq 'shadow-architecture')
+  if ($Lines -match '^\s*kernels\s*:[^#]*\b(?:lib)?opencast\b') {
+    throw 'OpenCast is disabled in this build. Choose a stock profile.'
+  }
+  # Even mode off needs the shadow's option schema. A kernel name alone must
+  # never replace qwen4exp_fp8 for every model in the process.
+  $looper = [bool]($Lines -match '^\s*looper-(mode|adapter|passes)\s*:')
+  if (-not $looper -and ($Lines -match '^\s*kernels\s*:[^#]*\b(?:lib)?loopk\b')) {
+    throw 'loopk requires a Looper profile with looper-mode under qwen4exp_fp8.'
+  }
   $selected = @(
-    if (($Lines -match '^\s*looper-[\w-]+\s*:') -or
-        ($Lines -match '^\s*kernels\s*:[^#]*\b(?:lib)?(?:opencast|loopk)\b')) {
-      throw 'Looper and OpenCast are disabled in this build. Choose a stock profile.'
-    }
     $overlays = @($Catalog | Where-Object type -eq 'private-overlay')
     $extensions = @($Catalog | Where-Object {
       -not $Cpu -and $_.type -eq 'dll' -and $_.kind -eq 'kernels' -and
@@ -14,6 +19,11 @@ function Select-BrlActivation([string[]]$Lines, $Catalog, [bool]$Cpu) {
     foreach ($row in ($overlays + $extensions)) {
       $kernel = [IO.Path]::GetFileNameWithoutExtension($row.files)
       if ($Lines -match ('^\s*kernels\s*:[^#]*\b' + [regex]::Escape($kernel) + '\b')) { $row }
+    }
+    if ($looper) {
+      $shadow = @($shadows | Where-Object project -eq 'looper')
+      if ($shadow.Count -ne 1) { throw 'This Brilliance has no unique Looper shadow architecture in its plugin catalog.' }
+      $shadow
     }
   )
   $kernels = @(
@@ -26,7 +36,7 @@ function Select-BrlActivation([string[]]$Lines, $Catalog, [bool]$Cpu) {
       }
     }
   )
-  [pscustomobject]@{ Stock = $stock; Prepend = $selected; Kernels = $kernels; Cpu = $Cpu }
+  [pscustomobject]@{ Stock = $stock; Prepend = $selected; Kernels = $kernels; Cpu = $Cpu; Looper = $looper }
 }
 
 function Assert-BrlCpuKernels($Stock, $Bin, $Inherited) {
@@ -60,7 +70,7 @@ function Resolve-BrlActivation($Selection, $Bin, $Inherited, $Profile, [bool]$Pr
     $marker = "$($row.kind)\$($row.files)"
     $installed = "share\$($row.install_home)"
     $found = @((Join-Path $Bin "..\$installed"), (Join-Path $Bin "..\$($row.build_home)")) |
-      Where-Object { Test-Path -LiteralPath (Join-Path $_ $marker) } | Select-Object -First 1
+      Where-Object { Test-Path -LiteralPath (Join-Path $_ $marker) -PathType Leaf } | Select-Object -First 1
     $shadow = $row.type -eq 'shadow-architecture'
     $kernel = [IO.Path]::GetFileNameWithoutExtension($row.files)
     if (-not $found) {
@@ -74,6 +84,9 @@ function Resolve-BrlActivation($Selection, $Bin, $Inherited, $Profile, [bool]$Pr
       Write-Warning "$why; a start would stop here"
       continue
     }
+    if ($shadow -and -not (Test-Path -LiteralPath (Join-Path $found 'kernels\loopk.dll') -PathType Leaf)) {
+      throw "profile $Profile needs kernels\loopk.dll in the same Looper plugin home as $marker"
+    }
     $path = (Resolve-Path -LiteralPath $found).Path
     $homes = @($path) + @($homes | Where-Object { $_ -ne $path })
     $reason = if ($shadow) { 'the profile''s looper options (docs\LOOP.md)' }
@@ -82,6 +95,14 @@ function Resolve-BrlActivation($Selection, $Bin, $Inherited, $Profile, [bool]$Pr
   $result = [pscustomobject]@{ Homes = $homes; Reason = $reason }
   if (-not $Selection.Kernels.Count -or -not $homes.Count) { return $result }
   if (@($homes | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Container) }).Count) { return $result }
+  if ($Selection.Kernels -contains 'nano_r4d') {
+    $arch = if ($Selection.Kernels -contains 'ktqi') { 'nemochonk_ktq' } else { 'mistrallarge5' }
+    if (-not ($homes | Where-Object { Test-Path -LiteralPath (Join-Path $_ "architectures\$arch.dll") -PathType Leaf })) {
+      $why = "profile $Profile needs the architecture plugin $arch.dll in the stock plugin home. Extract the whole Brilliance ZIP again into a new folder"
+      if (-not $Preview) { throw $why }
+      Write-Warning "$why; a start would stop here"
+    }
+  }
   $kernelDirs = @($homes | ForEach-Object { [IO.Path]::Combine($_, 'kernels') } | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
   if (-not $kernelDirs.Count) { return $result }
   $have = @{}

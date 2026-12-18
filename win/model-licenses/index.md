@@ -19,6 +19,7 @@ operator has replaced them).
 | ERNIE-5.5-Flash-Preview | Apache 2.0 (Baidu's release; gostar77's container is a quantised derivative under the same terms) | `/terms/licenses/apache-2.0` |
 | GLM-5.3-Flash | MIT License, Copyright (c) 2026 Z.AI Co., Ltd | `/terms/licenses/glm-5.3-flash-mit` (from `animusnull/glm-5.3-flash-iqr-v4`, also used by `AustinM731/glm-5.3-flash-iqr-v4-mtp`) |
 | Qwen3-ASR 1.7B (transcription) | Apache 2.0 | `/terms/licenses/apache-2.0` |
+| Relic-Y2K-20B-Chat | Apache 2.0 | `/terms/licenses/apache-2.0` |
 | GPT-OSS 120B | Apache 2.0 | `/terms/licenses/apache-2.0` |
 | Nemotron 3.5 Rerank 8B (rerank) | OpenMDW 1.1 | `/terms/licenses/openmdw-1.1`; NVIDIA's notice: `/terms/licenses/nemotron-3.5-rerank-notice` |
 | Nemotron 3.5 Bolt E4B | OpenMDW 1.1. Its Google Gemma 4 base is Apache 2.0 | `/terms/licenses/openmdw-1.1`, `/terms/licenses/apache-2.0`, `/terms/licenses/nemotron-bolt-e4b-i8g-notice`, `/terms/licenses/nemotron-bolt-e4b-a4-notice` |
@@ -32,6 +33,8 @@ operator has replaced them).
 | Krea 2 Turbo (pictures) | Krea 2 Community License Agreement, Krea.ai, Inc. (commercial use under US$1M a year in revenue), with Krea's Acceptable Use Policy; its text encoder Qwen3-VL-4B under Apache 2.0. The text here is transcribed from the repository's LICENSE.pdf | `/terms/licenses/krea-2-community-license`; the container's notice: `/terms/licenses/krea-2-turbo-iq8r-notice`; the Acceptable Use Policy: https://www.krea.ai/krea-2-use-policy; `/terms/licenses/apache-2.0` |
 | Qwen4-35B-A3B | Apache 2.0 (Qwen's release; the community containers state Apache 2.0, as the base model. RadixArk's DFlash2 drafter, merged into two of them, states no licence of its own) | `/terms/licenses/apache-2.0` |
 | DeepSeek-V4.1-Flash-1214 (IQR-V4 u2fast) | MIT License, Copyright (c) 2023 DeepSeek; the container's repository states MIT and carries DeepSeek's `LICENSE` | `/terms/licenses/deepseek-mit` (from `Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD`; the same text as the container repository's `LICENSE`) |
+| NemoChonk Nano 95B-A7B Preview | Mistral 5 Ecosystem Open-Weight License (2026 - Mistral) | `/terms/licenses/mistral-5-ecosystem` |
+| NemoChonk Flash 422B-A24B Preview | Mistral 5 Ecosystem Open-Weight License (2026 - Mistral) | `/terms/licenses/mistral-5-ecosystem` |
 | Mistral Medium 3.5 | Modified MIT License, Mistral AI (no rights for a company whose monthly revenue exceeds US$20 million) | `/terms/licenses/mistral-modified-mit` (from `mistralai/Mistral-Medium-3.5-128B-EAGLE`, Mistral's release of the draft head; Mistral states the same licence for the model) |
 | Ministral 3 3B | Apache 2.0 | `/terms/licenses/apache-2.0` |
 | Ideogram 4.6 Dev (pictures) | Ideogram Non-Commercial Model Agreement, Ideogram, Inc. | `/terms/licenses/ideogram-4.6-non-commercial`. The quantized container's notice is at `/terms/licenses/ideogram-4.6-iq8r-v4-notice`. |

@@ -14,31 +14,17 @@
 #define BRL_STREAM_CARD_H
 
 #include <hip/hip_runtime.h>
+#include "stream_card_scope.h"
 
 namespace rad {
 
-struct OnStreamCard {
-    int prev = -1;
-    explicit OnStreamCard(void* stream) {
-        if (!stream) return;   /* the null stream is the current card's by definition */
-        int cur = -1, card = -1;
-        if (hipStreamGetDevice((hipStream_t)stream, &card) != hipSuccess ||
-            hipGetDevice(&cur) != hipSuccess) {
-            (void)hipGetLastError();   /* the launch reports what is wrong with the stream */
-            return;
-        }
-        if (card == cur) return;
-        if (hipSetDevice(card) == hipSuccess) prev = cur;
-        else (void)hipGetLastError();
-    }
-    /* A failed restore leaves this thread on the stream's card, which the next launch from it then
-     * moves away from again; nothing the thread does depends on the card it was on. */
-    ~OnStreamCard() {
-        if (prev >= 0 && hipSetDevice(prev) != hipSuccess) (void)hipGetLastError();
-    }
-    OnStreamCard(const OnStreamCard&) = delete;
-    OnStreamCard& operator=(const OnStreamCard&) = delete;
+struct StreamCardHip {
+    static int owner(void* stream, int* card) { return hipStreamGetDevice((hipStream_t)stream, card); }
+    static int current(int* card) { return hipGetDevice(card); }
+    static int select(int card) { return hipSetDevice(card); }
+    static int last() { return hipGetLastError(); }
 };
+using OnStreamCard = StreamCardScope<StreamCardHip>;
 
 }  /* namespace rad */
 

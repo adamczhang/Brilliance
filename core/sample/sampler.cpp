@@ -532,6 +532,9 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
         return refuse("typical_p is outside (0,1]", RAD_E_INVAL);
     if (!(sp.temp >= 0.0f) || !std::isfinite(sp.temp) || (sp.temp > 0.0f && sp.temp < 1e-6f))
         return refuse("temperature must be 0 or finite and >= 1e-6", RAD_E_INVAL);
+    if (sp.thinking_temp != -1.0f && sp.thinking_temp != 0.0f &&
+        !(sp.thinking_temp >= 1e-6f && sp.thinking_temp <= 2.0f))
+        return refuse("thinking_temperature must be 0 or in [1e-6, 2]", RAD_E_INVAL);
     if (!std::isfinite(sp.freq_penalty) || !std::isfinite(sp.pres_penalty))
         return refuse("frequency_penalty and presence_penalty must be finite", RAD_E_INVAL);
     if (!(sp.xtc_probability >= 0.0f && sp.xtc_probability <= 1.0f))
@@ -592,15 +595,18 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
      * rather than the argmax. run() issues the temperature stage only when some chain row has a
      * temperature other than 0 or 1, the two the stage leaves as they are. */
     const bool lp = sp.n_probs >= 0;
-    const bool greedy_chain = sp.greedy() && (vocab_parallel() || lp);
+    const bool any_greedy = sp.greedy_at(sp.temp) ||
+                            (sp.uses_thinking_temp() && sp.greedy_at(sp.thinking_temp));
+    const bool need_argmax = any_greedy && !vocab_parallel() && !lp;
+    const bool need_chain = !sp.greedy() || vocab_parallel() || lp;
     const char* missing = nullptr;
     if (!missing) missing = need(lp, op_logprobs_, "sample_logprobs");
-    if (!missing) missing = need(sp.greedy() && !greedy_chain, op_argmax_, "sample_argmax");
-    if (!missing) missing = need(!sp.greedy() || greedy_chain, op_temp_, "sample_temp");
-    if (!missing) missing = need(!sp.greedy() || greedy_chain, op_pick_, "sample_pick");
+    if (!missing) missing = need(need_argmax, op_argmax_, "sample_argmax");
+    if (!missing) missing = need(need_chain, op_temp_, "sample_temp");
+    if (!missing) missing = need(need_chain, op_pick_, "sample_pick");
     /* Every chain row needs top-k, whatever its top_k: it writes the candidate set the later
      * stages read. top_k = 0 means the whole candidate width (max_candidates). */
-    if (!missing) missing = need(!sp.greedy() || greedy_chain, op_topk_, "sample_topk");
+    if (!missing) missing = need(need_chain, op_topk_, "sample_topk");
     if (!missing) missing = need(sp.top_p < 1.0f, op_topp_, "sample_topp");
     if (!missing) missing = need(sp.min_p > 0.0f, op_minp_, "sample_minp");
     if (!missing) missing = need(sp.typical_p < 1.0f, op_typical_, "sample_typical");
@@ -620,6 +626,8 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
 
     if (!sp.grammar.empty() && !vocab_)
         return refuse("a grammar was requested before the vocabulary was attached", RAD_E_STATE);
+    if (sp.uses_thinking_temp() && !sp.thinking_breaks.empty() && !vocab_)
+        return refuse("thinking_temperature needs a vocabulary to recognize tool calls", RAD_E_STATE);
 
     /* Resolved here as well as in begin_request, so unsupported triggers are refused at
      * admission rather than cancelling the request on the scheduler thread. */
@@ -699,7 +707,15 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
         }
     }
 
-    st.think.start(sp.reasoning);
+    st.think.start(sp.reasoning, sp.uses_thinking_temp());
+    if (sp.uses_thinking_temp() && !sp.thinking_breaks.empty()) {
+        if (!vocab_) {
+            if (err) *err = "thinking_temperature needs a vocabulary to recognize tool calls";
+            return RAD_E_STATE;
+        }
+        st.tool_breaks = std::make_unique<WordScanner>();
+        RAD_TRY(st.tool_breaks->build(sp.thinking_breaks, err));
+    }
     st.gate = st.grammar && sp.grammar_lazy && sp.grammar_after_reasoning && sp.reasoning.countable();
     if (st.gate && sp.thinking_budget >= 0)
         for (const auto& trigger : sp.grammar_triggers)
@@ -911,20 +927,30 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         bool dead = false;
         ReasoningCount gwalk = st ? st->gthink : ReasoningCount{};
 
-        /* The reasoning budget is walked over the window like the grammar: position k is
-         * judged by the committed reply plus drafts 0..k-1. */
+        /* Temperature and budget use the same prefix. Only the committed reply advances
+         * st->think. A proposed close or tool opener affects just its descendants. */
         const bool bounded = st && (sp.thinking_min_tokens > 0 || sp.thinking_budget >= 0) &&
                              sp.reasoning.countable();
+        const bool phased = st && sp.uses_thinking_temp();
+        const bool track = bounded || phased;
         ThinkingBudget think;
         const VocabView* hermes = st && st->hermes ? vocab_ : nullptr;
-        if (bounded) {
+        auto advance_think = [&](ThinkingBudget& state, int32_t token) {
+            state.advance(sp.reasoning, token, hermes);
+            if (st->tool_breaks && state.inside() && !state.tool_started) {
+                const auto& piece = vocab_->token_piece(token);
+                state.tool_started = st->tool_breaks->feed(state.tool_scan, piece.data(),
+                                                           piece.size()) != WordScanner::npos;
+            }
+        };
+        if (track) {
             if (st->think_seen > (size_t)n_out) {
                 st->think = {};
-                st->think.start(sp.reasoning);
+                st->think.start(sp.reasoning, phased);
                 st->think_seen = 0;
             }
             for (; st->think_seen < (size_t)n_out; ++st->think_seen)
-                st->think.advance(sp.reasoning, r->output[st->think_seen], hermes);
+                advance_think(st->think, r->output[st->think_seen]);
             think = st->think;
         }
         const ThinkingBudget think0 = think;
@@ -968,12 +994,15 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                     row_dead = gr->accept_token(anc[t]) < 0;
                 }
             }
-            if (bounded && tpar) {
+            if (track && tpar) {
                 think = think0;
-                for (int32_t t = 0; t < dk; ++t) think.advance(sp.reasoning, anc[t], hermes);
-            } else if (bounded && k > 0) {
-                think.advance(sp.reasoning, r->draft[k - 1], hermes);
+                for (int32_t t = 0; t < dk; ++t) advance_think(think, anc[t]);
+            } else if (track && k > 0) {
+                advance_think(think, r->draft[k - 1]);
             }
+            const float temp = phased && think.inside() && !think.tool_started
+                                   ? sp.thinking_temp : sp.temp;
+            const bool greedy = sp.greedy_at(temp);
             const int64_t row = n_seq_++;
             /* The traversal verify's tree: this row's parent row in the step (-1 for the
              * request's first row) and its own draft token. A chain's row k hangs off row k - 1. */
@@ -995,7 +1024,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 /* A suffix or hybrid prompt-lookup chain (Request::draft_suffix / draft_ngram) was
                  * not drawn from the head's law: no row of it binds a state, so each is the
                  * target's plain draw. */
-                if (sit != seqs_.end() && !sp.greedy() && r->draft && !r->draft_suffix &&
+                if (sit != seqs_.end() && !greedy && r->draft && !r->draft_suffix &&
                     !r->draft_ngram && k + 1 < n_pos && k < sit->second.couple_n) {
                     const RadMtpCoupleState& c = sit->second.couple[k];
                     /* Same request and seed, this row's round, position and proposed token
@@ -1032,7 +1061,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
              * length, hence a coordinate, hence the target's draw there. */
             p.pos = (uint64_t)(n_out + dk);
 
-            p.temp        = sp.temp;
+            p.temp        = temp;
             p.top_p       = sp.top_p;
             p.min_p       = sp.min_p;
             p.typical_p   = sp.typical_p;
@@ -1090,7 +1119,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
              * Such a row does not carry RAD_SP_GREEDY: candidate stages skip flagged rows, so the
              * pick does not overwrite the argmax's token. */
             const bool want_lp = sp.n_probs >= 0;
-            if (sp.greedy()) {
+            if (greedy) {
                 if (vocab_parallel() || want_lp) p.top_k = 1;
                 else                             p.flags |= RAD_SP_GREEDY;
             }
@@ -1099,10 +1128,10 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             /* Temperature last: the row's temperature goes in the late row and 1 (skipped) in the
              * early one; otherwise the reverse. Every row gets a late row, because the late stage
              * is issued over the whole batch. */
-            const bool late = sp.temp_last && !sp.greedy() && sp.temp != 1.0f;
+            const bool late = sp.temp_last && !greedy && temp != 1.0f;
             DeviceSampleParams& lp = late_stage_[row];
             lp = p;
-            lp.temp = late ? sp.temp : 1.0f;
+            lp.temp = late ? temp : 1.0f;
             if (late) {
                 p.temp = 1.0f;
                 any_late_ = true;

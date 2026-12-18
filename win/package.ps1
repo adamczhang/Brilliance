@@ -18,6 +18,8 @@
     share\radiance\   the plugin home radiance finds beside its bin\ (kernels, architectures,
                       quantizers, vectors), and recipes\, the conversion recipes rad-convert and
                       rad-export use (bin\rad-export.cmd runs rad-export with the machine's Python)
+    share\radiance-looper\  Looper's architectures\qwen4exp_fp8.dll and kernels\loopk.dll. Profiles
+                      with Looper options use this home ahead of share\radiance.
     share\radiance-ernie55\  ERNIE-5.5's kernel library from RadianceErnie55 (kernels\libr4d_ernie55.dll,
                       plugin\ernie55); serve.ps1 puts it ahead of share\radiance for a profile whose
                       kernels: list names libr4d_ernie55, so no other model loads it
@@ -43,6 +45,7 @@
     docs\SERVICE.md        running radiance as a Windows service (win\SERVICE.md; serve.ps1 -Install)
     docs\SUPPORT.md        models and card counts, upstream features on Windows, known issues, and what
                       changes from Brilliance 0.2.2 (win\SUPPORT.md)
+    docs\LOOP.md, docs\HC-CASCADE.md  Looper guides for Flash-Next and Qwen4-35B-A3B
     docs\TERMS-OF-USE.md   the terms-of-use template the server shows at /terms, for operators to adopt
                       (win\TERMS-OF-USE.md); the models' full licence texts it points to, which the
                       server shows at /terms/licenses, are in share\doc\radiance\model-licenses\
@@ -290,6 +293,10 @@ Copy-Item (Join-Path $PSScriptRoot 'SUPPORT.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot 'SUPPORT-UPLOADS.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot 'TERMS-OF-USE.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot '..\REFERENCE.md') $docs.FullName
+Copy-Item (Join-Path $PSScriptRoot '..\docs\NEMOCHONK.md') $docs.FullName
+Copy-Item (Join-Path $PSScriptRoot '..\docs\LOOP.md') $docs.FullName
+Copy-Item (Join-Path $PSScriptRoot '..\docs\HC-CASCADE.md') $docs.FullName
+Copy-Item (Join-Path $PSScriptRoot '..\docs\DEEPSEEK-COMPUTER-USE.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot 'app\README.txt') $stage
 # Both guides are release documents checked by package_audit.py for every flavor.
 Copy-Item (Join-Path $PSScriptRoot 'rdna4\VALIDATE-RDNA4.md') $docs.FullName
@@ -315,7 +322,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dashboard.ps1') -Destination (J
 $dashboardDir = Join-Path $stage 'dashboard'
 New-Item -ItemType Directory -Force $dashboardDir | Out-Null
 foreach ($file in 'dashboard.py', 'model_plugins.py', 'catalog.py', 'model_scan.py', 'goose_chat.py', 'goose_settings.py', 'goose_keyring.py', 'attachments.py',
-                  'goose_extensions.py', 'goose_providers_settings.py', 'goose_settings_forms.js', 'goose_settings_forms.css',
+                  'goose_extensions.py', 'goose_computer_use.py', 'goose_providers_settings.py', 'goose_settings_forms.js', 'goose_settings_forms.css',
                   'history.py', 'goose_acp.py', 'goose_events.py', 'goose_sessions_store.py',
                   'goose_scheduler_runtime.py', 'goose_scheduler_relay.py',
                   'goose_runtime_contract.py', 'goose_context.py', 'goose_models.py', 'goose_tools.py', 'goose_recipes.py', 'goose_recipe_runs.py', 'goose_schedules.py',

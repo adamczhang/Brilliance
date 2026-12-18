@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <tuple>
 #include <unistd.h>
 #include <unordered_set>
 #include <vector>
@@ -651,6 +652,19 @@ TEST(alternatives_take_the_first_tensor_present) {
     expect_resolve_fail(ck, prog, "need", "missing", RAD_E_NOTFOUND);
     expect_resolve_fail(ck, prog, "need", nullptr, RAD_E_NOTFOUND, true);
     expect_resolve_fail(ck, prog, "unmapped", nullptr, RAD_E_NOTFOUND);
+}
+
+TEST(relicy2k_dispatch_requires_the_exact_qwen3_architecture) {
+    for (bool relic : {false, true}) {
+        const std::string dir = fresh_dir();
+        write_file(dir + "/config.json", relic
+            ? R"({"model_type":"qwen3","architectures":["Y2kSwaForCausalLM"]})"
+            : R"({"model_type":"qwen3","architectures":["Qwen3ForCausalLM"]})");
+        write_shard(dir + "/model.safetensors", {bf16("a.weight", {2, 3}, 0.0f)});
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        CHECK_EQ(ck.meta().arch, std::string(relic ? "relicy2k" : "qwen3"));
+    }
 }
 
 TEST(qwen3_retrieval_modules_preserve_task_and_namespaced_metadata) {
@@ -5948,4 +5962,354 @@ TEST(a_seedvr2_checkpoint_is_folded_for_its_one_step) {
     const std::string err = stderr_of([&] { rc = other.open(checkpoint(0.5)); });
     CHECK_EQ(rc, RAD_E_UNSUPPORTED);
     CHECK(err.find("rotary frequencies differ") != std::string::npos);
+}
+
+/* ---------------------------------------------------------------- Mistral's native release
+ *
+ * NemoChonk-Nano ships as Mistral publishes its own models: params.json (no config.json),
+ * consolidated.safetensors.index.json over consolidated-0000N-of-0000M shards, tekken.json. The
+ * routed experts are packed MXFP4 (`X.weight` U8 [N, K/2] beside `X.weight_scale` U8 [N, K/32]
+ * e8m0), the trunk BF16 with F32 `qscale_weight` MX scales beside some linears (nemochonk-ref spec
+ * moe.md §6, radiance_map.md §3.2-3.3). */
+namespace {
+
+const char* kNemoChonkParams =
+    "{\"dim\":64,\"n_layers\":4,\"head_dim\":32,\"hidden_dim\":256,\"n_heads\":2,"
+    "\"n_kv_heads\":1,\"rope_theta\":10000.0,\"norm_eps\":1e-05,\"vocab_size\":128,"
+    "\"tied_embeddings\":false,\"max_position_embeddings\":4096,\"ragged_attention\":null,"
+    "\"nope\":\"nope\",\"dsa\":{\"topk\":16,\"n_heads\":4,\"head_dim\":16,"
+    "\"sharing\":\"off,full,off,off\"},"
+    "\"moe\":{\"num_experts\":8,\"num_experts_per_tok\":2,\"routed_scale\":3.16,"
+    "\"expert_hidden_dim\":64,\"num_shared_experts\":1,\"expert_latent_dim\":32,"
+    "\"expert_latent_rms_norm\":true,\"shortcut_moe_pos1\":true,\"experts_fake_quant\":\"mxfp4\","
+    "\"renorm_strategy\":\"NORMALIZED_SIGMOID\",\"router_bias_space\":\"score\"},"
+    "\"hybrid_layer_pattern\":\"M*E-\","
+    "\"gdp\":{\"n_qk_heads\":2,\"n_v_heads\":2,\"qk_head_dim\":16,\"v_head_dim\":8,"
+    "\"conv_kernel_size\":4,\"output_gate\":\"mamba2\",\"num_householder\":3},"
+    "\"residual\":{\"wide_residual\":{\"num_residuals\":3,\"wide_embedding\":false}},"
+    "\"quantization\":{\"qformat_weight\":\"fp8_e4m3\",\"qscheme_weight\":\"BLOCK\","
+    "\"block_size_out\":1,\"block_size_in\":32,\"use_ue8m0_for_qscales\":true},"
+    "\"converted\":{\"PackMxfp4RoutedExperts\":true}}";
+
+/* Packed codes [N, K/2] whose bytes vary over every nibble pair, and e8m0 exponents [N, K/32]
+ * in 118..126 (the release's own range is 120..125). */
+T mx_codes(const std::string& name, int64_t N, int64_t K, int seed) {
+    T t{ name, "U8", { N, K / 2 }, {} };
+    for (int64_t i = 0; i < N * K / 2; ++i) t.bytes.push_back((uint8_t)((i * 37 + seed * 11) & 0xff));
+    return t;
+}
+T mx_scales(const std::string& name, int64_t N, int64_t K, int seed) {
+    T t{ name, "U8", { N, K / 32 }, {} };
+    for (int64_t i = 0; i < N * K / 32; ++i) t.bytes.push_back((uint8_t)(118 + (i + seed) % 9));
+    return t;
+}
+T f32t(const std::string& name, std::vector<int64_t> shape, float tag) {
+    T t{ name, "F32", shape, {} };
+    int64_t n = 1;
+    for (int64_t s : shape) n *= s;
+    t.bytes.resize((size_t)n * 4);
+    for (int64_t i = 0; i < n; ++i) rad_store_f32(t.bytes.data(), RAD_F32, i, tag + (float)i);
+    return t;
+}
+
+/* A two-shard Mistral-native directory: params.json, consolidated.safetensors.index.json and the
+ * shards it names, with no config.json and no model.safetensors*. */
+std::string write_mistral_native(const std::vector<T>& a, const std::vector<T>& b,
+                                 const std::string& params = kNemoChonkParams) {
+    const std::string dir = fresh_dir();
+    const char* s1 = "consolidated-00001-of-00002.safetensors";
+    const char* s2 = "consolidated-00002-of-00002.safetensors";
+    write_shard(dir + "/" + s1, a);
+    write_shard(dir + "/" + s2, b);
+    std::string idx = "{\"metadata\":{\"total_size\":0},\"weight_map\":{";
+    bool first = true;
+    for (const auto& [ts, f] : { std::pair{ &a, s1 }, std::pair{ &b, s2 } })
+        for (const T& t : *ts) {
+            idx += (first ? "\"" : ",\"") + t.name + "\":\"" + f + "\"";
+            first = false;
+        }
+    idx += "}}";
+    write_file(dir + "/consolidated.safetensors.index.json", idx);
+    write_file(dir + "/params.json", params);
+    return dir;
+}
+
+}  /* namespace */
+
+/* params.json is the meta: the typed fields from Mistral's names (n_ff is the dense FFN's
+ * hidden_dim, as vLLM maps it to intermediate_size; the expert width stays a free key), every key
+ * flattened, the arch recognised as mistrallarge5, no quant descriptor
+ * (the trunk is stored BF16), and the packed experts imported. The shards come from the
+ * consolidated index, from the directory or the index path alike. */
+TEST(a_mistral_native_release_reads_params_json_and_consolidated_shards) {
+    const std::vector<T> a = { bf16("tok_embeddings.weight", { 128, 64 }, 0),
+                               bf16("layers.1.attention.wq.weight", { 64, 64 }, 1),
+                               f32t("layers.1.attention.wq.qscale_weight", { 64, 2 }, 0.5f) };
+    const std::vector<T> b = { mx_codes("layers.1.experts.0.w1.weight", 64, 64, 1),
+                               mx_scales("layers.1.experts.0.w1.weight_scale", 64, 64, 1),
+                               f32t("layers.1.router_biases", { 8 }, 0) };
+    const std::string dir = write_mistral_native(a, b);
+    std::string index_path = dir + "/consolidated.safetensors.index.json";
+#if defined(_WIN32)
+    for (char& c : index_path) if (c == '/') c = '\\';
+#endif
+    for (const std::string& in : { dir, index_path }) {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(in), RAD_OK);
+        const MetaOwn& m = ck.meta();
+        CHECK_EQ(m.arch, std::string("mistrallarge5"));
+        CHECK_EQ(m.quant, std::string(""));
+        CHECK_EQ(m.m.n_layers, (int64_t)4);
+        CHECK_EQ(m.m.n_embd, (int64_t)64);
+        CHECK_EQ(m.m.n_head, (int64_t)2);
+        CHECK_EQ(m.m.n_head_kv, (int64_t)1);
+        CHECK_EQ(m.m.head_dim, (int64_t)32);
+        CHECK_EQ(m.m.n_ff, (int64_t)256);            /* hidden_dim, not moe.expert_hidden_dim */
+        REQUIRE(m.get("moe.expert_hidden_dim"));
+        CHECK_EQ(std::string(m.get("moe.expert_hidden_dim")), std::string("64"));
+        CHECK_EQ(m.m.n_vocab, (int64_t)128);
+        CHECK_EQ(m.m.n_ctx_train, (int64_t)4096);
+        CHECK_EQ(m.m.n_expert, (int64_t)8);
+        CHECK_EQ(m.m.n_expert_used, (int64_t)2);
+        CHECK_EQ(m.m.n_expert_shared, (int64_t)1);
+        CHECK_NEAR(m.m.rms_eps, 1e-5, 1e-12);
+        REQUIRE(m.get("hidden_dim") && m.get("hybrid_layer_pattern") &&
+                m.get("gdp.num_householder") && m.get("dsa.sharing"));
+        CHECK_EQ(std::string(m.get("hidden_dim")), std::string("256"));
+        CHECK_EQ(std::string(m.get("hybrid_layer_pattern")), std::string("M*E-"));
+        REQUIRE(m.get("moe.routed_scale"));
+        CHECK_EQ(std::string(m.get("moe.routed_scale")).substr(0, 4), std::string("3.16"));
+        CHECK(ck.imports() == Checkpoint::Import::MistralMx);
+        CHECK(ck.import_refusal().empty());
+        CHECK_EQ(ck.tensors().size(), (size_t)6);
+        CHECK(ck.find("tok_embeddings.weight") && ck.find("layers.1.router_biases"));
+    }
+    /* A params.json of another family is read the same way under the generic arch id. */
+    {
+        const std::string d2 = write_mistral_native(
+            { bf16("tok_embeddings.weight", { 16, 8 }, 0) }, { bf16("norm.weight", { 8 }, 1) },
+            "{\"dim\":8,\"n_layers\":1,\"n_heads\":2,\"hidden_dim\":32,\"vocab_size\":16}");
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(d2), RAD_OK);
+        CHECK_EQ(ck.meta().arch, std::string("mistral"));
+        CHECK_EQ(ck.meta().m.n_ff, (int64_t)32);
+        CHECK_EQ(ck.meta().m.head_dim, (int64_t)4);
+        CHECK(ck.imports() == Checkpoint::Import::None);
+    }
+}
+
+/* A packed expert is `fp4_e2m1*e8m0[1x32]` byte for byte (moe.md §6.1): trivially copied, so the
+ * planes rad-convert writes are the release's bytes, and the decoded value of element k is
+ * LUT[nibble] * 2^(e - 127) with element 2j in the low nibble. The BF16 trunk and its F32
+ * qscale_weight read plain beside it. */
+TEST(a_mistral_packed_mxfp4_expert_is_its_bytes) {
+    const int64_t N = 4, K = 64;
+    const T w1 = mx_codes("layers.1.experts.3.w1.weight", N, K, 2);
+    const T s1 = mx_scales("layers.1.experts.3.w1.weight_scale", N, K, 2);
+    const T w2 = mx_codes("layers.1.experts.3.w2.weight", K, N * 8, 3);     /* [64, 32/2] */
+    const T s2 = mx_scales("layers.1.experts.3.w2.weight_scale", K, N * 8, 3);
+    const T trunk = bf16("layers.1.shared_experts.w1.weight", { 8, 64 }, 4);
+    const T qs = f32t("layers.1.shared_experts.w1.qscale_weight", { 8, 2 }, 0.25f);
+    Checkpoint ck;
+    /* Split code/scale pairs across shards to exercise index ownership for both planes. */
+    REQUIRE_EQ(ck.open(write_mistral_native({ w1, s2, trunk }, { w2, s1, qs })), RAD_OK);
+    REQUIRE(ck.imports() == Checkpoint::Import::MistralMx);
+    Program prog;
+    prog.name_map.push_back(map("e1", RAD_MAP_COPY, { "layers.1.experts.3.w1.weight" }));
+    prog.name_map.push_back(map("e2", RAD_MAP_COPY, { "layers.1.experts.3.w2.weight" }));
+    prog.name_map.push_back(map("sh", RAD_MAP_COPY, { "layers.1.shared_experts.w1.weight" }));
+    prog.name_map.push_back(map("qs", RAD_MAP_COPY, { "layers.1.shared_experts.w1.qscale_weight" }));
+    std::string why;
+    for (const auto& [name, codes, scales, rows] :
+         { std::tuple{ "e1", &w1, &s1, N }, std::tuple{ "e2", &w2, &s2, K } }) {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, name, false, &w, &why), RAD_OK);
+        REQUIRE(w.trivial);
+        CHECK(!w.imported);
+        const int64_t cols = codes->shape[1] * 2;
+        REQUIRE_EQ(w.rows, rows);
+        REQUIRE_EQ(w.cols, cols);
+        REQUIRE_EQ(w.enc.n_planes, 2);
+        CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_FP4E2M1);
+        CHECK_EQ(w.enc.plane[1].dtype, (uint32_t)RAD_E8M0);
+        CHECK_EQ(w.enc.plane[1].block[0], (int64_t)1);
+        CHECK_EQ(w.enc.plane[1].block[1], (int64_t)32);
+        CHECK(rad_enc_valid(&w.enc));
+        /* The planes as rad-convert copies them: the release's bytes, bit for bit. */
+        std::vector<uint8_t> cp(codes->bytes.size()), sp(scales->bytes.size());
+        REQUIRE_EQ(ckpt_plane_rows(w, 0, 0, rows, cp.data(), &why), RAD_OK);
+        REQUIRE_EQ(ckpt_plane_rows(w, 1, 0, rows, sp.data(), &why), RAD_OK);
+        CHECK(cp == codes->bytes);
+        CHECK(sp == scales->bytes);
+        /* Decoded through the core: element 2j is the low nibble. */
+        std::vector<float> f((size_t)(rows * cols));
+        REQUIRE_EQ(ckpt_rows_f32(w, 0, rows, f.data(), &why), RAD_OK);
+        int bad = 0;
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t k = 0; k < cols; ++k) {
+                const uint8_t byte = codes->bytes[(size_t)(r * cols / 2 + k / 2)];
+                const float code = rad_fp4e2m1_to_f32((uint8_t)(k % 2 ? byte >> 4 : byte & 15));
+                const float sc =
+                    std::ldexp(1.0f, (int)scales->bytes[(size_t)(r * cols / 32 + k / 32)] - 127);
+                float want = code * sc;
+                if (std::memcmp(&f[(size_t)(r * cols + k)], &want, 4) != 0) ++bad;
+            }
+        CHECK_EQ(bad, 0);
+    }
+    CkptWeight w;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "sh", false, &w, &why), RAD_OK);
+    CHECK(w.trivial && rad_enc_is(&w.enc, "plain"));
+    CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_BF16);
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "qs", false, &w, &why), RAD_OK);
+    CHECK(w.trivial && rad_enc_is(&w.enc, "plain"));
+    CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_F32);
+}
+
+/* What the import refuses: a packed expert with no scale plane, and a scale plane of the wrong
+ * shape. A params.json that packs the experts in another format is not imported. */
+TEST(a_mistral_packed_expert_without_its_scale_is_refused) {
+    const T w1 = mx_codes("layers.1.experts.0.w1.weight", 4, 64, 1);
+    T bad_s = mx_scales("layers.1.experts.1.w1.weight_scale", 4, 64, 1);
+    bad_s.shape = { 2, 4 };
+    const T w1b = mx_codes("layers.1.experts.1.w1.weight", 4, 64, 1);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(write_mistral_native({ w1 }, { w1b, bad_s })), RAD_OK);
+    expect_resolve_fail(ck, map("e0", RAD_MAP_COPY, { "layers.1.experts.0.w1.weight" }),
+                        "e8m0 plane");
+    expect_resolve_fail(ck, map("e1", RAD_MAP_COPY, { "layers.1.experts.1.w1.weight" }),
+                        "[N, K/32]");
+    std::string p = kNemoChonkParams;
+    p.replace(p.find("mxfp4"), 5, "nvfp4");
+    Checkpoint c2;
+    REQUIRE_EQ(c2.open(write_mistral_native({ w1 }, { bf16("n.weight", { 4 }, 0) }, p)), RAD_OK);
+    CHECK(c2.imports() == Checkpoint::Import::None);
+    CHECK(c2.import_refusal().find("nvfp4") != std::string::npos);
+    expect_resolve_fail(c2, map("e", RAD_MAP_COPY, { w1.name.c_str() }), "nvfp4", RAD_E_UNSUPPORTED);
+
+    T nan = mx_scales(w1.name + "_scale", 4, 64, 1);
+    nan.bytes.back() = 0xff;
+    Checkpoint c3;
+    REQUIRE_EQ(c3.open(write_mistral_native({ w1 }, { nan })), RAD_OK);
+    expect_resolve_fail(c3, map("e", RAD_MAP_COPY, { w1.name.c_str() }), "NaN", RAD_E_FORMAT);
+}
+
+TEST(a_mistral_native_single_shard_and_hf_precedence) {
+    const std::string dir = fresh_dir();
+    const std::string single = dir + "/consolidated.safetensors";
+    write_shard(single, { bf16("native", { 4 }, 1) });
+    write_file(dir + "/params.json", kNemoChonkParams);
+    for (const auto& path : { dir, single }) {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(path), RAD_OK);
+        CHECK(ck.find("native"));
+        CHECK_EQ(ck.meta().arch, std::string("mistrallarge5"));
+    }
+    write_shard(dir + "/model.safetensors", { bf16("hf", { 4 }, 2) });
+    write_file(dir + "/config.json", R"({"model_type":"mistral","architectures":["MistralForCausalLM"]})");
+    {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        CHECK(ck.find("hf") && !ck.find("native"));
+        CHECK_EQ(ck.meta().arch, std::string("mistral"));
+        CHECK(!ck.meta().has("mistral.params_json"));
+        CHECK(ck.imports() == Checkpoint::Import::None);
+    }
+    write_file(dir + "/config.json",
+               R"({"model_type":"mistral","architectures":["MistralLarge5ForCausalLM"]})");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK_EQ(ck.meta().arch, std::string("mistrallarge5"));
+    CHECK(ck.imports() == Checkpoint::Import::None);
+}
+
+TEST(a_mistral_native_release_rejects_malformed_metadata_and_index) {
+    const std::string dir = fresh_dir();
+    MetaOwn missing;
+    CHECK_EQ(meta_from_params_json(dir, &missing), RAD_E_NOTFOUND);
+    for (const char* bad : { "[", "[]", "{}",
+                             R"({"dim":64,"n_layers":1,"n_heads":"2x"})",
+                             R"({"dim":64,"n_layers":1,"n_heads":true})",
+                             R"({"dim":64,"n_layers":1,"n_heads":0})",
+                             R"({"dim":64,"n_layers":1,"n_heads":2,"norm_eps":-1})",
+                             R"({"dim":64,"n_layers":1,"n_heads":2,"converted":{"PackMxfp4RoutedExperts":[1]}})",
+                             R"({"dim":64,"n_layers":1,"n_heads":2,"moe":{"num_experts":1,"num_experts_per_tok":2}})" }) {
+        write_file(dir + "/params.json", bad);
+        MetaOwn meta;
+        CHECK_EQ(meta_from_params_json(dir, &meta), RAD_E_FORMAT);
+    }
+    write_file(dir + "/params.json", kNemoChonkParams);
+    write_shard(dir + "/consolidated.safetensors", { bf16("x", { 4 }, 0) });
+    /* An invalid index must not fall back to the single file. */
+    write_file(dir + "/consolidated.safetensors.index.json", R"({"weight_map":{}})");
+    Checkpoint empty;
+    CHECK_EQ(empty.open(dir), RAD_E_FORMAT);
+    for (const char* shard : { "../x", "/x", "x\\u0000.safetensors",
+#if defined(_WIN32)
+                               "..\\\\x", "dir/..\\\\x", "C:\\\\x", "x:stream",
+#endif
+                               "a/../x" }) {
+        write_file(dir + "/consolidated.safetensors.index.json",
+                   std::string("{\"weight_map\":{\"x\":\"") + shard + "\"}}");
+        Checkpoint ck;
+        CHECK_EQ(ck.open(dir), RAD_E_FORMAT);
+    }
+}
+
+TEST(a_mistral_packed_release_checks_dtypes_and_preserves_unrelated_u8) {
+    const T w = mx_codes("layers.1.experts.0.w1.weight", 4, 64, 0);
+    const T bad_scale = bf16(w.name + "_scale", { 4, 2 }, 0);
+    const T bad_codes = bf16("layers.1.experts.0.w2.weight", { 4, 32 }, 0);
+    const T aux = mx_codes("aux.weight", 4, 64, 0);
+    const T trunk = fp8("layers.1.attention.wq.weight", { 4, 64 });
+    const T qs = f32t("layers.1.attention.wq.qscale_weight", { 4, 2 }, 1);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(write_mistral_native({ w, bad_scale, aux }, { bad_codes, trunk, qs })), RAD_OK);
+    expect_resolve_fail(ck, map("e0", RAD_MAP_COPY, { w.name.c_str() }), "e8m0", RAD_E_SHAPE);
+    expect_resolve_fail(ck, map("e1", RAD_MAP_COPY, { bad_codes.name.c_str() }), "U8", RAD_E_DTYPE);
+    expect_resolve_fail(ck, map("t", RAD_MAP_COPY, { trunk.name.c_str() }), "MXFP8", RAD_E_UNSUPPORTED);
+    CkptWeight raw;
+    REQUIRE_EQ(resolve_one(ck, "aux", aux.name.c_str(), &raw), RAD_OK);
+    CHECK(raw.trivial && rad_enc_is(&raw.enc, "plain"));
+    CHECK_EQ(raw.enc.plane[0].dtype, (uint32_t)RAD_U8);
+}
+
+/* The real release, when it is on this machine ($NEMOCHONK_SRC, the directory holding params.json):
+ * one routed expert of the first MoE layer, w1 and w2, read through the checkpoint as rad-convert
+ * copies it, must match the original safetensors bytes at their mapped offsets.
+ * Lazily mapped: only the two experts' pages are touched. */
+TEST(the_mistrallarge5_release_expert_planes_are_its_file_bytes) {
+    const char* src = std::getenv("NEMOCHONK_SRC");
+    if (!src || !*src) SKIP("NEMOCHONK_SRC is not set (the NemoChonk-Nano release directory)");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(src), RAD_OK);
+    CHECK_EQ(ck.meta().arch, std::string("mistrallarge5"));
+    CHECK_EQ(ck.meta().m.n_layers, (int64_t)72);
+    CHECK_EQ(ck.meta().m.n_expert, (int64_t)512);
+    /* n_ff is the dense FFN (layers.N.ffn.ffn.w1 is [12288, 3072]); the expert width is a key. */
+    CHECK_EQ(ck.meta().m.n_ff, (int64_t)12288);
+    REQUIRE(ck.meta().get("moe.expert_hidden_dim"));
+    CHECK_EQ(std::string(ck.meta().get("moe.expert_hidden_dim")), std::string("4096"));
+    REQUIRE(ck.imports() == Checkpoint::Import::MistralMx);
+    /* Compare the resolved views with the original mapped U8 tensors. Keep header parsing
+     * and range checks in the safetensors reader, including on Windows. */
+    for (const char* base : { "layers.5.experts.0.w1", "layers.5.experts.511.w2" }) {
+        const std::string wn = std::string(base) + ".weight";
+        Program prog;
+        prog.name_map.push_back(map("e", RAD_MAP_COPY, { wn.c_str() }));
+        CkptWeight w;
+        std::string why;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "e", false, &w, &why), RAD_OK);
+        REQUIRE(w.trivial);
+        CHECK_EQ(enc_name(w.enc), std::string("fp4_e2m1*e8m0[1x32]"));
+        const SrcTensor* codes = ck.find(wn);
+        const SrcTensor* scales = ck.find(wn + "_scale");
+        REQUIRE(codes && scales);
+        REQUIRE_EQ(codes->bytes, w.rows * w.cols / 2);
+        REQUIRE_EQ(scales->bytes, w.rows * w.cols / 32);
+        std::vector<uint8_t> cp((size_t)codes->bytes), sp((size_t)scales->bytes);
+        REQUIRE_EQ(ckpt_plane_rows(w, 0, 0, w.rows, cp.data(), &why), RAD_OK);
+        REQUIRE_EQ(ckpt_plane_rows(w, 1, 0, w.rows, sp.data(), &why), RAD_OK);
+        CHECK(std::memcmp(cp.data(), codes->data, cp.size()) == 0);
+        CHECK(std::memcmp(sp.data(), scales->data, sp.size()) == 0);
+    }
 }

@@ -22,6 +22,7 @@ from goose_context import ChatContext, compacted_control_rows
 from goose_conversation import Conversation
 from goose_events import Projection, items, message_id, native_key, obj, reconcile
 from goose_extensions import AGENT_MODE, CHAT_MODE, CHAT_MODE_DROPS
+from goose_computer_use import KEY as COMPUTER_USE
 from goose_models import (LOCAL_PROVIDER, PROVIDER_COMPLETIONS, PROVIDER_ROOT, RELAY_KEY, UNBOUND_RELAY_KEY,
                           Relay, Selection, applied, configure, write_relay)
 from goose_sessions_store import Locator, SessionStores, StoreBusy
@@ -93,8 +94,10 @@ class GooseChat:
                     self.workers.remove(threading.current_thread())
 
         thread = threading.Thread(target=run, daemon=True)
-        self.workers.add(thread)
-        thread.start()
+        with self.lock:
+            # shutdown() must never see a worker that it cannot join yet.
+            thread.start()
+            self.workers.add(thread)
 
     def touch(self):
         self.revision += 1
@@ -166,6 +169,7 @@ class GooseChat:
             self.worker(self.collect)
 
     def collect(self):
+        done = False
         try:
             while True:
                 with self.lock:
@@ -176,12 +180,15 @@ class GooseChat:
                     if not self.cleanup_requested:
                         self.collecting = False
                         self.cleanup_idle.set()
+                        done = True
                         return
         except (OSError, ValueError) as error:
-            with self.lock:
-                self.collecting = False
-                self.cleanup_idle.set()
             print(f"Could not reconcile Goose history cleanup: {error}", file=sys.stderr)
+        finally:
+            if not done:
+                with self.lock:
+                    self.collecting = False
+                    self.cleanup_idle.set()
 
     @contextmanager
     def store_client(self, store_id, *, branch_local=False, **acp_options):
@@ -500,6 +507,7 @@ class Session:
         self.projection = self.new_projection()
         self.context_view = ChatContext()
         self.live_extensions = {}
+        self.computer_use_error = ""
         self.extension_failures = set()
         self.extension_error = ""
         self.extension_revision = 0
@@ -585,7 +593,7 @@ class Session:
 
     @property
     def policy_error(self):
-        return self.approval_error or self.mode_error
+        return self.approval_error or self.mode_error or self.computer_use_error
 
     def attachment_types(self):
         types = list(self.media)
@@ -609,6 +617,7 @@ class Session:
                 "model_context": self.context if self.local else None, "mode": self.mode,
                 "generation": self.generation, "failure": self.failure, "operating": self.operating,
                 "extension_revision": self.extension_revision, "extension_error": self.extension_error,
+                "computer_use": COMPUTER_USE in self.live_extensions,
                 "policy_error": self.policy_error, "mode_error": self.mode_error,
                 "composer": self.chat.composer.snapshot(self),
                 "engine_unavailable": self.engine_unavailable, "model_blocked": self.model_blocked,
@@ -721,6 +730,7 @@ class Session:
                 self.staging = {}
             hello = initialize(acp, recipe_parameters=PREFIX + "session/recipe/request-params" in self.client_handlers,
                                form_elicitation=True)
+            acp.computer_use_forms = obj(hello.get("agentInfo")).get("version") == "1.62.0"
             capabilities = obj(obj(hello.get("agentCapabilities")).get("promptCapabilities"))
             params = {"cwd": str(self.workspace), "mcpServers": []}
             if self.resume_id:
@@ -782,6 +792,7 @@ class Session:
                     self.session_id = session_id
                     self.locator = Locator(self.store_id, session_id)
                     self.live_extensions = live_extensions
+                    self.computer_use_error = ""
                     self.extension_failures = extension_failures
                     self.extension_error = extension_error
                     if self.mode == CHAT_MODE and not self.launch_setup:
@@ -868,6 +879,12 @@ class Session:
             self.apply_live(live, error=error)
             raise GooseError(error) from None
         if mode == CHAT_MODE:
+            if COMPUTER_USE in live:
+                # Never put the interactive grant in the Agent restore set.
+                live, error = extensions.drop(self.acp, self.session_id, (COMPUTER_USE,), live)
+                if error:
+                    self.apply_live(live, error=error)
+                    raise GooseError(error)
             live, error = extensions.drop(self.acp, self.session_id, CHAT_MODE_DROPS, live, self.mode_restore)
         else:
             live, error = extensions.restore(self.acp, self.session_id, CHAT_MODE_DROPS, live, self.mode_restore,
@@ -896,6 +913,8 @@ class Session:
             self.extension_revision += 1
             if verified:
                 self.extension_failures.discard(verified)
+                if verified == COMPUTER_USE:
+                    self.computer_use_error = ""
             self.extension_tools = [self.cleaned(item["name"], 256) for item in tools[:512]
                                     if isinstance(item, dict) and isinstance(item.get("name"), str)
                                     ] if isinstance(tools, list) else []
@@ -1375,6 +1394,9 @@ class Session:
     def switch_model(self, selected, relay, media, check_binding, refresh=None):
         with self.chat.lock:
             previous = self.selection()
+            if (COMPUTER_USE in self.live_extensions and
+                    (previous.provider, previous.model) != (selected.provider, selected.model)):
+                raise GooseError("Remove Computer Use in Extensions before switching models or providers.")
             previous_relay = self.relay
             previous_media = self.attachment_types()
             previous_unavailable = self.engine_unavailable

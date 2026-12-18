@@ -671,6 +671,9 @@ TEST(n_greater_than_one_fans_out_into_one_choice_each) {
     CHECK_EQ((int)j["choices"].size(), 3);
     CHECK_EQ(j["choices"][2]["index"].get<int>(), 2);
     CHECK_EQ((int)f.sched.submitted.size(), 3);
+    REQUIRE_EQ(f.sched.seen.size(), 3u);
+    for (const auto& rq : f.sched.seen)
+        CHECK_EQ(rq.response_id, j["id"].get<std::string>());
 }
 
 TEST(a_stop_string_is_cut_out_of_the_answer) {
@@ -2393,6 +2396,57 @@ TEST(effort_ranges_follow_the_mapped_effort_and_requests_override_each_bound) {
         R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium","max_tokens":65})";
     CHECK_EQ(parse_chat_request(short_output, f.odeps(), lim, &r, &e), RAD_E_INVAL);
     CHECK_EQ(e.param, std::string("reasoning.min_tokens"));
+}
+
+TEST(thinking_temperature_is_independent_of_answer_temperature_and_budget) {
+    Fixture f;
+    f.tmpl.think_close = "|";
+    f.tmpl.think_starts_open = true;
+    OaiLimits lim = f.limits();
+    lim.strict_api = true;
+    CHECK(!chat_with(f, lim, R"("temperature":0.4)").sp.uses_thinking_temp());
+    lim.default_sampling.thinking_temp = 0.25f;
+    auto sp = chat_with(f, lim, R"("temperature":0)").sp;
+    CHECK_EQ(sp.temp, 0.0f);
+    CHECK_EQ(sp.thinking_temp, 0.25f);
+    CHECK(!sp.greedy());
+    CHECK_EQ(sp.thinking_budget, -1);
+    CHECK(chat_with(f, lim, R"("top_k":1)").sp.greedy());
+    sp = chat_with(f, lim, R"("temperature":2,"thinking_temperature":0)").sp;
+    CHECK_EQ(sp.temp, 2.0f);
+    CHECK_EQ(sp.thinking_temp, 0.0f);
+    CHECK_EQ(chat_with(f, lim, R"("thinking_temperature":null)").sp.thinking_temp, 0.25f);
+    sp = chat_with(f, lim, R"("temperature":0,"thinking_temperature":2,"top_p":0.9,
+                              "samplers":["top_p","temperature"])").sp;
+    CHECK(sp.temp_last);
+    CHECK_EQ(sp.thinking_temp, 2.0f);
+    sp = chat_with(f, lim, R"("thinking_temperature":2,"samplers":["top_k"])").sp;
+    CHECK_EQ(sp.thinking_temp, 1.0f);
+    for (const char* bad : { "-1", "2.1", "1e-8", "true", R"("0.5")" }) {
+        OaiRequest r;
+        ApiError e;
+        const std::string body = std::string(R"({"messages":[{"role":"user","content":"hi"}],
+                                                  "thinking_temperature":)") + bad + "}";
+        CHECK_EQ(parse_chat_request(body, f.odeps(), lim, &r, &e), RAD_E_INVAL);
+        CHECK_EQ(e.param, std::string("thinking_temperature"));
+    }
+    f.tmpl.think_close.clear();
+    CHECK(chat_with(f, lim, R"("temperature":0)").sp.greedy());
+}
+
+TEST(thinking_temperature_uses_the_reply_parsers_tool_breaks_only_with_tools) {
+    Fixture f;
+    f.tmpl.think_close = "</think>";
+    f.tmpl.think_starts_open = true;
+    const json tools = json::parse(R"([{"type":"function","function":{"name":"bash",
+        "parameters":{"type":"object","properties":{}}}}])");
+    f.tmpl.real_parser = qwen_reply_parser(tools);
+    REQUIRE(f.tmpl.real_parser != nullptr);
+    const std::string extra = R"("thinking_temperature":0.25)";
+    CHECK(chat_with(f, f.limits(), extra).sp.thinking_breaks.empty());
+    const auto r = chat_with(f, f.limits(), extra + R"(,"tools":)" + tools.dump());
+    REQUIRE_EQ(r.sp.thinking_breaks.size(), 1u);
+    CHECK_EQ(r.sp.thinking_breaks.front(), std::string("<tool_call>\n"));
 }
 
 TEST(the_deployment_s_thinking_budget_is_a_default_a_request_can_override) {
@@ -5361,10 +5415,12 @@ TEST(messages_carry_the_thinking_budget_to_the_sampler) {
     const HttpResponse r = messages_post(f, 
                                   R"({"model":"test-model","max_tokens":32,
                                       "thinking":{"type":"enabled","budget_tokens":2048},
+                                      "thinking_temperature":0.25,
                                       "messages":[{"role":"user","content":"hi"}]})");
     CHECK_EQ(r.status, 200);
     CHECK(f.tmpl.last_opt.enable_thinking);
     CHECK_EQ(f.sched.last_sp.thinking_budget, (int32_t)2048);
+    CHECK_EQ(f.sched.last_sp.thinking_temp, 0.25f);
 }
 
 TEST(messages_disable_thinking_when_asked) {
@@ -6430,6 +6486,7 @@ TEST(every_request_key_is_served_refused_or_ignored_as_its_list_says) {
         { "max_new_tokens", { 4, none } }, { "n_predict", { 4, none } },
         { "min_tokens", { 2, none } }, { "stop_token_ids", { json::parse(R"([10,11])"), none } },
         { "temperature", { 0.5, none } },
+        { "thinking_temperature", { 0.75, none } },
         { "top_p", { 0.9, none } }, { "top_k", { 5, none } }, { "min_p", { 0.1, none } },
         { "typical_p", { 0.9, none } }, { "typ_p", { 0.9, none } },
         { "presence_penalty", { 0.1, none } },

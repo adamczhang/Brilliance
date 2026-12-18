@@ -858,7 +858,9 @@ function Find-BrlProfile([string]$Name) {
   $red = Join-Path $PSScriptRoot "profiles\red\$Name.yaml"
   if (Test-Path -LiteralPath $red -PathType Leaf) { return $red }
   # Only these opt-in names also work without the experimental\ prefix.
-  if ($Name -in 'deepseek41-2card-wave4', 'deepseek41-4card-pool36') {
+  if ($Name -in 'deepseek41-2card-wave4', 'deepseek41-4card-pool36', 'deepseek41-2card-pearcenator', 'deepseek41-4card-pearcenator',
+                'nemochonk-nano-ktq-2card', 'nemochonk-flash-4card',
+                'nemochonk-nano-ktq-2card-mtp', 'nemochonk-flash-4card-mtp') {
     $experiment = Join-Path $PSScriptRoot "profiles\experimental\$Name.yaml"
     if (Test-Path -LiteralPath $experiment -PathType Leaf) { return $experiment }
   }
@@ -1303,8 +1305,19 @@ if ($Cpu -or $null -ne $seen) {
       Write-Host "serve: radiance reads $derived, the profile less those"
       $yaml = $derived
       $lines = $out.ToArray()
+      # A removed model may have been the only one requesting the shadow.
+      if ($selection.Looper) { $selection = Select-BrlActivation $lines $catalog ([bool]$Cpu) }
     }
   }
+}
+
+# Check the separate home before fetching the model or its adapter. The
+# profile has already selected the architecture, even without a kernels list.
+if ($selection.Looper) {
+  $looperActivation = Resolve-BrlActivation $selection $bin $env:RADIANCE_HOME $Profile ($WhatIf -or $Check)
+} elseif ($Fetch -and -not ($WhatIf -or $Check) -and $selection.Kernels -contains 'nano_r4d') {
+  # Check the stock architecture and kernels before a large download.
+  $null = Resolve-BrlActivation $selection $bin $env:RADIANCE_HOME $Profile $false
 }
 
 # ---- the environment: the profile's `# brilliance-env:` lines, then -Env (ENVIRONMENT above).
@@ -1846,7 +1859,7 @@ function Get-Adapters([string[]]$text) {
     if ($l -match '^\s{4,}looper-adapter\s*:\s*(.*?)\s*(\s#.*)?$') {
       $v = $Matches[1].Trim().Trim('"', "'")
       if ($v -and $v -notmatch '^(off|none)$') { $cur.File = $v }
-    } elseif ($l -match '^\s{4,}looper-mode\s*:\s*([\w-]+)') {
+    } elseif ($l -match '^\s{4,}looper-mode\s*:\s*["'']?([\w-]+)') {
       $cur.Mode = $Matches[1]
     } elseif ($l -match '^\s+#\s*brilliance-fetch-adapter\s*:') {
       if ($cur.Source) { throw "the profile $profileLeaf's model $($cur.Name) has two brilliance-fetch-adapter lines; it takes one" }
@@ -2007,12 +2020,13 @@ foreach ($s in $served) {
 # same container. The normal engine still owns architecture claims and ABI checks.
 $directive = @($lines -match '^\s*#\s*brilliance-plugin:')
 $pluginHome = ''
-$effectivePlugin = ''
+$effectivePlugin = if ($selection.Looper) { 'looper' } else { '' }
 if ($Plugin -or $directive.Count) {
   if ($Cpu -or $served.Count -ne 1 -or $service) { throw 'Select a plugin for a single GPU-backed model outside service mode.' }
 }
 if (-not $service -and -not $Cpu -and $served.Count -eq 1 -and
-    ($Plugin -or $directive.Count -or -not $selection.Kernels.Count -or $DesktopGeneration -ge 0 -or $SwitchCheck)) {
+    ($Plugin -or $directive.Count -or (-not $selection.Looper -and
+     (-not $selection.Kernels.Count -or $selection.Kernels -contains 'nano_r4d' -or $DesktopGeneration -ge 0 -or $SwitchCheck)))) {
   $inputModel = $served[0].Model
   if (-not $serverEnv['BRILLIANCE_MODEL_PATH']) { $inputModel = $inputModel.Trim().Trim('"', "'") }
   $resolver = Join-Path $PSScriptRoot 'dashboard\model_plugins.py'
@@ -2026,6 +2040,9 @@ if (-not $service -and -not $Cpu -and $served.Count -eq 1 -and
     $decision = & $python -I -B $resolver $inputModel $yaml $requested @stockHomes
     if ($LASTEXITCODE) { throw 'Could not select a model plugin. Check the plugin choice above.' }
     $decision = $decision | ConvertFrom-Json
+    if ($selection.Looper -and ($decision.selected -ne 'looper' -or $decision.kernels -or $decision.home)) {
+      throw 'The selected model patch would replace the Looper profile. Choose a stock profile to change patches.'
+    }
     $effectivePlugin = $decision.selected
     if ($decision.warning) { Write-Warning $decision.warning }
     if ($decision.kernels) {
@@ -2052,12 +2069,27 @@ if ($pluginHome) {
   }
   $activation = Resolve-BrlActivation $selection $bin ($customHomes -join ';') $Profile ($WhatIf -or $Check)
   $activation.Reason = "model plugin $pluginHome"
+} elseif ($selection.Looper) {
+  $activation = $looperActivation
 } else {
   $activation = Resolve-BrlActivation $selection $bin $env:RADIANCE_HOME $Profile ($WhatIf -or $Check)
 }
 if ($activation.Reason) {
   $serverEnv['RADIANCE_HOME'] = $activation.Homes -join ';'
   $serverFrom['RADIANCE_HOME'] = $activation.Reason
+}
+if ($selection.Looper) {
+  # A host build can check option schemas and adapter paths. Only the
+  # gfx12 build has device rows for loopk.
+  if (-not ($Check -or $WhatIf) -and ($Cpu -or -not ($activation.Homes | Where-Object {
+    Test-Path -LiteralPath (Join-Path $_ 'kernels\libr4d.dll') -PathType Leaf
+  }))) { throw 'Looper GPU profiles require RDNA4 (gfx12). Choose a stock profile.' }
+  # An explicit list filters out all unnamed kernels. Leave an implicit
+  # list alone so the engine discovers every library in both homes.
+  if ($selection.Kernels.Count -and -not ($selection.Kernels | Where-Object { (Get-BrlKernelStem $_) -eq 'loopk' })) {
+    $serverEnv['BRILLIANCE_SERVER_KERNELS'] = ($selection.Kernels + 'loopk') -join ','
+    $serverFrom['BRILLIANCE_SERVER_KERNELS'] = 'the profile''s Looper options'
+  }
 }
 # BRILLIANCE_MODEL_NAME names the model BRILLIANCE_MODEL_PATH replaces; with -ModelName given for -Draft
 # alone there is no path, and radiance's reader refuses the name without one.

@@ -437,6 +437,10 @@ inline bool requires_binding(const rad::Config& c) {
 inline const Layout* dspark_layout(const rad::Config& c) {
     static const Layout coupled{kModel, L"deepseek41.dll", kModelBytes,
         {L"libr4d.dll", L"libgeneric.dll", L"spechub.dll", L"libref.dll"}};
+    static const Layout pearce{kModel, L"deepseek41.dll", kModelBytes,
+        {L"pearce_r4d.dll", L"libr4d.dll", L"libgeneric.dll", L"spechub.dll", L"libref.dll"}};
+    if (c.kernel_hierarchy == std::vector<std::string>{"pearce_r4d", "libr4d", "spechub", "libref"})
+        return &pearce;
     return c.kernel_hierarchy == std::vector<std::string>{"libr4d", "spechub", "libref"}
         ? &coupled : nullptr;
 }

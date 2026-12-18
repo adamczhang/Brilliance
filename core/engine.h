@@ -747,6 +747,10 @@ private:
     /* What a table's or a stream's pin leaves free: the headroom, and in a fleet what the fleet
      * keeps (VramBroker::host_margin). */
     int64_t host_margin_bytes() const;
+#if defined(_WIN32)
+    // Pins after the pools, with zero slots while sizing the checkpoint store.
+    int64_t pending_kv_pins(int64_t slot, int64_t slots) const;
+#endif
     /* Why a fleet's load put an embedding left to its default on the card; empty if it did not. */
     std::string emb_on_card_why_;
     /* Resolves --embedding-placement, --vision-tower-placement and --ngram-placement into Config
@@ -1171,6 +1175,12 @@ private:
     int64_t                       xflex_cap_ = 0;
     int64_t                       xflex_claimed_ = 0;       /* the claim's expert bytes a card */
     uint64_t                      xflex_ns_ = 0, xflex_busy_ns_ = 0, xflex_retry_ns_ = 0;
+    int64_t                       desktop_capacity_ = 0, desktop_reserve_ = 0;
+    uint64_t                      desktop_poll_ns_ = 0;
+    bool                          desktop_blind_ = false;
+    int64_t                       desktop_target();
+    int                           desktop_resize(int64_t target);
+    int                           xflex_grow(int64_t bytes);
     void                          xflex_tick(bool busy);
     int64_t                       xflex_give(int64_t bytes);
     int64_t                       xflex_settle();

@@ -12,7 +12,7 @@ def main():
     from betterbench.report import combined_score, concurrency_rows, prefill_rows, single_rows
     try:
         from betterbench.report import hardware_summary
-    except ImportError:  # BetterBench before 26.12, through BRILLIANCE_BETTERBENCH_PYTHON
+    except ImportError:  # Absent before 26.12 and removed in 26.12.2.1.
         hardware_summary = None
 
     # Verify the report API in the same isolated interpreter as the real run.
@@ -35,7 +35,7 @@ def main():
         "combined": combined_score(results, single),
     }
     if hardware_summary:
-        # Additive to schema 1: the recorded host's CPU, GPU and memory, as BetterBench's report shows them.
+        # Only older custom installations provide benchmark client hardware.
         summary["hardware"] = hardware_summary(results.get("env") or {})
     # BetterBench reports an unavailable sample as NaN in some result sets.
     def finite(value):

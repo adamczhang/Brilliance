@@ -2,7 +2,12 @@ function(brl_add_projects)
   # ktq: KTQ / EXL3-V3 trellis kernels (ktqi), vendored from keptn42's radiance-ktq; the routed experts
   # of keptn's Hy4-flash EXL3 containers under Brilliance's own hyv4flash (rad_block_moe_q.h, format 15).
   add_subdirectory(plugin/ktq)
-  # Looper and OpenCast are source-only until re-enabled for Windows.
+  # A separate home shadows qwen4exp_fp8 only for profiles with Looper options.
+  # loopk builds host reference rows everywhere and device code on gfx12.
+  add_subdirectory(plugin/looper)
+  add_subdirectory(plugin/nemochonk)
+  add_subdirectory(plugin/pearcenator/libr4d)
+  add_subdirectory(plugin/relicy2k/arch/relicy2k)
   # libr4d_ernie55: ERNIE-5.5's kernel library from RadianceErnie55, kept apart from libr4d so the fork's
   # updates merge in place (plugin/ernie55/UPSTREAM.md). RDNA4 only; it skips itself on other targets.
   if(RAD_HIP_FOUND)

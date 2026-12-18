@@ -17,7 +17,7 @@ def blob_id(data):
 def review_id(path, data):
     if path != VERSION_PATH:
         return blob_id(data)
-    normalized, count = re.subn(rb'(?m)^(set\(BRILLIANCE_VERSION ")\d{4}\.\d{2}\.\d{2}(" CACHE INTERNAL )',
+    normalized, count = re.subn(rb'(?m)^(set\(BRILLIANCE_VERSION ")(?:\d{4}\.\d{2}\.\d{2}|2026\.12\.18-r2)(" CACHE INTERNAL )',
                                 rb'\g<1>YYYY.MM.DD\g<2>', data)
     if count != 1:
         raise ValueError(f'expected one release date in {path}')

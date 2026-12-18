@@ -30,6 +30,8 @@
 #if defined(_WIN32)
 #include "device/pin_snapshot.h"
 #include "brt/ppc_rank_win32.h"
+#include "brt/load_reservation_win32.h"
+#include "brt/startup_log_win32.h"
 #if defined(BRL_BRT_PPC_CONSUME)
 #include "brt/ppc_consume_win32.h"
 #include "brt/ppc_sample_win32.h"
@@ -44,6 +46,7 @@
 #include "brt/card_request.h"
 #include "brt/card_extras.h"
 #include <optional>
+#include "os/host_budget.h"
 #include "brt/plan_capture.h"   /* Brilliance (BRT W2 T3): the --plan-only plan report's capture */
 #endif
 #include "device/aql.h"
@@ -613,8 +616,38 @@ static bool report_pool_refusal(int rank, int device, const Pools& pools, const 
 
 /* ------------------------------------------------------------------ locked host memory */
 int64_t Engine::host_margin_bytes() const {
-    return std::max(host_headroom_bytes(), broker_ ? broker_->host_margin() : (int64_t)0);
+    const int64_t broker = broker_ ? broker_->host_margin() : 0;
+#if defined(_WIN32)
+    return hb::load_floor(host_headroom_bytes(), broker);
+#else
+    return std::max(host_headroom_bytes(), broker);
+#endif
 }
+
+#if defined(_WIN32)
+int64_t Engine::pending_kv_pins(int64_t slot, int64_t slots) const {
+    if (slot < 0 || slot > INT64_MAX - (DirectFile::alignment() - 1)) return -1;
+    int64_t arenas = 0;
+    for (const auto& r : ranks_) {
+        const auto bytes = brl::brt::host_arena_pin_bytes(arena_host_bytes(r->program));
+        if (bytes < 0 || bytes > INT64_MAX - arenas) return -1;
+        arenas += bytes;
+    }
+    const int64_t prefix = cfg_.prefix_cache ? cfg_.prefix_cache_mib << 20 : 0;
+    int64_t handoff = 0;
+    if (prefix && cfg_.handoff_pool_mib > 0) {
+        handoff = cfg_.handoff_pool_mib << 20;
+        const int64_t parcels = ParcelPool::parcels_for(cfg_.max_seqs);
+        if (slot > (INT64_MAX - handoff) / parcels) return -1;
+        handoff += slot * parcels;
+    }
+    const hb::KvPins pins{late_step_host_bytes_, prefix, arenas, handoff,
+                          kld_logits_pin_bytes(cfg_.kld(), cfg_.max_tok, meta_.n_vocab)};
+    const int64_t ring = cfg_.checkpoint_dir.empty() || !slots ? 0 :
+        CheckpointStore::staging_bytes_for(slot, (int)cfg_.checkpoint_staging_slots);
+    return pins.pending(slot, cfg_.prefix_cache ? slots : 0, ring);
+}
+#endif
 
 /* The margin (--host-headroom-mib, Engine::host_headroom_bytes): host memory left free beside a
  * table locked whole -- the process's unpooled allocations, the load's staging windows, and the
@@ -1252,7 +1285,7 @@ StartupStatus Engine::resolve_table_placement(const std::vector<VramFacts>& fact
     cfg_.embedding_resolved = emb;
     cfg_.embedding_host_mib = emb == TablePlacement::Ram ? align_up(emb_max, MiB) / MiB : 0;
 
-    /* Encoder towers: on the card unless ram was named; then pinned or the server stops. A rank
+    /* Encoder towers: ram pins at startup, disk pins only for an encoder pass. A rank
      * reads the tower weights every rank holds whole and its share of those tensor parallelism
      * cuts, and the pin is what the process does not hold yet (tower_need). Decided before the
      * n-gram table, whose tests need the final statics and the memory still to be pinned. A
@@ -1263,6 +1296,24 @@ StartupStatus Engine::resolve_table_placement(const std::vector<VramFacts>& fact
     int64_t tower_max = 0;
     for (int64_t b : tower_bytes) tower_max = std::max(tower_max, b);
     TablePlacement tw = cfg_.tower_placement;
+    if (tw == TablePlacement::Disk) {
+#if defined(_WIN32)
+        if (tower_max <= 0 || wfs.size() != 1 || wfs.front().tower_lookup ||
+            !wfs.front().routed || !meta_.arch_id || std::strcmp(meta_.arch_id, "qwen4exp") ||
+            ranks_[0]->program.encoder_name != "vision" ||
+            !(ranks_[0]->program.encoder.modalities & RAD_MM_IMAGE) ||
+            ranks_[0]->program.audio_encoder.modalities) {
+            RAD_ERR("--vision-tower-placement disk needs a Qwen4 MoE vision tower with media enabled");
+            return RAD_E_UNSUPPORTED;
+        }
+        Rank& rank = *ranks_.front();
+        RAD_TRY(rank.disk_tower.plan(rank.program, *file_, wfs.front().tower_weights));
+        RAD_INFO("vision disk: %zu weights, no persistent tower pins, %s temporary pins per pass",
+                 rank.disk_tower.slots.size(), humanb(rank.disk_tower.pins).c_str());
+#else
+        return RAD_E_UNSUPPORTED;
+#endif
+    }
     /* Brilliance: towers left to their default go to host memory when the card cannot hold them
      * beside a KV pool for one --max-model-len sequence (at least a MiB: the pools refuse an empty
      * one), and the host can pin them. LTX-2.5's Gemma text encoder (14 GiB) and its DiT fill a
@@ -1402,7 +1453,7 @@ StartupStatus Engine::resolve_table_placement(const std::vector<VramFacts>& fact
             VramFacts& f = with[i];
             f.statics += ngram_bytes;
             if (emb == TablePlacement::Ram) f.statics -= emb_bytes[i];
-            if (tw == TablePlacement::Ram) f.statics -= tower_bytes[i];
+            if (tw == TablePlacement::Ram || tw == TablePlacement::Disk) f.statics -= tower_bytes[i];
             fixed = std::max(fixed, f.statics);
         }
         /* Use `fixed`, not the trial's statics: the split clamps those to the card and would
@@ -1538,12 +1589,14 @@ StartupStatus Engine::resolve_table_placement(const std::vector<VramFacts>& fact
         RAD_INFO("placement: encoder towers (%s a rank) %s%s", humanb(tower_max).c_str(),
                  table_placement_name(tw),
                  !tw_why.empty()            ? (" (default): " + tw_why).c_str()
+                 : tw == TablePlacement::Disk ? ": read from the local container per encoder pass"
                  : tw == TablePlacement::Ram ? ": pinned in host memory once for every rank and "
                                                "model that holds them, read over the link once an "
                                                "image, their VRAM the KV cache's"
                                              : " (default)");
     decide("--vision-tower-placement", tower_max > 0 ? table_placement_name(tw) : "n/a",
            tower_max == 0 ? std::string("this server declares no encoder tower")
+           : tw == TablePlacement::Disk ? "read on demand, pinned only during an encoder pass"
            : tw == TablePlacement::Ram
                ? fmt("the towers are %s a rank, %s of them not yet pinned in this process%s",
                      humanb(tower_max).c_str(), humanb(tw_pin).c_str(),
@@ -3688,22 +3741,20 @@ static int card_prefix_room(const CardPrefixBudget& p, int64_t floor, int64_t po
  * with room on the card. Checked from the budgets before any pool, every start and
  * --plan-only alike. */
 static int admit_pool_commit(const Config& cfg, const std::vector<Config>& rank_configs,
-                             int64_t batch_pins, int64_t tower_pins, const CardPrefixBudget* prefix) {
+                             int64_t pool_pins, int64_t pending) {
     const JobMemoryLimit job = os::job_memory_limit();
     if (job.binding() >= 0) {
         const int64_t MiB = (int64_t)1 << 20;
-        // Private pending replaces the legacy cap and batch terms together.
-        int64_t vram = 0, pins = prefix ? prefix->pending : cfg.prefix_cache_mib * MiB + batch_pins;
-        pins += tower_pins;
-        for (const Config& rank : rank_configs) {
+        if (!brl::brt::card_bytes_fit({pool_pins, pending})) return RAD_E_INVAL;
+        const int64_t pins = pool_pins + pending;
+        int64_t vram = 0;
+        for (const Config& rank : rank_configs)
             vram += (rank.vram_weights_mib + rank.vram_kv_mib) * MiB;
-            pins += rank.host_pool_total_mib() * MiB;
-        }
         /* Measured (win/os/job_limit.h): hipMalloc pools are charged to commit, HIP
          * virtual-memory ones are not; with more than one card visible every pool is a
          * hipMalloc. */
         const auto now = os::process_commit();
-        if (prefix && !brl::brt::card_bytes_fit({now, vram, pins})) return RAD_E_INVAL;
+        if (!brl::brt::card_bytes_fit({now, vram, pins})) return RAD_E_INVAL;
         const JobLimitVerdict verdict =
             job_limit_verdict(job, now, vram, pins, !VMem::supported());
         if (verdict.refuse) {
@@ -3790,6 +3841,21 @@ static void report_card_components(const brl::brt::CardExtraFacts& f) {
 #endif
 
 StartupStatus Engine::plan() {
+    if (cfg_.tower_placement == TablePlacement::Disk) {
+#if defined(_WIN32)
+        const char* stage = std::getenv("RADIANCE_PIPE_STAGE");
+        if (cfg_.tp != 1 || ranks_.size() != 1 || device_is_host() || broker_ || ppc_ ||
+            cfg_.process_per_card || threaded_ || card_attempt_ || cfg_.placement != "expert_tiered" ||
+            !file_ || side_ || ext_ || !cfg_.model.ends_with(".rad") || !file_->local_fixed_disk() ||
+            cfg_.lora.enabled() || cfg_.pipe_remote_drafter || (stage && *stage)) {
+            RAD_ERR("--vision-tower-placement disk requires one Windows GPU, one model, "
+                    "expert_tiered and one local .rad without adapters or sidecars");
+            return RAD_E_UNSUPPORTED;
+        }
+#else
+        return RAD_E_UNSUPPORTED;
+#endif
+    }
 #if defined(_WIN32)
 #if defined(BRL_BRT_THREADED)
     std::optional<brl::brt::CardProbeShape> thread_shape;
@@ -3808,6 +3874,7 @@ StartupStatus Engine::plan() {
     std::optional<bool> card_xp;
     brl::brt::FitReading card_fit;
     int64_t card_room_hold = 0;
+    int64_t pending_pins = 0;
     std::optional<brl::brt::CardStoreGeometry> planned_store;
     bool drafter_snapshot_planned = false;
     if (auto* card = card_attempt_) {
@@ -3908,7 +3975,8 @@ StartupStatus Engine::plan() {
          * after the tables are placed, outside every pool. */
         int64_t ck_slot = 0, host_arenas = 0;
 #if defined(_WIN32)
-        int64_t ck_probed = 0;   /* BRT W2 G1: ranks whose probe planned their slot shard (capture only) */
+        int64_t ck_probed = 0;
+        const char* ck_kind = nullptr;
         /* BRT W2 (arena14 H1): each rank's host arena high-water mark, read as host_arenas reads it
          * (capture only; host_arenas itself stays the raw sum). */
         std::vector<int64_t> arena_marks;
@@ -3983,6 +4051,11 @@ StartupStatus Engine::plan() {
             RadDeviceProps props{};
 #if defined(_WIN32)
             const int props_status = rad_dev_props(r->device, &props);
+            if (cfg_.tower_placement == TablePlacement::Disk &&
+                (props_status != RAD_OK || props.is_host_backend || props.unified || props.vram_bytes <= 0)) {
+                RAD_ERR("--vision-tower-placement disk requires a verified discrete Windows GPU");
+                return RAD_E_UNSUPPORTED;
+            }
             if ((pass || threaded_) && (props_status != RAD_OK || props.unified || props.vram_bytes <= 0 ||
                          props.vram_free < 0 || props.vram_free > props.vram_bytes)) return RAD_E_DEVICE;
             if (pass) pass->planning_props = props;
@@ -3995,6 +4068,23 @@ StartupStatus Engine::plan() {
                               f.queue_scratch < 0 || f.queue_scratch > INT64_MAX - f.queue_bytes * f.n_queues))
                 return RAD_E_INVAL;
 #endif
+            if (cfg_.adaptive_vram_mib) {
+#if defined(_WIN32) && defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+                if (props_status != RAD_OK || props.is_host_backend || props.unified || broker_ ||
+                    ppc_ || threaded_ || card_attempt_ || cfg_.process_per_card || pipe_role() ||
+                    cfg_.vram_claim || ranks_.size() != 1 || cfg_.tp != 1 || !wf.routed ||
+                    cfg_.placement != "expert_tiered" || !VMem::supported() ||
+                    dev_desktop_room(r->device, props.vram_bytes) < 0) {
+                    RAD_ERR("--adaptive-vram-mib needs one standalone discrete Windows GPU with "
+                            "HIP virtual memory, DXGI counters and --placement expert_tiered");
+                    return RAD_E_UNSUPPORTED;
+                }
+                desktop_capacity_ = props.vram_bytes;
+#else
+                RAD_ERR("--adaptive-vram-mib requires the Windows HIP backend");
+                return RAD_E_UNSUPPORTED;
+#endif
+            }
             f.capacity = props.vram_bytes;
             f.free     = props.vram_free;
             /* Brilliance (issue #22): where Windows' counters show the card's free reading left
@@ -4050,6 +4140,9 @@ StartupStatus Engine::plan() {
                               facts.size() >= vram_others_read_.size() || !vram_others_read_[facts.size()].known))
                 return RAD_E_DEVICE;
 #endif
+#if defined(_WIN32)
+            if (arena_mark < 0 || arena_mark > INT64_MAX - host_arenas) return RAD_E_INVAL;
+#endif
             host_arenas += arena_mark;
 #if defined(_WIN32)
             if (plan_cap_) arena_marks.push_back(arena_mark);
@@ -4068,8 +4161,13 @@ StartupStatus Engine::plan() {
                     if (!shard || shard->slot > INT64_MAX - ck_slot) return RAD_E_INVAL;
                 }
 #endif
+#if defined(_WIN32)
+                if (probe.checkpoint_bytes() < 0 || probe.checkpoint_bytes() > INT64_MAX - ck_slot)
+                    return RAD_E_INVAL;
+#endif
                 ck_slot += probe.checkpoint_bytes();
 #if defined(_WIN32)
+                if (!ck_probed) ck_kind = checkpoint_kind(probe);
                 ++ck_probed;
                 if (pass) {
                     if (ck_slot < 0) return RAD_E_INVAL;
@@ -4269,6 +4367,18 @@ StartupStatus Engine::plan() {
                                         ? expert_vram_floor_disk(wfs[i], eff_room)
                                         : expert_vram_floor(wfs[i], eff_room);
         }
+#if defined(_WIN32)
+        pending_pins = pending_kv_pins(ck_slot, std::max<int64_t>(0, cfg_.checkpoint_slots));
+        if (pending_pins < 0) {
+            // An explicit in-memory store can overflow before configure_kv gets to report it.
+            if (cfg_.prefix_cache && cfg_.checkpoint_dir.empty() && ck_slot > 0 &&
+                cfg_.checkpoint_slots > INT64_MAX / ck_slot)
+                return refuse_pinned_checkpoints(cfg_.checkpoint_slots, ck_slot, ck_kind,
+                                                 false, "no host has");
+            RAD_ERR("Windows host pin budget overflow while planning KV and checkpoint storage");
+            return RAD_E_INVAL;
+        }
+#endif
         /* Capped well below overflow, so the sums it joins stay defined: a store that large is
          * refused by name in configure_kv. Under --checkpoint-slots auto the store is sized in
          * configure_kv from the memory the tables leave, and the tables leave room for the fewest
@@ -4555,7 +4665,7 @@ StartupStatus Engine::plan() {
             for (VramFacts& f : facts) f.statics += ngram_bytes;
         if (cfg_.embedding_resolved == TablePlacement::Ram)
             for (size_t i = 0; i < facts.size(); ++i) facts[i].statics -= emb_bytes[i];
-        if (cfg_.tower_resolved == TablePlacement::Ram)
+        if (cfg_.tower_resolved == TablePlacement::Ram || cfg_.tower_resolved == TablePlacement::Disk)
             for (size_t i = 0; i < facts.size(); ++i)
                 facts[i].statics -= tower_pin_bytes(wfs[i], cfg_.embedding_resolved);
         if (facts.size() == 1 && !broker_ && !ppc_ && !device_is_host() && !vram_others_read_.empty() &&
@@ -5259,7 +5369,14 @@ StartupStatus Engine::plan() {
          * an over-large pool is refused before anything is pinned; unplanned, the job ledger
          * refused the staging windows mid-load (2026-12-06, ERNIE with DSpark at a 79 GiB pool:
          * 6.97 GiB of the job limit left beside the pools, "the upload ... failed: device error"). */
-        RAD_TRY(ppc_admit(pool_pins, std::max(kLoaderPinBound, late_step_host_bytes_),
+#if defined(_WIN32)
+        // Each process posts its own shard. Loader rings and checkpoint
+        // storage peak at different phases of the load.
+        const int64_t later = pending_pins;
+#else
+        const int64_t later = late_step_host_bytes_;
+#endif
+        RAD_TRY(ppc_admit(pool_pins, std::max(kLoaderPinBound, later),
                           cfg_.expert_ram_mib * ((int64_t)1 << 20),
                           expert_tiers ? relay_scratch_bound(1) : 0));
     }
@@ -5267,6 +5384,10 @@ StartupStatus Engine::plan() {
      * runs from the first rank's configure to the loop's end. */
     const uint64_t t_pin = rad_mono_ns();
 #if defined(_WIN32)
+    if (!cfg_.plan_only) {
+        RAD_INFO("startup: preparing memory pools");
+        (void)brl::brt::flush_startup_log();
+    }
     if (df2) {
         const auto& rank = rank_cfg_.front();
         const int64_t vram = (rank.vram_weights_mib + rank.vram_kv_mib) * kMiB;
@@ -5275,15 +5396,18 @@ StartupStatus Engine::plan() {
             return RAD_E_INVAL;
         RAD_TRY(card_prefix_room(*df2, host_headroom_bytes(), pool_pins, vram, pages, kHostMiscAllowance));
     }
-    if (!expert_tiers && !cfg_.plan_only && !device_is_host() && late_step_host_bytes_ > 0) {
+    // Loader staging and the final KV layout have separate peaks. Check
+    // the latter even for a dense model with no expert tiers or batch pins.
+    const int64_t pending = df2 ? df2->pending : pending_pins;
+    if (!device_is_host()) {
         std::string why;
-        const int64_t pending = df2 ? df2->pending : late_step_host_bytes_;
-        if (!lockable_room(pending, pool_pins, kHostRamFloor, false, &why)) {
-            RAD_ERR("step batch staging: refused before the pools: %s", why.c_str());
+        if (!lockable_room(pending, pool_pins, host_margin_bytes(), false, &why)) {
+            plan_fig_.refusal = "host pools and pending KV allocations: " + why;
+            RAD_ERR("step batch staging: refused before the pools: %s", plan_fig_.refusal.c_str());
             return RAD_E_NOMEM;
         }
     }
-    if (const int status = admit_pool_commit(cfg_, rank_cfg_, late_step_host_bytes_, tower_pin_, df2);
+    if (const int status = admit_pool_commit(cfg_, rank_cfg_, pool_pins, pending);
         status != RAD_OK)
         return status;
 #if defined(BRL_BRT_THREADED)
@@ -5636,8 +5760,15 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
     const std::unique_ptr<CheckpointPolicy> pol =
         make_checkpoint_policy(cfg_.checkpoint_policy, interval);
 
+#if defined(_WIN32)
+    const int64_t still = pending_kv_pins(slot, 0);
+    if (still < 0) return RAD_E_INVAL;
+    const int64_t asked = host_margin_bytes();
+#else
     int64_t still = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + late_step_host_bytes_;
     for (const auto& r : ranks_) still += arena_host_bytes(r->program);
+    const int64_t asked = host_headroom_bytes();
+#endif
     /* The fewest snapshots the store means to hold, in bytes: the count below which prefix reuse
      * is not worth the pinning. It is what the reserve below must not decide away, and it scales
      * with the model's own state -- any hybrid's linear layers, any KV encoding's mirror -- since
@@ -5645,10 +5776,7 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
     const int64_t floor_slots =
         std::min<int64_t>(checkpoint_slots_want(*pol, cfg_.max_seqs, ctx, interval),
                           kCheckpointSlotsFloor);
-    const int64_t floor_bytes =
-        slot > INT64_MAX / std::max<int64_t>(floor_slots, 1) ? INT64_MAX : floor_slots * slot;
-    const int64_t asked = host_headroom_bytes();
-    int64_t margin = asked;
+    const int64_t margin = asked;
     std::string limit, gave_way;
     /* What the host can pin with `marg` held free: spare memory (MemAvailable and every memory
      * cgroup), then the driver's own pin cap. Both are the host's own measurement, so a wider
@@ -5694,6 +5822,7 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
          * on disk. */
         const int64_t stage_bytes =
             CheckpointStore::staging_bytes_for(slot, (int)cfg_.checkpoint_staging_slots);
+#if !defined(_WIN32)
         if (const int64_t keep = host_reserve_for_floor(stage_bytes, room, margin); keep < margin) {
             const int64_t wider = room_with(keep, &limit);
             gave_way = fmt("; the host reserve gave back %s of its %s for the %d-slot staging ring, "
@@ -5701,6 +5830,7 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
                            (int)cfg_.checkpoint_staging_slots, humanb(keep).c_str());
             room = wider;
         }
+#endif
         if (room < stage_bytes) {
             cfg_.checkpoint_slots = 0;
             decide("--checkpoint-slots", "0",
@@ -5751,6 +5881,9 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
                  humanb(stage_bytes).c_str(), need.c_str(), bound.c_str(), gave_way.c_str());
         return RAD_OK;
     }
+#if !defined(_WIN32)
+    const int64_t floor_bytes =
+        slot > INT64_MAX / std::max<int64_t>(floor_slots, 1) ? INT64_MAX : floor_slots * slot;
     if (const int64_t keep = host_reserve_for_floor(floor_bytes, room, margin); keep < margin) {
         /* The host has the bytes, but the reserve stood between them and a store that works.
          * Take back exactly the shortfall and say so; a host that cannot pin the floor even
@@ -5761,6 +5894,7 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
                        humanb(asked).c_str(), (long long)floor_slots, humanb(keep).c_str());
         room = wider;
     }
+#endif
     const int64_t total = meminfo_bytes("MemTotal");
     const int64_t share = total > 0 ? total / 8 : room;
     const CheckpointSlots c = checkpoint_slots_auto(*pol, cfg_.max_seqs, ctx, interval, slot,
@@ -5826,6 +5960,9 @@ void Engine::seal_base_weights() {
 /* B-03: the bring-up's phase lines; startup_begin_ns_ is the `at` clock. */
 void Engine::phase_done(const char* what, uint64_t since_ns) const {
     RAD_INFO("%s", startup_phase(what, since_ns, startup_begin_ns_, rad_mono_ns()).c_str());
+#if defined(_WIN32)
+    (void)brl::brt::flush_startup_log();
+#endif
 }
 
 std::string Engine::at_now() const { return startup_at(startup_begin_ns_, rad_mono_ns()); }
@@ -6015,6 +6152,10 @@ int Engine::start() {
     bringup_lk_ = &bringup;
     struct Forget { std::unique_lock<std::mutex>*& p; ~Forget() { p = nullptr; } } forget{ bringup_lk_ };
     startup_begin_ns_ = rad_mono_ns();
+#if defined(_WIN32)
+    RAD_INFO("startup: checking devices");
+    (void)brl::brt::flush_startup_log();
+#endif
     std::vector<int> devs;
     std::string inventory;
     std::string devnote;
@@ -6049,6 +6190,32 @@ int Engine::start() {
      * agreements (core/ppc/ctl.h). */
     const bool ppc_child_ = cfg_.ppc_rank >= 0;
     if (ppc_child_) RAD_TRY(ppc_link_start());
+#if defined(_WIN32)
+    // Hold across planning AND allocation, including the part after bringup.unlock().
+    // A second server must see this load's real footprint in Windows Available.
+    brl::brt::LoadReservation load;
+    if (!cfg_.plan_only && !cfg_.debug_graph && !device_is_host()) {
+        DWORD error = ppc_follower() ? ERROR_SUCCESS : load.claim();
+        bool granted = error == ERROR_SUCCESS;
+        RAD_TRY(ppc_agree_all_true("host.load.claim", &granted));
+        if (granted && ppc_) {
+            if (ppc_follower()) error = load.join();
+            granted = error == ERROR_SUCCESS;
+            RAD_TRY(ppc_agree_all_true("host.load.join", &granted));
+        }
+        if (!granted) {
+            if (error == ERROR_ALREADY_EXISTS)
+                RAD_ERR("host admission: another Brilliance process is loading a model. "
+                        "Retry after that load finishes so Windows can report its RAM use.");
+            else if (error)
+                RAD_ERR("host admission: cannot reserve Windows model startup (error %lu). "
+                        "Check for a competing load or access restrictions.", error);
+            else
+                RAD_ERR("host admission: another PPC rank could not reserve model startup");
+            return RAD_E_STATE;
+        }
+    }
+#endif
     const int n_local = ppc_child_ ? 1 : cfg_.tp;
     if ((int)devs.size() < n_local) {
         RAD_ERR("--tp %d needs %d devices of one GPU family; %zu are usable [%s]",
@@ -6788,12 +6955,13 @@ int Engine::start() {
      * it from the top down, in bytes, as the step loop backs it (xflex_tick); the fleet takes it
      * back first when it needs room, which costs the slab an address change per unit. */
     xflex_cap_ = 0;
-    if (broker_ && VMem::supported() && !ranks_.empty() && ranks_[0]->heat.enabled()) {
+    const bool desktop = cfg_.adaptive_vram_mib > 0;
+    if ((broker_ || desktop) && VMem::supported() && !ranks_.empty() && ranks_[0]->heat.enabled()) {
         /* flex.experts.max-mib bounds the experts' VRAM on a card, the claim's share included;
          * a bound the claim already spends leaves no flex, and no bound (negative) leaves the
          * slab's own ceiling. */
-        int64_t cap = broker_->flex_experts_max_bytes();
-        if (cap > 0) cap = std::max<int64_t>(cap - xflex_claimed_, 0);
+        int64_t cap = desktop ? cfg_.adaptive_vram_mib * (1LL << 20) : broker_->flex_experts_max_bytes();
+        if (!desktop && cap > 0) cap = std::max<int64_t>(cap - xflex_claimed_, 0);
         const int64_t g = VMem::granularity();
         if (cap != 0 && g > 0) {
             /* Every rank grows by the same step, so the least of the ranks' ceilings bounds it. */
@@ -6821,13 +6989,27 @@ int Engine::start() {
             if (ceil == INT64_MAX) ceil = 0;
             if (cap > 0) ceil = std::min(ceil, cap / g * g);
             xflex_cap_ = ceil;
-            if (ceil > 0)
+            if (ceil > 0 && desktop) {
+                // Leave the configured reserve, a minimum safety margin and first-use
+                // allocations alone. Step staging already exists by the first poll.
+                desktop_reserve_ = std::max(vram_budget_headroom_mib(cfg_, 0), Config{}.gpu_headroom_mib)
+                                   * (1LL << 20) + late_lazy_bytes_;
+                RAD_INFO("adaptive VRAM: up to %s of movable experts, keeping %s free, "
+                         "watching DXGI and dedicated memory", humanb(ceil).c_str(),
+                         humanb(desktop_reserve_).c_str());
+            } else if (ceil > 0)
                 RAD_INFO("expert flex: the slab may grow by up to %s a card into memory no model of "
                          "the fleet holds, while the model is busy", humanb(ceil).c_str());
             else
                 for (auto& r : ranks_) r->xflex.release();
         }
         (void)rad_dev_set(ranks_[0]->device);
+    }
+
+    if (desktop && !xflex_cap_) {
+        RAD_ERR("--adaptive-vram-mib needs movable experts with host copies and a usable "
+                "virtual memory reservation. Disable the option for this placement.");
+        return RAD_E_UNSUPPORTED;
     }
 
     /* Immediate recall: when a request needs more cache than is in hand, rank 0's cache calls this
@@ -7076,6 +7258,26 @@ int Engine::start() {
                      r->device, humanb(got).c_str(), asked.c_str());
     }
     if (others_refused) return RAD_E_NOMEM;
+#if defined(_WIN32)
+    if (!device_is_host()) {
+        // The plan is an estimate. Check the actual Windows reading after
+        // all ranks have backed their buffers, before accepting a request.
+        int64_t available = meminfo_bytes("MemAvailable");
+        RAD_TRY(ppc_agree_min("host.settle.available", &available));
+        const int64_t margin = host_margin_bytes();
+        if (!hb::fits(hb::reading(available), margin, 0, 0)) {
+            const auto reason = available < 0 ? hb::Reason::UnknownRam : hb::Reason::HostFloor;
+            RAD_ERR("host settlement: %s", hb::refusal(reason, available < 0
+                ? "Windows Available RAM could not be read"
+                : fmt("%s available after loading, %s required. Lower --host-pool-mib, "
+                      "--prefix-cache-mib or --checkpoint-slots",
+                      humanb(available).c_str(), humanb(margin).c_str())).c_str());
+            return RAD_E_NOMEM;
+        }
+        RAD_INFO("host settled with %s of Windows Available RAM, %s required, %s pinned by this process",
+                 humanb(available).c_str(), humanb(margin).c_str(), humanb(process_host_pins()).c_str());
+    }
+#endif
     phase_done("settle", t_settle);
     seal_base_weights();
     /* BRT M2: the private last-copy protection opt-in (place/protect_gate.h), once, now that the

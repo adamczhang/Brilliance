@@ -611,7 +611,7 @@ int32_t host_sample_into(CandidateSet& s, const SamplingParams& sp, const HostRe
 
     /* Greedy skips the chain: penalties -> mask -> argmax. Temperature 0 collapses every other
      * logit to -inf, so a mask applied after it could leave nothing. */
-    if (sp.greedy()) {
+    if (sp.greedy_at(sp.temp)) {
         host_mask(s, in.bitmask, in.n_words);
         if (s.c.empty()) return -1;
         const size_t best = best_index(s);

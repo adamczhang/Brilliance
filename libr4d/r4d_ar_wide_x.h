@@ -777,6 +777,10 @@ __device__ __forceinline__ void r4d_arw_exchange(const R4DArWidePeers<int4, NP>&
             fast = true;
             t_arr[p] = now;
           } else if (now - t_re[p] > R4D_ARX_T_RE0) {
+#if defined(_WIN32)
+            r4d_diag::record(my_flags, R4D_ARW_CTL_OFF(WS, nbw), R4D_ARW_FLAG_WORDS(WS, nbw),
+                             WS, nbw, op, ub, 1, &peers.flags[p][(size_t)ub * WS + rank], nullptr, v);
+#endif
             r4d_ar_store_sys_rel(&peers.flags[p][(size_t)ub * WS + rank], v);
             ++c_re;
             t_re[p] = now;
@@ -801,6 +805,11 @@ __device__ __forceinline__ void r4d_arw_exchange(const R4DArWidePeers<int4, NP>&
             acked |= bit;
           } else if (now - t_re[p] > per[p]) {
             /* q may wait on this rank's flag (it never arrived there) or its ack. */
+#if defined(_WIN32)
+            r4d_diag::record(my_flags, R4D_ARW_CTL_OFF(WS, nbw), R4D_ARW_FLAG_WORDS(WS, nbw),
+                             WS, nbw, op, ub, 1, &peers.flags[p][(size_t)ub * WS + rank],
+                             r4d_arw_ack(peers.flags[p], WS, nbw, phase, ub, (unsigned)rank), v);
+#endif
             r4d_ar_store_sys_rel(&peers.flags[p][(size_t)ub * WS + rank], v);
             r4d_ar_st(r4d_arw_ack(peers.flags[p], WS, nbw, phase, ub, (unsigned)rank), v);
             ++c_re;
@@ -925,6 +934,12 @@ __device__ __forceinline__ void r4d_arw_exchange(const R4DArWidePeers<int4, NP>&
     if (!(cmd & (full | (full << 8)))) __builtin_amdgcn_s_sleep(1);
   }
   if (tid == 0) {
+#if defined(_WIN32)
+    // Each hop exchanges one block with each peer, including on graph replay.
+    if (!ub)
+      r4d_diag::record(my_flags, R4D_ARW_CTL_OFF(WS, nbw), R4D_ARW_FLAG_WORDS(WS, nbw),
+                       WS, nbw, op, ub, NP * gridDim.x);
+#endif
     if (c_rq | c_rs | c_re | c_ack) {
       unsigned int* const k = my_flags + R4D_ARW_CNT_OFF(WS, nbw) + (r4d_arw_op_index(op) * nbw + ub) * 8u;
       if (c_rq) r4d_ar_st(k + R4D_ARW_CNT_RQ, r4d_ar_ld(k + R4D_ARW_CNT_RQ) + c_rq);

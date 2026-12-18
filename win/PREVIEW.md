@@ -1,8 +1,18 @@
-# Brilliance 2026.12.18 for Windows
+# Brilliance 2026.12.18-r2 for Windows
+
+Install [r2](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.18-r2) manually in a fresh folder. Existing hotfix installations stay on the stable channel.
 
 Brilliance is a Windows build of [Radiance](https://codeberg.org/StillDeadcode/radiance), an LLM
-server for **AMD Radeon AI PRO R9700** cards. Brilliance 2026.12.18 uses Radiance 2.10.1
-and AMD's ROCm 10.2.0. The support guide includes updated measurements for all 31 recommended profiles.
+server for **AMD Radeon AI PRO R9700** cards. Brilliance 2026.12.18-r2 uses Radiance 2.10.1
+and AMD's ROCm 10.2.0. See the [recommended models](SUPPORT.md#recommended-quant-one-per-model-family)
+for measured speeds and test conditions.
+
+**New in this build** — Try NemoChonk Nano IQ8R on two 32 GB cards or
+Relic-Y2K-20B-Chat on one. Both previews support text. The ZIP includes
+RX 9060 preview support. RX 7900 changes require an experimental source build.
+
+**RX 9070 XT** — Avoid loading Qwen4 with `qwen4-35b-1card-16g` while the
+[Windows startup crash](https://github.com/adamczhang/Brilliance/issues/39) remains unresolved.
 
 **Desktop and server**
 
@@ -11,9 +21,8 @@ and AMD's ROCm 10.2.0. The support guide includes updated measurements for all 3
   supported process-per-card profiles. It verifies the launch files and GPU assignments
   before the ranks start. A failed verification stops the launch.
 
-- **Two ways in.** Desktop App Preview 3 lets you choose where to discover local models, estimate
-  planned GPU memory for a detected local model on one selected discrete GPU, switch the running
-  model, and open its live monitor or Sandbox chat. `Brilliance Server.cmd` starts the API server
+- **Two ways in.** Desktop lets you select a local model file, review its memory estimate,
+  apply changes to a running model and start a Sandbox chat. Update alerts are opt-in. `Brilliance Server.cmd` starts the API server
   for your clients.
   [Desktop guide](DASHBOARD.md) · [Server command sheet](SERVER.md)
 - **Profiles.** Inkling 2 Mini and Qwen4-35B-A3B IQ4R-V4 with DFlash2 are one-card recommendations.
@@ -25,7 +34,7 @@ and AMD's ROCm 10.2.0. The support guide includes updated measurements for all 3
   alongside the current one, with rollback.
 - **Plugins.** Use the bundled DLLs together. Rebuild older plugins with the matching Windows SDK
   (Brilliance SDK ABI 2, Radiance ABI 51). RadianceQwen4 is optional.
-  Looper, HC-Cascade and OpenCast are disabled. [Plugins](SUPPORT.md#plugins)
+  Looper and HC-Cascade have separate RDNA4 presets. OpenCast remains disabled. [Plugins](SUPPORT.md#plugins)
 - **Support reports.** Prepare a local bundle for review with `tools\support-report.ps1 -Prepare`.
   [Support report guide](SUPPORT-UPLOADS.md)
 

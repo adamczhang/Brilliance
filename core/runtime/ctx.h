@@ -38,7 +38,7 @@
 struct RadCtx { };
 
 #if defined(_WIN32)
-namespace brl::brt { class CardTables; }
+namespace brl::brt { class CardTables; struct RankTiming; }
 #endif
 
 namespace rad {
@@ -915,6 +915,9 @@ private:
     int       rank_       = 0;
     int       slot_       = 0;
     int       world_size_ = 1;
+#if defined(_WIN32)
+    std::unique_ptr<brl::brt::RankTiming> rank_timing_;
+#endif
     int       device_     = 0;
     RadStream stream_     = nullptr;
     bool      own_stream_ = false;

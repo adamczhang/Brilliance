@@ -25,7 +25,7 @@ include_directories(${CMAKE_SOURCE_DIR}/plugin/ktq/common/ktqimport/include ${CM
 # depending on core/build/'s builder. With the archive linked, a new ABI call missing from the fake
 # would pull in rad_builder.cpp.o and collide on every rad_decl_* symbol; without it the error is a
 # single undefined reference.
-set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test laguna_arch_test nemotronh_test qwen25_vit_test zimage_arch_test seedvr2_test flashvsr_arch_test hyv4flash_arch_test hyv4flash_calib_test)
+set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test laguna_arch_test nemotronh_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test nemochonk_ktq_test relicy2k_test qwen25_vit_test zimage_arch_test seedvr2_test flashvsr_arch_test hyv4flash_arch_test hyv4flash_calib_test)
 
 # Pure header-only / standalone host tests grouped into rad_suite_standalone (zero rad_core link).
 set(RAD_SUITE_STANDALONE_TESTS
@@ -51,6 +51,7 @@ set(RAD_SUITE_CORE_TESTS
     yarn_test)
 set(RAD_SUITE_TEXT_TESTS
     adversarial_input_test chat_test chatparse_harmony_test ernie55_chat_test json_test
+    mistrallarge5_chat_test
     precompiled_test readout_test spark25_chat_test text_split_test text_test tokenizer_regex_test
     trigger_test wire_test)
 set(RAD_SUITE_FORMAT_TESTS
@@ -124,6 +125,22 @@ if(TARGET libr3d)
   set_tests_properties(r3d_moe_iqr_catalogue PROPERTIES LABELS unit)
   add_test(NAME r3d_moe_iqr_gpu COMMAND r3d_moe_iqr_gpu $<TARGET_FILE:libr3d>)
   set_tests_properties(r3d_moe_iqr_gpu PROPERTIES LABELS gpu RESOURCE_LOCK card SKIP_RETURN_CODE 77)
+
+  # R3D-owned gfx11 WMMA adapters and QSA union prefill, compared on the card
+  # against libref (sink/VSA) or the same selections at the per-row pitch (union).
+  foreach(_t r3d_attn_kv_sink_device_test r3d_vsa_device_test r3d_qsa_union_device_test)
+    add_executable(${_t} ${_t}.cpp)
+    target_link_libraries(${_t} PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+    target_include_directories(${_t} PRIVATE ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/abi)
+    target_compile_options(${_t} PRIVATE -ffp-contract=off)
+    add_dependencies(${_t} libr3d libref)
+    add_test(NAME ${_t}_card COMMAND ${_t} $<TARGET_FILE:libr3d> $<TARGET_FILE:libref>)
+    set_tests_properties(${_t}_card PROPERTIES LABELS gpu RESOURCE_LOCK card
+      SKIP_RETURN_CODE 77 TIMEOUT 0)
+  endforeach()
+  add_test(NAME r3d_attention_catalogue COMMAND r3d_qsa_union_device_test
+           $<TARGET_FILE:libr3d> --catalogue-only)
+  set_tests_properties(r3d_attention_catalogue PROPERTIES LABELS unit ENVIRONMENT "HIP_VISIBLE_DEVICES=-1")
   # sample_topk's radix select against the pool pass it replaces: the decode shapes the engine
   # sends (M 1-2, 157184 logits, a 1024-wide candidate buffer) at the whole width and the narrow
   # top_k values, over random rows, exact ties across the k boundary, a NaN first element and
@@ -409,12 +426,19 @@ if(TARGET libquant)
 endif()
 
 file(GLOB RAD_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*_test.cpp)
+# Manual comparison of two explicit plugin paths, including an optional out-of-tree build.
+list(REMOVE_ITEM RAD_TESTS "${CMAKE_CURRENT_SOURCE_DIR}/pearce_device_test.cpp")
+if(RAD_HIP_FOUND)
+  add_executable(pearce_device_test EXCLUDE_FROM_ALL pearce_device_test.cpp)
+  set_target_properties(pearce_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_link_libraries(pearce_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+endif()
 if(NOT RAD_HIP_FOUND)
-  list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel|vsa)_device_test\\.cpp$")
+  list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel|vsa|gdp|sdsa)_device_test\\.cpp$")
   list(FILTER RAD_TESTS EXCLUDE REGEX "/deepseek41_hip_test\\.cpp$")
 endif()
 # A card test takes a plugin's path and is registered below, on the card only.
-list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|l2clip|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4)_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|l2clip|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4|r3d_attn_kv_sink|r3d_vsa|r3d_qsa_union)_device_test\\.cpp$")
 # CMake initializes HIP_ARCHITECTURES from CMAKE_HIP_ARCHITECTURES even on host-only targets when
 # HIP is enabled; query spechub's own compile definition so non-gfx11/gfx12 builds stay host-only.
 set(_spechub_with_device OFF)
@@ -472,6 +496,9 @@ foreach(t ${RAD_TESTS})
         target_compile_definitions(${n} PRIVATE RAD_NEMOTRON_TEST_AVX=1)
       endif()
     endif()
+  elseif(n STREQUAL "r3d_vsa_e4m3_test")
+    add_executable(${n} ${t})
+    target_link_libraries(${n} PRIVATE radiance::abi)
   elseif(n STREQUAL "r3d_iqr_test")
     add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr3d/r3d_iqr_layout.cpp
                              ${CMAKE_SOURCE_DIR}/libr3d/r3dh_iqr_layout.cpp)
@@ -614,6 +641,12 @@ foreach(t ${RAD_TESTS})
         SKIP_RETURN_CODE 77
         TIMEOUT ${RAD_TEST_TIMEOUT}
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+    endif()
+  elseif(n MATCHES "^(gdp|sdsa)_device_test$")
+    if(TARGET nano_r4d AND TARGET libr4d AND TARGET libref AND TARGET libgeneric)
+      add_dependencies(${n} nano_r4d libr4d libref libgeneric)
+      add_test(NAME ${n} COMMAND ${n} $<TARGET_FILE:libr4d> $<TARGET_FILE:libref> $<TARGET_FILE:nano_r4d>)
+      set_tests_properties(${n} PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 ENVIRONMENT "${RAD_TEST_CARD_ENV}")
     endif()
   elseif(n STREQUAL "attn_rel_device_test")
     # attn_paged_rel's libr4d rows against libref on the card (tests/attn_rel_device_test.cpp).
@@ -875,6 +908,9 @@ if(TARGET libr4d)
   target_compile_definitions(rad_suite_core PRIVATE RAD_TEST_HAS_LIBR4D=1)
   target_compile_definitions(shipped_plugins_test PRIVATE RAD_TEST_HAS_LIBR4D=1)
   add_dependencies(rad_suite_core libr4d)
+  if(TARGET pearce_r4d)
+    add_dependencies(rad_suite_core pearce_r4d libgeneric)
+  endif()
 endif()
 
 if(WIN32)
@@ -922,7 +958,8 @@ if(TARGET spechub)
 endif()
 
 # ================================================================== whole models on the CPU
-set(RAD_E2E_DEPS radiance rad-convert rad-sidecar libref libquant nemotron35_embed qwen35_bf16 lfm2_bf16 lfm3_bf16 gemma4 gemma4_bf16
+# The coupling and adaptive draft tests explicitly request the spechub host rows.
+set(RAD_E2E_DEPS mistrallarge5 spechub radiance rad-convert rad-sidecar libref libquant nemotron35_embed qwen35_bf16 lfm2_bf16 lfm3_bf16 gemma4 gemma4_bf16
                  llama_fp8 qwenimage21 qwen3_embed qwen3asr_bf16 spark25_bf16 clef laya readout_bf16 modernbert inkling2)
 if(TARGET libavx)
   list(APPEND RAD_E2E_DEPS libavx)
@@ -980,7 +1017,7 @@ if(TARGET deepseek41_hip_test)
   endforeach()
   set_tests_properties(deepseek41_hip_test PROPERTIES LABELS gpu)
 endif()
-foreach(t arch_test breeze_arch_test flashvsr_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test)
+foreach(t arch_test breeze_arch_test flashvsr_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test nemochonk_ktq_test relicy2k_test)
   if(TARGET libref AND TARGET ${t})
     add_dependencies(${t} libref)
   endif()
@@ -1581,6 +1618,8 @@ add_test(NAME vendor_sums
          COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/vendor_sums.sh ${CMAKE_SOURCE_DIR})
 set_tests_properties(vendor_sums PROPERTIES LABELS "unit" TIMEOUT ${RAD_TEST_TIMEOUT})
 endif()
+
+include(${CMAKE_SOURCE_DIR}/plugin/looper/arch/qwen4exp_fp8/loop/tests/loop_tests.cmake)
 
 # Every binary the build wrote carries its GPU code as an uncompressed offload bundle: the engine
 # refuses a compressed one at the kernel's first launch (core/device/aql_code.cpp), and some ROCm

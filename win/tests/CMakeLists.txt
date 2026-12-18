@@ -332,6 +332,10 @@ if(RAD_PYTHON3)
   add_test(NAME pipe_proxy_test
            COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/pipe_proxy_test.py)
   set_tests_properties(pipe_proxy_test PROPERTIES LABELS unit TIMEOUT 60)
+  # Mock ACP sessions and a single-use Windows launch grant, without DSH.
+  add_test(NAME goose_computer_use_test COMMAND ${RAD_PYTHON3} -B ${CMAKE_CURRENT_SOURCE_DIR}/goose_computer_use_test.py)
+  set_tests_properties(goose_computer_use_test PROPERTIES LABELS unit TIMEOUT 120)
+
   # The Desktop Dashboard, host only (no radiance, no network): package.ps1's Dashboard file list covers
   # every module it imports and every asset its page loads; Discover's Hub filter, caps, cache and fit
   # hints against recorded Hub answers (its browser arm runs only with BRILLIANCE_COMPOSER_TEST_CHROME);
@@ -340,7 +344,7 @@ if(RAD_PYTHON3)
   # Profile and settings selection: fit hints for capped and unsized profiles, one profile per shared
   # file, pipeline profiles, the GPU count, remembered load settings, Goose's default model.
   # BetterBench: held scheduler admission, the direct path, results, and benchmark_cli's summary.json
-  # (the host hardware line from BetterBench 26.12, none from older ones) against a fake package.
+  # (stream updates and optional legacy client hardware) against a fake package.
   foreach(test dashboard_package_files_test dashboard_discover_test dashboard_qol_test
                dashboard_profile_settings_test dashboard_benchmarks_test dashboard_model_plugins_test)
     add_test(NAME ${test} COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/${test}.py)
@@ -781,6 +785,32 @@ target_compile_features(encoder_drain_test PRIVATE cxx_std_20)
 set_target_properties(encoder_drain_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 add_test(NAME encoder_drain_test COMMAND encoder_drain_test)
 set_tests_properties(encoder_drain_test PROPERTIES LABELS unit TIMEOUT 30)
+
+# Checked mailbox diagnostic layout and rate arithmetic, without a device.
+add_executable(ar_diagnostics_test ar_diagnostics_test.cpp)
+target_compile_features(ar_diagnostics_test PRIVATE cxx_std_20)
+set_target_properties(ar_diagnostics_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME ar_diagnostics_test COMMAND ar_diagnostics_test)
+set_tests_properties(ar_diagnostics_test PROPERTIES LABELS unit TIMEOUT 30)
+
+# Host pass arrival windows and cross-rank log matching.
+add_executable(rank_timing_test rank_timing_test.cpp)
+target_compile_features(rank_timing_test PRIVATE cxx_std_20)
+set_target_properties(rank_timing_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME rank_timing_test COMMAND rank_timing_test)
+set_tests_properties(rank_timing_test PROPERTIES LABELS unit TIMEOUT 30)
+if(BRL_TEST_PYTHON)
+  add_test(NAME rank_timing_log_test COMMAND "${BRL_TEST_PYTHON}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/rank_timing_test.py")
+  set_tests_properties(rank_timing_log_test PROPERTIES LABELS unit TIMEOUT 30)
+endif()
+
+# Cross-process Windows admission. Self-spawned helpers use a private test name.
+add_executable(load_reservation_test load_reservation_test.cpp)
+target_compile_features(load_reservation_test PRIVATE cxx_std_20)
+set_target_properties(load_reservation_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME load_reservation_test COMMAND load_reservation_test)
+set_tests_properties(load_reservation_test PROPERTIES LABELS unit TIMEOUT 30)
 
 # The native HIP backend's stall watch (win/device/stall_watch.h): a long step whose progress
 # beacons move is never a stall, a real one is still reported once, 5 s after they stop. Driven with

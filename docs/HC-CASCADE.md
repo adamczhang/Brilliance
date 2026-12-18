@@ -44,8 +44,8 @@ uses the phase of each proposed token's own path. While the phase can still chan
 commits the preceding step before issuing the next target forward pass. Raw completions without a
 recognized reasoning span follow the base graph.
 
-The engine passes the reasoning-row mask to the plugin through `abi/rad_reasoning_rows.h`, an
-addition to ABI 50 ([LOOP.md](LOOP.md), "How the port fits the engine"). If you list kernel
+The engine passes the reasoning-row mask to the plugin through `abi/rad_reasoning_rows.h`, a
+Brilliance extension to Radiance ABI 51 ([LOOP.md](LOOP.md), "How the port fits the engine"). If you list kernel
 libraries yourself (`kernels:`), include `loopk`.
 
 HC-Cascade uses a fixed execution schedule; `looper-passes` applies to Flash-Next only.

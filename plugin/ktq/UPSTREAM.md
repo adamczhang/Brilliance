@@ -1,6 +1,20 @@
 # radiance-ktq
 
-## Current Windows intake, 2026-12-16
+## NemoChonk KTQ text intake, 2026-12-18
+
+[keptn42/radiance-ktq PR 365](https://codeberg.org/keptn42/radiance-ktq/pulls/365),
+merged at `5e9f3430a0cb431c32b8646b47e8867f69622645`, Apache-2.0.
+`61a83bb3` provides the ungated expert clamp in the common bank, ABI,
+host and GPU implementations and tests. The local SDK supplies the BF16
+rounding field directly. `171ad958` supplies `plugins/nemochonk_ktq/`.
+The Windows adaptation omits the vision tower and image injection and
+leaves chaining at the runtime default. Its two claims are restricted to
+`mistrallarge5` with `ktq` or `exl3`. Its kernels include the native
+[GDP and sparse attention plugin](../nemochonk/UPSTREAM.md).
+`tests/nemochonk_ktq_test.cpp` checks the mixed graph on both TP2 ranks.
+The H385 presets use BF16 KV with optional two-token MTP.
+
+## Earlier Windows intake, 2026-12-16
 
 Base revision `4d799bfd664137472dbf1f9fe6a98b84ebe12369` updates the mapped common headers, host codec, KTQI, Bailing and Qwen4 KTQ. The host embedding gather uses the packed-table codec.
 

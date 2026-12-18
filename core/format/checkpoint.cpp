@@ -305,6 +305,12 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
     if (const char* mt = gs("model_type")) {
         out->arch.clear();
         for (const char* p = mt; *p; ++p) if (*p != '_') out->arch += *p;
+        /* Relic uses Qwen3's config class, but has its own causal attention schedule.
+         * Select it before the Qwen3 retrieval metadata pass. */
+        if (std::strcmp(mt, "qwen3") == 0) {
+            const char* ar = gs("architectures");
+            if (ar && std::strcmp(ar, "Y2kSwaForCausalLM") == 0) out->arch = "relicy2k";
+        }
         /* LFM2-VL names the wrapper, not the text model; one plugin serves LFM2 with or without
          * its tower. `model_type` stays in the free-form keys. */
         if (out->arch == "lfm2vl") out->arch = "lfm2";
@@ -316,6 +322,12 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
         /* Inkling 2's loop checkpoint (`inkling2_loop`) is the one plugin's model: its loop is
          * read from loop_config, the schedule the rest of the family runs. */
         if (out->arch == "inkling2loop") out->arch = "inkling2";
+        /* Mistral Large 5 (NemoChonk Nano and Flash, `MistralLarge5ForCausalLM`) is one plugin, so
+         * a config whose model_type is only `mistral` still names it by its architecture. */
+        if (out->arch == "mistral") {
+            const char* ar = gs("architectures");
+            if (ar && std::strcmp(ar, "MistralLarge5ForCausalLM") == 0) out->arch = "mistrallarge5";
+        }
         /* ERNIE-5.5 MoE (`ernie5_5_moe`) strips underscores to `ernie55moe`, served by `ernie55`. */
         if (out->arch == "ernie55moe") out->arch = "ernie55";
         /* DeepSeek-V4.1 (`deepseek_v41`) strips underscores to `deepseekv41`, served by
@@ -380,6 +392,104 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
     /* Rotary scaling stays in the free-form keys with its type (arch/common/rad_arch.h,
      * yarn_from); a bare factor here would wrongly mean linear scaling. */
     m.rope_scale  = 1.0f;
+
+    out->quant = quant_descriptor(*out);
+    out->finish();
+    return RAD_OK;
+}
+
+/* ---------------------------------------------------------------- params.json
+ *
+ * Mistral's native release (`consolidated*.safetensors` + `params.json` + `tekken.json`) states
+ * its geometry in Mistral's own spelling, with no config.json: `dim`, `n_layers`, `n_heads`,
+ * `n_kv_heads`, `head_dim`, `hidden_dim`, `vocab_size`, `norm_eps`, `rope_theta`, and a `moe`
+ * block. Every key is flattened by dotted path as config.json's are (`moe.num_experts`,
+ * `gdp.num_householder`, `hybrid_layer_pattern`, `vision_encoder.*`, `quantization.*`), and the
+ * typed fields are read from the Mistral names (vLLM's own mapping:
+ * vllm/transformers_utils/configs/mistral.py, adapt_config_dict). The arch id is not stated; it is
+ * recognised from the blocks a family alone carries, and `--arch` overrides it. `quantization` is
+ * deliberately not `quantization_config`: the release's MXFP8 block describes the trainer's
+ * numerics, while the stored trunk is BF16 (nemochonk-ref spec moe.md §6.2), so the descriptor stays
+ * "" and each weight states its own encoding (detect_import, Import::MistralMx). */
+int meta_from_params_json(const std::string& dir, MetaOwn* out) {
+    const std::string path = dir + "/params.json";
+    Json j;
+    std::string why;
+    const int rc = read_checkpoint_json(path, &j, &why);
+    if (rc == RAD_E_NOTFOUND) return RAD_E_NOTFOUND;
+    if (rc != RAD_OK) {
+        RAD_ERR("%s: %s", path.c_str(), why.c_str());
+        return rc;
+    }
+    if (!j.is_object()) {
+        RAD_ERR("%s: not a JSON object", path.c_str());
+        return RAD_E_FORMAT;
+    }
+    /* Read geometry before flattening. A boolean, an array and a number can have the same
+     * flattened spelling. In particular, do not let malformed dimensions reach division. */
+    auto gi = [](const Json& obj, const char* key, int64_t fallback) -> int64_t {
+        const auto v = obj.find(key);
+        if (v == obj.end() || v->is_null()) return fallback;
+        return v->is_number_integer() ? v->get<int64_t>() : -1;
+    };
+    auto gf = [&](const char* key, float fallback) {
+        const auto v = j.find(key);
+        if (v == j.end() || v->is_null()) return fallback;
+        return v->is_number() ? v->get<float>() : -1.0f;
+    };
+    RadModelMeta& m = out->m;
+    m.n_layers  = gi(j, "n_layers", 0);
+    m.n_embd    = gi(j, "dim", 0);
+    m.n_head    = gi(j, "n_heads", 0);
+    m.n_head_kv = gi(j, "n_kv_heads", m.n_head);
+    m.head_dim  = gi(j, "head_dim", m.n_head > 0 ? m.n_embd / m.n_head : 0);
+    /* The dense FFN uses hidden_dim. moe.expert_hidden_dim remains a separate plugin key. */
+    m.n_ff        = gi(j, "hidden_dim", 0);
+    m.n_vocab     = gi(j, "vocab_size", 0);
+    m.n_ctx_train = gi(j, "max_position_embeddings", 0);
+    m.rms_eps     = gf("norm_eps", 1e-5f);
+    m.rope_theta  = gf("rope_theta", 10000.0f);
+    m.rope_scale  = 1.0f;
+    if (j.contains("moe") && !j["moe"].is_null()) {
+        const Json& moe = j["moe"];
+        if (!moe.is_object()) {
+            RAD_ERR("%s: expected an object for moe", path.c_str());
+            return RAD_E_FORMAT;
+        }
+        m.n_expert        = gi(moe, "num_experts", 0);
+        m.n_expert_used   = gi(moe, "num_experts_per_tok", 0);
+        m.n_expert_shared = gi(moe, "num_shared_experts", 0);
+    }
+    if (m.n_layers <= 0 || m.n_embd <= 0 || m.n_head <= 0 || m.n_head_kv <= 0 ||
+        m.head_dim <= 0 || m.n_ff < 0 || m.n_vocab < 0 || m.n_ctx_train < 0 ||
+        m.n_expert < 0 || m.n_expert_used < 0 || m.n_expert_used > m.n_expert ||
+        m.n_expert_shared < 0 || !std::isfinite(m.rms_eps) || m.rms_eps <= 0 ||
+        !std::isfinite(m.rope_theta) || m.rope_theta <= 0) {
+        RAD_ERR("%s: invalid Mistral model dimensions or numerical parameters", path.c_str());
+        return RAD_E_FORMAT;
+    }
+    const Json::json_pointer pack("/converted/PackMxfp4RoutedExperts");
+    if (j.contains(pack)) {
+        const Json& flag = j.at(pack);
+        if (!flag.is_boolean() &&
+            !(flag.is_number_integer() && flag.get<uint64_t>() <= 1)) {
+            RAD_ERR("%s: invalid PackMxfp4RoutedExperts flag", path.c_str());
+            return RAD_E_FORMAT;
+        }
+    }
+    flatten_json(j, "", out);
+    out->set("mistral.params_json", "1");
+
+    /* NemoChonk (Mistral's hybrid: gated delta product `M`, sparse attention `*`, latent MoE `E`,
+     * dense `-`, over a 3-stream wide residual). Its params.json is the only place the family is
+     * named, by these blocks together (nemochonk-ref spec skeleton.md §1-2). */
+    const bool mistrallarge5 = out->has("hybrid_layer_pattern") && out->has("gdp.num_householder") &&
+                               out->has("residual.wide_residual.num_residuals");
+    out->arch = mistrallarge5 ? "mistrallarge5" : "mistral";
+    out->set("model_type", out->arch);
+    if (!mistrallarge5)
+        RAD_INFO("%s: a Mistral params.json of no family recognised here; arch 'mistral' "
+                 "(pass --arch to name the plugin)", path.c_str());
 
     out->quant = quant_descriptor(*out);
     out->finish();
@@ -891,10 +1001,17 @@ namespace {
  * operator points the engine at: a Hugging Face cache snapshot is a directory of links into its
  * blob store. */
 bool shard_name_ok(const std::string& f) {
-    if (f.empty() || f.front() == '/') return false;
+    if (f.empty() || f.find('\0') != std::string::npos) return false;
+#if defined(_WIN32)
+    /* Win32 accepts either separator. Reject drive-qualified names and alternate streams. */
+    if (f.find(':') != std::string::npos) return false;
+    constexpr const char* separators = "/\\";
+#else
+    constexpr const char* separators = "/";
+#endif
     size_t i = 0;
     while (i < f.size()) {
-        size_t j = f.find('/', i);
+        size_t j = f.find_first_of(separators, i);
         if (j == std::string::npos) j = f.size();
         if (j == i) return false;                                  /* empty component, "//" */
         if (j - i == 2 && f.compare(i, 2, "..") == 0) return false;
@@ -2870,14 +2987,35 @@ int Checkpoint::open_safetensors(const std::string& path) {
             if (esrgan_names(names)) return open_esrgan(false);
             if (realplksr_names(names)) return open_realplksr(false);
         }
+    } else if (!is_index && !path_exists(dir_ + "/model.safetensors.index.json") &&
+               !path_exists(dir_ + "/model.safetensors") &&
+               (path_exists(dir_ + "/consolidated.safetensors.index.json") ||
+                path_exists(dir_ + "/consolidated.safetensors"))) {
+        /* Mistral's native release names its shards `consolidated-0000N-of-0000M.safetensors`
+         * under `consolidated.safetensors.index.json` (or one `consolidated.safetensors`). The
+         * HF names win where a repo ships both. */
+        if (path_exists(dir_ + "/consolidated.safetensors.index.json"))
+            RAD_TRY(shard_list(dir_, dir_ + "/consolidated.safetensors.index.json", true, &shards,
+                               &owner));
+        else
+            shards.push_back(dir_ + "/consolidated.safetensors");
     } else {
         RAD_TRY(shard_list(dir_, is_index ? path : dir_ + "/model.safetensors.index.json",
                            is_index, &shards, &owner));
     }
+    if (shards.empty()) {
+        RAD_ERR("%s: empty safetensors index", path.c_str());
+        return RAD_E_FORMAT;
+    }
     for (const auto& sh : shards) RAD_TRY(add_shard(sh, "", owner.empty() ? nullptr : &owner));
 
     const std::string& md = meta_dir_.empty() ? dir_ : meta_dir_;
-    RAD_TRY(meta_from_config_json(md, &meta_));
+    /* A Mistral-native release states its geometry in params.json and ships no config.json; a
+     * config.json, where both exist (an HF conversion beside the native files), wins. */
+    if (!path_exists(md + "/config.json") && path_exists(md + "/params.json"))
+        RAD_TRY(meta_from_params_json(md, &meta_));
+    else
+        RAD_TRY(meta_from_config_json(md, &meta_));
     RAD_TRY(meta_merge_generation_config(md, &meta_));
     RAD_TRY(meta_merge_preprocessor_configs(md, &meta_));
     /* Both Qwen3 retrieval releases advertise Qwen3ForCausalLM. Their sentence-transformers
@@ -3227,6 +3365,20 @@ void Checkpoint::detect_import() {
         return false;
     };
     const std::string qm = qc("quant_method");
+    /* Mistral's native release marks its packed experts in params.json's `converted` block, not in
+     * a quantization_config (its `quantization` block names the trainer's MXFP8 trunk numerics,
+     * while the trunk is stored BF16: nemochonk-ref spec moe.md §6.2, radiance_map.md §3.3). */
+    if (qm.empty() && (meta_.arch == "mistrallarge5" || meta_.has("mistral.params_json"))) {
+        const char* packed = meta_.get("converted.PackMxfp4RoutedExperts");
+        if (packed && std::strcmp(packed, "1") == 0) {
+            const char* fq = meta_.get("moe.experts_fake_quant");
+            if (!fq || std::strcmp(fq, "mxfp4") == 0) import_ = Import::MistralMx;
+            else
+                import_why_ = std::string("params.json packs the routed experts, but as '") + fq +
+                              "', not mxfp4, which is the one this reads";
+            return;
+        }
+    }
     if (qm == "fp8" && qc("expert_dtype") == "mxfp4") {
         /* ERNIE-5.5 mixed-precision checkpoint: MoE routed experts packed as I8 MXFP4 with
          * F8_E8M0 `_scale_inv` (group 32), trunk/MTP weights as 128x128 block F8_E4M3 with
@@ -3613,6 +3765,15 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         return RAD_OK;
     };
     const Import im = imports_at(name);   /* a drafter's own form under its prefix */
+    /* rad-convert logs import_refusal() and can still try to resolve weights. Never pass an
+     * unrecognised packed expert through as an ordinary U8 matrix. */
+    if (im == Import::None && meta_.arch == "mistrallarge5" &&
+        name.ends_with(".weight") && name.find(".experts.") != std::string::npos) {
+        const SrcTensor* w = find(name);
+        if (w && w->rad_dtype == RAD_U8)
+            return refuse(RAD_E_UNSUPPORTED, import_why_.empty()
+                ? "'" + name + "' has no declared MXFP4 packing" : import_why_);
+    }
     /* CtFp8 has no imported form: its FP8 weights read stock (ckpt_resolve). */
     if (im == Import::None || im == Import::CtFp8) return RAD_E_NOTFOUND;
     if (auto hit = imported_.find(name); hit != imported_.end()) {
@@ -3751,6 +3912,33 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
                                         "_meta' beside its exponent plane, which the checkpoint's "
                                         "m2xfp4 grid stores the subgroup multipliers in");
         return register_mxfp4(w, e, mt);
+    }
+
+    if (im == Import::MistralMx) {
+        /* Mistral's packed MXFP4 routed experts (nemochonk-ref spec moe.md §6.1): `X.weight` U8
+         * [N, K/2], codes along K, and `X.weight_scale` U8 [N, K/32], one e8m0 exponent per 32
+         * consecutive K of a row. Every other tensor -- the BF16 trunk, its F32 `qscale_weight`
+         * MX scales, the F32 router biases -- reads stock. */
+        const SrcTensor* w = find(name);
+        if (!w) return RAD_E_NOTFOUND;
+        if (w->rad_dtype == RAD_F8E4M3 && name.ends_with(".weight") &&
+            find(name.substr(0, name.size() - 6) + "qscale_weight"))
+            return refuse(RAD_E_UNSUPPORTED, "'" + name + "' is e4m3 beside an MX qscale_weight "
+                                             "(an MXFP8 trunk), which no kernel serves; this "
+                                             "release form stores the trunk in BF16");
+        if (!name.ends_with(".weight") || name.find(".experts.") == std::string::npos)
+            return RAD_E_NOTFOUND;
+        if (w->rad_dtype != RAD_U8)
+            return refuse(RAD_E_DTYPE, "'" + name + "' must hold packed U8 MXFP4 codes");
+        const SrcTensor* e = find(name + "_scale");
+        if (!e)
+            return refuse(RAD_E_FORMAT, "'" + name + "' is packed U8 with no '" + name +
+                                        "_scale' e8m0 plane beside it");
+        RAD_TRY(check_mxfp4_2d(w, e, RAD_U8, "e8m0 exponent plane"));
+        if (std::memchr(e->data, 0xff, (size_t)e->bytes))
+            return refuse(RAD_E_FORMAT, "'" + e->name + "' contains an e8m0 NaN");
+        /* As in RAD, the low nibble holds element 2j. Both planes can use the mapped bytes. */
+        return register_mxfp4(w, e, nullptr);
     }
 
     if (im == Import::ErnieMx) {

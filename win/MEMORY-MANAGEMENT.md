@@ -33,6 +33,13 @@ or a setting here goes there too.
   use snapshots, the policy in `core/device/host_policy.h` and the cap in `core/device/pin_cap.h`.
   `Known(0)` means no room. `Unknown` means the reading failed, not `Unbounded` (no such limit).
   The C pin-limit query still returns -1 when it has no numeric limit. Never try to raise a cap.
+- **Independent GPU starts share one Windows startup reservation.** The first process creates
+  `Global\Brilliance.HostLoad.v1` before planning and holds it through allocation. Another
+  process gets a retry message instead of planning against the same Available RAM. Fleet loads
+  in one process share the handle and use Fleet's own accounting. PPC ranks agree on the
+  leader's claim and each holds a reference until its own load ends. Windows closes references
+  on process exit. Host runs, graph inspection and plan-only estimates make no claim. This
+  protects startup only. Allow for later growth and programs that do not use this reservation.
 - **The floor is Windows' Available RAM** after Windows, apps and the server. Pins are not available.
   Engine admission, automatic n-gram placement and warming keep at least 6 GiB free;
   `--host-headroom-mib` can only raise the floor.
@@ -63,6 +70,12 @@ sit in tiers 1-2. Two levers matter most:
   bit-identical output, at the same memory.
 
 ## 3. Pinned memory on Windows
+
+On one Windows GPU, Qwen4 can use `vision-tower-placement: disk` to pin its tower only
+during image encoding. Keep enough room for that temporary pin if you use images.
+`adaptive-vram-mib` separately makes part of a tiered expert slab reclaimable when
+other desktop applications need VRAM. Neither option raises a memory limit. See
+[Sharing a Windows desktop with Qwen4](../docs/GUIDE-BRILLIANCE.md#sharing-a-windows-desktop-with-qwen4).
 
 ### 3.1 The budget
 
@@ -309,6 +322,25 @@ greedy prompts with a prefix reset each, raw prefill at 2K and 8K; one boot, eac
   plan needs more pinned memory than one process may hold) is not done: PPC is on named profiles.
 
 ## 5. The host-RAM floor
+
+For a Windows GPU load, compare the startup log's **Windows Available RAM** with the
+required reserve. The log also reports this process's pinned memory. Windows Available
+includes reclaimable standby pages, so a monitor showing only unused pages can read lower.
+The startup reading cannot tell you the minimum during a later prompt.
+
+Brilliance checks the host pools and outstanding allocations before pinning the pools.
+After loading the weights it checks again, counting the prefix tier, batch staging,
+each rank's page-aligned host arena and any handoff and KL buffers still to come.
+The pools already appear in the live memory readings. A RAM checkpoint store needs
+one full snapshot per slot. A disk store needs only its pinned staging ring in RAM.
+In process-per-card mode the ranks share one physical RAM budget.
+
+Automatic checkpoint sizing can reduce the slot count to zero to preserve the reserve.
+An explicit count that cannot fit stops the load. Try `--checkpoint-slots auto` or reduce
+`--host-pool-mib` or `--prefix-cache-mib`. The host pool is the total across ranks.
+For example, 14,336 MiB on two equal ranks gives each rank 7,168 MiB. Before serving,
+the engine checks the actual Windows Available reading again. An unreadable reading or
+one below the required reserve stops startup.
 
 - **Meaning:** Windows' Available RAM (`\Memory\Available Bytes`, unused plus instantly droppable
   cache) that must remain after everything is loaded. The RAM guards in tests stop a server with

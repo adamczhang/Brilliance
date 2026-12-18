@@ -49,15 +49,15 @@ Goose ACP 1.62.0 for Windows x64 is covered by Apache-2.0 in `tools/goose/LICENS
 The bundled WebView2 loader uses the installed Evergreen runtime or a private
 Fixed Version runtime supplied by the user.
 
-BetterBench 26.12.1.1 is bundled in private Python from commit
-`2e6e42a0d8257c3777d11a6e98a6697edad3d822` under Apache-2.0. Its notice is
+BetterBench 26.12.2.2 is bundled in private Python from commit
+`a8269df081461ad1eb520660bbeaf259850614ca` under Apache-2.0. Its notice is
 `betterbench.LICENSE`. NumPy 2.5.5 is the Windows x64 CPython 3.13 build.
 Its BSD-3-Clause license and bundled notices are in `numpy.LICENSE.txt` and
 the NumPy distribution metadata. The Windows NumPy binary includes BSD-licensed
 OpenBLAS and LAPACK, GCC libgfortran under GPL-3.0-or-later with the GCC Runtime
 Library Exception 3.1, and Microsoft Visual C++ Distributable Code.
 The package manifest records the local wheel installation's RECORD hash.
-[BetterBench source](https://github.com/GGZ14/BetterBench/tree/2e6e42a0d8257c3777d11a6e98a6697edad3d822) · [NumPy 2.5.5](https://pypi.org/project/numpy/2.5.5/) · [OpenBLAS](https://github.com/OpenMathLib/OpenBLAS/) · [GCC libgfortran](https://gcc.gnu.org/git/?p=gcc.git;a=tree;f=libgfortran)
+[BetterBench source](https://github.com/GGZ14/BetterBench/tree/a8269df081461ad1eb520660bbeaf259850614ca) · [NumPy 2.5.5](https://pypi.org/project/numpy/2.5.5/) · [OpenBLAS](https://github.com/OpenMathLib/OpenBLAS/) · [GCC libgfortran](https://gcc.gnu.org/git/?p=gcc.git;a=tree;f=libgfortran)
 
 ## H.264
 

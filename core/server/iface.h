@@ -478,6 +478,7 @@ class IReplyParser {
 public:
     virtual ~IReplyParser() = default;
     virtual std::unique_ptr<IReplyReader> open() const = 0;
+    virtual std::vector<std::string> reasoning_breaks() const { return {}; }
 };
 
 /* Compiled-grammar program cache telemetry. */

@@ -1,6 +1,6 @@
-# What Brilliance 2026.12.18 does on Windows
+# What Brilliance 2026.12.18-r2 does on Windows
 
-The support record for Brilliance 2026.12.18, the Windows build of Radiance 2.10.1. This guide records
+The support record for Brilliance 2026.12.18-r2, the Windows build of Radiance 2.10.1. This guide records
 which models run on how many cards, the recommended profiles, Windows feature coverage, known
 issues and changes for Brilliance 0.2.2 users. `PREVIEW.md` is the quick start.
 
@@ -35,7 +35,11 @@ Brilliance Runtime is the only runtime for Desktop, the API server, command-line
 
 ## Plugins
 
-Looper, HC-Cascade and OpenCast are disabled on Windows. Use the standard Flash-Next and Qwen4 profiles.
+**Radiance Looper (Preview, RDNA4)** uses its own plugin folder. Select a preset in **Models → All**.
+The Flash-Next presets `flashnext-2card-looper` and `flashnext-4card-looper` use two passes.
+For Qwen4 with DFlash2, `qwen4-35b-1card-df2-hc-cascade` adds an expert hop during reasoning.
+Review the adapter and matching JSON file in the download list. Switch to a standard preset to
+disable Looper. OpenCast remains disabled.
 
 ### Load a local container with or without a preset
 
@@ -72,6 +76,8 @@ The plugins a profile needs ship in the package and load with no extra steps: un
 
 | Plugin | Profiles | Where it is |
 |---|---|---|
+| Relic-Y2K-20B-Chat (`relicy2k`) | `relic-y2k-20b-iq8r-v4-1card`, IQ8R-V4 | `share\radiance`, RDNA4 |
+| NemoChonk Nano (`mistrallarge5`, `nano_r4d`) | `nemochonk-nano-2card`, IQ8R trunk and MXFP4 experts with MTP | `share\radiance`, RDNA4 |
 | radiance-ktq: `ktqi` kernels, `qwen4_ktq` and `bailing_ktq` | Hy4-flash EXL3 (`hy4-2card-m300`, `hy4-2card-m300-batch2048`, `hy4-4card-m410`), Ling 3.0 Flash Sante EXL3, Qwen4-35B KTQ (experimental) | `share\radiance`, the package's own plugin home |
 | `libr4d_ernie55` (RadianceErnie55) | every `ernie55-*` profile | `share\radiance-ernie55`, first when selected for ERNIE-5.5 |
 | `libr4d_qwen4` (RadianceQwen4) | `qwen4-35b-2card-df2-fixed-q4p` selects it for comparison with `qwen4-35b-2card-df2-fixed-ctl`. Its greedy output can differ from the standard kernels. | `share\radiance-qwen4`, first when selected for a compatible Qwen4 model |
@@ -140,26 +146,30 @@ concurrency levels. The first number is one request. Totals in this table use th
 | Model (container size) | Status | Profiles (cards) | Host memory | Main limits | Speed, tok/s |
 |---|---|---|---|---|---|
 | MiniCPM5-2B IQ8R (3.04 GiB) | **Qualified** on 1 card; **Preview** on the CPU | `minicpm5-2b-1card` (1) | 510 MiB pinned | Cancelling an active decode is unverified. CPU: drafting off (issue 10) | - |
-| Qwen3.8-27B IQ4R-L-V4 (17.42 GiB) | **Qualified** | `qwen27-preview` (1) **R** | None beyond the card | 2 and 4 cards not run | 66.7 · 4 streams: 214.4 total. About 30 with DFlash2 off (A/B benchmark, not on the speed card) |
-| Qwen3.8-27B IQ8R-V4 (27.58 GiB) | **Soak-clean** | `qwen27-iq8r-1card` (1), `qwen27-iq8r-2card` (2) **R** | None beyond the cards | On 1 card about 3 GiB is left for the KV cache | - |
-| Qwen3.8-Flash-Next IQR-V4 (113.32 GiB) | **Supported** on 2 and 4 cards; **Runs** at 512K; **Preview** on 1 card | `flashnext-4card` (4) **R**, `flashnext-2card` (2) **R**, `flashnext-2card-512k` (2) **R**, `flashnext-1card` (1) | 4 cards: none. 2 cards: 16 GiB pinned. 1 card: 43,000 MiB pinned, about 80 GiB free needed | 2 cards: a lost write is re-sent (issue 1). Output can vary when requests share a step (issue 8). Long-run stability unproven. 1 card: no faster with more requests | `flashnext-4card` 220.5 · 8 streams: 659.8 total / `flashnext-2card` 164.1 · 8 streams: 644.2 total / `flashnext-2card-512k` 182.7 · 2 streams: 286.6 total. Prefill about 6,050 at 32K on 4 cards (separate benchmark). 1 card: about 63 (A/B benchmark, not on the speed card) |
-| Inkling 2 Mini IQ4R-V4 + DFlash2 (14.43 GiB) | **Preview** | `inkling2-mini-iqr-v4-1card` (1) **R**, `inkling2-mini-iqr-v4-1card-16g` (1, 16 GB cards) | None beyond the card | Not soaked; 2 cards not run | 137.5 · 4 streams: 348.9 total |
+| Qwen3.8-27B IQ4R-L-V4 (17.42 GiB) | **Qualified** | `qwen27-preview` (1) **R** | None beyond the card | 2 and 4 cards not run | 66.8 · 4 streams: 223.2 total. About 30 with DFlash2 off (A/B benchmark, not on the speed card) |
+| Qwen3.8-27B IQ8R-V4 (27.58 GiB) | **Soak-clean** | `qwen27-iq8r-1card` (1), `qwen27-iq8r-2card` (2) **R** | None beyond the cards | On 1 card about 3 GiB is left for the KV cache | `qwen27-iq8r-2card` 87.3 · 4 streams: 272.1 total |
+| Flash-Next IQR-V4 with Looper | **Preview** | `flashnext-2card-looper` (2), `flashnext-4card-looper` (4) | 16 GiB host pool on 2 cards. All experts on GPU on 4 cards | Two passes, 32K context, 4 slots | Unmeasured |
+| Qwen4 IQ4R-V4 with DFlash2 and HC-Cascade | **Preview** | `qwen4-35b-1card-df2-hc-cascade` (1) | Same base model as `qwen4-35b-1card-df2` | Reasoning only, 200K context, 4 slots | Unmeasured |
+| Qwen3.8-Flash-Next IQR-V4 (113.32 GiB) | **Supported** on 2 and 4 cards; **Runs** at 512K; **Preview** on 1 card | `flashnext-4card` (4) **R**, `flashnext-2card` (2) **R**, `flashnext-2card-512k` (2) **R**, `flashnext-1card` (1) | 4 cards: none. 2 cards: 16 GiB pinned. 1 card: 43,000 MiB pinned, about 80 GiB free needed | 2 cards: a lost write is re-sent (issue 1). Output can vary when requests share a step (issue 8). Long-run stability unproven. 1 card: no faster with more requests | `flashnext-4card` 220.1 · 8 streams: 639.0 total / `flashnext-2card` 169.3 · 8 streams: 616.0 total / `flashnext-2card-512k` 178.0 · 2 streams: 280.4 total. Prefill about 6,050 at 32K on 4 cards (separate benchmark). 1 card: about 63 (A/B benchmark, not on the speed card) |
+| Inkling 2 Mini IQ4R-V4 + DFlash2 (14.43 GiB) | **Preview** | `inkling2-mini-iqr-v4-1card` (1) **R**, `inkling2-mini-iqr-v4-1card-16g` (1, 16 GB cards) | None beyond the card | Not soaked; 2 cards not run | 137.9 · 4 streams: 332.4 total |
 | Gemma 4 31B a4 (19.95 GiB) | **Qualified** | `gemma4-31b-1card` (1) | None beyond the card | Audio is refused (501) | - |
 | Gemma 4 12B i8g (13.79 GiB) | **Qualified** | `gemma4-12b-1card` (1) | None beyond the card | - | - |
-| Qwen3.6-35B-A3B IQ8R (35.04 GiB) | **Qualified** | `qwen36-35b-2card` (2) **R** | None beyond the cards | Audio is refused (501). Thinks first by default. A required tool call can repeat | - |
-| Nemotron 3.5 Bolt E4B I8G (12.85 GiB) | **Preview** | `nemotron-bolt-e4b-i8g-1card` (1) **R**, `nemotron-bolt-e4b-i8g-1card-16g` (1, 16 GB cards) | 8.74 GiB pinned | Text, tools, pictures, video and audio. Eight 65,536-token sessions | 151.4 · 8 streams: 941.2 total |
+| Qwen3.6-35B-A3B IQ8R (35.04 GiB) | **Qualified** | `qwen36-35b-2card` (2) **R** | None beyond the cards | Audio is refused (501). Thinks first by default. A required tool call can repeat | 213.0 · 4 streams: 571.1 total |
+| Nemotron 3.5 Bolt E4B I8G (12.85 GiB) | **Preview** | `nemotron-bolt-e4b-i8g-1card` (1) **R**, `nemotron-bolt-e4b-i8g-1card-16g` (1, 16 GB cards) | 8.74 GiB pinned | Text, tools, pictures, video and audio. Eight 65,536-token sessions | 150.8 · 8 streams: 940.0 total |
 | Nemotron 3.5 Bolt E4B A4 (11.52 GiB) | **Preview** | `nemotron-bolt-e4b-a4-1card` (1) | 8.07 GiB pinned | Text, tools, pictures, video and audio. Four 65,536-token sessions | Screen: 183.0 for one request, 476.1 total at four |
-| Nemotron 3.5 Bolt 74B-A9B W4A8 (43.10 GiB) | **Preview** | `nemotron-bolt-74b-2card` (2) **R** | 6.41 GiB pinned | Text, tools, pictures and video. Four 40,960-token sessions. Peak 30.88 GiB per R9700 | 135.8 · 4 streams: 311.7 total |
-| Ornith 1.5 9B IQ8R (10.71 GiB) | **Preview** | `ornith-1.5-9b-1card` (1) **R**, `ornith-1.5-9b-1card-16g` (1, 16 GB cards) | 5.56 GiB pinned | Text, tools and pictures. Eight 128K sessions | 98.3 · 8 streams: 628.1 total |
-| Ornith 1.5 35B-A3B W4A8 (19.75 GiB) | **Preview** | `ornith-1.5-35b-1card` (1) **R**, `ornith-1.5-35b-1card-16g` (1, 16 GB cards) | 5.47 GiB pinned | Text, tools and pictures. Eight 96K sessions | 163.5 · 8 streams: 605.9 total |
-| Ornith 1.5 122B W4A8 + DFlash2 (64.02 GiB) | **Preview** | `ornith-1.5-122b-4card` (4) **R** | 13.52 GiB pinned | Text, tools and pictures. Eight 224K sessions. The fourth card peaked at 28.93 GiB with extra VRAM reserved | 119.3 · 8 streams: 442.7 total |
-| Ling 3.0 Flash Sante W4A8 (64.10 GiB) | **Preview** | `ling-sante-w4a8-2card` (2) **R** | Available RAM fell by 20.05 GiB | Text and tools. 1 full 65,536-token session | 120.0 |
-| Ling 3.0 Flash Sante W4A8 (64.10 GiB) | **Preview** | `ling-sante-w4a8-4card` (4) **R** | Available RAM fell by 8.73 GiB | Text measured. 8 full 65,536-token sessions | 197.6 · 8 streams: 722.4 total |
-| Ling 3.0 Flash Sante EXL3-V3 m300 (47.70 GiB) | **Preview** | `ling-sante-exl3-m300-2card` (2) **R** | Available RAM fell by 5.29 GiB | Text and tools. 4 full 98,304-token sessions | 184.5 · 4 streams: 399.7 total |
+| Nemotron 3.5 Bolt 74B-A9B W4A8 (43.10 GiB) | **Preview** | `nemotron-bolt-74b-2card` (2) **R** | 6.41 GiB pinned | Text, tools, pictures and video. Four 40,960-token sessions. Peak 30.88 GiB per R9700 | 132.3 · 4 streams: 302.8 total |
+| Ornith 1.5 9B IQ8R (10.71 GiB) | **Preview** | `ornith-1.5-9b-1card` (1) **R**, `ornith-1.5-9b-1card-16g` (1, 16 GB cards) | 5.56 GiB pinned | Text, tools and pictures. Eight 128K sessions | 99.1 · 8 streams: 628.8 total |
+| Ornith 1.5 35B-A3B W4A8 (19.75 GiB) | **Preview** | `ornith-1.5-35b-1card` (1) **R**, `ornith-1.5-35b-1card-16g` (1, 16 GB cards) | 5.47 GiB pinned | Text, tools and pictures. Eight 96K sessions | 169.7 · 8 streams: 625.3 total |
+| Ornith 1.5 122B W4A8 + DFlash2 (64.02 GiB) | **Preview** | `ornith-1.5-122b-4card` (4) **R** | 13.52 GiB pinned | Text, tools and pictures. Eight 224K sessions. The fourth card peaked at 28.93 GiB with extra VRAM reserved | 119.7 · 8 streams: 430.9 total |
+| Relic-Y2K-20B-Chat IQ8R-V4 (19.80 GiB) | **Preview** | `relic-y2k-20b-iq8r-v4-1card` (1) **R** | 2.21 GiB pinned | Text, one 32,768-token session | 30.0 |
+| NemoChonk Nano 95B-A7B Preview (56.11 GiB) | **Preview** | `nemochonk-nano-2card` (2) **R** | 8 GiB host pool plus runtime memory | Text, MTP depth 2, one 32,768-token session | 101.7 |
+| Ling 3.0 Flash Sante W4A8 (64.10 GiB) | **Preview** | `ling-sante-w4a8-2card` (2) **R** | Available RAM fell by 20.05 GiB | Text and tools. 1 full 65,536-token session | 119.2 |
+| Ling 3.0 Flash Sante W4A8 (64.10 GiB) | **Preview** | `ling-sante-w4a8-4card` (4) **R** | Available RAM fell by 8.73 GiB | Text measured. 8 full 65,536-token sessions | 199.7 · 8 streams: 705.2 total |
+| Ling 3.0 Flash Sante EXL3-V3 m300 (47.70 GiB) | **Preview** | `ling-sante-exl3-m300-2card` (2) **R** | Available RAM fell by 5.29 GiB | Text and tools. 4 full 98,304-token sessions | 182.8 · 4 streams: 418.4 total |
 | Ling 3.0 Flash Sante EXL3-V3 m300 (47.70 GiB) | **Preview** | `ling-sante-exl3-m300-4card` (4) | Available RAM fell by 7.68 GiB | Text measured. 8 full 65,536-token sessions | 125.8 · 8 streams: 543.4 total |
-| Qwen4-35B-A3B IQ4R-V4, with DFlash2 (39.85 GiB) or MTP (39.80 GiB) | **Preview** | `qwen4-35b-1card-df2` (1) **R**, `qwen4-35b-2card-df2` (2) **R**, `qwen4-35b-1card-df2-fixed` (1), `qwen4-35b-1card-mtp` (1) **R**, `qwen4-35b-1card-16g` (1, 16 GB cards) | About 7 GiB, plus up to 19 GiB in Windows' file cache. 26.1 GiB with the n-gram table pinned (`ngram-placement: ram`) | Text and tools. Not soaked. The adaptive draft window can change greedy text between runs; `qwen4-35b-1card-df2-fixed` repeats exactly, including JSON-schema and tool replies | `qwen4-35b-1card-df2` 194.1 · 4 streams: 520.2 total / `qwen4-35b-2card-df2` 270.4 · 8 streams: 1,007.8 total / `qwen4-35b-1card-mtp` 195.4 · 4 streams: 508.1 total / `qwen4-35b-1card-16g` 175.1 · 2 streams: 279.8 total |
-| Qwen4-35B-A3B IQ8R (54.52 GiB), IQ8R + DFlash2 (54.20 GiB), rkcth's IQ4R-v4 (40.50 GiB) | **Preview** | `qwen4-35b-iq8r-2card`, `qwen4-35b-iq8r-df2-2card` (2) **R**, `qwen4-35b-iq4r-2card` (2) | Available falls 3.6-5.4 GiB at start. Windows' commit charge reads both cards' VRAM plus about 5 GiB | Text and tools. Not soaked | - |
-| Muse Glimmer 30B IQ8R + DFlash (35.66 GiB) | **Preview** | `muse-glimmer-30b-2card` (2) **R** | Available falls about 5-11 GiB at start | Thinks first. Not soaked; tools and video not checked | - |
+| Qwen4-35B-A3B IQ4R-V4, with DFlash2 (39.85 GiB) or MTP (39.80 GiB) | **Preview** | `qwen4-35b-1card-df2` (1) **R**, `qwen4-35b-2card-df2` (2) **R**, `qwen4-35b-1card-df2-fixed` (1), `qwen4-35b-1card-mtp` (1) **R**, `qwen4-35b-1card-16g` (1, 16 GB cards) | About 7 GiB, plus up to 19 GiB in Windows' file cache. 26.1 GiB with the n-gram table pinned (`ngram-placement: ram`) | Text and tools. Not soaked. The adaptive draft window can change greedy text between runs; `qwen4-35b-1card-df2-fixed` repeats exactly, including JSON-schema and tool replies | `qwen4-35b-1card-df2` 198.2 · 4 streams: 493.2 total / `qwen4-35b-2card-df2` 260.1 · 8 streams: 977.3 total / `qwen4-35b-1card-mtp` 195.7 · 4 streams: 507.5 total / `qwen4-35b-1card-16g` 178.5 · 2 streams: 283.0 total |
+| Qwen4-35B-A3B IQ8R (54.52 GiB), IQ8R + DFlash2 (54.20 GiB), rkcth's IQ4R-v4 (40.50 GiB) | **Preview** | `qwen4-35b-iq8r-2card`, `qwen4-35b-iq8r-df2-2card` (2) **R**, `qwen4-35b-iq4r-2card` (2) | Available falls 3.6-5.4 GiB at start. Windows' commit charge reads both cards' VRAM plus about 5 GiB | Text and tools. Not soaked | `qwen4-35b-iq8r-df2-2card` 226.5 · 8 streams: 834.4 total |
+| Muse Glimmer 30B IQ8R + DFlash (35.66 GiB) | **Preview** | `muse-glimmer-30b-2card` (2) **R** | Available falls about 5-11 GiB at start | Thinks first. Not soaked; tools and video not checked | 97.8 · 4 streams: 234.9 total |
 | FLUX.3 [klein] IQ8R (9.35 GiB) | **Preview** | `flux3-klein-1card` (1) | None beyond the card | Non-commercial licence; gated | - |
 | Krea 2 Turbo IQ8R (16.37 GiB) | **Preview** | `krea2-turbo-1card` (1) | None beyond the card | Generation only (edits answer 501). With `n` above 1, pictures differ from the same seeds made one at a time: use `n: 1` to reproduce. Gated | - |
 | EmbeddingGemma 2 bf16 (1.40 GiB) | **Qualified** on 1 card and the CPU | `embeddinggemma2-1card` (1) | 286 MiB pinned | Inputs over 8,192 tokens are refused | - |
@@ -169,19 +179,19 @@ concurrency levels. The first number is one request. Totals in this table use th
 | Ideogram 4.6 Dev IQ8R-V4 (23.61 GiB) | **Qualified** for generation and one-reference editing | `ideogram-46-dev-iq8r-v4-1card` (1) | 26.46 GiB peak VRAM in the Windows check | One image per request and up to 1,048,576 output pixels. [Setup and licence](#ideogram-46-dev-iq8r-v4) | - |
 | Qwen-Image 2.1 IQ8R (16.13 GiB) | **Qualified** for generation | `qwen-image-1card` (1) | None beyond the card | Some edits come out with colour noise (issue 13). Non-commercial licence | - |
 | LTX-2.5 distilled IQ8R (36.86 GiB) | **Qualified** for standalone jobs with `h264_mf` | `ltx-2.5-1card` (1) | About 15.9 GiB pinned | AMD AMF encoding unverified. At most 161 frames (6.7 s) | - |
-| DeepSeek-V4.1-Flash-1214, IQR-V4 u2fast (251.94 GiB) | **Runs** with one process per card | `deepseek41-4card-wave4` (4) **R**, `deepseek41-4card-heat36` (4), `deepseek41-2card` (2) **R**, `deepseek41-2card-oneproc` (2) | TP4 DSpark 44 GiB pool + 8 GiB expert RAM, TP4 BF16 36 + 24 GiB, TP2 40 + 24 GiB, plus startup overhead | Requires `deepseek41-1214-minja.jinja`. One 32K session | TP2 5.4 · TP4 18.3 |
-| Hy4-flash EXL3-V3 m410 (139.88 GiB), new in 0.4.1 | **Preview** | `hy4-4card-m410` (4) **R** | None beyond the cards; Available falls about 15 GiB | Text and tools. Not soaked. Drafting changes greedy text; `BRILLIANCE_EXACT_VERIFY=1` makes it match drafting off (issue 5). Mean KL 0.0073 against bf16 | 76.0 · 8 streams: 312.5 total. Prefill 3,344 at 8K (separate benchmark) |
-| Hy4-flash EXL3-V3 m300 (120.89 GiB), new in 0.4.1 | **Preview** | `hy4-2card-m300` (2) **R**, `hy4-2card-m300-batch2048` (2) **R** | 17,408 MiB pinned; Available falls about 25 GiB | Text and tools. Not soaked. Drafting changes greedy text, also with `BRILLIANCE_EXACT_VERIFY=1`; `-Draft off` for plain decoding's text (issue 5). Mean KL 0.0239 against bf16 (u3: 0.0178) | `hy4-2card-m300` 59.5 · 2 streams: 112.5 total / `hy4-2card-m300-batch2048` 76.4 · 2 streams: 128.7 total. Prefill 2,817 at 8K (separate benchmark) |
+| DeepSeek-V4.1-Flash-1214, IQR-V4 u2fast (251.94 GiB) | **Runs** with one process per card | `deepseek41-4card-wave4` (4) **R**, `deepseek41-4card-heat36` (4), `deepseek41-2card` (2) **R**, `deepseek41-2card-oneproc` (2) | TP4 DSpark 44 GiB pool + 8 GiB expert RAM, TP4 BF16 36 + 24 GiB, TP2 40 + 24 GiB, plus startup overhead | Requires `deepseek41-1214-minja.jinja`. One 32K session | TP2 5.3 · TP4 18.3 |
+| Hy4-flash EXL3-V3 m410 (139.88 GiB), new in 0.4.1 | **Preview** | `hy4-4card-m410` (4) **R** | None beyond the cards; Available falls about 15 GiB | Text and tools. Not soaked. Drafting changes greedy text; `BRILLIANCE_EXACT_VERIFY=1` makes it match drafting off (issue 5). Mean KL 0.0073 against bf16 | 75.2 · 8 streams: 307.3 total. Prefill 3,344 at 8K (separate benchmark) |
+| Hy4-flash EXL3-V3 m300 (120.89 GiB), new in 0.4.1 | **Preview** | `hy4-2card-m300` (2) **R**, `hy4-2card-m300-batch2048` (2) **R** | 17,408 MiB pinned; Available falls about 25 GiB | Text and tools. Not soaked. Drafting changes greedy text, also with `BRILLIANCE_EXACT_VERIFY=1`; `-Draft off` for plain decoding's text (issue 5). Mean KL 0.0239 against bf16 (u3: 0.0178) | `hy4-2card-m300` 59.0 · 2 streams: 97.2 total / `hy4-2card-m300-batch2048` 75.9 · 2 streams: 114.5 total. Prefill 2,817 at 8K (separate benchmark) |
 | Hy4-flash IQR-V4 u3 (128.61 GiB) | **Preview** | `hy4-2card` (2) | 17,408 MiB pinned | Text and tools. Not soaked. No drafting | Decode about 57 |
 | Hy4-flash IQR-V4 u4 (140.11 GiB) | **Preview** | `hy4-4card-dfly-u4` (4) | None beyond the cards | As u3. Slower than in 0.3.3 (known issues). Drafting changes greedy text; `BRILLIANCE_EXACT_VERIFY=1` makes it match drafting off (issue 5) | Decode about 139; 8 requests about 396 in all (0.4.0) |
-| ERNIE-5.5-Flash-Preview IQ3R-S + DSpark (120.12 GiB, experimental) | **Preview** on 4 cards | `ernie55-4card-iq3rs-ppc-dspark` (4, one process a card) **R**, `ernie55-4card-iq3rs-dspark` (4) | Nearly every expert on the cards; Available falls about 26 GiB | Text and tools. One request at a time. Not soaked. Lossier than the MXFP4 container, but every checkable answer was correct on both. Runs as its own server; not in the Sandbox. One process a card starts in about 80 s: since 0.4.6 the experts are split by width, so each rank reads about half the container. `expert-split: 128,128,128,128` starts in about 26 s but decodes about 9% slower (2026-12-13). | 78.1. Prefill about 1,280 at 2K (separate benchmark). One process: about 76.6 (A/B benchmark, not on the speed card) |
-| ERNIE-5.5-Flash-Preview, eniga's IQR-V4 (127.0 GiB) | **Preview** on 2 cards | `ernie55-2card-iqr` (2) **R** | 40 GiB pinned plus 36 GiB of RAM; start with about 95 GiB available | Text and tools. About 1.45 GiB a card is read from the drive. Lossier than MXFP4. Not soaked. Runs as its own server; not in the Sandbox. | 14.2 · 2 streams: 18.7 total |
+| ERNIE-5.5-Flash-Preview IQ3R-S + DSpark (120.12 GiB, experimental) | **Preview** on 4 cards | `ernie55-4card-iq3rs-ppc-dspark` (4, one process a card) **R**, `ernie55-4card-iq3rs-dspark` (4) | Nearly every expert on the cards; Available falls about 26 GiB | Text and tools. One request at a time. Not soaked. Lossier than the MXFP4 container, but every checkable answer was correct on both. Runs as its own server; not in the Sandbox. One process a card starts in about 80 s: since 0.4.6 the experts are split by width, so each rank reads about half the container. `expert-split: 128,128,128,128` starts in about 26 s but decodes about 9% slower (2026-12-13). | 80.2. Prefill about 1,280 at 2K (separate benchmark). One process: about 76.6 (A/B benchmark, not on the speed card) |
+| ERNIE-5.5-Flash-Preview, eniga's IQR-V4 (127.0 GiB) | **Preview** on 2 cards | `ernie55-2card-iqr` (2) **R** | 40 GiB pinned plus 36 GiB of RAM; start with about 95 GiB available | Text and tools. About 1.45 GiB a card is read from the drive. Lossier than MXFP4. Not soaked. Runs as its own server; not in the Sandbox. | 14.2 · 2 streams: 17.4 total |
 | ERNIE-5.5-Flash-Preview, Changlang1's u21 (121.44 GiB) | **Preview** on 2 cards | `ernie55-u21-2card` (2) **R** | 40 GiB pinned plus 36 GiB of RAM, the memory shape of `ernie55-2card-iqr` | Text and tools; 199,936-token context. Mixed u3/u4 experts. Not soaked. Runs as its own server; not in the Sandbox. | 7.3 |
 | ERNIE-5.5-Flash-Preview IQ8R trunk, MXFP4 experts (154.62 GiB) | **Preview** on 4 cards | `ernie55-4card-ppc` (4, one process a card), `ernie55-4card` (4) | One process a card: pins about 65.5 GiB, Available falls to about 29 GiB. One process: 18 GiB pinned plus 45 GiB of RAM, needs about 80 GiB available | Text and tools. DSpark drafting in the one-process-a-card profiles (since 0.4.2), none in one process. One request at a time. No profile for 1-3 cards ([Not supported](#not-supported-and-refused)). Runs as its own server; not in the Sandbox. | Decode about 48.9 with DSpark (one process a card; 41.4 without), 28.9 (one process), measured 2026-12-06 |
-| GLM-5.3-Flash IQR-V4 + native MTP (162.60 GiB) | **Preview** on 4 cards | `glm53-flash-4card-ppc-decode-mtp` (4) **R** | 56 GiB pinned expert pool. Available fell to about 41 GiB on the test machine | Text, tools, thinking. Native MTP depth 2. Greedy output matched drafting off on 9/9 prompts | 45.2. 1,193 cold 2K prefill tok/s (separate benchmark) |
+| GLM-5.3-Flash IQR-V4 + native MTP (162.60 GiB) | **Preview** on 4 cards | `glm53-flash-4card-ppc-decode-mtp` (4) **R** | 56 GiB pinned expert pool. Available fell to about 41 GiB on the test machine | Text, tools, thinking. Native MTP depth 2. Greedy output matched drafting off on 9/9 prompts | 45.1. 1,193 cold 2K prefill tok/s (separate benchmark) |
 | GLM-5.3-Flash IQR-V4 (158.94 GiB) | **Preview** on 4 cards | `glm53-flash-4card-ppc-decode` (4), `glm53-flash-4card-ppc` (4), `glm53-flash-4card` (4, pictures) | One process a card: pins about 49 GiB, Available falls to about 48 GiB. One process: 18 GiB pinned plus 33 GiB of RAM | Thinking cannot be turned off. Pictures only on `glm53-flash-4card`. Drafting off. No profile for 1-2 cards | Earlier measurement (`-decode`): 37.9 for one request; 53 in all at 4. Prefill about 1,180 (`-decode`) and 1,470 (`-ppc`) at 2K (separate benchmark). `-ppc` about 38, one process about 10.5 (A/B benchmark, not on the speed card) |
 | GPT-OSS 120B IQ4R-V4 (64.31 GiB, Apache-2.0) | **Preview** on 4 cards | `gpt-oss-120b-iq4r-v4-4card` (4) | Routed experts in VRAM. Peak about 17.6 GiB per card on four R9700s | 32K context, BF16 KV, text, reasoning and Harmony tools. Four concurrent requests passed | — |
-| Mistral Medium 3.5 128B Q4_K_M (73.02 GiB) and Q4_K_S + EAGLE (71.05 GiB) | **Preview** on 4 cards | `mistral-medium-35-4card` (4) **R**, `mistral-medium-35-4card-eagle`, `mistral-medium-35-4card-q4ks-eagle` (4) | Available falls about 5 GiB | 32K, two requests at once. Not soaked. Licence: no rights above US$20 million monthly revenue | 27.6 · 2 streams: 37.4 total (local fused conversion with EAGLE). On the 0.4.2 test machine Q4_K_S gave 28.7 and 39.6 at two. Earlier A/B gave about 22 tok/s with EAGLE off |
+| Mistral Medium 3.5 128B Q4_K_M (73.02 GiB) and Q4_K_S + EAGLE (71.05 GiB) | **Preview** on 4 cards | `mistral-medium-35-4card` (4) **R**, `mistral-medium-35-4card-eagle`, `mistral-medium-35-4card-q4ks-eagle` (4) | Available falls about 5 GiB | 32K, two requests at once. Not soaked. Licence: no rights above US$20 million monthly revenue | 27.1 · 2 streams: 36.9 total (local fused conversion with EAGLE). On the 0.4.2 test machine Q4_K_S gave 28.7 and 39.6 at two. Earlier A/B gave about 22 tok/s with EAGLE off |
 | Mistral Medium 3.5 128B Q4_K_M with Pixtral and EAGLE | **Preview** on 4 cards | `mistral-medium-35-4card-vision` (4) | Available fell about 14–16 GiB on the test system | One 32K request at a time. EAGLE is on by default. `-Draft off` keeps pictures and disables drafting. Greedy text matched drafting off on 7 of 8 prompts, with one near-tie at token 50. All 6 picture answers matched | About 50–51% of picture-prompt draft tokens accepted. Bus 32 peaked at about 28.86 GiB |
 | Ministral 3 3B Instruct bf16 (7.9 GiB, converted yourself) | **Runs** | `ministral3-3b-1card` (1) | None beyond the card | Validation model for Mistral Medium 3.5; no published container | - |
 | Swift-1.5 Qwen3.8-Flash-Next (frank8465's `-tier-l` and `-tier-s`) | **Not run** | No profile | - | - | - |
@@ -212,31 +222,35 @@ measured at or below the shipped slot count.
 
 | Family | Profile (cards) | Container | Decode, tok/s | The others, and why not |
 |---|---|---|---|---|
-| Mistral Medium 3.5 128B | `mistral-medium-35-4card` (4) | Q4_K_M, [`dad-vibes/Mistral-Medium-3.5-128B-Q4_K_M-rad`](https://huggingface.co/dad-vibes/Mistral-Medium-3.5-128B-Q4_K_M-rad), EAGLE drafter on | 27.8 · 2 streams: 37.1 total | Q4_K_S with EAGLE (`mistral-medium-35-4card-q4ks-eagle`), one download and about the same speed in the earlier comparison (28.7 at one stream, 39.6 total at two) |
-| Qwen4-35B-A3B | `qwen4-35b-1card-df2` (1), `qwen4-35b-2card-df2` (2) | [davetha's IQ4R-V4 + DFlash2](https://huggingface.co/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2) | 1 card: 188.5 · 4 streams: 515.2 total. 2 cards: 281.8 · 8 streams: 1,051.8 total | `qwen4-35b-1card-df2-fixed` repeats greedy text exactly. See the [two-card IQ8R profile notes](#qwen4-35b-a3b-iq8r) for the scope of those previews |
-| Qwen4-35B-A3B, 16 GB cards | `qwen4-35b-1card-16g` (1) | The same container | 182.2 · 2 streams: 298.7 total | For the RX 9070 series and RX 9060 XT 16 GB: the card held to 14 GiB, routed experts that don't fit in a pinned host pool. It pins about 10.9 GiB of system RAM, so a PC with 32 GB or more (README, "16 GB cards") |
-| Qwen3.8-27B | `qwen27-preview` (1) | IQ4R-L-V4, DFlash2 on | 67.2 · 4 streams: 219.3 total | IQ8R-V4 (`qwen27-iq8r-1card`, `qwen27-iq8r-2card`): int8 for precision, not speed |
-| Inkling 2 Mini | `inkling2-mini-iqr-v4-1card` (1) | [StillDeadcode's IQ4R-V4 + DFlash2](https://huggingface.co/StillDeadcode/inkling-2-mini-iq4r-v4), 14.43 GiB | 139.1 · 4 streams: 343.0 total | Radiance 2.3 and later refuse the older IQ8R and DSpark files |
-| Nemotron 3.5 Bolt E4B | `nemotron-bolt-e4b-i8g-1card` (1) | [keptn's I8G + DFlash](https://huggingface.co/keptn/nemotron-3.5-bolt-e4b-i8g), 12.85 GiB | 151.1 · 8 streams: 924.7 total | A4 is 1.33 GiB smaller and faster at one stream in the screen. I8G is closer to BF16 and has higher total throughput at four streams |
-| Nemotron 3.5 Bolt 74B-A9B | `nemotron-bolt-74b-2card` (2) | [keptn's W4A8 + LiLiCorr](https://huggingface.co/keptn/nemotron-3.5-bolt-74b-a9b-w4a8), 43.10 GiB | 134.3 · 4 streams: 319.6 total | The 65,536-token layout backed three full sessions and reached 232.4 tok/s total in the screen |
-| Ornith 1.5 9B | `ornith-1.5-9b-1card` (1) | IQ8R, MTP depth 3 | 99.6 · 8 streams: 624.7 total | 256K context loaded with four slots |
-| Ornith 1.5 35B-A3B | `ornith-1.5-35b-1card` (1) | W4A8, MTP depth 2 | 167.9 · 8 streams: 627.4 total | 192K context loaded with four slots |
-| Ornith 1.5 122B | `ornith-1.5-122b-4card` (4) | W4A8, embedded DFlash2 depth 7 | 119.5 · 8 streams: 463.1 total | 256K context loaded with four slots |
-| Ling 3.0 Flash Sante | `ling-sante-exl3-m300-2card` (2), `ling-sante-w4a8-4card` (4) | 2 cards: [EXL3-V3 m300](https://huggingface.co/keptn/ling-3.0-flash-sante-exl3). 4 cards: [W4A8](https://huggingface.co/keptn/ling-3.0-flash-sante-w4a8), embedded MTP depth 3 | 2 cards: 184.7 · 4 streams: 422.1 total. 4 cards: 201.5 · 8 streams: 727.3 total | On two cards m300 is 16.40 GiB smaller, keeps all experts in VRAM and backs four 96K sessions. W4A8 backs one 64K session at 120.0 tok/s. On four cards, in the earlier screen, W4A8 reached 724.2 tok/s at eight streams and the smaller m300 file 543.4. |
-| Qwen3.8-Flash-Next | `flashnext-4card` (4), `flashnext-2card` (2) | IQR-V4, MTP on | 2 cards: 165.0 · 8 streams: 612.0 total. 4 cards: 222.8 · 8 streams: 642.2 total | Swift-1.5 `-tier-l` and `-tier-s`: not run, no profile |
-| Hy4-flash | `hy4-4card-m410` (4), `hy4-2card-m300` (2) | keptn's EXL3-V3 m410 and m300, [`keptn/hy4-flash-exl3`](https://huggingface.co/keptn/hy4-flash-exl3), DFly2 on | 2 cards: 59.3 · 2 streams: 108.4 total. 4 cards: 75.6 · 8 streams: 315.7 total | IQR-V4 u4 on 4 cards (`hy4-4card-dfly-u4`): about 6% faster decode but about 20% slower prefill at 8K, and further from bf16. IQR-V4 u3 on 2 cards (`hy4-2card`, no drafting): about 57, slightly closer to bf16 |
-| DeepSeek-V4.1-Flash-1214 | `deepseek41-4card-wave4` (4), `deepseek41-2card` (2) | IQR-V4 u2fast from `Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD` | 2 cards: 5.4. 4 cards: 18.3 | Requires `deepseek41-1214-minja.jinja`. The 1017 weights are incompatible. |
-| ERNIE-5.5-Flash-Preview | `ernie55-4card-iq3rs-ppc-dspark` (4, one process a card), `ernie55-2card-iqr` (2) | 4 cards: gostar77's IQ3R-S + DSpark (`ernie55-iq3rs-iq8r-h8-dspark-experimental.rad`, 120.12 GiB, experimental), DSpark on. 2 cards: eniga's IQR-V4 | 2 cards: 14.2 · 2 streams: 18.7 total. 4 cards: 78.1 | The MXFP4 container (`ernie55-4card-ppc`, `ernie55-4card`): higher fidelity, about 27-29. IQ3R-S's greedy text matched MXFP4 on 4 of 20 prompts; every checkable answer was correct on both |
-| GLM-5.3-Flash | `glm53-flash-4card-ppc-decode-mtp` (4, one process a card) | AustinM731's IQR-V4 with native MTP depth 2 | 45.3 | `glm53-flash-4card-ppc-decode`: faster prompts and a smaller download (158.9 vs 162.6 GiB). `glm53-flash-4card` also takes pictures |
+| Mistral Medium 3.5 128B | `mistral-medium-35-4card` (4) | Q4_K_M, [`dad-vibes/Mistral-Medium-3.5-128B-Q4_K_M-rad`](https://huggingface.co/dad-vibes/Mistral-Medium-3.5-128B-Q4_K_M-rad), EAGLE drafter on | 27.1 · 2 streams: 36.9 total | Q4_K_S with EAGLE (`mistral-medium-35-4card-q4ks-eagle`), one download and about the same speed in the earlier comparison (28.7 at one stream, 39.6 total at two) |
+| Qwen4-35B-A3B | `qwen4-35b-1card-df2` (1), `qwen4-35b-2card-df2` (2) | [davetha's IQ4R-V4 + DFlash2](https://huggingface.co/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2) | 1 card: 198.2 · 4 streams: 493.2 total. 2 cards: 260.1 · 8 streams: 977.3 total | `qwen4-35b-1card-df2-fixed` repeats greedy text exactly. See the [two-card IQ8R profile notes](#qwen4-35b-a3b-iq8r) for the scope of those previews |
+| Qwen4-35B-A3B, 16 GB cards | `qwen4-35b-1card-16g` (1) | The same container | 178.5 · 2 streams: 283.0 total | For the RX 9070 series and RX 9060 XT 16 GB: the card held to 14 GiB, routed experts that don't fit in a pinned host pool. It pins about 10.9 GiB of system RAM, so a PC with 32 GB or more (README, "16 GB cards") |
+| Qwen3.8-27B | `qwen27-preview` (1) | IQ4R-L-V4, DFlash2 on | 66.8 · 4 streams: 223.2 total | IQ8R-V4 (`qwen27-iq8r-1card`, `qwen27-iq8r-2card`): int8 for precision, not speed |
+| Inkling 2 Mini | `inkling2-mini-iqr-v4-1card` (1) | [StillDeadcode's IQ4R-V4 + DFlash2](https://huggingface.co/StillDeadcode/inkling-2-mini-iq4r-v4), 14.43 GiB | 137.9 · 4 streams: 332.4 total | Radiance 2.3 and later refuse the older IQ8R and DSpark files |
+| Nemotron 3.5 Bolt E4B | `nemotron-bolt-e4b-i8g-1card` (1) | [keptn's I8G + DFlash](https://huggingface.co/keptn/nemotron-3.5-bolt-e4b-i8g), 12.85 GiB | 150.8 · 8 streams: 940.0 total | A4 is 1.33 GiB smaller and faster at one stream in the screen. I8G is closer to BF16 and has higher total throughput at four streams |
+| Nemotron 3.5 Bolt 74B-A9B | `nemotron-bolt-74b-2card` (2) | [keptn's W4A8 + LiLiCorr](https://huggingface.co/keptn/nemotron-3.5-bolt-74b-a9b-w4a8), 43.10 GiB | 132.3 · 4 streams: 302.8 total | The 65,536-token layout backed three full sessions and reached 232.4 tok/s total in the screen |
+| Ornith 1.5 9B | `ornith-1.5-9b-1card` (1) | IQ8R, MTP depth 3 | 99.1 · 8 streams: 628.8 total | 256K context loaded with four slots |
+| Ornith 1.5 35B-A3B | `ornith-1.5-35b-1card` (1) | W4A8, MTP depth 2 | 169.7 · 8 streams: 625.3 total | 192K context loaded with four slots |
+| Ornith 1.5 122B | `ornith-1.5-122b-4card` (4) | W4A8, embedded DFlash2 depth 7 | 119.7 · 8 streams: 430.9 total | 256K context loaded with four slots |
+| Relic-Y2K-20B-Chat | `relic-y2k-20b-iq8r-v4-1card` (1) | [IQ8R-V4](https://huggingface.co/dad-vibes/Relic-Y2K-20B-Chat-IQ8R-V4-rad/tree/bfd2e2d36329f412dee3700325c81f053902ef8d) | 30.0 | The three 256-token speed prompts spent their full budget on reasoning. Allow more tokens for the answer. |
+| NemoChonk Nano 95B-A7B Preview | `nemochonk-nano-2card` (2) | [IQ8R trunk + MXFP4 experts](https://huggingface.co/1337Hero/nemochonk-nano-native-radiance), embedded MTP | 101.7 | In an earlier comparison the IQ8R trunk reached 98.6 tok/s and BF16 reached 85.8. Both used MTP depth two and low reasoning capped at 128 tokens. |
+| Ling 3.0 Flash Sante | `ling-sante-exl3-m300-2card` (2), `ling-sante-w4a8-4card` (4) | 2 cards: [EXL3-V3 m300](https://huggingface.co/keptn/ling-3.0-flash-sante-exl3). 4 cards: [W4A8](https://huggingface.co/keptn/ling-3.0-flash-sante-w4a8), embedded MTP depth 3 | 2 cards: 182.8 · 4 streams: 418.4 total. 4 cards: 199.7 · 8 streams: 705.2 total | On two cards m300 is 16.40 GiB smaller, keeps all experts in VRAM and backs four 96K sessions. W4A8 backs one 64K session at 120.0 tok/s. On four cards, in the earlier screen, W4A8 reached 724.2 tok/s at eight streams and the smaller m300 file 543.4. |
+| Qwen3.8-Flash-Next | `flashnext-4card` (4), `flashnext-2card` (2) | IQR-V4, MTP on | 2 cards: 169.3 · 8 streams: 616.0 total. 4 cards: 220.1 · 8 streams: 639.0 total | Swift-1.5 `-tier-l` and `-tier-s`: not run, no profile |
+| Hy4-flash | `hy4-4card-m410` (4), `hy4-2card-m300` (2) | keptn's EXL3-V3 m410 and m300, [`keptn/hy4-flash-exl3`](https://huggingface.co/keptn/hy4-flash-exl3), DFly2 on | 2 cards: 59.0 · 2 streams: 97.2 total. 4 cards: 75.2 · 8 streams: 307.3 total | IQR-V4 u4 on 4 cards (`hy4-4card-dfly-u4`): about 6% faster decode but about 20% slower prefill at 8K, and further from bf16. IQR-V4 u3 on 2 cards (`hy4-2card`, no drafting): about 57, slightly closer to bf16 |
+| DeepSeek-V4.1-Flash-1214 | `deepseek41-4card-wave4` (4), `deepseek41-2card` (2) | IQR-V4 u2fast from `Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD` | 2 cards: 5.3. 4 cards: 18.3 | Requires `deepseek41-1214-minja.jinja`. The 1017 weights are incompatible. |
+| ERNIE-5.5-Flash-Preview | `ernie55-4card-iq3rs-ppc-dspark` (4, one process a card), `ernie55-2card-iqr` (2) | 4 cards: gostar77's IQ3R-S + DSpark (`ernie55-iq3rs-iq8r-h8-dspark-experimental.rad`, 120.12 GiB, experimental), DSpark on. 2 cards: eniga's IQR-V4 | 2 cards: 14.2 · 2 streams: 17.4 total. 4 cards: 80.2 | The MXFP4 container (`ernie55-4card-ppc`, `ernie55-4card`): higher fidelity, about 27-29. IQ3R-S's greedy text matched MXFP4 on 4 of 20 prompts; every checkable answer was correct on both |
+| GLM-5.3-Flash | `glm53-flash-4card-ppc-decode-mtp` (4, one process a card) | AustinM731's IQR-V4 with native MTP depth 2 | 45.1 | `glm53-flash-4card-ppc-decode`: faster prompts and a smaller download (158.9 vs 162.6 GiB). `glm53-flash-4card` also takes pictures |
 
 ### Speed card measurements
 
-The December 16 speed card uses Brilliance Runtime and Radiance 2.10.1 on Radeon AI PRO R9700s
-at −20% board power, −50 mV and 2518 MHz VRAM. Each story prompt requests 256 greedy tokens.
-The table shows single-request speed and the best measured total within the profile’s shipped
-slot and context limits. Four-card tests reserve extra VRAM on the fourth card.
+The December 18 speed card uses a local Brilliance build with Radiance 2.10.1 on Radeon AI PRO R9700s
+at −20% board power, −20 mV and 2518 MHz VRAM. Each story prompt requests 256 greedy tokens.
+The single-request rate combines three prompts. The other figure is the best measured total
+across concurrent streams within the shipped limits, up to eight streams.
+Four-card tests reserve extra VRAM on the fourth card.
 The Qwen4 16 GB row uses a capped R9700. Physical 16 GB cards remain unverified.
 The Mistral result uses a local fused Q4_K_M conversion with the published EAGLE head.
+The ChatY2K test file has the published weights with different conversion metadata.
 
 The local Mistral file is `mistral-medium-3.5-q4km.rad`. Its fused layout differs from the
 published Q4_K_M file. Treat its speed as a reference for the local conversion. The EAGLE
@@ -252,7 +266,7 @@ Hy4 M300 batch 2048 reached 88.8, 114.6 and 125.4 tok/s with two streams across
 three starts. Hy4 M410 reached 217.4, 168.3 and 206.7 tok/s with four streams.
 Draft acceptance and request timing varied. These results depend on workload and cache state.
 
-The following runs used extra request slots. Setup excludes these totals.
+These earlier runs used extra request slots. The December 18 speed card and Setup exclude these totals.
 
 | Profile | Settings changed for this test | Streams | Total tok/s |
 |---|---|---:|---:|
@@ -330,6 +344,8 @@ drafting on or off.
 The IQR-V4 container has no audio encoder. Audio requests return HTTP 501 on all layouts.
 
 **Preview** on 1 card: upstream's one-card settings (4 x 200K, int8 KV, MTP 3, a 1 GiB prefix cache, experts tiered to a 43,000 MiB pinned host pool, 4,096-token prefill steps) with the n-gram table read from the file (`ngram-placement: disk`). It fits Windows' one-card pin limit (about 97.7 GiB): 43.2 GiB of pinned pools, about 42 GiB of experts read from host memory. Loads in about 20 s from a warm file cache, 30.4 GiB of the card; available host memory falls by about 50 GiB while it serves. Chat, Responses, Messages, streaming, tools and a picture pass. A benchmark: about 63 tok/s combined single-stream decode (57-76 by category) and about 56 tok/s in all with one request or four (about 15 a stream at four): decode is bound by the link that carries the pooled experts, whatever the batch. Prefill streams the same experts: about 825 tok/s at a 1K prompt, 990 at 2K and 1,910-2,040 at 4K-6K; time to first token about 0.8 s. The 1 GiB prefix cache holds about 75K tokens. Not soaked; stop under load and concurrency qualification unchecked. Profile: `flashnext-1card`
+
+**Preview** on 2 and 4 cards. The [Looper](../docs/LOOP.md) adapter repeats layers 16–31 with separate state for each pass. Profiles: `flashnext-2card-looper`, `flashnext-4card-looper`
 
 **Supported** on 2 cards: upstream's two-card settings, tuned, on the exact wire (8 sequences, 256K, int8 KV, MTP, prefix cache, experts tiered to host memory, 6,144-token prefill steps). The eight requests share a KV cache of about 262K tokens: one full-length context fills it ("Context, slots and the KV cache"). A lost write is re-sent, at about 4% of single-stream decode (known issue 1); the re-send and stop were checked at 6,144-token steps. The default caps draft depth at two for throughput. The depth3 control retains the earlier five-round ceiling and three-round greedy fallback for single requests. Long-run stability is unproven on the current profile. Profiles: `flashnext-2card`, `flashnext-2card-depth3`
 
@@ -549,6 +565,54 @@ Thinking is off by default. To enable it on a request, send
 `"chat_template_kwargs": {"enable_thinking": true}`. The completion token budget includes
 reasoning. Leave room for the final answer when thinking is enabled.
 
+### Relic-Y2K-20B-Chat
+
+**Preview** on 1 card with 32 GiB VRAM. Profile: `relic-y2k-20b-iq8r-v4-1card`
+
+Select **Relic-Y2K-20B-Chat** in Desktop or run this command in the package
+folder to download the [19.80 GiB IQ8R-V4 conversion](https://huggingface.co/dad-vibes/Relic-Y2K-20B-Chat-IQ8R-V4-rad/tree/bfd2e2d36329f412dee3700325c81f053902ef8d) and start the server.
+
+```powershell
+.\serve.ps1 relic-y2k-20b-iq8r-v4-1card -Fetch
+```
+
+Already have `relic-y2k-20b-chat-iq8r-v4.rad`? Select it in Desktop or replace
+`-Fetch` with `-Model 'C:\models\relic-y2k-20b-chat-iq8r-v4.rad'`.
+This conversion of the [General Reasoning checkpoint](https://huggingface.co/GeneralReasoning/Relic-Y2K-20B-Chat/tree/cbaa70b4916569483293b65ea74b383b87b7364f)
+uses the `relicy2k` plugin, BF16 KV cache and no drafter.
+
+Reasoning counts toward the reply limit. Start with `max_tokens` of 2,048
+for longer answers. A 331-word story took 1,914 tokens, including 1,467 for
+reasoning. All three 256-token story prompts used the entire allowance for reasoning. The 30.0 tok/s figure measures decoding, including reasoning,
+on one R9700 at −20% board power, −20 mV and 2518 MHz. The local test file
+and the published file have identical weights and differ in conversion metadata.
+
+Use one GPU. Each down projection has 175 quantization groups, so an equal
+two-card split would divide a group. The plugin uses 40 sliding layers and
+10 global layers. A one-card R9700 check recalled a codeword across the
+1,024-token sliding window in a 1,392-token prompt. Full-context generation
+and tool calls remain unverified.
+
+### NemoChonk Nano 95B-A7B Preview
+
+`nemochonk-nano-iq8r.rad`, 56.11 GiB, from [`1337Hero/nemochonk-nano-native-radiance`](https://huggingface.co/1337Hero/nemochonk-nano-native-radiance/tree/438fad5e92cefd912a5bb40d7d92f74036739767).
+
+**Preview** on 2 cards with one 32,768-token session. Profile: `nemochonk-nano-2card`
+
+The Windows text plugin uses the native three-position draft head. The recommended
+setting drafts 2 tokens per step. The speed card measured 101.7 tok/s for one
+stream on two R9700s at −20% board power, −20 mV and 2518 MHz. The run used three
+greedy story requests with 256 output tokens each, including reasoning. The
+short checks covered exact answers, streaming, recall and a complete story. Full-context inference, vision and long-run stability remain
+unverified. The package includes setup and licence notes in `docs/NEMOCHONK.md`.
+
+Two additional text profiles are experimental. `nemochonk-nano-ktq-2card`
+loads the 50.93 GiB H385 hybrid on two cards. `nemochonk-flash-4card` uses
+four cards and reads some experts from the 229.75 GiB file on demand.
+Both use 32 GiB RDNA4 cards. Append `-mtp` to either profile name for
+two-token drafting with the same file. The base profiles disable drafting.
+See `docs/NEMOCHONK.md` for the files and memory settings.
+
 ### Ling 3.0 Flash Sante
 
 `ling-3.0-flash-sante-w4a8.rad`, 64.10 GiB, from [`keptn/ling-3.0-flash-sante-w4a8`](https://huggingface.co/keptn/ling-3.0-flash-sante-w4a8/tree/6bd26bf59df74389c47b48657397e662d76006e9).
@@ -606,6 +670,8 @@ thinking for a request, send `"chat_template_kwargs": {"enable_thinking": false}
 ### Qwen4-35B-A3B IQ4R-V4 + DFlash2
 
 `davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2`, `qwen4-35b-a3b-iq4r-v4-df2.rad`, 39.85 GiB; RadixArk's DFlash2 drafter merged in.
+
+**Preview** on 1 card. [HC-Cascade](../docs/HC-CASCADE.md) adds an expert hop during reasoning. Prompt prefill and the final answer follow the standard graph. Profile: `qwen4-35b-1card-df2-hc-cascade`
 
 **Preview** on 1 card: 200K x 4, int8 KV, a 2 GiB prefix cache, 32 checkpoint slots that also keep the drafter's window, DFlash2 at depth 7, verifying prompt copies too (`draft-hybrid: on`; in `qwen4-35b-1card-df2-fixed` since 0.4.2, its greedy text unchanged, checked 2026-12-07 against 0.4.1's profile on the 0.4.1 package: 8 of 8). The card peaked at about 28.7 GiB. Greedy text and log-probabilities are bit-identical on two different cards and with the n-gram table read from the file or pinned in RAM. Acceptance on the checked prompts about 42-47% with the adaptive window and about 30% at a fixed depth 7 (Radiance 2.6). The adaptive window follows the measured step cost, so its greedy text can vary between runs; the fixed window repeats exactly, including JSON-schema and tool replies (two passes on each of two fresh servers, token for token). Profiles: `qwen4-35b-1card-df2`, `qwen4-35b-1card-df2-fixed`
 
@@ -776,7 +842,8 @@ The recommended two-card profile uses BF16 KV with drafting off.
 headroom, the hotfix development build ran three 256-token greedy story prompts per
 setting after warmup. Rates count decode time after the first token. The timed
 streams spent their output budget on reasoning. These are decode rates, not
-time to a finished story. TP2 figures are from earlier tests.
+time to a finished story. The table below records the earlier pool comparison.
+See the [current speed card](#recommended-quant-one-per-model-family) for both card counts.
 
 | Recorded expert activity, TP4 | Routed experts in ordinary RAM | Decode tok/s |
 | --- | ---: | ---: |
@@ -806,6 +873,17 @@ supervisor and cannot be installed as a Windows service. Keep the bundled
 SHA-256 and all ranks must agree on the
 same recording and kernel files. Use the matching supervisor and workers together.
 The recording and Wave 4 changes come from [Pearcenator's 1214 repository](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/tree/cd73f9f5c06d1c2306aa2d1e39595fd897af76db).
+
+**Optional RDNA4 prefill.** Choose `deepseek41-2card-pearcenator` or
+`deepseek41-4card-pearcenator` in Experimental. Both use DSpark, the 1214 template
+and recorded expert heat. They keep their Wave 4 memory budgets. Each selects
+`pearce_r4d` for eligible mixing operations from 64 rows and rotary operations
+from 128 rows. Select the corresponding Wave 4 profile to switch back. Kernel tests
+do not establish a full-model speedup or qualify either experimental profile.
+
+**Computer Use** is an independent Desktop Agent extension. It requires a
+separate DeepSeek Harness installation, a compatible model and interactive
+approval. See [connection and privacy guidance](../docs/DEEPSEEK-COMPUTER-USE.md).
 Windows uses checked host exchange in place of Linux chained launches.
 
 All packaged 1214 profiles specify exact reductions, a 32,768-token context, a 512-token batch and a drive tier for experts that do not fit in memory. The 1017 measurements do not apply.
@@ -1161,7 +1239,7 @@ started directly refuses them too, with its own reason.
 | 0.2.2's `glm-5.3-flash-mxfp4.rad`; profile `glm53-flash-tp4` | 0.3.0 | `glm53-flash-iqr-v4.rad` (`animusnull/glm-5.3-flash-iqr-v4`) with `glm53-flash-4card-ppc` or `glm53-flash-4card` |
 | 0.2.2's `gemma4-26b-a4b-dflash-fp8.rad`; profile `gemma4-26b-a4b-fp8` | 0.3.0 | No 26B-A4B profile; `gemma4-31b-1card` or `gemma4-12b-1card` |
 | A `.rad` of an older format version | 0.3.0 | The model's current container |
-| DeepSeek 1214 TP4 with a 16 GiB host pool | 2026.12.18 | Choose `deepseek41-4card-wave4` for DSpark or `deepseek41-4card-heat36` for BF16. Check available system RAM before switching. |
+| DeepSeek 1214 TP4 with a 16 GiB host pool | 2026.12.18-r2 | Choose `deepseek41-4card-wave4` for DSpark or `deepseek41-4card-heat36` for BF16. Check available system RAM before switching. |
 | DeepSeek-V4.1-Flash-1017 UD-IQ1_S | Deprecated in 2026.12.17 | Use `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` and `deepseek41-1214-minja.jinja` from `Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD` with `deepseek41-2card` or `deepseek41-4card-wave4`. |
 | mikoskinen's EXL3 DeepSeek-V4.1-Flash-1017 container, `deepseek-v4.1-flash-1017-exl3-2.25bpw.rad` (`mikoskinen/DeepSeek-V4.1-Flash-1017-exl3-2.25bpw-rad`) | 0.3.3 (Radiance 2.4) | Use the current 1214 model and template listed above. Radiance removed format-14 support. |
 
@@ -1348,6 +1426,15 @@ span multiple tokens have only been checked in host tests.
 | Other GPU architectures | No Windows build support |
 
 ## Known issues
+
+- **RX 9070 XT and Qwen4.** Avoid loading `qwen4-35b-1card-16g` on this card.
+  [#39](https://github.com/adamczhang/Brilliance/issues/39) reports a Windows
+  blue screen during startup. [#38](https://github.com/adamczhang/Brilliance/issues/38)
+  reports a separate failure after sustained use with images and text.
+  Neither has a verified fix. Please share existing redacted diagnostics only.
+- **TP2 checkpoint restore.** [#37](https://github.com/adamczhang/Brilliance/issues/37)
+  reports a fatal restore after a long Qwen4 conversation. Startup and copy
+  diagnostics now record more detail. The original cause is still unknown.
 
 Desktop App Preview 3 does not support MCP URL-mode elicitation. Scheduled execution for keyed providers
 was exercised with a stand-in. Live keyed schedules with Windows Credential Manager are unverified.
@@ -1797,6 +1884,61 @@ At two cards one process may already pin about 47.8 GiB, but DeepSeek's off-card
 step. One process a card pins all of them (64 GiB in the job). Without the stager its prefill is no
 faster, because Windows reads pinned memory in place slowly ([known issues](#known-issues)); with it,
 prefill is about nine to ten times as fast as one process.
+
+## Comparing Windows rank arrivals
+
+Set `BRILLIANCE_RANK_TIMING=1` before launching a multi-card model. At shutdown each
+rank logs its last 64 model passes per phase (prefill, decode and mixed) at info level.
+The `rank-arrival` timestamps use the same Windows performance clock across processes.
+They measure when host threads enter the model pass. GPU execution and completion
+can occur later. The recorder adds no GPU synchronization and writes no prompt text.
+
+From a source checkout, run `python win/tools/rank_timing.py leader.log leader.log.rank1.log`
+with the logs from **one** launch. Include every follower for process-per-card or use
+the single server log for threaded TP. The tool shows median and maximum arrival spread
+in microseconds, skips incomplete passes and rejects mixed runs or inconsistent rows.
+A timing gap can help investigate uneven scheduling. It does not prove a lost transfer.
+
+### Comparing mailbox rewrites
+
+Set `BRILLIANCE_AR_DIAGNOSTICS=1` on the same launch to collect per-operation
+counts for TP2 and TP4 host exchanges that use the resend protocol. Look for
+`ar-exchange` on standard error when the last user of a mailbox releases it.
+Each row covers one rank, group and operation since creation or counter reset.
+For a phase comparison, use separate short and long workloads and keep the
+rank logs. The mailbox totals span all phases, whereas the host timings above
+are split by phase.
+
+- `peer_blocks` counts each block once per peer per exchange hop. Divide total
+  rewrites by that count and multiply by one million for `rewrites_per_million`.
+  Combine rows using the raw counts, since the denominators can differ.
+- `flag_wait` and `ack_wait` count rewrite attempts while waiting for a flag
+  or acknowledgement. During a flag wait only the outgoing flag is checked.
+  During an ACK wait, the four `ack_*` categories report which outgoing values
+  matched at the peer immediately before the rewrite.
+- A mismatch is a snapshot. It cannot establish which earlier store arrived.
+  Count actual data resends and collective faults separately. Retry limits
+  and deadlines are unchanged.
+
+Enabling the counters adds pinned storage and reads of peer memory, which can
+affect timing. With diagnostics off, block zero still checks one control word
+per exchange and a rewrite checks the same switch. Leave diagnostics off when
+measuring throughput.
+
+## Windows GPU progress history
+
+Set `BRILLIANCE_GPU_PACKETS=1` before starting the server to sample Windows
+queue and DMA completions about once per second during stall monitoring. Each
+process reads its own adapter nodes through D3DKMT, up to 32 per adapter.
+Look for `gpu-packets` in each rank log. A stall or the first fatal HIP or
+copy-list submission error prints cached deltas for the last interval and
+the window of up to 12 samples, with PCI bus, node and sample age.
+
+Missing samples and counter resets start a new window. A zero delta can mean
+one long kernel. Activity on a different node or rank cannot establish progress
+on a blocked stream. Keep the stream beacon, first HIP error and checkpoint
+segment and request details with the logs. This sample rate cannot time a
+40 ms failure. These readings never change health status or trigger a restart.
 
 ## Stopping a multi-card server
 

@@ -618,10 +618,19 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
         }
         if constexpr (RELU2) {
           v8h out_hv;
+          const float lim = p.limit;
+          const float inv_lim = lim > 0.f ? (1.f / lim) : 0.f;
 #pragma unroll
           for (int e = 0; e < 8; e++) {
             const float v0 = (r[e] * RS) * sv[e];
-            const float rv = v0 > 0.f ? v0 : 0.f;
+            float rv = v0 > 0.f ? v0 : 0.f;
+            if (lim > 0.f) {
+              const float em2z = exp2f(-2.8853900817779268f * (rv * inv_lim));
+              const float tv = lim * ((1.f - em2z) / (1.f + em2z));
+              const uint32_t bits = __builtin_bit_cast(uint32_t, tv);
+              const uint32_t rbits = (bits + 0x7FFFu + ((bits >> 16) & 1u)) & 0xFFFF0000u;
+              rv = __builtin_bit_cast(float, rbits);
+            }
             out_hv[e] = live ? (_Float16)(rv * rv) : (_Float16)0.f;
           }
           const v4u out_u = __builtin_bit_cast(v4u, out_hv);

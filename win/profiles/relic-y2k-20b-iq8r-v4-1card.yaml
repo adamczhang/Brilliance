@@ -1,0 +1,25 @@
+# Brilliance profile: ChatY2K (Relic-Y2K-20B-Chat), IQ8R-V4, one 32 GiB card.
+# One 32,768-token text session without a drafter. Use -Model for an existing local conversion.
+# SHA-256 07bd9517a58bb6ab8ea746d22389f499dc25a38badaae495d5bb9f23cd89e5c6
+# brilliance-fetch: dad-vibes/Relic-Y2K-20B-Chat-IQ8R-V4-rad bfd2e2d36329f412dee3700325c81f053902ef8d relic-y2k-20b-chat-iq8r-v4.rad
+# Each down projection has 175 scale groups. Splitting it across two cards is unsupported.
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,libgeneric,libavx,libref
+memory:
+  gpu-headroom-mib: 1536
+models:
+  relicy2k:
+    model: D:/models/hf/dad-vibes/Relic-Y2K-20B-Chat-IQ8R-V4-rad/relic-y2k-20b-chat-iq8r-v4.rad
+    tp: 1
+    placement: all_vram
+    max-model-len: 32768
+    max-num-batched-tokens: 512
+    max-num-seqs: 1
+    num-speculative-tokens: 0
+    kv-cache-dtype: bf16
+    mm-max-patches: 0
+    # Reasoning shares the reply limit. Allow 2,048 tokens for longer answers.
+    temp: 0.6
+    top-p: 0.95

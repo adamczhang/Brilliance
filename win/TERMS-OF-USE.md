@@ -38,6 +38,7 @@ The full text of each licence is at `/terms/licenses` on this server.
 | MiniCPM5-2B | Apache 2.0 | None |
 | Inkling 2 Mini | Apache 2.0 | None |
 | Qwen3-ASR 1.7B (transcription) | Apache 2.0 | None |
+| Relic-Y2K-20B-Chat | Apache 2.0 | None |
 | GPT-OSS 120B | Apache 2.0 | None |
 | Nemotron 3.5 Rerank 8B (rerank) | OpenMDW 1.1 | None |
 | Nemotron 3.5 Bolt E4B | OpenMDW 1.1, with Apache 2.0 for the Google Gemma 4 base | None |
@@ -56,8 +57,12 @@ The full text of each licence is at `/terms/licenses` on this server.
 | Hy4-flash | Tencent Hy License 1.0 | Yes, below: a separate licence for large Model-as-a-Service businesses; the licence and notices kept with copies |
 | ERNIE-5.5-Flash-Preview | Apache 2.0 | None |
 | GLM-5.3-Flash | MIT | None |
+| NemoChonk Nano 95B-A7B Preview | Mistral 5 Ecosystem Open-Weight License | See below for commercial licensing and notice requirements |
+| NemoChonk Flash 422B-A24B Preview | Mistral 5 Ecosystem Open-Weight License | See below for commercial licensing and notice requirements |
 | Mistral Medium 3.5 | Modified MIT License (Mistral AI) | Yes, below: no rights for a company whose monthly revenue exceeds US$20 million; the attribution and permission notice kept with copies |
 | Ministral 3 3B | Apache 2.0 | None |
+
+Relic-Y2K-20B-Chat is copyright 2026 General Reasoning. Keep the source LICENSE and NOTICE with redistributed copies and identify modifications.
 
 ## LTX-2.5 (video)
 
@@ -463,6 +468,22 @@ What it means in practice:
   attribution notices, and a readable copy of the NOTICE file's attribution notices.
 
 By using Hy4-flash here you agree to its licence.
+
+## NemoChonk Nano and Flash
+
+The Mistral 5 Ecosystem Open-Weight License applies to Nano (IQ8R and KTQ) and Flash (IQ8R). Read the full licence at
+`/terms/licenses/mistral-5-ecosystem` before serving it. Sections 1 to 3 set out when you must
+keep the notices and when you need a separate commercial licence from Mistral.
+
+```text
+1. The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Model.
+
+2. If (i) the Licensee or any of its affiliates operates a Model as a Service business, or (ii) the aggregate revenue of the Licensee and its affiliates exceeds 1 billion US dollars (or the equivalent in other currencies) in total over any consecutive 12 months, then the Licensee must enter into a separate commercial license with Mistral before using the Model or its derivative works for any purpose. The Licensee may contact Mistral, using this form: <https://mistral.ai/contact/>, to request a commercial license, or use the Model on Mistral’s hosted services available at <https://mistral.ai> under their own terms.
+
+   "Model as a Service" means giving a third party access to the Model or its derivative works for inference or post-training by any means (for instance via API or hosted endpoints), in a manner that allows such third party to exercise meaningful control over the inputs, parameters, or training data. This does not include (a) end-user products with model capabilities solely embedded within specific features or harnesses, or (b) mere relaying of requests to models hosted by others.
+
+3. The requirements set forth in Section 2 do not apply to: (a) internal use of the Model or its derivative works by the Licensee and its affiliates on a temporary basis and solely to test, evaluate or benchmark the Model or its derivative works, provided that such use does not make the Model or its derivative works available to third parties; or (b) any use of the Model accessed through Mistral’s official products.
+```
 
 ## Mistral Medium 3.5
 

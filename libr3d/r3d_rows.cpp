@@ -1458,6 +1458,11 @@ static const RadConstraint cAttnDenseH768[] = {
 static const RadConstraint cAttnDenseH1152[] = {
     C_EQ("head_dim", 1152), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
+/* attn_dense_rope at head_dim 64 over segments of at most 8 rows (max_seqlen bounds them; the
+ * kernel holds a segment in LDS). */
+static const RadConstraint cAttnDenseRopeH64[] = {
+    C_EQ("head_dim", 64), C_GE("max_seqlen", 1), C_LE("max_seqlen", 8), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cConv2dBf16[] = { C_IN("dtype", "bf16") };
 
 static int r3d_conv_geom(const RadParam* p, int n_p, const RadTensor* pl, int n,
@@ -1835,6 +1840,14 @@ extern "C" int r3d_fuse_ar_gather_hc_write(const RadParam*, int, uint64_t, int, 
 #define D_6 "all-reduce (sum), one-shot push over P2P IPC scratch, per-block handshake"
 #define D_7 "bf16 query, bf16 kv cache, bf16 out, f16 partials"
 
+static const RadConstraint cAttnKvSink[] = {
+    C_GE("M", 1), C_GE("N", 1), C_GE("heads", 1), C_LE("heads", 65535),
+    C_EQ("head_dim", 256), C_GE("window", 0), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cVsaNabla[] = {
+    C_EQ("head_dim", 64), C_EQ("tile_t", 1), C_EQ("tile_h", 8), C_EQ("tile_w", 8),
+    C_GE("patch", 1),
+};
 static const RadKernelInfo kKernels[] = {
 #ifdef R3D_DENSE_IQR
     r3d_i8_gemm::packed,
@@ -1950,6 +1963,15 @@ ROW_DEV_NOTUNE("attn_dense_h1152_bf16", "attn_dense", "attn",
     "head_dim 1152 split across eight waves, 16 queries a workgroup",
     "bf16 operands, f32 accumulation",
     R3D_PRIO_ONLY, cAttnDenseH1152, halo_rad_attn_dense_wide),
+
+ROW_DEV_NOTUNE("attn_dense_rope_h64_bf16", "attn_dense_rope", "attn",
+    "ds41_rope_rows on q and k, then bidirectional attn_dense within each segment, one block a "
+    "(segment, head)",
+    "head_dim 64, multi-head, segments of at most 8 rows (max_seqlen <= 8); q/k/v/o at their own "
+    "token pitches",
+    "bf16 query / key / value / out, f32 cos | sin plane, i32 positions; the rotated q and k "
+    "rounded to bf16, fp32 scores and softmax in libref's order",
+    R3D_PRIO_ONLY, cAttnDenseRopeH64, r3d_rad_attn_dense_rope_h64),
 
 ROW_DEV_NOTUNE("conv2d_nhwc_bf16", "conv2d_nhwc", "conv",
     "2D convolution over NHWC activations (halo_conv2d_nhwc.hip): implicit GEMM over tap-major weights",
@@ -3430,6 +3452,25 @@ ROW_DEV("ar_gather_hc_write_4rank", "ar_gather_hc_write", "norm",
     "bf16 throughout; the gather's sums and narrows are moe_gather's (round-to-nearest-even, the shared arm's product rounded before the add), the sum in fp32 in ascending rank order and rounded to bf16 exactly as the four-rank exact all-reduce stores it, and the write in hc_write's arithmetic over that bf16 value -- byte-identical to the three kernels it replaces",
     R3D_PRIO_ONLY, cHaloArGatherHcWrite4, ROW(tHaloAr), nullptr, halo_rad_ar_hc_wide_init, halo_rad_ar_fini, halo_rad_ar_gather_hc_write_4rank, halo_rad_ar_gather_hc_write_scratch, nullptr, nullptr, nullptr, nullptr, r3d_fuse_ar_gather_hc_write),
 
+
+ROW_DEV_NOTUNE("attn_kv_sink_h256", "attn_kv_sink", "attn",
+    "dense causal WMMA attention over separate key and value rows, a window and a sink a head",
+    "head_dim=256, heads<=65535, any window, ragged cu_q/cu_k, bq 64 or 128",
+    "bf16 q/k/v/out, f32 sinks; bf16 Q.K, f16 P.V, f32 softmax",
+    R3D_PRIO_ONLY, cAttnKvSink, r4d_rad_attn_kv_sink_h256,
+    nullptr, nullptr, nullptr, r3d_shape_attn_kv_sink),
+
+ROW_DEV_NOTUNE("vsa_select_cdf_h64_bf16", "vsa_select", "attn",
+    "NABLA top-CDF tile selection over 1 x 8 x 8 video tiles, gfx11",
+    "head_dim 64, 1 x 8 x 8 tiles, at most 4096 tiles; bf16 q/k, i32 segs/geom/sel",
+    "bf16 q/k, i32 geometry, padded sel rows; f32 sums",
+    R3D_PRIO_ONLY, cVsaNabla, r4d_rad_vsa_select, r4d_rad_vsa_select_scratch),
+
+ROW_DEV_NOTUNE("attn_vsa_h64_bf16", "attn_vsa", "attn",
+    "block-sparse attention over selected 64-row tiles at head_dim 64, gfx11",
+    "head_dim 64, 1 x 8 x 8 tiles, rows of any length ended by -1",
+    "bf16 q/k/v/out, i32 segs/geom/sel",
+    R3D_PRIO_ONLY, cVsaNabla, r4d_rad_attn_vsa),
 };
 #undef ROW_DEV_NOTUNE
 #undef ROW_DEV

@@ -5,6 +5,10 @@
 #include "ctx.h"
 #if defined(_WIN32)
 #include "brt/card_tables.h"
+#include "brt/rank_timing.h"
+#include "ppc/ctl.h"
+#include <new>
+#include <process.h>
 #endif
 #include "kvstream/bind.h"
 #include "kvstream/stage.h"
@@ -43,6 +47,20 @@ int Ctx::init(const CtxDesc& d) {
     rank_      = d.rank;
     slot_      = d.slot >= 0 ? d.slot : d.rank;
     world_size_= d.world_size < 1 ? 1 : d.world_size;
+#if defined(_WIN32)
+    if (world_size_ > 1) {
+        const char* timing = std::getenv("BRILLIANCE_RANK_TIMING");
+        if (timing && std::strcmp(timing, "1") == 0) {
+            rank_timing_.reset(new (std::nothrow) brl::brt::RankTiming{});
+            if (rank_timing_) {
+                if (auto* link = ppc::link_ctl())
+                    std::snprintf(rank_timing_->run, sizeof rank_timing_->run, "%s", link->job().c_str());
+                else
+                    std::snprintf(rank_timing_->run, sizeof rank_timing_->run, "p%d-%d", _getpid(), engine_owner());
+            } else RAD_WARN("rank %d: no memory for optional rank timing", rank_);
+        }
+    }
+#endif
     device_    = d.device;
     record_passes_ = d.record_passes;
     residency_ = d.residency;
@@ -87,6 +105,16 @@ int Ctx::quiesce() {
 }
 
 void Ctx::shutdown() {
+#if defined(_WIN32)
+    if (rank_timing_) {
+        rank_timing_->report([&](const char* phase, const auto& s) {
+            RAD_INFO("rank-arrival run=%s rank=%d world=%d serial=%llu step=%d draft=%d phase=%s "
+                     "tokens=%lld host_ns=%llu", rank_timing_->run, rank_, world_size_, (unsigned long long)s.serial,
+                     s.step, s.draft, phase, (long long)s.tokens, (unsigned long long)s.ns);
+        });
+        rank_timing_.reset();
+    }
+#endif
     if (quiesce() < 0)
         fatal("refusing to free a runtime context whose compute streams did not drain");
     oracle_close();
@@ -1698,6 +1726,11 @@ int Ctx::run_pass(const RadBatch* b) {
 
 int Ctx::run_step(const RadBatch* b) {
     if (!b) return RAD_E_INVAL;
+#if defined(_WIN32)
+    static_assert(RAD_PHASE_PREFILL == 0 && RAD_PHASE_DECODE == 1 && RAD_PHASE_MIXED == 2);
+    if (rank_timing_)
+        rank_timing_->enter(b->phase, b->step, b->draft_pass, b->n_tok, rad_mono_ns());
+#endif
     if (ct_) ct_kick();
     if (!arch_step_) {
         RAD_WARN("Ctx::run_step: no architecture step function was installed");

@@ -81,7 +81,8 @@ bool pick_topk(const float* scores, float* select, const bool* keep, int64_t ne,
 /* The shared body: scores from the logits, the correction bias picks top_k experts (optionally
  * swapped per-row via vl/mask, or restricted to topk_group best groups), the unbiased scores of
  * the picks are the weights, renormalised (+1e-20) when `norm`, times route_scale. */
-int router_topk_scored(const RadArgs* a, Score score, bool has_vl = false, bool grouped = false) {
+int router_topk_scored(const RadArgs* a, Score score, bool has_vl = false, bool grouped = false,
+                       bool bias_on_logits = false) {
     if (!have(a, has_vl ? 6 : 4)) return RAD_E_INVAL;
     const auto &lg = a->t[0], &bias = a->t[1];
     const RadTensor* vl = has_vl ? &a->t[2] : nullptr;
@@ -104,12 +105,12 @@ int router_topk_scored(const RadArgs* a, Score score, bool has_vl = false, bool 
     for (int64_t r = 0; r < lg.shape[0]; ++r) {
         const RadTensor* bsel =
             (has_vl && ld_int(mask->dtype, mask->data, r * laststride(mask)) != 0) ? vl : &bias;
-        float scores[512], select[512], chosen[512];
+        float raw[512], scores[512], select[512], chosen[512];
         int index[512];
         float mx = -INFINITY, den = 0;
         for (int64_t e = 0; e < ne; ++e) {
             const float l = ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg));
-            scores[e] = l;
+            raw[e] = scores[e] = l;
             mx = std::max(mx, l);
         }
         for (int64_t e = 0; e < ne; ++e) {
@@ -119,7 +120,7 @@ int router_topk_scored(const RadArgs* a, Score score, bool has_vl = false, bool 
         }
         for (int64_t e = 0; e < ne; ++e) {
             if (score == Score::Softmax) scores[e] /= den;
-            select[e] = scores[e] + ldt(bsel, e * laststride(bsel));
+            select[e] = (bias_on_logits ? raw[e] : scores[e]) + ldt(bsel, e * laststride(bsel));
         }
         bool keep[512] = {};
         if (grouped) {
@@ -184,7 +185,12 @@ int swiglu_clamped_impl(const RadArgs* a, bool post_clamp, bool oss = false) {
 }
 
 int ref_router_sigmoid_topk(const RadArgs* a, RadStream) {
-    return router_topk_scored(a, Score::Sigmoid);
+    const char* bs = p_str(a, "bias_space", "score");
+    bool logit;
+    if (!std::strcmp(bs, "score")) logit = false;
+    else if (!std::strcmp(bs, "logit")) logit = true;
+    else return RAD_E_UNSUPPORTED;
+    return router_topk_scored(a, Score::Sigmoid, false, false, logit);
 }
 
 /* router_sigmoid_topk with the score function named: "sigmoid", "sqrtsoftplus" (DeepSeek-V4's

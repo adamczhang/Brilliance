@@ -18,6 +18,10 @@ Windows 11.
   four-card process gets only 22.92 GiB: four times that is already the 99.67 GiB budget.
 - **Separate processes each get their own budget.** Four one-card processes pinned 24 GiB each
   (96 GiB in all); only free RAM stopped them. One process a card (section 4) serves a model that way.
+- **Start independent servers one at a time.** During a GPU model load Brilliance reserves
+  startup across Windows sessions. If another server is loading, retry after it finishes.
+  The new plan then sees the first server's RAM use. Both can serve together if they fit.
+  Leave room for later cache growth. Older binaries and other applications do not participate.
 - **Crossing the limit is not refused by Windows.** The pin succeeds and the next GPU operation
   fails (`hipError 719: unspecified launch failure`) or hangs. Brilliance refuses a pin past the
   limit, with a 2 GiB margin, for that reason. After a 719, stop using the cards, save your work and

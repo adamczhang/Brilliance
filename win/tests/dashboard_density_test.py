@@ -73,6 +73,25 @@ class CatalogFamilyTests(unittest.TestCase):
                     self.assertEqual([line for line in lines if line.strip().startswith(key + ":")],
                                      [f"    {key}: {value}"])
 
+    def test_pearcenator_prefill_is_explicit(self):
+        by = {item["profile"]: item for item in self.items}
+        profiles = Catalog(WIN, WIN / "user").profiles()
+        for tp in (2, 4):
+            base = ("experimental/" if tp == 2 else "") + f"deepseek41-{tp}card-wave4"
+            name = f"experimental/deepseek41-{tp}card-pearcenator"
+            item = by[name]
+            self.assertFalse(item["recommended"])
+            self.assertEqual(item["variant"], "Pearcenator prefill with DSpark")
+            self.assertEqual(item["source"], "Experimental")
+            for key in ("family", "downloads", "pin_ranks", "gpus", "host_bytes", "host_pool_mib"):
+                self.assertEqual(item[key], by[base][key], key)
+
+            def body(key):
+                return profiles[key].path.read_text(encoding="utf-8").split("# brilliance-fetch:", 1)[1]
+
+            self.assertEqual(body(name), body(base).replace("kernels: libr4d,", "kernels: pearce_r4d,libr4d,")
+                             .replace("expert-profile: ./", "expert-profile: ../"))
+
     def test_deepseek_1214_experiments(self):
         by = {item["profile"]: item for item in self.items}
         profiles = Catalog(WIN, WIN / "user").profiles()
@@ -186,7 +205,9 @@ class DensityBrowserTests(unittest.TestCase):
         report = json.loads(call.stdout.strip().splitlines()[-1])
         self.assertIn("local-preset", report["results"])
         self.assertIn("benchmark-patches", report["results"])
-        self.assertEqual(len(report["results"]), 9, report)
+        self.assertIn("reload", report["results"])
+        self.assertIn("shared-selection", report["results"])
+        self.assertEqual(len(report["results"]), 11, report)
         # Nothing was downloaded or started by the server.
         self.assertEqual(app.stage, "idle")
         self.assertFalse((root / "store").exists())

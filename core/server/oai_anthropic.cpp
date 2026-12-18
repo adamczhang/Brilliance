@@ -159,7 +159,8 @@ int anthropic_document(const json& block, const std::string& at, json* parts, Ap
  * card asks for them (Qwen's presence_penalty), and the chat path's scheduling `priority`, so a
  * client on this format can rank its requests as one on the chat path does. */
 const char* kAnthropicFields[] = {
-    "model", "messages", "system", "max_tokens", "temperature", "top_p", "top_k", "stream",
+    "model", "messages", "system", "max_tokens", "temperature", "thinking_temperature",
+    "top_p", "top_k", "stream",
     "stop_sequences", "tools", "tool_choice", "thinking", "metadata", "output_config",
     "output_format", "context_management", "thread",
     "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "repeat_last_n",
@@ -767,8 +768,9 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
 
     /* `model` included, since the reply names it back as Anthropic's does. The penalties,
      * min-p and priority are the chat path's own fields, checked there. */
-    for (const char* k : { "model", "max_tokens", "temperature", "top_p", "top_k", "stream",
-                           "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty",
+    for (const char* k : { "model", "max_tokens", "temperature", "thinking_temperature",
+                           "top_p", "top_k", "stream", "min_p", "presence_penalty",
+                           "frequency_penalty", "repetition_penalty",
                            "repeat_last_n", "priority" })
         if (b.contains(k)) o[k] = b.at(k);
     if (b.contains("stop_sequences")) o["stop"] = b.at("stop_sequences");

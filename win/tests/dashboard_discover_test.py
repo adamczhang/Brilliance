@@ -388,6 +388,24 @@ class BadgeTests(unittest.TestCase):
         self.assertIsNone(row["action"]["mode"])
         self.assertIn("cannot be joined", row["action"]["reason"])
 
+    def test_view_precomputes_profile_facts_once_per_profile(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            discovery = Discovery(Path(scratch), fetch=Hub())
+            snapshot = discovery.snapshot()
+            self.assertGreater(len(snapshot["repos"]), 2)
+            profiles = [QWEN4, QWEN4_2]
+            expected = {repo["id"]: describe(repo, profiles, PLUGINS, CARDS) for repo in snapshot["repos"]}
+            with patch("discover.profile_facts", wraps=discover.profile_facts) as facts:
+                view = discovery.view(snapshot, profiles, PLUGINS, CARDS)
+            self.assertEqual(facts.call_count, len(profiles))
+            for key in ("downloads", "likes"):
+                self.assertEqual(view["lists"][key], [expected[i] for i in snapshot[key] if i in expected])
+            empty = {**snapshot, "repos": [], "downloads": [], "likes": []}
+            with patch("discover.profile_facts", wraps=discover.profile_facts) as facts:
+                self.assertEqual(discovery.view(empty, profiles, PLUGINS, CARDS)["lists"],
+                                 {"downloads": [], "likes": []})
+            self.assertEqual(facts.call_count, 0)
+
 
 class DashboardFixture(unittest.TestCase):
     """A Dashboard over a two-profile package whose Hub requests the recorded answers serve."""
@@ -430,6 +448,141 @@ class DashboardFixture(unittest.TestCase):
 
 
 class DashboardDiscoverTests(DashboardFixture):
+    def test_relic_one_card_profile_pins_the_published_conversion(self):
+        name = "relic-y2k-20b-iq8r-v4-1card"
+        win = Path(__file__).resolve().parents[1]
+        source = (win / f"profiles/{name}.yaml").read_text(encoding="utf-8")
+        package = self.root / "package"
+        (package / f"profiles/{name}.yaml").write_text(source.replace("D:/models/hf/", "absent/hf/"), encoding="utf-8")
+        (package / "share/radiance/architectures/relicy2k.dll").touch()
+        profiles = self.app.catalog_view()["profiles"]
+        item = next(p for p in profiles if p["profile"] == name)
+        repo = "dad-vibes/Relic-Y2K-20B-Chat-IQ8R-V4-rad"
+        file = "relic-y2k-20b-chat-iq8r-v4.rad"
+        revision = "bfd2e2d36329f412dee3700325c81f053902ef8d"
+        self.assertEqual((item["gpus"], item["entries"][0]["id"]), (1, "relicy2k"))
+        model, = item["downloads"]
+        self.assertEqual((model["kind"], model["repo"], model["file"], model["revision"]),
+                         ("model", repo, file, revision))
+        review = self.app.review_download(self.app.launch_options({"profile": name, "buses": "3"}))
+        self.assertEqual(review["files"], [model])
+        plugins = discover.shipped_plugins(package)
+        self.assertIn("relicy2k", plugins)
+        row = describe(normalize(entry(repo, ["other.rad", file])), profiles, plugins, CARDS[:1])
+        self.assertEqual((row["file"], row["action"]["mode"], row["action"]["profile"]), (file, "profile", name))
+        self.assertIsNone(describe(normalize(entry(repo, ["other.rad"])), profiles, plugins, CARDS[:1])["action"]["mode"])
+        for alias in ("Relic-Y2K-20B-Chat", "ChatY2K"):
+            row = describe(normalize(entry("x/" + alias, ["other.rad"])), profiles, plugins, CARDS[:1])
+            self.assertEqual(row["family"], "Relic-Y2K-20B-Chat")
+            self.assertIsNone(row["action"]["mode"])
+            self.assertIn("local", row["action"]["reason"])
+        flat = self.root / "store" / file
+        flat.parent.mkdir(parents=True, exist_ok=True)
+        flat.touch()
+        selected = self.app.launch_options({"profile": name})[3]
+        self.assertEqual(Path(selected["entries"][0]["detected"]), flat)
+        local = self.root / "store" / repo / file
+        local.parent.mkdir(parents=True)
+        local.touch()
+        selected = self.app.launch_options({"profile": name})[3]
+        self.assertEqual(Path(selected["entries"][0]["detected"]), local)
+
+    def test_nano_iq8r_profile_uses_the_pinned_download(self):
+        name = "nemochonk-nano-2card"
+        repo = "1337Hero/nemochonk-nano-native-radiance"
+        file = "nemochonk-nano-iq8r.rad"
+        revision = "438fad5e92cefd912a5bb40d7d92f74036739767"
+        win = Path(__file__).resolve().parents[1]
+        source = (win / f"profiles/{name}.yaml").read_text(encoding="utf-8")
+        package = self.root / "package"
+        (package / f"profiles/{name}.yaml").write_text(source.replace("D:/models/hf/", "absent/"), encoding="utf-8")
+        (package / "share/radiance/architectures/mistrallarge5.dll").touch()
+        profiles = self.app.catalog_view()["profiles"]
+        item = next(p for p in profiles if p["profile"] == name)
+        self.assertEqual((item["gpus"], item["entries"][0]["id"]), (2, "nemochonk-nano"))
+        self.assertIsNone(item["entries"][0]["capability"])
+        model, = item["downloads"]
+        self.assertEqual((model["kind"], model["repo"], model["file"], model["revision"]),
+                         ("model", repo, file, revision))
+        review = self.app.review_download(self.app.launch_options({"profile": name, "buses": "3,9"}))
+        self.assertEqual(review["files"], [model])
+        plugins = discover.shipped_plugins(package)
+        row = describe(normalize(entry(repo, ["nemochonk-nano-native.rad", file])), profiles, plugins, CARDS[:2])
+        self.assertEqual((row["family"], row["file"], row["action"]["mode"], row["action"]["profile"]),
+                         ("NemoChonk Nano", file, "profile", name))
+        native = normalize(entry(repo, ["nemochonk-nano-native.rad"]))
+        action = describe(native, profiles, plugins, CARDS[:2])["action"]
+        self.assertIsNone(action["mode"])
+        self.assertIn(file, action["reason"])
+        other = normalize(entry("x/NemoChonk-Nano-95B", ["nano-ktq.rad"]))
+        self.assertIsNone(describe(other, profiles, plugins, CARDS[:2])["action"]["mode"])
+        local = self.root / "store" / repo / file
+        local.parent.mkdir(parents=True)
+        local.touch()
+        selected = self.app.launch_options({"profile": name})[3]
+        self.assertEqual(Path(selected["entries"][0]["detected"]), local)
+
+    def test_nemochonk_experiments_only_offer_the_pinned_text_profiles(self):
+        cases = (
+            ("nemochonk-nano-ktq", 2, "NemoChonk Nano KTQ", "nemochonk_ktq",
+             "keptn/nemochonk-nano-95B-a7b-preview-ktq", "640356d15c98956f79b83c9803dcb6bfc53be5c5",
+             "nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad", 54682120192,
+             "8de4de44371e683b5d982efcbd48c0d64bd3b167410e77bef17eb16a6125ab4f"),
+            ("nemochonk-flash", 4, "NemoChonk Flash", "mistrallarge5",
+             "EuLocal-Ai/NemoChonk-Flash-422B-A24B-IQ8R-Radiance", "68675b76221ad90de109982d763fd0b489ea6e60",
+             "nemochonk-flash-422b-a24b-preview-iq8r.rad", 246696266440,
+             "79024f1d1b2c28d33f7f1c7f1496dceba3e5b79366f98f0444d769a775cc5d23"),
+        )
+        win = Path(__file__).resolve().parents[1]
+        package = self.root / "package"
+        (package / "profiles/experimental").mkdir()
+        for route, cards, label, arch, repo, revision, file, size, digest in cases:
+            name = f"experimental/{route}-{cards}card"
+            relative = f"profiles/{name}.yaml"
+            source = (win / relative).read_text(encoding="utf-8")
+            self.assertIn(digest, source)
+            mtp_name = name + "-mtp"
+            mtp_file = f"profiles/{mtp_name}.yaml"
+            mtp = (win / mtp_file).read_text(encoding="utf-8")
+            expected = source.replace("num-speculative-tokens: 0",
+                                      "num-speculative-tokens: 2\n    draft-window: fixed")
+            self.assertEqual(mtp.split("server:", 1)[1], expected.split("server:", 1)[1])
+            self.assertIn(digest, mtp)
+            (package / mtp_file).write_text(mtp.replace("D:/models/hf/", "absent/"), encoding="utf-8")
+            for key, value in (("process-per-card", "false"), ("tp-wire", "exact"),
+                               ("num-speculative-tokens", "0"), ("mm-max-patches", "0")):
+                self.assertRegex(source, rf"(?m)^ +{key}: +{value}[ \t]*(?:#.*)?$")
+            (package / relative).write_text(source.replace("D:/models/hf/", "absent/"), encoding="utf-8")
+            (package / f"share/radiance/architectures/{arch}.dll").touch()
+            profiles = self.app.catalog_view()["profiles"]
+            item = next(p for p in profiles if p["profile"] == name)
+            alternate = next(p for p in profiles if p["profile"] == mtp_name)
+            self.assertEqual(alternate["downloads"], item["downloads"])
+            self.assertFalse(alternate["recommended"])
+            self.assertEqual(alternate["gpus"], cards)
+            self.assertEqual((item["source"], item["recommended"], item["gpus"], item["pin_ranks"]),
+                             ("Experimental", False, cards, 1))
+            model, = item["entries"]
+            self.assertEqual((model["id"], model["capability"]), (route, None))
+            download, = item["downloads"]
+            self.assertEqual((download["kind"], download["repo"], download["revision"], download["file"]),
+                             ("model", repo, revision, file))
+            self.assertEqual(item["download_gib"], round(size / GIB, 2))
+            self.assertIn(arch, discover.shipped_plugins(win))
+            plugins = discover.shipped_plugins(package)
+            hub = normalize(entry(repo, ["other.rad", file], sizes={file: size}))
+            row = describe(hub, profiles, plugins, CARDS[:cards])
+            self.assertEqual((row["family"], row["file"], row["action"]["mode"], row["action"]["profile"]),
+                             (label, file, "profile", name))
+            self.assertIsNone(describe(hub, profiles, plugins - {arch}, CARDS)["action"]["mode"])
+            other = normalize(entry(repo, ["other.rad"]))
+            self.assertIsNone(describe(other, profiles, plugins, CARDS)["action"]["mode"])
+            local = self.root / "store" / repo / file
+            local.parent.mkdir(parents=True)
+            local.touch()
+            selected = self.app.launch_options({"profile": name})[3]
+            self.assertEqual(Path(selected["entries"][0]["detected"]), local)
+
     def test_archived_source_needs_a_local_copy(self):
         note = "Not downloadable: the source repository is archived. Use a local copy."
         for name in ("gemma4-12b-1card", "gemma4-31b-1card"):

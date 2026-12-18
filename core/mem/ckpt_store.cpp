@@ -256,6 +256,8 @@ void CheckpointStore::close() {
     write_queue_.clear();
     write_delay_hook_ = nullptr;
     write_fail_hook_  = nullptr;
+    save_sync_fail_hook_ = nullptr;
+    save_fence_failed_ = false;
 
     disk_mode_    = false;
     slot_bytes_   = 0;
@@ -428,6 +430,7 @@ int CheckpointStore::begin_save(int32_t slot, SaveHandle* out) {
     if (!disk_mode_ || !file_.is_open()) return RAD_E_STATE;
 
     std::lock_guard<std::mutex> lk(mu_);
+    if (save_fence_failed_) return RAD_E_DEVICE;
     if (!live_slot_locked(slot)) return RAD_E_INVAL;
     if (slots_[(size_t)slot].in_flight_buf >= 0 || slots_[(size_t)slot].save_building) {
         backpressure_skips_.fetch_add(1, std::memory_order_relaxed);
@@ -514,6 +517,7 @@ int CheckpointStore::acquire_restore(int32_t slot, RestoreHandle* out) {
     {
         std::unique_lock<std::mutex> lk(mu_);
         for (;;) {
+            if (save_fence_failed_) return RAD_E_DEVICE;
             if (!live_slot_locked(slot)) return RAD_E_INVAL;
             if (slots_[(size_t)slot].write_failed) return RAD_E_IO;
 
@@ -617,6 +621,11 @@ void CheckpointStore::set_write_fail_hook(std::function<bool(int32_t)> hook) {
     write_fail_hook_ = std::move(hook);
 }
 
+void CheckpointStore::set_save_sync_fail_hook(std::function<bool(int32_t)> hook) {
+    std::lock_guard<std::mutex> lk(mu_);
+    save_sync_fail_hook_ = std::move(hook);
+}
+
 /* ------------------------------------------------------------------ background writer & I/O */
 
 int CheckpointStore::parallel_io(void* buf, int64_t off, int64_t bytes, bool write) {
@@ -660,6 +669,7 @@ void CheckpointStore::writer_loop() {
         std::vector<RadEvent> save_evs;
         std::function<void(int32_t)> delay_hook;
         std::function<bool(int32_t)> fail_hook;
+        std::function<bool(int32_t)> sync_fail_hook;
         bool stopping = false;
 
         {
@@ -675,16 +685,31 @@ void CheckpointStore::writer_loop() {
             b.save_ev.collect(save_evs);
             delay_hook = write_delay_hook_;
             fail_hook  = write_fail_hook_;
+            sync_fail_hook = save_sync_fail_hook_;
             stopping   = stop_;
         }
 
         /* Always wait for D2H copies on all ranks before reading or freeing the staging buffer,
          * even during shutdown (stop_ == true), so GPU DMA finishes before close() frees memory. */
         int ev_rc = RAD_OK;
+        auto fail_fence = [&](int rc) {
+            ev_rc = rc;
+            /* Stop staging hits immediately, before waiting on any remaining ranks. */
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                save_fence_failed_ = true;
+            }
+            free_cv_.notify_all();
+        };
         for (RadEvent ev : save_evs) {
             const int s = rad_event_sync(ev);
-            if (s < 0 && ev_rc == RAD_OK) ev_rc = s;
+            if (s < 0 && ev_rc == RAD_OK) {
+                fail_fence(s);
+                RAD_ERR("checkpoint store: save fence failed for slot %d: %s (%s)",
+                        (int)slot, rad_strerror(s), rad_dev_last_error());
+            }
         }
+        if (ev_rc == RAD_OK && sync_fail_hook && sync_fail_hook(slot)) fail_fence(RAD_E_DEVICE);
 
         if (delay_hook && !stopping) delay_hook(slot);
 
@@ -719,14 +744,14 @@ void CheckpointStore::writer_loop() {
             if (io_rc != RAD_OK && !m.doomed) m.write_failed = true;
             maybe_reap_doomed_slot_locked(slot);
 
-            StagingBuf& b = staging_[(size_t)bidx];
-            b.writer_done = true;
-            b.save_ev.clear_active();
-            if (b.active_restores == 0 && !b.restore_ev_pending) {
-                b.state = BufState::Free;
-                b.slot  = -1;
-            } else {
+            /* A failed fence does not establish that DMA stopped. Keep the writer
+             * hold until teardown even if a staging-hit restore finishes later. */
+            if (ev_rc == RAD_OK) {
+                StagingBuf& b = staging_[(size_t)bidx];
+                b.writer_done = true;
+                b.save_ev.clear_active();
                 b.state = BufState::RestoreBusy;
+                release_buf_if_idle_locked(b);
             }
             --in_flight_writes_;
         }

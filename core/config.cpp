@@ -826,6 +826,10 @@ const std::vector<ConfigOpt>& config_opts() {
                 },
                 [](const Config& c) { return or_none(c.rope_scaling, "the checkpoint's own"); }),
 
+        opt_int("--adaptive-vram-mib", "N",
+                "Keep up to N MiB of expert VRAM reclaimable under Windows desktop pressure "
+                "(0-4096, one discrete card, expert_tiered, HIP virtual memory)",
+                &Config::adaptive_vram_mib, 0, 4096),
         opt_int_z("--gpu-memory-mib", "N",
                 "VRAM claimed on every card; the rest is left unclaimed.\n"
                 "Not with --gpu-headroom-mib", &Config::gpu_memory_mib, 1, INT64_MAX / ((int64_t)1 << 20), "0 (use --gpu-headroom-mib)"),
@@ -898,16 +902,17 @@ const std::vector<ConfigOpt>& config_opts() {
                 parse_embedding_placement,
                 [](const Config& c) { return std::string(table_placement_name(c.embedding_placement)); }),
         opt_custom("--vision-tower-placement", "WHERE",
-                "vram (default) | ram: where the encoder towers live (the\n"
+                "vram (default) | ram | disk: where the encoder towers live (the\n"
                 "                                    vision tower; the audio encoder too). ram pins them in host\n"
                 "                                    memory outside --host-pool-mib, read over the link once an\n"
                 "                                    image, and gives their VRAM to the KV cache. Ranks and\n"
                 "                                    models of one process whose towers hold the same bytes\n"
-                "                                    share one copy",
+                "                                    share one copy. disk reads a local .rad into temporary host\n"
+                "                                    pins per vision pass (Windows Qwen4 TP1, expert_tiered)",
                 [](const char*, const char* v, Config* c, ParseCtx*) {
                     TablePlacement p;
-                    if (!parse_table_placement(v, &p) || (p != TablePlacement::Ram && p != TablePlacement::Vram)) {
-                        RAD_ERR("--vision-tower-placement takes vram or ram, not '%s'", v); return false;
+                    if (!parse_table_placement(v, &p) || p == TablePlacement::Auto) {
+                        RAD_ERR("--vision-tower-placement takes vram, ram or disk, not '%s'", v); return false;
                     }
                     c->tower_placement = p;
                     c->tower_placement_given = true;
@@ -1585,6 +1590,9 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::aligner, "(none)"),
         opt_samp_f("--temp", "F", "default temperature for requests that do not set one",
                 "temperature", &Config::sample_temp),
+        opt_samp_of("--thinking-temperature", "F",
+                "temperature inside reasoning only (default: use the request temperature)",
+                "thinking_temperature", &Config::sample_thinking_temp),
         opt_custom("--top-k", "N",
                 "default top_k for requests that do not set one; 0 is the 1024 most\n"
                 "                                    likely tokens, the sampler's candidate width",
@@ -2355,6 +2363,19 @@ int config_parse(int argc, char** argv, Config* c) {
         RAD_ERR("--draft-verify traversal requires --draft-coupling on: the walk needs the draft's "
                 "law Q, which only a coupled draft carries");
         return RAD_E_INVAL;
+    }
+    if (c->tower_placement == TablePlacement::Disk) {
+#if defined(_WIN32)
+        if (c->tp != 1 || c->process_per_card || c->mm_max_patches == 0 ||
+            c->placement != "expert_tiered" || !c->weight_sidecar.empty() || !c->draft_model.empty()) {
+            RAD_ERR("--vision-tower-placement disk needs TP1, expert_tiered and media enabled "
+                    "with the weights in one local .rad");
+            return RAD_E_INVAL;
+        }
+#else
+        RAD_ERR("--vision-tower-placement disk requires Windows");
+        return RAD_E_UNSUPPORTED;
+#endif
     }
     /* --host-pool-mib is what the model pins for its weights in all; Config::host_pool_mib is a
      * rank's share of it, whichever of the two options came first. */

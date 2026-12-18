@@ -554,6 +554,9 @@ private:
 class ReplyParserBridge final : public IReplyParser {
 public:
     explicit ReplyParserBridge(std::shared_ptr<const ReplyParser> p) : p_(std::move(p)) {}
+    std::vector<std::string> reasoning_breaks() const override {
+        return p_->format().reasoning_breaks;
+    }
     std::unique_ptr<IReplyReader> open() const override {
         return std::unique_ptr<IReplyReader>(new ReplyReaderBridge(p_->open(), &p_->format().name));
     }

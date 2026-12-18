@@ -15,7 +15,10 @@ HEADER = struct.Struct("<4sI30Q")
 KV = struct.Struct("<QIIq")
 ENC_SIZE = 2 * 24 + 8 + 8 * 64
 IDENT = re.compile(r"[a-z][a-z0-9_-]{0,47}")
-DISABLED = {"opencast", "looper", "loopk", "hc-cascade", "hc_cascade"}
+# These names cannot be claimed by a developer manifest. Looper activation
+# comes exclusively from the profile's qwen4exp_fp8 options.
+RESERVED = {"opencast", "looper", "loopk", "hc-cascade", "hc_cascade"}
+LOOPER_OPTIONS = re.compile(r"(?im)^[ \t]*looper-(?:mode|adapter|passes)[ \t]*:")
 STANDARD = ("libr4d", "libavx", "libgeneric", "libref", "spechub")
 BUILTINS = (
     dict(id="qwen4", label="Code000-211 / RadianceQwen4", arch="qwen4exp", quant="",
@@ -62,10 +65,17 @@ def identity(path):
         result = {"arch": string(h[3]), "quant": string(h[5])}
         if not result["arch"]:
             raise ValueError("Missing .rad architecture.")
+        layer_alias = False
         for key, kind, _, value in KV.iter_unpack(block(h[10], h[11] * KV.size) if h[11] else b""):
             name = string(key)
             if name in {"model_type", "n_layers", "n_embd"}:
                 if name in result:
+                    # The native Mistral params.json repeats the typed layer
+                    # count as a string. Only accept its exact decimal spelling.
+                    if (not layer_alias and result["arch"] == "mistrallarge5" and name == "n_layers"
+                            and isinstance(result[name], int) and kind == 2 and string(value) == str(result[name])):
+                        layer_alias = True
+                        continue
                     raise ValueError("Duplicate .rad model metadata.")
                 result[name] = string(value) if kind == 2 else value
         enc = block(h[16], h[17] * ENC_SIZE) if h[17] else b""
@@ -93,7 +103,7 @@ def installed(root):
     share = Path(root) / "share"
     for manifest in sorted(share.glob("radiance-*/brilliance-plugin.json")):
         name = manifest.parent.name[len("radiance-"):]
-        if (not IDENT.fullmatch(name) or name in DISABLED | {"auto", "off", "ktq"} or
+        if (not IDENT.fullmatch(name) or name in RESERVED | {"auto", "off", "ktq"} or
                 any(row["id"] == name for row in BUILTINS)):
             continue
         try:
@@ -118,7 +128,7 @@ def installed(root):
                 continue
             for role, stem in files:
                 if (not isinstance(stem, str) or not IDENT.fullmatch(stem)
-                        or stem.removeprefix("lib") in DISABLED):
+                        or stem.removeprefix("lib") in RESERVED):
                     raise ValueError("Invalid plugin DLL stem.")
                 target = manifest.parent / (role + "s") / (stem + ".dll")
                 if target.resolve() != target or not target.is_file():
@@ -150,6 +160,49 @@ def resolve(path, source, root, plugin="", *, homes=None):
     except (OSError, ValueError, RuntimeError, struct.error):
         model = {}
     rdna3 = rdna3_only(root, homes)
+    if "nano_r4d" in kernels:
+        if rdna3:
+            raise ValueError("NemoChonk GPU profiles require RDNA4 (gfx12).")
+        if model and model["arch"] != "mistrallarge5":
+            raise ValueError("This preset needs a NemoChonk container.")
+        # Both architecture DLLs claim mistrallarge5. The quantization selects
+        # the DLL, and the KTQ preset must keep ktqi immediately after nano_r4d.
+        if LOOPER_OPTIONS.search(source):
+            raise ValueError("NemoChonk presets cannot use Looper options.")
+        if "ktqi" in kernels:
+            if model and model["quant"] not in ("ktq", "exl3"):
+                raise ValueError("This NemoChonk Nano preset needs KTQ or EXL3 weights.")
+            if choice not in ("", "auto", "ktq"):
+                raise ValueError("This NemoChonk Nano preset requires the KTQ plugin.")
+            return dict(choices=[dict(id="ktq", label="keptn42 / KTQ")], selected="ktq",
+                        required=False, fixed=True, reason="Using the profile's NemoChonk KTQ kernels."), None, ""
+        if model and (model["quant"] in ("ktq", "exl3") or model["ktq"]):
+            raise ValueError("Use the NemoChonk Nano KTQ preset for KTQ or EXL3 weights.")
+        # The native Nano and Flash share their plugin and can both have
+        # an empty quant field. Do not start a 422B file with Nano's budget.
+        if model:
+            flash = bool(re.search(r"(?m)^  nemochonk-flash:\s*$", source))
+            nano = bool(re.search(r"(?m)^  nemochonk-nano:\s*$", source))
+            if (flash and model.get("n_layers") == 72) or (nano and model.get("n_layers") == 92):
+                raise ValueError("Select the NemoChonk preset matching the file's Nano or Flash architecture.")
+    if LOOPER_OPTIONS.search(source):
+        # This is an architecture shadow, not a kernel patch. Preserve the
+        # profile's search path and automatic discovery of loopk and SpecHub.
+        if rdna3:
+            raise ValueError("Looper GPU profiles require RDNA4 (gfx12). Choose a stock profile.")
+        if choice not in ("", "auto", "looper"):
+            raise ValueError("This profile requires Looper. Choose a stock profile to change model patches.")
+        if model and (model["arch"] != "qwen4exp" or model["quant"] not in ("", "gguf_ftype_15") or model["ktq"]):
+            raise ValueError("This Looper profile needs a compatible Flash-Next or Qwen4 container.")
+        mode = re.search(r"""(?im)^[ \t]*looper-mode[ \t]*:[ \t]*["']?([\w-]+)""", source)
+        geometry = {"flash-next": (48, 2560), "hc-cascade": (40, 2048)}
+        if model and mode and mode[1].lower() in geometry:
+            layers, width = geometry[mode[1].lower()]
+            if model.get("n_layers", layers) != layers or model.get("n_embd", width) != width:
+                family = "Qwen3.8-Flash-Next" if layers == 48 else "Qwen4-35B-A3B"
+                raise ValueError(f"This Looper preset needs {family} ({layers} layers, width {width}).")
+        return dict(choices=[dict(id="looper", label="Radiance Looper")], selected="looper",
+                    required=False, fixed=True, reason="Choose a stock profile to turn off Looper."), None, ""
     # The bundled Qwen4, ERNIE, GLM and KTQ patches have gfx12 device code only.
     # Preserve independently installed developer manifests and explicit profile policy.
     available = [row for row in installed(root) if not rdna3 or row not in BUILTINS]

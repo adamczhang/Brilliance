@@ -172,6 +172,8 @@ public:
     /* Test hook: invoked on the writer thread right before parallel_io(); returning true injects
      * a RAD_E_IO write failure for `slot`. */
     void set_write_fail_hook(std::function<bool(int32_t slot)> hook);
+    /* Test hook: report a failed save fence after the real waits have completed. */
+    void set_save_sync_fail_hook(std::function<bool(int32_t slot)> hook);
 
 private:
     enum class BufState { Free, SaveBuilding, SaveInFlight, RestoreBusy };
@@ -235,6 +237,7 @@ private:
     std::condition_variable writer_cv_;
     std::condition_variable free_cv_;
     bool                    stop_ = false;
+    bool                    save_fence_failed_ = false;  /* terminal until close(), under mu_ */
 
     int64_t               used_   = 0;
     int64_t               cursor_ = 0;
@@ -247,6 +250,7 @@ private:
     std::thread writer_thread_;
     std::function<void(int32_t)> write_delay_hook_;
     std::function<bool(int32_t)> write_fail_hook_;
+    std::function<bool(int32_t)> save_sync_fail_hook_;
 
     std::atomic<uint64_t> staging_hits_{0};
     std::atomic<uint64_t> disk_reads_{0};

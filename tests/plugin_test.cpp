@@ -1939,3 +1939,50 @@ TEST(registry_share_preserves_multi_device_code_filter) {
 }
 
 RAD_TEST_MAIN()
+
+#if defined(_WIN32) && defined(RAD_TEST_HAS_LIBR4D)
+TEST(pearce_prefill_requires_explicit_hierarchy_and_threshold) {
+    const std::string dir = home() + "/kernels";
+    {
+        Registry automatic;
+        REQUIRE_EQ(automatic.load_dir(dir, {}), RAD_OK);
+        CHECK(!automatic.plugin("pearce_r4d"));
+    }
+    Registry r;
+    REQUIRE_EQ(r.load_dir(dir, {"pearce_r4d", "libr4d", "spechub", "libref"}), RAD_OK);
+    REQUIRE(r.load_errors().empty());
+    REQUIRE(r.plugin("pearce_r4d"));
+    CHECK_EQ(r.plugin("pearce_r4d")->n_kernels, 3);
+    for (int m : {1, 63, 64, 65, 127, 128, 129, 512}) {
+        auto g = gemm_geom(m, 5120);
+        g.set_i("N", 1024);
+        g.set_s("w_dtype", "bf16");
+        auto check = [&](const char* op, bool enabled) {
+            const auto* row = r.select(op, g, RAD_DOMAIN_DEVICE);
+            REQUIRE(row);
+            CHECK_EQ(row->plugin == "pearce_r4d", enabled);
+        };
+        check("gemm_nt_f32", false);
+        g.set_s("w_dtype", "f32");
+        check("gemm_nt_f32", false);
+        g.set_i("n", 5120);
+        g.set_i("hc", 4);
+        g.set_i("iterations", 20);
+        check("mhc_mix", m >= 64);
+        g.set_i("n_head", 4);
+        g.set_i("head_dim", 512);
+        g.set_i("rot", 64);
+        g.set_i("off", 448);
+        g.set_i("inverse", 1);
+        g.set_i("block", 32);
+        g.set_s("mode", "gptj");
+        g.set_s("scale", "ue8m0");
+        for (auto format : {"fp8_e4m3", "fp4_e2m1"}) {
+            g.set_s("format", format);
+            check("rope_rows_roundtrip", m >= 128);
+        }
+        g.set_s("mode", "neox");
+        check("rope_rows_roundtrip", false);
+    }
+}
+#endif

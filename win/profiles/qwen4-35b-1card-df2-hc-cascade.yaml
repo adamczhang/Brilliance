@@ -36,6 +36,7 @@
 #
 # Loopback only and no key. To serve the local network: -Listen 0.0.0.0 -ApiKey env:NAME (or
 # -ApiKey off), and allow the port for the private network only.
+# brilliance-fetch: davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2 7cec5d629cdc6d933266bef30302212e95e1ba53 qwen4-35b-a3b-iq4r-v4-df2.rad
 server:
   host: 127.0.0.1
   port: 8000

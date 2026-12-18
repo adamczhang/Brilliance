@@ -550,6 +550,11 @@ int     dev_peer_access(int self, int peer);
 /* The current backend's DeviceBackend::vram_used. */
 int     dev_vram_used(int device, int64_t* out);
 
+#if defined(_WIN32) && defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+/* Read the cached adapter without entering HIP. Negative means no usable observation. */
+int64_t dev_desktop_room(int device, int64_t capacity);
+#endif
+
 /* The current backend's DeviceBackend::code_mark and code_runs. Without them the mark is 0 and
  * every plugin runs (1). */
 size_t  dev_code_mark();

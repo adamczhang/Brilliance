@@ -9,17 +9,20 @@ layout, so a new upstream release can be taken in as a near drop-in. Shared libr
 libgeneric, libref, libavx, core, abi) change only where a plugin truly needs it, and each such change is
 listed with its reason in the project's `UPSTREAM.md`.
 
-**Brilliance has seven plugin projects:**
+**Brilliance lists these plugin projects:**
 
 | # | Project | Upstream | What Brilliance has | In the source |
 |---|---|---|---|---|
 | 1 | radiance-ktq (keptn42) | https://codeberg.org/keptn42/radiance-ktq | the `ktqi` kernels and the `qwen4_ktq` and `bailing_ktq` architecture plugins | `plugin/ktq` |
 | 2 | RadianceErnie55 (Code000) | https://github.com/Code000-211/RadianceErnie55 | ERNIE-5.5's kernel library, `libr4d_ernie55`, in a plugin home of its own | `plugin/ernie55` |
-| 3 | Radiance-Looper (adamczhang) | https://github.com/adamczhang/Radiance-Looper | source only, disabled on Windows | `plugin/looper` |
+| 3 | Radiance-Looper (adamczhang) | https://github.com/adamczhang/Radiance-Looper | Preview on RDNA4 | `plugin/looper` |
 | 4 | PP2xTP2 (hugypufy) | https://codeberg.org/hugypufy/radiance, branch `pp2xtp2` | the experimental two-stage pipeline, in the engine at upstream's paths | `plugin/pp2xtp2` (the record) |
 | 5 | GPU-RAID0 (adamczhang) | https://github.com/adamczhang/GPU-RAID0 | nothing shipped: a record of the project | `plugin/gpu-raid0` (the record) |
 | 6 | RadianceQwen4 (Code000) | https://github.com/Code000-211/RadianceQwen4 | its Qwen4-35B-A3B hyper-connection and int8 GEMM units as the kernel library `libr4d_qwen4`, in a plugin home of its own | `plugin/qwen4` |
 | 7 | RadianceOpenCast (Code000) | https://github.com/Code000-211/RadianceOpenCast | OpenCast 6.5.0 source only, disabled on Windows | `plugin/opencast` |
+| 8 | NemoChonk Nano (hazyumps) | https://codeberg.org/hazyumps/radiance/src/branch/mistrallarge5 | `mistrallarge5` architecture and `nano_r4d` device rows for [experimental text inference](../docs/NEMOCHONK.md) | `plugin/nemochonk` |
+| 9 | RadianceDeepSeek41 (Pearcenator) | https://github.com/Pearcenator/RadianceDeepSeek41 | Experimental RDNA4 prefill for DeepSeek 1214 DSpark | [Port map](../plugin/pearcenator/UPSTREAM.md) |
+| 10 | DeepSeek Computer Use | https://api-docs.deepseek.com/guides/computer_use/ | Optional Desktop Agent extension using the user's DSH installation | [MCP contract](../plugin/deepseek-computer-use/UPSTREAM.md) |
 
 Everything else Brilliance took from forks and pull requests (Hy4-Flash, DeepSeek-V4.1, GLM, SpecHub and
 upstream fixes) is part of the base engine and tracks upstream Radiance (section 3).
@@ -57,7 +60,7 @@ applies to a single GPU-backed model and comes from an explicit choice, a profil
 directive, a profile kernel list or automatic matching, in that order. See
 [Local model loading](SUPPORT.md#plugins) for examples.
 
-## 2. The seven plugin projects
+## 2. The eight plugin projects
 
 ### 2.1 radiance-ktq (keptn42)
 
@@ -127,7 +130,11 @@ directive, a profile kernel list or automatic matching, in that order. See
 
 ### 2.3 Radiance-Looper (adamczhang)
 
-Disabled on Windows. The source and profiles remain in `plugin/looper/`. Use stock Flash-Next or Qwen4. No shadow architecture or loopk is installed.
+[Radiance Looper](../docs/LOOP.md) installs its own `qwen4exp_fp8.dll` and `loopk.dll` under
+`share/radiance-looper`. The launcher searches that folder first only for profiles with Looper
+options. Select a Flash-Next Looper preset for two or four cards, or the single-card
+[HC-Cascade preset](../docs/HC-CASCADE.md) for Qwen4. Each needs its own adapter. The standard
+profiles keep their usual plugin selection.
 
 ### 2.4 PP2xTP2 (hugypufy)
 
@@ -186,6 +193,26 @@ Disabled on Windows. The source and profiles remain in `plugin/looper/`. Use sto
 
 Disabled on Windows. The 6.5.0 source is retained in `plugin/opencast/`. The package excludes the OpenCast DLL, Python tools and gateway.
 
+### 2.8 NemoChonk Nano (hazyumps)
+
+The `mistrallarge5` architecture and `nano_r4d` kernel DLLs share the normal plugin
+home. The architecture uses the shared RDNA4 library for standard rows. Its own
+kernels handle gated DeltaProduct, sparse attention, wide residuals and clamped
+squared ReLU. [Plugin provenance](../plugin/nemochonk/UPSTREAM.md) covers the
+shared converter, tokenizer, reference and AVX changes.
+
+### 2.9 RadianceDeepSeek41 (Pearcenator)
+
+The two experimental Pearcenator profiles put `pearce_r4d` before `libr4d`
+and keep the bound Windows DSpark supervisor. The [port map](../plugin/pearcenator/UPSTREAM.md)
+lists the optimized operations and the shared fallback code.
+
+### 2.10 DeepSeek Computer Use
+
+The [Desktop extension](../docs/DEEPSEEK-COMPUTER-USE.md) starts a user-installed
+DeepSeek Harness over stdio MCP for one interactive Agent chat. The model and
+kernel selection are independent. [Upstream contract](../plugin/deepseek-computer-use/UPSTREAM.md).
+
 ## 3. Base engine, not plugins
 
 These came from forks or upstream pull requests and now track upstream Radiance:
@@ -195,7 +222,7 @@ These came from forks or upstream pull requests and now track upstream Radiance:
   containers through the KTQ expert path (section 2.1).
 - **DeepSeek-V4.1.** Upstream's own `arch/deepseek41`.
 - **GLM and SpecHub** (`plugin/glm`, `plugin/spechub`) are upstream Radiance's own in-tree plugins and
-  stay at upstream's paths, beside the seven project folders.
+  stay at upstream's paths, beside the external plugin folders.
 - **Upstream pull requests** that later landed in upstream tags are upstream's own files now.
 - **Brilliance's own work in shared code:** libr4d's host-mailbox collectives (the acknowledged resend
   exchange, mailboxes for one process a card, fault records), process per card (`core/ppc/`,

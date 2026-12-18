@@ -7,6 +7,42 @@
 
 namespace brl::brt {
 
+// Bytes left from an interior pointer, or -1 for memory owned outside the
+// allocation registry. External and elastic addresses have separate checks.
+inline bool copy_span(const void* p, int64_t available, int64_t off, int64_t bytes) {
+    if (off < 0 || bytes < 0 || bytes > INT64_MAX - off) return false;
+    if (!bytes) return true;
+    return p && (available < 0 || off + bytes <= available) &&
+           static_cast<uintptr_t>(off + bytes) <= UINTPTR_MAX - reinterpret_cast<uintptr_t>(p);
+}
+
+inline bool pitched_span(int64_t pitch, int64_t width, int64_t height, int64_t& extent) {
+    if (width <= 0 || pitch < width || height <= 0 || height - 1 > (INT64_MAX - width) / pitch)
+        return false;
+    extent = (height - 1) * pitch + width;
+    return true;
+}
+
+// Workgroups in a single launch are unordered. Partition a validated list
+// into increasing, nonoverlapping destinations. Ordinary batch uploads stay
+// in one launch. A rewrite runs later on the same stream as its predecessor.
+template<class Launch>
+int ordered_ranges(int64_t prefix, const RadCopyRange* ranges, int n, Launch launch) {
+    int start = 0;
+    int64_t end = prefix;
+    for (int i = 0; i < n; ++i) {
+        const auto& r = ranges[i];
+        if (!r.bytes) continue;
+        if (r.dst < end) {
+            if (const int rc = launch(prefix, ranges + start, i - start); rc < 0) return rc;
+            prefix = 0;
+            start = i;
+        }
+        end = r.dst + r.bytes;
+    }
+    return launch(prefix, start ? ranges + start : ranges, n - start);
+}
+
 // The device error slot is cleared by reading and can change during cleanup.
 // Capture only errors raised inside this rank's synchronous list call path.
 // The pointer never goes on the stream or across a plugin boundary.
@@ -25,6 +61,7 @@ public:
         if (current_ && current_->first_.empty()) current_->first_ = detail;
     }
     const std::string& detail() const { return first_; }
+    static bool active() { return current_ != nullptr; }
 };
 
 // Validate the entire list before submitting. Position is one-based in the original
@@ -49,6 +86,8 @@ int copy_list(const RadCopySeg* segs, int n, Backed backed, Submit submit, Faile
         if (g.bytes < 0) return invalid(i, "negative size");
         remaining -= g.bytes;
         if (g.bytes && (!g.src || !g.dst)) return invalid(i, "null address");
+        if (!copy_span(g.src, -1, 0, g.bytes) || !copy_span(g.dst, -1, 0, g.bytes))
+            return invalid(i, "address overflow");
     }
     for (int i = 0; i < n; ++i) {
         const auto& g = segs[i];

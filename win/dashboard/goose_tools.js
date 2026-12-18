@@ -308,9 +308,9 @@ export function createToolTranscript({ thread, dock, summary, list, attention, c
 
 export function mountToolPermissionEditor(host, { json, chat, dialog }) {
   const details = add(host, "details", "", "model-section tool-permission-editor");
-  add(details, "summary", "Tool permissions");
-  add(details, "p", "Saved rules apply to this app’s Goose chats. Effective permissions are shown for the current chat.",
-    "hint");
+  const summary = add(details, "summary", "Tool permissions");
+  add(summary, "span", "Rules apply across chats", "hint");
+  add(details, "p", "Effective permissions are shown for the current chat. Always allow lets a tool run without asking.", "hint");
   const info = add(details, "p", "", "hint");
   info.setAttribute("role", "status");
   const groups = add(details, "div", "", "tool-permission-groups");

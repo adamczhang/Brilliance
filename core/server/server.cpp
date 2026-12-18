@@ -721,6 +721,7 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.media = r.prompts[p].media;
             rq.history_end = r.prompts[p].history_end;
             rq.session_label = r.session_label;
+            rq.response_id = r.id;
             rq.independent_completion = r.independent_completion();
             rq.lora_slot = lora_slot;
             rq.lora_uid = lora_uid;
@@ -882,6 +883,7 @@ std::shared_ptr<KVParcel> Server::handoff_prefill(const OaiRequest& r, size_t p,
     rq.checkpoint_at = at;
     rq.priority = r.priority;
     rq.session_label = r.session_label;
+    rq.response_id = r.id;
     rq.parcel_out = parcel;
     rq.sink = &sink;
     const int64_t t0 = sink.t_start_ns();
@@ -1457,6 +1459,7 @@ static json native_settings(const OaiRequest& r) {
     json p;
     p["seed"]               = sp.seed;
     p["temperature"]        = sp.temp;
+    if (sp.thinking_temp >= 0.0f) p["thinking_temperature"] = sp.thinking_temp;
     p["top_k"]              = sp.top_k;
     p["top_p"]              = sp.top_p;
     p["min_p"]              = sp.min_p;

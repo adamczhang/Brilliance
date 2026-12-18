@@ -13,6 +13,7 @@
 
 #include "stall_watch.h"
 #include "../brt/card_stall.h"
+#include "../brt/packet_history.h"
 
 #include <atomic>
 #include <chrono>
@@ -725,6 +726,51 @@ TEST(worker_repeated_start_kick_stop_cycles_stay_clean) {
         CHECK(!ctrl.start_watcher(nullptr, nullptr, tick, &cyc));
         CHECK(!ctrl.dispatch_kick(nullptr, nullptr, kick, &cyc));
     }
+}
+
+TEST(process_node_packet_windows_are_independent) {
+    using namespace brl::brt;
+    PacketHistory idle, busy;
+    CHECK(idle.delta().status == PacketHistory::unknown);
+    for (uint32_t i = 0; i <= 15; ++i) {
+        PacketSample s{};
+        s.ms = i * 1000;
+        s.valid = true;
+        idle.push(s);
+        s.queue[1] = 2 * i;
+        s.queue[7] = i;
+        s.dma[3] = 4 * i;
+        busy.push(s);
+    }
+    CHECK(idle.delta().status == PacketHistory::measured);
+    CHECK(idle.delta().queue == 0 && idle.delta().dma == 0);
+    CHECK(busy.delta().span_ms == 11000);
+    CHECK(busy.delta().queue == 33 && busy.delta().dma == 44);
+    CHECK(busy.delta(true).queue == 3 && busy.delta(true).dma == 4);
+}
+
+TEST(process_node_packet_gaps_and_counter_reset_are_unknown) {
+    using namespace brl::brt;
+    PacketHistory h;
+    PacketSample s{};
+    s.valid = true;
+    s.queue[0] = 100;
+    h.push(s);
+    CHECK(h.delta().status == PacketHistory::baseline);
+    s.ms = 1000;
+    s.queue[0] = 0;
+    s.queue[1] = 500; // increasing aggregate masks a reset in one packet type
+    h.push(s);
+    CHECK(h.delta().status == PacketHistory::reset);
+    s.ms = 2000;
+    h.push(s);
+    CHECK(h.delta().status == PacketHistory::measured && h.delta().queue == 0);
+    h.push({});
+    CHECK(h.delta().status == PacketHistory::unknown);
+    h.push(s);
+    CHECK(h.delta().status == PacketHistory::baseline);
+    h.push(s);
+    CHECK(h.delta().status == PacketHistory::reset);
 }
 
 RAD_TEST_MAIN()

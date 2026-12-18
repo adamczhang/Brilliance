@@ -1,6 +1,79 @@
 {
   "schema": "brilliance-profile-scope/1",
   "models": {
+    "relic-y2k-20b-iq8r-v4": {
+      "file": "dad-vibes/Relic-Y2K-20B-Chat-IQ8R-V4-rad/relic-y2k-20b-chat-iq8r-v4.rad",
+      "licence": "apache-2.0",
+      "gated": false,
+      "index_row": "Relic-Y2K-20B-Chat",
+      "use_restrictions": []
+    },
+    "nemochonk-nano": {
+      "file": "1337Hero/nemochonk-nano-native-radiance/nemochonk-nano-iq8r.rad",
+      "licence": "mistral-5-ecosystem",
+      "gated": false,
+      "index_row": "NemoChonk Nano 95B-A7B Preview",
+      "use_restrictions": [
+        "Include the copyright and permission notices with copies or substantial portions of the model.",
+        "Section 2 requires a separate commercial licence for Model as a Service businesses and groups exceeding US$1 billion in aggregate revenue over any consecutive 12 months, subject to section 3."
+      ],
+      "terms": {
+        "heading": "NemoChonk Nano and Flash",
+        "required_text": [
+          "Mistral 5 Ecosystem Open-Weight License"
+        ],
+        "quoted_licence_sections": [
+          [
+            "1. The above copyright notice",
+            "THE MODEL AND ANY OUTPUT"
+          ]
+        ]
+      }
+    },
+    "nemochonk-nano-ktq": {
+      "file": "keptn/nemochonk-nano-95B-a7b-preview-ktq/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad",
+      "licence": "mistral-5-ecosystem",
+      "gated": false,
+      "index_row": "NemoChonk Nano 95B-A7B Preview",
+      "use_restrictions": [
+        "Include the copyright and permission notices with copies or substantial portions of the model.",
+        "Section 2 requires a separate commercial licence for Model as a Service businesses and groups exceeding US$1 billion in aggregate revenue over any consecutive 12 months, subject to section 3."
+      ],
+      "terms": {
+        "heading": "NemoChonk Nano and Flash",
+        "required_text": [
+          "Mistral 5 Ecosystem Open-Weight License"
+        ],
+        "quoted_licence_sections": [
+          [
+            "1. The above copyright notice",
+            "THE MODEL AND ANY OUTPUT"
+          ]
+        ]
+      }
+    },
+    "nemochonk-flash": {
+      "file": "EuLocal-Ai/NemoChonk-Flash-422B-A24B-IQ8R-Radiance/nemochonk-flash-422b-a24b-preview-iq8r.rad",
+      "licence": "mistral-5-ecosystem",
+      "gated": false,
+      "index_row": "NemoChonk Flash 422B-A24B Preview",
+      "use_restrictions": [
+        "Include the copyright and permission notices with copies or substantial portions of the model.",
+        "Section 2 requires a separate commercial licence for Model as a Service businesses and groups exceeding US$1 billion in aggregate revenue over any consecutive 12 months, subject to section 3."
+      ],
+      "terms": {
+        "heading": "NemoChonk Nano and Flash",
+        "required_text": [
+          "Mistral 5 Ecosystem Open-Weight License"
+        ],
+        "quoted_licence_sections": [
+          [
+            "1. The above copyright notice",
+            "THE MODEL AND ANY OUTPUT"
+          ]
+        ]
+      }
+    },
     "gpt-oss-120b-iq4r-v4": {
       "file": "AustinM731/gpt-oss-120b-iq4r-v4",
       "licence": "apache-2.0",
@@ -550,7 +623,41 @@
       }
     }
   },
+  "experimental": {
+    "nemochonk-nano-ktq-2card": {
+      "models": {
+        "nemochonk-nano-ktq": "nemochonk-nano-ktq"
+      }
+    },
+    "nemochonk-flash-4card": {
+      "models": {
+        "nemochonk-flash": "nemochonk-flash"
+      }
+    },
+    "nemochonk-nano-ktq-2card-mtp": {
+      "models": {
+        "nemochonk-nano-ktq": "nemochonk-nano-ktq"
+      }
+    },
+    "nemochonk-flash-4card-mtp": {
+      "models": {
+        "nemochonk-flash": "nemochonk-flash"
+      }
+    }
+  },
   "profiles": {
+    "relic-y2k-20b-iq8r-v4-1card": {
+      "support": "Preview",
+      "models": {
+        "relicy2k": "relic-y2k-20b-iq8r-v4"
+      }
+    },
+    "nemochonk-nano-2card": {
+      "support": "Preview",
+      "models": {
+        "nemochonk-nano": "nemochonk-nano"
+      }
+    },
     "ling-sante-w4a8-2card": {
       "support": "Preview",
       "models": {
@@ -609,6 +716,24 @@
       "support": "Preview",
       "models": {
         "qwen4-35b-a3b": "qwen4-35b-iq4r-v4-df2"
+      }
+    },
+    "qwen4-35b-1card-df2-hc-cascade": {
+      "support": "Preview",
+      "models": {
+        "qwen4-35b-a3b": "qwen4-35b-iq4r-v4-df2"
+      }
+    },
+    "flashnext-2card-looper": {
+      "support": "Preview",
+      "models": {
+        "qwen3.8-next-flash": "qwen3.8-next-flash"
+      }
+    },
+    "flashnext-4card-looper": {
+      "support": "Preview",
+      "models": {
+        "qwen3.8-next-flash": "qwen3.8-next-flash"
       }
     },
     "qwen4-35b-1card-df2-fixed": {
@@ -1064,6 +1189,8 @@
         "ornith-1.5-35b-1card-depth3": "ornith-1.5-35b-a3b",
         "ornith-1.5-35b-1card-16g": "ornith-1.5-35b-a3b",
         "ornith-1.5-122b-4card": "ornith-1.5-122b",
+        "relic-y2k-20b-iq8r-v4-1card": "relic-y2k-20b-iq8r-v4",
+        "nemochonk-nano-2card": "nemochonk-nano",
         "muse-glimmer-30b-2card": "muse-glimmer-30b",
         "mistral-medium-35-4card": "mistral-medium-3.5-q4km",
         "mistral-medium-35-4card-eagle": "mistral-medium-3.5-q4km",

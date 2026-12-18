@@ -6,6 +6,7 @@ let snapshot;
 let confirmation;
 let requested = false;
 let timer;
+let refreshSerial = 0;
 
 function error(message) {
   $("update-error").textContent = message;
@@ -35,7 +36,7 @@ function render(data) {
   else if (installed) status = `Brilliance ${installed.version} is installed. ${desktop ? "Reopen to use it." : `Open ${data.launcher} to use it.`}`;
   else if (scoop) status = "Scoop manages this installation. Run scoop update brilliance.";
   else if (offer.outcome === "current") status = "Brilliance is up to date.";
-  else if (offer.outcome === "missing-checksum") status = `Brilliance ${candidate.version} is missing its package checksum.`;
+  else if (offer.outcome === "missing-checksum") status = `Brilliance ${candidate?.version || "update"} is missing its package checksum.`;
   else if (offer.outcome === "offline") status = "The release feed could not be checked.";
   else if (candidate) status = `Brilliance ${candidate.version} is available${offer.stale ? " (stale offer)" : ""}.`;
   else status = "Check for the latest version.";
@@ -54,10 +55,13 @@ function render(data) {
   notes.hidden = typeof release !== "string" || !/^https:\/\/github\.com\/adamczhang\/Brilliance\/releases\//i.test(release);
   if (!notes.hidden) notes.href = release;
   $("update-settings").hidden = !packageApp || scoop;
+  $("update-notify-option").hidden = !desktop;
   const config = $("update-settings-form");
   if (!config.matches(":focus-within") && !config.dataset.changed) {
     $("update-channel").value = offer.channel || "stable";
     $("update-automatic").checked = offer.automatic === true;
+    $("update-notify").checked = data.notify === true && offer.automatic === true;
+    $("update-notify").disabled = !$("update-automatic").checked;
   }
   error(data.error || offer.error || "");
   $("check-update").hidden = !packageApp || Boolean(installed);
@@ -68,23 +72,37 @@ function render(data) {
   $("reopen-update").disabled = requested;
 }
 
+function scheduleRefresh(delay) {
+  clearTimeout(timer);
+  if (!document.hidden) timer = setTimeout(refresh, delay);
+}
+
+function showSnapshot(data) {
+  render(data);
+  if (data.phase !== "installed" && data.app.kind === "package") {
+    scheduleRefresh(location.hash !== "#updates" ? 15_000 : data.phase === "idle" ? 5000 : 1000);
+  }
+}
+
 async function refresh() {
   clearTimeout(timer);
+  if (document.hidden || requested) return;
+  const request = ++refreshSerial;
   try {
     const data = await json("/api/update");
-    render(data);
-    if (data.phase !== "installed" && data.app.kind === "package") {
-      timer = setTimeout(refresh, location.hash !== "#updates" ? 15_000 : data.phase === "idle" ? 5000 : 1000);
-    }
+    if (request !== refreshSerial) return;
+    showSnapshot(data);
   } catch (failure) {
+    if (request !== refreshSerial) return;
     error(failure.message);
-    timer = setTimeout(refresh, 5000);
+    scheduleRefresh(5000);
   }
 }
 
 async function action(name, body = {}) {
   if (requested) return;
   clearTimeout(timer);
+  ++refreshSerial;
   requested = true;
   $("check-update").disabled = $("install-update").disabled = $("reopen-update").disabled = true;
   try {
@@ -93,7 +111,7 @@ async function action(name, body = {}) {
     error(failure.message);
   } finally {
     requested = false;
-    if (name !== "reopen") timer = setTimeout(refresh, 1000);
+    if (name !== "reopen") scheduleRefresh(1000);
     else $("reopen-update").disabled = false;
   }
 }
@@ -114,18 +132,45 @@ $("cancel-update").addEventListener("click", () => $("update-confirm").close());
 $("reopen-update").addEventListener("click", () => void action("reopen"));
 $("update-confirm").addEventListener("close", () => $("install-update").focus());
 const settingsForm = $("update-settings-form");
+$("update-automatic").addEventListener("change", () => {
+  $("update-notify").disabled = !$("update-automatic").checked;
+  if ($("update-notify").disabled) $("update-notify").checked = false;
+});
 settingsForm.addEventListener("change", () => { settingsForm.dataset.changed = "true"; });
 settingsForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (requested) return;
+  ++refreshSerial;
+  requested = true;
+  clearTimeout(timer);
+  const submit = settingsForm.querySelector('button[type="submit"]');
+  submit.disabled = true;
+  $("check-update").disabled = $("install-update").disabled = true;
+  const changes = settingsForm.dataset.changed;
+  delete settingsForm.dataset.changed;
   try {
     const data = await json("/api/update/preferences", { channel: $("update-channel").value,
-      automatic: $("update-automatic").checked });
-    delete settingsForm.dataset.changed;
-    render(data);
+      automatic: $("update-automatic").checked,
+      ...(snapshot?.desktop ? { notify: $("update-notify").checked } : {}) });
+    requested = false;
+    showSnapshot(data);
   } catch (failure) {
+    if (changes) settingsForm.dataset.changed = changes;
+    $("check-update").disabled = snapshot?.phase !== "idle";
+    $("install-update").disabled = false;
     error(failure.message);
+    scheduleRefresh(5000);
+  } finally {
+    requested = false;
+    submit.disabled = false;
   }
 });
-window.addEventListener("hashchange", () => void refresh());
+window.addEventListener("hashchange", () => {
+  if (document.hidden || snapshot?.app?.kind === "checkout") return;
+  if (location.hash === "#updates" || !snapshot) void refresh();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) clearTimeout(timer);
+  else if (!snapshot || (snapshot.phase !== "installed" && snapshot.app.kind === "package")) void refresh();
+});
 void refresh();

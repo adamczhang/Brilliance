@@ -83,6 +83,7 @@
 #include "grammar.h"
 #include "host_ref.h"
 #include "vocab_view.h"
+#include "word_scan.h"
 
 #include <memory>
 #include <string>
@@ -317,6 +318,8 @@ private:
     /* The same counter as usage, plus a tentative Hermes envelope while the lazy grammar
      * is gated. Kept by value so each speculative path gets its own lookahead. */
     struct ThinkingBudget : ReasoningCount {
+        WordScanner::State tool_scan;
+        bool tool_started = false;
         enum Phase : uint8_t { Prose, Open, Object, After } phase = Prose;
         uint8_t matched = 0;
         bool quoted = false, escaped = false;
@@ -333,8 +336,9 @@ private:
         bool                            grammar_deferred = false;
         DryBreakers                     dry;
         /* Reasoning-block state over `output[0, think_seen)`. build_step advances it over the
-         * newly committed tokens only. Read only when the request carries a thinking budget. */
+         * newly committed tokens only, for a thinking budget or a distinct temperature. */
         ThinkingBudget                  think;
+        std::unique_ptr<WordScanner>    tool_breaks;
         bool                            hermes = false;
         size_t                          think_seen = 0;
         /* SamplingParams::grammar_after_reasoning: the reasoning block over the tokens the grammar

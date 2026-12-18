@@ -22,6 +22,7 @@ constexpr UINT Background = 0x1100;
 constexpr UINT OpenWindow = 0x1110;
 constexpr UINT Quit = 0x1120;
 constexpr UINT_PTR Poll = 1;
+constexpr UINT_PTR NoticeExpiry = 2;
 constexpr WORD SystemApplicationIcon = 32512;
 constexpr WORD SystemArrowCursor = 32512;
 constexpr WORD BrillianceIcon = 101;
@@ -182,8 +183,9 @@ private:
             return 0;
         }
         if (taskbar_created_ && message == taskbar_created_) {
+            tray_ = false;
+            finish_notice();
             if (background_) {
-                tray_ = false;
                 if (!add_tray()) {
                     // Turn the setting off through the setter, so the saved tray-enabled marker
                     // (what the next launch and Settings read) matches the running window.
@@ -232,6 +234,7 @@ private:
             return 0;
         case WM_TIMER:
             if (wparam == Poll) poll();
+            if (wparam == NoticeExpiry) finish_notice();
             return 0;
         case WM_CLOSE:
             save_bounds();
@@ -243,7 +246,7 @@ private:
             }
             return 0;
         case WM_SYSCOMMAND:
-            if (wparam == Background) {
+            if ((wparam & 0xFFF0) == Background) {
                 toggle_background();
                 return 0;
             }
@@ -256,6 +259,18 @@ private:
             recover_view(static_cast<WebView::Failure>(wparam));
             return 0;
         case TrayMessage:
+            if (lparam == NIN_BALLOONUSERCLICK && !notice_version_.empty() && !closing_) {
+                const auto url = L"https://github.com/adamczhang/Brilliance/releases/tag/v" + notice_version_;
+                finish_notice();
+#ifdef D4_TEST_HOOKS
+                if (!mode_.empty()) {
+                    trace(package_, mode_, L"RELEASE_NOTES " + url);
+                    return 0;
+                }
+#endif
+                ShellExecuteW(window_, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            if (lparam == NIN_BALLOONHIDE || lparam == NIN_BALLOONTIMEOUT) finish_notice();
             if (lparam == WM_LBUTTONDBLCLK) activate();
             if (lparam == WM_RBUTTONUP) tray_menu();
             return 0;
@@ -292,6 +307,7 @@ private:
     }
 
     bool add_tray() {
+        if (tray_) return true;
         auto icon = tray_data();
         icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         icon.uCallbackMessage = TrayMessage;
@@ -316,6 +332,35 @@ private:
         tray_ = false;
     }
 
+    void finish_notice() {
+        KillTimer(window_, NoticeExpiry);
+        notice_version_.clear();
+        if (!background_) remove_tray();
+    }
+
+    bool show_update(std::string_view version) {
+        // Only a version crosses the pipe. Build the release URL here, never
+        // launch an arbitrary URL or command supplied by the update feed.
+        if (closing_ || failed_ || !notice_version_.empty() || version.empty() || version.size() > 64 ||
+            version.front() < '0' || version.front() > '9' ||
+            version.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-")
+                != std::string_view::npos) return false;
+        if (!add_tray()) return false;
+        notice_version_.assign(version.begin(), version.end());
+        auto icon = tray_data();
+        icon.uFlags = NIF_INFO;
+        icon.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME | NIIF_NOSOUND;
+        wcscpy_s(icon.szInfoTitle, L"Brilliance update available");
+        const auto text = L"Brilliance " + notice_version_ + L" is available. Click to read the release notes.";
+        wcscpy_s(icon.szInfo, text.c_str());
+        // Windows may suppress a notification or omit its dismissal callback.
+        if (!SetTimer(window_, NoticeExpiry, 120000, nullptr) || !Shell_NotifyIconW(NIM_MODIFY, &icon)) {
+            finish_notice();
+            return false;
+        }
+        return true;
+    }
+
     void toggle_background() {
         if (closing_) return;
         set_background(!background_);
@@ -325,6 +370,7 @@ private:
         if (enabled == background_) return;
         const auto preference = package_.state() / L"tray-enabled";
         if (!enabled) {
+            finish_notice();
             remove_tray();
             background_ = false;
         } else {
@@ -608,6 +654,13 @@ private:
                 if (!closing_) set_background(message[5] == '1', false);
                 companion_.send("TRAY_RESULT " + message.substr(7) + (background_ ? " 1\n" : " 0\n"));
             }
+            else if (message.starts_with("UPDATE ")) {
+                const auto split = message.find(' ', 7);
+                if (split == std::string::npos || message.size() - split != 17 ||
+                    message.find_first_not_of("0123456789abcdef", split + 1) != std::string::npos) continue;
+                const bool accepted = show_update(std::string_view(message).substr(7, split - 7));
+                companion_.send("TRAY_RESULT " + message.substr(split + 1) + (accepted ? " 1\n" : " 0\n"));
+            }
             else if (message == "REOPEN" && ready_ && !failed_) {
                 reopen_ = true;
                 closing_ = true;  // The companion has drained and is now exiting on its own.
@@ -645,6 +698,7 @@ private:
     ULONGLONG started_ = GetTickCount64();
     std::wstring status_ = L"Starting Brilliance...";
     bool tray_ = false;
+    std::wstring notice_version_;
     HICON icon_ = nullptr;
     bool background_ = false;
     bool ready_ = false;

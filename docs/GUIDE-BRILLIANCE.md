@@ -47,6 +47,45 @@ It claims the card less `memory.gpu-headroom-mib` (default 96 MiB), splits it be
 cache, loads, and serves on `http://127.0.0.1:8000`. The startup log states every budget before
 anything is allocated.
 
+### Sharing a Windows desktop with Qwen4
+
+For a single Qwen4 MoE model on one discrete GPU, copy the one-card profile and set
+these options under the model name. Keep the existing card and host limits.
+
+```yaml
+    placement: expert_tiered
+    adaptive-vram-mib: 512
+    vision-tower-placement: disk
+    thinking-temperature: 0.9
+```
+
+- **Movable experts.** `--adaptive-vram-mib` accepts 0 through 4096 MiB and defaults to
+  0 (off). The loader sets this much of the card budget aside before allocating the
+  fixed pools. After load, movable experts can use that space while Windows has room.
+  The engine checks the DXGI process budget and dedicated memory use about every
+  250 ms between steps. When memory gets tight it switches experts to their host
+  copies before returning whole pages. It waits five seconds after a recall and
+  restores up to 128 MiB per check, leaving a 32 MiB margin. Unavailable readings
+  trigger recall. This needs HIP virtual memory and experts with host copies.
+  The setting can reduce initial KV capacity or push more experts off the card.
+  Spikes larger than the available loan, or during a long step, can still cause
+  admission or allocation failures. Normal safety checks still apply.
+- **Occasional images.** `--vision-tower-placement disk` reads the BF16 vision
+  weights from a local fixed-drive Qwen4 `.rad` for each encoder pass and releases
+  the temporary pins after the GPU finishes. Text requests keep no vision weights
+  pinned. This saves about 852 MiB between passes on the 35B IQ4R-V4 DFlash2 model.
+  Leave that much host pin capacity available for images. Reading and pinning the
+  tower adds latency. A failed read or insufficient room before dispatch rejects the
+  affected requests. Use `ram` for frequent images.
+- **Reasoning.** Set `--thinking-temperature` or send
+  `{"thinking_temperature": 0.9, "temperature": 0.6}` in a chat request. The first
+  value applies inside recognized reasoning spans. Answers and tool calls use the
+  ordinary temperature. Request values override profile defaults. With neither
+  override, both phases use the ordinary temperature. Use 0 for greedy selection
+  or a number from 0.000001 through 2. This does not enable reasoning by itself.
+  On tools-enabled requests a recognized tool opener can end reasoning sampling
+  even if the model was quoting the opener.
+
 ### The n-gram table's placement (`ngram-placement: auto`) (guide §4.3)
 
 *An n-gram table* (Qwen3.8-Flash-Next's is 47.7 GiB) is read a few rows a token. `disk` reads rows

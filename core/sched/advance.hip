@@ -58,7 +58,8 @@ extern "C" int rad_step_compact_launch(const rad::AdvanceArgs* args, void* strea
     const int items = rad::adv_compact_items(*args);
     if (items <= 0) return 0;
 #if defined(_WIN32)
-    const rad::OnStreamCard on_card(stream);   /* Brilliance: win/device/stream_card.h */
+    rad::OnStreamCard on_card(stream);   /* Brilliance: win/device/stream_card.h */
+    if (on_card.status()) return on_card.status();
 #endif
     if (!rad_dev_chain_enabled())
         hipLaunchKernelGGL(rad_step_compact, dim3((unsigned)items, (unsigned)args->n_seq),
@@ -66,7 +67,11 @@ extern "C" int rad_step_compact_launch(const rad::AdvanceArgs* args, void* strea
     else
         hipLaunchKernelGGL(r4dchain_step_compact, dim3((unsigned)items, (unsigned)args->n_seq),
                            dim3(kCompactThreads), 0, (hipStream_t)stream, *args);
+#if defined(_WIN32)
+    return on_card.finish();
+#else
     return hipGetLastError() == hipSuccess ? 0 : -1;
+#endif
 }
 
 extern "C" int rad_step_advance_launch(const rad::AdvanceArgs* args, void* stream) {
@@ -75,7 +80,8 @@ extern "C" int rad_step_advance_launch(const rad::AdvanceArgs* args, void* strea
     /* The chained form only where launches chain (rad_dev_chain_enabled): there the backend writes
      * its record; elsewhere a launch carries only these arguments, so the plain kernel runs. */
 #if defined(_WIN32)
-    const rad::OnStreamCard on_card(stream);   /* Brilliance: win/device/stream_card.h */
+    rad::OnStreamCard on_card(stream);   /* Brilliance: win/device/stream_card.h */
+    if (on_card.status()) return on_card.status();
 #endif
     if (!rad_dev_chain_enabled())
         hipLaunchKernelGGL(rad_step_advance, dim3(blocks), dim3(kThreads), 0, (hipStream_t)stream,
@@ -83,5 +89,9 @@ extern "C" int rad_step_advance_launch(const rad::AdvanceArgs* args, void* strea
     else
         hipLaunchKernelGGL(r4dchain_step_advance, dim3(blocks), dim3(kThreads), 0,
                            (hipStream_t)stream, *args);
+#if defined(_WIN32)
+    return on_card.finish();
+#else
     return hipGetLastError() == hipSuccess ? 0 : -1;
+#endif
 }

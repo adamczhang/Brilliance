@@ -8364,6 +8364,38 @@ TEST(a_static_plan_s_prefill_ring_is_kept_out_of_the_experts_above_the_pool_floo
     }
 }
 
+TEST(adaptive_vram_is_inside_the_claim_and_held_back_through_load) {
+    constexpr int64_t MiB = 1 << 20;
+    Config c = derive_config();
+    c.gpu_memory_mib = 14336;
+    VramBudget ordinary, trial, final_plan;
+    CHECK_OK(vram_budget_trial(c, {hand_facts(false)}, &ordinary));
+    c.adaptive_vram_mib = 512;
+    CHECK_OK(vram_budget_trial(c, {hand_facts(false)}, &trial));
+    CHECK_OK(vram_budget_resolve(c, {hand_facts(false)}, &final_plan));
+    CHECK_EQ(trial.claimable, ordinary.claimable - 512 * MiB);
+    CHECK_EQ(final_plan.claimable, trial.claimable);
+    CHECK_EQ(final_plan.headroom, ordinary.headroom);
+    CHECK(final_plan.report.find("adaptive experts") != std::string::npos);
+}
+
+TEST(adaptive_vram_recalls_promptly_and_restores_inside_the_original_budget) {
+    constexpr int64_t m = 1 << 20, cap = 512 * m, g = 2 * m, floor = 96 * m;
+    const auto target = [&](int64_t current, int64_t room, bool grow = true) {
+        return desktop_expert_target(current, cap, g, room, floor, grow);
+    };
+    CHECK_EQ(target(0, floor + cap - 300*m), 128*m);
+    CHECK_EQ(target(128*m, floor + cap - 300*m - 128*m), 180*m);
+    CHECK_EQ(target(cap, floor - 1), cap - g);
+    CHECK_EQ(target(cap, 0), 0);
+    CHECK_EQ(target(cap, -1), 0);
+    CHECK_EQ(target(0, floor + 32*m), 0);
+    CHECK_EQ(target(128*m, floor + cap, false), 128*m);
+    CHECK_EQ(target(cap - g, floor + 1024*m), cap);
+    CHECK_EQ(target(cap, floor + cap), cap);
+    CHECK_EQ(desktop_expert_target(cap, cap, g, 1024*m, 1324*m, false), 212*m);
+}
+
 /* --gpu-memory-mib N is --gpu-headroom-mib (card - N): the same split, the same pools. Over the
  * card is a named refuse, and the trial still writes nothing. */
 TEST(gpu_memory_mib_is_the_inverse_of_gpu_headroom_mib) {

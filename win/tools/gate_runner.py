@@ -4,7 +4,7 @@
     python -I win/tools/gate_runner.py --plan PLAN.json --zip <package zip> --out <evidence folder>
         [--inputs INPUTS.json] [--pkg <unpacked package>] [--source <build clone>]
         [--criteria CRITERIA.json] [--allow-cards 3,9] [--solo-window <note>]
-        [--build-lease <folder>] [--only ID,ID] [--keep-going] [--resume] [--list]
+        [--build-lease <folder>] [--only ID,ID] [--keep-going] [--parallel-package] [--resume] [--list]
 
 (win/tools/gate-runner.ps1 is the same command from PowerShell.) How it works, the plan and inputs
 formats, the verdicts and the two extension points are in win/tools/GATE-RUNNER.md.
@@ -22,6 +22,7 @@ process runs without a window. No GPU is touched by the runner itself; what a ga
 plan's, and a gate that names cards runs only on cards --allow-cards leases.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import hashlib
 import importlib.util
@@ -361,6 +362,20 @@ class Runner:
         p = self.a.criteria or self.inputs.get("criteria") or self.plan.get("criteria") or ""
         return os.path.abspath(expand(p, self.cand.tokens())) if p else ""
 
+    def package_batch(self, only):
+        # Only the release kit's read-only checks may overlap. Identity is always
+        # synchronous. Keep build, package creation, device and intake jobs serial.
+        allowed = {"S2.docs_check": "command", "S3.defender_scan": "command",
+                   "S3.manifest": "manifest", "S3.package_audit": "command", "S3.licences": "checks"}
+        selected = only - {"identity"}
+        checks = [g for g in self.plan["gates"] if g["id"] in selected]
+        if (not self.a.keep_going or not selected or len(checks) != len(selected)
+                or any(g.get("class", "D") != "D" or allowed.get(g["id"]) != g["kind"]
+                       for g in checks)):
+            raise UsageError("--parallel-package needs --keep-going and --only with read-only package checks")
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            return dict(zip((g["id"] for g in checks), pool.map(self.one, checks)))
+
     # --- main loop
     def run(self):
         os.makedirs(self.logdir, exist_ok=True)
@@ -373,12 +388,15 @@ class Runner:
         only = set(x.strip() for x in (self.a.only or "").split(",") if x.strip())
         stop_reason = None
         identity_ok = True
+        batch = {}
         for gate in self.plan["gates"]:
             gid = gate["id"]
             if only and gid not in only and gate["kind"] != "identity":
                 r = self.result(gate, "skip", "not selected (--only %s)" % ",".join(sorted(only)))
             elif not identity_ok and gate["kind"] != "identity":
                 r = self.result(gate, "blocked", "not started: the candidate's identity was not established")
+            elif gid in batch:
+                r = batch[gid]
             elif stop_reason:
                 r = self.result(gate, "blocked", "not started: %s" % stop_reason)
             else:
@@ -391,6 +409,8 @@ class Runner:
                     and gate["kind"] != "identity":
                 stop_reason = "%s %s" % (gid, "failed" if r["verdict"] == "fail" else "could not be judged")
             write_json(rec_path, self.record(started))
+            if self.a.parallel_package and gate["kind"] == "identity" and identity_ok:
+                batch = self.package_batch(only)
         summary = self.summarize()
         finished = now()
         rec = self.record(started, finished, summary)
@@ -1314,6 +1334,7 @@ def main(argv=None):
     ap.add_argument("--build-lease", default="", help="a lease folder taken (mkdir) around gates marked lease: build")
     ap.add_argument("--lease-wait", type=int, default=0, help="seconds to wait for the build lease (default 0)")
     ap.add_argument("--only", default="", help="run these gate ids; the rest are recorded as skipped")
+    ap.add_argument("--parallel-package", action="store_true", help="overlap selected read-only package checks after identity")
     ap.add_argument("--keep-going", action="store_true", help="judge every gate after a failure")
     ap.add_argument("--resume", action="store_true", help="reuse passes in --out's record for the same candidate")
     ap.add_argument("--list", action="store_true", help="print the plan's gates and exit")

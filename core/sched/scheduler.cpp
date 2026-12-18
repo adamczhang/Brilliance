@@ -4419,6 +4419,27 @@ void Scheduler::take_encodes(std::vector<std::shared_ptr<mm::Item>>* out) {
     publish_held();
 }
 
+void Scheduler::fail_encodes(const std::vector<BatchBuilder::EncoderPart>& parts, int status) {
+    std::lock_guard<std::mutex> lk(mu_);
+    /* Unencoded items still belong to waiting requests. A cancellation may
+     * already have removed one. close_request erases the slot and marks all
+     * its items cancelled, so requeue_encodes can keep the rest of the batch. */
+    for (size_t i = 0; i < waiting_.size();) {
+        SchedReq& s = *reqs_[(size_t)waiting_[i]];
+        bool hit = false;
+        if (s.req->media) {
+            for (const auto& item : s.req->media->items)
+                if (item.item && std::any_of(parts.begin(), parts.end(), [&](const auto& p) {
+                        return p.item == item.item.get();
+                    })) { hit = true; break; }
+        }
+        if (!hit) { ++i; continue; }
+        close_request(s, ReqState::Failed, "vision_tower_unavailable", false, false, status,
+                      status == RAD_E_IO ? "could not read the vision tower from the model file"
+                                         : "insufficient host memory to pin the vision tower");
+    }
+}
+
 void Scheduler::requeue_encodes(std::vector<std::shared_ptr<mm::Item>>* items) {
     if (!items || items->empty()) return;
     std::lock_guard<std::mutex> lk(mu_);

@@ -1,6 +1,7 @@
 // Same walk and error slot as the Windows backend, without loading HIP.
 #include "rad_test.h"
 #include "brt/copy_list.h"
+#include "../device/stream_card_scope.h"
 
 namespace {
 using brl::brt::CheckpointCopy;
@@ -25,6 +26,119 @@ struct FakeList {
             [&](const RadCopySeg&) { ++notes; }, total);
     }
 };
+
+struct FakeCards {
+    inline static int owner_error, current_error, select_error, restore_error, launch_error;
+    inline static int calls, restores, launches;
+    static int owner(void*, int* card) { ++calls; *card = 1; return owner_error; }
+    static int current(int* card) { ++calls; *card = 0; return current_error; }
+    static int select(int card) {
+        ++calls;
+        if (!card) ++restores;
+        return card ? select_error : restore_error;
+    }
+    static int last() { return launch_error; }
+    static int run(int owner_rc, int current_rc, int select_rc, int launch_rc, int restore_rc) {
+        owner_error = owner_rc;
+        current_error = current_rc;
+        select_error = select_rc;
+        launch_error = launch_rc;
+        restore_error = restore_rc;
+        calls = restores = launches = 0;
+        rad::StreamCardScope<FakeCards> scope(&calls);
+        if (scope.status()) return scope.status();
+        ++launches;
+        return scope.finish();
+    }
+};
+
+TEST(stream_card_refuses_launch_on_query_or_selection_failure) {
+    CHECK_EQ(FakeCards::run(719, 0, 0, 0, 0), -719);
+    CHECK_EQ(FakeCards::calls, 1);
+    CHECK_EQ(FakeCards::launches, 0);
+    CHECK_EQ(FakeCards::run(0, 700, 0, 0, 0), -700);
+    CHECK_EQ(FakeCards::calls, 2);
+    CHECK_EQ(FakeCards::launches, 0);
+    CHECK_EQ(FakeCards::run(0, 0, 101, 0, 0), -101);
+    CHECK_EQ(FakeCards::calls, 3);
+    CHECK_EQ(FakeCards::launches, 0);
+}
+
+TEST(stream_card_preserves_launch_error_across_restore_and_reports_restore_failure) {
+    CHECK_EQ(FakeCards::run(0, 0, 0, 0, 0), 0);
+    CHECK_EQ(FakeCards::launches, 1);
+    CHECK_EQ(FakeCards::restores, 1);
+    CHECK_EQ(FakeCards::run(0, 0, 0, 719, 101), -719);
+    CHECK_EQ(FakeCards::restores, 1);
+    CHECK_EQ(FakeCards::run(0, 0, 0, 0, 101), -101);
+    CHECK_EQ(FakeCards::restores, 1);
+}
+
+TEST(checkpoint_list_refuses_address_wrap_and_overrun_before_first_copy) {
+    FakeList list;
+    list.segs[4].src = reinterpret_cast<void*>(UINTPTR_MAX - 7);
+    CheckpointCopy copy;
+    REQUIRE_EQ(list.run(0), RAD_E_INVAL);
+    CHECK_EQ(list.calls, 0);
+    CHECK(copy.detail().find("address overflow") != std::string::npos);
+    list.segs[4].src = list.src + 16;
+    int calls = 0;
+    int64_t total = 0;
+    const int status = brl::brt::copy_list(list.segs, 5,
+        [&](const void* p, int64_t bytes) {
+            return brl::brt::copy_span(p, p == list.dst + 16 ? 15 : 32, 0, bytes);
+        },
+        [&](const RadCopySeg&) { ++calls; return 0; },
+        [](int, int, int, int64_t, int) { return RAD_E_DEVICE; },
+        [](const RadCopySeg&) {}, total);
+    CHECK_EQ(status, RAD_E_INVAL);
+    CHECK_EQ(calls, 0);
+}
+
+TEST(ranged_upload_orders_rewrites_and_stops_on_a_failed_group) {
+    // A later range overwrites the prefix, then another overwrites that range.
+    const RadCopyRange ranges[] = {{0, 16, 8}, {8, 24, 8}, {0, 0, 0},
+                                   {16, 8, 8}, {24, 12, 8}};
+    int groups = 0;
+    auto submit = [&](int64_t prefix, const RadCopyRange* r, int n) {
+        CHECK_EQ(prefix, groups == 0 ? 16 : 0);
+        CHECK_EQ(n, groups == 0 ? 3 : 1);
+        CHECK(r == ranges + (groups == 0 ? 0 : groups + 2));
+        ++groups;
+        return 0;
+    };
+    CHECK_EQ(brl::brt::ordered_ranges(16, ranges, 5, submit), 0);
+    CHECK_EQ(groups, 3);
+    groups = 0;
+    CHECK_EQ(brl::brt::ordered_ranges(16, ranges, 5,
+        [&](int64_t, const RadCopyRange*, int) { return ++groups == 2 ? -719 : 0; }), -719);
+    CHECK_EQ(groups, 2);
+    groups = 0;
+    CHECK_EQ(brl::brt::ordered_ranges(16, nullptr, 0,
+        [&](int64_t p, const RadCopyRange* r, int n) {
+            ++groups;
+            return p == 16 && !r && n == 0 ? 0 : -1;
+        }), 0);
+    CHECK_EQ(groups, 1);
+}
+
+TEST(copy_extent_checks_cover_interior_offsets_and_pitched_rows) {
+    char buf[128]{};
+    using brl::brt::copy_span;
+    CHECK(copy_span(buf + 16, 112, 48, 64));
+    CHECK(!copy_span(buf + 16, 112, 48, 65));
+    CHECK(!copy_span(buf, -1, INT64_MAX, 1));
+    CHECK(copy_span(nullptr, -1, 0, 0));
+    CHECK(!copy_span(nullptr, -1, 0, 4));
+    int64_t bytes = 0;
+    CHECK(brl::brt::pitched_span(64, 32, 2, bytes));
+    CHECK_EQ(bytes, 96);
+    CHECK(brl::brt::pitched_span(INT64_MAX, 8, 1, bytes));
+    CHECK_EQ(bytes, 8);
+    CHECK(!brl::brt::pitched_span(INT64_MAX, 8, 2, bytes));
+    CHECK(!brl::brt::pitched_span(16, 32, 2, bytes));
+    CHECK(!brl::brt::pitched_span(0, 0, 1, bytes));
+}
 
 TEST(checkpoint_list_first_and_middle_failure_survive_cleanup) {
     for (int fail_at : {1, 2}) {

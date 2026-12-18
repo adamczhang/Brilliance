@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <set>
 #include <string>
@@ -1186,6 +1187,11 @@ TEST(admission_refuses_a_sampling_parameter_outside_its_range) {
     sp = plain_params(); sp.min_p = 2.0f;                    check_admit_inval(s, sp, "min_p");
     sp = plain_params(); sp.typical_p = -1.0f;               check_admit_inval(s, sp, "typical_p");
     sp = plain_params(); sp.temp = -0.5f;                    check_admit_inval(s, sp, "temperature");
+    for (float bad : { -0.5f, 1e-8f, 2.1f, std::numeric_limits<float>::quiet_NaN() }) {
+        sp = plain_params();
+        sp.thinking_temp = bad;
+        check_admit_inval(s, sp, "thinking_temperature");
+    }
     sp = plain_params(); sp.thinking_min_tokens = -1;        check_admit_inval(s, sp, "thinking_min_tokens");
     sp = plain_params(); sp.thinking_budget = -2;            check_admit_inval(s, sp, "thinking_budget");
     sp = plain_params(); sp.thinking_min_tokens = 2;
@@ -2263,6 +2269,90 @@ TEST(split_reasoning_masks_only_a_complete_close_then_forces_each_remaining_toke
     CHECK_EQ(count.body, 4LL);
     CHECK_EQ(count.tokens, 10LL);
     CHECK(!count.inside());
+}
+
+TEST(thinking_temperature_matches_the_target_draw_on_each_side_of_a_drafted_close) {
+    HostChain ch(4, 1, 2);
+    NEED_CHAIN(ch)
+    const int32_t draft[] = { 1, 3 };
+    const std::vector<float> row = { 0.1f, 0.9f, 0.4f, -0.3f };
+    std::vector<float> logits;
+    for (int k = 0; k < 3; ++k) logits.insert(logits.end(), row.begin(), row.end());
+    struct Temps { float answer, thinking; };
+    const Temps cases[] = { { 0, 0.75f }, { 1.5f, 0 }, { 1.5f, 0.75f }, { 1.5f, -1 } };
+    for (int i = 0; i < 32; ++i) {
+        SamplingParams sp;
+        sp.temp = cases[i % 4].answer;
+        sp.thinking_temp = cases[i % 4].thinking;
+        sp.seed = 100 + i;
+        sp.reasoning.starts_open = true;
+        sp.reasoning.close = 3;
+        Request r = make_req(1, { 0 }, sp);
+        r.draft = draft;
+        r.n_draft = 2;
+        std::vector<int32_t> tok;
+        CHECK_OK(ch.step({ &r }, logits, &tok));
+        REQUIRE_EQ(tok.size(), 3u);
+        const auto* p = ch.s.staged_params(nullptr);
+        for (int k = 0; k < 3; ++k) {
+            SamplingParams want;
+            want.seed = sp.seed;
+            want.temp = k < 2 && sp.thinking_temp >= 0 ? sp.thinking_temp : sp.temp;
+            HostRefInput in;
+            in.pos = k;
+            CHECK_EQ(p[k].temp, want.temp);
+            CHECK_EQ((p[k].flags & RAD_SP_GREEDY) != 0, want.greedy());
+            CHECK_EQ(tok[k], host_sample(row.data(), 4, want, in));
+        }
+        ch.s.end_request(r.id);
+    }
+}
+
+TEST(thinking_temperature_tracks_only_the_current_branch_and_committed_prefix) {
+    SimpleVocab v;
+    for (const char* piece : { "a", "<tool", "_call>", "<think>", "</", "think>", "x", "y" })
+        v.add(piece);
+    HostChain ch(8, 1, 3, &v);
+    NEED_CHAIN(ch)
+    SamplingParams sp;
+    sp.temp = 0.0f;
+    sp.thinking_temp = 0.5f;
+    sp.temp_last = true;
+    sp.n_probs = 1;
+    sp.reasoning.open = 3;
+    const int32_t close[] = { 4, 5 };
+    sp.reasoning.set_close_seq(close, 2);
+    sp.thinking_breaks = { "<tool_call>" };
+    Request r = make_req(1, { 0 }, sp);
+    std::string err;
+    CHECK_OK(ch.s.begin_request(r.id, sp, &err));
+    auto check = [&](std::vector<int32_t> drafts, std::vector<int32_t> parents,
+                     std::vector<bool> thinking) {
+        r.n_draft = (int)drafts.size();
+        r.draft = drafts.empty() ? nullptr : drafts.data();
+        r.draft_parent = parents.empty() ? nullptr : parents.data();
+        REQUIRE_OK(ch.s.build_step({ &r }));
+        int64_t n = 0;
+        const auto* p = ch.s.staged_params(&n);
+        const auto* late = ch.s.staged_late();
+        REQUIRE_EQ((size_t)n, thinking.size());
+        for (size_t k = 0; k < thinking.size(); ++k) {
+            CHECK_EQ(p[k].flags & RAD_SP_GREEDY, 0);  /* logprobs use a top-1 chain */
+            CHECK_EQ(p[k].top_k, thinking[k] ? 0 : 1);
+            CHECK_EQ(late ? late[k].temp : 1.0f, thinking[k] ? 0.5f : 1.0f);
+        }
+    };
+    check({ 3, 4, 5 }, {}, { false, true, true, false });
+    r.output = { 3, 4 };
+    check({ 5, 0, 0 }, { 0, 0, 1 }, { true, false, true, false });
+    r.output.push_back(0);  /* proposed close rejected */
+    check({ 1, 2, 0 }, { 0, 1, 1 }, { true, true, false, true });
+    r.output.push_back(1);
+    check({ 2 }, {}, { true, false });
+    r.output.push_back(2);
+    check({}, {}, { false });
+    r.output = { 0, 3 };  /* rewind into a reply that never opened a block */
+    check({}, {}, { false });
 }
 
 TEST(a_thinking_minimum_follows_each_speculative_tree_path) {
@@ -3596,6 +3686,38 @@ TEST(a_dry_row_with_breakers_has_its_raw_logprob) {
 }
 
 /* ================================================== the coupled verify row */
+
+TEST(dflash_verification_binds_the_proposal_only_on_sampled_rows_across_a_close) {
+    HostChain ch(64, 1, 3, nullptr, 8, "spechub.so", true, false, true);
+    NEED_CHAIN(ch)
+    const int32_t draft[] = { 21, 22, 23 };
+    for (bool greedy_answer : { true, false }) {
+        SamplingParams sp;
+        sp.temp = greedy_answer ? 0.0f : 0.75f;
+        sp.thinking_temp = greedy_answer ? 0.5f : 0.0f;
+        sp.reasoning.close = 22;
+        sp.reasoning.starts_open = true;
+        Request r = make_req(1, { 1 }, sp);
+        r.draft = draft;
+        r.n_draft = 3;
+        std::string err;
+        CHECK_OK(ch.s.begin_request(r.id, sp, &err));
+        RadMtpCoupleState bound[3];
+        couple_states(r.id, sp.seed, draft, 3, rad_mtp_couple_verify_pos(0, 1), bound);
+        CHECK_OK(ch.s.set_mtp_couple(r.id, bound, 3));
+        std::vector<float> lg(4 * 64, 0.0f);
+        for (int k = 0; k < 4; ++k) lg[k * 64 + 21 + k] = 80.0f;
+        std::vector<int32_t> tok;
+        CHECK_OK(ch.step({ &r }, lg, &tok));
+        REQUIRE_EQ(tok.size(), 4u);
+        for (int k = 0; k < 4; ++k) {
+            const bool sampled = k < 2 ? greedy_answer : !greedy_answer;
+            CHECK_EQ(ch.s.staged_couple(k).round, sampled && k < 3 ? k + 1 : 0);
+            CHECK_EQ(tok[k], 21 + k);
+        }
+        ch.s.end_request(r.id);
+    }
+}
 
 /* THE COUPLED STATE AT THE SAMPLER'S OWN BUILD.
  *

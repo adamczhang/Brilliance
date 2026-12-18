@@ -36,6 +36,7 @@ emulator	portable carry	Kernel emulation	Retain host comparisons for device oper
 ktq	project adaptation	KTQ	Keep imported quantization, kernels and architecture plugins separately updatable under their original layout.	qwen4_ktq_test, ktqi_plan_test	sdk package
 ernie	project adaptation	ERNIE	Retain declared in-place architecture and reference changes; isolate private kernels from stock libr4d.	ernie55_test, ernie55_attn_test, upstream_inventory_test	gpu arch package
 qwen	project adaptation	Qwen4	Maintain private launch overrides and the declared selftest delta without substituting stock collectives.	upstream_inventory_test, shipped_plugins_test	gpu rows package
+nano	project adaptation	NemoChonk Nano	Keep native MXFP4 and BF16 text conversion, architecture and RDNA4 rows isolated.	mistrallarge5_test, engine_e2e_test, gdp_device_test, sdsa_device_test	arch cpu gpu launch package
 loop	project adaptation	Looper	Keep the shadow architecture opt-in and preserve stock graph identity through hook and adapter changes.	loop_stock_source, loop_graph_test	arch launch package
 pipe	project adaptation	PP2xTP2	Keep static pipeline relay, scheduling and stage hand-off coordinated across shared files. Preserve the first closed call offset through the server bridge.	pipe_link_test, sched_test, server_test	link scheduler ppc server
 link	native seam	PP2xTP2 transport	Map Windows named sections for stage rows and bounded signaling instead of the Linux link.	pipe_link_test	pipe device

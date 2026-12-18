@@ -76,7 +76,7 @@ CAUSES = (
     ("vram", re.compile(r"out of memory|OutOfMemory|does not fit|not enough (?:VRAM|GPU memory)|"
                         r"vram alone would not be enough", re.I),
      "The model doesn't fit in the GPU memory of the chosen card.",
-     "Choose a smaller model or a profile that uses more GPUs, or lower Context tokens under Advanced load settings."),
+     "Choose a smaller model or a profile that uses more GPUs, or lower the token count under Context."),
 )
 
 

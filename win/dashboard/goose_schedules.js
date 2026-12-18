@@ -133,8 +133,13 @@ element(providerDialog, "p", "Removing access pauses this provider's schedules."
 const providerRows = element(providerDialog, "ul", "", "schedule-list");
 const providerStatus = status(providerDialog);
 button(providerDialog, "Close", () => providerDialog.close());
-providerDialog.addEventListener("close", () => access.focus());
+providerDialog.addEventListener("close", () => {
+  if (providerDialog.open) return; // A queued close may follow a fresh open.
+  ++accessGeneration;
+  access.focus();
+});
 let accessBusy = false;
+let accessGeneration = 0;
 
 function renderProviders(data) {
   providerRows.replaceChildren();
@@ -159,27 +164,30 @@ function renderProviders(data) {
 }
 
 async function openProviderAccess() {
+  const generation = ++accessGeneration;
   providerRows.replaceChildren();
   providerStatus.textContent = "Loading custom providers…";
-  providerDialog.showModal();
+  if (!providerDialog.open) providerDialog.showModal();
+  if (accessBusy) return; // The pending write refreshes the reopened dialog.
   try {
     const data = await json(api + "/provider-access");
-    if (!providerDialog.open) return;
+    if (!providerDialog.open || generation !== accessGeneration) return;
     renderProviders(data);
     providerStatus.textContent = "";
   } catch (error) {
-    if (providerDialog.open) providerStatus.textContent = error.message;
+    if (providerDialog.open && generation === accessGeneration) providerStatus.textContent = error.message;
   }
 }
 
 async function changeProvider(provider, enabled) {
   if (accessBusy) return;
   accessBusy = true;
+  const generation = ++accessGeneration;
   providerStatus.textContent = "";
   for (const control of providerRows.querySelectorAll("button")) control.disabled = true;
   try {
     const data = await json(api + "/provider-access", { id: provider.id, revision: provider.revision, enabled });
-    if (providerDialog.open) {
+    if (providerDialog.open && generation === accessGeneration) {
       renderProviders(data);
       providerStatus.textContent = enabled ? "Provider enabled for schedules." : "Provider access removed.";
       providerDialog.querySelector(".schedule-list button, button")?.focus();
@@ -187,10 +195,11 @@ async function changeProvider(provider, enabled) {
     ++revision;
     void refresh();
   } catch (error) {
-    if (providerDialog.open) providerStatus.textContent = error.message;
+    if (providerDialog.open && generation === accessGeneration) providerStatus.textContent = error.message;
   } finally {
     accessBusy = false;
-    for (const control of providerRows.querySelectorAll("button")) control.disabled = false;
+    if (providerDialog.open && generation !== accessGeneration) void openProviderAccess();
+    else for (const control of providerRows.querySelectorAll("button")) control.disabled = false;
   }
 }
 
@@ -442,7 +451,7 @@ async function viewRun(id, session, trigger) {
 }
 
 async function refresh() {
-  if (loading || mutating || location.hash !== "#recipes") return;
+  if (loading || mutating || location.hash !== "#recipes" || document.hidden) return;
   loading = true;
   const generation = revision;
   try {
@@ -507,5 +516,6 @@ async function mutate(action, fields = {}, message = notice, modal) {
 }
 
 window.addEventListener("hashchange", () => void refresh());
+document.addEventListener("visibilitychange", () => { if (!document.hidden) void refresh(); });
 setInterval(() => void refresh(), 3_000);
 void refresh();

@@ -4637,6 +4637,33 @@ TEST(tower_ram_maps_every_tower_unit_and_costs_no_vram_or_pool) {
     CHECK_EQ(plan2.tower_host_bytes, 0ll);
 }
 
+TEST(tower_disk_maps_only_the_encoder_and_charges_no_startup_pin) {
+    Fixture f;
+    build_dense_lookup(f, 2, 4 * MiB);
+    const auto first = f.prog.weights.size();
+    add_tower(f, 2, 3, 2 * MiB);
+    Config cfg = make_config("expert_tiered", 10);
+    cfg.tower_resolved = TablePlacement::Disk;
+    Plan plan;
+    REQUIRE_OK(run_plan(f.prog, cfg, &plan));
+    CHECK_EQ(plan.tower_host_bytes, 0ll);
+    CHECK_EQ(plan.tower_disk_bytes, 8 * MiB);
+    CHECK_EQ(plan.forced_host_used, 0ll);
+    CHECK_EQ(plan.host_budget, 0ll);
+    for (size_t i = 1; i < f.prog.weights.size(); ++i) {
+        if (i < first) CHECK(plan.weight[i].tier == Tier::VRAM);
+        else {
+            CHECK(plan.weight[i].tier == Tier::Mapped);
+            CHECK(plan.weight[i].site == Site::DeviceZeroCopy);
+            CHECK(!plan.units[(size_t)plan.weight[i].unit].movable);
+        }
+    }
+    CHECK(plan.report(f.prog).find("--vision-tower-placement disk") != std::string::npos);
+    Fixture t;
+    build_dense_lookup(t, 2, 4 * MiB);
+    CHECK_EQ(run_plan(t.prog, cfg, &plan), RAD_E_STATE);
+}
+
 /* Ram for a program with no tower is refused (the resolver only picks Ram when the footprint
  * found one, so that is a wiring fault). */
 TEST(tower_ram_refuses_a_program_with_no_tower) {

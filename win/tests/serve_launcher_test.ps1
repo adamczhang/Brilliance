@@ -220,11 +220,43 @@ try {
   New-Item -ItemType Directory (Join-Path $castHome 'kernels') -Force | Out-Null
   [IO.File]::WriteAllText((Join-Path $castHome 'kernels\opencast.dll'), '')
   $r = Serve @($castProfile, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $null }
-  Check ($r.Rc -ne 0 -and (Has $r.Out 'Looper and OpenCast are disabled')) 'OpenCast must be refused even with a stale DLL'
-  $disabled = Join-Path $tmp 'disabled loop.yaml'
-  [IO.File]::WriteAllText($disabled, [IO.File]::ReadAllText($pq) + "    plugin-options:`n      qwen4exp_fp8:`n        looper-mode: on`n")
-  $r = Serve @($disabled, '-Exe', $estub, '-WhatIf') @{ RADIANCE_HOME = $null }
-  Check ($r.Rc -ne 0 -and (Has $r.Out 'Looper and OpenCast are disabled')) 'Looper must be refused before adapter lookup'
+  Check ($r.Rc -ne 0 -and (HasW $r.Out 'OpenCast is disabled')) 'OpenCast must be refused even with a stale DLL'
+
+  # Only a profile option opts into the alternate architecture. Both DLLs
+  # must come from that home, even when another home has the same filename.
+  $loopProfile = Join-Path $tmp 'loop.yaml'
+  $loopText = "server:`n  port: 18373`nmodels:`n  a:`n    model: $model`n    plugin-options:`n      qwen4exp_fp8:`n        looper-mode: flash-next`n"
+  [IO.File]::WriteAllText($loopProfile, $loopText)
+  $r = Serve @($loopProfile, '-Exe', $estub, '-WhatIf') @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -ne 0 -and (HasW $r.Out 'no Looper plugin home')) "missing shadow stops the preview:`n$($r.Out)"
+  $loopHome = Join-Path $etree 'radiance_home_looper'
+  New-Item -ItemType Directory (Join-Path $loopHome 'architectures'), (Join-Path $loopHome 'kernels') | Out-Null
+  [IO.File]::WriteAllText((Join-Path $loopHome 'architectures\qwen4exp_fp8.dll'), '')
+  $r = Serve @($loopProfile, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -ne 0 -and (HasW $r.Out 'needs kernels\loopk.dll')) "incomplete Looper home refused:`n$($r.Out)"
+  [IO.File]::WriteAllText((Join-Path $loopHome 'kernels\loopk.dll'), '')
+  foreach ($mode in 'flash-next','hc-cascade','off') {
+    [IO.File]::WriteAllText($loopProfile, $loopText.Replace('flash-next', $mode))
+    $r = Serve @($loopProfile, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $null }
+    Check ($r.Rc -eq 0 -and (Has $r.Out "home=$loopHome;$shome")) "Looper $mode selects the shadow ahead of stock:`n$($r.Out)"
+  }
+  $explicit = $loopText.Replace('  port:', "  kernels: libr4d,spechub`n  port:")
+  [IO.File]::WriteAllText($loopProfile, $explicit)
+  $r = Serve @($loopProfile, '-Exe', $estub, '-WhatIf') @{ RADIANCE_HOME = $null }
+  Check ((Has $r.Out 'BRILLIANCE_SERVER_KERNELS=libr4d,spechub,loopk') -and
+         (Has $r.Out "RADIANCE_HOME=$loopHome;$shome")) "explicit list keeps support kernels and adds loopk:`n$($r.Out)"
+  [IO.File]::WriteAllText($loopProfile, "# looper-mode: flash-next`n" + [IO.File]::ReadAllText($pn))
+  $r = Serve @($loopProfile, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'home=unset')) "commented Looper options leave stock alone:`n$($r.Out)"
+  [IO.File]::WriteAllText($loopProfile, [IO.File]::ReadAllText($pn).Replace('libr4d,libref','libr4d,loopk'))
+  $r = Serve @($loopProfile, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -ne 0 -and (HasW $r.Out 'loopk requires a Looper profile')) "a bare loopk cannot select the shadow:`n$($r.Out)"
+  $rdna3 = Join-Path $etree 'rdna3'
+  New-Item -ItemType Directory (Join-Path $rdna3 'kernels') | Out-Null
+  [IO.File]::WriteAllText((Join-Path $rdna3 'kernels\libr3d.dll'), '')
+  [IO.File]::WriteAllText($loopProfile, $loopText)
+  $r = Serve @($loopProfile, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $rdna3 }
+  Check ($r.Rc -ne 0 -and (HasW $r.Out 'require RDNA4')) "host reference rows cannot serve a Looper GPU profile:`n$($r.Out)"
 
   # ======================================================================= the kernel plugins named (plugload-2612)
   # radiance only warns when a kernels: name matches no library, and loads on without it. serve.ps1
@@ -244,6 +276,27 @@ try {
   Check ($r.Rc -eq 0 -and (Has $r.Out 'home=unset') -and -not (Has $r.Out 'needs the kernel plugin')) "every named plugin here: the start goes on:`n$($r.Out)"
   $r = Serve @($pk, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $shome }
   Check ($r.Rc -eq 0 -and -not (Has $r.Out 'RADIANCE_HOME is set')) "a RADIANCE_HOME inside this Brilliance is not warned about:`n$($r.Out)"
+
+  # Each NemoChonk opt-in resolves by short name. The two stock architectures
+  # are distinct even though they share nano_r4d and the container arch tag.
+  $nemoFile = Join-Path $tmp 'stand-in.rad'
+  [IO.File]::WriteAllBytes($nemoFile, [byte[]]@(0))
+  [void][IO.Directory]::CreateDirectory((Join-Path $shome 'architectures'))
+  foreach ($dll in 'nano_r4d', 'libgeneric') {
+    [IO.File]::WriteAllBytes((Join-Path $shome "kernels\$dll.dll"), [byte[]]@(0))
+  }
+  foreach ($case in @(
+    @{ Name = 'nemochonk-flash-4card'; Arch = 'mistrallarge5'; Buses = '3,6,9,32' }
+    @{ Name = 'nemochonk-nano-ktq-2card'; Arch = 'nemochonk_ktq'; Buses = '3,9' }
+  )) {
+    $nemoArgs = @($case.Name, '-Exe', $estub, '-Model', $nemoFile, '-Bus', $case.Buses)
+    $r = Serve $nemoArgs @{ RADIANCE_HOME = $null }
+    Check ($r.Rc -ne 0 -and (HasW $r.Out "needs the architecture plugin $($case.Arch).dll") -and
+           -not (Has $r.Out 'home=')) "$($case.Name) missing architecture stops before launch:`n$($r.Out)"
+    [IO.File]::WriteAllBytes((Join-Path $shome "architectures\$($case.Arch).dll"), [byte[]]@(0))
+    $r = Serve $nemoArgs @{ RADIANCE_HOME = $null }
+    Check ($r.Rc -eq 0 -and (Has $r.Out 'home=unset')) "$($case.Name) uses the stock home:`n$($r.Out)"
+  }
 
   # ======================================================================= a caller's 2>&1 (5.1)
   # serve.ps1 ... -Check 2>&1 at a 5.1 prompt: radiance writes its lines to stderr, which used to

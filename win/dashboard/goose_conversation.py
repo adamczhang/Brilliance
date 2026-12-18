@@ -568,7 +568,21 @@ class Conversation:
     def collect_abandoned(self):
         for key, work in self.jobs(COPY_INTENT) + self.jobs(EDIT_INTENT):
             locator = Locator.read(work.get("locator"))
-            store_id = work.get("store_id") or locator.store_id
+            # Leave incomplete journal entries intact. Never infer ownership
+            # from a corrupt locator or a missing pre-fork inventory.
+            if work["intent"] == COPY_INTENT:
+                store_id = work.get("store_id")
+                before = work.get("before")
+                if (not valid_id(store_id) or (locator and locator.store_id != store_id)
+                        or (work.get("locator") is not None and not locator)
+                        or not isinstance(before, list) or not all(isinstance(s, str) for s in before)):
+                    continue
+            else:
+                checkpoint = Locator.read(work.get("checkpoint"))
+                if (not locator or not valid_id(work.get("source")) or not checkpoint
+                        or checkpoint.store_id != locator.store_id):
+                    continue
+                store_id = locator.store_id
             try:
                 with self.chat.stores.bind(store_id=store_id):
                     if work["intent"] == COPY_INTENT:

@@ -331,6 +331,47 @@ class ConversationTests(unittest.TestCase):
             self.assertEqual(self.workspace.exists(), identifier != two)
             self.assertEqual(self.native_root.exists(), identifier != two)
 
+    def test_malformed_conversation_journal_does_not_stall_cleanup(self):
+        self.seed()
+        bad_key = "a" * 32
+        with self.history.locked():
+            self.history.cleanup_write(bad_key, {"intent": "conversation-edit", "locator": None, "source": None})
+            self.history.cleanup_write("b" * 32, {"intent": "conversation-edit", "locator": NATIVE.json(),
+                                                  "source": "9" * 32})
+            self.history.cleanup_write("c" * 32, {"intent": "conversation-copy", "store_id": SOURCE})
+        with self.chat.lock:
+            self.chat.expire()
+        self.assertTrue(self.chat.cleanup_idle.wait(8))
+        with self.chat.lock:
+            self.assertFalse(self.chat.collecting)
+        record = self.chat.saved(SOURCE)
+        store_json(self.history.path(SOURCE), {**record, "updated": 0})
+        self.chat.saved()
+        eventually(lambda: not self.history.path(SOURCE).exists())
+        self.assertTrue(self.chat.cleanup_idle.wait(8))
+        self.assertTrue({bad_key, "b" * 32, "c" * 32}.issubset(self.history.cleanup_keys()))
+        with self.chat.lock:
+            self.assertFalse(self.chat.collecting)
+
+    def test_collect_resets_idle_state_after_unexpected_error(self):
+        with self.chat.lock:
+            self.chat.collecting = True
+            self.chat.cleanup_idle.clear()
+        original = self.chat.conversation.collect_abandoned
+
+        def fail():
+            raise RuntimeError("fixture unexpected error")
+
+        self.chat.conversation.collect_abandoned = fail
+        try:
+            with self.assertRaisesRegex(RuntimeError, "fixture unexpected error"):
+                self.chat.collect()
+        finally:
+            self.chat.conversation.collect_abandoned = original
+        self.assertTrue(self.chat.cleanup_idle.is_set())
+        with self.chat.lock:
+            self.assertFalse(self.chat.collecting)
+
 
 if __name__ == "__main__":
     unittest.main()

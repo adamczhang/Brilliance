@@ -1,5 +1,6 @@
 role	path	reason
 base	libr4d/r4d.h	Transitive header
+base	libr4d/r4d_ar_diagnostics.h	Windows checked exchange header included by r4d_ar_seq.h
 base	libr4d/r4d_ar_seq.h	Transitive header
 base	libr4d/r4d_ar_shards.h	Transitive header
 base	libr4d/r4d_ar_wide.h	Transitive header

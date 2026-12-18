@@ -30,6 +30,9 @@
 // land before the next launch, which the kernel boundary guarantees. All state is device-resident,
 // so a captured graph replays.
 #include <hip/hip_runtime.h>
+#if defined(_WIN32)
+#include "r4d_ar_diagnostics.h"
+#endif
 
 // Brilliance: what a collective's handshake does when its peer never answers -- a lockstep
 // violation, since reducing a slot the peer never filled would hand stale bytes on as a sum.
@@ -300,6 +303,26 @@ __device__ __forceinline__ unsigned int r4d_ar_ld(const unsigned int* p) {
 __device__ __forceinline__ void r4d_ar_st(unsigned int* p, unsigned int v) {
   __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
+#if defined(_WIN32)
+namespace r4d_diag {
+// The flag allocation includes the tail only when the host set this word.
+// One writer per block. Split the counts so we need no 64-bit host atomics.
+__device__ __forceinline__ void record(unsigned* flags, unsigned ctl, unsigned tail,
+                                       unsigned world, unsigned nbw, unsigned op, unsigned b,
+                                       unsigned peers, const unsigned* flag = nullptr,
+                                       const unsigned* ack = nullptr, unsigned expected = 0) {
+  if (op - first(world) >= operations(world) || b >= nbw ||
+      r4d_ar_ld(flags + ctl + enable_word) != enabled) return;
+  const Field field = flag ? reason(ack != nullptr, r4d_ar_ld(flag) == expected,
+                                    ack && r4d_ar_ld(ack) == expected) : exchanges;
+  unsigned* const p = flags + tail + offset(world, nbw, op, b) + 2u * field;
+  const unsigned old = r4d_ar_ld(p);
+  const unsigned next = old + peers;
+  r4d_ar_st(p, next);
+  if (next < old) r4d_ar_st(p + 1, r4d_ar_ld(p + 1) + 1u);
+}
+} // namespace r4d_diag
+#endif
 // Whether an instance already has a fault on record (its count, or either copy's magic).
 __device__ __forceinline__ bool r4d_ar_faulted(unsigned int* flags, unsigned int nbw) {
   const unsigned int* rec = flags + R4D_AR2_REC_OFF(nbw);
@@ -712,6 +735,10 @@ __device__ __forceinline__ bool r4d_archk_exchange(unsigned int* my_flags, unsig
           fast = true;
           t_arr = now;
         } else if (now - t_re > R4D_ARX_T_RE0) {
+#if defined(_WIN32)
+          r4d_diag::record(my_flags, R4D_AR2_CTL_OFF(nbw), R4D_AR2_FLAG_WORDS(nbw),
+                           2, nbw, op, b, 1, peer_flags + b, nullptr, s);
+#endif
           __hip_atomic_store(peer_flags + b, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
           ++c_re;
           t_re = now;
@@ -740,6 +767,10 @@ __device__ __forceinline__ bool r4d_archk_exchange(unsigned int* my_flags, unsig
           acked = true;
         } else if (now - t_re > per) {
           /* The peer may wait on this rank's flag (it never arrived there) or its ack. */
+#if defined(_WIN32)
+          r4d_diag::record(my_flags, R4D_AR2_CTL_OFF(nbw), R4D_AR2_FLAG_WORDS(nbw),
+                           2, nbw, op, b, 1, peer_flags + b, ack_out, s);
+#endif
           __hip_atomic_store(peer_flags + b, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
           r4d_ar_st(ack_out, s);
           ++c_re;
@@ -839,6 +870,12 @@ __device__ __forceinline__ bool r4d_archk_exchange(unsigned int* my_flags, unsig
     if (cmd & R4D_ARX_LEAVE) break;
     if (!(cmd & (R4D_ARX_CHECK | R4D_ARX_RESEND))) __builtin_amdgcn_s_sleep(1);
   }
+#if defined(_WIN32)
+  // All blocks participate. Only block zero checks the switch on a clean exchange.
+  if (tid == 0 && b == 0)
+    r4d_diag::record(my_flags, R4D_AR2_CTL_OFF(nbw), R4D_AR2_FLAG_WORDS(nbw),
+                     2, nbw, op, b, gridDim.x);
+#endif
   if (tid == 0 && (c_rq | c_rs | c_re | c_ack)) {
     unsigned int* const k = my_flags + R4D_AR2_CNT_OP_OFF(nbw, op) + 4u * b;
     if (c_rq) r4d_ar_st(k + R4D_AR2_CNT_RQ, r4d_ar_ld(k + R4D_AR2_CNT_RQ) + c_rq);

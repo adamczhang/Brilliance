@@ -1,0 +1,36 @@
+# Brilliance profile: NemoChonk Flash 422B-A24B Preview IQ8R with MTP
+# EXPERIMENTAL. 4 x 32 GiB RDNA4, one text session, two-token MTP.
+# Experts beyond VRAM, 12 GiB pinned and 16 GiB ordinary RAM load from the local SSD.
+# Mistral 5 Ecosystem Open-Weight License. See docs/NEMOCHONK.md.
+# SHA-256 79024f1d1b2c28d33f7f1c7f1496dceba3e5b79366f98f0444d769a775cc5d23
+# brilliance-fetch: EuLocal-Ai/NemoChonk-Flash-422B-A24B-IQ8R-Radiance 68675b76221ad90de109982d763fd0b489ea6e60 nemochonk-flash-422b-a24b-preview-iq8r.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: nano_r4d,libr4d,libgeneric,libavx,libref
+  process-per-card: false
+memory:
+  gpu-headroom-mib: 1536
+scheduler:
+  load-timeout: 1200s
+models:
+  nemochonk-flash:
+    model: D:/models/hf/EuLocal-Ai/NemoChonk-Flash-422B-A24B-IQ8R-Radiance/nemochonk-flash-422b-a24b-preview-iq8r.rad
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 12288
+    expert-ram-mib: 16384
+    weights-disk-tier: true
+    max-model-len: 16384
+    max-num-seqs: 1
+    max-num-batched-tokens: 256
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 2
+    draft-window: fixed
+    mm-max-patches: 0
+    temp: 0.7
+    top-p: 0.95
+    reasoning-effort: low
+    reasoning-effort-budgets: {"low":{"max-tokens":128}}

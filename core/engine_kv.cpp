@@ -8,6 +8,7 @@
 #include "engine_hostmem.h"
 #if defined(_WIN32)
 #include "brt/card_store.h"
+#include "os/host_budget.h"
 #include "device/pin_snapshot.h"
 #endif
 #include "kld.h"
@@ -66,6 +67,27 @@
 #include <chrono>
 
 namespace rad {
+
+const char* checkpoint_kind(const KVManager& kv) {
+    if (!kv.has_window_snapshot()) return "linear-state";
+    for (const auto& p : kv.plans())
+        if (p.stateful()) return "linear-state + sliding-window";
+    return "sliding-window";
+}
+
+int refuse_pinned_checkpoints(int64_t n, int64_t slot, const char* what, bool sized_auto,
+                              const std::string& reason) {
+    const bool sized = n <= INT64_MAX / slot;
+    RAD_ERR("checkpoint slots: %lld %s snapshot(s)%s of %s are %s of pinned host "
+            "memory, which %s. Lower --checkpoint-slots (a larger "
+            "--checkpoint-interval needs fewer for the same context), or pass "
+            "--checkpoint-slots 0 to serve with no %s snapshot, every prefix hit on "
+            "this model then prefilling from the start", (long long)n, what,
+            sized_auto ? " (auto)" : "",
+            humanb(slot).c_str(), sized ? humanb(slot * n).c_str() : "more than 8 EiB",
+            reason.c_str(), what);
+    return RAD_E_NOMEM;
+}
 
 StartupStatus Engine::configure_kv() {
 #if defined(_WIN32)
@@ -149,6 +171,17 @@ StartupStatus Engine::configure_kv() {
     KVStreamHostUse stream_host;
     for (auto& r : ranks_) kvstream_host_add(&stream_host, r->kv);
     if (stream_host.sum.host_bytes > 0) {
+#if defined(_WIN32)
+        int64_t slot = 0;
+        for (const auto& r : ranks_) {
+            const int64_t shard = r->kv.checkpoint_bytes();
+            if (shard < 0 || shard > INT64_MAX - slot) return RAD_E_INVAL;
+            slot += shard;
+        }
+        const int64_t still = pending_kv_pins(slot, std::max<int64_t>(0, cfg_.checkpoint_slots));
+        if (still < 0) return RAD_E_INVAL;
+        RAD_TRY(kvstream_host_gate(stream_host, (int)ranks_.size(), still, host_margin_bytes()));
+#else
         const int64_t MiB = (int64_t)1 << 20;
         int64_t still = cfg_.prefix_cache_mib * MiB + late_step_host_bytes_;
         for (auto& r : ranks_) still += arena_host_bytes(r->program);
@@ -160,6 +193,7 @@ StartupStatus Engine::configure_kv() {
                          : CheckpointStore::staging_bytes_for(slot, (int)cfg_.checkpoint_staging_slots);
         }
         RAD_TRY(kvstream_host_gate(stream_host, (int)ranks_.size(), still, host_headroom_bytes()));
+#endif
     }
     for (auto& r : ranks_) {
         LogRank lr(r->index);
@@ -218,18 +252,15 @@ StartupStatus Engine::configure_kv() {
         int64_t slot = 0;
         for (size_t i = 0; i < ranks_.size(); ++i) {
             shard_off[i] = slot;
-#if defined(_WIN32) && defined(BRL_BRT_THREADED)
-            if (threaded_ && (ranks_[i]->kv.checkpoint_bytes() < 0 ||
-                              ranks_[i]->kv.checkpoint_bytes() > INT64_MAX - slot)) return RAD_E_INVAL;
+#if defined(_WIN32)
+            if (ranks_[i]->kv.checkpoint_bytes() < 0 ||
+                ranks_[i]->kv.checkpoint_bytes() > INT64_MAX - slot) return RAD_E_INVAL;
 #endif
             slot += ranks_[i]->kv.checkpoint_bytes();
         }
         /* A slot holds linear state, a trunk's window (KVGroupPlan::win_snap), or both; a block
          * drafter's window rides beside a trunk's window where the engine snapshots it. */
-        bool linear = false;
-        for (const KVGroupPlan& p : ranks_[0]->kv.plans()) linear = linear || p.stateful();
-        const char* what = !ranks_[0]->kv.has_window_snapshot() ? "linear-state"
-                           : linear ? "linear-state + sliding-window" : "sliding-window";
+        const char* what = checkpoint_kind(ranks_[0]->kv);
         /* The drafter's window in the slot (--checkpoint-draft-window, or a model with no linear
          * state): say what it costs, and when the flag asked for it and nothing carries it. */
         {
@@ -307,6 +338,54 @@ StartupStatus Engine::configure_kv() {
             return RAD_E_STATE;
         }
 #endif
+#if defined(_WIN32)
+        // The pools and any stream mirrors are already resident. Reprice
+        // the remaining pins after the weight sweep, even with no store.
+        const int64_t still = pending_kv_pins(slot, 0);
+        if (still < 0) return RAD_E_INVAL;
+        if (ppc_) {
+            // kv.ck_slots equalizes counts, but the ranks can have different
+            // shard sizes and each sees the same machine's Available RAM.
+            const int64_t one = pending_kv_pins(slot, 1);
+            if (one < still) return RAD_E_INVAL;
+            const bool disk = !cfg_.checkpoint_dir.empty();
+            const hb::KvRank mine{meminfo_bytes("MemAvailable"), host_margin_bytes(), still,
+                                  disk ? 0 : one - still, disk ? one - still : 0};
+            std::vector<hb::KvRank> peers(ppc_->world());
+            RAD_TRY(ppc_->agree_all("kv.host.pins", &mine, sizeof mine, peers.data()));
+            const int64_t fit = hb::job_checkpoint_slots(peers, n);
+            if (fit < 0 || (!sized_auto && fit < n)) {
+                RAD_ERR("checkpoint slots: all ranks together cannot keep the Windows host reserve. "
+                        "Lower --host-pool-mib or use --checkpoint-slots auto");
+                return RAD_E_NOMEM;
+            }
+            if (fit < n) {
+                RAD_WARN("checkpoint slots: Windows Available RAM across all ranks limits auto "
+                         "to %lld of %lld slots", (long long)fit, (long long)n);
+                cfg_.checkpoint_slots = n = fit;
+            }
+        }
+#endif
+        auto checkpoint_room = [&](int64_t bytes, std::string* why) {
+#if defined(_WIN32)
+            return lockable_room(bytes, still, host_margin_bytes(), false, why);
+#else
+            std::string limit;
+            const int64_t margin = host_reserve_for_floor(
+                bytes, lockable_bytes(late_step_host_bytes_, host_headroom_bytes(), &limit),
+                host_headroom_bytes());
+            return lockable_room(bytes, late_step_host_bytes_, margin, false, why);
+#endif
+        };
+#if defined(_WIN32)
+        if (!slot || !n || !cfg_.prefix_cache) {
+            std::string why;
+            if (!checkpoint_room(0, &why)) {
+                RAD_ERR("host memory after loading weights: %s", why.c_str());
+                return RAD_E_NOMEM;
+            }
+        }
+#endif
         if (slot > 0 && n > 0 && cfg_.prefix_cache) {
             if (!cfg_.checkpoint_dir.empty()) {
                 const int64_t stride = align_up(slot, DirectFile::alignment());
@@ -323,11 +402,8 @@ StartupStatus Engine::configure_kv() {
                     return err;
                 };
                 if (!sized) return refuse_disk("exceeds addressable file size");
-                std::string why, guard_why;
-                const int64_t marg = host_reserve_for_floor(
-                    stage_bytes, lockable_bytes(late_step_host_bytes_, host_headroom_bytes(), &guard_why),
-                    host_headroom_bytes());
-                if (!lockable_room(stage_bytes, late_step_host_bytes_, marg, false, &why))
+                std::string why;
+                if (!checkpoint_room(stage_bytes, &why))
                     return refuse_disk("staging ring does not fit in pinned host memory: " + why);
                 const bool force_buffered = cfg_.checkpoint_io == "buffered";
                 const int drc = ck_store_.open_disk(cfg_.checkpoint_dir.c_str(), slot, n,
@@ -349,26 +425,11 @@ StartupStatus Engine::configure_kv() {
                  * makes visible. Either stops startup. */
                 const bool sized = n <= INT64_MAX / slot;
                 auto refuse = [&](const std::string& reason) {
-                    RAD_ERR("checkpoint slots: %lld %s snapshot(s)%s of %s are %s of pinned host "
-                            "memory, which %s. Lower --checkpoint-slots (a larger "
-                            "--checkpoint-interval needs fewer for the same context), or pass "
-                            "--checkpoint-slots 0 to serve with no %s snapshot, every prefix hit on "
-                            "this model then prefilling from the start", (long long)n, what,
-                            sized_auto ? " (auto)" : "",
-                            humanb(slot).c_str(), sized ? humanb(slot * n).c_str() : "more than 8 EiB",
-                            reason.c_str(), what);
-                    return RAD_E_NOMEM;
+                    return refuse_pinned_checkpoints(n, slot, what, sized_auto, reason);
                 };
                 if (!sized) return refuse("no host has");
                 std::string why;
-                /* The same reserve rule the sizing used, or a count that auto could fit by giving the
-                 * reserve back would be refused a few lines after it was chosen. */
-                std::string guard_why;
-                const int64_t want_bytes = slot * n;
-                const int64_t marg = host_reserve_for_floor(
-                    want_bytes, lockable_bytes(late_step_host_bytes_, host_headroom_bytes(), &guard_why),
-                    host_headroom_bytes());
-                if (!lockable_room(want_bytes, late_step_host_bytes_, marg, false, &why))
+                if (!checkpoint_room(slot * n, &why))
                     return refuse("does not fit: " + why);
 #if defined(_WIN32)
                 if (guard) {

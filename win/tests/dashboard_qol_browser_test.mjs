@@ -170,6 +170,9 @@ try {
     "destination: JSON.parse(init.body).destination || 'C:/fixture', free_bytes: 2000, confirmation: 'test'})" });
   await evalPage("Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.__copied=text}}})");
   await press("#open-welcome");
+  assert.equal(await evalPage($("#welcome-developer") + ".open"), false);
+  await press("#welcome-developer > summary");
+  assert(await visible("#welcome-copy"));
   await press("#welcome-copy");
   await wait(() => evalPage("Boolean(window.__copied)"), "copy prompt");
   for (const [selector, title] of [['[data-welcome-doc="server"]', "SERVER.md"], ["#welcome-readme", "README.txt"]]) {
@@ -225,7 +228,7 @@ try {
   const review = await evalPage(`({ title: ${$("#download-title")}.textContent, confirm: ${$("#confirm-download")}.textContent,
     fit: ${$("#download-fit")}.textContent })`);
   assert.match(review.title, /MiniCPM5-2B/, JSON.stringify(review));
-  assert.match(review.fit, /Fits this PC/, JSON.stringify(review));
+  assert.match(review.fit, /Likely fits/, JSON.stringify(review));
   await evalPage($("#close-download") + ".click()");
   await wait(() => evalPage("!" + $("#download") + ".open"), "review cancelled");
   assert.equal(await calls("^/api/launch$"), 0);
@@ -266,7 +269,7 @@ try {
     profile: row.dataset.profile, badge: row.querySelector(".fit-badge")?.textContent || "",
     start: Boolean(row.querySelector(".start-here")), reason: row.querySelector(".fit-reason")?.textContent || "" }))`);
   const fitting = await wait(async () => { const list = await rows(); return list.length && list; }, "recommended rows");
-  assert(fitting.every((row) => row.badge === "Fits this PC"), JSON.stringify(fitting));
+  assert(fitting.every((row) => row.badge === "Likely fits"), JSON.stringify(fitting));
   assert(!fitting.some((row) => row.profile === "flashnext-4card"), "a 4-card profile shown on a one-card PC");
   assert(fitting.find((row) => row.profile === "minicpm5-2b-1card")?.start, "starter not marked");
   assert.equal(await text("#model-list > p.hint"), "Host memory estimated: machine report unavailable. Pin caps are unknown.");
@@ -278,7 +281,7 @@ try {
   assert.equal(four.badge, "Needs more hardware");
   assert.equal(four.reason, "Needs 4 GPUs (this PC has 1).");
   await evalPage($("#show-unfit") + ".click()");
-  await evalPage(`${$('[data-filter="detected"]')}.click()`);
+  await evalPage(`${$('[data-filter="local"]')}.click()`);
   assert.match(await text("#model-list"), /^No model files on this PC yet\./);
   assert.doesNotMatch(await text("#model-list"), /Host memory estimated|Pin caps/);
   assert(!(await visible("#fit-toggle")), "the filter shows outside Recommended");
@@ -342,12 +345,17 @@ try {
   pass("load-progress", load.detail);
 
   // 9. A failed load names its cause and a next step.
-  const failed = `(s) => ({ ...s, stage: "failed", ready: false, message: "The server exited. See the server log.",
+  const failed = `(s) => ({ ...s, stage: "failed", profile: "previous-model", ready: false, message: "The server exited. See the server log.",
     cause: { cause: "vram", summary: "The model didn't fit in GPU memory.", next: "Choose a smaller model or a shorter context.", line: "hipErrorOutOfMemory" } })`;
   await open({ "/api/status": failed }, "#running-model");
-  const cause = await wait(async () => { const t = await text("#launch-message"); return /^Loading failed/.test(t) && t; }, "failure cause");
-  assert.equal(cause, "Loading failed. The model didn't fit in GPU memory. Choose a smaller model or a shorter context. The startup log below has the details.");
-  assert(await evalPage($("#launch-message") + ".classList.contains('error')"));
+  const cause = await wait(async () => { const t = await text("#running-message"); return /^previous-model · Loading failed/.test(t) && t; }, "failure cause");
+  assert.equal(cause, "previous-model · Loading failed. The model didn't fit in GPU memory. Choose a smaller model or a shorter context. The startup log below has the details.");
+  assert(await evalPage($("#running-message") + ".classList.contains('error')"));
+  await wait(() => visible("#model-list .catalog-row"), "library available after failed load");
+  await evalPage($("#model-list .catalog-row") + ".click()");
+  assert.equal(await text("#launch-message"), "", "the next selection does not inherit an engine error");
+  assert.equal(await text("#running-message"), cause);
+  assert.match(await text("#last-attempt-info"), /previous-model.*GPU memory/);
   assert(!(await visible("#load-progress")));
   pass("load-failure-cause", "vram cause and next step");
 
@@ -358,7 +366,7 @@ try {
   await wait(async () => (await evalPage(`document.querySelectorAll("#model-list .catalog-row").length`)) > 0, "list (context hint)");
   await evalPage(`${$('[data-filter="all"]')}.click()`);
   await evalPage(`document.querySelector('#model-list .catalog-row[data-profile="minicpm5-2b-1card"]').click()`);
-  await evalPage($("#load-settings") + ".open = true");
+  await evalPage($("#context-picker") + ".open = true");
   const hint = async (value) => {
     await evalPage(`(() => { const f = ${$("#context")}; f.value = ${JSON.stringify(value)}; f.dispatchEvent(new Event("input")); })()`);
     return visible("#context-hint");
@@ -382,8 +390,8 @@ try {
   await open({ "/api/chat": withContext(8192) }, "#chat");
   await wait(() => visible("#context-size-note"), "small-context notice");
   await evalPage($("#context-size-note button") + ".click()");
-  await wait(async () => await evalPage("location.hash") === "#models" && await evalPage($("#load-settings") + ".open"), "Local Models with Advanced open");
-  pass("small-context-warnings", "hint at <16,384; notice at 8,192 and 16,384, none at 32,768; button opens Advanced");
+  await wait(async () => await evalPage("location.hash") === "#models" && await evalPage($("#context-picker") + ".open"), "Local Models with Context open");
+  pass("small-context-warnings", "hint at <16,384; notice at 8,192 and 16,384, none at 32,768; button opens Context");
 
   // 9c. The first start of an unpacked copy shows the launcher's note (dashboard.py first_start_note: the
   // launcher's decision and its 20 s of engine-log silence) beside the time, in "Starting the model".

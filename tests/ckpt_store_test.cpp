@@ -672,6 +672,45 @@ TEST(free_during_active_restore_defers_recycling_until_finish_restore) {
     store.close();
 }
 
+TEST(checkpoint_list_failed_writer_fence_stops_staging_until_close) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+    Gate gate;
+    CheckpointStore store;
+    REQUIRE_EQ(store.open_disk(td.path.c_str(), 8192, 2, 1, true, true), RAD_OK);
+    const int32_t slot = store.alloc(), other = store.alloc();
+    REQUIRE(slot >= 0 && other >= 0);
+    store.set_save_sync_fail_hook([&](int32_t) {
+        gate.block_here();
+        return true;
+    });
+    CheckpointStore::SaveHandle sh;
+    REQUIRE_EQ(store.begin_save(slot, &sh), RAD_OK);
+    fill_pattern(sh.ptr, 8192, 0x42);
+    store.commit_save(sh);
+    gate.wait_entered();
+    CheckpointStore::RestoreHandle hit;
+    const int rc = store.acquire_restore(slot, &hit);
+    gate.open();
+    REQUIRE_EQ(rc, RAD_OK);
+    REQUIRE(hit.from_staging);
+    store.drain();
+    CHECK(store.write_failed(slot));
+    CHECK_EQ(store.disk_writes(), 0ull);
+    store.finish_restore(hit);
+
+    CheckpointStore::RestoreHandle rh;
+    CHECK_EQ(store.acquire_restore(slot, &rh), RAD_E_DEVICE);
+    store.free(slot);
+    CHECK_EQ(store.begin_save(other, &sh), RAD_E_DEVICE);
+    CHECK_EQ(store.backpressure_skips(), 0ull);
+    store.close();
+
+    REQUIRE_EQ(store.open_disk(td.path.c_str(), 8192, 1, 1, true, true), RAD_OK);
+    REQUIRE_EQ(store.begin_save(store.alloc(), &sh), RAD_OK);
+    store.abort_save(sh);
+}
+
 TEST(write_failed_slot_reports_error_and_retires_cleanly) {
     TempDir td;
     REQUIRE(!td.path.empty());

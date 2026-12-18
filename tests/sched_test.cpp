@@ -14975,6 +14975,40 @@ TEST(publish_prefix_trims_sparing_the_just_published_chain) {
     CHECK_EQ(f.pc.spared_trims[0].n_entries, 4ll);
 }
 
+TEST(vision_tower_refusal_closes_only_the_pass_and_allows_more_text) {
+    for (int status : {RAD_E_NOMEM, RAD_E_IO}) {
+        Fixture f;
+        f.cfg.prefill_interleave = 2;
+        REQUIRE_OK(f.start());
+        const auto text = f.submit(4, 16);
+        f.step_commit();
+        std::shared_ptr<mm::Item> a, b;
+        const auto failed = f.submit_unencoded(160, 8, &a);
+        const auto next = f.submit_unencoded(160, 8, &b);
+        f.step_commit();
+        std::vector<std::shared_ptr<mm::Item>> items;
+        f.sch.take_encodes(&items);
+        REQUIRE_EQ(items.size(), 2u);
+        f.sch.fail_encodes({{a.get(), 0, 1}}, status);
+        f.sch.requeue_encodes(&items);
+        f.sch.encodes_done(0, 0);
+        CHECK(a->cancelled.load() && !b->cancelled.load());
+        CHECK(f.sch.find(failed)->state == ReqState::Failed);
+        CHECK_EQ(f.sch.find(failed)->finish_reason, std::string("vision_tower_unavailable"));
+        CHECK(f.sch.find(next)->state == ReqState::Waiting);
+        f.step_commit();
+        CHECK_EQ(f.sch.find(text)->output.size(), 3u);
+        f.sch.take_encodes(&items);
+        REQUIRE_EQ(items.size(), 1u);
+        CHECK(items[0] == b);
+        REQUIRE_OK(f.sch.cancel(next));
+        f.sch.fail_encodes({{b.get(), 0, 1}}, status);
+        f.sch.encodes_done(0, 0);
+        CHECK(f.sch.find(next)->state == ReqState::Cancelled);
+        CHECK_EQ(f.sch.metrics().failed, 1);
+    }
+}
+
 TEST(cancelled_multimodal_request_prunes_queued_and_requeued_encodes) {
     Fixture f;
     f.cfg.prefill_interleave = 2;

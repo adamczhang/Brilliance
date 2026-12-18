@@ -4,6 +4,12 @@
 #include "os/host_budget.h"
 
 namespace rad {
+/* The allocation ABI returns a pointer and the free ABI returns void. A
+ * pass-scoped pin may recover only from a known memory refusal. Clear before
+ * the synchronous call and read immediately on the calling thread. */
+enum class PinOutcome { Unknown, Refused, CheckingRelease, Released };
+inline thread_local PinOutcome pin_outcome = PinOutcome::Unknown;
+
 hb::Snapshot device_pin_snapshot();
 hb::Snapshot brt_pin_snapshot();
 

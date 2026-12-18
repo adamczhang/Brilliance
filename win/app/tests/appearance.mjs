@@ -221,6 +221,8 @@ try {
     ["Brilliance! Desktop App", "Agent-driven", "Brilliance! Server"]);
   assert.equal(await evaluate("document.querySelector('.welcome-cards > section:first-child p').textContent"),
     "Chat with an AI model that runs on your own Radeon card. Nothing leaves this PC.");
+  assert.equal(await evaluate("document.querySelector('#welcome-developer').open"), false);
+  await click("#welcome-developer > summary");
   const promptCopy = await evaluate("(" + (async () => {
     const prompt = document.querySelector("#welcome-prompt");
     let copied;
@@ -271,6 +273,7 @@ try {
         await capture(`${theme}-${width}-${id}`);
       }
       await click("#open-welcome");
+      if (!await evaluate("document.querySelector('#welcome-developer').open")) await click("#welcome-developer > summary");
       assert.equal(await auditWordmarks("#welcome"), 3);
       assert.deepEqual(await evaluate(`(() => {
         const readme = document.querySelector('#welcome-readme');

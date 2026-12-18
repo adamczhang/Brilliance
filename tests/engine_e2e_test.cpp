@@ -26,6 +26,7 @@
 #include "decision_e2e.h"
 #include "tiny_golden.h"
 #include "lfm3_golden.h"
+#include "nemochonk_golden.h"
 
 #include "mm/media.h"
 #include "server/oai.h"
@@ -1189,7 +1190,8 @@ void check_ppc_matches_threads(int tp) {
     const std::string base = radtest::tmp_path("ppc" + std::to_string(tp) + ".log");
     std::string log;
     const std::vector<std::string> ppc =
-        seam_replies({ "BRILLIANCE_DEVICE=host", "BRILLIANCE_PPC_LOG=" + base }, tp,
+        seam_replies({ "BRILLIANCE_DEVICE=host", "BRILLIANCE_PPC_LOG=" + base,
+                       "BRILLIANCE_RANK_TIMING=1" }, tp,
                      { "--process-per-card" }, &log, model);
     REQUIRE_EQ(threads.size(), (size_t)7);
     if (ppc.size() != 7) {
@@ -1199,6 +1201,14 @@ void check_ppc_matches_threads(int tp) {
                     tail(tiny::read_text(base + ".rank" + std::to_string(r) + ".log"), 30).c_str());
     }
     REQUIRE_EQ(ppc.size(), (size_t)7);
+    const auto run = log.find("rank-arrival run=");
+    REQUIRE(run != std::string::npos);
+    const auto rank_field = log.find(" rank=", run);
+    REQUIRE(rank_field != std::string::npos);
+    const std::string timing = log.substr(run, rank_field - run);
+    CHECK(has(log, timing + " rank=0 world=" + std::to_string(tp)));
+    CHECK(has(log, "phase=prefill tokens="));
+    CHECK(has(log, "phase=decode tokens="));
     CHECK_EQ(threads.back(), std::string("threaded"));
     CHECK(has(ppc.back(), "process-per-card seam: "));
     for (size_t i = 0; i + 1 < threads.size(); ++i) {
@@ -1212,6 +1222,7 @@ void check_ppc_matches_threads(int tp) {
      * prefix hit's restore, the three release kinds, and sampler packets; and left on STOP. */
     for (int r = 1; r < tp; ++r) {
         const std::string fl = tiny::read_text(base + ".rank" + std::to_string(r) + ".log");
+        CHECK(has(fl, timing + " rank=" + std::to_string(r) + " world=" + std::to_string(tp)));
         for (const char* w : { "MODEL", "SAMPLER", "SPAN", "ADVANCE", "CLEARS", "SAVES", "RESTORES",
                                "KV_MARKS", "STOP" })
             if (!has(fl, w)) {
@@ -1972,6 +1983,36 @@ TEST(lfm3_iq8r_container_tracks_the_bf16_one) {
 /* (Inkling 2 end-to-end golden check was permanently blocked by ~3 nat bf16 drift; removed
  * unconditional skip and orphan inkling2_logp_golden.h.) */
 
+static void check_golden(const TinyGold& g, const std::string& top) {
+    struct Top { int32_t id; float lp; };
+    const size_t row = 16 * sizeof(Top);
+    REQUIRE_EQ(top.size(), (size_t)(kTinyGoldPositions - 1) * row);
+    int bad = 0;
+    double worst = 0;
+    for (int p = 0; p + 1 < kTinyGoldPositions; ++p) {
+        Top t;
+        std::memcpy(&t, top.data() + (size_t)p * row, sizeof t);
+        REQUIRE(std::isfinite(t.lp));
+        if (t.id == g.id[p][0]) {
+            worst = std::max(worst, (double)std::fabs(t.lp - g.logp[p][0]));
+            bad += std::fabs(t.lp - g.logp[p][0]) > 0.2f;
+            continue;
+        }
+        /* A near tie in transformers' own ranking may fall either way. */
+        float lp_mine = -1e30f;
+        for (int k = 0; k < kTinyGoldTop; ++k) if (g.id[p][k] == t.id) lp_mine = g.logp[p][k];
+        if (g.logp[p][0] - lp_mine > 0.2f) {
+            ++bad;
+            fprintf(stderr, "    %s at %d: top token %d, transformers' is %d\n", g.family, p,
+                    t.id, g.id[p][0]);
+        }
+    }
+    if (bad || worst > 0.2)
+        fprintf(stderr, "    %s: %d position(s) off, largest log-probability gap %g\n",
+                g.family, bad, worst);
+    CHECK_EQ(bad, 0);
+}
+
 TEST(each_family_computes_what_transformers_computes) {
     World& w = world();
     REQUIRE(w.ok);
@@ -1997,33 +2038,48 @@ TEST(each_family_computes_what_transformers_computes) {
         const std::string out = d / family;
         Ran r = radiance(model, { "--kld-record", out, "--kld-corpus", d / "corpus.jsonl" });
         REQUIRE_RAN(r);
-        const std::string top = tiny::read_text(out + "/top.bin");
-        struct Top { int32_t id; float lp; };
-        const size_t row = 16 * sizeof(Top);
-        REQUIRE_EQ(top.size(), (size_t)(kTinyGoldPositions - 1) * row);
-        int bad = 0;
-        double worst = 0;
-        for (int p = 0; p + 1 < kTinyGoldPositions; ++p) {
-            Top t;
-            std::memcpy(&t, top.data() + (size_t)p * row, sizeof t);
-            if (t.id == g.id[p][0]) {
-                worst = std::max(worst, (double)std::fabs(t.lp - g.logp[p][0]));
-                bad += std::fabs(t.lp - g.logp[p][0]) > 0.2f;
-                continue;
-            }
-            /* A near tie in transformers' own ranking may fall either way. */
-            float lp_mine = -1e30f;
-            for (int k = 0; k < kTinyGoldTop; ++k) if (g.id[p][k] == t.id) lp_mine = g.logp[p][k];
-            if (g.logp[p][0] - lp_mine > 0.2f) {
-                ++bad;
-                fprintf(stderr, "    %s at %d: top token %d, transformers' is %d\n", g.family, p,
-                        t.id, g.id[p][0]);
-            }
+        check_golden(g, tiny::read_text(out + "/top.bin"));
+    }
+}
+
+/* A small Mistral checkpoint with GDP, sparse MQA, wide residuals and shortcut MXFP4 MoE.
+ * Keep the conversions local so unrelated engine tests never build this fixture. The weights
+ * hash ties all three forward passes to the same independent float32 reference. */
+TEST(nemochonk_checkpoint_and_containers_match_float32) {
+    tiny::TempDir d("e2e_nano", std::getenv("RAD_E2E_KEEP") != nullptr);
+    REQUIRE(d.ok());
+    if (std::getenv("RAD_E2E_KEEP"))
+        fprintf(stderr, "    Nano checkpoint kept in %s\n", d.path.c_str());
+    const std::string ckpt = d / "nemochonk";
+    REQUIRE_EQ(mkdir(ckpt.c_str(), 0755), 0);
+    REQUIRE(tiny::write_nemochonk(ckpt, {}));
+    REQUIRE_EQ(fnv1a(tiny::read_text(ckpt + "/consolidated.safetensors")), kNemoChonkGold.weights_fnv);
+    REQUIRE(World::write_corpus(d / "corpus.jsonl", { kTinyGoldPrompt }));
+
+    std::string baseline;
+    for (const std::string kind : { "checkpoint", "native", "iq8r" }) {
+        const std::string model = kind == "checkpoint" ? ckpt : d / (kind + ".rad");
+        if (kind != "checkpoint") {
+            // The synthetic checkpoint has no MTP head. Native preserves the original encodings.
+            std::vector<std::string> args{ RAD_E2E_CONVERT, "--cpu", ckpt, "-o", model, "--max-spec", "0" };
+            if (kind == "iq8r")
+                args.insert(args.end(), { "--recipe", RAD_E2E_RECIPES "/nemochonk-nano-iq8r.recipe",
+                                          "--set", "quantization_config.quant_method=w8a8",
+                                          "--set", "quantization_config.fmt=fwht128" });
+            Ran conv;
+            conv.status = tiny::run(args, engine_env(), &conv.log);
+            REQUIRE_RAN(conv);
+            // Two GDP pairs, three attention projections, two dense and two pairs of MoE projections.
+            if (kind == "iq8r") REQUIRE(has(conv.log, " 13 quantised by the recipe"));
         }
-        if (bad || worst > 0.2)
-            fprintf(stderr, "    %s: %d position(s) off, largest log-probability gap %g\n",
-                    g.family, bad, worst);
-        CHECK_EQ(bad, 0);
+        const std::string out = d / (kind + ".rec");
+        Ran r = radiance(model, { "--kld-record", out, "--kld-corpus", d / "corpus.jsonl" });
+        REQUIRE_RAN(r);
+        const std::string top = tiny::read_text(out + "/top.bin");
+        check_golden(kNemoChonkGold, top);
+        if (kind == "checkpoint") baseline = top;
+        if (kind == "native") CHECK(top == baseline);
+        if (kind == "iq8r") CHECK(top != baseline);
     }
 }
 

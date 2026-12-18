@@ -338,7 +338,7 @@ const char* kAcceptedCommon[] = {
     "model", "stream", "stream_options", "usage", "n", "seed", "stop", "max_tokens",
     "max_completion_tokens", "max_output_tokens", "max_new_tokens", "n_predict",
     "min_tokens", "stop_token_ids",
-    "temperature", "top_p", "top_k", "min_p", "typical_p", "typ_p",
+    "temperature", "thinking_temperature", "top_p", "top_k", "min_p", "typical_p", "typ_p",
     "presence_penalty", "frequency_penalty", "repetition_penalty", "repeat_penalty",
     "repeat_last_n", "xtc_probability", "xtc_threshold",
     "dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n",
@@ -623,6 +623,7 @@ constexpr double kInf = std::numeric_limits<double>::infinity();
 
 const SamplerRange kSamplerRanges[] = {
     { "temperature",        0.0,  2.0,  false, nullptr },
+    { "thinking_temperature", 0.0, 2.0, false, nullptr },
     { "top_p",              0.0,  1.0,  true,  "must be in (0, 1]" },
     { "top_k",              0.0,  kInf, false,
       "must be >= 0 (0 samples from the 1024 most likely tokens, the sampler's candidate width)" },
@@ -645,6 +646,10 @@ const SamplerRange kSamplerRanges[] = {
 /* Tested as "inside the range" so a NaN (which a flag can parse, though JSON cannot carry one)
  * fails every row. */
 bool sampler_value_ok(const char* field, double v, std::string* why) {
+    if (v > 0.0 && v < 1e-6 && !std::strcmp(field, "thinking_temperature")) {
+        if (why) *why = "must be 0 or in [1e-6, 2]";
+        return false;
+    }
     for (const SamplerRange& r : kSamplerRanges) {
         if (std::strcmp(r.field, field)) continue;
         const bool in = (r.lo_open ? v > r.lo : v >= r.lo) && v <= r.hi;
@@ -738,6 +743,7 @@ static int apply_sampler_order(const json& b, SamplingParams* sp, ApiError* err)
     if (!listed(TYP))  sp->typical_p = 1.0f;
     if (!listed(XTC))  sp->xtc_probability = 0.0f;
     if (!listed(TEMP) && sp->temp > 0.0f) sp->temp = 1.0f;
+    if (!listed(TEMP) && sp->thinking_temp > 0.0f) sp->thinking_temp = 1.0f;
 
     bool on[N_STAGE] = {};
     on[PEN]  = sp->rep_penalty != 1.0f || sp->freq_penalty != 0.0f || sp->pres_penalty != 0.0f;
@@ -747,8 +753,9 @@ static int apply_sampler_order(const json& b, SamplingParams* sp, ApiError* err)
     on[MINP] = sp->min_p > 0.0f;
     on[TYP]  = sp->typical_p < 1.0f;
     on[XTC]  = sp->xtc_probability > 0.0f;
-    on[TEMP] = sp->temp > 0.0f && sp->temp != 1.0f;
-    if (sp->temp <= 0.0f) return RAD_OK;     /* greedy: no order to honour */
+    on[TEMP] = (sp->temp > 0.0f && sp->temp != 1.0f) ||
+               (sp->thinking_temp > 0.0f && sp->thinking_temp != 1.0f);
+    if (sp->temp <= 0.0f && sp->thinking_temp <= 0.0f) return RAD_OK;
 
     /* The enabled stages, first occurrence each, in the list's order. */
     std::vector<int> seq;
@@ -826,6 +833,8 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
         return true;
     };
     if (!sf("temperature", &r->sp.temp) ||
+        (b.contains("thinking_temperature") && !b.at("thinking_temperature").is_null() &&
+         !sf("thinking_temperature", &r->sp.thinking_temp)) ||
         !sf("top_p", &r->sp.top_p) ||
         !si("top_k", &r->sp.top_k) ||
         !sf("min_p", &r->sp.min_p) ||
@@ -3069,6 +3078,8 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     /* A call quoted while thinking arms no lazy call grammar; the parser decides it later. */
     out->sp.grammar_after_reasoning = render.grammar_after_reasoning && out->sp.grammar_lazy &&
                                       out->sp.reasoning.countable();
+    if (out->sp.uses_thinking_temp() && out->parse_tools)
+        out->sp.thinking_breaks = render.parser->reasoning_breaks();
 
     /* The format's end-of-turn markers join the caller's stop strings; both end generation with
      * `finish_reason: "stop"` (sink.cpp). n_client_stops records where the caller's end. */

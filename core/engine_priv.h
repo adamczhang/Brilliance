@@ -12,6 +12,7 @@
 #include "engine.h"
 
 #include "mem/pools.h"
+#include "mem/disk_tower.h"
 #include "mem/kv.h"
 #include "mem/prefix.h"
 #include "mem/kvtier.h"
@@ -53,6 +54,7 @@ struct Engine::Rank {
     std::map<rad_weight, std::vector<uint16_t>> lora_base_weights;
     std::vector<lora::Site> lora_sites;
     Plan      plan;
+    DiskTower disk_tower;       /* metadata only, bound for one encoder pass at a time */
     Pools     pools;
     Mover     mover;
     /* The policy half of tiered placement, bound to the plan at bring-up and off unless the plan

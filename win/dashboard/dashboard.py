@@ -961,6 +961,7 @@ class Dashboard:
         self.profile_model = ""
         self.profile_title = ""
         self.requested_buses = []
+        self.launch_settings = None
         self.requested_limits = None
         self.logs = None
         self.closing = False
@@ -1092,17 +1093,21 @@ class Dashboard:
 
     def advance_engine_generation(self):
         self.generation += 1
+        self.launch_settings = None
         self.requested_limits = None
         if self.scheduler_relay:
             self.scheduler_relay.invalidate()
 
     def set_tray(self, enabled):
+        return self.tray_request(f"TRAY {int(enabled)}")
+
+    def tray_request(self, command):
         token = secrets.token_hex(8)
         result = Future()
         with self.lock:
             self.tray_results[token] = result
         try:
-            desktop_report(f"TRAY {int(enabled)} {token}")
+            desktop_report(f"{command} {token}")
             return result.result(timeout=5)
         finally:
             with self.lock:
@@ -1174,7 +1179,10 @@ class Dashboard:
     def catalog_view(self):
         """The catalog with each profile's fit hint, the same one Discover shows."""
         data = self.catalog.list()
-        adapters = self.adapters if self.adapters is not None else windows_adapters()
+        with self.lock:
+            adapters = self.adapters
+        if adapters is None:
+            adapters = windows_adapters()
         host_total = (host_memory() or {}).get("total")
         # Keep the virtual profile out of preset recommendations and filename matching.
         data["profiles"] = [item for item in data["profiles"] if item["profile"] != NATIVE_PROFILE]
@@ -1196,6 +1204,8 @@ class Dashboard:
             if configured.endswith(".rad"):
                 by_file.setdefault(configured, []).append(item)
         preferred = {name: best_profile(items, adapters, host_total) for name, items in by_file.items()}
+        # Use the same hardware-aware suggestion for directly opened files as for scanned ones.
+        data["preferred_profiles"] = {name: item["profile"] for name, item in preferred.items() if item}
         for name, items in by_file.items():
             chosen = preferred[name]
             fit = chosen["fit"]
@@ -1287,7 +1297,7 @@ class Dashboard:
         scanned = not entry["detected"] or path != model_file(entry["detected"])
         if scanned:
             if not self.scanned_file(path):
-                raise ValueError("Use the detected file or choose a scanned model in Local files to estimate GPU memory.")
+                raise ValueError("Use the detected file or choose a scanned model in My models to estimate GPU memory.")
             check_local_preset(path, entry["detected"])
         plugin = plugin_choice(body, path, source)
         if not buses or "," in buses:
@@ -1649,6 +1659,11 @@ class Dashboard:
             self.logs = (launcher_log, engine_log)
             self.advance_engine_generation()
             self.requested_limits = requested_limits(entry["defaults"], context, parallel)
+            # Keep the accepted inputs separate from live, possibly reduced capacity.
+            # Key references and credentials never travel in the status response.
+            self.launch_settings = {"buses": buses, "context": context, "parallel": parallel,
+                                    "drafting": drafting, "engine_port": requested_port,
+                                    "api": api_enabled, "custom_key": bool(api_enabled and api_source)}
             args += ["-DesktopGeneration", str(self.generation)]
             self.key = engine_key
             self.api_enabled = api_enabled
@@ -1734,8 +1749,10 @@ class Dashboard:
 
     def launch(self, args, log, download=None, first_start=None, generation=None):
         try:
-            env = self.serve_environment(self.profile_name)
-            env[KEY_NAME] = self.key
+            with self.lock:
+                profile_name, key = self.profile_name, self.key
+            env = self.serve_environment(profile_name)
+            env[KEY_NAME] = key
             if first_start:
                 # serve.ps1 writes this start's first-start decision here (first_start_state reads it).
                 env["BRILLIANCE_FIRST_START_STATE"] = str(first_start)
@@ -1762,7 +1779,7 @@ class Dashboard:
             warning = ""
             if download:
                 try:
-                    self.remember_store(self.profile_name, download.plan["destination"])
+                    self.remember_store(profile_name, download.plan["destination"])
                 except (OSError, ValueError):
                     warning = " Could not save the download folder for the next launch."
             identity = launch_identity(log, process.pid, generation)
@@ -2022,8 +2039,15 @@ class Dashboard:
                                   if_empty=local_engine is not None or first_send, mode=mode, source=source)
 
     def status(self):
-        if self.adapters is None:
-            self.adapters = windows_adapters()
+        with self.lock:
+            adapters = self.adapters
+        if adapters is None:
+            adapters = windows_adapters()
+            with self.lock:
+                if self.adapters is None:
+                    self.adapters = adapters
+                else:
+                    adapters = self.adapters
         with self.lock:
             self.refresh()
             running = self.process is not None
@@ -2086,6 +2110,7 @@ class Dashboard:
             generation, port = self.generation, self.engine_port
             profile_model, profile_title, requested_buses = self.profile_model, self.profile_title, self.requested_buses
             requested = None if self.observe else self.requested_limits
+            launch_settings = None if self.observe else self.launch_settings
             loaded_model_path = self.loaded_model_path
             loaded_plugin = self.loaded_plugin
         ready = bool(ids)
@@ -2155,6 +2180,7 @@ class Dashboard:
             active = {"profile": profile, "model": active_id, "title": profile_title or active_id,
                       "model_path": loaded_model_path, "plugin": loaded_plugin,
                       "requested_buses": requested_buses, "port": port, "limits": limits,
+                      "launch_settings": launch_settings,
                       "devices": devices, "model_vram": footprint,
                       "chat_model": active_id if active_id in chat_ids else "",
                       "monitor": f"http://{LOOPBACK}:{port}/dashboard" if ready else "",
@@ -2173,7 +2199,7 @@ class Dashboard:
                                  and stage == "stopping" else None),
                 "stop_waiting": stop_waiting and stage == "stopping",
                 "cause": explain_failure(recent) if stage == "failed" else None,
-                "adapters": self.adapters,
+                "adapters": adapters,
                 "can_start": not self.closing and not self.observe and not running and not estimating and stage in ("idle", "failed"),
                 "can_stop": running and stage != "stopping", "ready": ready, "engine_port": port,
                 "models": ids, "chat_models": chat_ids,
@@ -2329,10 +2355,10 @@ def context_overflow(raw):
         return None
     need = f" This request needs {n_prompt:,} tokens." if isinstance(n_prompt, int) and n_prompt > 0 else ""
     if n_ctx < SANDBOX_SHORT_CONTEXT:
-        advice = (" Sandbox chat uses about 9K tokens before your first message. Open Local Models, then Advanced,"
+        advice = (" Sandbox chat uses about 9K tokens before your first message. Open Local Models, then Context,"
                   " set Context tokens to 16,384 or more and load the model again.")
     else:
-        advice = (" Start a new chat, or open Local Models, then Advanced, raise Context tokens and load the model"
+        advice = (" Start a new chat, or open Local Models, then Context, raise Context tokens and load the model"
                   " again.")
     message = (f"This model is loaded with {n_ctx:,} tokens of context (maximum context length is"
                f" {n_ctx} tokens).{need}{advice}")
@@ -2571,13 +2597,14 @@ class Handler(BaseHTTPRequestHandler):
                 result = {"path": str(file), "bytes": file.stat().st_size}
                 if "preset" in query:
                     if not app.scanned_file(file):
-                        raise ValueError("This file is no longer in Local files. Scan again.")
+                        raise ValueError("This file is no longer in My models. Scan again.")
                     _, source, info = app.profile_details(query["preset"][0])
                     check_local_preset(file, info["entries"][0]["detected"])
                 if "plugins_for" in query:
                     name = query["plugins_for"][0]
                     if "preset" not in query or name != query["preset"][0]:
-                        _, source, _ = app.profile_details(name)
+                        _, source, info = app.profile_details(name)
+                        check_local_preset(file, info["entries"][0]["detected"])
                     result["plugins"] = model_plugins.describe(file, source, WIN)
                 self.json(200, result)
                 return

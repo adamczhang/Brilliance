@@ -206,6 +206,7 @@ class DashboardTests(unittest.TestCase):
                     self.assertIn("Pin cap unknown", small["fit"]["reason"])
                 expected = full if state == "short" else small
                 self.assertEqual(view["local_models"][0]["profile"], expected["profile"])
+                self.assertEqual(view["preferred_profiles"][FILE.casefold()], expected["profile"])
                 self.assertEqual([item for item in view["profiles"] if item["recommended"]], [expected])
 
     def test_recommended_inkling_uses_the_same_layout_as_local_files(self):

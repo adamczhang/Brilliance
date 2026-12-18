@@ -182,10 +182,11 @@ def test_set_version(tmp):
     rc, out = run_sv("--root", root, nxt)
     after = open(cmake, "rb").read()
     check("set %s: exit 0 and the line changed" % nxt, rc == 0 and sv.current_version(root) == nxt)
-    check("only the version changed (same length, LF/CRLF kept, no BOM)",
-          len(after) == len(before) and not after.startswith(b"\xef\xbb\xbf")
-          and after.count(b"\r\n") == before.count(b"\r\n")
-          and after.replace(nxt.encode(), start.encode()) == before)
+    # A prerelease suffix can change the byte length of the assignment.
+    assignment = b'set(BRILLIANCE_VERSION "' + start.encode() + b'" CACHE INTERNAL'
+    expected = before.replace(assignment, assignment.replace(start.encode(), nxt.encode()), 1)
+    check("only the version changed (LF/CRLF kept, no BOM)",
+          before.count(assignment) == 1 and after == expected and not after.startswith(b"\xef\xbb\xbf"))
     rc, out = run_sv("--root", root, start)
     check("an older date is refused", rc == 1 and "older" in out and sv.current_version(root) == nxt)
     for bad in ("0.4.7", "2026.13.01", "2026.1.5", "soon"):

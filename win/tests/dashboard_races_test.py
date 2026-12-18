@@ -159,7 +159,7 @@ class DashboardRaceBrowserTests(unittest.TestCase):
         return Mock(**{"wait.return_value": 0})
 
     def test_click_races(self):
-        # Optional comma list of steps: scan, picker, review, estimate, plan, history, sandbox, status, view.
+        # Optional comma list of steps: scan, picker, review, estimate, plan, history, sandbox, status, polling, view.
         # The default is unchanged. DASHBOARD_RACE_STEPS=extras runs separately.
         steps = self.steps
         chosen = set(steps.split(",")) if steps else {"estimate", "plan", "view"}

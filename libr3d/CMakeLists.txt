@@ -55,6 +55,11 @@ set(R3D_UNITS
   "r3d_model_bf16|"
   # qk_norm_rope on a per-head grid: one block a (token, head), libgeneric's neox body.
   "r3d_qk_norm_rope|"
+  # attn_dense_rope at head_dim 64 over short segments: rope and bidirectional attention in one
+  # launch (Ming-3.0-tts's flow head).
+  "r3d_attn_dense_rope_h64|"
+  "r3d_attn_kv_sink_shim|"
+  "r3d_vsa_shim|"
   # A weight's leading bytes read into the on-die cache beside a collective; writes nothing.
   "r3d_prefetch|"
   # The rotated int4 / int6 KV caches' store (kv-cache-dtype i4r, i6r; abi/rad_kv_i4r.h).

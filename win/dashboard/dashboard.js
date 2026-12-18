@@ -183,6 +183,11 @@ const selected = () => profileByName(state.profile);
 function visibleSelection() {
   const item = selected();
   if (!item) return null;
+  if (state.filter === "local") {
+    const path = localFile.value.trim() || item.entries[0].detected;
+    return path && [...$("model-list").querySelectorAll("[data-file]")].some((row) =>
+      pathKey(row.dataset.file) === pathKey(path)) ? item : null;
+  }
   if (item === state.catalog.native_profile && !state.localChoice) return item;
   return [...$("model-list").querySelectorAll("[data-profile]")].some((row) =>
     row.dataset.profile === item.profile && (!row.dataset.file || row.dataset.file === state.localChoice))
@@ -197,7 +202,7 @@ function showError(node, message) {
 }
 
 // The GPUs a profile uses (catalog.profile_gpus): its tp, or stages x tp for a pipeline profile (PP2xTP2: 4).
-const gpusOf = (item) => Number(item?.gpus || item?.entries[0].defaults.tp || 1);
+export const gpusOf = (item) => Number(item?.gpus || item?.entries[0].defaults.tp || 1);
 const modelSource = (item) => item?.downloads.find((source) => source.kind === "model");
 const canDownload = (item) => item?.downloads.length && !modelSource(item)?.unavailable;
 
@@ -214,7 +219,7 @@ function describe(item, showDetection = true) {
 
 // The fit hint the companion computed for a profile (discover.profile_fit), the same one Discover shows.
 const STARTER = "minicpm5-2b-1card";
-const fitText = { fits: "Fits this PC", short: "Needs more hardware", unknown: "Fit unknown" };
+const fitText = { fits: "Likely fits", short: "Needs more hardware", unknown: "Fit unknown" };
 function fitBadge(parent, fit) {
   if (!fit) return null;
   const badge = append(parent, "span", fitText[fit.state] || fitText.unknown, `fit-badge ${fit.state}`);
@@ -222,6 +227,22 @@ function fitBadge(parent, fit) {
   return badge;
 }
 
+function collapseEditors() {
+  for (const panel of $("launch").querySelectorAll("details")) panel.open = false;
+}
+function showDetail(focus = true) {
+  $("models").classList.add("show-detail");
+  const panel = document.querySelector(".model-detail");
+  panel.scrollTop = 0;
+  if (focus) $("profile-title").focus({ preventScroll: true });
+}
+function showLibrary(search = false) {
+  $("models").classList.remove("show-detail");
+  const current = $("model-list").querySelector('[aria-pressed="true"]');
+  const control = search || !current ? $("model-search") : current;
+  control.focus({ preventScroll: true });
+  control.scrollIntoView({ block: "nearest" });
+}
 function setProfile(name) {
   if (state.profile === name) return;
   state.profile = name;
@@ -246,7 +267,8 @@ function setProfile(name) {
   $("context").value = saved?.context ?? "";
   $("parallel").value = saved?.parallel ?? "";
   $("drafting").value = saved?.drafting === "off" ? "off" : "default";
-  if (saved && (saved.context != null || saved.parallel != null || saved.drafting === "off")) $("load-settings").open = true;
+  collapseEditors();
+  $("engine-port").value = "";
   $("api-mode").checked = false;
   $("api-auth").value = "";
   $("api-auth-fields").hidden = true;
@@ -291,7 +313,12 @@ function updateSelection() {
   const model = item?.entries[0];
   const detected = model?.detected;
   const manual = localFile.value.trim();
-  $("profile-title").textContent = item ? displayTitle(item) : "Select a model profile";
+  const path = state.discover?.file || manual || detected;
+  const file = !$("preset-picker").hidden && state.localChoice && state.detailFile;
+  const name = item && path ? path.split(/[\\/]/).at(-1) : file?.name;
+  $("profile-title").textContent = name || (item ? displayTitle(item) : "Select a model");
+  $("profile-title").title = item && path || file?.path || "";
+  $("copy-file").hidden = !item || !path || Boolean(state.discover);
   $("profile-name").textContent = item ? `Profile ${item.profile} · ${item.source}` : "";
   $("launch").hidden = !item;
   const manualNative = item && item === state.catalog.native_profile && !state.localChoice;
@@ -302,17 +329,12 @@ function updateSelection() {
   updateContextHint();
   $("engine-port").placeholder = state.status?.engine_port ? String(state.status.engine_port) : "Automatic";
   const bytes = manual ? verifiedBytes : model?.detected_bytes;
-  const info = manual ? fileError || (manual === verifiedFile ? manual : "Checking file…") :
+  const info = manual ? fileError || (manual === verifiedFile ? "File verified" : "Checking file…") :
     detected || "No local copy detected.";
   $("model-info").textContent = bytes == null ? info : `${info} · ${fileSize(bytes)} on disk`;
   $("model-info").classList.toggle("error", Boolean(manual && fileError));
-  const presetStatus = $("local-preset-status");
-  if (presetStatus) {
-    const message = item && manual && state.localChoice === manual ? fileError ||
-      (verifiedFile === manual ? `Selected ${item.profile}. Review the settings before loading.` : "Checking file…") : "";
-    presetStatus.textContent = message;
-    presetStatus.classList.toggle("error", Boolean(message && fileError));
-  }
+  $("preset-summary").textContent = item ? item === state.catalog.native_profile ? "No preset · 1 GPU" :
+    displayTitle(item) : "Choose a preset";
   const community = item ? state.discover : null;
   if (community) {
     $("model-info").textContent = `${community.file} from Hugging Face · ${community.bytes == null ? "size unknown" : fileSize(community.bytes)} · not on this PC yet`;
@@ -323,13 +345,14 @@ function updateSelection() {
   const tp = gpusOf(item);
   const where = manualNative && !manual ? "Choose a local .rad file" :
     community ? `${community.bytes == null ? "" : `${fileSize(community.bytes)} · `}from Hugging Face` :
-    manual ? `${bytes == null ? "" : `${fileSize(bytes)} · `}${manual.split(/[\\/]/).at(-1)}` :
-    detected ? `${bytes == null ? "" : `${fileSize(bytes)} · `}on this PC` :
-    `${item?.download_gib == null ? "" : `${item.download_gib} GiB · `}not downloaded`;
-  $("profile-summary").textContent = item ? [model.capability, countOf(tp, "GPU"), where].filter(Boolean).join(" · ") : "";
+    manual || detected ? `${bytes == null ? "" : `${fileSize(bytes)} · `}On this PC` :
+    `${item?.download_gib == null ? "" : `${item.download_gib} GiB · `}Not downloaded`;
+  $("profile-summary").textContent = item ? [model.capability, countOf(tp, "GPU"), where,
+    $("preset-picker").hidden && path ? displayTitle(item) : ""].filter(Boolean).join(" · ") :
+    file ? "Choose a preset or use this file without one." : "Choose a model from the library or open a .rad file.";
   if (item?.profile_warning) append($("profile-summary"), "strong", " " + item.profile_warning);
-  $("file-summary").textContent = manualNative && !manual ? "Model file · Browse or paste a path" :
-    `Model file · ${community ? "From Hugging Face" : manual ? "Your file" : detected ? "On this PC" : "Not downloaded"}`;
+  $("file-summary").textContent = manualNative && !manual ? "Browse or paste a path" :
+    community ? "Hugging Face" : manual ? "Selected file" : detected ? "Detected" : "Not downloaded";
   $("discover-choice").hidden = !community;
   $("drafting").disabled = Boolean(community);
   if (community) $("drafting").value = "off";
@@ -340,11 +363,14 @@ function updateSelection() {
     if (source && !source.unavailable) link($("source-links"), "Model files on Hugging Face ↗", source.url);
   }
   for (const row of $("model-list").querySelectorAll("button")) {
-    if (row.dataset.file) row.setAttribute("aria-pressed", String(row.dataset.file === state.localChoice));
+    if (row.dataset.file) row.setAttribute("aria-pressed", String(pathKey(row.dataset.file) ===
+      pathKey(state.localChoice || manual || detected || "")));
     else if (row.dataset.profile) row.setAttribute("aria-pressed", String(row.dataset.profile === item?.profile));
   }
   updateBusChoices();
   updateButtons();
+  renderFirstRun();
+  renderQuickLoad();
 }
 
 // The Sandbox's Goose spends about 9K tokens before the first message, so a small context can't chat.
@@ -360,12 +386,20 @@ function pickedBuses() {
     .map((bus) => /^(?:[0-9]{1,3}|0x[0-9a-f]{1,2})$/i.test(bus) ? String(Number(bus)) : bus);
 }
 
+function invalidBusOrder() {
+  const raw = $("buses").value.trim();
+  if (!raw) return false;
+  const order = pickedBuses();
+  return raw.split(",").some((id) => !/^(?:[0-9]{1,3}|0x[0-9a-fA-F]{1,2})$/.test(id.trim()) ||
+    Number(id) > 255) || new Set(order).size !== order.length;
+}
+
 function pciBus(bdf) {
   const match = /^(?:[\da-f]{4}:)?([\da-f]{2}):[\da-f]{2}\.[0-7]$/i.exec(bdf || "");
   return match ? parseInt(match[1], 16) : null;
 }
 
-function gpuLabel(card, bus, bytes) {
+export function gpuLabel(card, bus, bytes) {
   const kind = card.integrated ? "integrated graphics" : "";
   return [card.name || "GPU", kind, bus == null ? "" : `PCI bus ${bus}`,
     bytes ? `${gib(bytes)} ${card.integrated ? "GPU memory" : "VRAM"}` : ""].filter(Boolean).join(" · ");
@@ -389,9 +423,9 @@ function updateBusChoices() {
     const card = adapters.find((device) => String(device.bus) === bus);
     return card ? shortGpu(card, bus, card.bytes) : `bus ${bus}`;
   });
-  $("selected-devices").textContent = labels.join(" / ") ||
+  $("selected-devices").textContent = (labels.length > 1 ? `${labels.length} selected · buses ${picked.join(", ")}` : labels[0]) ||
     (needed === 1 && discrete.length === 1 ? `Automatic · ${shortGpu(discrete[0], discrete[0].bus, discrete[0].bytes)}`
-      : `GPU · Automatic (${countOf(needed, "GPU")})`);
+      : `Automatic (${countOf(needed, "GPU")})`);
   $("selected-devices").title = picked.map((bus) => {
     const card = adapters.find((device) => String(device.bus) === bus);
     return card ? gpuLabel(card, bus, card.bytes) : `PCI bus ${bus}`;
@@ -406,22 +440,89 @@ function updateBusChoices() {
     capacity && capacity < needed ? `${description} This PC reports fewer eligible adapters than the profile requires.` :
     picked.length ? description :
     `${description} With none picked, Brilliance uses the cards saved in Brilliance settings, or the first discrete GPUs.`;
+  $("automatic-buses").disabled = !$("buses").value.trim();
   const fingerprint = JSON.stringify([adapters, picked]);
   if (host.dataset.devices === fingerprint) return;
   host.dataset.devices = fingerprint;
   host.replaceChildren();
   for (const card of adapters) {
     const id = String(card.bus);
-    const control = button(host, gpuLabel(card, card.bus, card.bytes) +
+    const control = button(host, (picked.includes(id) ? `${picked.indexOf(id) + 1}. ` : "") +
+      gpuLabel(card, card.bus, card.bytes) +
       (card.integrated ? " · not used for models" : ""), () => {
       $("buses").value = (picked.includes(id) ? picked.filter((bus) => bus !== id) : [...picked, id]).join(",");
-      updateBusChoices();
-      updateButtons();
+      $("buses").dispatchEvent(new Event("input", { bubbles: true }));
       host.querySelector(`[data-bus="${id}"]`)?.focus();
     });
     control.dataset.bus = id;
     control.disabled = Boolean(card.integrated) && !picked.includes(id);
     control.setAttribute("aria-pressed", String(picked.includes(id)));
+  }
+}
+
+// Status keeps the launch inputs distinct from capacity the engine actually served.
+// A custom API reference stays in this window, never in status, summaries or storage.
+let acceptedReference;
+let previousSetup;
+let attempt;
+function activeSettings(status) {
+  const active = status?.active;
+  if (!active) return null;
+  const saved = state.catalog?.load_settings?.[active.profile];
+  const settings = active.launch_settings || {
+    buses: active.requested_buses?.join(",") ?? saved?.buses ?? "",
+    context: saved?.context ?? null,
+    parallel: saved?.parallel ?? null,
+    drafting: saved?.drafting || "default", engine_port: active.port, api: Boolean(status.client_api)
+  };
+  return { ...settings, api_auth: settings.custom_key && acceptedReference?.generation === status.generation ?
+    acceptedReference.value : "" };
+}
+
+function applySettings(settings = {}) {
+  $("buses").value = settings.buses || "";
+  $("context").value = settings.context ?? "";
+  $("parallel").value = settings.parallel ?? "";
+  $("engine-port").value = settings.engine_port ?? "";
+  $("drafting").value = settings.drafting || "default";
+  $("api-mode").checked = Boolean(settings.api);
+  $("api-auth").value = settings.api_auth || "";
+  $("api-auth-fields").hidden = !settings.api;
+  clearAttempt();
+  updateSelection();
+}
+
+function changedSettings(before, next, defaults) {
+  const changes = [];
+  const compare = (title, old, value) => {
+    if (old !== value) changes.push(`${title} ${old} → ${value}`);
+  };
+  const tokens = (n, key) => (n || Number(defaults[key]) || "Auto").toLocaleString();
+  compare("GPUs", before.buses || "Auto", pickedBuses().join(",") || "Auto");
+  for (const [key, title, flag] of [["context", "Context", "max-model-len"], ["parallel", "Parallel", "max-num-seqs"]]) {
+    compare(title, tokens(before[key], flag), tokens(next[key], flag));
+  }
+  compare("Drafting", before.drafting, next.drafting);
+  compare("Port", before.engine_port, next.engine_port ?? before.engine_port);
+  compare("API", before.api ? "on" : "off", next.api ? "on" : "off");
+  if (before.api && next.api && (before.api_auth !== next.api_auth || (before.custom_key && !next.api_auth))) {
+    changes.push("API key reference changed");
+  }
+  return changes;
+}
+
+function clearAttempt() {
+  if (!attempt) return;
+  if (startup.textContent === attempt) showError(startup, "");
+  attempt = "";
+}
+
+function recordAttempt(title, message, current) {
+  $("last-attempt").hidden = false;
+  $("last-attempt-info").textContent = `${title} · ${message}`;
+  if (current) {
+    attempt = message;
+    showError(startup, message);
   }
 }
 
@@ -437,7 +538,22 @@ function updateButtons() {
   const isRunning = Boolean(item && running && !state.discover && running.profile === item.profile &&
     target && target === verifiedFile && running.model_path && pathKey(resolvedFile) === pathKey(running.model_path) &&
     !needsPatch() && requestedPatch && running.plugin === requestedPatch);
-  const switchable = item && running && status.ready && status.can_stop && !isRunning;
+  const options = launchOptions();
+  const before = isRunning && activeSettings(status);
+  const changes = before ? changedSettings(before, options, item.entries[0].defaults) : [];
+  const reload = changes.length > 0;
+  const switchable = item && running && status.ready && status.can_stop && (!isRunning || reload);
+  $("changes").hidden = !reload;
+  const difference = reload ? `Next load · ${changes.join(" · ")}` : "";
+  if ($("changes").textContent !== difference) $("changes").textContent = difference;
+  $("discard-settings").hidden = !reload || Boolean(before.custom_key && !before.api_auth);
+  $("reset-preset").hidden = reload || !item || state.discover || !(options.buses || options.context ||
+    options.parallel || options.engine_port || options.api || options.drafting === "off" || options.plugin);
+  const context = options.context || Number(item?.entries[0].defaults["max-model-len"]);
+  $("context-summary").textContent = context ? `${context.toLocaleString()} tokens${options.context ? " · custom" : ""}` : "Automatic";
+  $("advanced-summary").textContent = [options.parallel && countOf(options.parallel, "parallel request"),
+    options.drafting === "off" && "Drafting off", options.engine_port && `Port ${options.engine_port}`,
+    options.api && "API on"].filter(Boolean).join(" · ") || "Defaults";
   const local = manual ? manual === verifiedFile : Boolean(item?.entries[0].detected);
   const community = Boolean(item && state.discover);
   const patchBlock = !community && target && target !== verifiedFile ? fileError || "Checking file…" :
@@ -447,14 +563,19 @@ function updateButtons() {
   const missing = (item?.missing_companions || []).filter((file) => $("drafting").value !== "off" || file.kind !== "draft");
   const unavailable = !community && !local && modelSource(item)?.unavailable;
   const review = community || Boolean(item?.downloads.length && !manual && !unavailable && (!local || missing.length));
-  const title = !item ? "" : switchable && item.title === running.title ? `${item.title} (${item.profile})` : displayTitle(item);
+  const title = !item ? "" : switchable && item.title === running.title && target ?
+    target.split(/[\\/]/).at(-1) : displayTitle(item);
   const needed = gpusOf(item);
   const picked = pickedBuses();
-  const wrongCount = picked.length > 0 && picked.length !== needed;
+  const invalidOrder = invalidBusOrder();
+  const orderHint = invalidOrder ? "Use distinct PCI buses from 0 to 255 under GPUs → Enter bus IDs." : "";
+  $("buses").setCustomValidity(orderHint);
+  const wrongCount = invalidOrder || picked.length > 0 && picked.length !== needed;
   const pipeline = Boolean(item?.pipeline);
   $("start").hidden = !item || review || pipeline;
-  $("start").textContent = isRunning ? "Running" : title ? (switchable ? "Switch" : "Load") : "Load model";
-  $("start").title = isRunning ? `${displayTitle(item)} is running` : title ? `${switchable ? "Switch to" : "Load"} ${title}` : "";
+  $("start").textContent = reload ? "Reload with changes" : isRunning ? "Running" : title ? (switchable ? "Switch" : "Load") : "Load model";
+  $("start").className = isRunning && !reload ? "secondary" : "primary";
+  $("start").title = reload ? `Reload ${title} with changes` : isRunning ? `${displayTitle(item)} is running` : title ? `${switchable ? "Switch to" : "Load"} ${title}` : "";
   $("start").disabled = state.busy || estimatePending || !item || !local || !(status?.can_start || switchable) ||
     wrongCount || pipeline || Boolean(patchBlock);
   $("review-download").hidden = !review || pipeline;
@@ -477,13 +598,22 @@ function updateButtons() {
   $("open-chat").hidden = !running?.chat_model;
   $("open-chat").textContent = `Chat with ${running?.title || "the model"}`;
   $("open-chat").disabled = state.busy;
+  $("open-chat").className = status?.ready && !switchable ? "primary" : "secondary";
+  $("start").setAttribute("aria-describedby", needsPatch() ? "patch-status" : "load-blocked changes");
   $("load-blocked").textContent = pipeline ? "This pipeline profile runs on two GPU pairs, and Desktop can't load it. Start it in PowerShell from the Brilliance folder:" :
+    needsPatch() ? "" :
     patchBlock ? patchBlock :
     unavailable ? unavailable :
-    wrongCount ? `This profile runs on ${countOf(needed, "GPU")}. Choose ${countOf(needed, "GPU")} under GPU, or clear it.` :
-    switchable && local ? `Switching checks ${title} first, then stops ${running.title} before loading it.` :
+    invalidOrder ? orderHint :
+    wrongCount ? `This profile runs on ${countOf(needed, "GPU")}. Choose ${countOf(needed, "GPU")} under GPUs, or use automatic selection.` :
+    reload && !switchable ? "These settings take effect after you stop and reload the model." :
+    reload && before.custom_key && !before.api_auth && options.api && !options.api_auth ?
+      "Reload will stop the current model and use the key reference from settings. Re-enter your custom reference to keep it." :
+    reload ? "Brilliance checks the changes first, then stops and reloads this model." :
+    switchable && local && !review ? `Switching checks ${title} first, then stops ${running.title} before loading it.` :
     switchable && review ? `Stop ${running.title} to download and load this profile.` : "";
   displayMemoryEstimate(item, status);
+  $("recover-previous").hidden = !previousSetup || !status?.can_start || Boolean(status?.active);
 }
 
 // A pipeline profile (PP2xTP2) starts with tools\serve-pipe.ps1, not from Desktop: its detail is that command,
@@ -504,18 +634,48 @@ function displayPipelineCommand(item, pipeline) {
 }
 copyButton($("pipeline-command"), "Copy command", () => $("pipeline-command-text").textContent);
 
+// A single library entry per path, even when several presets use the same weights.
+export function libraryFiles() {
+  const files = new Map();
+  function add(file) {
+    const key = pathKey(file.path);
+    if (!files.has(key)) files.set(key, file);
+  }
+  for (const file of state.catalog?.local_models || []) add(file);
+  for (const item of state.catalog?.profiles || []) {
+    const entry = item.entries[0];
+    if (!entry.detected || item.pipeline) continue;
+    const choice = { path: entry.detected, name: entry.detected.split(/[\\/]/).at(-1),
+      bytes: entry.detected_bytes, profile: item.profile, detected: true };
+    const current = files.get(pathKey(entry.detected));
+    const preferred = state.catalog.preferred_profiles?.[filename(entry.detected)];
+    if (current?.detected && (preferred ? item.profile === preferred :
+        item.recommended && !profileByName(current.profile)?.recommended)) {
+      files.set(pathKey(entry.detected), choice);
+    } else add(choice);
+  }
+  if (state.browsed) add(state.browsed);
+  return [...files.values()];
+}
+
 function chooseLocalFile(file, profile) {
   // setProfile resets overrides and restores this preset's load settings. Apply the file last,
   // including when two different rows use the same preset or replace a Discover selection.
+  if (state.localChoice !== file.path) collapseEditors();
   setProfile(profile);
   state.discover = null;
   state.localChoice = file.path;
-  localFile.value = file.path;
+  // Preserve the profile's normal download review for a detected model missing companions.
+  localFile.value = (file.detected || selected()?.missing_companions?.length) &&
+    pathKey(selected()?.entries[0].detected || "") === pathKey(file.path) ? "" : file.path;
   validateLocalFile();
 }
 
 // Only expand one row. Large scan catalogs shouldn't create a copy of every preset for every file.
 function localPresetPicker(catalog, row, file, match) {
+  state.detailFile = file;
+  $("preset-picker").hidden = false;
+  $("preset-picker").open = !state.profile;
   const pane = append(catalog, "div", "", "local-preset");
   const label = append(pane, "label", "Choose a preset");
   label.htmlFor = "local-preset";
@@ -528,7 +688,8 @@ function localPresetPicker(catalog, row, file, match) {
   if (match) append(select, "option", `Matched · ${displayTitle(match)} · ${match.profile}`).value = match.profile;
   else append(select, "option", "Select a profile…").value = "";
   if (native) append(select, "option", "Native · 1 GPU · No preset").value = native.profile;
-  const likely = (item) => file.preset_family && item.preset_family === file.preset_family &&
+  const likely = (item) => filename(item.entries[0].configured || "") === filename(file.name) ||
+    file.preset_family && item.preset_family === file.preset_family &&
     (!file.preset_scale || !item.preset_scale || item.preset_scale === file.preset_scale);
   const choices = state.catalog.profiles.filter((item) =>
     item !== match && !item.pipeline && item.profile !== "sandbox" && item.entries.length === 1);
@@ -550,9 +711,6 @@ function localPresetPicker(catalog, row, file, match) {
     "Compatibility is unverified. Check the model family, size and any required companion files before loading.", "hint");
   hint.id = "local-preset-hint";
   hint.tabIndex = -1;
-  const status = append(pane, "p", "", "hint");
-  status.id = "local-preset-status";
-  status.setAttribute("role", "status");
   select.disabled = !available;
   select.value = state.profile;
   if (select.value) row.dataset.profile = select.value;
@@ -566,6 +724,8 @@ function localPresetPicker(catalog, row, file, match) {
     }
     row.dataset.profile = select.value;
     chooseLocalFile(file, select.value);
+    $("preset-picker").open = false;
+    $("preset-picker").querySelector("summary").focus();
   });
 }
 
@@ -573,38 +733,50 @@ function renderCatalog() {
   const catalog = $("model-list");
   catalog.replaceChildren();
   const search = $("model-search").value.trim().toLowerCase();
+  $("preset-options").replaceChildren();
+  $("preset-picker").hidden = true;
   if (state.filter === "local") {
     $("fit-toggle").hidden = true;
-    const files = (state.catalog?.local_models || []).filter((item) => item.path.toLowerCase().includes(search));
+    const files = libraryFiles().filter((file) =>
+      `${file.path} ${file.profile || ""} ${profileByName(file.profile)?.title || ""}`.toLowerCase().includes(search));
+    const names = new Set(), duplicate = new Set();
     for (const file of files) {
-      // The companion picks the profile that suits this PC when several use the file.
-      const match = state.catalog.profiles.find((item) => item.profile === file.profile);
+      const key = filename(file.name);
+      if (names.has(key)) duplicate.add(key);
+      names.add(key);
+    }
+    for (const file of files) {
+      const suggested = profileByName(file.profile);
+      const match = suggested === state.catalog.native_profile || suggested?.pipeline ? null : suggested;
       const row = button(catalog, "", () => {
-        if (state.localChoice !== file.path) {
+        if (!state.localChoice && row.getAttribute("aria-pressed") === "true" && selected() && !fileError) {
+          state.localChoice = file.path;
+        } else if (state.localChoice !== file.path || fileError) {
           if (match) chooseLocalFile(file, match.profile);
           else {
             setProfile("");
             state.localChoice = file.path;
+            clearAttempt();
           }
           renderCatalog();
-        } else if (state.profile && (fileError || localFile.value !== file.path)) {
-          chooseLocalFile(file, state.profile);
         }
-        const select = $("local-preset");
-        if (select.disabled) $("local-preset-hint").focus();
-        else select.focus();
+        showDetail();
+        if (!state.profile) $("local-preset")?.focus();
       }, "catalog-row");
       row.dataset.file = file.path;
       if (match) row.dataset.profile = match.profile;
       append(row, "strong", file.name);
       row.title = file.path;
-      append(row, "small", match ? `${gib(file.bytes)} · Matched to ${displayTitle(match)}` : gib(file.bytes));
-      const expanded = state.localChoice === file.path;
-      row.setAttribute("aria-expanded", String(expanded));
-      if (!match) append(row, "small", "No exact match · Choose a preset");
-      if (expanded) localPresetPicker(catalog, row, file, match);
+      append(row, "small", [file.bytes == null ? "" : fileSize(file.bytes),
+        match ? displayTitle(match) : "Choose a preset"].filter(Boolean).join(" · "));
+      if (duplicate.has(filename(file.name))) append(row, "small", file.path, "local-path");
+      const choice = state.localChoice || localFile.value.trim() || selected()?.entries[0].detected;
+      if (choice && pathKey(choice) === pathKey(file.path)) {
+        localPresetPicker($("preset-options"), row, file, match);
+      }
     }
-    if (!files.length) append(catalog, "p", "No scanned model files match.", "hint");
+    if (!files.length) append(catalog, "p", search ? "No matching files." :
+      "No model files on this PC yet. Open a .rad file, scan folders or choose a recommended model.", "hint");
     updateSelection();
     return;
   }
@@ -619,7 +791,6 @@ function renderCatalog() {
       hidden++;
       return false;
     }
-    if (state.filter === "detected" && !item.entries[0].detected) return false;
     return `${item.title} ${item.profile}`.toLowerCase().includes(search);
   });
   if (choices.some((item) => item.host_estimated)) {
@@ -641,7 +812,10 @@ function renderCatalog() {
     const inGroup = grouped && sizes.get(familyOf(item)) > 1;
     if (inGroup && familyOf(item) !== family) append(catalog, "h3", familyOf(item), "catalog-family");
     family = inGroup ? familyOf(item) : undefined;
-    const row = button(catalog, "", () => chooseCatalogProfile(item.profile), "catalog-row");
+    const row = button(catalog, "", () => {
+      chooseCatalogProfile(item.profile);
+      showDetail();
+    }, "catalog-row");
     row.dataset.profile = item.profile;
     row.setAttribute("aria-pressed", String(state.profile === item.profile));
     const head = append(row, "span", "", "catalog-head");
@@ -655,8 +829,7 @@ function renderCatalog() {
     if (item.pipeline) append(row, "small", "Pipeline profile: starts with tools\\serve-pipe.ps1, not from Desktop", "fit-reason");
   }
   if (!choices.length) {
-    append(catalog, "p", state.filter === "detected" ?
-      "No model files on this PC yet. Download one from Recommended, or use Detect local models… if you already have .rad files." :
+    append(catalog, "p",
       hidden ? "No recommended model fits this PC's detected hardware. Turn on Show models that need more hardware." :
         "No profiles match.", "hint");
   } else if (hidden) {
@@ -901,12 +1074,19 @@ function loadCatalog() {
       const savedProfile = remembered && profileByName(remembered.profile);
       const wanted = first ? savedProfile?.profile || catalog.default_profile || suggested?.profile : state.profile;
       const next = profileByName(wanted);
-      if (next && wanted === state.profile && !state.discover && previousDetection !== next.entries[0].detected) {
+      if (next && wanted === state.profile && !state.discover && !localFile.value.trim() && previousDetection !== next.entries[0].detected) {
         validateLocalFile();
       } else setProfile(next ? wanted : "");
-      if (selected() && selected() !== catalog.native_profile &&
+      if (first && (remembered?.path || selected()?.entries[0].detected || (!savedProfile && libraryFiles().length))) {
+        if (!remembered?.path && !selected()?.entries[0].detected && !savedProfile) {
+          const file = libraryFiles()[0];
+          if (file?.profile) chooseLocalFile(file, file.profile);
+          else if (file) { setProfile(""); state.localChoice = file.path; }
+        }
+        setFilter("local");
+      } else if (selected() && selected() !== catalog.native_profile &&
           (selected().source === "Custom" || !selected().recommended) && state.filter === "recommended") {
-        setFilter(selected().entries[0].detected ? "detected" : "all");
+        setFilter(selected().entries[0].detected ? "local" : "all");
       }
       $("roots").replaceChildren();
       for (const root of new Set([...catalog.roots, ...catalog.drives])) {
@@ -919,7 +1099,9 @@ function loadCatalog() {
       document.dispatchEvent(new CustomEvent("brilliance:catalog", { detail: catalog }));
       if (savedProfile && typeof remembered.path === "string" && remembered.path && !localFile.value) {
         localFile.value = remembered.path;
-        if (savedProfile === catalog.native_profile) $("file-picker").open = true;
+        state.browsed = { path: remembered.path, name: remembered.path.split(/[\\/]/).at(-1), profile: savedProfile.profile };
+        state.localChoice = remembered.path;
+        renderCatalog();
         validateLocalFile();
       }
     })
@@ -952,7 +1134,7 @@ export async function openDiscoverDownload(row) {
   state.discover = action.mode === "community" ?
     { repo: row.id, file: row.file, bytes: row.bytes, parts: row.parts, url: row.url } : null;
   validateLocalFile();
-  $("profile-title").scrollIntoView({ block: "nearest" });
+  showDetail();
   if (!state.discover && item.entries[0].detected) {
     startup.textContent = `${item.title} is already on this PC. Load it here.`;
     $("start").focus();
@@ -1001,12 +1183,14 @@ export async function loadAndContinue(id, then) {
 export async function findModelProfile(model) {
   location.hash = "models";
   await loadCatalog();
-  const match = state.catalog?.profiles.find((profile) => profile.entries[0].id === model);
+  const match = selected()?.entries[0].id === model ? selected() : state.catalog?.profiles.find((profile) => profile.entries[0].id === model);
   if (match) {
     $("model-search").value = "";
     setFilter(match.recommended && match.source !== "Custom" ? "recommended" : "all");
-    chooseCatalogProfile(match.profile);
+    if (state.profile !== match.profile) chooseCatalogProfile(match.profile);
+    showDetail();
   } else {
+    $("models").classList.remove("show-detail");
     $("model-search").value = model || "";
     setFilter("all");
     $("model-search").focus();
@@ -1027,7 +1211,7 @@ function setScanStatus(scan) {
   $("scan-cancel").hidden = !active;
   $("scan-cancel").disabled = scan.cancelling;
   $("scan-activity").hidden = scan.phase === "idle";
-  // One quiet line above the list: the scope is in Detect local models… and in this line's tooltip.
+  // One quiet line above the list: the scope is in Scan folders… and in this line's tooltip.
   const scope = [scanScopes[scan.scope], ...(scan.roots || [])].filter(Boolean).join(" · ");
   $("scan-scope").textContent = scope;
   $("scan-scope").hidden = true;
@@ -1217,23 +1401,20 @@ async function openFolder(folder) {
 }
 
 function pickFile(entry) {
-  const native = state.catalog.native_profile;
-  const matches = (item) => item && !item.pipeline && filename(item.entries[0].configured) === filename(entry.name);
-  const current = selected();
-  const match = current && (current === native || matches(current)) ? current :
-    state.catalog.profiles.find((item) => item.recommended && matches(item)) || native || current;
-  if (match) setProfile(match.profile);
-  state.discover = null;
-  // A browsed file is independent of the scanned row, even with the same filename.
-  state.localChoice = "";
-  if (match && match !== native && (state.filter === "local" || !visibleSelection())) {
-    $("model-search").value = "";
-    setFilter(match.source !== "Custom" && match.recommended ? "recommended" : "all");
-  } else if (state.filter === "local") renderCatalog();
-  localFile.value = entry.path;
+  const file = libraryFiles().find((f) => pathKey(f.path) === pathKey(entry.path));
+  const matches = state.catalog.profiles.filter((item) => !item.pipeline &&
+    filename(item.entries[0].configured || "") === filename(entry.name));
+  const matched = profileByName(file?.profile || state.catalog.preferred_profiles?.[filename(entry.name)]);
+  const match = (matched && !matched.pipeline && matched !== state.catalog.native_profile ? matched : null) ||
+    matches.find((item) => item.recommended) || matches[0];
+  const profile = match?.profile || state.catalog.native_profile?.profile;
+  if (!profile) return;
+  state.browsed = { ...entry, profile: match?.profile };
+  $("model-search").value = "";
+  chooseLocalFile(file || state.browsed, profile);
+  setFilter("local");
   $("picker").close();
-  validateLocalFile();
-  localFile.focus();
+  showDetail();
 }
 
 function openPicker(folder, pickFolder = null, pickModel = null, title = "Choose a working folder") {
@@ -1241,6 +1422,9 @@ function openPicker(folder, pickFolder = null, pickModel = null, title = "Choose
   fileChoice = pickModel;
   pickerOpener = document.activeElement;
   $("picker-title").textContent = pickFolder ? title : "Choose a model file";
+  $("folder").placeholder = pickFolder ? "Enter a local folder" : "Enter a folder or paste a .rad path";
+  $("folder").labels[0].textContent = pickFolder ? "Folder" : "Folder or .rad file";
+  $("folder-form").querySelector("button").textContent = pickFolder ? "Open folder" : "Open";
   $("use-picker-folder").hidden = !pickFolder;
   $("picker").showModal();
   void openFolder(folder || state.catalog?.roots[0] || state.catalog?.drives[0] || "");
@@ -1257,12 +1441,13 @@ export function chooseModelFile(onChoose) {
 function setPatchChoices(info) {
   plugins = info;
   fillPatchPicker(plugin, $("patch-picker"), $("patch-status"), info);
+  $("patch-picker").open = Boolean(info?.required || info?.selected === "off" && info.off_warning);
   updatePatchStatus();
 }
 
 export function fillPatchPicker(plugin, picker, status, info) {
   plugin.replaceChildren();
-  plugin.disabled = !info;
+  plugin.disabled = !info || Boolean(info.fixed);
   plugin.required = Boolean(info?.required);
   plugin.setCustomValidity("");
   picker.hidden = !info;
@@ -1270,7 +1455,12 @@ export function fillPatchPicker(plugin, picker, status, info) {
   if (!info) return;
   // An empty value inherits the profile. Auto and Off are explicit overrides even
   // when one of them happens to be the profile's current setting.
-  const choices = [{ id: "auto", label: "Auto" }, { id: "off", label: "Off" }, ...info.choices];
+  if (info.fixed) {
+    append(plugin, "option", info.choices[0].label).value = "";
+    return;
+  }
+  const choices = [...(info.choices.length > 1 ? [] : [{ id: "auto", label: "Auto" }]),
+    { id: "off", label: "Off" }, ...info.choices];
   const current = choices.find((choice) => choice.id === info.selected)?.label || info.selected;
   append(plugin, "option", info.required ? "Choose a patch…" : `Profile default · ${current}`).value = "";
   for (const { id, label } of choices) append(plugin, "option", label).value = id;
@@ -1283,6 +1473,9 @@ export function needsPatch(pluginChoice = plugin, info = plugins) {
 
 function updatePatchStatus() {
   showPatchStatus(plugin, $("patch-status"), plugins, "loading or estimating");
+  const choice = plugin.value || plugins?.selected;
+  $("patch-summary").textContent = needsPatch() ? "Choice required" :
+    plugins?.choices.find((p) => p.id === choice)?.label || (choice === "off" ? "Off" : "Auto");
 }
 
 export function showPatchStatus(plugin, status, plugins, action) {
@@ -1290,14 +1483,14 @@ export function showPatchStatus(plugin, status, plugins, action) {
   const prompt = needsPatch(plugin, plugins) ? `Choose a specific patch or Off before ${action}.` : "";
   plugin.setCustomValidity(prompt);
   status.textContent = [
-    prompt,
     plugin.value && !plugins.required ? `${plugin.options[0].textContent}.` : "",
-    plugin.value ? plugin.selectedOptions[0].textContent : plugins.reason,
+    plugin.value ? plugin.selectedOptions[0].textContent : plugins.reason || prompt,
     (plugin.value || plugins.selected) === "off" ? plugins.off_warning : "",
   ].filter(Boolean).join(" ");
 }
 
-function validateLocalFile() {
+function validateLocalFile(restorePatch = "") {
+  clearAttempt();
   clearTimeout(fileTimer);
   const request = ++fileCheck;
   const item = selected();
@@ -1309,13 +1502,24 @@ function validateLocalFile() {
   updateSelection();
   if (!path) return;
   const profile = encodeURIComponent(item.profile);
-  const preset = state.localChoice === path ? `&preset=${profile}` : "";
+  const preset = state.localChoice === path && state.catalog.local_models?.some((f) => f.path === path) ?
+    `&preset=${profile}` : "";
   fileTimer = setTimeout(async () => {
     try {
       const file = await json(`/api/model-file?path=${encodeURIComponent(path)}&plugins_for=${profile}${preset}`);
       if (request !== fileCheck) return;
       if (!file.plugins && state.catalog.native_profile) throw new Error("Could not check model patches.");
       setPatchChoices(file.plugins);
+      if (needsPatch() && !$("models").hidden && (document.activeElement === $("profile-title") ||
+          document.activeElement === $("preset-picker").querySelector("summary"))) {
+        plugin.focus();
+        plugin.scrollIntoView({ block: "nearest" });
+      }
+      if (restorePatch && restorePatch !== plugins?.selected) {
+        plugin.value = restorePatch;
+        updatePatchStatus();
+        if (!plugin.value) throw new Error("The previous patch is unavailable. Select a compatible file or preset.");
+      }
       verifiedFile = path;
       resolvedFile = file.path || path;
       verifiedBytes = file.bytes;
@@ -1330,6 +1534,14 @@ function validateLocalFile() {
 
 let reviewedDownload;
 let queuedSwitch;
+
+export function benchmarkSelection() {
+  const item = visibleSelection();
+  const path = localFile.value.trim() || item?.entries[0].detected;
+  if (!item || state.discover || item.pipeline || !path || verifiedFile !== path || needsPatch()) return null;
+  const { profile, plugin, buses } = launchOptions();
+  return { profile, model_path: path, plugin: plugin || "", buses };
+}
 
 function launchOptions() {
   return {
@@ -1396,12 +1608,14 @@ function limitSummary(limits, plan = null) {
   if (explicitRequest(cap) && (!explicitRequest(limits.max_num_seqs) || cap < limits.max_num_seqs)) {
     parts.push(`Live cap of ${countOf(cap, "request")} at a time`);
   }
+  const detailStart = parts.length;
   const batch = limits?.max_num_batched_tokens;
   if (explicitRequest(batch)) parts.push(`Batch budget of ${batch.toLocaleString()} tokens per step`);
   const ring = limits?.prefill_staging_bytes;
   if (ring === 0) parts.push("No prefill staging ring");
   else if (explicitRequest(ring)) parts.push(`Prefill staging ring of ${(ring / 1048576).toFixed(1)} MiB`);
-  return { text: parts.join(" · "), reduced };
+  return { text: parts.join(" · "), summary: parts.slice(0, detailStart).join(" · "),
+    budget: parts.slice(detailStart).join(" · "), reduced };
 }
 
 // The plan's RAM need leaves out pins the plan makes (pins_lower_bound true), or the report does not say (unknown).
@@ -1742,13 +1956,13 @@ function displayMemoryEstimate(item, status) {
     blocked = "Choose a model patch or Off.";
   } else if (options.model_path && pathKey(options.model_path) !== pathKey(entry.detected || "") &&
       !state.catalog.local_models?.some((file) => pathKey(file.path) === pathKey(options.model_path))) {
-    blocked = "Use the detected file or choose a scanned model in Local files to estimate.";
+    blocked = "Use the detected file or choose a scanned model in My models to estimate.";
     $("scan-model-folder").hidden = false;
     $("scan-model-folder").disabled = scanPhase === "scanning";
   } else if (status?.active) {
     blocked = "Stop the running model to estimate GPU memory.";
-  } else if (buses.length !== 1 || matching.length !== 1 || matching[0].integrated) {
-    blocked = "Select one discrete PCI bus under GPU.";
+  } else if (invalidBusOrder() || buses.length !== 1 || matching.length !== 1 || matching[0].integrated) {
+    blocked = "Select one discrete PCI bus under GPUs.";
   } else if (status?.estimating || estimatePending) {
     blocked = "Estimating GPU memory…";
   }
@@ -1781,6 +1995,9 @@ function displayMemoryEstimate(item, status) {
     }
   }
   paintEstimatePlan(budget || refusal ? estimateReply : null);
+  $("memory-summary").textContent = summary.reduced ? "Reduced plan" : refusal ? "Estimate refused" : estimateReply?.error ? "Check failed" :
+    budget ? $("estimate-state").textContent || "Estimated" :
+    !blocked ? "Estimate available" : !$("scan-model-folder").hidden ? "Scan to estimate" : "Estimate unavailable";
 }
 
 // One host-only memory reading for the shown estimate: when it arrives and on Check memory now, never on a
@@ -1916,6 +2133,10 @@ async function launch(download = false) {
   if (!item || state.busy || (download ? $("confirm-download").disabled : $("start").disabled) ||
       !$("launch").reportValidity()) return;
   const options = download ? reviewedDownload : launchOptions();
+  const signature = JSON.stringify(launchOptions());
+  const revision = fileCheck;
+  const unchanged = () => revision === fileCheck && signature === JSON.stringify(launchOptions()) &&
+    state.status?.generation === status.generation && visibleSelection()?.profile === item.profile;
   let switching = false;
   state.busy = true;
   updateButtons();
@@ -1924,6 +2145,7 @@ async function launch(download = false) {
     if (status.can_start) {
       await json("/api/launch", options);
       rememberLoadSettings(options);
+      acceptedReference = { generation: status.generation + 1, value: options.api_auth };
       // Statuses from before this launch (a poll already in flight) don't count for the first run.
       if (state.firstRun?.profile === item.profile) Object.assign(state.firstRun, { armed: true, after: status.generation });
       if (download) $("download").close();
@@ -1933,7 +2155,12 @@ async function launch(download = false) {
       }
     } else {
       await json("/api/switch-check", { ...options, expected_generation: status.generation }, 30_000);
+      // A late validation of a previous draft must never authorize stopping the live model.
+      if (!unchanged()) return;
+      const previous = { ...activeSettings(status), profile: status.active.profile,
+        model_path: status.active.model_path, plugin: status.active.plugin };
       const stopped = await json("/api/stop", { expected_generation: status.generation });
+      previousSetup = previous.model_path && previous.plugin ? previous : null;
       switching = true;
       queuedSwitch = { options, generation: stopped.generation, title: item.title };
       runningNotice(`Switching to ${item.title} after the current model stops.`);
@@ -1941,7 +2168,10 @@ async function launch(download = false) {
     await refresh(true);
   } catch (error) {
     if ($("download").open) $("download").close();
-    showError(startup, errorText(error));
+    const message = status.active && !status.can_start ?
+      `Couldn’t switch to ${item.title}. ${errorText(error)}${state.status?.ready && state.status.generation === status.generation ?
+        ` ${status.active.title} is still running.` : ""}` : errorText(error);
+    recordAttempt(item.title, message, unchanged());
   } finally {
     if (!switching) state.busy = false;
     updateButtons();
@@ -1955,14 +2185,19 @@ async function completeSwitch(status) {
   queuedSwitch = undefined;
   try {
     if (status.generation !== pending.generation || status.stage !== "idle" || !status.can_start) {
-      throw new Error(`The current model did not finish stopping. Check Running model before switching to ${pending.title}.`);
+      throw new Error(`The current model did not finish stopping. Check Running now before switching to ${pending.title}.`);
     }
     await json("/api/launch", { ...pending.options, expected_generation: pending.generation });
     rememberLoadSettings(pending.options);
+    acceptedReference = { generation: pending.generation + 1, value: pending.options.api_auth };
     runningNotice("");
     await refresh(true);
   } catch (error) {
-    runningNotice(errorText(error), true);
+    const message = status.stage === "idle" && status.can_start ?
+      `${pending.title} could not start. No model is running. ${errorText(error)}` : errorText(error);
+    runningNotice(message, true);
+    recordAttempt(pending.title, message, false);
+    await refresh(true);
   } finally {
     state.busy = false;
     updateButtons();
@@ -2046,6 +2281,7 @@ function runningNotice(message, error = false) {
 function displayRunningServer(status, phase) {
   const active = status?.active;
   const title = active?.title;
+  $("running-title").textContent = status?.ready ? "Running now" : "Model status";
   // The model's name and state; the served model ID and profile are the line's tooltip.
   const managed = status?.ready && !status.observe;
   const file = active?.model_path?.split(/[\\/]/).at(-1) || (managed ? "File unknown" : "");
@@ -2055,7 +2291,8 @@ function displayRunningServer(status, phase) {
   $("running-identity").title = active ? [active.model && `Model ID ${active.model}`,
     active.profile && `Profile ${active.profile}`, active.model_path].filter(Boolean).join(" · ") : "";
   const limits = limitSummary(status?.stage === "ready" && status.ready ? active?.limits : null);
-  const served = limits.text ? `${limits.reduced ? "Serving less than requested" : "Serving"} · ${limits.text}` : "";
+  const served = limits.summary ? `${limits.reduced ? "Serving less than requested" : "Serving"} · ${limits.summary}` : "";
+  $("running-budget").textContent = limits.budget;
   for (const [id, text] of [["running-limits", served],
     ["chat-limits", limits.reduced ? `${title || "Local model"} · ${served}` : ""]]) {
     const node = $(id);
@@ -2077,14 +2314,15 @@ function displayRunningServer(status, phase) {
   $("held-term").hidden = !placement.some((line) => line.includes("held by model"));
   const monitor = active?.monitor || "";
   $("open-monitor").hidden = !monitor;
-  $("monitor-access").hidden = !monitor;
+  $("monitor-access").hidden = !monitor && !placement.length && !limits.budget;
   $("monitor-address").textContent = monitor;
   $("copy-monitor-key").hidden = active?.monitor_key !== "temporary" || !monitor;
   $("monitor-instructions").textContent = active?.monitor_key === "temporary" ?
     "Copy this server’s temporary API key and paste it into the Fleet prompt in your browser." :
     active?.monitor_key === "configured" ? "Enter your configured API key in the Fleet prompt in your browser." :
       "Opens the server dashboard (Fleet) on this computer.";
-  if (!monitor) $("monitor-access").open = false;
+  $("monitor-instructions").hidden = !monitor;
+  if ($("monitor-access").hidden) $("monitor-access").open = false;
 }
 
 function displayConnection(phase) {
@@ -2102,7 +2340,11 @@ function displayStatus(status) {
     unavailable: "Server unavailable", not_ready: "Model unavailable" };
   const failed = ["failed", "unauthorized", "unavailable"].includes(status.stage);
   displayConnection(phases[status.stage] || "Unavailable");
-  if (previous?.generation !== status.generation && !queuedSwitch) runningNotice("");
+  if (previous?.generation !== status.generation) {
+    clearAttempt();
+    if (!queuedSwitch) runningNotice("");
+  }
+  if (status.ready && !queuedSwitch) previousSetup = null;
   displayRunningServer(status, phases[status.stage] || "Unavailable");
   // With nothing loaded, loading or downloading, the rail already says "No model loaded": no empty band.
   $("running-model").hidden = location.hash !== "#running-model" && !status.active && !status.download && !status.observe && status.stage === "idle" &&
@@ -2112,12 +2354,21 @@ function displayStatus(status) {
   $("connection-dot").classList.toggle("working", ["launching", "downloading", "starting", "loading", "stopping"].includes(status.stage));
   const shown = statusMessage(status);
   if (!previous || shown !== statusMessage(previous) || status.stage !== previous.stage) {
-    showError(startup, shown);
-    startup.classList.toggle("error", failed);
+    if (status.stage === "failed" && shown) {
+      const name = status.profile || status.active?.profile;
+      // The engine can exit before the catalog arrives, or after the user has edited
+      // another file. Keep process failures on the server, independent of the draft.
+      const title = profileByName(name)?.title || name || "Model";
+      recordAttempt(title, shown, false);
+      runningNotice(name ? `${title} · ${shown}` : shown, true);
+      showError(startup, "");
+    } else {
+      showError(startup, shown);
+      startup.classList.toggle("error", failed);
+    }
     displayEngineMessage(shown, failed);
   }
   displayLoad(status);
-  $("open-chat").className = status.ready ? "primary" : "secondary";
   finishFirstRun(status);
   renderFirstRun();
   renderQuickLoad();
@@ -2136,7 +2387,7 @@ function displayStatus(status) {
     if (catalogRequest) void catalogRequest.then(loadCatalog);
     else void loadCatalog();
   }
-  if (previous?.can_stop && !status.can_stop && status.stage === "idle") {
+  if (!queuedSwitch && previous?.can_stop && !status.can_stop && status.stage === "idle") {
     $("api-mode").checked = false;
     $("api-auth").value = "";
     $("api-auth-fields").hidden = true;
@@ -2207,7 +2458,7 @@ function renderFirstRun() {
   const status = state.status;
   const catalog = state.catalog;
   const fresh = Boolean(catalog && status && !status.observe && !status.active && !state.firstRun &&
-    !catalog.profiles.some((item) => item.entries[0].detected) && !(catalog.local_models || []).length);
+    !localFile.value.trim() && !catalog.profiles.some((item) => item.entries[0].detected) && !(catalog.local_models || []).length);
   const { main, starter } = fresh ? firstRunChoice() : {};
   $("first-run").hidden = !main;
   if (!main) return;
@@ -2233,20 +2484,32 @@ function quickLoadChoice() {
   const usable = (item) => item && item.entries[0].detected && !item.pipeline && item.source !== "Custom" &&
     item.fit?.state !== "short" && !item.entries[0].capability;
   const current = selected();
-  if (usable(current)) return current;
+  if (state.discover || (state.localChoice && !current) || current?.pipeline || current?.entries[0].capability) return null;
+  if (current && (localFile.value.trim() || current.entries[0].detected)) return current;
   return [...profiles].filter((item) => item.recommended && usable(item))
     .sort((a, b) => (a.download_gib ?? Infinity) - (b.download_gib ?? Infinity))[0] || null;
 }
 function renderQuickLoad() {
   const item = $("chat-open-models").hidden ? null : quickLoadChoice();
+  const unfinished = !item && state.localChoice && !selected();
+  $("chat-open-file").hidden = $("chat-open-models").hidden || $("native-file").hidden;
   $("quick-load").hidden = !item;
   $("chat-open-models").className = item || !$("first-run").hidden ? "secondary button-link" : "primary button-link";
-  $("chat-open-models").textContent = item ? "Choose another model" : "Go to Local Models";
+  $("chat-open-models").textContent = item ? "Choose another model" : unfinished ? "Finish setup" : "Go to Local Models";
   if (!item) return;
+  const current = item === selected();
+  const manual = current && localFile.value.trim();
+  const path = manual || item.entries[0].detected;
+  const blocked = current && (fileError || item.fit?.state === "short" || needsPatch() || $("start").hidden || $("launch").querySelector(":invalid") ||
+    (pickedBuses().length && pickedBuses().length !== gpusOf(item)));
   $("quick-load-title").textContent = displayTitle(item);
+  $("quick-load-start").textContent = blocked ? "Finish setup" : "Load and chat";
+  $("quick-load-start").dataset.setup = blocked ? "true" : "";
+  $("quick-load-facts").title = path;
   const tp = gpusOf(item);
-  $("quick-load-facts").textContent = [`On this PC`, countOf(tp, "GPU"),
-    item.entries[0].detected_bytes == null ? "" : fileSize(item.entries[0].detected_bytes)].filter(Boolean).join(" · ");
+  const bytes = manual ? verifiedBytes : item.entries[0].detected_bytes;
+  $("quick-load-facts").textContent = [path?.split(/[\\/]/).at(-1), countOf(tp, "GPU"),
+    bytes == null ? "" : fileSize(bytes), current && plugin.value && $("patch-summary").textContent].filter(Boolean).join(" · ");
   $("quick-load-start").dataset.profile = item.profile;
   $("quick-load-start").disabled = state.busy;
 }
@@ -2254,26 +2517,32 @@ async function startFirstRun(name, stay = false, then = null) {
   if (state.busy) return;
   if (!stay) location.hash = "models";
   const beforeRefresh = fileCheck;
+  const signature = JSON.stringify(launchOptions());
   await loadCatalog();
-  if (fileCheck !== beforeRefresh) return;
-  const item = state.catalog?.profiles.find((profile) => profile.profile === name);
-  if (!item || (!stay && $("models").hidden) || (stay && !item.entries[0].detected)) return;
-  $("model-search").value = "";
-  setFilter("all");
-  chooseCatalogProfile(name);
+  if (fileCheck !== beforeRefresh || signature !== JSON.stringify(launchOptions())) return;
+  const item = profileByName(name);
+  const preserve = stay && item && item === selected() && !state.discover;
+  const manual = preserve && localFile.value.trim();
+  if (!item || (!stay && $("models").hidden) || (stay && !manual && !item.entries[0].detected)) return;
+  if (!preserve || !visibleSelection()) {
+    $("model-search").value = "";
+    setFilter(preserve && state.localChoice ? "local" : "all");
+    if (!preserve) chooseCatalogProfile(name);
+  }
   updateSelection();
   state.firstRun = { profile: name, armed: false, then };
-  if (!stay) $("profile-title").scrollIntoView({ block: "nearest" });
-  if (item.entries[0].detected) {
+  if (!stay) showDetail();
+  if (manual || item.entries[0].detected) {
     // Already on this PC: load it once the memory estimate allows (up to 30 s), else leave Load to the user.
     const originalFile = fileCheck;
+    const originalSettings = JSON.stringify(launchOptions());
     for (let tries = 0; tries < 150 && $("start").disabled && state.status?.can_start; tries++) {
       if (fileCheck !== originalFile || fileError || needsPatch()) break;
       await new Promise((resume) => setTimeout(resume, 200));
     }
     // Choosing a file while the quick load was waiting must never start that new file.
-    if (fileCheck === originalFile && state.profile === name) {
-      if (fileError || needsPatch()) {
+    if (fileCheck === originalFile && state.profile === name && originalSettings === JSON.stringify(launchOptions())) {
+      if (fileError || needsPatch() || $("start").hidden || $("start").disabled) {
         if (stay) displayEngineMessage(fileError || "Choose a model patch in Local Models before loading.", true);
       } else await launch();
     }
@@ -2335,7 +2604,8 @@ async function refresh(fresh = false) {
 const catalogFilters = [...document.querySelectorAll("[data-filter]")];
 function setFilter(name) {
   state.filter = name;
-  const label = name === "local" ? "Search local files" : "Search profiles";
+  clearAttempt();
+  const label = name === "local" ? "Search my models" : "Search profiles";
   $("model-search").placeholder = label;
   $("model-search").labels[0].textContent = label;
   for (const filter of catalogFilters) filter.setAttribute("aria-pressed", String(filter.dataset.filter === name));
@@ -2344,6 +2614,15 @@ function setFilter(name) {
 localFile.addEventListener("input", () => {
   // A local file replaces the profile's model, so it also replaces a Discover choice.
   state.discover = null;
+  if (state.filter === "local") {
+    // Keep the editor mounted as the path changes. A typed path is never a verified catalog match.
+    const path = localFile.value.trim();
+    state.localChoice = path || selected()?.entries[0].detected || "";
+    $("model-search").value = "";
+    state.browsed = path ? { path, name: path.split(/[\\/]/).at(-1) || path } : null;
+    if (state.localChoice) renderCatalog();
+    else setFilter("all");
+  }
   validateLocalFile();
 });
 $("discover-clear").addEventListener("click", () => {
@@ -2360,33 +2639,108 @@ $("api-mode").addEventListener("change", () => { $("api-auth-fields").hidden = !
 $("api-auth").addEventListener("input", clearKeyRefusal);
 $("buses").addEventListener("input", () => { updateBusChoices(); updateButtons(); });
 $("context").addEventListener("input", updateContextHint);
+// After a required choice, Tab reaches the enabled action. Shift+Tab from
+// that action still visits the optional editors.
+plugin.addEventListener("keydown", (event) => {
+  if (event.key !== "Tab" || event.shiftKey || !plugin.required || needsPatch()) return;
+  const action = $("start").hidden ? $("review-download") : $("start");
+  if (!action.hidden && !action.disabled) {
+    event.preventDefault();
+    action.focus();
+  }
+});
 plugin.addEventListener("change", () => {
   ++fileCheck; // Cancel any quick load that was waiting for this selection.
   updatePatchStatus();
 });
-$("launch").addEventListener("input", updateButtons);
+$("launch").addEventListener("input", () => { clearAttempt(); updateButtons(); renderQuickLoad(); });
+$("reset-preset").addEventListener("click", () => {
+  plugin.value = "";
+  updatePatchStatus();
+  applySettings();
+  if (needsPatch()) { $("patch-picker").open = true; plugin.focus(); }
+});
+$("discard-settings").addEventListener("click", () => {
+  const settings = activeSettings(state.status);
+  if (settings) applySettings(settings);
+});
+$("recover-previous").addEventListener("click", () => {
+  const previous = previousSetup;
+  if (!previous || !profileByName(previous.profile) || !state.status?.can_start) return;
+  $("model-search").value = "";
+  setFilter("all");
+  setProfile(previous.profile);
+  state.localChoice = "";
+  state.discover = null;
+  localFile.value = previous.model_path;
+  applySettings(previous);
+  validateLocalFile(previous.plugin);
+  showDetail();
+  if (previous.custom_key && !previous.api_auth) {
+    $("load-settings").open = true;
+    $("api-auth").focus();
+    showError(startup, "Re-enter your custom key reference before loading, or use the key in settings.");
+  }
+});
 $("launch").addEventListener("change", updateButtons);
 $("estimate-memory").addEventListener("click", () => void estimateMemory());
 $("estimate-refresh").addEventListener("click", () => void checkLiveMemory());
-$("model-search").addEventListener("input", renderCatalog);
+$("model-search").addEventListener("input", () => { clearAttempt(); renderCatalog(); });
 $("show-unfit").addEventListener("change", renderCatalog);
 $("first-run-start").addEventListener("click", (event) => void startFirstRun(event.currentTarget.dataset.profile));
 $("first-run-starter").addEventListener("click", (event) => void startFirstRun(event.currentTarget.dataset.profile));
 $("quick-load-start").addEventListener("click", async (event) => {
+  if (event.currentTarget.dataset.setup) {
+    location.hash = "models";
+    $("model-search").value = "";
+    if (!visibleSelection()) setFilter(state.localChoice ? "local" : "all");
+    showDetail();
+    if (needsPatch()) { $("patch-picker").open = true; plugin.focus(); }
+    return;
+  }
   await startFirstRun(event.currentTarget.dataset.profile, true);
   // A launch that was refused says why where the user is looking.
   if (!state.firstRun && startup.textContent && !$("chat").hidden) displayEngineMessage(startup.textContent, true);
   renderQuickLoad();
 });
 for (const filter of catalogFilters) filter.addEventListener("click", () => setFilter(filter.dataset.filter));
-$("native-file").addEventListener("click", () => {
-  const native = state.catalog?.native_profile;
-  if (!native) return;
-  setProfile(native.profile);
-  state.localChoice = "";
-  renderCatalog();
-  $("file-picker").open = true;
-  localFile.focus();
+$("native-file").addEventListener("click", () => openPicker($("folder").value));
+$("models-back").addEventListener("click", () => showLibrary());
+$("chat-open-file").addEventListener("click", () => {
+  location.hash = "models";
+  requestAnimationFrame(() => $("native-file").click());
+});
+$("chat-open-models").addEventListener("click", () => {
+  if (state.localChoice && !selected()) {
+    $("model-search").value = "";
+    setFilter("local");
+    showDetail(false);
+    requestAnimationFrame(() => $("local-preset")?.focus());
+  } else $("models").classList.remove("show-detail");
+});
+$("discover-link").addEventListener("click", () => {
+  showDetail(false);
+  $("discover").querySelector("summary").focus();
+  $("discover").scrollIntoView({ block: "start" });
+});
+$("automatic-buses").addEventListener("click", () => {
+  $("buses").value = "";
+  $("buses").dispatchEvent(new Event("input", { bubbles: true }));
+  $("device-picker").querySelector("summary").focus();
+});
+copyButton($("copy-file"), "Copy path", () => resolvedFile || localFile.value.trim() || selected()?.entries[0].detected);
+document.addEventListener("keydown", (event) => {
+  if ($("models").hidden || document.querySelector("dialog[open]") || event.altKey || event.shiftKey) return;
+  if (event.key === "Escape" && matchMedia("(max-width: 750px)").matches && $("models").classList.contains("show-detail")) {
+    showLibrary();
+  } else if (event.ctrlKey && event.key.toLowerCase() === "f") {
+    event.preventDefault();
+    showLibrary(true);
+    $("model-search").select();
+  } else if (event.ctrlKey && event.key.toLowerCase() === "o" && !$("native-file").hidden) {
+    event.preventDefault();
+    $("native-file").click();
+  }
 });
 $("browse").addEventListener("click", () => openPicker($("folder").value));
 $("folder").addEventListener("input", invalidateFolder);
@@ -2405,15 +2759,25 @@ $("picker").addEventListener("close", () => {
 });
 $("folder-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  void openFolder($("folder").value);
+  const path = $("folder").value.trim().replace(/^"(.*)"$/, "$1");
+  if (!folderChoice && /\.rad$/i.test(path)) {
+    const entry = { path, name: path.split(/[\\/]/).at(-1) };
+    if (!fileChoice) pickFile(entry);
+    else {
+      const choose = fileChoice;
+      $("picker").close();
+      choose(entry);
+    }
+  } else void openFolder(path);
 });
 $("launch").addEventListener("submit", (event) => {
   event.preventDefault();
   void launch();
 });
 $("launch").addEventListener("invalid", (event) => {
-  const details = event.target.closest("details");
-  if (details) details.open = true;
+  for (let details = event.target.closest("details"); details; details = details.parentElement.closest("details")) {
+    details.open = true;
+  }
 }, true);
 $("review-download").addEventListener("click", () => void reviewDownload());
 $("download-destination").addEventListener("input", () => {

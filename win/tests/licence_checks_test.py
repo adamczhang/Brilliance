@@ -119,6 +119,20 @@ class LicenceChecksTest(unittest.TestCase):
                 self.assertEqual({k: v["verdict"] for k, v in results.items()},
                                  {"profile-scope": "pass", "runtime-licences": "pass"}, results)
 
+    def test_experimental_route_uses_licence_checks_without_a_support_label(self):
+        scope = json.loads(self.source[SCOPE])
+        scope["experimental"] = {"opt-in": {"models": {"tiny-route": "tiny-model"}}}
+        self.source[SCOPE] = json.dumps(scope).encode()
+        path = "win/profiles/experimental/opt-in.yaml"
+        self.source[path] = self.source[PROFILE]
+        package = package_fixture(self.source, hip=False)
+        self.assertEqual(self.checks()["profile-scope"]["verdict"], "pass")
+        self.assertEqual(self.checks(package)["profile-scope"]["verdict"], "pass")
+        self.source[path] = self.source[path].replace(b"tiny.rad", b"wrong.rad")
+        self.assert_failure(self.checks(), "profile-scope", "expected model routes")
+        del package[path.removeprefix("win/")]
+        self.assert_failure(self.checks(package), "profile-scope", "experimental/opt-in.yaml is missing")
+
     def test_missing_model_licence(self):
         del self.source[MODEL_LICENCE]
         self.assert_failure(self.checks(), "profile-scope", MODEL_LICENCE + " is missing")
@@ -317,7 +331,7 @@ class NativePathAuditTest(unittest.TestCase):
 class PluginAuditTest(unittest.TestCase):
     """check_plugins (plugload-2612): every plugin a shipped profile needs is in a GPU package."""
 
-    def package(self, drop=(), extra=(), cpu=False):
+    def package(self, drop=(), extra=(), cpu=False, copy_stock=False):
         root = Path(tempfile.mkdtemp(dir=os.environ["RAD_TEST_TMPDIR"]))
         variant = "win64-cpu" if cpu else "win64"
         (root / "MANIFEST.json").write_text(json.dumps({"package": variant}), encoding="utf-8")
@@ -328,7 +342,10 @@ class PluginAuditTest(unittest.TestCase):
         for rel in expected_plugins(cpu).union(extra):
             if rel not in drop:
                 (root / rel).parent.mkdir(parents=True, exist_ok=True)
-                (root / rel).write_bytes(b"MZ")
+                (root / rel).write_bytes(b"MZ" + rel.encode())
+        if copy_stock:
+            stock = root / "share/radiance/architectures/qwen4exp_fp8.dll"
+            (root / "share/radiance-looper/architectures/qwen4exp_fp8.dll").write_bytes(stock.read_bytes())
         (root / "profiles/experimental").mkdir(parents=True)
         (root / "profiles/ling.yaml").write_text("server:\n  kernels: libr4d,libavx,ktqi  # ranked\nmodels:\n  a:\n"
                                                  "    model: x.rad\n", encoding="utf-8")
@@ -361,10 +378,27 @@ class PluginAuditTest(unittest.TestCase):
         rep = self.package(drop={"share/radiance/kernels/libr4d.dll"})
         self.assertIn("libr4d.dll is missing", "\n".join(rep.errors))
 
-    def test_disabled_plugins_absent_from_catalog(self):
+    def test_opencast_absent_from_catalog(self):
         with (TOOLS.parent / "cmake/package.tsv").open(encoding="utf-8") as catalog:
             projects = {line.split("\t", 1)[0] for line in catalog}
-        self.assertTrue({"opencast", "looper"}.isdisjoint(projects))
+        self.assertNotIn("opencast", projects)
+
+    def test_looper_requires_both_homes(self):
+        stock = "share/radiance/architectures/qwen4exp_fp8.dll"
+        shadow = "share/radiance-looper/architectures/qwen4exp_fp8.dll"
+        kernel = "share/radiance-looper/kernels/loopk.dll"
+        wrong = "share/radiance/kernels/loopk.dll"
+        for cpu in (False, True):
+            with self.subTest(cpu=cpu):
+                errors = "\n".join(self.package(cpu=cpu, drop={stock, shadow, kernel}, extra={wrong}).errors)
+                for path in (stock, shadow, kernel):
+                    self.assertIn(path + " is missing", errors)
+                self.assertIn("unexpected plugin file: " + wrong, errors)
+
+    def test_looper_rejects_copy_of_stock_architecture(self):
+        errors = "\n".join(self.package(copy_stock=True).errors)
+        self.assertIn("share/radiance-looper/architectures/qwen4exp_fp8.dll is identical to "
+                      "share/radiance/architectures/qwen4exp_fp8.dll", errors)
 
     def test_missing_plugin_home_and_architectures(self):
         rep = self.package(drop={"share/radiance-ernie55/kernels/libr4d_ernie55.dll",
@@ -372,6 +406,16 @@ class PluginAuditTest(unittest.TestCase):
         text = "\n".join(rep.errors)
         self.assertIn("libr4d_ernie55", text)
         self.assertIn("bailing_ktq.dll is missing", text)
+
+    def test_nemochonk_stock_architectures_and_gpu_kernels(self):
+        for cpu in (False, True):
+            expected = expected_plugins(cpu)
+            for stem in ("mistrallarge5", "nemochonk_ktq"):
+                path = f"share/radiance/architectures/{stem}.dll"
+                self.assertIn(path, expected)
+                self.assertIn(path + " is missing", "\n".join(self.package(drop={path}, cpu=cpu).errors))
+            for stem in ("nano_r4d", "ktqi"):
+                self.assertEqual(f"share/radiance/kernels/{stem}.dll" in expected, not cpu)
 
     def test_cpu_package_requires_only_its_catalog(self):
         self.assertEqual(self.package(cpu=True).errors, [])

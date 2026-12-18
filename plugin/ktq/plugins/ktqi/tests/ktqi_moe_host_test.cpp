@@ -507,7 +507,8 @@ static void test_refusals_up() {
     { HostOp q = o; q.p.pop_back(); if (run(q, KTQI_MOE_UP) != RAD_E_SCHEMA) fail("I: act absent -> SCHEMA"); }
     { HostOp q = o; q.p.back() = RAD_INT("act", 1); if (run(q, KTQI_MOE_UP) != RAD_E_SCHEMA) fail("I: act int -> SCHEMA"); }
     { HostOp q = o; q.p.back() = RAD_STR("act", "silu"); if (run(q, KTQI_MOE_UP) != RAD_E_DTYPE) fail("I: act silu -> DTYPE"); }
-    { HostOp q = o; q.p.push_back(RAD_F64("limit", 10.0)); if (run(q, KTQI_MOE_UP) != RAD_E_INVAL) fail("I: limit on up -> INVAL"); }
+    { HostOp q = o; q.p.push_back(RAD_F64("limit", 16.0)); if (run(q, KTQI_MOE_UP) != RAD_OK) fail("I: limit 16.0 on up -> OK"); }
+    { HostOp q = o; q.p.push_back(RAD_F64("limit", -1.0)); if (run(q, KTQI_MOE_UP) != RAD_E_INVAL) fail("I: negative limit on up -> INVAL"); }
     { HostOp q = o; q.p.push_back(RAD_STR("glu", "silu")); if (run(q, KTQI_MOE_UP) != RAD_E_INVAL) fail("I: glu on up -> INVAL"); }
     { HostOp q = o; q.t[KTQI_UP_DN_SUH].data = nullptr; if (run(q, KTQI_MOE_UP) != RAD_E_INVAL) fail("I: up h_rot without dn_suh -> INVAL"); }
     { HostOp q = o; q.t[KTQI_UP_DN_SUH].shape[1] = c.W / 2; if (run(q, KTQI_MOE_UP) != RAD_E_SHAPE) fail("I: up dn_suh wrong len -> SHAPE"); }

@@ -1,15 +1,10 @@
 # Radiance-Looper
 
-## Current Windows intake, 2026-12-16
+## Windows integration
 
-Source revision `51df99a0`. Disabled for Windows. The adapter profiles are retained under plugin/looper/profiles. Machine-specific variants stay internal. The build and package omit the shadow architecture, loopk and the profiles.
-
-The current Windows SDK uses epoch 2 and Radiance ABI 51.
-
-## Prior port notes
-
-The source pin below describes upstream, not DLL compatibility. Rebuild Windows plugins with
-the matching [Brilliance SDK ABI 2](../../win/PLUGINS.md) on Radiance ABI 51.
+Brilliance builds revision `51df99a0` as a separate plugin for the
+[Windows SDK ABI 2](../../win/PLUGINS.md) and Radiance ABI 51. The three opt-in profiles live
+in `win/profiles/`. Build both DLLs with the matching Brilliance SDK.
 
 - Upstream: adamczhang/Radiance-Looper, https://github.com/adamczhang/Radiance-Looper (Apache-2.0, a
   fork of radiance). Modes: alesha-pro's recurrent two-pass adapter on Qwen3.8-Flash-Next
@@ -61,7 +56,7 @@ Taken unchanged at the port: `loopk/` (all six files), `loop_adapter.cpp`, `loop
   folder level here. Path only.
 - loopk/cascade_kernels.hip: refuse a step of more than 65535 rows (grid.y) with RAD_E_SHAPE, as
   tests/gpu_kernel_audit.py requires.
-- ABI stays 50 (upstream 51). Upstream's `RadBatch::reasoning_h` field became two additive host
+- Both projects use ABI number 51 with different layouts. The fork's `RadBatch::reasoning_h` field became two additive host
   functions, `abi/rad_reasoning_rows.h` (`rad_declare_reasoning_rows`, `rad_batch_reasoning_rows`),
   served by core/build/rad_builder.cpp, core/sched/batch.cpp and core/rad_core.h. cascade.h and
   cascade.inc.h read the mask through them. Reason: the stock plugins and the ABI layout table stay

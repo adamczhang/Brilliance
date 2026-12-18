@@ -27,11 +27,16 @@ __global__ __launch_bounds__(64) void r4dchain_wtab_patch(rad::WtabPatch p) {
 extern "C" int rad_wtab_patch_launch(const rad::WtabPatch* p, void* stream) {
     if (!p || p->n == 0) return 0;
     #if defined(_WIN32)
-    const rad::OnStreamCard on_card((void*)stream);   /* Brilliance: win/device/stream_card.h */
+    rad::OnStreamCard on_card((void*)stream);   /* Brilliance: win/device/stream_card.h */
+    if (on_card.status()) return on_card.status();
     #endif
     if (rad_dev_chain_enabled())
         hipLaunchKernelGGL(r4dchain_wtab_patch, dim3(1), dim3(64), 0, (hipStream_t)stream, *p);
     else
         hipLaunchKernelGGL(rad_wtab_patch, dim3(1), dim3(64), 0, (hipStream_t)stream, *p);
+#if defined(_WIN32)
+    return on_card.finish();
+#else
     return hipGetLastError() == hipSuccess ? 0 : -1;
+#endif
 }

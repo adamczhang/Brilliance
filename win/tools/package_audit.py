@@ -561,6 +561,14 @@ def check_plugins(pkg, rep):
         rep.err("plugins", "%s is missing (%s)" % (rel, PLUGIN_FILES[rel]["project"]))
     for rel in sorted(actual - expected):
         rep.err("plugins", "unexpected plugin file: %s" % rel)
+    # The two builds share a filename. A copy of the stock DLL in the shadow
+    # home passes the path inventory but cannot implement the profile options.
+    for rel in sorted(expected & actual):
+        if PLUGIN_FILES[rel]["type"] != "shadow-architecture":
+            continue
+        stock = "share/radiance/architectures/" + Path(rel).name
+        if stock in actual and sha256(Path(pkg) / rel) == sha256(Path(pkg) / stock):
+            rep.err("plugins", "%s is identical to %s" % (rel, stock))
     if cpu:
         if len(rep.errors) == before:
             rep.ok("plugins", "CPU package: %d expected plugin files present" % len(expected))

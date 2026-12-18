@@ -42,9 +42,9 @@ set(LOOP_TEST_GOLDEN "" CACHE PATH
     "Radiance Looper tests: the reference's golden directory (empty: written into the build tree from tests/ref/ when LOOP_TEST_ADAPTER is set, else loop_module_test skips)")
 set(HC_CASCADE_TEST_ADAPTER "" CACHE FILEPATH
     "Radiance Looper tests: the HC-Cascade v4 safetensors (empty: that case skips)")
-# The last commit before the port: the stock plugin the looper must leave unchanged. Move it only
+# The stock 2.10 commit before restoring the plugin: the stock plugin the looper must leave unchanged. Move it only
 # together with a reviewed change to qwen4exp_fp8 or arch/common that is meant to change the graph.
-set(LOOP_TEST_STOCK_REF "63313cac5114" CACHE STRING
+set(LOOP_TEST_STOCK_REF "24e0aae529be" CACHE STRING
     "Radiance Looper tests: the commit whose qwen4exp_fp8 the stock fingerprint and source checks compare with")
 
 get_filename_component(_loop_dir ${CMAKE_CURRENT_LIST_DIR} DIRECTORY)

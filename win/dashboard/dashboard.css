@@ -285,7 +285,16 @@ summary { font-weight: 630; }
 }
 .empty .mark { width: 40px; height: 40px; border-radius: 12px; font-size: 23px; }
 .empty h2 { font-size: clamp(18px, 2.4vw, 23px); font-weight: 675; letter-spacing: -.03em; }
-#chat-model { width: auto; max-width: min(35vw, 290px); }
+.sandbox-header .header-actions { grid-column: 2; }
+.sandbox-selection, .sandbox-actions { display: flex; align-items: center; justify-content: flex-end; gap: inherit; }
+.sandbox-selection { flex: 1 1 13rem; min-width: 0; }
+.sandbox-selection [data-sandbox-mount="models"] { min-width: 0; max-width: 320px; }
+.sandbox-header [data-sandbox-mount="models"] .sandbox-model-button { max-width: 100%; }
+#chat-model { width: auto; max-width: 320px; text-overflow: ellipsis; }
+#chat-mode { flex: none; width: auto; }
+.sandbox-actions { flex-wrap: wrap; }
+.sandbox-agent-note { grid-column: 1 / -1; }
+.sandbox-header:not(:has(#chat-mode:focus, #chat-mode option[value="agent"]:checked)) .sandbox-agent-note { display: none; }
 .message { max-width: 92%; align-self: flex-start; overflow-wrap: anywhere; }
 .message.user {
   align-self: flex-end;
@@ -389,7 +398,7 @@ summary { font-weight: 630; }
 .model-workbench {
   display: grid;
   flex: 1;
-  grid-template-columns: minmax(215px, 280px) minmax(0, 1fr);
+  grid-template-columns: minmax(255px, 31%) minmax(0, 1fr);
   min-height: 0;
 }
 .catalog {
@@ -399,7 +408,7 @@ summary { font-weight: 630; }
   border-right: 1px solid var(--line);
   background: var(--panel);
 }
-.catalog-controls { flex: none; padding: 10px 10px 6px; }
+.catalog-controls { flex: none; padding: 14px 12px 8px; }
 .filter-group {
   display: flex; flex-wrap: nowrap; gap: 2px; margin-top: 6px; padding: 2px;
   border: 1px solid var(--line); border-radius: 8px; background: var(--surface);
@@ -440,17 +449,72 @@ summary { font-weight: 630; }
 .pipeline-command { display: grid; justify-items: start; gap: 6px; margin-top: 8px; }
 .pipeline-command code { display: block; max-width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--rail); font: 12px/1.45 Consolas, monospace; overflow-wrap: anywhere; user-select: all; }
 .model-detail { min-width: 0; overflow: auto; }
-.model-selection { max-width: 820px; padding: 14px clamp(14px, 2.4vw, 24px); }
+.model-selection { max-width: 750px; margin: 0 auto; padding: 24px clamp(16px, 3.3vw, 42px); }
+#models-back { display: none; }
+.catalog-link { padding: 10px 16px; font-size: 12px; color: var(--muted); }
+#models .catalog { background: var(--surface); min-width: 0; }
+#models .catalog-row { padding: 10px 11px; gap: 3px; border-radius: 10px; }
+#models .catalog-row small { font-size: 12px; }
+#models .catalog-row[aria-pressed="true"] { border-color: transparent; }
+#models .catalog-head { justify-content: space-between; }
+#models .fit-badge, #models .start-here { border: 0; padding: 0; background: none; }
+#models .catalog-row .local-path { overflow-wrap: anywhere; }
+#models .filter-group button { padding-inline: 4px; }
+#models .detail-heading { margin-bottom: 18px; }
+#models .detail-heading h2 { font-size: clamp(19px, 2vw, 25px); line-height: 1.22; }
+#models .configuration-row, #launch .load-options {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 13px;
+}
+#launch .load-options > *, #models .configuration-row { padding: 0 15px; }
+#launch .load-options > details[open], #models .configuration-row[open] { padding-bottom: 14px; }
+#launch .load-options > details > summary, #models .configuration-row > summary {
+  display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 9px 0;
+  font-weight: 560; list-style: none; overflow-wrap: anywhere;
+}
+#models :is(.configuration-row, .load-options > details) > summary > span {
+  margin-left: auto; color: var(--muted); font-size: 13px; font-weight: 400; text-align: right;
+}
+#models :is(.configuration-row, .load-options > details) > summary::after {
+  content: ""; width: 6px; height: 6px; flex: none; margin: 0 3px;
+  border: solid var(--muted); border-width: 1.5px 1.5px 0 0; transform: rotate(45deg);
+}
+#models :is(.configuration-row, .load-options > details)[open] > summary::after { transform: rotate(135deg); }
+#models :is(.configuration-row, .load-options > details) > summary:hover { color: var(--red-dark); }
+#models .local-preset { padding: 0; }
+#models #context-hint { padding-block: 8px; color: var(--working-dot); }
+#file-picker label, #manual-buses summary { display: block; margin-top: 10px; }
+#bus-options { display: grid; grid-template-columns: minmax(0, 1fr); }
+#bus-options button { text-align: left; white-space: normal; }
+#models :is(#changes, #load-blocked):not(:empty) { margin-top: 12px; }
+#models #changes { color: var(--ink); }
+#discover-link { display: none; }
+#models .load-actions {
+  position: sticky; bottom: 0; z-index: 1; background: var(--canvas);
+  padding-block: 10px; align-items: center; gap: 12px;
+}
+#models .load-actions .primary { min-width: 108px; padding: 8px 18px; border-radius: 9px; }
+#models .profile-details { margin-top: 16px; }
+#models #running-identity, #quick-load-facts { overflow-wrap: anywhere; }
+#models #running-limits { margin-top: 3px; }
+#models #monitor-access > summary { color: var(--muted); font-size: 12px; }
+#models :is(#launch, .model-selection) :is(select,input) { max-width: 100%; }
+#models .model-detail { scroll-padding-bottom: 70px; }
 .detail-heading h2 { font-size: 20px; letter-spacing: -.03em; overflow-wrap: anywhere; }
 #profile-name { margin-top: 2px; }
 #launch-message { margin-top: 10px; }
 #launch-message:empty { display: none; }
 .load-actions button { overflow-wrap: anywhere; }
-/* BetterBench: model and preset side by side, then phases, then one Options group. */
-.bench-main { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 10px; }
-.bench-main label { margin: 0; }
-.bench-main select { display: block; width: 100%; margin-top: 4px; }
+/* BetterBench keeps the chosen file and setup visible above the run options. */
+.bench-file-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px; }
+.bench-file-heading label { margin: 0; }
+#bench-use-models { padding: 3px 5px; font-size: 13px; }
+#bench-config select { text-overflow: ellipsis; }
+#bench-file-path, #bench-manual { margin-top: 5px; font-size: 13px; }
+#bench-file-path > summary { color: var(--muted); }
+#bench-file-path[open] > summary { margin-bottom: 5px; }
 #bench-config .load-options summary { font-weight: 600; }
+#bench-cards button { width: 100%; font-size: 13px; }
+#bench-config :is(.hint, .error):not(:empty) { margin-top: 5px; }
 #device-picker label { display: block; margin-top: 6px; }
 #profile-fit { margin-top: 5px; }
 .model-section { margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--line); }
@@ -498,10 +562,10 @@ summary { font-weight: 630; }
 .view-body h2 { margin-bottom: 8px; font-size: 15px; }
 .bench-body { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 16px 22px; align-content: start; }
 .bench-body section { min-width: 0; }
-#bench-config > :is(label, input, select, fieldset, .bench-main), #bench-detail { margin-top: 6px; }
-#bench-config > :is(fieldset, .load-options) { margin-top: 10px; }
-#bench-config > label { display: block; }
-#bench-phases { display: flex; flex-wrap: wrap; gap: 8px; border: 1px solid var(--line); border-radius: 6px; }
+#bench-detail, #bench-config > .input-row { margin-top: 6px; }
+#bench-config > :is(label, fieldset, .load-options) { margin-top: 10px; }
+#bench-config fieldset { min-width: 0; margin-inline: 0; border: 1px solid var(--line); border-radius: 6px; }
+#bench-phases { display: flex; flex-wrap: wrap; gap: 8px; }
 #bench-phases input { width: auto; min-height: auto; }
 #bench-runs { max-height: 30vh; }
 #bench-detail h3 { overflow-wrap: anywhere; }
@@ -556,6 +620,18 @@ dialog::backdrop { background: var(--backdrop); }
 #goose-provider-fields { display: grid; gap: 5px; margin: 10px 0; }
 #goose-provider-fields .input-row { flex-wrap: wrap; }
 #goose-settings label > :is(input:not([type="checkbox"]), textarea, select) { margin-top: 5px; }
+#goose-behavior-title { margin: 10px 0 6px; font-size: 14px; }
+#goose-mode-form button { margin-top: 6px; }
+#goose-mode-description:not(:empty) {
+  padding: 6px 9px;
+  border-inline-start: 3px solid var(--red-dark);
+  background: var(--red-soft);
+  color: var(--ink);
+  font-weight: 600;
+}
+#goose-settings-fields details[open] > summary { margin-bottom: 8px; }
+#goose-settings-fields summary .hint { display: inline-block; margin-left: 6px; font-weight: 400; }
+#goose-provider-description { margin-bottom: 8px; }
 #goose-hints-path { overflow-wrap: anywhere; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
@@ -577,14 +653,19 @@ dialog::backdrop { background: var(--backdrop); }
   .view-header h1 { font-size: 15px; }
   .header-actions { gap: 5px; font-size: 12px; }
   .header-actions :is(button, a, select) { padding-inline: 6px; }
-  #chat-model { max-width: 36vw; }
   .thread { padding: 14px 12px; }
   .chat-dock { padding: 5px 11px 8px; }
   .composer-field { padding: 5px; }
   .running-server { grid-template-columns: minmax(0, 1fr); }
   .running-actions { justify-content: flex-start; }
-  .model-workbench { display: block; overflow-y: auto; }
-  .catalog { max-height: min(250px, 44vh); border-right: 0; border-bottom: 1px solid var(--line); }
+  #models .model-workbench { display: flex; flex-direction: column; }
+  #models .catalog, #models .model-detail { flex: 1; min-height: 0; border: 0; }
+  #models.show-detail .catalog, #models:not(.show-detail) .model-detail { display: none; }
+  #models-back { display: block; margin: 8px 7px 0; }
+  #models .model-detail { overflow: auto; }
+  #models:has(#discover:not([hidden])) #discover-link { display: block; }
+  #models .running-server { max-height: 32vh; gap: 4px; }
+  #models .catalog-controls { max-height: 45%; overflow: auto; }
   .catalog-controls { padding: 7px 11px 4px; }
   .catalog-list { padding-bottom: 6px; }
   .catalog-row { padding-block: 6px; }
@@ -604,18 +685,19 @@ dialog::backdrop { background: var(--backdrop); }
 .nav-item:is(button) { background: transparent; text-align: left; }
 .nav-item:is(button):hover { background: var(--panel); }
 #welcome {
-  width: min(1050px, calc(100% - 32px)); max-height: calc(100dvh - 32px);
+  width: min(720px, calc(100% - 32px)); max-height: calc(100dvh - 32px);
   padding: clamp(14px, 3vw, 24px);
   border: 1px solid var(--strong-line); border-radius: 13px; overflow: auto;
 }
 .welcome-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
 #welcome h1 { font-size: clamp(20px, 3vw, 26px); line-height: 1.15; }
 #welcome h2 { margin: 0; color: inherit; font-size: 16px; line-height: 1.3; }
-.welcome-cards {
-  display: grid; align-items: start; gap: 12px;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) minmax(0, 1fr);
+.welcome-cards { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.welcome-tools {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 285px), 1fr));
+  gap: 12px; margin-top: 10px; font-size: .92em;
 }
-.welcome-cards > section {
+.welcome-cards section {
   display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
   min-width: 0;
   padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel);
@@ -649,9 +731,6 @@ dialog::backdrop { background: var(--backdrop); }
 .scroll-table table { border-collapse: collapse; overflow-wrap: normal; }
 .scroll-table :is(th, td) { text-align: left; border: 1px solid var(--line); padding: 4px 7px; }
 #welcome-error:empty, #welcome-copy-status:empty { display: none; }
-@media (max-width: 800px) {
-  .welcome-cards { grid-template-columns: minmax(0, 1fr); }
-}
 @media (max-width: 540px) {
   .tuning { grid-template-columns: minmax(0, 1fr); }
   /* Estimate figures stack, label over value, so nothing scrolls sideways on a phone. */
@@ -668,10 +747,13 @@ dialog::backdrop { background: var(--backdrop); }
   .view-header:has(.header-actions) h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .view-header:has(.header-actions) { justify-content: flex-end; }
   .header-actions { gap: 4px; }
-  #chat-model { max-width: 30vw; }
+  .sandbox-header .header-actions { grid-column: 1 / -1; }
+  .sandbox-selection { flex-basis: 100%; }
+  .sandbox-selection :is(#chat-model, [data-sandbox-mount="models"]) { flex: 1; max-width: none; }
+  .sandbox-selection .sandbox-model-button { width: 100%; }
 }
 @media (forced-colors: active) {
-  .nav-item[aria-current="page"], .catalog-row[aria-pressed="true"] { border-color: Highlight; }
+  .nav-item[aria-current="page"], #models .catalog-row[aria-pressed="true"] { border-color: Highlight; }
   .nav-icon { color: CanvasText; forced-color-adjust: none; }
   .status-dot { outline: 1px solid CanvasText; }
   :focus-visible { outline: 2px solid Highlight; }
@@ -756,8 +838,6 @@ dialog::backdrop { background: var(--backdrop); }
 .first-run[hidden] { display: none; }
 .first-run h3 { margin: 0; font-size: 17px; }
 .first-run-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.welcome-cards > section.developer { font-size: .92em; }
-.welcome-audience { font-size: 11px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; }
 .help-icon { display: inline-grid; place-items: center; border: 1.5px solid currentColor; border-radius: 50%; font-weight: 700; font-size: 11px; line-height: 1; }
 .help-icon::before { content: none; }
 .recipes-body.no-recipes .recipes-search { display: none; }

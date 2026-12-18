@@ -1043,6 +1043,8 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
             const std::string n = e->d_name;
 #if defined(_WIN32)
             if (!is_plugin_file(n)) continue;   /* Brilliance: *.dll */
+            // Keep the optional prefill override out of automatic discovery.
+            if (hierarchy.empty() && _stricmp(n.c_str(), "pearce_r4d.dll") == 0) continue;
 #else
             if (n.size() < 4 || n.compare(n.size() - 3, 3, ".so") != 0) continue;
 #endif

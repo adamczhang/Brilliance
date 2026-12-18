@@ -200,7 +200,11 @@ int ktqi_moe_ref_launch(const RadArgs* a, int op) {
                 ktq_had128(acc, N);
                 for (int64_t n = 0; n < W; ++n) {
                     const float v0 = acc[n] * h2f(v.svh[n]);
-                    const float rv = v0 > 0.0f ? v0 : 0.0f;
+                    float rv = v0 > 0.0f ? v0 : 0.0f;
+                    if (g.limit > 0.0f) {
+                        const float tv = g.limit * tanhf(rv / g.limit);
+                        rv = rad_bf16_to_f32(f2bf(tv));
+                    }
                     hv[n] = h2f(f2h(rv * rv));
                 }
                 uint16_t* out = (uint16_t*)y->data + i * yp;

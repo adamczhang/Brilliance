@@ -57,6 +57,10 @@ RELEASE_DOCS = [
     ("win/rdna4/VALIDATE-GFX1200.md", "docs/VALIDATE-GFX1200.md"),   # the 0.4.5 name: points at VALIDATE-RDNA4.md
     ("win/SERVER.md", "docs/SERVER.md"),
     ("win/TERMS-OF-USE.md", "docs/TERMS-OF-USE.md"),
+    ("docs/NEMOCHONK.md", "docs/NEMOCHONK.md"),
+    ("docs/LOOP.md", "docs/LOOP.md"),
+    ("docs/HC-CASCADE.md", "docs/HC-CASCADE.md"),
+    ("docs/DEEPSEEK-COMPUTER-USE.md", "docs/DEEPSEEK-COMPUTER-USE.md"),
     ("win/model-licenses/index.md", "share/doc/radiance/model-licenses/index.md"),
     ("win/tools/stacks/README.md", "tools/STACKS.md"),
     ("win/licenses/THIRD-PARTY.md", "share/doc/radiance/third_party/THIRD-PARTY.md"),
@@ -100,7 +104,9 @@ PACKAGE_FILES = {
     "share/doc/radiance/third_party": "win/licenses",
     "share/doc/radiance/model-licenses": "win/model-licenses",
     "share/radiance": None,
+    "share/radiance/chat-templates/mistrallarge5.jinja": "deploy/chat-templates/mistrallarge5.jinja",
     "share/radiance/recipes": None,
+    "share/radiance-looper": None,
     # ERNIE-5.5's plugin home (plugin/ernie55): libr4d_ernie55, from the build.
     "share/radiance-ernie55": None,
     # RadianceQwen4's plugin home (plugin/qwen4): libr4d_qwen4, from the build.
@@ -149,7 +155,7 @@ LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)\)")
 TICK_RE = re.compile(r"`([^`\n]+)`")
 VAR_RE = re.compile(r"\bBRILLIANCE_[A-Z0-9_]+\b")
 # A profile name may hold a dot (ltx-2.5-1card) but not end in one: "serve.ps1 x." ends a sentence.
-PROFILE_RE = re.compile(r'(?:serve\.ps1|Brilliance Server\.cmd")\s+([a-z0-9](?:[a-z0-9-]|\.(?=[a-z0-9]))*)'
+PROFILE_RE = re.compile(r'(?:serve\.ps1|Brilliance Server\.cmd")\s+((?:experimental/)?[a-z0-9](?:[a-z0-9-]|\.(?=[a-z0-9]))*)'
                         r"|profiles[/\x5c]([a-z0-9][a-z0-9.-]*)\.yaml")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 KNOWN_ISSUES_DOC = "win/SUPPORT.md"
@@ -263,7 +269,7 @@ def check_tick(root, doc, n, tok, rep):
         return
     if t.startswith("share/radiance/") and not t.startswith("share/radiance/recipes"):
         return
-    if t.startswith(("share/radiance-ernie55/", "share/radiance-qwen4/")):
+    if t.startswith(("share/radiance-looper/", "share/radiance-ernie55/", "share/radiance-qwen4/")):
         return
     if t.startswith("share/radiance/recipes/"):
         # The build installs data/recipes as share/radiance/recipes (win/cmake/RadWindows.cmake),
@@ -416,8 +422,8 @@ def env_reads(root):
     out = {}
     for top in ENV_C_TREES:
         for rel in _walk(root, top, C_EXT, ENV_C_SKIP_DIRS):
-            # These source trees are retained for upstream tracking only.
-            if rel.startswith(("plugin/looper/", "plugin/opencast/")):
+            # OpenCast is retained for upstream tracking only.
+            if rel.startswith("plugin/opencast/"):
                 continue
             text = _strip_c_comments(_read(root, rel))
             for m in ENV_CALL_RE.finditer(text):
@@ -823,6 +829,9 @@ def main():
 
     profiles = sorted(f for f in os.listdir(os.path.join(root, PROFILE_DIR)) if f.endswith(".yaml"))
     profile_names = {f[:-5] for f in profiles}
+    opt_in = os.path.join(root, PROFILE_DIR, "experimental")
+    if os.path.isdir(opt_in):
+        profile_names.update("experimental/" + f[:-5] for f in os.listdir(opt_in) if f.endswith(".yaml"))
     # Every variable the code names, and those the settings scan finds read (the test trees too).
     vars_in_code = code_vars(root) | set(settings_in_code(root).get("env", {}))
     docs = [(d, False) for d, _ in RELEASE_DOCS] + \

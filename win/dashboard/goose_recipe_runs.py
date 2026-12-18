@@ -15,6 +15,7 @@ from goose_chat import Session
 from goose_composer import slash
 from goose_events import message_id, obj
 from goose_extensions import CATALOG, SENSITIVE_ARG, checked_key, checked_url, extension_key, wire_extension
+from goose_computer_use import KEY as COMPUTER_USE
 from goose_models import LOCAL_PROVIDER, Selection, applied, model_id
 from goose_recipes import MAX_RECIPE, bounded_json, recipe_id, text
 from goose_scheduler_relay import SCHEDULER_RADIANCE_PROVIDER
@@ -197,6 +198,8 @@ def reviewed_extensions(recipe, settings):
     for extension in recipe.get("extensions") or []:
         name = extension["name"]
         key = checked_key(extension_key(name))
+        if key == COMPUTER_USE:
+            raise ValueError("Computer Use needs an interactive Agent chat and cannot be a recipe extension.")
         kind = extension["type"]
         if key in names:
             raise ValueError("Use unique extension names in the recipe.")

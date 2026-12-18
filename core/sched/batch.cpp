@@ -1392,9 +1392,13 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
                  * the plugin holds them once, and a later sub-step must not scatter them again. */
                 /* Wait until the last upload from the staging has run. */
                 if (mm_ev_live_) {
-                    for (RadEvent event : mm_ev_) {
-                        if (const int st = rad_event_sync(event); st < 0) {
-                            RAD_ERR("step batch: media staging sync -> %s", rad_strerror(st));
+                    for (size_t r = 0; r < mm_ev_.size(); ++r) {
+                        if (const int st = rad_event_sync(mm_ev_[r]); st < 0) {
+                            // This fence belongs to an earlier upload.
+                            RAD_ERR("step batch: media staging sync -> %s (%s), rank %zu step %d "
+                                    "waiting sequence %llu req %s", rad_strerror(st), rad_dev_last_error(),
+                                    r, step, (unsigned long long)e.seq,
+                                    e.req->response_id.empty() ? "-" : e.req->response_id.c_str());
                             return fail(st, 0, "media staging sync failed");
                         }
                     }

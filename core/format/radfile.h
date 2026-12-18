@@ -67,6 +67,7 @@ public:
 #if defined(_WIN32)
     // Internal Windows runtime only. The callback borrows the descriptor synchronously.
     using MainCheck = bool (*)(void*, int, int64_t) noexcept;
+    bool local_fixed_disk() const noexcept;
     int open_checked(const char* path, void* owner, MainCheck check,
                      brl::brt::card_file::MainReceipt* receipt);
     // Borrowed only during quiescent Windows admission and publication.

@@ -23,6 +23,65 @@ Snapshot ample() {
     return machine;
 }
 
+TEST(kv_load_keeps_host_floor_through_checkpoint_allocation) {
+    constexpr auto floor = load_floor(4 * gib, 0);
+    static_assert(floor == 6 * gib && load_floor(0, 0) == floor);
+    static_assert(load_floor(10 * gib, 8 * gib) == 10 * gib);
+    static_assert(load_floor(4 * gib, 8 * gib + 123) == 8 * gib + 123);
+    const KvPins pins{gib / 2, 2 * gib, 8192, gib / 4, gib / 8};
+    const auto late = 2 * gib + 7 * gib / 8 + 8192;
+    const auto slot = gib / 8;
+    CHECK_EQ(pins.pending(slot, 0), late);
+    CHECK_EQ(pins.pending(slot, 32), late + 4 * gib);
+    CHECK_EQ(pins.pending(slot, 32, 2 * slot), late + 2 * slot);
+    CHECK_EQ(pins.pending(slot, 0, 2 * slot), late);
+    // A 14 GiB total TP2 pool has already been charged by the second check.
+    for (auto reserve : {floor, load_floor(12 * gib, 0), load_floor(0, 8 * gib + 123)}) {
+        for (auto ring : {int64_t{0}, 2 * slot}) {
+            const auto pending = pins.pending(slot, 32, ring);
+            const auto after = reserve + pending;
+            for (auto delta : {0, -1}) {
+                CHECK(fits(reading(after + delta + 14 * gib), reserve, 14 * gib, pending) == (delta == 0));
+                CHECK(fits(reading(after + delta), reserve, late, pending - late) == (delta == 0));
+                CHECK_EQ(less(less(reading(after + delta), late), reserve).v, pending - late + delta);
+            }
+        }
+    }
+    CHECK(!fits(reading(-1), floor, late, slot));
+    CHECK(!fits(reading(floor - 1), floor, 0, 0));
+}
+
+TEST(ppc_checkpoint_stores_share_available_ram_but_charge_each_shard) {
+    std::vector<KvRank> ranks{{20 * gib, 6 * gib, gib, gib, 0},
+                              {18 * gib, 6 * gib, 2 * gib, 2 * gib, 0}};
+    CHECK_EQ(job_checkpoint_slots(ranks, 4), 3);
+    --ranks[1].available;
+    CHECK_EQ(job_checkpoint_slots(ranks, 3), 2);
+    CHECK_EQ(job_checkpoint_slots(ranks, 1), 1);
+    for (auto& r : ranks) { r.slot = 0; r.ring = 4 * gib; }
+    CHECK_EQ(job_checkpoint_slots(ranks, 32), 32);
+    ranks[0].reserve = 10 * gib;
+    CHECK_EQ(job_checkpoint_slots(ranks, 32), 0);
+    ranks[0].available = -1;
+    CHECK_EQ(job_checkpoint_slots(ranks, 0), -1);
+    ranks[0].available = 20 * gib;
+    ranks[0].pending = INT64_MAX;
+    CHECK_EQ(job_checkpoint_slots(ranks, 32), -1);
+}
+
+TEST(kv_pending_rejects_invalid_or_overflowing_pins) {
+    KvPins pins{1, 0, 0, 0, 0};
+    CHECK_EQ(pins.pending(INT64_MAX, 1), -1);
+    CHECK_EQ(pins.pending(2, INT64_MAX), -1);
+    CHECK_EQ(pins.pending(1, 1, INT64_MAX), -1);
+    CHECK_EQ(pins.pending(2, INT64_MAX, 10), 11);
+    CHECK_EQ(pins.pending(-1, 0), -1);
+    pins.arenas = INT64_MAX;
+    CHECK_EQ(pins.pending(0, 0), -1);
+    pins.arenas = -1;
+    CHECK_EQ(pins.pending(0, 0), -1);
+}
+
 TEST(typed_room_algebra_and_legacy_edges) {
     const auto zero = Bytes::known(0), one = Bytes::known(1);
     const auto unknown = Bytes::unknown(), none = Bytes::unbounded();

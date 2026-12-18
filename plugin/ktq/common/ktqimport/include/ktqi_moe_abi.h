@@ -214,6 +214,7 @@ static inline const RadOpSchema* ktqi_moe_schema_at(int i) {
         { "K_odd",    RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "h_rot",    RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
         { "act",      RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "limit",    RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
     };
     static const RadParamSpec p_dng[] = {
         { "M",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
@@ -415,9 +416,9 @@ static inline int ktqi_moe_geom_parse(int op, const RadParam* p, int n_p, KtqiMo
     g->m = ktqi_rate_parse(dt);
     g->cb = ktqi_codebook_from_name(cb);
     if (g->m < 0 || g->cb < 0) return RAD_E_DTYPE;
-    if (lm != 0.0 && !gate_up) return RAD_E_INVAL;
+    if (lm != 0.0 && !gate_up && !is_up) return RAD_E_INVAL;
     if (!(lm >= 0.0) || lm > 65504.0) return RAD_E_INVAL;
-    g->limit = gate_up ? (float)lm : 0.0f;
+    g->limit = (gate_up || is_up) ? (float)lm : 0.0f;
     if (gate_up) {
         if (rad_param_geti(p, n_p, "bi", 0) != 0 || rad_param_geti(p, n_p, "xring", 0) != 0) return RAD_E_UNSUPPORTED;
         if (rad_param_geti(p, n_p, "a_rot", -1) != 0) return RAD_E_INVAL;

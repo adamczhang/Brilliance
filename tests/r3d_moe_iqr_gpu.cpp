@@ -73,7 +73,7 @@ void compare(const RadKernelInfo& kernel, int even, int odd, hipStream_t stream)
     for (size_t index = 0; index < ids.size(); ++index)
         std::fill(offsets.begin() + ids[index] + 1, offsets.end(), ends[index]);
     Buffers buffers;
-    RadTensor tensors[10]{};
+    RadTensor tensors[11]{};
     std::vector<uint16_t> expected(rows * pitch, sentinel), actual = expected;
     for (int row = 0; row < rows; ++row) std::fill_n(expected.begin() + row * pitch, width, 0);
     tensors[0] = matrix(buffers.upload(input), RAD_I8, 2, 2560);
@@ -120,7 +120,7 @@ void compare(const RadKernelInfo& kernel, int even, int odd, hipStream_t stream)
     }
     RadArgs args{};
     args.t = tensors;
-    args.n_t = even == 512 ? 10 : 9;
+    args.n_t = even == 512 ? 10 : even == 768 ? 11 : 9;
     args.p = geometry.data();
     args.n_p = geometry.size();
     tensors[2].dtype = RAD_I8;
@@ -213,16 +213,21 @@ int main(int argc, char** argv) {
         IQR_CHECK(row->opd_shape(geometry.data(), geometry.size(), 4, &desc) == RAD_OK
             && desc.rank == 1 && desc.shape[0] == 20 && desc.dtype == RAD_I32
             && desc.flags == RAD_OPD_F_IDX_UNIQUE && desc.idx_max == 20);
-        for (int operand : {-1, 10})
+        // The optional split and verify_cu_seqlens operands may both be padded.
+        for (int operand : {9, 10}) {
+            IQR_CHECK(row->opd_shape(geometry.data(), geometry.size(), operand, &desc) == RAD_OK);
+            IQR_CHECK(desc.flags == RAD_OPD_F_ABSENT);
+        }
+        for (int operand : {-1, 11})
             IQR_CHECK(row->opd_shape(geometry.data(), geometry.size(), operand, &desc) == RAD_E_INVAL);
-        std::array<RadTensor, 10> empty{};
+        std::array<RadTensor, 12> empty{};
         RadArgs args{};
         args.p = geometry.data();
         args.n_p = geometry.size();
         args.t = empty.data();
-        for (int arity : {8, 9, 10, 11}) {
+        for (int arity : {8, 9, 10, 11, 12}) {
             args.n_t = arity;
-            IQR_CHECK(row->launch(&args, nullptr) == (arity == 9 || arity == 10 ? RAD_E_SHAPE : RAD_E_INVAL));
+            IQR_CHECK(row->launch(&args, nullptr) == (arity >= 9 && arity <= 11 ? RAD_E_SHAPE : RAD_E_INVAL));
         }
         auto invalid = geometry;
         for (int tokens : {0, 1, 2048, 2049}) {

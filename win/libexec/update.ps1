@@ -186,6 +186,14 @@ function Resolve-UpdRealPath([string]$p) {
 }
 
 # ============================================================================== versions
+# The manual r2 build follows the same-day hotfix. Keep its displayed version
+# while ignoring that older stable package for notices, checks and installs.
+function Get-UpdInstalledVersion([string]$s) {
+  $v = ConvertTo-UpdVersion $s
+  if ($v -and $v.Text -ceq '2026.12.18-r2') { $v.Pre = '' }
+  return $v
+}
+
 function ConvertTo-UpdVersion([string]$s) {
   if (-not $s) { return $null }
   $s = $s.Trim()
@@ -362,7 +370,7 @@ function Invoke-UpdRefresh([int]$timeout = 5, [switch]$ReturnCache) {
 function Get-UpdDashboard($L) {
   $ch = Get-UpdChannel $L
   $auto = (Test-UpdCheckOn $L) -and $L.Kind -ne 'source'
-  $cur = ConvertTo-UpdVersion $L.Version
+  $cur = Get-UpdInstalledVersion $L.Version
   $out = [ordered]@{ kind = $L.Kind; current = $L.Version; channel = $ch; automatic = $auto
                      outcome = 'unchecked'; candidate = $null; stale = $false; error = ''; checked = 0 }
   if ($L.Kind -eq 'source' -or -not $cur) { $out.outcome = 'unavailable'; return $out }
@@ -389,7 +397,7 @@ function Get-UpdDashboard($L) {
 }
 function Invoke-UpdNotice($L) {
   if ($L.Kind -eq 'source' -or -not (Test-UpdCheckOn $L)) { return }
-  $cur = ConvertTo-UpdVersion $L.Version
+  $cur = Get-UpdInstalledVersion $L.Version
   if (-not $cur) { return }
   $cp = Get-UpdCachePath
   if (-not $cp) { return }
@@ -824,7 +832,7 @@ function Invoke-UpdUpdate($L) {
     'source' { throw 'this is a source checkout, not a package: update it with git and win\build.ps1' }
     'scoop' { throw 'Scoop installed this copy: update it with "scoop update brilliance"' }
   }
-  $cur = ConvertTo-UpdVersion $L.Version
+  $cur = Get-UpdInstalledVersion $L.Version
   if (-not $cur) { throw "this package's MANIFEST.json gives no release version ('$($L.Version)'): -Update updates a released package" }
   $root = $L.Root
   if ($Channel) {

@@ -178,7 +178,7 @@ if (sizeMount) {
   let shown = null;
   open.addEventListener("click", async () => {
     await findModelProfile(shown?.model);
-    const settings = document.getElementById("load-settings");
+    const settings = document.getElementById("context-picker");
     if (settings) settings.open = true;
     document.getElementById("context")?.focus();
   });

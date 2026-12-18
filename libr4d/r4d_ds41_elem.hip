@@ -1014,6 +1014,10 @@ __global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, l
     if (CH::on) r4d_chain_done();
 }
 
+#ifdef BRL_PEARCE_PREFILL
+#include "mix_lds.inc"
+#endif
+
 #define DS_MIX_FINISH_PARAMS                                                                       \
     const float* part, int chunks, MixOut o, long long rows
 template <int HC>
@@ -1123,9 +1127,15 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
                 dim3((unsigned)chunks, grid_rows((rows + (RS) - 1) / (RS))), dim3(256), 0,         \
                 (const uint16_t*)h.data, (long long)h.stride[0], (const float*)fn.data,                 \
                 (long long)fn.stride[0], part, o.width, (int)chunks, rows)
-        const int rc = rows <= 8 ? MIX_SPLIT(1, kMixSteps)
-                       : rows <= 24 ? MIX_SPLIT(RM, 4)
-                                    : MIX_SPLIT(RB, 4);
+        int rc;
+#ifdef BRL_PEARCE_PREFILL
+        if (!try_mix_lds<HC, RB>(stream, h, fn, o, rows, part, (int)chunks, chain, rc))
+#endif
+        {
+            rc = rows <= 8 ? MIX_SPLIT(1, kMixSteps)
+                 : rows <= 24 ? MIX_SPLIT(RM, 4)
+                              : MIX_SPLIT(RB, 4);
+        }
 #undef MIX_SPLIT
         if (rc < 0) return rc;
         return R4D_CH_EMIT(chain, stream, (mix_finish_kernel<HC, CH>), dim3(fin), dim3(128), 0,
@@ -1925,6 +1935,10 @@ __global__ __launch_bounds__(256) void rope_rt_kernel(uint16_t* x, long long xp,
     if (CH::on) r4d_chain_done();
 }
 
+#ifdef BRL_PEARCE_PREFILL
+#include "rope_vec.inc"
+#endif
+
 /* mhc_collapse_rmsnorm: rmsnorm's grid and width. A thread owns columns i = tid + k*THR (the norm's
  * own split), collapses each (the streams from zero in order, collapse_kernel's sum), stores it and
  * folds the stored bf16 into the sum of squares in that order. Loads go out a batch of kFzCols
@@ -2245,6 +2259,10 @@ int rope_rt_body(const RadArgs* a, RadStream stream) {
     uint16_t* xd = (uint16_t*)x.data;
     const long long xp = (long long)x.stride[0];
     const bool chain = ds_chain(a, M);
+#ifdef BRL_PEARCE_PREFILL
+    int status;
+    if (try_rope_vec(stream, xd, xp, n, M, r, block, fmt, sc, chain, status)) return status;
+#endif
 #define FZ_RRT(B)                                                                                  \
     case B:                                                                                        \
         return R4D_CH_EMIT(chain, stream, (rope_rt_kernel<B, CH>), grid, dim3(256), 0, xd, xp,     \

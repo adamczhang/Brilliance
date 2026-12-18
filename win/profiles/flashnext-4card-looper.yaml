@@ -33,6 +33,7 @@
 #
 # Loopback only and no key. To serve the local network: -Listen 0.0.0.0 -ApiKey env:NAME (or
 # -ApiKey off), and allow the port for the private network only.
+# brilliance-fetch: StillDeadcode/qwen3.8-next-flash-iqr-v4 679c943216e5a33da5f458b5da378586219e874b qwen3.8-next-flash-iqr-v4.rad
 server:
   host: 127.0.0.1
   port: 8000

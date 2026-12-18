@@ -12,6 +12,7 @@
 #include "device/pin_snapshot.h"
 #endif
 #include "place/expert_memory.h"
+#include "mem/vram_budget.h"
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
 #include "gen/video_driver.h"
@@ -749,7 +750,11 @@ int Engine::xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory) {
         missing = std::max(missing, bytes - range.committed_bytes(range.size() - bytes, bytes));
     }
     const bool granted = missing > 0;
-    if (granted && !broker_->flex_grow(rank_devices(), missing)) return RAD_E_FULL;
+    if (broker_) {
+        if (granted && !broker_->flex_grow(rank_devices(), missing)) return RAD_E_FULL;
+    } else if (!desktop_capacity_ || ranks_.size() != 1 || bytes > xflex_cap_) {
+        return RAD_E_INVAL;
+    }
     struct Reservation {
         VramBroker* broker;
         ~Reservation() { if (broker) broker->flex_done(); }
@@ -796,6 +801,68 @@ int Engine::xflex_grow_to(int64_t bytes, ExpertMemoryOps& memory) {
     return RAD_OK;
 }
 
+int Engine::xflex_grow(int64_t bytes) {
+    struct RankMemory final : ExpertMemoryOps {
+        std::vector<std::unique_ptr<Rank>>& ranks;
+        explicit RankMemory(std::vector<std::unique_ptr<Rank>>& r) : ranks(r) {}
+        size_t rank_count() const override { return ranks.size(); }
+        VMem& memory(size_t rank) override { return ranks[rank]->xflex; }
+        int select(size_t rank) override { return rad_dev_set(ranks[rank]->device); }
+    } memory(ranks_);
+    return xflex_grow_to(bytes, memory);
+}
+
+/* Poll on the step thread only. A negative target leaves the gate and streams alone.
+ * No HIP calls for a steady-state reading. */
+int64_t Engine::desktop_target() {
+#if defined(_WIN32) && defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+    const uint64_t now = rad_mono_ns();
+    if (now < desktop_poll_ns_) return -1;
+    desktop_poll_ns_ = now + 250000000ull;
+    const int64_t room = dev_desktop_room(ranks_[0]->device, desktop_capacity_);
+    if (room < 0 && !desktop_blind_)
+        RAD_WARN("adaptive VRAM: counters unavailable, returning movable backing");
+    desktop_blind_ = room < 0;
+    const int64_t cur = xflex_bytes_.load(std::memory_order_acquire);
+    const int64_t target = desktop_expert_target(cur, xflex_cap_, VMem::granularity(),
+                                                  room, desktop_reserve_, now >= xflex_retry_ns_);
+    if (target != cur) return target;
+#endif
+    return -1;
+}
+
+/* Called with no outstanding batch or step lock. Pausing before releasing a step
+ * lock would deadlock. Recheck growth after the drain, which can take a while. */
+int Engine::desktop_resize(int64_t target) {
+    const int64_t cur = xflex_bytes_.load(std::memory_order_acquire);
+    if (target > cur) {
+        desktop_poll_ns_ = 0;
+        target = std::min(target, desktop_target());
+        if (target < 0) return RAD_OK;
+    }
+    if (target > cur) {
+        const int rc = xflex_grow(target);
+        if (rc >= 0) {
+            RAD_INFO("adaptive VRAM: backed %s of %s for movable experts",
+                     humanb(target).c_str(), humanb(xflex_cap_).c_str());
+            return RAD_OK;
+        }
+        // Losing a race to another allocation is recoverable. A device error or
+        // failed translation fence is not. Only return newly mapped, unused pages.
+        if (rc != RAD_E_NOMEM || map_fence_pending_.load(std::memory_order_acquire)) return rc;
+        xflex_retry_ns_ = rad_mono_ns() + 5000000000ull;
+        RAD_WARN("adaptive VRAM: no room to grow, keeping the existing loan");
+        target = cur;
+    }
+    TpCardPause pause(rank_devices());
+    const int64_t released = xflex_give(xflex_bytes_.load(std::memory_order_acquire) - target);
+    if (released < 0) {
+        memory_fence_status_.store((int)released, std::memory_order_release);
+        return (int)released;
+    }
+    return RAD_OK;
+}
+
 /* Every tenth of a second on the step loop. While recently busy, or restoring backing a
  * peer's recall removed, the slab grows a GiB at a time into memory the fleet says no model
  * holds. Idle restoration stops at its previous watermark and never advertises eviction demand.
@@ -832,15 +899,8 @@ void Engine::xflex_tick(bool busy) {
     /* Still filling: what the loans offer and no unit holds, past the slots kept free for swaps. */
     const int64_t kept = m0.turnover_bytes();
     if (usable == cur && m0.flex_offered_bytes() - m0.flex_used_bytes() > kept + step / 2) return;
-    struct RankMemory final : ExpertMemoryOps {
-        std::vector<std::unique_ptr<Rank>>& ranks;
-        explicit RankMemory(std::vector<std::unique_ptr<Rank>>& r) : ranks(r) {}
-        size_t rank_count() const override { return ranks.size(); }
-        VMem& memory(size_t rank) override { return ranks[rank]->xflex; }
-        int select(size_t rank) override { return rad_dev_set(ranks[rank]->device); }
-    } memory(ranks_);
     const int64_t to = usable + step;
-    const int status = xflex_grow_to(to, memory);
+    const int status = xflex_grow(to);
     (void)rad_dev_set(ranks_[0]->device);
     if (status < 0) {
         if (status == RAD_E_FULL) {
@@ -1980,6 +2040,8 @@ static inline void pipe_mark(const char* what, int step);
 int Engine::issue_ahead(const RadBatch** out, std::vector<uint64_t>& cancel) {
     *out = nullptr;
     if (!pipelining_) return RAD_OK;
+    // Bound the wait for a safe remap boundary even during continuous decode.
+    if (desktop_capacity_ && rad_mono_ns() >= desktop_poll_ns_) return RAD_OK;
     /* The pipeline-parallel prototype (core/pipe_tokens.h) issues nothing ahead. The first stage
      * goes on from the last stage's tokens, which its host reads back and commits, while a step
      * issued ahead takes its rows' tokens from this engine's own sampler on the card (tried on
@@ -2324,6 +2386,7 @@ uint64_t Engine::pipe_hash(const Request& r) {
     for (int32_t t : r.prompt) mix((uint64_t)(uint32_t)t);
     mix((uint64_t)(uint32_t)r.max_tokens);
     mixf(r.sp.temp);
+    if (r.sp.uses_thinking_temp()) mixf(r.sp.thinking_temp);
     mixf(r.sp.top_p);
     mix((uint64_t)(uint32_t)r.sp.top_k);
     mixf(r.sp.min_p);
@@ -2713,6 +2776,15 @@ int Engine::step_loop() {
                 gpu_work_pending = false;
             }
             tp_lock.reset();
+        }
+        if (!ahead && desktop_capacity_) {
+            const int64_t target = desktop_target();
+            if (target >= 0) {
+                if (const int rc = drain_streams(); rc < 0) return fail_loop(rc);
+                gpu_work_pending = false;
+                tp_lock.reset();
+                if (const int rc = desktop_resize(target); rc < 0) return fail_loop(rc);
+            }
         }
         /* Encode at most one pass of media for waiting requests while nothing is in flight and
          * decode interleave is not holding prefill/encode work back. */
@@ -3727,12 +3799,14 @@ int Engine::ckpt_stage_arm(const RadBatch* b, const StepPlan& plan) {  // PP2XTP
 // drain can replace the device error. Keep fail_loop's existing device-only policy.
 static void checkpoint_failure(const brl::brt::CheckpointCopy& copy, const StepEntry& e,
                                bool save, int rank, int status, std::string& fault_exit) {
-    if (copy.detail().empty()) return;
-    const std::string message = fmt("checkpoint %s slot %d on rank %d for sequence %llu: %s",
+    // A failed drain can end the process before the HTTP worker logs completion.
+    const char* response = e.req && !e.req->response_id.empty() ? e.req->response_id.c_str() : "-";
+    const std::string message = fmt("checkpoint %s slot %d on rank %d for sequence %llu "
+                                    "req %s context=%d tokens=%d: %s",
                                     save ? "save into" : "restore from",
                                     save ? e.ckpt_slot : e.ckpt_restore, rank,
-                                    (unsigned long long)e.seq,
-                                    copy.detail().c_str());
+                                    (unsigned long long)e.seq, response, e.ctx_len, e.n_tokens,
+                                    copy.detail().empty() ? rad_strerror(status) : copy.detail().c_str());
     RAD_ERR("%s", message.c_str());
     if (status == RAD_E_DEVICE && fault_exit.empty()) fault_exit = message;
 }
@@ -7007,6 +7081,7 @@ SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool containe
 
     /* The remaining fields have no file source (generation_config.json supplies only the four
      * above): SamplingParams' defaults unless a flag sets them; request_overrides() logs those. */
+    if (cfg.sample_thinking_temp)      sp.thinking_temp      = *cfg.sample_thinking_temp;
     if (cfg.sample_typical_p)          sp.typical_p          = *cfg.sample_typical_p;
     if (cfg.sample_rep_penalty)        sp.rep_penalty        = *cfg.sample_rep_penalty;
     if (cfg.sample_pres_penalty)       sp.pres_penalty       = *cfg.sample_pres_penalty;
@@ -7049,6 +7124,7 @@ std::string request_overrides(const Config& c) {
     auto i = [&](const char* k, const std::optional<int>& v) {
         if (v) add(std::string(k) + " " + std::to_string(*v));
     };
+    f("thinking_temperature", c.sample_thinking_temp);
     f("typical_p", c.sample_typical_p);
     f("presence_penalty", c.sample_pres_penalty);
     f("frequency_penalty", c.sample_freq_penalty);

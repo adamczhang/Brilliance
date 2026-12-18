@@ -131,3 +131,4 @@ endif()
 
 add_subdirectory(plugins/qwen4_ktq)
 add_subdirectory(plugins/bailing_ktq)
+add_subdirectory(plugins/nemochonk_ktq)

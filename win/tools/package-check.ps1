@@ -113,14 +113,29 @@ $want = 'bin\brl-stacks.exe', 'bin\radiance.map', 'bin\rad-convert.exe', 'bin\ra
         'libexec\brilliance\hfget.ps1', 'libexec\brilliance\resolve-stacks.py', 'serve.ps1',
         'tools\serve-bg.ps1', 'tools\stop-server.ps1', 'tools\reload-server.ps1', 'tools\STACKS.md',
         'tools\serve-pipe.ps1', 'tools\pipe_proxy.py', 'profiles\experimental\flashnext-pp2tp2.yaml',
+        'libexec\brilliance\package.tsv', 'libexec\brilliance\activation.ps1',
+        'share\radiance\architectures\qwen4exp_fp8.dll', 'share\radiance-looper\architectures\qwen4exp_fp8.dll',
+        'share\radiance-looper\kernels\loopk.dll', 'docs\LOOP.md', 'docs\HC-CASCADE.md',
+        'share\radiance\architectures\relicy2k.dll', 'profiles\relic-y2k-20b-iq8r-v4-1card.yaml',
+        'share\radiance\recipes\relic-y2k-20b-iq8r-v4.recipe',
+        'share\radiance\architectures\mistrallarge5.dll', 'docs\NEMOCHONK.md',
+        'share\radiance\architectures\nemochonk_ktq.dll',
+        'profiles\experimental\nemochonk-nano-ktq-2card.yaml', 'profiles\experimental\nemochonk-flash-4card.yaml',
+        'profiles\experimental\nemochonk-nano-ktq-2card-mtp.yaml', 'profiles\experimental\nemochonk-flash-4card-mtp.yaml',
+        'share\radiance\chat-templates\mistrallarge5.jinja', 'profiles\nemochonk-nano-2card.yaml',
+        'share\doc\radiance\model-licenses\mistral-5-ecosystem.txt',
+        'profiles\flashnext-2card-looper.yaml', 'profiles\flashnext-4card-looper.yaml',
+        'profiles\qwen4-35b-1card-df2-hc-cascade.yaml',
         'profiles\experimental\deepseek41-4card-pool36.yaml', 'profiles\deepseek41-4card-heat36.yaml',
         'profiles\deepseek41-4card-wave4.yaml',
+        'profiles\experimental\deepseek41-2card-pearcenator.yaml',
+        'profiles\experimental\deepseek41-4card-pearcenator.yaml', 'docs\DEEPSEEK-COMPUTER-USE.md',
         'profiles\DeepSeek-1214-NOTICE.txt', 'profiles\experimental\deepseek41-2card-wave4.yaml', 'profiles\ds41-1214-live-expert-profile-43l.json',
         'tools\support-report.ps1', 'libexec\brilliance\support-v1.json',
         'docs\DASHBOARD.md', 'docs\AGENT-INSTRUCTIONS.md', 'docs\SERVER.md',
         'tools\dashboard.ps1', 'dashboard\dashboard.py', 'dashboard\catalog.py', 'dashboard\model_scan.py',
         'dashboard\goose_chat.py', 'dashboard\goose_settings.py', 'dashboard\goose_keyring.py', 'dashboard\attachments.py',
-        'dashboard\goose_extensions.py', 'dashboard\goose_providers_settings.py',
+        'dashboard\goose_extensions.py', 'dashboard\goose_computer_use.py', 'dashboard\goose_providers_settings.py',
         'dashboard\goose_settings_forms.js', 'dashboard\goose_settings_forms.css',
         'dashboard\history.py', 'dashboard\user_data.py', 'dashboard\updates.py', 'dashboard\index.html',
         'dashboard\benchmarks.py', 'dashboard\benchmark_runner.py', 'dashboard\benchmark_cli.py', 'dashboard\benchmarks.js',
@@ -161,6 +176,8 @@ if (Test-Path -LiteralPath (Join-Path $root 'MANIFEST.json')) {
   $pm = [IO.File]::ReadAllText((Join-Path $root 'MANIFEST.json')) | ConvertFrom-Json
   if ($pm.PSObject.Properties['variant']) { Result $false "MANIFEST names a package variant ($($pm.variant)); one package covers every chip" }
   if ("$($pm.package)" -notlike '*-cpu') {
+    $want += 'share\radiance\kernels\nano_r4d.dll', 'share\radiance\kernels\ktqi.dll'
+    $want += 'share\radiance\kernels\pearce_r4d.dll'
     $chips = @($pm.toolchain.gpu_targets)
     Result ((@($chips | Sort-Object) -join ';') -eq 'gfx1200;gfx1201') "GPU targets in MANIFEST: $($chips -join ', ')"
     $kit = @('docs\VALIDATE-RDNA4.md', 'tools\validate-rdna4.ps1', 'docs\VALIDATE-GFX1200.md', 'tools\validate-gfx1200.ps1', 'bin\device_test.exe')
@@ -169,6 +186,19 @@ if (Test-Path -LiteralPath (Join-Path $root 'MANIFEST.json')) {
   }
 }
 Result (-not (Compare-Object $expectedRoot $rootFiles)) "package root files ($($rootFiles -join ', '))"
+$nanoNative = @('tools\tekken_to_hf.py', 'share\radiance\recipes\nemochonk-nano-native.recipe',
+                'profiles\experimental\nemochonk-nano-2card.yaml', 'profiles\experimental\nemochonk-nano-4card.yaml')
+$unwanted = @($nanoNative | Where-Object { Test-Path -LiteralPath (Join-Path $root $_) })
+Result ($unwanted.Count -eq 0) "Nano excludes conversion tools and retired native profiles$(if ($unwanted.Count) { ', unexpected files ' + ($unwanted -join ', ') })"
+$recommendations = Join-Path $root 'libexec\brilliance\recommended.json'
+if (Test-Path -LiteralPath $recommendations -PathType Leaf) {
+  $setup = [IO.File]::ReadAllText($recommendations) | ConvertFrom-Json
+  $relic = @($setup.recommended | Where-Object profile -eq 'relic-y2k-20b-iq8r-v4-1card')
+  Result ($relic.Count -eq 1 -and $relic[0].tp -eq 1 -and $relic[0].download_gib -eq 19.80) 'Setup lists Relic IQ8R-V4 for one card'
+  $nano = @($setup.recommended | Where-Object profile -match '^(experimental/)?nemochonk-')
+  Result ($nano.Count -eq 1 -and $nano[0].profile -eq 'nemochonk-nano-2card') 'Only the original Nano profile is recommended'
+  Result ($nano.Count -eq 1 -and $nano[0].tp -eq 2 -and $nano[0].download_gib -eq 56.11) 'Setup lists Nano IQ8R for two cards'
+}
 $quickStart = Join-Path $root 'README.txt'
 if (Test-Path -LiteralPath $quickStart) {
   $readme = [IO.File]::ReadAllText($quickStart)
@@ -189,7 +219,7 @@ if ($lack.Count -eq 0) {
   $probe = Invoke-Minimal $python @('-E', '-s', '-B', '-c', 'import ctypes,http.server,sqlite3,ssl; print("private runtime ready")')
   Result ($probe.code -eq 0 -and $probe.out -match 'private runtime ready') "private Python imports its standard library and DLLs ($($probe.out.Trim()))"
   $bench = Invoke-Minimal $python @('-I', '-B', '-c', 'import betterbench,numpy; numpy.linalg.svd(numpy.eye(2)); print(betterbench.__version__, numpy.__version__)')
-  Result ($bench.code -eq 0 -and $bench.out -match '26\.12\.1\.1\s+2\.5\.5') "bundled BetterBench and NumPy import under private Python ($($bench.out.Trim()))"
+  Result ($bench.code -eq 0 -and $bench.out -match '^\s*26\.12\.2\.2\s+2\.5\.5\s*$') "bundled BetterBench and NumPy import under private Python ($($bench.out.Trim()))"
 }
 $manifest = Join-Path $root 'MANIFEST.json'
 if (Test-Path -LiteralPath $manifest) {

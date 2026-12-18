@@ -118,14 +118,16 @@ dirs="libref libquant"
 # Brilliance: libgeneric (Radiance 2.5's hardware-neutral kernel library, built for every GPU target)
 # is one too; without it the tree's home held libgeneric and the out-of-tree home did not.
 dir_of() {
-  echo "$1"
+  case "$1" in
+    nano_r4d) echo plugin/nemochonk/libr4d ;;
+    pearce_r4d) echo plugin/pearcenator/libr4d ;;
+    *) echo "$1" ;;
+  esac
 }
 devlibs=""
-for d in libr4d libr3d libr2d libhalo libcdna libv20 libgeneric; do
+for d in libr4d libr3d libr2d libhalo libcdna libv20 libgeneric nano_r4d pearce_r4d; do
   [ -f "$S/$(dir_of $d)/CMakeLists.txt" ] && [ -f "$B/radiance_home/kernels/$d.$SO" ] && devlibs="$devlibs $d"
 done
-devdirs=""
-[ -n "$HIPC" ] && for d in $devlibs; do devdirs="$devdirs $(dir_of $d)"; done
 is_dev() { case " $devlibs " in *" $1 "*) return 0 ;; esac; return 1; }
 in_tree_home() {   # in_tree_home NAME -- the tree's build made plugin NAME, of any of the three kinds
   for k in kernels architectures quantizers; do
@@ -155,6 +157,11 @@ for d in "$S"/arch/*/ "$S"/plugin/*/; do
   esac
   small="$small $(basename "$(dirname "$d")")/$(basename "$d")"
 done
+# Standalone SDK entry points for the bundled stock architectures. Never
+# compare alternate homes (e.g. Looper) against a stock plugin of the same name.
+for d in plugin/nemochonk/arch/mistrallarge5 plugin/relicy2k/arch/relicy2k; do
+  if in_tree_home "$(basename "$d")"; then small="$small $d"; fi
+done
 
 # Each plugin installs its plugin file under $H and anything else it ships (libr4d's r4d_selftest)
 # under the package's prefix, as a third party installing into that radiance would.
@@ -169,7 +176,7 @@ PP="$P"
 HIPX=""
 [ -n "$HIPC" ] && [ -z "$WIN" ] && HIPX="-DCMAKE_HIP_COMPILER=$HIPC"
 build_one() {   # build_one DIR JOBS [HOME] -- configure and build one plugin directory (installed under HOME, default $H)
-  d=$1; n=$(basename "$d"); home=${3:-$H}
+  d=$1; n=${4:-$(basename "$d")}; home=${3:-$H}
   extra="$CCXX"
   is_dev "$n" && extra="$extra $HIPX -DRAD_GPU_TARGETS=$HIPT
                         -DRAD_HIP_VOPD_REPEATABLE=$VOPD"
@@ -183,7 +190,7 @@ build_one() {   # build_one DIR JOBS [HOME] -- configure and build one plugin di
   run "$W/logs/$n.build.log" cmake --build "$W/b/$n" -j "$2"
 }
 install_one() {   # install_one DIR
-  n=$(basename "$1")
+  n=${2:-$(basename "$1")}
   # --prefix for the same reason as the tree install above: a plugin's own CMakeLists may install
   # companions (libr4d ships r4d_selftest) to relative destinations under CMAKE_INSTALL_PREFIX, and
   # the test must not need root. The plugins themselves ignore the prefix -- rad_add_plugin installs
@@ -220,11 +227,14 @@ while [ $# -gt 0 ]; do
   done
 done
 
-for d in $devdirs; do
-  say "building $d against the installed package"
-  build_one "$d" "$J"
-  install_one "$d"
-done
+if [ -n "$HIPC" ]; then
+  for lib in $devlibs; do
+    # Multiple projects use a directory called libr4d. Key builds by target.
+    say "building $lib against the installed package"
+    build_one "$(dir_of "$lib")" "$J" "$H" "$lib"
+    install_one "$(dir_of "$lib")" "$lib"
+  done
+fi
 
 # 1. The same plugins, file for file.
 sets() {
@@ -287,11 +297,15 @@ if [ -n "$WIN" ]; then
     cmp -s "$W/qwen4.tree.schemas" "$W/qwen4.oot.schemas" || fail "Qwen4 schemas differ out of tree"
     say "2c. the Qwen4 home: the same plugins and schemas out of tree"
   fi
-  # The Windows package excludes both optional homes. Reject stale installations.
-  for disabled in opencast looper; do
-    [ ! -d "$P/share/radiance-$disabled" ] || fail "disabled $disabled home was installed"
-  done
-  say "2d. disabled plugin homes absent"
+  [ ! -d "$P/share/radiance-opencast" ] || fail "disabled opencast home was installed"
+  # Looper keeps its replacement architecture outside the stock home.
+  L="$P/share/radiance-looper"
+  [ -f "$L/kernels/loopk.dll" ] && [ -f "$L/architectures/qwen4exp_fp8.dll" ] || fail "incomplete installed Looper home"
+  [ "$(sets "$B/radiance_home_looper")" = "$(sets "$L")" ] || fail "installed Looper home differs"
+  "$P/bin/rad-schemas" "$L/kernels/loopk.dll" > "$W/loopk.schemas"
+  run "$W/logs/looper.log" env HIP_VISIBLE_DEVICES=-1 "$P/bin/rad-info" --plugins --home "$L;$P/share/radiance"
+  grep -q 'qwen4exp_fp8.*+looper' "$W/logs/looper.log" || fail "installed Looper architecture did not shadow stock"
+  say "2d. installed Looper home: loopk and the shadowing Qwen4 architecture"
 fi
 
 # 3. The same registration, from each home alone. No card: the test must not depend on one, and

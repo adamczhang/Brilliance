@@ -471,6 +471,172 @@ inline bool write_lfm3(const std::string& dir, const Lfm3& s) {
     return write_checkpoint(dir, c, ts);
 }
 
+/* ------------------------------------------------------------------ mistrallarge5: NemoChonk */
+
+/* NemoChonk-Nano's form (`MistralLarge5ForCausalLM`, served by arch/mistrallarge5) as Mistral ships
+ * it: params.json, one consolidated.safetensors under the release's names, packed MXFP4 routed
+ * experts. The pattern holds each block kind once: GDP + dense FFN, sparse attention + shortcut
+ * MoE, GDP + shortcut MoE. The sparse attention is the release's (dim 3072, 16 heads and one KV
+ * head of 256, an indexer of 4 x 128, top 2048, which the plugin fixes), so every token of a short
+ * prompt is selected; the GDP, MoE and FFN widths are small. The MoE's tensors sit under the
+ * mixer's sublayer index, the dense FFN's under its own, as in the release. */
+struct NemoChonk {
+    int64_t vocab = 320, ctx = 4096, ff_dense = 256;
+    /* Widths of whole 256-column groups, so an IQ8R container of it is valid too. */
+    int64_t gdp_heads = 4, experts = 16, top_k = 4, latent = 256, expert_ff = 256;
+    std::string pattern = "M-*EME";
+    float    branch = 0.5f, head = 2.0f;        /* see Gains */
+    uint64_t seed = 7;
+};
+
+inline bool write_nemochonk(const std::string& dir, const NemoChonk& s) {
+    constexpr int64_t H = 3072, heads = 16, hd = 256, hk = 128, hv = 64, hh = 3, conv = 4;
+    constexpr int64_t idx_heads = 4, idx_dim = 128;
+    Rng r(s.seed);
+    const int64_t G = s.gdp_heads;
+    std::string sharing;
+    for (size_t i = 0; i < s.pattern.size(); ++i)
+        sharing += std::string(i ? "," : "") + (s.pattern[i] == '*' ? "full" : "off");
+    Json c;
+    c["dim"] = H;
+    c["n_layers"] = (int64_t)s.pattern.size();
+    c["head_dim"] = hd;
+    c["hidden_dim"] = s.ff_dense;
+    c["n_heads"] = heads;
+    c["n_kv_heads"] = 1;
+    c["rope_theta"] = 10000.0;
+    c["norm_eps"] = 1e-5;
+    c["vocab_size"] = s.vocab;
+    c["tied_embeddings"] = false;
+    c["max_position_embeddings"] = s.ctx;
+    c["nope"] = "nope";
+    c["dsa"] = { { "topk", 2048 }, { "n_heads", idx_heads }, { "head_dim", idx_dim },
+                 { "rope_head_dim", 0 }, { "match_nope", true }, { "ssmax_scaling", false },
+                 { "norm_eps", 1e-6 }, { "sharing", sharing }, { "fp8_indexer", true },
+                 { "fp8_kv_cache", false } };
+    c["moe"] = { { "route_every_n", 1 }, { "first_k_dense_replace", 0 },
+                 { "num_experts", s.experts }, { "num_experts_per_tok", s.top_k },
+                 { "num_expert_groups", 1 }, { "num_expert_groups_per_tok", 1 },
+                 { "routed_scale", 3.16 }, { "expert_hidden_dim", s.expert_ff },
+                 { "num_shared_experts", 1 }, { "expert_latent_dim", s.latent },
+                 { "expert_latent_rms_norm", true }, { "shortcut_moe_pos1", true },
+                 { "experts_fake_quant", "mxfp4" }, { "renorm_strategy", "NORMALIZED_SIGMOID" },
+                 { "use_load_balancing_bias", true }, { "router_bias_space", "score" } };
+    c["hybrid_layer_pattern"] = s.pattern;
+    c["layer_naming_convention"] = "megatron";
+    c["ffn_type"] = "squared_relu";
+    c["squared_relu_tanh_clamp_scale"] = 16.0;
+    c["unemb_logits_in_fp32"] = true;
+    c["gdp"] = { { "n_qk_heads", G }, { "n_v_heads", G }, { "qk_head_dim", hk },
+                 { "v_head_dim", hv }, { "conv_kernel_size", conv }, { "output_gate", "mamba2" },
+                 { "decay", { { "activation", "softplus" }, { "lower_bound", nullptr } } },
+                 { "num_householder", hh } };
+    c["residual"] = { { "wide_residual",
+                        { { "num_residuals", 3 }, { "wide_embedding", false },
+                          { "write_init_scale", 0.01 },
+                          { "retention", { { "init", 0.999 }, { "max_forget", 0.1 } } } } } };
+    c["converted"] = { { "PackMxfp4RoutedExperts", true } };
+
+    std::vector<Tensor> ts;
+    /* Wide-residual logits: reads, writes and retentions that differ by stream. */
+    auto logits = [&](const std::string& name) { ts.push_back(noise(name, { 3 }, r, 1.5f)); };
+    auto gain = [&](const std::string& name, int64_t n) {
+        ts.push_back(noise(name, { n }, r, 0.1f, 1.0f));
+    };
+    /* Packed MXFP4 [N, K]: random codes, two a byte, and e8m0 exponents 121..122, so a weight's
+     * RMS is about sqrt(1 / K) at K 256. */
+    auto mxfp4 = [&](const std::string& name, int64_t N, int64_t K) {
+        Tensor w{ name + ".weight", "U8", { N, K / 2 }, {} };
+        for (int64_t i = 0; i < N * K / 2; ++i) w.bytes.push_back((uint8_t)(r.next() & 0xff));
+        Tensor e{ name + ".weight_scale", "U8", { N, K / 32 }, {} };
+        for (int64_t i = 0; i < N * K / 32; ++i) e.bytes.push_back((uint8_t)(121 + r.next() % 2));
+        ts.push_back(std::move(w));
+        ts.push_back(std::move(e));
+    };
+    ts.push_back(noise("tok_embeddings.weight", { s.vocab, H }, r, 1.0f));
+    for (size_t i = 0; i < s.pattern.size(); ++i) {
+        const char k = s.pattern[i];
+        const std::string p = "layers." + std::to_string(i) + ".";
+        if (k == 'M' || k == '*') {
+            gain(p + "attention_norm.weight", H);
+            logits(p + "attention_connection.reader.read_logit");
+            logits(p + "attention_connection.writer.write_logit");
+            logits(p + "attention_connection.writer.discount.retention_logit");
+        }
+        if (k == 'M') {
+            const std::string a = p + "attention.";
+            ts.push_back(linear(a + "wq.weight", G * hk, H, r));
+            ts.push_back(linear(a + "wk.weight", G * hh * hk, H, r));
+            ts.push_back(linear(a + "wv.weight", G * hh * hv, H, r));
+            ts.push_back(linear(a + "wo_gate.weight", G * hv, H, r));
+            /* beta logits around 0 and decay logits spread, a head apart from its neighbours */
+            ts.push_back(linear(a + "w_beta.weight", G * hh, H, r, 2.0f));
+            ts.push_back(linear(a + "w_decay.weight", G, H, r, 2.0f));
+            ts.push_back(noise(a + "q_conv1d.weight", { G * hk, conv }, r, 0.5f));
+            ts.push_back(noise(a + "k_conv1d.weight", { G * hh * hk, conv }, r, 0.5f));
+            ts.push_back(noise(a + "v_conv1d.weight", { G * hh * hv, conv }, r, 0.5f));
+            ts.push_back(noise(a + "decay.A_log", { G }, r, 1.0f, -0.5f));
+            ts.push_back(noise(a + "decay.dt_bias", { G }, r, 0.5f, -1.0f));
+            gain(a + "o_norm.weight", G * hv);
+            ts.push_back(linear(a + "wo.weight", H, G * hv, r, s.branch));
+        } else if (k == '*') {
+            const std::string a = p + "attention.";
+            ts.push_back(linear(a + "wq.weight", heads * hd, H, r));
+            ts.push_back(linear(a + "wk.weight", hd, H, r));
+            ts.push_back(linear(a + "wv.weight", hd, H, r));
+            ts.push_back(linear(a + "wo.weight", H, heads * hd, r, s.branch));
+            const std::string x = a + "indexer.";
+            gain(x + "q_input_norm.weight", H);
+            ts.push_back(noise(x + "q_input_norm.bias", { H }, r, 0.1f));
+            ts.push_back(linear(x + "wq_b.weight", idx_heads * idx_dim, H, r));
+            ts.push_back(linear(x + "wk.weight", idx_dim, H, r));
+            ts.push_back(linear(x + "weights_proj.weight", idx_heads, H, r));
+            gain(x + "k_norm.weight", idx_dim);
+            ts.push_back(noise(x + "k_norm.bias", { idx_dim }, r, 0.1f));
+        } else if (k == '-') {
+            gain(p + "ffn_norm.weight", H);
+            logits(p + "ffn_connection.reader.read_logit");
+            logits(p + "ffn_connection.writer.write_logit");
+            logits(p + "ffn_connection.writer.discount.retention_logit");
+            ts.push_back(linear(p + "ffn.ffn.w1.weight", s.ff_dense, H, r));
+            ts.push_back(linear(p + "ffn.ffn.w2.weight", H, s.ff_dense, r, s.branch));
+        } else if (k == 'E') {
+            const std::string m = "layers." + std::to_string(i - 1) + ".";
+            gain(m + "ffn_norm.weight", H);
+            logits(m + "ffn_connection.reader.read_logit");
+            logits(m + "ffn_connection.writer.write_logit");
+            logits(m + "ffn_connection.writer.discount.retention_logit");
+            gain(m + "shortcut_moe_pre_norm.weight", H);
+            logits(m + "shortcut_moe_reader.read_logit");
+            ts.push_back(linear(m + "gate.weight", s.experts, H, r, 2.0f));
+            /* Biases a whole score apart fix the picks (the top_k highest-numbered experts): bf16
+             * noise flips near-tied picks between the engine and the float32 reference, a jump
+             * no tolerance absorbs. mistrallarge5_moe_test covers routing by score. */
+            Tensor bias{ m + "router_biases", "F32", { s.experts }, {} };
+            bias.bytes.resize((size_t)s.experts * 4);
+            for (int64_t e = 0; e < s.experts; ++e)
+                rad_store_f32(bias.bytes.data(), RAD_F32, e, (float)e);
+            ts.push_back(bias);
+            ts.push_back(linear(m + "routed_expert_down_proj.weight", s.latent, H, r));
+            gain(m + "routed_expert_norm.weight", s.latent);
+            ts.push_back(linear(m + "routed_expert_up_proj.weight", H, s.latent, r, s.branch));
+            ts.push_back(linear(m + "shared_experts.w1.weight", s.expert_ff, H, r));
+            ts.push_back(linear(m + "shared_experts.w2.weight", H, s.expert_ff, r, s.branch));
+            for (int64_t e = 0; e < s.experts; ++e) {
+                const std::string x = m + "experts." + std::to_string(e) + ".";
+                mxfp4(x + "w1", s.expert_ff, s.latent);
+                mxfp4(x + "w2", s.latent, s.expert_ff);
+            }
+        }
+    }
+    logits("wide_residual_readout.read_logit");
+    gain("norm.weight", H);
+    ts.push_back(linear("output.weight", s.vocab, H, r, s.head));
+    return write_text(dir + "/params.json", c.dump(2)) &&
+           write_safetensors(dir + "/consolidated.safetensors", ts) &&
+           write_text(dir + "/tokenizer.json", tokenizer_json());
+}
+
 /* ------------------------------------------------------------------ inkling2: the loop */
 
 /* Inkling 2 Mini's text backbone (`inkling2_loop`, served by arch/inkling2), at a size the host

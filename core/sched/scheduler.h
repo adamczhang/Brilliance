@@ -477,6 +477,8 @@ public:
     bool     encode_due() const;
     bool     has_running() const;
     void     take_encodes(std::vector<std::shared_ptr<mm::Item>>* out);
+    /* Recoverable refusal before the encoder has submitted any work. */
+    void     fail_encodes(const std::vector<BatchBuilder::EncoderPart>& parts, int status);
     void     requeue_encodes(std::vector<std::shared_ptr<mm::Item>>* items);
     /* The end of the pass take_encodes began: its finished items and encoded patches are added
      * to the counters with the time since it began (SchedMetrics::encode_items), and decode

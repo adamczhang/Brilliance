@@ -71,6 +71,22 @@ std::string vram_budget_settle_fix(const Config& cfg, int device, int64_t card_m
         : fmt("Set %s: what is left here rises with it one for one.", flag.c_str());
 }
 
+int64_t desktop_expert_target(int64_t current, int64_t cap, int64_t granule,
+                              int64_t free, int64_t reserve, bool allow_growth) {
+    if (free <= 0 || granule <= 0 || cap <= 0) return 0;
+    const int64_t margin = free - reserve;
+    if (margin < 0) {
+        if (margin <= -current) return 0;
+        return (current + margin) / granule * granule;
+    }
+    // Leave a dead band and rate-limit restoration. Never consume headroom or
+    // use a later increase in the Windows budget to enlarge the original plan.
+    const int64_t spare = margin - 32 * kMiB;
+    if (!allow_growth || spare < granule || current >= cap) return current;
+    const int64_t step = std::min({spare, cap - current, std::max(128 * kMiB, granule)});
+    return current + step / granule * granule;
+}
+
 static int64_t rank_room(const Config& cfg, const VramFacts& f, size_t rank) {
     return f.free - std::max(vram_budget_headroom_mib(cfg, rank) * kMiB, f.host_reserve);
 }
@@ -249,8 +265,15 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
 
     /* What is left after the fixed terms. */
     b.drift = kDriverDrift;
+    // No backing at load. Only the standalone Windows step loop can return this
+    // allowance to the expert mover, leaving the fixed pools and KV intact.
+    if (cfg.adaptive_vram_mib < 0 || cfg.adaptive_vram_mib > 4096) return RAD_E_INVAL;
+    const int64_t adaptive = cfg.adaptive_vram_mib * kMiB;
+    const std::string adaptive_line = adaptive
+        ? fmt("  adaptive experts   %10s   reserved for reclaimable Windows VRAM\n",
+              humanb(adaptive).c_str()) : "";
     b.claimable = b.capacity - (b.already_held + b.drift + b.headroom + b.arena + b.staging +
-                                b.queues + b.prefetch + b.host_pinned);
+                                b.queues + b.prefetch + b.host_pinned + adaptive);
 
     if (b.claimable < 0) {
         /* With per-card reserves, the binding card and its own reserve, so the operator knows
@@ -288,7 +311,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
             "  activation arena   %10s   (buffer plan + kernel scratch)\n"
             "  step staging       %10s   (block tables, media and KV tier staging)\n"
             "  hardware queues    %10s   (%d at %s each, measured, + resident queue scratch)\n"
-            "  expert prefetch    %10s   (its ring of expert units and buffers)\n"
+            "  expert prefetch    %10s   (its ring of expert units and buffers)\n%s"
             "  ------------------------------\n"
             "  short by           %10s\n"
             "%s",
@@ -299,7 +322,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
             per_card ? "card reserve (max)" : "--gpu-headroom-mib",
             humanb(b.headroom).c_str(), humanb(b.arena).c_str(), humanb(b.staging).c_str(),
             humanb(b.queues).c_str(), b.n_queues, humanb(b.queue_bytes).c_str(),
-            humanb(b.prefetch).c_str(), humanb(-b.claimable).c_str(), how.c_str());
+            humanb(b.prefetch).c_str(), adaptive_line.c_str(), humanb(-b.claimable).c_str(), how.c_str());
         if (*kld_hint) b.report += kld_hint;
         if (log) RAD_ERR("%s", b.report.c_str());
         if (out) *out = b;
@@ -506,7 +529,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * which stays beside the headroom. */
     const int64_t granted   = cfg.vram_weights_mib * kMiB + cfg.vram_kv_mib * kMiB;
     const int64_t unclaimed = b.capacity - b.already_held - b.drift - b.arena - b.staging - b.queues -
-                              b.prefetch - b.host_pinned - b.stage - granted;
+                              b.prefetch - b.host_pinned - b.stage - granted - adaptive;
     const double  ela       = b.elastic > 0 ? (double)b.elastic : 1.0;
     const std::string cap_line = claimed
         ? fmt("  fleet claim        %10s   (of %s card total; flex grows into free VRAM)\n",
@@ -522,7 +545,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         "                                  KV tiers' copy staging\n"
         "  hardware queues    %10s   %d a card at %s each, measured: the engine's streams\n"
         "  expert prefetch    %10s   the next-layer prefetch's ring of expert units and buffers\n"
-        "  %-18s %10s   %s\n"
+        "  %-18s %10s   %s\n%s"
         "  ------------------------------\n"
         "  claimable          %10s\n"
         "  static weights     %10s   %s\n"
@@ -546,7 +569,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         shared ? "left to the host" : cfg.card_headroom_mib.empty()
             ? "--gpu-headroom-mib" : "card headroom (maximum)", humanb(b.headroom).c_str(),
         shared ? "integrated graphics: this memory is the host's"
-               : "left unclaimed on purpose",
+               : "left unclaimed on purpose", adaptive_line.c_str(),
         humanb(b.claimable).c_str(),
         humanb(b.statics).c_str(),
         "off the top: every rank's own shard, and not a share of anything",

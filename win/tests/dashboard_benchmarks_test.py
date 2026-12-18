@@ -431,7 +431,8 @@ def main(argv):
                                                                        "memory_bytes": 2 ** 34}}), encoding="utf-8")
 """
 FAKE_REPORT = """def single_rows(results):
-    return [{"category": "fixture", "runs": 1, "decode_med": 23.0}]
+    return [{"category": "fixture", "runs": 1, "decode_med": 23.0, "batched": True,
+             "tok_per_update": 3, "update_p50": 12, "tail_ok": False, "itl_med": None}]
 
 def prefill_rows(results):
     return []
@@ -486,10 +487,15 @@ class BenchmarkSummaryTests(unittest.TestCase):
         self.assertEqual(summary["hardware"], {"CPU": "Fixture CPU", "GPU": "", "Memory": "16 GiB"})
         self.assertIsNone(summary["combined"]["ttft_p50"])
 
-    def test_older_betterbench_without_hardware_summary(self):
+    def test_stream_updates_without_hardware_summary(self):
         summary = self.summary(FAKE_REPORT)
         self.assertNotIn("hardware", summary)
         self.assertEqual(summary["decode"][0]["decode_med"], 23.0)
+        row = summary["decode"][0]
+        self.assertTrue(row["batched"])
+        self.assertEqual((row["tok_per_update"], row["update_p50"]), (3, 12))
+        self.assertFalse(row["tail_ok"])
+        self.assertIsNone(row["itl_med"])
 
 
 if __name__ == "__main__":

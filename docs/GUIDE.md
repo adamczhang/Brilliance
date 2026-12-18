@@ -137,7 +137,9 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `placement` | `auto` | `auto`, `vram`, or `expert_tiered` (heat-driven MoE expert offload) |
 | `host-pool-mib` | auto | Total pinned host RAM for tiered weights (split evenly across ranks) |
 | `weights-disk-tier` | `false` | Stream cold weights from disk (for models larger than VRAM + RAM) |
-| `vision-tower-placement` | `vram` | Set `ram` to keep vision/audio encoders in host RAM and free VRAM for KV; models of one process with the same towers share one copy, and so do ranks for the tower weights tensor parallelism does not split |
+| `adaptive-vram-mib` | `0` | Windows single-GPU tiered experts only. Reserve up to 4096 MiB inside the card budget for reclaimable expert pages. |
+| `thinking-temperature` | inherited | Optional reasoning temperature, overridden by `thinking_temperature` in a chat request. |
+| `vision-tower-placement` | `vram` | On Windows, [Qwen4 on one card](GUIDE-BRILLIANCE.md#sharing-a-windows-desktop-with-qwen4) also accepts `disk` for on-demand image encoding. Set `ram` to keep vision/audio encoders in host RAM and free VRAM for KV; models of one process with the same towers share one copy, and so do ranks for the tower weights tensor parallelism does not split |
 | `num-speculative-tokens` | `auto` | Draft depth (`0` disables drafter; `auto` uses container's drafter) |
 | `draft-window` | `fixed` | `fixed` (deterministic) or `adaptive` speculative window (nondeterministic even at temperature 0 because verify width varies across steps) |
 | `checkpoint-draft-window` | `false` | Include a block drafter's sliding-window KV in linear-state checkpoints so prefix hits restore it instead of re-prefilling it |

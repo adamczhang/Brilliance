@@ -1119,7 +1119,11 @@ int main(int argc, char** argv) {
     /* Non-zero on purpose: the container carries every weight any deployment may need, including
      * the draft head. A drafter trained for one fixed depth reports it via rad_arch_probe, which
      * replaces the default but not a depth the command line states. */
-    if (!max_spec_given && probe.draft_depth > 0 && probe.draft_depth_fixed) {
+    // Native Nano checkpoints also contain MTP tensors. The text plugin only
+    // serves the trunk. Keep an explicit nonzero request visible to declare.
+    if (!max_spec_given && meta.arch == "mistrallarge5") {
+        max_spec = 0;
+    } else if (!max_spec_given && probe.draft_depth > 0 && probe.draft_depth_fixed) {
         max_spec = probe.draft_depth;
         RAD_INFO("declaring at max_spec %d, the only depth this drafter serves", max_spec);
     }

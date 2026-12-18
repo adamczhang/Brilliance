@@ -732,6 +732,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--sched-max-wait-ms", { "120000" } },
         { "--max-num-seqs", { "4" } },
         { "--max-model-len", { "4096" } }, { "--rope-scaling", { "yarn:4" } },
+        { "--adaptive-vram-mib", { "512" } },
         { "--gpu-memory-mib", { "16384" } }, { "--gpu-headroom-mib", { "128" } },
         { "--kv-cache-dtype", { "i8" } },
         { "--state-cache-dtype", { "f16" } },
@@ -799,6 +800,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--voice-dir", { "/v" } },
         { "--aligner", { "aligner" } },
         { "--temp", { "0.7" } }, { "--top-k", { "40" } }, { "--top-p", { "0.9" } },
+        { "--thinking-temperature", { "0.6" } },
         { "--min-p", { "0.05" } }, { "--reasoning-effort", { "low" } },
         { "--reasoning-effort-map", { "high=xhigh" } },
         { "--reasoning-effort-budgets", { R"({"low":{"min-tokens":32,"max-tokens":256}})" } },
@@ -1337,6 +1339,29 @@ TEST(kv_host_tokens_is_whole_tokens_and_off_by_default) {
     CHECK_EQ(parse({ "--kv-host-tokens", "lots" }, &c), RAD_E_INVAL);
 }
 
+TEST(vision_disk_is_explicit_and_requires_the_single_card_media_path) {
+    Config c;
+    CHECK_OK(parse({}, &c));
+    CHECK(c.tower_placement == TablePlacement::Vram && !c.tower_placement_given);
+    CHECK_OK(parse({ "--vision-tower-placement", "ram" }, &c));
+    CHECK(c.tower_placement == TablePlacement::Ram && c.tower_placement_given);
+    CHECK_EQ(parse_fresh({ "--vision-tower-placement", "auto" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--vision-tower-placement", "disk=other.rad" }), RAD_E_INVAL);
+#if defined(_WIN32)
+    Config disk;
+    CHECK_OK(parse({ "--vision-tower-placement", "disk", "--placement", "expert_tiered" }, &disk));
+    CHECK(disk.tower_placement == TablePlacement::Disk && disk.tower_placement_given);
+    CHECK_EQ(parse_fresh({ "--vision-tower-placement", "disk", "--placement", "all_vram" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--vision-tower-placement", "disk", "--placement", "expert_tiered",
+                           "--tp", "2" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--vision-tower-placement", "disk", "--placement", "expert_tiered",
+                           "--mm-max-patches", "0" }), RAD_E_INVAL);
+#else
+    CHECK_EQ(parse_fresh({ "--vision-tower-placement", "disk", "--placement", "expert_tiered" }),
+             RAD_E_UNSUPPORTED);
+#endif
+}
+
 /* The embedding takes ram (default) or vram; the n-gram table takes auto (default), vram, ram or
  * disk. The parser records whether the embedding placement was named and leaves resolution to
  * Engine::plan, which can refuse a placement with the model in hand. */
@@ -1698,6 +1723,18 @@ TEST(the_checkpoint_slots_are_auto_or_a_count) {
 
 /* The request parser's ranges, enforced at startup: a default outside them would 400 every
  * request omitting the field, from a server that reports healthy. */
+TEST(thinking_temperature_is_optional_and_checked_at_startup) {
+    Config c;
+    CHECK(!c.sample_thinking_temp);
+    CHECK_EQ(parse({ "--temp", "0.8", "--thinking-temperature", "0" }, &c), RAD_OK);
+    CHECK_NEAR(c.sample_temp, 0.8f, 1e-6);
+    CHECK_EQ(c.sample_thinking_temp.value_or(-1), 0.0f);
+    CHECK_EQ(parse({ "--thinking-temperature", "2" }, &c), RAD_OK);
+    CHECK_EQ(c.sample_thinking_temp.value_or(-1), 2.0f);
+    for (const char* bad : { "-1", "2.01", "1e-8", "nan", "inf", "0.3x" })
+        CHECK_EQ(parse({ "--thinking-temperature", bad }, &c), RAD_E_INVAL);
+}
+
 TEST(the_sampler_defaults_are_range_checked_at_startup) {
     Config c;
     CHECK_EQ(parse({ "--temp", "0.7", "--top-k", "20", "--top-p", "0.95",
@@ -2071,6 +2108,17 @@ TEST(gpu_headroom_parses_under_both_spellings) {
     CHECK_EQ(b.gpu_headroom_mib, 256ll);
     CHECK_EQ(parse({}, &d), RAD_OK);
     CHECK_EQ(d.gpu_headroom_mib, 96ll);
+}
+
+TEST(adaptive_vram_is_opt_in_and_bounded) {
+    CHECK_EQ(Config{}.adaptive_vram_mib, 0);
+    Config a, b, c, d;
+    CHECK_EQ(parse({ "--adaptive-vram-mib", "512", "--gpu-memory-mib", "14336" }, &a), RAD_OK);
+    CHECK_EQ(a.adaptive_vram_mib, 512);
+    CHECK_EQ(a.gpu_memory_mib, 14336);
+    CHECK_EQ(parse({ "--adaptive-vram-mib", "0" }, &b), RAD_OK);
+    CHECK_EQ(parse({ "--adaptive-vram-mib", "-1" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--adaptive-vram-mib", "4097" }, &d), RAD_E_INVAL);
 }
 
 /* --gpu-memory-mib is the inverse of --gpu-headroom-mib; they cannot be combined. The default

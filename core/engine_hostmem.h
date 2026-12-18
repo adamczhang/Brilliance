@@ -8,6 +8,12 @@
 
 namespace rad {
 
+class KVManager;
+/* Share the snapshot description and refusal between early pin admission and allocation. */
+const char* checkpoint_kind(const KVManager& kv);
+int refuse_pinned_checkpoints(int64_t n, int64_t slot, const char* what, bool sized_auto,
+                              const std::string& reason);
+
 /* Brilliance: one part of the host memory a process will still pin or allocate when a table asks
  * for its own (lockable_room's `still`): what it is, the setting that sizes it ("" when no one
  * setting does), the fix to name when it is what took the room ("" for none), and its bytes. A

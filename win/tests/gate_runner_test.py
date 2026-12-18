@@ -205,6 +205,23 @@ def main():
     check("... and blocks every other gate", rec and all(g["verdict"] == "blocked" for g in rec["gates"][1:]))
     check("... exit 1", p.returncode == 1)
 
+    # The release kit collects independent failures together, after identity.
+    verify = base_plan([cmd_gate("S2.docs_check", "raise SystemExit(1)", {"exit": 0}),
+                        cmd_gate("S3.package_audit", "print('checked')", {"exit": 0, "require": ["checked"]})])
+    for g in verify["gates"][2:]:
+        g["class"] = "D"
+    opts = ["--keep-going", "--parallel-package", "--only", "S2.docs_check,S3.package_audit"]
+    p, rec = run(tmp, "package-batch", verify, None, zpath, extra=opts)
+    check("package batch retains failure and independent audit in order", p.returncode == 1 and rec
+          and [(g["id"], g["verdict"]) for g in rec["gates"][2:]]
+          == [("S2.docs_check", "fail"), ("S3.package_audit", "pass")])
+    p, rec = run(tmp, "package-id", verify, {"expect": {"commit": OLD_COMMIT}}, zpath, extra=opts)
+    check("identity failure blocks parallel checks", p.returncode == 1 and rec
+          and all(g["verdict"] == "blocked" for g in rec["gates"][2:]))
+    verify["gates"][-1]["class"] = "F"
+    p, _ = run(tmp, "package-device", verify, None, zpath, extra=opts)
+    check("package batch refuses device jobs", p.returncode == 3)
+
     # 3. skip paths ------------------------------------------------------------------------------
     print("3. skip: by the inputs with a reason, by card lease, by run class, by missing input; never a pass")
     plan = base_plan([{"id": "smoke", "kind": "log", "class": "F", "cards": [3, 9], "title": "card smoke"},

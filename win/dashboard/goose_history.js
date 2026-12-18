@@ -103,6 +103,7 @@ export function createHistory({ showSaved, openHistory, historyStatus, refreshCh
 
   function clearFind() {
     clearTimeout(findTimer);
+    findIndex = 0;
     findRequest++;
     findInput.value = "";
     findStatus.textContent = "";
@@ -111,6 +112,7 @@ export function createHistory({ showSaved, openHistory, historyStatus, refreshCh
   }
 
   async function findMessage(index) {
+    clearTimeout(findTimer);
     const request = ++findRequest;
     if (!active?.session || !findInput.value.trim()) {
       showFound(null);
@@ -135,6 +137,7 @@ export function createHistory({ showSaved, openHistory, historyStatus, refreshCh
 
   findInput.addEventListener("input", () => {
     clearTimeout(findTimer);
+    findIndex = 0;
     findRequest++;
     findTimer = setTimeout(() => void findMessage(0), 180);
   });

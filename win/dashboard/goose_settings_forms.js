@@ -288,10 +288,11 @@ export function renderSettingsForms(data, persist, status) {
       settingsHost.inert = false;
     }
   };
-  const extensions = section(settingsHost, "Extensions", "goose-default-extensions");
   const providers = section(settingsHost, "Custom providers", "goose-custom-providers");
+  const extensions = section(settingsHost, "Extensions", "goose-default-extensions");
   for (const panel of [extensions, providers]) panel.open = old.has(panel.id);
-  node(extensions, "p", "Enabled defaults apply to new chats.", "hint");
+  node(extensions.querySelector("summary"), "span", "Defaults for new chats", "hint");
+  node(extensions, "p", "For DeepSeek Computer Use, open Extensions in an Agent chat. Each connection needs your confirmation.", "hint");
   const formHost = node(extensions, "div");
   const add = button(extensions, "Add an MCP extension",
     () => extensionEditor(formHost, null, save, () => { formHost.replaceChildren(); add.focus(); }));
@@ -371,6 +372,27 @@ function liveMessage(message, failed = false) {
   liveStatus.classList.toggle("error", failed);
 }
 
+function computerUseCard(offer, session) {
+  const row = node(inventoryHost, "article", "", "goose-extension-card");
+  node(row, "strong", "DeepSeek Computer Use");
+  if (offer.unavailable) {
+    node(row, "p", offer.unavailable, "hint");
+    return;
+  }
+  const warning = "Goose can see and control approved apps, including clicking and typing. " +
+    "Window contents may reach your model provider. Check each app request before approving.";
+  node(row, "p", warning);
+  node(row, "p", "Use DeepSeek-V4.1-Flash-1214 or later. Queued prompts pause while connected.", "hint");
+  const details = offer.command + " --profile cua-mcp\nDSH_CUA_CONSENT=elicit";
+  node(row, "p", details, "hint goose-extension-details");
+  button(row, "Connect for this chat", () => {
+    if (window.confirm("Connect DeepSeek Computer Use for this Agent session?\n\n" + warning +
+        "\n\nOnly continue if you trust this installation.\n" + details)) {
+      void loadInventory(session, { action: "add", key: "dsh_cua", confirmed: true, consent: offer.consent });
+    }
+  });
+}
+
 function renderInventory(data, session) {
   inventoryHost.replaceChildren();
   node(inventoryHost, "h3", "This chat");
@@ -379,6 +401,9 @@ function renderInventory(data, session) {
     const row = node(inventoryHost, "article", "", "goose-extension-card");
     describeExtension(row, item);
     node(row, "p", item.loaded ? "Loaded" : "Load failed", item.loaded ? "hint" : "hint error");
+    if (item.key === "dsh_cua") {
+      node(row, "p", "Check each app request. Remove Computer Use when you finish to disconnect it.", "hint");
+    }
     button(row, "Remove", () => void loadInventory(session, { action: "remove", key: item.key }));
   }
   if (data.failed.some((key) => !data.active.some((item) => item.key === key))) {
@@ -386,6 +411,7 @@ function renderInventory(data, session) {
       .filter((key) => !data.active.some((item) => item.key === key)).join(", "), "hint error");
   }
   node(inventoryHost, "h3", "Available to add");
+  if (data.computer_use) computerUseCard(data.computer_use, session);
   if (!data.available.length) node(inventoryHost, "p", "No other installed extensions.", "hint");
   for (const item of data.available) {
     const row = node(inventoryHost, "article", "", "goose-extension-card");
@@ -437,6 +463,7 @@ byId("chat-extensions-title").tabIndex = -1;
 byId("chat").addEventListener("sandboxchange", ({ detail }) => {
   if (chatDialog.open && currentChat?.session !== detail?.session) chatDialog.close();
   currentChat = detail;
+  chatButton.textContent = detail?.computer_use ? "Extensions · Computer Use on" : "Extensions";
   chatButton.disabled = !canChange(detail);
   if (!chatDialog.open) return;
   inventoryHost.inert = !canChange(detail) || updating;
@@ -444,4 +471,6 @@ byId("chat").addEventListener("sandboxchange", ({ detail }) => {
     void loadInventory(detail.session);
   }
 });
+// History's “Choose provider” shortcut goes straight to the defaults, even on first use.
+byId("history-choose-provider").addEventListener("click", () => { byId("goose-provider-setup").open = true; });
 byId("goose-settings").addEventListener("close", () => clearSecrets(settingsHost));

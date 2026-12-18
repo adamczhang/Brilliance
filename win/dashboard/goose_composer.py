@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 from attachments import GooseError, acp_attachment, prompt_attachments
 from goose_acp import AcpRemoteError, PREFIX
+from goose_computer_use import KEY as COMPUTER_USE
 from goose_events import command_fields, message_id, native_key, obj
 from goose_file_refs import listing, prompt_text, references
 
@@ -309,6 +310,9 @@ class Composer:
     def auto_dispatch(self, session):
         state = self.state(session)
         if session.state == "ready" and state.queue and not state.pause:
+            if COMPUTER_USE in session.live_extensions:
+                self.pause(session, "Computer Use is connected. Review and send each queued draft yourself.")
+                return
             session.operating = True
             self.chat.touch()
             self.chat.worker(self.send_auto, session, state, state.queue[0])

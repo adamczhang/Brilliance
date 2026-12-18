@@ -146,8 +146,19 @@ def run(ctx):
             errors.append(f"{name}: in {kind}, missing from {SCOPE}")
         for name in sorted(profiles.keys() - set(actual)):
             errors.append(f"{name}: in {SCOPE}, missing from {kind}")
+    # Opt-in profiles have no support-matrix row. Check the declared subset
+    # against the same routes, gating, notices and licence text in source and ZIP.
+    experimental = {}
+    for stem, profile in scope.get("experimental", {}).items():
+        if not re.fullmatch(PROFILE_ID, stem) or stem in profiles:
+            errors.append(f"{SCOPE}: invalid or conflicting experimental profile {stem!r}")
+            continue
+        name = "experimental/" + stem
+        experimental[name] = profile
+        files[name] = profile_dir + name + ".yaml"
+
     used = set()
-    for name, profile in profiles.items():
+    for name, profile in {**profiles, **experimental}.items():
         if name in labels and labels[name] != profile["support"]:
             errors.append(f"{name}: support label {profile['support']!r} differs from SUPPORT.md ({labels[name]!r})")
         expected = {}
@@ -197,4 +208,4 @@ def run(ctx):
     if errors:
         return {"verdict": "fail", "reason": f"{len(errors)} profile scope issue(s)", "details": errors}
     return {"verdict": "pass",
-            "reason": f"{len(profiles)} profiles and {len(models)} model containers match their support and licences"}
+            "reason": f"{len(profiles)} profiles, {len(experimental)} opt-ins and {len(models)} model containers checked"}

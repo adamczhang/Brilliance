@@ -15,6 +15,8 @@
 #include "format/checkpoint.h"
 #include "device/device.h"
 #include "mem/tower_share.h"
+#include "mem/disk_tower.h"
+#include "sched/encoder_drain.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -994,6 +996,93 @@ int64_t host_mapped_bytes() {
 }
 
 }  /* namespace */
+
+TEST(disk_towers_read_only_when_bound_and_withdraw_after_the_stream_drains) {
+    RadFile file;
+    REQUIRE_OK(file.open(write_towers("disk-tower", 8 << 10, -1).c_str()));
+    Program p = tower_program({"v.patch_embd.weight", "v.blk.0.attn.weight"});
+    for (auto& w : p.weights) w.decl.access = RAD_ACCESS_PER_REQUEST;
+    DiskTower t;
+    const auto held = host_mapped_bytes();
+    REQUIRE_OK(t.plan(p, file, {2, 1}));
+    CHECK_EQ(host_mapped_bytes(), held);
+    REQUIRE_EQ(t.slots.size(), 2u);
+    CHECK_EQ(t.payload, 12288);
+    CHECK_EQ(t.pins, int64_t(RAD_ALIGN_POOL));
+
+    struct Reader {
+        RadFile& file;
+        mutable int reads = 0;
+        int fail = 0;
+        int read_at(void* dst, int64_t bytes, int64_t offset) const {
+            if (++reads == fail) return RAD_E_IO;
+            return file.read_at(dst, bytes, offset);
+        }
+    } reader{file};
+    struct Publisher {
+        void* ptr[3]{};
+        int published = 0;
+        void publish_mapped(rad_weight h, void* address) {
+            if (address) ++published;
+            ptr[h] = address;
+        }
+    } pub;
+    std::vector<uint8_t> buffer(size_t(t.pins) + RAD_ALIGN_UNIT);
+    auto* base = buffer.data() + (RAD_ALIGN_UNIT - uintptr_t(buffer.data()) % RAD_ALIGN_UNIT) % RAD_ALIGN_UNIT;
+    static int releases;
+    releases = 0;
+    auto release = +[](void*, int kind) { CHECK_EQ(kind, RAD_MEM_HOST_MAPPED); ++releases; };
+    CHECK_EQ(t.fill(reader, base, t.pins - 1), RAD_E_STATE);
+    CHECK_EQ(reader.reads, 0);
+    reader.fail = 2;
+    {
+        DiskTowerPass pass(t, pub, release);
+        pass.host = base;
+        CHECK_EQ(pass.bind(reader, base), RAD_E_IO);
+        CHECK_EQ(pub.published, 0);
+    }
+    CHECK_EQ(releases, 1);
+    reader.fail = 0;
+    for (int i = 0; i < 2; ++i) {
+        {
+            DiskTowerPass pass(t, pub, release);
+            pass.host = base;
+            REQUIRE_OK(pass.bind(reader, base));
+            EncoderDrain drain(1, [&](size_t) {
+                CHECK(pub.ptr[1] && pub.ptr[2]);
+                CHECK_EQ(releases, i + 1);
+                return RAD_OK;
+            }, [] { std::terminate(); });
+            for (const auto& slot : t.slots)
+                CHECK(std::memcmp(pub.ptr[slot.weight], file.base() + slot.file_offset, size_t(slot.bytes)) == 0);
+            if (i == 0) drain.finish();   // second pass takes the early-return destructor path
+        }
+        CHECK(!pub.ptr[1] && !pub.ptr[2]);
+        CHECK_EQ(releases, i + 2);
+    }
+    CHECK_EQ(reader.reads, 6);
+    CHECK_EQ(pub.published, 4);
+    CHECK_EQ(host_mapped_bytes(), held);
+}
+
+TEST(disk_towers_refuse_non_direct_or_out_of_bounds_weights) {
+    RadFile file;
+    REQUIRE_OK(file.open(write_towers("disk-tower-bounds", 8 << 10, -1).c_str()));
+    Program p = tower_program({"v.patch_embd.weight"});
+    auto& w = p.weights[1];
+    w.decl.access = RAD_ACCESS_PER_REQUEST;
+    DiskTower t;
+    CHECK(!t.append(1, w, {UINT64_MAX, 4096}, 4096, 8192));
+    CHECK(!t.append(1, w, {4096, 4096}, 4096, 8191));
+    CHECK(!t.append(1, w, {0, 4096}, 4096, 8192));
+    CHECK(!t.append(1, w, {4096, 4095}, 4096, 8192));
+    CHECK_EQ(t.plan(p, file, {1, 1}), RAD_E_STATE);
+    w.identity = false;
+    CHECK_EQ(t.plan(p, file, {1}), RAD_E_UNSUPPORTED);
+    w.identity = true;
+    w.sel[0] = RAD_ENC_MAX_PLANES;
+    CHECK_EQ(t.plan(p, file, {1}), RAD_E_UNSUPPORTED);
+}
 
 /* --vision-tower-placement ram: the id names what the towers are made of, not where, so two
  * containers holding the same towers at other offsets name one allocation, laid out alike

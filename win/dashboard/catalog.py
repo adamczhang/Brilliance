@@ -240,9 +240,9 @@ VARIANT_WORDS = {
     "dfly": "DFly drafter", "dspark": "DSpark drafter", "vision": "pictures", "16g": "16 GB cards",
     "b32": "bus 32 trimmed", "ppc": "process per card", "decode": "decode split", "oneproc": "one process",
     "looper": "Looper", "ktq": "KTQ", "pp2tp2": "PP2xTP2 pipeline", "fixed": "fixed draft", "hc": "",
-    "wave4": "Experimental DSpark",
+    "wave4": "Experimental DSpark", "pearcenator": "Pearcenator prefill with DSpark",
     "pool36": "Experimental 36 GiB host pool", "heat36": "36 GiB BF16, drafting off",
-    "cascade": "cascade", "nodraft": "no drafting", "preview": "preview",
+    "cascade": "HC-Cascade (Looper)", "nodraft": "no drafting", "preview": "preview",
 }
 CARD_WORD = re.compile(r"\d+card")
 # Words that name a feature: a variant carrying one says so even when its family's recommended profile does.
@@ -317,6 +317,14 @@ def family_and_variant(entries, recommendations):
                              if w.casefold() in FEATURES and w not in words]
                     label = "without " + ", ".join(dict.fromkeys(w for w in lacks if w)) if lacks else ""
             item["variant"] = label
+
+
+# These opt-in downloads have no setup recommendation from which to get a
+# size hint. Only apply the hint to the pinned revision and file.
+EXPERIMENTAL_BYTES = {
+    ("640356d15c98956f79b83c9803dcb6bfc53be5c5", "nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad"): 54682120192,
+    ("68675b76221ad90de109982d763fd0b489ea6e60", "nemochonk-flash-422b-a24b-preview-iq8r.rad"): 246696266440,
+}
 
 
 def download_info(kind, repo, rev, filename):
@@ -600,6 +608,11 @@ class Profile:
                 "defaults": {k: options[k] for k in ("tp", "max-model-len", "max-num-seqs") if k in options},
                 "placement": options.get("placement") or None,
             })
+        download_gib = self.download_gib
+        if self.source == "Experimental" and primary:
+            size = EXPERIMENTAL_BYTES.get((primary["revision"], primary["file"]))
+            if size:
+                download_gib = round(size / 2**30, 2)
         pool = None
         try:
             host_bytes = self.switch_host_bytes(text) if len(entries) == 1 else None
@@ -616,7 +629,7 @@ class Profile:
         return {"title": self.title, "source": self.source, "entries": entries, "host_bytes": host_bytes,
                 "host_estimated": self.budget is None, "host_pool_mib": pool,
                 "pin_room": room, "pin_ranks": ranks if ppc else 1,
-                "download_gib": self.download_gib,
+                "download_gib": download_gib,
                 "gpu_memory_mib": int(cap[1]) if cap else None,
                 "pipeline": pipeline,
                 # Every card count the dashboard shows or checks (the GPU picker, Discover's fit) reads this.
@@ -661,6 +674,14 @@ class Profile:
                 p = local_path(scalar(match[2]), self.path.parent)
                 lines[i] = f"    expert-profile: {json.dumps(p.as_posix(), ensure_ascii=False)}"
         return "\n".join(lines) + "\n"
+
+
+def index_models(models):
+    """Preserve duplicate names so only unambiguous files are auto-selected."""
+    by_name = {}
+    for item in models:
+        by_name.setdefault(item["name"].casefold(), []).append(item)
+    return by_name
 
 
 class Catalog:
@@ -740,7 +761,7 @@ class Catalog:
             entries.setdefault(first["profile"], first)
         return entries
 
-    def profiles(self, recommendations=None):
+    def profiles(self, recommendations=None, *, sources_out=None):
         if recommendations is None:
             recommendations = self.recommendations()
         items = {}
@@ -757,7 +778,10 @@ class Catalog:
                 title = recommendation.get("family")
                 if not title:
                     try:
-                        title = profile_title(path.read_text(encoding="utf-8-sig"), path.stem)
+                        text = path.read_text(encoding="utf-8-sig")
+                        if sources_out is not None:
+                            sources_out[name] = text
+                        title = profile_title(text, path.stem)
                     except (OSError, UnicodeError):
                         title = path.stem
                 items[name] = Profile(path, title, source, recommendation.get("download_gib"), self.budget)
@@ -767,7 +791,7 @@ class Catalog:
                 profile.title = fallback_title(name, titles) or profile.title
         return items
 
-    def profile_info(self, profile, roots, source=None, local_models=None, *, name=None):
+    def profile_info(self, profile, roots, source=None, local_models=None, *, name=None, models_by_name=None):
         store = self.store_for(name)
         if store and store != self.download_root:
             roots = (*roots, Path(store))
@@ -779,13 +803,15 @@ class Catalog:
                 and info["entries"][0]["id"] == "deepseek-v4.1-flash"):
             available = 90 if pool == 45056 else 98
             info["profile_warning"] = f"{pool // 1024} GiB host pool. Allow {available} GiB available RAM."
-        if local_models is None:
-            local_models = self.model_scan.catalog() if self.model_scan else []
+        if models_by_name is None:
+            if local_models is None:
+                local_models = self.model_scan.catalog() if self.model_scan else []
+            models_by_name = index_models(local_models)
         for entry in info["entries"]:
             if entry["detected"] or not entry["configured"].casefold().endswith(".rad"):
                 continue
             leaf = entry["configured"].replace("\\", "/").split("/")[-1].casefold()
-            matches = [item for item in local_models if item["name"].casefold() == leaf]
+            matches = models_by_name.get(leaf, ())
             if len(matches) == 1:
                 entry["detected"] = matches[0]["path"]
                 entry["detected_bytes"] = matches[0]["bytes"]
@@ -798,13 +824,15 @@ class Catalog:
     def list(self):
         roots = self.roots()
         models = self.model_scan.catalog() if self.model_scan else []
+        models_by_name = index_models(models)
         recommendations = self.recommendations()
+        texts = {}
         entries = []
-        for name, profile in self.profiles(recommendations).items():
+        for name, profile in self.profiles(recommendations, sources_out=texts).items():
             if name == "sandbox":
                 continue
             try:
-                info = self.profile_info(profile, roots, local_models=models, name=name)
+                info = self.profile_info(profile, roots, source=texts.get(name), name=name, models_by_name=models_by_name)
             except (OSError, ValueError):
                 continue
             if len(info["entries"]) == 1:

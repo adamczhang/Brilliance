@@ -364,6 +364,7 @@ struct KtqiMoeBank {
                     RAD_INT("N_odd", F), RAD_INT("K_odd", D), RAD_INT("h_rot", 1),
                     RAD_STR("act", "relu2")
                 };
+                if (swiglu_limit > 0.0) gp.push_back(RAD_F64("limit", swiglu_limit));
                 co.op_gu = rad::arch::rw(
                     b, rad_decl_op(b, KTQI_OP_MOE_UP, gp.data(), (int)gp.size(),
                                    tab.data(), (int)tab.size()),

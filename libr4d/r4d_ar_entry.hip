@@ -248,6 +248,9 @@ struct ArInst {
     /* Brilliance, W1: a four-rank host instance on Windows with the wide control words (R4D_ARW_*,
      * r4d_ar_wide_x.h) and the mirror for checked collectives, including the fused PCN one-shot. */
     int  wide_x = 0;
+#if defined(_WIN32)
+    volatile unsigned* diagnostics = nullptr;  // CPU view of the optional private flags tail
+#endif
     long long peer_scratch[R4D_MAX_PEERS] = { 0 };
     long long peer_flags  [R4D_MAX_PEERS] = { 0 };
     long long slot_bytes = 0;      /* per-slot capacity, 16-byte aligned                  */
@@ -1499,7 +1502,7 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
      * agent-scope atomics, which then complete in L2 rather than past it -- the first returning
      * atomic of every launch (r4d_ar_seq_take) is on the push's path. */
     /* The host flags' size (see the note on fl below). */
-    const long long host_fl_bytes = world == 2
+    long long host_fl_bytes = world == 2
         ? (long long)R4D_AR2_FLAG_WORDS(maxb) * 4
         : wide_x ? (long long)R4D_ARW_FLAG_WORDS(world, (unsigned)maxb) * 4
                  : (flag_words + 4LL * maxb) * 4;
@@ -1507,6 +1510,10 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
      * a named section (mbsec_map), with the memory types the hipHostMalloc path below would give. */
     bool use_sec = false;
 #if defined(_WIN32)
+    const char* diag_env = std::getenv("BRILLIANCE_AR_DIAGNOSTICS");
+    const bool diag = host && (world == 2 || wide_x) && diag_env && std::strcmp(diag_env, "1") == 0;
+    const long long diag_offset = host_fl_bytes / 4;
+    if (diag) host_fl_bytes += 4LL * r4d_diag::words(world, maxb);
     MbsecIdentity section;
     if (host && mbsec_on()) {
         if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
@@ -1634,6 +1641,13 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
     in->my_seq     = sq;
     in->flag_nbw   = maxb;
 #if defined(_WIN32)
+    if (diag) {
+        auto* flags = (volatile unsigned*)flh;
+        in->diagnostics = flags + diag_offset;
+        r4d_diag::clear(in->diagnostics, world, maxb);
+        const unsigned ctl = world == 2 ? R4D_AR2_CTL_OFF(maxb) : R4D_ARW_CTL_OFF(world, maxb);
+        flags[ctl + r4d_diag::enable_word] = r4d_diag::enabled;
+    }
     /* The park (r4d_ar_fault_park, r4d_ar_seq.h): with the stall capture on, a block that gives up
      * waits for the capture before its reduce. The words are zero from the allocation. */
     if (host && world == 2 && cap_on())
@@ -1822,6 +1836,31 @@ int acquire_at_least(const CacheKey& k, ArInst** out) {
     return acquire(k, out);
 }
 
+#if defined(_WIN32)
+static void report_exchanges(const ArInst& in) {
+    using namespace r4d_diag;
+    if (!in.diagnostics) return;
+    const char* const two[] = {"exact", "hc", "gather_hc", "gather", "wht6", "hc_wht6", "gather_hc_wht6"};
+    const char* const four[] = {"oneshot", "twoshot", "coded", "ti8", "hc", "gather_hc", "gather", "norm", "pcn"};
+    static_assert(sizeof(two) / sizeof(*two) == operations(2) && R4D_AR_OP_LAST == operations(2));
+    static_assert(sizeof(four) / sizeof(*four) == operations(4) &&
+                  R4D_AR_OP_W_PCN == first(4) + operations(4) - 1);
+    const unsigned blocks = in.flag_nbw;
+    for (unsigned i = 0; i < operations(in.world); ++i) {
+        Totals t;
+        for (unsigned b = 0; b < blocks; ++b)
+            t.add(in.diagnostics + offset(in.world, blocks, first(in.world) + i, b));
+        if (!t.n[exchanges] && !t.flag_wait() && !t.ack_wait()) continue;
+        std::fprintf(stderr, "I r4d: ar-exchange world=%d rank=%d group=%lld op=%s peer_blocks=%llu "
+                     "rewrites_per_million=%.3f flag_wait=%llu flag_missing=%llu ack_wait=%llu "
+                     "ack_both_present=%llu ack_flag_only_missing=%llu ack_only_missing=%llu "
+                     "ack_both_missing=%llu\n", in.world, in.rank, in.group, in.world == 2 ? two[i] : four[i],
+                     t.n[exchanges], t.per_million(), t.flag_wait(), t.n[flag_absent], t.ack_wait(),
+                     t.n[ack_both_present], t.n[ack_flag_absent], t.n[ack_value_absent], t.n[ack_both_absent]);
+    }
+}
+#endif
+
 void release(ArInst* in) {
     if (!in) return;
     {
@@ -1833,6 +1872,9 @@ void release(ArInst* in) {
             break;
         }
     }
+#if defined(_WIN32)
+    report_exchanges(*in);
+#endif
     free_allocs(in);
     delete in;
 }
@@ -4440,6 +4482,9 @@ extern "C" void r4d_ar_fault_clear() {
     std::lock_guard<std::mutex> lk(g_cache_mu);
     for (const CacheSlot& cs : g_cache) {
         const ArInst* in = cs.in;
+#if defined(_WIN32)
+        if (in && in->diagnostics) r4d_diag::clear(in->diagnostics, in->world, in->flag_nbw);
+#endif
         if (in && in->wide_x && in->my_flags && in->flag_nbw > 0) {
             /* W1: the record, the control line's count and injections, every counter. */
             volatile unsigned int* const f = (volatile unsigned int*)in->my_flags_h;

@@ -452,7 +452,11 @@ registers, so they are never written and the step is one launch instead of two.
 
 The QSA rows are the indexer's tail: `kv_len_trim_i32` trims each sequence's context lengths by
 `trim` (the slice's own last row), and `qsa_tail_store_bf16` writes the QSA indexer's tail into a
-per-layer linear KV state, ring addressed by position. The MoE plumbing rows are the router and
+per-layer linear KV state, ring addressed by position. Gated h256 GQA8 prefill with four-token
+pages can group seven query rows over their combined page list. A separate mask per row keeps
+its selection and partial final page. Other shapes use independent per-row attention.
+
+The MoE plumbing rows are the router and
 the sort: `moe_router_topk_bf16` (softmax top-k, renormalised if `norm`),
 `moe_router_sigmoid_topk` (the GLM-style router: sigmoid scores, selection on scores + bias, the
 kept weights scaled by `route_scale`), `moe_router_topk_scatter` (the top-k and the counting sort

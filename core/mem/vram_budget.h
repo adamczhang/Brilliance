@@ -151,6 +151,11 @@ struct VramBudget {
  * override replaces the flag rather than adding to it. */
 int64_t vram_budget_headroom_mib(const Config& cfg, size_t rank);
 
+/* Pick a committed suffix in whole VMM granules. Unknown pressure may only recall.
+ * Inputs are byte counts, current and cap are granule aligned. */
+int64_t desktop_expert_target(int64_t current, int64_t cap, int64_t granule,
+                              int64_t free, int64_t reserve, bool allow_growth);
+
 /* The settle check's fix for a card that settled short (core/engine_bringup.cpp): the reserve
  * that would have kept `need_head_mib` free on card `device` (`card_mib` in all). A card named by
  * memory.card-headroom-mib raises its own entry. On a start of several cards an unnamed card is

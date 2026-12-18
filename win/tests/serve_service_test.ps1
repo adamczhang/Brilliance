@@ -130,6 +130,12 @@ try {
   $r = Serve @('deepseek41-4card-wave4', '-WhatIf', '-Exe', $Exe, '-Bus', '3,6,9,32')
   Check ($r.Rc -eq 0 -and (Has $r.Out 'DeepSeek TP4 44 GiB') -and
          (Has $r.Out 'nothing was started')) "DSpark warning and dry run: $($r.Out)"
+  foreach ($cards in 2,4) {
+    $buses = if ($cards -eq 2) { '3,9' } else { '3,6,9,32' }
+    $r = Serve @("deepseek41-$($cards)card-pearcenator", '-WhatIf', '-Exe', $Exe, '-Bus', $buses)
+    Check ($r.Rc -eq 0 -and (Has $r.Out 'pearce_r4d,libr4d,spechub,libref') -and
+           (Has $r.Out 'nothing was started')) "Pearcenator TP$cards dry run: $($r.Out)"
+  }
   foreach ($old in 'deepseek41-4card', 'deepseek41-4card-heat') {
     $r = Serve @($old, '-WhatIf', '-Exe', $Exe)
     Check ($r.Rc -ne 0 -and (Has $r.Out 'deepseek41-4card-wave4')) "retired $old requires explicit choice: $($r.Out)"

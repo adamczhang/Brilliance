@@ -254,6 +254,8 @@ public:
      * tower_share.h). */
     int64_t embedding_host_bytes = 0;
     int64_t tower_host_bytes = 0;
+    /* Disk towers use the same zero-copy site during a pass, without a startup pin. */
+    int64_t tower_disk_bytes = 0;
     int64_t draft_host_bytes = 0;
     int64_t forced_host_used = 0;
     /* --expert-profile and --expert-pin-top: the units the planner pinned resident, the profiled

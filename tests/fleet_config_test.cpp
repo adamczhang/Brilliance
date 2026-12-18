@@ -228,6 +228,15 @@ TEST(pinned_host_memory_can_name_its_node) {
     CHECK(refused("models:\n  a: {model: /m/a.rad, pinned-numa-node: 0}\n"));
 }
 
+TEST(adaptive_vram_is_a_model_setting) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("memory:\n  gpu-memory-mib: 14336\nmodels:\n  q:\n    model: /m/q.rad\n"
+                   "    placement: expert_tiered\n    adaptive-vram-mib: 512\n", &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), 1u);
+    CHECK_EQ(fc.models[0].cfg.adaptive_vram_mib, 512);
+    CHECK_EQ(fc.models[0].cfg.gpu_memory_mib, 14336);
+}
+
 TEST(structured_values_are_spelled_for_their_flag) {
     fleet::FleetConfig fc;
     CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n"
@@ -239,7 +248,8 @@ TEST(structured_values_are_spelled_for_their_flag) {
                   "    reasoning-effort-budgets:\n"
                   "      low: {min-tokens: 32, max-tokens: 256}\n"
                   "      high: {min-tokens: 128}\n"
-                  "    temp: 0.7\n", &fc), RAD_OK);
+                  "    temp: 0.7\n"
+                  "    thinking-temperature: 0.25\n", &fc), RAD_OK);
     const Config& c = fc.models[0].cfg;
     CHECK(c.weights_disk_tier);
     CHECK(!c.deterministic);
@@ -253,6 +263,7 @@ TEST(structured_values_are_spelled_for_their_flag) {
     CHECK_EQ(c.reasoning_effort_budgets.at("high").min_tokens, 128);
     CHECK_EQ(c.reasoning_effort_budgets.at("high").max_tokens, -1);
     CHECK(c.sample_temp > 0.69f && c.sample_temp < 0.71f);
+    CHECK_EQ(c.sample_thinking_temp.value_or(-1), 0.25f);
 }
 
 /* The diagnose mode is a model key like the KL mode's: the entry's Config is what main() tests to

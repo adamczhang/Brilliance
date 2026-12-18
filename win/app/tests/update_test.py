@@ -5,13 +5,19 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 
 WIN = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(WIN / "dashboard"))
+from updates import Updates
 SHELL = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
 CMD = Path(os.environ["SystemRoot"]) / "System32/cmd.exe"
 
@@ -192,6 +198,29 @@ class UpdateCheckTests(unittest.TestCase):
             for name in launchers:
                 self.assertEqual((self.package / name).read_text(encoding="utf-8"), f"{name} 0.4.3")
 
+    def test_desktop_alert_for_fresh_release_only(self):
+        write_json(self.feed, [release(self.root, "2026.12.19"), release(self.root, "2026.12.20-rc.1")])
+        app = SimpleNamespace(user=self.package / "user", closing=False, tray_request=Mock(return_value=True),
+                              child_environment=lambda: self.env,
+                              powershell=lambda script, args: [str(SHELL), "-NoProfile", "-NonInteractive",
+                                                               "-ExecutionPolicy", "Bypass", "-File", str(script), *args])
+        self.env["LOCALAPPDATA"] = str(app.user / "dashboard/cache")
+        updates = Updates(app, self.package, True)
+        updates.preferences({"automatic": True, "notify": True, "channel": "stable"})
+        updates.initial_check()
+        self.assertFalse(updates.error, updates.error)
+        app.tray_request.assert_called_once_with("UPDATE 2026.12.19")
+        updates.preferences({"automatic": True, "notify": True, "channel": "prerelease"})
+        updates.initial_check()  # The daily throttle returns a cached prerelease.
+        app.tray_request.assert_called_once()
+        updates.check()
+        app.tray_request.assert_called_with("UPDATE 2026.12.20-rc.1")
+        self.feed.unlink()
+        updates.check()
+        self.assertEqual(updates.offer["outcome"], "offline")
+        self.assertEqual(app.tray_request.call_count, 2)
+        self.assertFalse((self.package / ".update-tmp").exists())
+
     def test_channels_delivery_and_cached_staleness(self):
         versions = [release(self.root, "0.4.3"), release(self.root, "0.4.5-rc.1")]
         write_json(self.feed, versions)
@@ -252,6 +281,74 @@ class UpdateCheckTests(unittest.TestCase):
         scoop = self.status()
         self.assertEqual((scoop["kind"], scoop["channel"], scoop["automatic"]), ("scoop", "stable", False))
         self.assertEqual(run_ps(self.updater, "-PackageDir", self.package, env=self.env).returncode, 1)
+
+    def test_snapshot_releases_lock_during_read_offer_and_coalesces(self):
+        app = SimpleNamespace(user=self.package / "user", closing=False, tray_request=Mock(return_value=True),
+                              lock=threading.Lock(), refresh=lambda: None, process=None, stage="idle",
+                              child_environment=lambda: self.env,
+                              powershell=lambda script, args: [str(SHELL), "-NoProfile", "-NonInteractive",
+                                                               "-ExecutionPolicy", "Bypass", "-File", str(script), *args])
+        updates = Updates(app, self.package, True)
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def slow_offer(mode):
+            calls.append(mode)
+            entered.set()
+            release.wait(5)
+            return {"kind": "versioned", "outcome": "current", "channel": "stable", "automatic": False}
+
+        updates.read_offer = slow_offer
+        t1 = threading.Thread(target=updates.snapshot)
+        t2 = threading.Thread(target=updates.snapshot)
+        t1.start()
+        self.assertTrue(entered.wait(5))
+        t2.start()
+        release.set()
+        t1.join(5)
+        t2.join(5)
+        self.assertFalse(t1.is_alive() or t2.is_alive())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(updates.offer["channel"], "stable")
+
+        entered.clear()
+        release.clear()
+        updates.offer_stamp = None
+        t3 = threading.Thread(target=updates.snapshot)
+        t3.start()
+        self.assertTrue(entered.wait(5))
+        self.assertTrue(updates.lock.acquire(blocking=False))
+        updates.lock.release()
+        updates.preferences({"channel": "prerelease", "automatic": True, "notify": False})
+        release.set()
+        t3.join(5)
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(updates.offer_stamp)
+        updates.read_offer = lambda _mode: {"kind": "versioned", "outcome": "current",
+                                            "channel": "prerelease", "automatic": True}
+        self.assertEqual(updates.snapshot()["offer"]["channel"], "prerelease")
+
+        # A manual check may complete while an old status read is blocked.
+        # Even a cache hit with unchanged timestamps must win over the old read.
+        entered.clear()
+        release.clear()
+        updates.offer_stamp = None
+        current = {"kind": "versioned", "outcome": "current", "channel": "prerelease"}
+        updates.read_offer = lambda mode: current if mode == "-DashboardCheck" else slow_offer(mode)
+        finished = threading.Event()
+        updates.notify_release = lambda _offer: finished.set()
+        reader = threading.Thread(target=updates.snapshot)
+        reader.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            updates.schedule("check", {})
+            self.assertTrue(finished.wait(5))
+        finally:
+            release.set()
+            reader.join(5)
+        self.assertFalse(reader.is_alive())
+        self.assertIs(updates.offer, current)
 
 
 if __name__ == "__main__":

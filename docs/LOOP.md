@@ -37,6 +37,7 @@ from the stock home.
 so in its startup lines. A profile without them runs exactly as before. The Desktop app starts
 servers through `serve.ps1`, so it lists and starts Looper profiles the same way.
 
+In Desktop, open **Models → All** and search for `looper` or `hc-cascade`. GPU launches require RDNA4.
 The adapter is a download of its own. Each Looper profile says where it comes from, inside the
 model's entry:
 
@@ -51,6 +52,10 @@ the model folders (`<folder>\<owner>\<repo>\<file>`: the download folder, the pa
 `serve.ps1 <profile> -Fetch` downloads the adapter and its `.json` with the model, and the Desktop
 app's download review offers the adapter alone when the model is already on the PC. Found nowhere, a
 start stops and names the file. No profile edit is needed.
+
+The Flash-Next presets use MTP drafting. With the adapter at revision `6dd1db3e`, the loader
+can report nine unused `dflash_bridges` tensors. These belong to DFlash. If the warning names
+other tensors, check that the adapter and its JSON file come from the same revision.
 
 | Profile | Cards | Mode |
 |---|---|---|
@@ -130,10 +135,12 @@ model in that process uses the Looper's build. This has some consequences:
 
 ## How the port fits the engine
 
-Both stock and Looper DLLs use Radiance ABI 50 and Brilliance Windows SDK ABI 1. The Looper's
-upstream adds a field to `RadBatch` (ABI 51) to carry which rows of
-a batch are in a reasoning span. Brilliance carries that mask through two additive host functions
-instead (`abi/rad_reasoning_rows.h`): a plugin asks for the mask at declare with
+Both stock and Looper DLLs use Radiance ABI 51 and Brilliance Windows SDK ABI 2.
+The original Looper fork also calls its ABI 51, but adds a field to `RadBatch`. Its binaries
+are incompatible with Brilliance. Use both DLLs from the same Brilliance package.
+
+Brilliance exposes the reasoning mask through two host functions in `abi/rad_reasoning_rows.h`.
+A plugin requests it at declaration with
 `rad_declare_reasoning_rows`, and reads it for the pass being issued with
 `rad_batch_reasoning_rows`. Only a program that asked for it pays anything, and a pass that reads
 the mask is never recorded for replay.
@@ -149,7 +156,7 @@ The Looper's hooks in the shared MoE, attention and Gated DeltaNet blocks, and i
   change to a shared header failed it.)
 - `loop_graph_fingerprint` hashes every op, buffer and weight the plugin declares and every issue
   of five step kinds, for the Flash-Next and Qwen4-35B geometries at one, two and four ranks. The
-  stock plugin before the port, the stock plugin now, and the Looper's build with `looper-mode` off
+  stock plugin before Looper was re-enabled, the stock plugin now, and the Looper's build with `looper-mode` off
   must give the same text. The same goes for the Looper's build with an adapter at one pass and no
   LoRA terms, when the adapter files are present.
 - `loop_graph_test` covers the Looper's graph: pass counts, LoRA sites, the cascade's operators and

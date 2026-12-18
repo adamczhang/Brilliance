@@ -4,17 +4,21 @@
 #include <unistd.h>
 namespace {
 std::atomic<int> copies{0}, streams{0}, pinned{0};
+std::atomic<int> selections{0};
+int select_card(int device) { ++selections; return rad_dev_set(device); }
 int stream_create(RadStream* stream, int priority) { ++streams; return rad_stream_create(stream,priority); }
 void* device_alloc(int64_t bytes,int kind) { if(kind==RAD_MEM_HOST_PINNED) ++pinned; return rad_dev_alloc(bytes,kind); }
 int copy_async(void* dst,const void* src,int64_t bytes,RadStream stream) { ++copies; return rad_memcpy_async(dst,src,bytes,stream); }
 }
 #define rad_stream_create stream_create
+#define rad_dev_set select_card
 #define rad_dev_alloc device_alloc
 #define rad_memcpy_async copy_async
 #define RAD_LOADER_INTERNALS_TEST 1
 #include "../core/engine_load.cpp"
 #undef RAD_LOADER_INTERNALS_TEST
 #undef rad_stream_create
+#undef rad_dev_set
 #undef rad_dev_alloc
 #undef rad_memcpy_async
 namespace rad::loader_test {
@@ -251,6 +255,7 @@ TEST(cpu_container_sweep_preserves_strides_and_clipped_layout_without_gpu_resour
     copies = 0;
     streams = 0;
     pinned = 0;
+    selections = 0;
     int64_t read = 0;
     int before = 0;
     rad::LoadProgress progress;
@@ -263,6 +268,7 @@ TEST(cpu_container_sweep_preserves_strides_and_clipped_layout_without_gpu_resour
     CHECK_EQ(copies.load(), 0);
     CHECK_EQ(streams.load(), 0);
     CHECK_EQ(pinned.load(), 0);
+    CHECK_EQ(selections.load(), 0);
     CHECK(read >= count * 2);
     CHECK_EQ(progress.read.load(), read);
     CHECK_EQ(progress.total.load(), read);

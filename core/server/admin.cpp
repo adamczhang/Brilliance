@@ -308,6 +308,7 @@ HttpResponse Server::handle_props(const HttpRequest& req) {
     params["max_tokens"]          = n_predict;
     params["seed"]                = -1;
     params["temperature"]         = sp.temp;
+    if (sp.thinking_temp >= 0.0f) params["thinking_temperature"] = sp.thinking_temp;
     params["dynatemp_range"]      = 0.0;
     params["dynatemp_exponent"]   = 1.0;
     params["top_k"]               = sp.top_k;
@@ -567,6 +568,7 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
     const SamplingParams& sp = opt_.default_sampling;
     json defs;
     defs["temperature"]        = sp.temp;
+    if (sp.thinking_temp >= 0.0f) defs["thinking_temperature"] = sp.thinking_temp;
     defs["top_k"]              = sp.top_k;
     defs["top_p"]              = sp.top_p;
     defs["min_p"]              = sp.min_p;

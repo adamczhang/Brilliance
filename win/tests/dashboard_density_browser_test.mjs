@@ -189,7 +189,9 @@ try {
   assert.match(gpu.text, /R9700 · bus 9 · 31\.9 GiB/, JSON.stringify(gpu));
   assert.doesNotMatch(gpu.text, /AMD Radeon AI PRO|PCI bus/);
   assert.match(gpu.title, /AMD Radeon AI PRO R9700 · PCI bus 9/);
-  await wait(() => visible("#plugin"), "detected file patch choices");
+  await wait(() => visible("#patch-picker"), "detected file patch choices");
+  assert.equal(await evalPage($("#patch-picker") + ".open"), false);
+  await evalPage($("#patch-picker") + ".open = true");
   assert.deepEqual(await lastFileQuery(), { path: "C:\\fake\\minicpm5-2b-iq8r.rad", plugins_for: "minicpm5-2b-1card" });
   assert.match(await text("#plugin option:checked"), /Profile default.*Fast patch/);
   assert.match(await text("#patch-status"), /From profile/);
@@ -206,6 +208,24 @@ try {
     .map(r => [JSON.parse(r.body).model_path, JSON.parse(r.body).plugin])`), [["", "auto"], ["", "off"]]);
   pass("short-buttons", `${start.text} (${start.title}); ${gpu.text}`);
 
+  // An architecture supplied by the profile cannot be turned off like a kernel patch.
+  const fixed = { selected: "looper", fixed: true, required: false, reason: "Choose a stock profile",
+    choices: [{ id: "looper", label: "Radiance Looper" }] };
+  const looperProfiles = ["flashnext-2card-looper", "flashnext-4card-looper", "qwen4-35b-1card-df2-hc-cascade"];
+  await open({ "/api/catalog": `(c) => {
+    for (const p of c.profiles) if (${JSON.stringify(looperProfiles)}.includes(p.profile))
+      p.entries[0].detected = "C:/fake/" + p.profile + ".rad";
+    return c;
+  }`, "/api/model-file": `fake:() => ({ bytes: 3200000000, plugins: ${JSON.stringify(fixed)} })` });
+  await evalPage(`${$('[data-filter="all"]')}.click()`);
+  for (const name of looperProfiles) {
+    assert(await clickRow(name), name);
+    await wait(async () => await calls("^/api/model-file") > 0 && (await lastFileQuery()).plugins_for === name &&
+      await evalPage(`${$("#patch-summary")}.textContent === "Radiance Looper"`), "fixed patch for " + name);
+    assert(await evalPage(`${$("#plugin")}.disabled && ${$("#plugin")}.options.length === 1 && !${$("#plugin")}.value`));
+    assert.match(await text("#patch-status"), /Choose a stock profile/);
+  }
+
   // BetterBench uses the same picker independently. Never send an unresolved choice to admission.
   await open({
     "/api/catalog": `(c) => { c.default_profile = "minicpm5-2b-1card";
@@ -221,7 +241,7 @@ try {
   assert.equal(await evalPage(`Boolean(${$('#bench-profile option[value="experimental/qwen4-35b-pp2tp2"]')})`), false);
   assert(await evalPage(`${$("#bench-launch")}.disabled`));
   assert.match(await text('#bench-profile option[value="custom/my-local"]'), /Custom.*my-local/);
-  await choosePatch("auto", "#bench-plugin");
+  assert(!(await evalPage(`[...${$("#bench-plugin")}.options].some(o => o.value === "auto")`)));
   assert(await evalPage(`${$("#bench-launch")}.disabled && !${$("#bench-plugin")}.validity.valid`));
   await evalPage(`${$("#bench-launch")}.click()`);
   assert.equal(await calls("^/api/benchmarks/start$"), 0);
@@ -293,6 +313,14 @@ try {
     "/api/switch-check": "fake:() => ({})",
     "/api/stop": "fake:() => { window.__running = null; window.__stopped = true; return { generation: 12 }; }",
   };
+  await open({ ...localPatches, "/api/benchmarks": "fake:() => ({ runs: [], scheduled: true })" }, "#benchmarks");
+  await wait(() => visible('#bench-cards [data-bus="9"]'), "scheduled card choices");
+  const benchFileLabels = await evalPage("[...document.querySelector('#bench-local').options].map(o => o.textContent)");
+  for (const path of [swift, second]) assert(benchFileLabels.some(label => label.includes(path)), "same-name paths shown");
+  assert(await evalPage("document.querySelector('#bench-launch').disabled"), "scheduled run needs buses");
+  for (const bus of [9, 3]) await evalPage(`document.querySelector('#bench-cards [data-bus="${bus}"]').click()`);
+  assert.equal(await evalPage("document.querySelector('#bench-buses').value"), "9,3", "button order preserved");
+  assert.equal(await calls("^/api/benchmarks/start$"), 0);
   await open(localPatches);
   const chooseRow = (index) => evalPage(`document.querySelectorAll("#model-list [data-file]")[${index}].click()`);
   const choosePreset = (name) => evalPage(`(() => {
@@ -328,12 +356,17 @@ try {
   await evalPage(`(() => { const b = ${$("#buses")}; b.value = "9"; b.dispatchEvent(new Event("input")); })()`);
   assert(!(await canLoad()));
   assert(await evalPage(`${$("#estimate-memory")}.disabled`));
-  await choosePatch("auto");
+  assert(!(await evalPage("document.querySelector('#plugin option[value=auto]') !== null")));
   assert(!(await canLoad()));
   await choosePatch("off");
   assert(await canLoad());
   await choosePatch("other");
   assert(await canLoad());
+  await evalPage("document.querySelector('#plugin').focus()");
+  for (const type of ["keyDown", "keyUp"]) {
+    await page.send("Input.dispatchKeyEvent", { type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+  }
+  assert.equal(await evalPage("document.activeElement.id"), "start", "required patch then primary action");
   assert(await evalPage(`!${$("#estimate-memory")}.disabled`));
   await evalPage("window.__ambiguous = false; window.__refuse = true");
   await choosePreset("minicpm5-2b-1card");
@@ -345,9 +378,7 @@ try {
   assert.equal(await evalPage(`${$("#plugin")}.value`), "");
   await choosePreset(preset);
   await wait(canLoad, "selected override");
-  await choosePatch("auto");
-  assert(!(await canLoad()), "Auto must ignore a pinned default when patches compete");
-  assert(await evalPage(`${$("#estimate-memory")}.disabled`));
+  assert(await evalPage("document.querySelector('#plugin option[value=auto]') === null"), "Auto cannot resolve competing patches");
   await choosePatch("");
   await wait(canLoad, "profile selection restored");
   await evalPage(`(() => { const b = ${$("#buses")}; b.value = "9"; b.dispatchEvent(new Event("input")); })()`);
@@ -433,6 +464,7 @@ try {
   assert.equal(await getValue("#buses"), "3", "late inventory kept the edit");
   assert.deepEqual(await lastFileQuery(), { path: manual, plugins_for: "native-local" });
   assert(await evalPage(`${$("#estimate-memory")}.disabled`));
+  await evalPage($("#memory-estimate") + ".open = true");
   assert(await visible("#scan-model-folder"));
   await evalPage(`${$("#scan-model-folder")}.click()`);
   await wait(() => visible("#scan-settings"), "scan offer for unindexed file");
@@ -467,10 +499,10 @@ try {
     if (explicit) {
       assert(await clickRow(preset));
       await evalPage(`${$("#native-file")}.click()`);
-      assert(await visible("#browse"));
+      assert(await visible("#picker"));
     }
     await evalPage(`${$("#file-picker")}.open = true; ${$("#folder")}.value = "D:/new folder"`);
-    await evalPage(`${$("#browse")}.click()`);
+    if (!explicit) await evalPage($("#browse") + ".click()");
     await wait(() => visible("#folder-list button"), "unmatched Browse file");
     await evalPage(`${$("#folder-list button")}.click()`);
     await wait(canLoad, "unmatched file uses native profile");
@@ -521,6 +553,8 @@ try {
   await chooseRow(0);
   await choosePreset(preset);
   await wait(async () => (await text("#start")) === "Running", "matching B with default patch");
+  assert.equal(await text("#launch-message"), "", "a refused switch cannot label the healthy selection");
+  assert.match(await text("#last-attempt-info"), /Unavailable PCI bus/);
   await choosePatch("off");
   assert.equal(await text("#start"), "Switch");
   await choosePatch("");
@@ -528,6 +562,56 @@ try {
   await wait(async () => (await text("#start")) === "Switch", "missing launch identity is unknown");
   assert.equal(await calls("^/api/catalog$"), initialCatalogs + 1);
   pass("local-preset", "native restore and Browse, scan eligibility, saved cards, download identity and switch refusal");
+
+  // Served context is smaller than requested. Only editing a launch input should offer reload.
+  const runningPreset = { ...localPatches,
+    "/api/status": `s => window.__stopped ? { ...s, generation: 18 } :
+      { ...s, generation: 17, stage: "ready", ready: true, can_start: false, can_stop: true,
+        active: { profile: ${JSON.stringify(preset)}, model_path: ${JSON.stringify(files[2].path)}, plugin: "fast",
+          title: "Test model", devices: [], requested_buses: [9], port: 8001,
+          launch_settings: { buses: "9", context: 65536, parallel: 2, drafting: "off", engine_port: 8001, api: false },
+          limits: { max_model_len: 32768, requested: { max_model_len: 65536 } } } }`,
+    "/api/catalog": `c => { c = (${localPatches["/api/catalog"]})(c);
+      c.default_profile = ${JSON.stringify(preset)};
+      c.load_settings = { [c.default_profile]: { buses: "9", context: 65536, parallel: 2, drafting: "off" } }; return c; }`,
+    "/api/switch-check": "fake:async () => { if (window.__holdCheck) await new Promise(r => window.__releaseCheck = r); return {}; }",
+    "/api/stop": "fake:() => { window.__stopped = true; return { generation: 18 }; }",
+    "/api/launch": 'fake:() => { throw new Error("Fixture replacement refused"); }'
+  };
+  await open(runningPreset);
+  await wait(async () => (await text("#start")) === "Running", "unchanged reduced capacity");
+  assert.equal(await evalPage($("#load-settings") + ".open"), false);
+  assert.match(await text("#context-summary"), /65,536/);
+  for (const bad of ["3,", "999", "3,3", "word"]) {
+    await setBus(bad);
+    assert(!(await canLoad()), "invalid PCI order blocked");
+    assert.match(await text("#load-blocked"), /distinct PCI buses/);
+  }
+  await setBus("3");
+  assert.equal(await text("#start"), "Reload with changes");
+  assert.match(await text("#changes"), /GPUs 9 → 3/);
+  await evalPage($("#discard-settings") + ".click()");
+  assert.equal(await getValue("#buses"), "9");
+  assert.equal(await text("#start"), "Running");
+  await evalPage("window.__holdCheck = true");
+  await setBus("3");
+  await evalPage($("#start") + ".click()");
+  await wait(() => evalPage("Boolean(window.__releaseCheck)"), "pending reload preflight");
+  await setBus("6");
+  await evalPage("window.__holdCheck = false; window.__releaseCheck()");
+  await wait(canLoad, "stale preflight dropped");
+  assert.equal(await calls("^/api/stop$"), 0);
+  await evalPage($("#start") + ".click()");
+  await wait(() => visible("#recover-previous"), "previous setup offered");
+  assert.deepEqual(await evalPage(`window.__log.filter(r => ["/api/switch-check","/api/stop","/api/launch"].includes(r.address))
+    .map(r => [r.address,JSON.parse(r.body).expected_generation])`),
+    [["/api/switch-check",17],["/api/switch-check",17],["/api/stop",17],["/api/launch",18]]);
+  await evalPage($("#recover-previous") + ".click()");
+  await wait(canLoad, "previous setup ready for review");
+  assert.equal(await getValue("#buses"), "9");
+  assert.equal(await getValue("#context"), "65536");
+  assert.equal(await calls("^/api/launch$"), 1, "recovery requires an explicit launch");
+  pass("reload", "capacity reductions, discard, changed preflight, guarded reload and recovery");
 
   // 6. History and Recent chats show model titles; a chat whose model is on this PC loads it and continues.
   const now = Date.now();
@@ -558,6 +642,29 @@ try {
   await wait(() => calls("^/api/launch$"), "quick launch", 35000);
   assert.equal(await evalPage("JSON.parse(window.__log.find(r=>r.address==='/api/launch').body).profile"),
     "minicpm5-2b-1card");
+  await open({ ...historyPatches, "/api/launch": "fake:() => ({ ok: true })",
+    "/api/benchmarks": "fake:() => ({ runs: [], scheduled: false })" });
+  const alternate = "E:/alternate/Other.rad";
+  await evalPage(`(() => {
+    const field = ${$("#model-path")}; field.value = ${JSON.stringify(alternate)};
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await wait(canLoad, "manual file verified");
+  await choosePatch("off");
+  await setBus("9");
+  await evalPage("location.hash = '#benchmarks'");
+  await wait(() => visible("#bench-use-models"), "copy Models selection");
+  await evalPage($("#bench-use-models") + ".click()");
+  await wait(async () => await getValue("#bench-plugin") === "off", "copied patch rechecked");
+  assert.equal(await getValue("#bench-model"), alternate);
+  assert.equal(await getValue("#bench-buses"), "9");
+  await evalPage("location.hash = '#chat'");
+  await wait(async () => (await text("#quick-load-facts")).includes("Other.rad"), "chat names manual file");
+  await evalPage($("#quick-load-start") + ".click()");
+  await wait(() => calls("^/api/launch$"), "manual quick launch");
+  const chosen = await evalPage("JSON.parse(window.__log.find(r => r.address === '/api/launch').body)");
+  assert.deepEqual([chosen.model_path, chosen.plugin, chosen.buses], [alternate, "off", "9"]);
+  pass("shared-selection", "explicit file, GPU and patch across Models, BetterBench and Sandbox");
   await open(historyPatches, "#chat");
   await wait(() => evalPage(`document.querySelectorAll('[data-sandbox-mount="recent"] button').length === 2`), "recent chats");
   const chip = await evalPage(`(() => { const b = document.querySelector('[data-sandbox-mount="recent"] button');

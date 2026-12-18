@@ -46,10 +46,13 @@ check(not problems, "setup_list has no problems: %s" % problems)
 check(data["first_test"]["profile"] == "minicpm5-2b-1card" and data["first_test"]["download_gib"], "the first test: %s" % data["first_test"])
 check(data["first_test"]["family"] == "MiniCPM5-2B", "the first test has a display name")
 check(data["recommended"], "there are recommended profiles")
+check([(e["tp"], e["download_gib"]) for e in data["recommended"] if e["profile"] == "relic-y2k-20b-iq8r-v4-1card"] == [(1, 19.80)],
+      "Setup lists the single-card Relic conversion exactly once with its download size")
+check([(e["tp"], e["download_gib"]) for e in data["recommended"] if e["profile"] == "nemochonk-nano-2card"] == [(2, 56.11)],
+      "Setup lists the two-card Nano IQ8R profile exactly once with its download size")
 for e in data["recommended"]:
     check(e["download_gib"] and e["download_gib"] > 0, "%s has a download size" % e["profile"])
-    # A 16 GB card variant (README's "16 GB cards" row) has no speed card figure; every other entry has one.
-    check(e["total_tok_s"] is not None or e["profile"].endswith("-16g"), "%s has a speed" % e["profile"])
+    check((e["total_tok_s"] or 0) > 0, "%s has a measured speed" % e["profile"])
     check(os.path.isfile(os.path.join(REPO, "win", "profiles", e["profile"] + ".yaml")), "%s is a profile" % e["profile"])
 for k, prof in data["suggested"].items():
     same = [e for e in data["recommended"] if str(e["tp"]) == k]

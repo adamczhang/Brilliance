@@ -740,7 +740,7 @@ class ContextOverflowTests(unittest.TestCase):
         self.assertIn("maximum context length is 8192 tokens", message)
         self.assertIn("8,192 tokens of context", message)
         self.assertIn("This request needs 8,573 tokens.", message)
-        self.assertIn("Open Local Models, then Advanced", message)
+        self.assertIn("Open Local Models, then Context", message)
         self.assertIn("16,384 or more", message)
         # Goose HTML-escapes the text it shows.
         self.assertFalse(set("{<>&") & set(message), message)
@@ -1370,6 +1370,61 @@ class HistoryTests(unittest.TestCase):
 
 
 class UpdateStatusTests(unittest.TestCase):
+    def notice_fixture(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        app = SimpleNamespace(user=root / "user", closing=False, tray_request=Mock(return_value=True))
+        (root / "MANIFEST.json").write_text(json.dumps({
+            "brilliance": "2026.12.18", "source_commit": "a" * 40, "source_dirty": False
+        }), encoding="utf-8")
+        updates = Updates(app, root, True)
+        offer = {"kind": "flat", "channel": "stable", "automatic": True, "checked": 100,
+                 "outcome": "available", "candidate": {"version": "2026.12.19", "checksum": True}}
+        return updates, app, offer
+
+    def test_notifications_require_opt_in_fresh_checks_and_one_acceptance_per_version(self):
+        updates, app, offer = self.notice_fixture()
+        updates.notify_release(offer)
+        app.tray_request.assert_not_called()
+        updates.preferences({"automatic": True, "channel": "stable", "notify": True})
+        updates.read_offer = Mock(return_value=offer)
+        updates.invoke = Mock(return_value=SimpleNamespace(returncode=0))
+        updates.refresh_automatic(offer)
+        app.tray_request.assert_not_called()
+        updates.refresh_automatic(dict(offer, checked=99))
+        updates.check()
+        app.tray_request.assert_called_once_with("UPDATE 2026.12.19")
+        reopened = Updates(app, updates.package, True)
+        reopened.notify_release(offer)
+        app.tray_request.assert_called_once()
+        offer["candidate"]["version"] = "2026.12.20"
+        reopened.notify_release(offer)
+        app.tray_request.assert_called_with("UPDATE 2026.12.20")
+        reopened.preferences({"automatic": False, "channel": "stable", "notify": True})
+        self.assertFalse(Updates(app, updates.package, True).notify)
+
+    def test_notification_filters_and_native_failure_retry(self):
+        updates, app, offer = self.notice_fixture()
+        updates.preferences({"automatic": True, "channel": "stable", "notify": True})
+        for fields in ({"kind": "scoop"}, {"stale": True}, {"error": "offline"}, {"automatic": False},
+                       {"channel": "prerelease"},  # Response from before a switch to stable.
+                       {"outcome": "offline"}, {"outcome": "current"}, {"outcome": "missing-checksum"},
+                       {"candidate": None}, {"candidate": dict(offer["candidate"], checksum=False)},
+                       {"candidate": dict(offer["candidate"], prerelease=True)},
+                       {"candidate": dict(offer["candidate"], version="1.2.3\nQUIT")}):
+            updates.notify_release(dict(offer, **fields))
+        app.tray_request.assert_not_called()
+        app.tray_request.side_effect = [False, TimeoutError(), True]
+        for _ in range(4):
+            updates.notify_release(offer)
+        self.assertEqual(app.tray_request.call_count, 3)
+        browser = Updates(app, updates.package, False)
+        with self.assertRaises(ValueError):
+            browser.preferences({"automatic": True, "channel": "stable", "notify": True})
+        with self.assertRaises(ValueError):
+            updates.preferences({"automatic": True, "channel": "stable", "notify": "true"})
+
     def test_idle_reads_spawn_updater_only_when_cache_or_preferences_change(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -1538,6 +1593,9 @@ class MemoryEstimateTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "mismatch"):
                 get(preset="tiny", plugins_for="native-local")
             check.assert_called_once_with(self.model, str(self.model))
+            with patch("dashboard.check_local_preset", side_effect=ValueError("incompatible manual file")), \
+                    self.assertRaisesRegex(ValueError, "incompatible manual file"):
+                get(plugins_for="tiny")
             with self.assertRaisesRegex(ValueError, "no longer available"):
                 get(plugins_for="../tiny")
             describe.assert_not_called()
@@ -1635,7 +1693,11 @@ class MemoryEstimateTests(unittest.TestCase):
         self.app.read_engine = lambda route, *_: {"data": [
             {"id": "tiny", "state": "resident", "max_model_len": 89900, "capabilities": {"max_num_seqs": 1}}
         ]} if route == "/v1/models" else None
-        limits = self.app.status()["active"]["limits"]
+        active = self.app.status()["active"]
+        self.assertEqual(active["launch_settings"], {"context": 156000, "parallel": None,
+                         "buses": "3", "drafting": "off", "engine_port": 8001,
+                         "api": False, "custom_key": False})
+        limits = active["limits"]
         self.assertEqual(limits["requested"], {"max_model_len": 156000, "max_num_seqs": 8})
         self.assertEqual((limits["max_model_len"], limits["max_num_seqs"]), (89900, 1))
 
@@ -3526,6 +3588,52 @@ class LocalPathTests(unittest.TestCase):
             self.assertEqual(working_folder(str(root)), root.resolve())
             with self.assertRaisesRegex(ValueError, "existing local working folder"):
                 working_folder(str(model))
+
+    def test_catalog_list_reads_each_profile_once_and_indexes_local_models(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            profiles = root / "profiles"
+            profiles.mkdir()
+            one = profiles / "alpha.yaml"
+            two = profiles / "beta.yaml"
+            one.write_text("# Alpha Model\nmodels:\n  alpha:\n    model: D:/models/hf/o/r/alpha.rad\n    tp: 1\n",
+                           encoding="utf-8")
+            two.write_text("# Beta Model\nmodels:\n  beta:\n    model: D:/models/hf/o/r/dup.rad\n    tp: 1\n",
+                           encoding="utf-8")
+            catalog = Catalog(root, root / "user")
+            catalog.model_scan = SimpleNamespace(catalog=lambda: [
+                {"name": "ALPHA.rad", "path": str(root / "a/ALPHA.rad"), "bytes": 123},
+                {"name": "dup.rad", "path": str(root / "a/dup.rad"), "bytes": 456},
+                {"name": "dup.rad", "path": str(root / "b/dup.rad"), "bytes": 789},
+            ])
+            reads = []
+            real_read_text = Path.read_text
+
+            def counting_read(self_path, *args, **kwargs):
+                if self_path.suffix == ".yaml":
+                    reads.append(self_path)
+                return real_read_text(self_path, *args, **kwargs)
+
+            with patch.object(Path, "read_text", counting_read):
+                listed = catalog.list()["profiles"]
+            self.assertEqual(reads.count(one), 1)
+            self.assertEqual(reads.count(two), 1)
+            by_name = {item["profile"]: item for item in listed}
+            self.assertEqual(by_name["alpha"]["entries"][0]["detected"], str(root / "a/ALPHA.rad"))
+            self.assertEqual(by_name["alpha"]["entries"][0]["detected_bytes"], 123)
+            self.assertIsNone(by_name["beta"]["entries"][0]["detected"])
+
+    def test_status_caches_adapters_once_under_lock(self):
+        app = ReadinessTests().dashboard(False)
+        app.process = None
+        app.stage = "idle"
+        adapter = [{"bus": 3, "name": "Radeon fixture", "bytes": 32 << 30, "integrated": False}]
+        with patch("dashboard.windows_adapters", return_value=adapter) as detect:
+            first = app.status()
+            second = app.status()
+        self.assertEqual(detect.call_count, 1)
+        self.assertEqual(first["adapters"], adapter)
+        self.assertEqual(second["adapters"], adapter)
 
 
 if __name__ == "__main__":

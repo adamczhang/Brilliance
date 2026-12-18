@@ -129,7 +129,7 @@ if ($s.Ready) {
   $idx = Http 'GET' '/terms/licenses'
   $index = [IO.File]::ReadAllText((Join-Path $repo 'win\model-licenses\index.md'), [Text.Encoding]::UTF8)
   Check ($idx.Status -eq 200 -and $idx.Body -eq $index) "GET /terms/licenses without the key: $($idx.Status), the shipped index"
-  foreach ($id in 'ltx-2.x-community-license', 'creativeml-openrail-pp-m', 'apache-2.0') {
+  foreach ($id in 'ltx-2.x-community-license', 'creativeml-openrail-pp-m', 'apache-2.0', 'mistral-5-ecosystem') {
     $want = [IO.File]::ReadAllText((Join-Path $repo "win\model-licenses\$id.txt"), [Text.Encoding]::UTF8)
     $l = Http 'GET' "/terms/licenses/$id"
     Check ($l.Status -eq 200 -and $l.Body -eq $want) "GET /terms/licenses/$id without the key: $($l.Status), the shipped text"

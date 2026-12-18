@@ -974,6 +974,21 @@ try {
     const streamed = `${$('#chat [data-sandbox-message="race-g"]')}?.closest("article")
       ?.querySelector(".message-text")?.textContent || ""`;
     await wait(async () => (await evalPage(streamed)).startsWith("Streaming token"), "streamed reply on Sandbox");
+    // Enter should cancel the pending first-match search, even on a streaming transcript.
+    await evalPage(`(() => {
+      window.__canned = address => address.includes("/history/find?")
+        ? Response.json({ selection: Number(new URL(address, location.href).searchParams.get("selection")), count: 3 })
+        : undefined;
+      [...document.querySelectorAll("#sandbox-history-actions button")].find(b => b.textContent === "Find in chat").click();
+      const query = document.querySelector("#sandbox-find-query");
+      query.value = "token";
+      query.dispatchEvent(new Event("input"));
+      query.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+    })()`);
+    await wait(() => evalPage(`${$("#sandbox-find-status")}.textContent === "2 of 3 matches"`), "Find advances");
+    await delay(300);
+    assert.equal(await evalPage(`${$("#sandbox-find-status")}.textContent`), "2 of 3 matches");
+    await evalPage("window.__canned = null");
     await go("#models", "models");
     await delay(300);
     const hidden = await evalPage(`({ text: ${streamed}, tick: window.__chatTick, stop: ${$("#cancel-chat")}?.hidden,
@@ -1001,7 +1016,8 @@ try {
       client_api: { base_url: 'fixture', model: 'tiny' }, engine_version: 'test', log: 'fixture' }`);
     await wait(() => evalPage("!" + $("#client-api") + ".hidden"), "connected API");
     const liveLimits = "Serving less than requested · 89,900 context tokens per request (156,000 requested) · " +
-      "1 concurrent slot (2 requested) · Batch budget of 2,048 tokens per step" + " \u00b7 No prefill staging ring";
+      "1 concurrent slot (2 requested)";
+    assert.equal(await evalPage($("#running-budget") + ".textContent"), "Batch budget of 2,048 tokens per step · No prefill staging ring");
     assert.equal(await evalPage($("#running-limits") + ".textContent"), liveLimits);
     assert.equal(await evalPage($("#chat-limits") + ".textContent"), "Tiny · " + liveLimits);
     assert(await evalPage($("#running-limits") + ".classList.contains('reduced-limits')"));
@@ -1043,6 +1059,110 @@ try {
     assert.match(await evalPage($("#chat-engine-status") + ".textContent"), /The server exited/);
     await evalPage("window.__engine = null");
     await page.send("Emulation.clearDeviceMetricsOverride");
+  }
+
+  if (steps.has("polling")) {
+    // Updates: navigating between unrelated views must not re-fetch /api/update, while #updates still does.
+    await wait(() => evalPage("Boolean(" + $("#app-version") + ".textContent.trim())"), "initial update read");
+    const navStart = await evalPage("window.__log.length");
+    await go("#models", "models");
+    await go("#recipes", "recipes");
+    await go("#chat", "chat");
+    await delay(150);
+    assert.equal(await evalPage(`window.__log.slice(${navStart}).filter(e => e.address === "/api/update").length`), 0,
+      "unrelated navigation triggered /api/update");
+    await go("#updates", "updates");
+    await wait(() => evalPage(`window.__log.slice(${navStart}).some(e => e.address === "/api/update")`),
+      "#updates refreshes /api/update");
+
+    // Closing and reopening provider access must invalidate the first request.
+    await evalPage(`(() => {
+      window.__canned = address => {
+        if (address === "/api/goose/schedules") {
+          return Response.json({ runtime: { available: true }, timezone: "UTC", jobs: [] });
+        }
+        if (address === "/api/goose/schedules/provider-access") {
+          const reply = name => Response.json({ providers: [{ name }] });
+          if (window.__oldAccess) return reply("Current provider");
+          return new Promise(resolve => { window.__oldAccess = () => resolve(reply("Previous provider")); });
+        }
+      };
+    })()`);
+    await go("#recipes", "recipes");
+    const access = '[data-recipes-mount="schedules"] > .panel-head .secondary';
+    const dialog = 'dialog[aria-label="Scheduled provider access"]';
+    await wait(() => evalPage(`!${$(access)}.disabled`), "provider access enabled");
+    await evalPage($(access) + ".click()");
+    await wait(() => evalPage("Boolean(window.__oldAccess)"), "first provider request");
+    await evalPage($(dialog) + ".close()");
+    await wait(() => evalPage("document.activeElement === " + $(access)), "provider dialog closed");
+    await evalPage($(access) + ".click()");
+    const providerName = $(dialog) + ".querySelector('strong')?.textContent";
+    await wait(async () => await evalPage(providerName) === "Current provider", "new provider list");
+    await evalPage("window.__oldAccess()");
+    await delay(100);
+    assert.equal(await evalPage(providerName), "Current provider");
+    await evalPage($(dialog) + ".close(); delete window.__oldAccess; window.__canned = null");
+
+    // Benchmarks: switching A -> B -> A while A's first result is still pending must not duplicate #bench-results.
+    const runA = "a".repeat(32);
+    const runB = "b".repeat(32);
+    await evalPage(`(() => {
+      const base = { profile: "tiny", phases: ["decode"], quick: true, buses: "3", created: 1700000000,
+        phase: "done", has_result: true, can_cancel: false };
+      window.__benchDeferred = [];
+      window.__canned = (address) => {
+        if (address === "/api/benchmarks") {
+          return Response.json({ scheduled: false, observe: false, runs: [
+            { ...base, id: ${JSON.stringify(runA)} },
+            { ...base, id: ${JSON.stringify(runB)} },
+          ] });
+        }
+        if (address === "/api/benchmarks/result?id=" + ${JSON.stringify(runA)}) {
+          return new Promise((resolve) => window.__benchDeferred.push(() => resolve(
+            Response.json({ betterbench_version: "26.12.2.2", combined: { decode: 42, ttft_p50: 11 },
+              decode: [{ category: "prose", batched: true, tok_per_update: 3, update_p50: 12, update_p99: 777, tail_ok: false },
+                       { category: "code", batched: true, tok_per_update: 2, update_p50: 10, update_p99: 31, tail_ok: true }],
+              prefill: [], concurrency: [] })
+          )));
+        }
+        if (address === "/api/benchmarks/result?id=" + ${JSON.stringify(runB)}) {
+          return Response.json({ combined: { decode: 11, ttft_p50: 22 }, decode: [], prefill: [], concurrency: [] });
+        }
+        return undefined;
+      };
+    })()`);
+    await go("#benchmarks", "benchmarks");
+    await wait(() => evalPage("window.__benchDeferred.length === 1"), "first run A result in flight");
+    await evalPage(`document.querySelector('#bench-runs [data-run="${runB}"]').click()`);
+    await wait(() => evalPage(`${$("#bench-results")}.textContent.includes("Combined decode: 11 tok/s")`),
+      "run B result shown");
+    assert.equal(await evalPage(`${$("#bench-results")}.querySelectorAll("table").length`), 0);
+    await evalPage(`document.querySelector('#bench-runs [data-run="${runA}"]').click()`);
+    await wait(() => evalPage("window.__benchDeferred.length === 2"), "second run A result in flight");
+    await evalPage("for (const finish of window.__benchDeferred) finish()");
+    await wait(() => evalPage(`${$("#bench-results")}.textContent.includes("Combined decode: 42 tok/s")`),
+      "run A result shown");
+    assert.ok(await evalPage(`${$("#bench-results")}.textContent.includes("BetterBench 26.12.2.2")`));
+    assert.deepEqual(await evalPage(`Array.from(${$("#bench-results")}.querySelectorAll(".scroll-table:last-child tbody tr"),
+      row => Array.from(row.cells, cell => cell.textContent))`), [["prose", "3", "12", "—"], ["code", "2", "10", "31"]]);
+    await delay(100);
+    assert.equal(await evalPage(`${$("#bench-results")}.textContent.split("Combined decode: 42 tok/s").length - 1`), 1,
+      "run A result rendered twice after A -> B -> A switch");
+    // Minimize and restore with a poll scheduled. Don't issue a hidden poll
+    // or wait a full interval before refreshing the restored window.
+    const hiddenAt = await evalPage(`(() => {
+      Object.defineProperty(document, "hidden", { configurable: true, value: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      return window.__log.length;
+    })()`);
+    const polls = `window.__log.slice(${hiddenAt}).filter(e => e.address === "/api/benchmarks").length`;
+    await delay(3700);
+    assert.equal(await evalPage(polls), 0);
+    await evalPage('delete document.hidden; document.dispatchEvent(new Event("visibilitychange"))');
+    await wait(() => evalPage(polls), "benchmark refresh on restore", 1500);
+    await evalPage("window.__canned = null; delete window.__benchDeferred");
+    await go("#chat", "chat");
   }
 
   if (steps.has("view")) {

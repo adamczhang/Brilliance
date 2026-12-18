@@ -47,6 +47,7 @@
 #include "brt/card_granule.h"
 #include "brt/card_stall.h"
 #include "brt/copy_list.h"
+#include "brt/packet_history.h"
 #include "brt/runtime.h"
 
 #include <windows.h>
@@ -103,13 +104,14 @@ namespace {
  * saw, an allocation refused -- must not be left behind for the next launch to report as its own.
  * Every handled failure clears it. */
 namespace monitor = ::brl::brt::attempt_monitor;
+namespace stall { void first_packet_error(const char* phase, int code) noexcept; }
 
 static_assert(monitor::fatal_hip(static_cast<int>(hipErrorLaunchFailure)));
 
 // Only at the specific probe that expects this answer. In particular, never
 // excuse a failed regular allocation, current-device query, release or ordinary stream
 // creation merely because another call can handle that same status.
-enum class HipUse { Required, Poll, Pointer, Optional, Peer, AlreadyEnabled, Move, Fence, Restore };
+enum class HipUse { Required, Poll, Pointer, Optional, Peer, AlreadyEnabled, Move, Fence, Restore, CopySegment };
 
 inline hipError_t observed(const char* phase, hipError_t rc, HipUse use = HipUse::Required) noexcept {
     if (rc == hipSuccess) return rc;
@@ -136,6 +138,9 @@ inline hipError_t observed(const char* phase, hipError_t rc, HipUse use = HipUse
         default: break;
     }
     monitor::report(phase, static_cast<int>(rc), use == HipUse::Fence || use == HipUse::Restore);
+    // Log numeric status without consuming the thread-local HIP error slot.
+    if (use != HipUse::CopySegment && monitor::fatal_hip(static_cast<int>(rc)))
+        stall::first_packet_error(phase, static_cast<int>(rc));
     return rc;
 }
 
@@ -151,12 +156,6 @@ inline bool hip_ok(const char* phase, hipError_t rc, HipUse use = HipUse::Requir
     if (observed(phase, rc, use) == hipSuccess) return true;
     clear_sticky(rc);
     return false;
-}
-
-inline hipError_t launch_error(const char* phase) noexcept {
-    const auto rc = hipGetLastError();
-    if (rc == hipSuccess) monitor::report(phase, RAD_E_DEVICE, true);
-    return observed(phase, rc);
 }
 
 /* Maps a hipError_t to a coarse RAD_E_* class, as hip.cpp does; the detail goes to
@@ -312,7 +311,8 @@ bool rec_take(void* p, Rec* out) {
 
 /* The kind of the allocation holding `p`, or -1 when this backend did not make it (a pageable
  * allocation, an elastic range, memory a kernel library took from HIP itself). */
-int rec_kind(const void* p) {
+int rec_kind(const void* p, int64_t* available = nullptr) {
+    if (available) *available = -1;
     if (!p) return -1;
     const uintptr_t a = (uintptr_t)p;
     auto& st = rec_state();
@@ -320,7 +320,10 @@ int rec_kind(const void* p) {
     auto it = st.recs.upper_bound(a);
     if (it == st.recs.begin()) return -1;
     --it;
-    return a < it->first + (uintptr_t)std::max<int64_t>(it->second.bytes, 1) ? it->second.kind : -1;
+    const uintptr_t offset = a - it->first;
+    if (offset >= (uintptr_t)it->second.bytes) return -1;
+    if (available) *available = it->second.bytes - (int64_t)offset;
+    return it->second.kind;
 }
 
 /* ------------------------------------------------------------------ DXGI and the kernel's counters
@@ -339,6 +342,7 @@ constexpr int kMaxDev = 64;
 std::mutex                  g_dx_mu;             /* serialises finding, never reading */
 std::atomic<IDXGIAdapter3*> g_dx[kMaxDev];
 std::atomic<uint64_t>       g_luid[kMaxDev];     /* the adapter's LUID; 0 until found */
+std::atomic<int>            g_packet_bus[kMaxDev];
 
 // A missing optional DXGI budget is not a HIP failure. Device loss, however,
 // must reach the same stop path before a fallback or resample can touch HIP.
@@ -365,6 +369,7 @@ IDXGIAdapter3* adapter_for(int device, bool open) {
     LUID luid;
     static_assert(sizeof luid == sizeof p.luid, "HIP's LUID is Windows' LUID");
     std::memcpy(&luid, p.luid, sizeof luid);
+    g_packet_bus[device].store(p.pciBusID, std::memory_order_relaxed);
     if (luid_bits(luid) != 0) g_luid[device].store(luid_bits(luid), std::memory_order_release);
     IDXGIFactory4* f = nullptr;
     if (FAILED(observed_dxgi(CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void**)&f))) || !f) return nullptr;
@@ -467,11 +472,19 @@ void check_driver(int dev) {
  * HIP's own figure says. */
 bool card_has_room(int dev, int64_t bytes, const char* what) {
     int cur = -1;
-    (void)hip_ok("room_get", hipGetDevice(&cur));
+    if (const auto rc = observed("room_get", hipGetDevice(&cur)); rc != hipSuccess) {
+        hip_fail(rc, "hipGetDevice before memory budget check");
+        return false;
+    }
     int64_t avail = -1;   /* -1: no source could say */
     size_t fr = 0, tot = 0;
     if (cur == dev) {
-        if (hip_ok("room_meminfo", hipMemGetInfo(&fr, &tot))) avail = (int64_t)fr;
+        const auto rc = observed("room_meminfo", hipMemGetInfo(&fr, &tot));
+        if (rc == hipSuccess) avail = (int64_t)fr;
+        else if (monitor::fatal_hip(static_cast<int>(rc))) {
+            hip_fail(rc, "hipMemGetInfo before allocation");
+            return false;
+        } else clear_sticky(rc);
     }
     int64_t budget = 0, usage = 0;
     const bool dx = dxgi_local(dev, &budget, &usage, true) && budget > 0;
@@ -665,7 +678,10 @@ void* n_alloc_raw(int64_t bytes, int kind, bool readonly) {
     switch (kind) {
         case RAD_MEM_DEVICE: {
             int dev = 0;
-            (void)hip_ok("alloc_get", hipGetDevice(&dev));
+            if (const auto rc = observed("alloc_get", hipGetDevice(&dev)); rc != hipSuccess) {
+                hip_fail(rc, "hipGetDevice before allocation");
+                return nullptr;
+            }
             if (!card_has_room(dev, bytes, "rad_dev_alloc")) return nullptr;
             e = hipMalloc(&p, (size_t)bytes);
             (void)observed("device_alloc", e);
@@ -673,12 +689,16 @@ void* n_alloc_raw(int64_t bytes, int kind, bool readonly) {
         }
         case RAD_MEM_HOST_PINNED:
         case RAD_MEM_HOST_MAPPED: {
-            if (!pin_reserve(bytes)) return nullptr;
+            if (!pin_reserve(bytes)) {
+                pin_outcome = PinOutcome::Refused;
+                return nullptr;
+            }
             const unsigned coh = !readonly && env_on("BRILLIANCE_PINNED_COHERENT", true)
                                      ? hipHostMallocCoherent
                                      : hipHostMallocNonCoherent;
             e = hipHostMalloc(&p, (size_t)bytes, hipHostMallocPortable | hipHostMallocMapped | coh);
             (void)observed("host_alloc", e);
+            if (e == hipErrorOutOfMemory) pin_outcome = PinOutcome::Refused;
             if (e != hipSuccess || !p) unpin(bytes);
             break;
         }
@@ -771,7 +791,12 @@ void n_free(void* p, int kind) {
         case RAD_MEM_HOST_PINNED:
         case RAD_MEM_HOST_MAPPED:
             capture::forget(p);
-            if (!unmap_file(p)) HIP_NOTE("host_free", hipHostFree(p));
+            if (!unmap_file(p)) {
+                if (pin_outcome == PinOutcome::CheckingRelease) {
+                    if (!hip_ok("host_free", hipHostFree(p))) return;  // retain the charge
+                    pin_outcome = PinOutcome::Released;
+                } else HIP_NOTE("host_free", hipHostFree(p));
+            }
             unpin(r.bytes);
             break;
         case RAD_MEM_HOST:        os::aligned_free(p); break;
@@ -1401,6 +1426,125 @@ int64_t now_ms() {
                std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// Windows scheduling nodes are independent. A busy copy node on one adapter
+// cannot stand in for a quiet compute node on another. Only the watcher queries
+// WDDM. A failing HIP call reads a cached snapshot and never waits on a query.
+namespace packets {
+using History = brl::brt::PacketHistory;
+using Sample = brl::brt::PacketSample;
+constexpr unsigned max_nodes = 32;
+struct Card {
+    uint64_t luid = 0;
+    int bus = -1;
+    unsigned nodes = 0;
+    History history[max_nodes];
+};
+std::mutex mu;
+std::unique_ptr<Card> cards[kMaxDev];
+bool enabled() {
+    static const bool on = env_on("BRILLIANCE_GPU_PACKETS", false);
+    return on;
+}
+
+void sample() {
+    if (!enabled()) return;
+    for (int dev = 0; dev < kMaxDev; ++dev) {
+        const uint64_t id = g_luid[dev].load(std::memory_order_acquire);
+        if (!id) continue;
+        const LUID luid{(DWORD)id, (LONG)(id >> 32)};
+        D3DKMT_QUERYSTATISTICS adapter{};
+        adapter.Type = D3DKMT_QUERYSTATISTICS_ADAPTER;
+        adapter.AdapterLuid = luid;
+        const ULONG n = D3DKMTQueryStatistics(&adapter) == 0 ?
+                        adapter.QueryResult.AdapterInformation.NodeCount : 0;
+        Sample samples[max_nodes]{};
+        for (unsigned i = 0; i < n && i < max_nodes; ++i) {
+            D3DKMT_QUERYSTATISTICS q{};
+            q.Type = D3DKMT_QUERYSTATISTICS_PROCESS_NODE;
+            q.AdapterLuid = luid;
+            q.hProcess = GetCurrentProcess();
+            q.QueryProcessNode.NodeId = i;
+            if (D3DKMTQueryStatistics(&q) != 0) continue;
+            const auto& stats = q.QueryResult.ProcessNodeInformation.PacketStatistics;
+            auto& s = samples[i];
+            static_assert(D3DKMT_QUERYSTATISTICS_QUEUE_PACKET_TYPE_MAX == Sample{}.queue.size());
+            static_assert(D3DKMT_QUERYSTATISTICS_DMA_PACKET_TYPE_MAX == Sample{}.dma.size());
+            for (size_t j = 0; j < s.queue.size(); ++j) s.queue[j] = stats.QueuePacket[j].PacketCompleted;
+            for (size_t j = 0; j < s.dma.size(); ++j) s.dma[j] = stats.DmaPacket[j].PacketCompleted;
+            s.ms = now_ms();
+            s.valid = true;
+        }
+        std::lock_guard lock(mu);
+        auto& c = cards[dev];
+        if (!c) c.reset(new (std::nothrow) Card{});
+        if (!c) continue;
+        if (c->luid != id || c->nodes != n) {
+            RAD_INFO("gpu-packets pid=%lu bus=%d nodes=%lu interval_ms=1000",
+                     GetCurrentProcessId(), g_packet_bus[dev].load(std::memory_order_relaxed), n);
+            for (auto& h : c->history) h.push({});
+        }
+        c->luid = id;
+        c->bus = g_packet_bus[dev].load(std::memory_order_relaxed);
+        c->nodes = n;
+        for (unsigned i = 0; i < n && i < max_nodes; ++i) c->history[i].push(samples[i]);
+    }
+}
+
+void dump(const char* reason) noexcept {
+    if (!enabled()) return;
+    const char* rank = std::getenv("BRILLIANCE_PPC_RANK");
+    RAD_WARN("gpu-packets pid=%lu ppc_rank=%s reason=%s (cached, diagnostic only)",
+             GetCurrentProcessId(), rank ? rank : "none", reason);
+    bool any = false;
+    for (int dev = 0; dev < kMaxDev; ++dev) {
+        struct Reading { History::Delta window, last; int64_t end; } rows[max_nodes];
+        unsigned n;
+        int bus;
+        {
+            std::unique_lock lock(mu, std::try_to_lock);
+            if (!lock) { RAD_WARN("gpu-packets snapshot busy, readings unknown"); return; }
+            const auto* c = cards[dev].get();
+            if (!c) continue;
+            n = c->nodes;
+            bus = c->bus;
+            for (unsigned i = 0; i < n && i < max_nodes; ++i) {
+                const auto& h = c->history[i];
+                rows[i] = {h.delta(), h.delta(true), h.latest().ms};
+            }
+        }
+        any = true;
+        if (!n) RAD_WARN("gpu-packets bus=%d nodes=unknown", bus);
+        if (n > max_nodes) RAD_WARN("gpu-packets bus=%d reporting first %u of %u nodes", bus, max_nodes, n);
+        for (unsigned i = 0; i < n && i < max_nodes; ++i) {
+            const auto& r = rows[i];
+            const auto& d = r.window;
+            if (d.status != History::measured) {
+                RAD_WARN("gpu-packets bus=%d node=%u delta=%s", bus, i,
+                         d.status == History::reset ? "reset" : d.status == History::baseline ? "baseline" : "unknown");
+            } else {
+                RAD_WARN("gpu-packets bus=%d node=%u age_ms=%lld span_ms=%lld queue=%llu dma=%llu "
+                         "last_ms=%lld last_queue=%llu last_dma=%llu", bus, i,
+                         (long long)(now_ms() - r.end), (long long)d.span_ms,
+                         (unsigned long long)d.queue, (unsigned long long)d.dma,
+                         (long long)r.last.span_ms, (unsigned long long)r.last.queue, (unsigned long long)r.last.dma);
+            }
+        }
+    }
+    if (!any) RAD_WARN("gpu-packets no cached adapter sample yet");
+}
+} // namespace packets
+
+void first_packet_error(const char* phase, int code) noexcept {
+    static std::atomic_flag reported{};
+    if (reported.test_and_set(std::memory_order_relaxed)) return;
+    // No HIP calls or stream queries here. Even a cleanup or polling call can
+    // be the first place that reports a fault from earlier asynchronous work.
+    RAD_ERR("device: first fatal HIP status observed by Windows backend: %s HIP=%d "
+            "pid=%lu tid=%lu (may be asynchronous)", phase, code,
+            GetCurrentProcessId(), GetCurrentThreadId());
+    packets::dump(phase);
+}
+
 /* A reported stall that progress ended: k is its kick's time (HipStallWatch::progress). Only the
  * timing is known here. The markers may have made HIP submit held work, or the stall may have
  * ended on its own (a held stream let go, a slow step finishing, a driver reset); the watch
@@ -1536,6 +1680,7 @@ int64_t stuck_ms() {
             "card has crashed the driver); /health reports the stall",
             (long long)(v.ms / 1000), beacons);
     (void)st.workers.dispatch_kick(&register_shutdown, nullptr, &kick_worker, nullptr);
+    packets::dump("stall");
     return v.ms;
 }
 
@@ -1543,6 +1688,7 @@ void watcher_tick(void*, int tick) {
     auto& st = state();
     if (st.workers.stopped()) return;
     (void)stuck_ms();
+    if (!st.workers.stopped()) packets::sample();
     if (tick % 60 == 0 && !st.workers.stopped()) mbox::minute();   /* the mailbox counters, if any moved */
 }
 
@@ -2110,7 +2256,10 @@ int n_event_create(RadEvent* out, unsigned flags) {
     auto* e = new (std::nothrow) NEv;
     if (!e) return RAD_E_NOMEM;
     e->flags = flags;
-    if (!hip_ok("event_current", hipGetDevice(&e->dev))) e->dev = -1;
+    if (const auto rc = observed("event_current", hipGetDevice(&e->dev)); rc != hipSuccess) {
+        delete e;
+        return hip_fail(rc, "hipGetDevice before event creation");
+    }
     const hipError_t r = hipEventCreateWithFlags(&e->ev, hip_event_flags(flags));
     if (r != hipSuccess) {
         (void)observed("event_create", r);
@@ -2139,7 +2288,14 @@ int event_move(NEv* e, int dev) {
     hipEvent_t fresh = nullptr;
     const hipError_t r = hipEventCreateWithFlags(&fresh, hip_event_flags(e->flags));
     (void)observed("event_recreate", r);
-    if (cur != dev) HIP_NOTE("event_restore", hipSetDevice(cur), HipUse::Restore);
+    if (cur != dev) {
+        const auto restored = observed("event_restore", hipSetDevice(cur), HipUse::Restore);
+        if (restored != hipSuccess) {
+            if (r == hipSuccess && fresh) HIP_NOTE("event_discard", hipEventDestroy(fresh));
+            return hip_fail(r != hipSuccess ? r : restored,
+                            r != hipSuccess ? "hipEventCreateWithFlags" : "hipSetDevice after event move");
+        }
+    }
     if (r != hipSuccess) return hip_fail(r, "hipEventCreateWithFlags (moving an event to its stream's card)");
     HIP_NOTE("event_retire", hipEventDestroy(e->ev));
     e->ev = fresh;
@@ -2156,11 +2312,14 @@ int n_event_record(RadEvent ev, RadStream s) {
     const hipError_t r = hipEventRecord(e->ev, (hipStream_t)s);
     if (r != hipSuccess) {
         (void)observed("event_record", r, HipUse::Move);
+        // Only the documented cross-card mismatch permits replacing an event.
+        // An asynchronous launch failure must never become a successful retry.
+        if (r != hipErrorInvalidHandle) return hip_fail(r, "hipEventRecord");
         clear_sticky(r);
         int sd = -1;
-        if (observed("event_stream", hipStreamGetDevice((hipStream_t)s, &sd)) != hipSuccess ||
-            sd < 0 || sd == e->dev) {
-            if (r == hipErrorInvalidHandle) (void)observed("event_record", r);
+        HIP_TRY("event_stream", hipStreamGetDevice((hipStream_t)s, &sd));
+        if (sd < 0 || sd == e->dev) {
+            (void)observed("event_record", r);
             return hip_fail(r, "hipEventRecord");
         }
         RAD_TRY(event_move(e, sd));
@@ -2232,7 +2391,7 @@ void n_host_wrote(void) {}
  * elastic memory below, which says why. */
 bool vm_backed(const void* p, int64_t bytes, const char* what);
 /* Whether `p` lies in an elastic reservation, backed or not. */
-bool vm_elastic(const void* p);
+bool vm_elastic(const void* p, int64_t* available = nullptr);
 
 /* COPIES AS KERNELS WHILE THE RUNTIME'S COPY ENGINES ARE ON (specdec-sdma, 2026-11-20).
  *
@@ -2294,8 +2453,8 @@ int n_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream s) {
     if (!vm_backed(dst, bytes, "rad_memcpy_async") || !vm_backed(src, bytes, "rad_memcpy_async"))
         return RAD_E_INVAL;
     if (bytes <= kKernelCopyMax && copy_kernels() && card_reaches(dst) && card_reaches(src)) {
-        if (brl_hip_copy(dst, src, (uint64_t)bytes, s) < 0)
-            return hip_fail(launch_error("launch_copy"), "brl_copy (a small copy's kernel)");
+        if (const int rc = brl_hip_copy(dst, src, (uint64_t)bytes, s); rc < 0)
+            return hip_fail(observed("launch_copy", static_cast<hipError_t>(-rc)), "brl_copy (a small copy's kernel)");
         (void)slog::note(s, 'C', nullptr, nullptr, 0, bytes);
         slog::note_copy(dst, bytes, s, 'C');
         return RAD_OK;
@@ -2313,16 +2472,21 @@ int n_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
         device_set_error("rad_memcpy_2d_async: null pointer or stream, or a pitch below the width");
         return RAD_E_INVAL;
     }
-    if (!vm_backed(dst, (height - 1) * dpitch + width, "rad_memcpy_2d_async") ||
-        !vm_backed(src, (height - 1) * spitch + width, "rad_memcpy_2d_async"))
+    int64_t dext, sext;
+    if (!brl::brt::pitched_span(dpitch, width, height, dext) ||
+        !brl::brt::pitched_span(spitch, width, height, sext)) {
+        device_set_error("rad_memcpy_2d_async: rectangle size overflow");
         return RAD_E_INVAL;
-    if ((height - 1) * dpitch + width <= kKernelCopyMax && (height - 1) * spitch + width <= kKernelCopyMax &&
+    }
+    if (!vm_backed(dst, dext, "rad_memcpy_2d_async") ||
+        !vm_backed(src, sext, "rad_memcpy_2d_async")) return RAD_E_INVAL;
+    if (dext <= kKernelCopyMax && sext <= kKernelCopyMax &&
         copy_kernels() && card_reaches(dst) && card_reaches(src)) {
-        if (brl_hip_copy2d(dst, (uint64_t)dpitch, src, (uint64_t)spitch, (uint64_t)width,
-                           (uint64_t)height, s) < 0)
-            return hip_fail(launch_error("launch_copy_2d"), "brl_copy2d (a small pitched copy's kernel)");
+        if (const int rc = brl_hip_copy2d(dst, (uint64_t)dpitch, src, (uint64_t)spitch, (uint64_t)width,
+                           (uint64_t)height, s); rc < 0)
+            return hip_fail(observed("launch_copy_2d", static_cast<hipError_t>(-rc)), "brl_copy2d (a small pitched copy's kernel)");
         (void)slog::note(s, 'C', nullptr, nullptr, 0, width * height);
-        slog::note_copy(dst, (height - 1) * dpitch + width, s, '2');
+        slog::note_copy(dst, dext, s, '2');
         return RAD_OK;
     }
     hipError_t e = hipMemcpy2DAsync(dst, (size_t)dpitch, src, (size_t)spitch, (size_t)width,
@@ -2356,7 +2520,7 @@ int n_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
     (void)observed("copy_2d", e);
     if (e != hipSuccess) return hip_fail(e, "hipMemcpy2DAsync");
     (void)slog::note(s, 'C', nullptr, nullptr, 0, width * height);
-    slog::note_copy(dst, (height - 1) * dpitch + width, s, '2');
+    slog::note_copy(dst, dext, s, '2');
     return RAD_OK;
 }
 
@@ -2385,6 +2549,10 @@ int n_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* 
         return RAD_E_UNSUPPORTED;
     }
     if (n == 0 || height == 0) return RAD_OK;
+    if (n < 0 || n > INT64_MAX / 4) {
+        device_set_error("rad_memcpy_2d_cvt_async: invalid row size");
+        return RAD_E_INVAL;
+    }
     const int64_t dw = rad_dtype_bytes((uint32_t)dst_dtype, n);
     const int64_t sw = rad_dtype_bytes((uint32_t)src_dtype, n);
     const int64_t de = rad_dtype_bytes((uint32_t)dst_dtype, 1);
@@ -2398,7 +2566,12 @@ int n_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* 
                          (long long)dpitch, (long long)spitch);
         return RAD_E_INVAL;
     }
-    const int64_t dext = (height - 1) * dpitch + dw, sext = (height - 1) * spitch + sw;
+    int64_t dext, sext;
+    if (!brl::brt::pitched_span(dpitch, dw, height, dext) ||
+        !brl::brt::pitched_span(spitch, sw, height, sext)) {
+        device_set_error("rad_memcpy_2d_cvt_async: rectangle size overflow");
+        return RAD_E_INVAL;
+    }
     if (!vm_backed(dst, dext, "rad_memcpy_2d_cvt_async") ||
         !vm_backed(src, sext, "rad_memcpy_2d_cvt_async"))
         return RAD_E_INVAL;
@@ -2407,9 +2580,9 @@ int n_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* 
                          "reaches (device or pinned host)", dst, src);
         return RAD_E_UNSUPPORTED;
     }
-    if (brl_hip_cvt2d(dst, (uint64_t)dpitch, dst_dtype, src, (uint64_t)spitch, src_dtype,
-                      (uint64_t)n, (uint64_t)height, s) < 0)
-        return hip_fail(launch_error("launch_convert"), "brl_cvt2d (the converting pitched copy's kernel)");
+    if (const int rc = brl_hip_cvt2d(dst, (uint64_t)dpitch, dst_dtype, src, (uint64_t)spitch, src_dtype,
+                      (uint64_t)n, (uint64_t)height, s); rc < 0)
+        return hip_fail(observed("launch_convert", static_cast<hipError_t>(-rc)), "brl_cvt2d (the converting pitched copy's kernel)");
     (void)slog::note(s, 'C', nullptr, nullptr, 0, sw * height);
     slog::note_copy(dst, dext, s, '2');
     return RAD_OK;
@@ -2484,8 +2657,23 @@ int n_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadC
         return RAD_E_INVAL;
     }
     if (prefix == 0 && n == 0) return RAD_OK;
-    if (!dst || !src || rec_kind(dst) == RAD_MEM_HOST || rec_kind(src) == RAD_MEM_HOST ||
-        (n > 0 && (rec_kind(ranges) == RAD_MEM_HOST || !host_readable(ranges))) ||
+    // Validate the list itself before reading it. Resolve the base allocations
+    // once, before any offset can turn an overrun into an unrelated address.
+    int64_t dleft, sleft, rleft = -1;
+    const int dk = rec_kind(dst, &dleft), sk = rec_kind(src, &sleft);
+    const int rk = n > 0 ? rec_kind(ranges, &rleft) : -1;
+    const bool dvm = dk < 0 && vm_elastic(dst, &dleft);
+    const bool svm = sk < 0 && vm_elastic(src, &sleft);
+    if (!brl::brt::copy_span(ranges, rleft, 0, (int64_t)n * sizeof(RadCopyRange)) ||
+        !brl::brt::copy_span(dst, dleft, 0, prefix) || !brl::brt::copy_span(src, sleft, 0, prefix)) {
+        device_set_error("rad_memcpy_ranges_async: prefix or range list exceeds allocation");
+        return RAD_E_INVAL;
+    }
+    if (!dst || !src || dk == RAD_MEM_HOST || sk == RAD_MEM_HOST ||
+        (dk < 0 && !dvm && !card_reaches(dst)) ||
+        (sk < 0 && !svm && !card_reaches(src)) ||
+        (n > 0 && (rk == RAD_MEM_HOST || rk == RAD_MEM_DEVICE ||
+                   (rk < 0 && (!host_readable(ranges) || !card_reaches(ranges))))) ||
         (((uintptr_t)dst | (uintptr_t)src) & 15)) {
         device_set_error("rad_memcpy_ranges_async(%p <- %p, ranges %p): every address must be one "
                          "the card reaches, the range list one the host reads too, and both bases "
@@ -2495,7 +2683,8 @@ int n_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadC
     for (int i = 0; i < n; ++i) {
         const RadCopyRange& r = ranges[i];
         if (r.src < 0 || r.dst < 0 || r.bytes < 0 || ((r.src | r.dst | r.bytes) & 3) ||
-            r.src > INT64_MAX - r.bytes || r.dst > INT64_MAX - r.bytes) {
+            !brl::brt::copy_span(src, sleft, r.src, r.bytes) ||
+            !brl::brt::copy_span(dst, dleft, r.dst, r.bytes)) {
             device_set_error("rad_memcpy_ranges_async: range %d (%lld -> %lld, %lld bytes) must have valid extents and "
                              "three non-negative multiples of four", i, (long long)r.src,
                              (long long)r.dst, (long long)r.bytes);
@@ -2515,8 +2704,13 @@ int n_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadC
             return RAD_E_INVAL;
     hipStream_t hs = (hipStream_t)s;
     if (copy_kernels()) {
-        if (brl_hip_copy_ranges(d, f, (uint64_t)prefix, ranges, n, s) < 0)
-            return hip_fail(launch_error("launch_ranges"), "brl_copy_ranges (the ranged copy's kernel)");
+        const int rc = brl::brt::ordered_ranges(prefix, ranges, n,
+            [&](int64_t prefix, const RadCopyRange* ranges, int n) {
+                return brl_hip_copy_ranges(d, f, (uint64_t)prefix, ranges, n, s);
+            });
+        if (rc < 0)
+            return hip_fail(observed("launch_ranges", static_cast<hipError_t>(-rc)),
+                            "brl_copy_ranges (the ranged copy's kernel)");
         if (prefix > 0) slog::note_copy(d, prefix, s, 'G');
         for (int i = 0; i < n; ++i)
             if (ranges[i].bytes > 0) slog::note_copy(d + ranges[i].dst, ranges[i].bytes, s, 'G');
@@ -2563,16 +2757,27 @@ int n_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
     }
     int64_t total = 0;
     const int status = brl::brt::copy_list(segs, n,
-        [](const void* p, int64_t bytes) { return vm_backed(p, bytes, nullptr); },
+        [checkpoint = brl::brt::CheckpointCopy::active()](const void* p, int64_t bytes) {
+            if (checkpoint) {
+                int64_t available;
+                rec_kind(p, &available);
+                if (!brl::brt::copy_span(p, available, 0, bytes)) return false;
+            }
+            return vm_backed(p, bytes, nullptr);
+        },
         [s](const RadCopySeg& g) {
             return observed("copy_segment", hipMemcpyAsync(g.dst, g.src, (size_t)g.bytes,
-                                                           hipMemcpyDefault, (hipStream_t)s));
+                                                           hipMemcpyDefault, (hipStream_t)s), HipUse::CopySegment);
         },
         [](hipError_t rc, int position, int count, int64_t bytes, int submitted) {
             // Preserve HIP_TRY's sticky-error handling before any other HIP call.
             clear_sticky(rc);
             brl::brt::copy_list_error(position, count, bytes, submitted, (int)rc,
                                       hipGetErrorName(rc), hipGetErrorString(rc));
+            if (monitor::fatal_hip(static_cast<int>(rc)))
+                stall::first_packet_error("copy_segment", static_cast<int>(rc));
+            else
+                stall::packets::dump("copy_segment");
             return hip_status(rc);
         },
         [s](const RadCopySeg& g) { slog::note_copy(g.dst, g.bytes, s, 'L'); }, total);
@@ -2640,7 +2845,11 @@ std::atomic<int>            g_vm_res_n{0};     /* reservations held; 0: no copy 
  * not caught. The cost is one atomic load in a process with no reservation, otherwise a lock held
  * for two map lookups. */
 bool vm_backed(const void* p, int64_t bytes, const char* what) {
-    if (!p || bytes <= 0 || g_vm_res_n.load(std::memory_order_relaxed) == 0) return true;
+    if (!brl::brt::copy_span(p, -1, 0, bytes)) {
+        if (what) device_set_error("%s: invalid address extent", what);
+        return false;
+    }
+    if (!bytes || g_vm_res_n.load(std::memory_order_relaxed) == 0) return true;
     const uintptr_t a = (uintptr_t)p, b = a + (uintptr_t)bytes;
     uintptr_t at = a;
     {
@@ -2649,6 +2858,10 @@ bool vm_backed(const void* p, int64_t bytes, const char* what) {
         if (r == g_vm_res.begin()) return true;
         --r;
         if (a >= r->first + (uintptr_t)r->second.bytes) return true;   /* not elastic memory */
+        if (!brl::brt::copy_span(p, r->second.bytes - (int64_t)(a - r->first), 0, bytes)) {
+            if (what) device_set_error("%s: copy crosses virtual memory reservation", what);
+            return false;
+        }
         auto m = g_vm_maps.upper_bound(a);
         if (m != g_vm_maps.begin()) {
             /* From the mapping that starts at or before `a`, while each one continues the run. */
@@ -2667,12 +2880,17 @@ bool vm_backed(const void* p, int64_t bytes, const char* what) {
     return false;
 }
 
-bool vm_elastic(const void* p) {
+bool vm_elastic(const void* p, int64_t* available) {
     if (!p || g_vm_res_n.load(std::memory_order_relaxed) == 0) return false;
     const uintptr_t a = (uintptr_t)p;
     std::lock_guard<std::mutex> lk(g_vm_look_mu);
     auto r = g_vm_res.upper_bound(a);
-    return r != g_vm_res.begin() && a < (--r)->first + (uintptr_t)r->second.bytes;
+    if (r == g_vm_res.begin()) return false;
+    --r;
+    const uintptr_t offset = a - r->first;
+    if (offset >= (uintptr_t)r->second.bytes) return false;
+    if (available) *available = r->second.bytes - (int64_t)offset;
+    return true;
 }
 
 hipMemAllocationProp vm_prop(int device) {
@@ -2688,8 +2906,7 @@ bool vm_enabled() {
     if (st >= 0) return st == 1;
     int n = 0, dev = 0, sup = 0;
     /* A failed query is an answer here (no cards, no VMM), so its sticky error is cleared. */
-    (void)hip_ok("vm_count", hipGetDeviceCount(&n));
-    (void)hip_ok("vm_get", hipGetDevice(&dev));
+    if (!hip_ok("vm_count", hipGetDeviceCount(&n)) || !hip_ok("vm_get", hipGetDevice(&dev))) return false;
     bool supported = false;
     if (hip_ok("vm_supported", hipDeviceGetAttribute(&sup, hipDeviceAttributeVirtualMemoryManagementSupported, dev),
                HipUse::Optional))
@@ -2733,7 +2950,7 @@ int64_t n_vmem_granularity(void) {
     if (!vm_enabled()) return 0;
     if (const int64_t g = g_vm_gran.load(std::memory_order_relaxed)) return g;
     int dev = 0;
-    (void)hip_ok("granule_get", hipGetDevice(&dev));
+    if (!hip_ok("granule_get", hipGetDevice(&dev))) return 0;
     hipMemAllocationProp p = vm_prop(dev);
     size_t g = 0;
     if (!hip_ok("vm_granule", hipMemGetAllocationGranularity(&g, &p, hipMemAllocationGranularityRecommended),
@@ -2754,7 +2971,9 @@ const VmRes* vm_res_of(const void* p, int64_t bytes) {
     auto it = g_vm_res.upper_bound(a);
     if (it == g_vm_res.begin()) return nullptr;
     --it;
-    return a + (uintptr_t)bytes <= it->first + (uintptr_t)it->second.bytes ? &it->second : nullptr;
+    const uintptr_t off = a - it->first;
+    return bytes > 0 && off < (uintptr_t)it->second.bytes &&
+           (uintptr_t)bytes <= (uintptr_t)it->second.bytes - off ? &it->second : nullptr;
 }
 
 /* THE ALIGNMENT IS NOT HIP'S TO KEEP ON WINDOWS: hipMemAddressReserve returns ranges aligned only to
@@ -2772,8 +2991,15 @@ void* n_vmem_reserve(int64_t bytes, int64_t align) {
         device_set_error("vmem_reserve: HIP virtual memory is off");
         return nullptr;
     }
+    if (bytes > INT64_MAX - align) {
+        device_set_error("vmem_reserve: size plus alignment overflows");
+        return nullptr;
+    }
     int dev = 0;
-    (void)hip_ok("reserve_get", hipGetDevice(&dev));
+    if (const auto rc = observed("reserve_get", hipGetDevice(&dev)); rc != hipSuccess) {
+        hip_fail(rc, "hipGetDevice before address reservation");
+        return nullptr;
+    }
     void* p = nullptr;
     hipError_t e = hipMemAddressReserve(&p, (size_t)bytes, (size_t)align, nullptr, 0);
     if (e != hipSuccess) {
@@ -3291,6 +3517,15 @@ bool brt_bind_hip(DeviceBackend& ops) {
 
     warn_visible_igpu(visible);
     return true;
+}
+
+int64_t dev_desktop_room(int device, int64_t capacity) {
+    int64_t budget = 0, usage = 0, resident = 0;
+    if (capacity <= 0 || device < 0 || device >= kMaxDev ||
+        !dxgi_local(device, &budget, &usage, false) || budget <= 0 || usage < 0 ||
+        n_vram_used(device, &resident) < 0 || resident < 0) return -1;
+    // A competing app can consume dedicated memory before DXGI changes this process's budget.
+    return std::max<int64_t>(0, std::min(budget - usage, capacity - resident));
 }
 
 /* ------------------------------------------------------------------ the AQL test hooks

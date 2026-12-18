@@ -1671,7 +1671,19 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
          * the windows are freed. */
         const int want = (int)std::min<size_t>((size_t)kWin, reads.size());
         std::thread pinner([&, want, dev = devices.back()] {
-            (void)rad_dev_set(dev);
+            if (!host_only && want > 1) {
+                const int selected = rad_dev_set(dev);
+                if (selected < 0) {
+                    RAD_ERR("load: staging worker could not select device %d: %s (%s)",
+                            dev, rad_strerror(selected), rad_dev_last_error());
+                    {
+                        std::lock_guard<std::mutex> lk(rmu);
+                        if (rerr == RAD_OK) rerr = selected;
+                    }
+                    rcv.notify_all();
+                    return;
+                }
+            }
             for (int b = 1; b < want; ++b) {
                 {
                     std::lock_guard<std::mutex> lk(rmu);
@@ -2227,6 +2239,9 @@ StartupStatus Engine::load_weights() {
             return false;
         };
 
+        size_t disk_slots = 0;
+        const DiskTower& disk = r->disk_tower;
+        if (disk.payload != r->plan.tower_disk_bytes) return RAD_E_STATE;
         for (size_t i = 1; i < r->program.weights.size(); ++i) {
             WeightInfo& w = r->program.weights[i];
             if (w.alias_of > 0) continue;
@@ -2291,6 +2306,15 @@ StartupStatus Engine::load_weights() {
             uint8_t* tower_dst = nullptr;
             if (w.tier == Tier::Mapped && w.site == Site::DeviceZeroCopy &&
                 !is_ngram_table(r->program, (rad_weight)i)) {
+                if (cfg_.tower_resolved == TablePlacement::Disk) {
+                    /* No address in the startup sweep or the context's static templates.
+                     * run_encodes publishes to the mover only after every read succeeds. */
+                    if (!e || !direct || disk_slots >= disk.slots.size()) return RAD_E_STATE;
+                    const auto& slot = disk.slots[disk_slots++];
+                    if (slot.weight != i || slot.file_offset != w.file_offset ||
+                        slot.bytes != w.stored_bytes || w.ptr || w.host_ptr) return RAD_E_STATE;
+                    continue;
+                }
                 const auto t = tower_at[ri].find((rad_weight)i);
                 if (t == tower_at[ri].end()) {
                     RAD_ERR("rank %d: '%s' was mapped as an encoder tower's weight and has no "
@@ -2568,6 +2592,7 @@ StartupStatus Engine::load_weights() {
                                           dst, dev, runs, staged, &total));
             ++n_loaded;
         }
+        if (disk_slots != disk.slots.size()) return RAD_E_STATE;
         for (size_t i = 1; i < r->program.weights.size(); ++i) {
             WeightInfo& w = r->program.weights[i];
             if (w.alias_of == 0 || w.alias_of >= r->program.weights.size()) continue;

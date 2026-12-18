@@ -148,6 +148,16 @@ TEST(ppc_identity_ds1214_settings) {
     CHECK(layout->kernels[1] == L"libgeneric.dll");
     CHECK(layout->kernels[2] == L"spechub.dll");
     CHECK(layout->kernels[3] == L"libref.dll");
+    c.kernel_hierarchy.insert(c.kernel_hierarchy.begin(), "pearce_r4d");
+    REQUIRE(d::settings(fleet, env, other));
+    CHECK(other != draft);
+    const auto* pearce = d::dspark_layout(c);
+    REQUIRE(pearce);
+    REQUIRE(pearce->kernels.size() == 5);
+    CHECK(pearce->kernels.front() == L"pearce_r4d.dll");
+    CHECK(std::equal(layout->kernels.begin(), layout->kernels.end(), pearce->kernels.begin() + 1));
+    c.kernel_hierarchy = {"libr4d", "pearce_r4d", "spechub", "libref"};
+    CHECK(!d::settings(fleet, env, other));
     c.kernel_hierarchy = {"libr4d", "libref", "spechub"};
     CHECK(!d::settings(fleet, env, other));
     c.kernel_hierarchy = {"libr4d", "spechub", "libref"};

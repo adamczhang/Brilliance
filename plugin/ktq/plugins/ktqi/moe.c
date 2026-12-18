@@ -545,7 +545,7 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     d->nslot = q->max_units;
     /* h_rot == 3 skips MAD byte-sum biases in epilogue_block when down runs pure I8 prefill. */
     d->h_rot = tok_in ? (h_a8 ? (mode == KTQI_MOE_MODE_I8 ? 3 : 2) : g.h_rot) : 0;
-    d->limit = gate_up ? g.limit : 0.0f;   /* 0: the epilogue clips nothing */
+    d->limit = (gate_up || is_up) ? g.limit : 0.0f;   /* 0: the epilogue clips nothing */
     d->glu = gate_up ? g.glu : 0;
     q->q.m = g.m;
     q->q.cb = g.cb;

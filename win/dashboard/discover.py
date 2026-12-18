@@ -84,6 +84,7 @@ MIN_CARD = 4 * GIB  # smaller adapters (integrated GPUs) never count as a card f
 # of its plugins is in this build. Pairing a community container with a shipped profile needs the
 # same family, not only the same plugin (Qwen4-35B and Flash-Next share one).
 FAMILIES = (
+    ("relicy2k", "Relic-Y2K-20B-Chat", r"(?:relic|chat)[-_. ]?y2k", ("relicy2k",)),
     ("flashnext", "Qwen3.8-Flash-Next", r"qwen[-_. ]?3\.?8[-_. ]?(?:next[-_. ]?flash|flash[-_. ]?next)|flash[-_. ]?next",
      ("qwen4exp_fp8",)),
     ("qwen4-35b", "Qwen4-35B-A3B", r"qwen[-_. ]?4[-_. ]?35b|qwen4[-_]moe", ("qwen4exp_fp8", "qwen4_ktq")),
@@ -102,6 +103,11 @@ FAMILIES = (
     ("ernie55", "ERNIE-5.5", r"ernie", ("ernie55",)),
     ("gptoss", "GPT-OSS", r"gpt[-_. ]?oss", ("gptoss",)),
     ("ling", "Ling 3.0", r"(?<![a-z])ling[-_. ]?3|bailing", ("bailing_hybrid", "bailing_ktq")),
+    ("nemochonk-flash", "NemoChonk Flash", r"nemo[-_. ]?chonk[-_. ]?flash", ("mistrallarge5",)),
+    ("nemochonk-nano-ktq", "NemoChonk Nano KTQ", r"nemo[-_. ]?chonk[-_. ]?nano\S*[-_. ](?:ktq|exl3)",
+     ("nemochonk_ktq",)),
+    ("nemochonk-nano", "NemoChonk Nano", r"nemo[-_. ]?chonk[-_. ]?nano|mistral[-_. ]?large[-_. ]?5",
+     ("mistrallarge5",)),
     ("nemotron-embed", "Nemotron Embed", r"nemotron[-_. \w]*(?:embed|rerank)", ("nemotron35_embed",)),
     ("nemotron", "Nemotron 3.5 Bolt", r"nemotron", ("nemotronh",)),
     ("flint", "Flint", r"(?<![a-z])flint", ("flint",)),
@@ -374,20 +380,21 @@ def best_profile(entries, adapters, host_total=None, cards_needed=None):
     Download and Local Models' Local files, so a shared file never opens a layout made for other cards."""
     if not entries:
         return None
-    cards = len(model_cards(adapters))
-    largest = model_cards(adapters)[0] if cards else 0
+    sizes = model_cards(adapters)
+    cards = len(sizes)
+    largest = sizes[0] if sizes else 0
 
     def key(entry):
-        facts = profile_facts(entry)
+        tp = item_gpus(entry)
         fit = profile_fit(entry, adapters, host_total)
         cap = entry.get("gpu_memory_mib")
         room = cap << 20 if type(cap) is int and cap > 0 and (cap << 20) < largest else largest
         sized_for_card = type(cap) is int and 0 < (cap << 20) <= largest < 1.5 * (cap << 20)
-        too_many = cards > 0 and facts["tp"] > cards
-        too_few = cards_needed is not None and facts["tp"] < cards_needed
+        too_many = cards > 0 and tp > cards
+        too_few = cards_needed is not None and tp < cards_needed
         return (bool(entry.get("pipeline")), too_many, fit["state"] == "short", too_few,
-                facts["source"] != "Built-in", not sized_for_card, not facts["recommended"], -room,
-                facts["tp"], facts["profile"])
+                entry["source"] != "Built-in", not sized_for_card, not entry.get("recommended"), -room,
+                tp, entry["profile"])
     return min(entries, key=key)
 
 
@@ -399,7 +406,13 @@ def shipped_plugins(win):
         return {path.stem.lower() for path in packaged.glob("*.dll")}
     tree = win.parent / "arch"
     if tree.is_dir():
-        return {path.name.lower() for path in tree.iterdir() if path.is_dir() and path.name != "common"}
+        plugins = {path.name.lower() for path in tree.iterdir() if path.is_dir() and path.name != "common"}
+        # Only stock architectures are visible here. Overlay homes are opt-in.
+        for folder, arch in (("nemochonk/arch", "mistrallarge5"), ("ktq/plugins", "nemochonk_ktq"),
+                             ("relicy2k/arch", "relicy2k")):
+            if (win.parent / "plugin" / folder / arch).is_dir():
+                plugins.add(arch)
+        return plugins
     return None
 
 
@@ -421,21 +434,33 @@ def profile_facts(entry):
                            if d["kind"] in ("draft", "sidecar")}}
 
 
-def choose_profile(candidates, entries, adapters, host_total, cards_needed):
+def profile_index(profiles, adapters):
+    """Precomputed profile facts for describing a list of Discover repos against one catalog."""
+    facts = [profile_facts(p) for p in profiles]
+    return {
+        "facts": facts,
+        "by_name": {entry["profile"]: entry for entry in profiles},
+        "companions": set().union(*(p["companions"] for p in facts)),
+        "cards": len(model_cards(adapters)),
+    }
+
+
+def choose_profile(candidates, by_name, adapters, host_total, cards_needed):
     """best_profile over Discover's candidate facts (each names its catalog entry by profile)."""
-    by_name = {entry["profile"]: entry for entry in entries}
     best = best_profile([by_name[p["profile"]] for p in candidates], adapters, host_total, cards_needed)
     return next(p for p in candidates if p["profile"] == best["profile"]) if best else None
 
 
-def describe(repo, profiles, plugins, adapters, host_total=None):
+def describe(repo, profiles, plugins, adapters, host_total=None, *, _index=None):
     """One list row: the container shown, its hints and what Download does. Computed per request,
     so a change of cards, profiles or plugins shows at once without asking the Hub again."""
-    facts = [profile_facts(p) for p in profiles]
-    cards = len(model_cards(adapters))
+    index = _index if _index is not None else profile_index(profiles, adapters)
+    facts = index["facts"]
+    by_name = index["by_name"]
+    cards = index["cards"]
     exact = [p for p in facts if p["repo"] == repo["id"].casefold()
              and (p["file"] is None or any(c["file"] == p["file"] for c in repo["containers"]))]
-    companions = set().union(*(p["companions"] for p in facts))
+    companions = index["companions"]
     models = [c for c in repo["containers"] if not COMPANION.search(c["file"])
               and (repo["id"].casefold(), c["file"]) not in companions]
     usable = [c for c in models if c["joinable"]] or models or repo["containers"]
@@ -453,7 +478,8 @@ def describe(repo, profiles, plugins, adapters, host_total=None):
         shown = (min(fitting)[3] if fitting else
                  min(sized, key=lambda c: c["bytes"]) if sized else usable[0])
     fam = repo_family(repo)
-    if exact:
+    nemo_opt_in = fam and fam["key"] in ("nemochonk-nano-ktq", "nemochonk-flash")
+    if exact and (not nemo_opt_in or plugins is None):
         architecture = "supported"
     elif fam is None or plugins is None:
         architecture = "unknown"
@@ -462,21 +488,28 @@ def describe(repo, profiles, plugins, adapters, host_total=None):
     sizing = {**fit(shown["bytes"], adapters), "source": "rule"}
     action = {"mode": None, "reason": ""}
     exact_for_file = [p for p in exact if p["file"] in (None, shown["file"])]
-    if exact_for_file:
-        chosen = choose_profile(exact_for_file, profiles, adapters, host_total, sizing["cards_needed"])
+    if exact_for_file and architecture != "unsupported":
+        chosen = choose_profile(exact_for_file, by_name, adapters, host_total, sizing["cards_needed"])
         action = {"mode": "profile", "profile": chosen["profile"], "title": chosen["title"],
                   "detected": chosen["detected"]}
         if chosen["unavailable"] and not chosen["detected"]:
             action = {"mode": None, "reason": chosen["unavailable"], "unavailable": True}
         # A shipped profile's own hint (its measured card count, host RAM or VRAM) beats the size rule,
         # and is the same one Local Models shows for that profile.
-        shared = profile_fit(next(p for p in profiles if p["profile"] == chosen["profile"]), adapters, host_total)
+        shared = profile_fit(by_name[chosen["profile"]], adapters, host_total)
         if shared["state"] != "unknown" or shared.get("pin_unknown"):
             sizing = {**sizing, "state": shared["state"], "cards_needed": shared["cards_needed"],
                       "source": "profile", "reason": shared["reason"]}
     elif architecture != "supported":
         action["reason"] = ("This Brilliance has no architecture plugin for this model." if architecture == "unsupported"
                             else "The architecture could not be recognised from the repo, so no profile can load it.")
+    elif fam and fam["key"] == "relicy2k":
+        action["reason"] = "Use the published Relic-Y2K IQ8R-V4 file in the one-card profile or select a compatible local conversion."
+    elif nemo_opt_in:
+        action["reason"] = f"Use the pinned file from the experimental {fam['label']} profile."
+    elif fam and fam["key"] == "nemochonk-nano":
+        # The same repo also offers BF16. Only fetch the profile’s pinned IQ8R file.
+        action["reason"] = "Use nemochonk-nano-iq8r.rad from the two-card profile or select a compatible local file."
     elif not models:
         action["reason"] = "This repo holds a drafter or sidecar for another model, not a model to load."
     elif not shown["joinable"]:
@@ -490,7 +523,7 @@ def describe(repo, profiles, plugins, adapters, host_total=None):
         candidates = [p for p in facts if p["family"] == fam["key"] and p["source"] == "Built-in"
                       and p["repo"] and not p["capability"] and (not size or not p["scale"] or p["scale"] == size)]
         candidates = [p for p in candidates if not cards or p["tp"] <= cards] or ([] if cards else candidates)
-        chosen = choose_profile(candidates, profiles, adapters, host_total, sizing["cards_needed"])
+        chosen = choose_profile(candidates, by_name, adapters, host_total, sizing["cards_needed"])
         if chosen:
             action = {"mode": "community", "profile": chosen["profile"], "title": chosen["title"]}
         else:
@@ -606,7 +639,9 @@ class Discovery:
             return {**cached, "stale": error is not None, "error": error}
 
     def view(self, snapshot, profiles, plugins, adapters, host_total=None):
-        rows = {repo["id"]: describe(repo, profiles, plugins, adapters, host_total) for repo in snapshot["repos"]}
+        index = profile_index(profiles, adapters) if snapshot["repos"] else None
+        rows = {repo["id"]: describe(repo, profiles, plugins, adapters, host_total, _index=index)
+                for repo in snapshot["repos"]}
         return {"fetched": snapshot["fetched"], "stale": snapshot["stale"], "error": snapshot["error"],
                 "partial": snapshot["partial"], "ttl": TTL,
                 "lists": {key: [rows[i] for i in snapshot[key] if i in rows] for key in ("downloads", "likes")}}

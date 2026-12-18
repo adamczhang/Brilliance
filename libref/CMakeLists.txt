@@ -25,6 +25,20 @@ if(EXISTS ${REF_GGML_DIR}/lq_ggml_planes.cpp)
 endif()
 
 rad_add_plugin(libref kernels SOURCES ${REF_SRC})
+
+# NemoChonk's reference kernels share libref's fallback registry and floating-point flags.
+# A standalone copy of libref may lack the sibling plugin sources.
+set(REF_NEMOCHONK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../plugin/nemochonk/libref")
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT IS_DIRECTORY "${REF_NEMOCHONK_DIR}")
+  target_compile_definitions(libref PRIVATE REF_NO_NEMOCHONK=1)
+else()
+  target_sources(libref PRIVATE
+    "${REF_NEMOCHONK_DIR}/ref_gdp.cpp"
+    "${REF_NEMOCHONK_DIR}/ref_sdsa.cpp"
+    "${REF_NEMOCHONK_DIR}/ref_wres.cpp")
+  target_include_directories(libref PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+
 if(REF_HAVE_GGML)
   target_compile_definitions(libref PRIVATE REF_HAVE_GGML=1)
   target_include_directories(libref PRIVATE ${REF_GGML_DIR})

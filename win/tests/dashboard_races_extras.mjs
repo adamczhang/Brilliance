@@ -89,6 +89,7 @@ function installFixture({ held, finished, folder, file, monitor, files }) {
           return json(body.action === "copy-key" ? { key: "fixture-copy-marker" } : { ok: true });
         case "/api/update/preferences":
           Object.assign(offer, { channel: body.channel, automatic: body.automatic });
+          update.notify = body.notify;
           return json({ ...update, owned: f.ready });
         case "/api/update/check":
           offer.outcome = "available";
@@ -205,6 +206,7 @@ export async function runExtras({ control, page, url, wait, evalPage, go }) {
   await go("#running-model", "models");
   await until(() => !document.querySelector("#open-monitor").hidden, "temporary monitor available");
   assert.equal(await evalPage("document.querySelector('#monitor-access').open"), false);
+  await click("#monitor-access > summary");
   await button("open-monitor");
   await post("live-monitor", { action: "open", generation: 17 });
   assert.equal(await evalPage("document.querySelector('#monitor-access').open"), true);
@@ -218,14 +220,17 @@ export async function runExtras({ control, page, url, wait, evalPage, go }) {
   await go("#updates", "updates");
   await click("#update-settings > summary");
   await setValue("update-channel", "prerelease");
+  assert.equal(await evalPage("document.querySelector('#update-notify').disabled"), true);
   await click("#update-automatic");
+  await click("#update-notify");
   const save = '#update-settings-form button[type="submit"]';
   assert.equal(await inPage(sel => document.querySelector(sel).textContent.trim(), save), "Save update settings");
   await click(save, "Save update settings");
   await until(() => document.querySelector("#update-preference").textContent ===
     "Prerelease channel · Automatic checks on" && !document.querySelector("#update-settings-form").dataset.changed,
     "settings saved and rendered");
-  await post("update/preferences", { channel: "prerelease", automatic: true });
+  await post("update/preferences", { channel: "prerelease", automatic: true, notify: true });
+  assert.equal(await evalPage("document.querySelector('#update-notify').checked"), true);
   assert.equal(await evalPage("document.querySelector('#install-update').hidden"), true);
   await button("check-update");
   await until(() => document.querySelector("#update-status").textContent === "Brilliance 1.1.0 is available." &&

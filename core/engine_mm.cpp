@@ -17,6 +17,8 @@
 
 #if defined(_WIN32)
 #include "sched/encoder_drain.h"
+#include "device/pin_snapshot.h"
+#include "os/os.h"
 #include <optional>
 #endif
 #include "mm/processor.h"
@@ -28,6 +30,43 @@
 #include <string>
 
 namespace rad {
+
+#if defined(_WIN32)
+/* Text admission reserves no encoder bytes. Use the live HIP ledger and
+ * fresh Windows readings here, including commit and the job object's limit.
+ * The normal allocator then enforces the live pin guard again under its lock. */
+static int vision_pin_room(int64_t bytes, int64_t floor) {
+    auto machine = device_pin_snapshot();
+    const auto held = device_pin_counters();
+    if (bytes <= 0 || !held.active || held.engine < 0 || held.lib < 0) return RAD_E_STATE;
+    const auto mem = os::mem_info();
+    const auto job = os::job_memory_limit().binding();
+    machine.ram_avail = hb::reading(mem.avail);
+    machine.commit_avail = hb::reading(mem.commit_avail);
+    machine.job_object = job < 0 ? hb::Bytes::unbounded() : hb::Bytes::known(job);
+    if (job >= 0) machine.process_commit = os::process_commit();
+    hb::Charges claim;
+    claim.pinned_now = held.engine;
+    claim.lib_pinned = held.lib;
+    claim.pins_new = bytes;
+    hb::Policy policy;
+    policy.floor = floor;
+    const auto verdict = hb::admit(machine, claim, policy);
+    if (!verdict.ok) {
+        RAD_WARN("vision disk: %s", hb::refusal(verdict.why, verdict.text).c_str());
+        return RAD_E_NOMEM;
+    }
+    return RAD_OK;
+}
+
+static void release_vision_pin(void* host, int kind) {
+    pin_outcome = PinOutcome::CheckingRelease;
+    rad_dev_free(host, kind);
+    if (pin_outcome != PinOutcome::Released)
+        fatal("vision disk: cannot verify release of the encoder pin");
+    RAD_INFO("vision disk: released temporary tower pins");
+}
+#endif
 
 int Engine::run_encodes() {
     std::vector<std::shared_ptr<mm::Item>> items;
@@ -173,13 +212,43 @@ int Engine::run_encodes() {
         /* The step thread has no outer handler. Establish one locally so
          * exception unwinding runs the drains even if rethrow terminates it. */
         try {
+        std::optional<TpStepLock> tp_lock;
+        DiskTowerPass tower(r0.disk_tower, r0.mover, release_vision_pin);
+        if (cfg_.tower_resolved == TablePlacement::Disk) {
+            if (audio || ranks_.size() != 1 || !file_) return RAD_E_STATE;
+            RAD_TRY(rad_dev_set(r0.device));
+            const int64_t pins = r0.disk_tower.pins;
+            int rc = vision_pin_room(pins, host_margin_bytes());
+            if (rc == RAD_OK) {
+                pin_outcome = PinOutcome::Unknown;
+                tower.host = static_cast<uint8_t*>(rad_dev_alloc(pins, RAD_MEM_HOST_MAPPED));
+                if (!tower.host) {
+                    if (pin_outcome != PinOutcome::Refused) return RAD_E_DEVICE;
+                    RAD_WARN("vision disk: %s", rad_dev_last_error());
+                    rc = RAD_E_NOMEM;
+                } else {
+                    auto* device = static_cast<uint8_t*>(rad_dev_device_ptr(tower.host));
+                    if (!device) return RAD_E_DEVICE;
+                    rc = tower.bind(*file_, device);
+                }
+            }
+            if (rc == RAD_E_NOMEM || rc == RAD_E_IO) {
+                RAD_WARN("vision disk: refused encoder pass (%s temporary pins): %s",
+                         humanb(pins).c_str(), rad_strerror(rc));
+                sched_.fail_encodes(parts, rc);
+                sched_.requeue_encodes(&items);
+                return RAD_OK;
+            }
+            RAD_TRY(rc);
+            RAD_INFO("vision disk: read %s from the container, %s pinned for this encoder pass",
+                     humanb(r0.disk_tower.payload).c_str(), humanb(pins).c_str());
+        }
 #endif
         const RadBatch* b = sched_.build_encoder(parts, enc_step_++, enc);
         if (!b) return RAD_E_STATE;
 #if defined(_WIN32)
         /* Take the builder's uploads before rank_devices or the gate can
          * allocate. Acquire at the original point, release after the drain. */
-        std::optional<TpStepLock> tp_lock;
         auto sync_rank = [this](size_t r) { return rad_stream_sync(ranks_[r]->ctx.stream()); };
         EncoderDrain pass(ranks_.size(), sync_rank, [] {
             fatal("encoder readback did not drain; request storage is still owned");

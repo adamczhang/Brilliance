@@ -1365,6 +1365,138 @@ static inline long long decode_scratch_bytes(const HaloArgs* a) {
                                       : r3dh_decode_splits(a, R3DH_D_TILE), OPT);
 }
 
+/* QSA sparse prefill: query rows in groups, each group's pages read once.  This is libhalo's
+ * g8_union_launch (halo_attn_paged_gqa8.hip) for the gqa8 / 4-token-page gated attention.  A row's
+ * selection is one qsa_sel row; seven selected rows share one workgroup's "sequence" over the
+ * union of their pages, and a word per union page holds four bits per row.  The union changes only
+ * the order of the keys a row sums, so the set, scale and epilogue are unchanged. */
+constexpr int kR3dG8UnionR = 7;
+constexpr int kR3dG8UnionMinRows = 64;
+constexpr int kR3dG8UnionMaxSp = 520;
+constexpr int kR3dG8UnionHash = 4096;
+/* The union launch instantiates ATILE=32 (see r3d_g8_union_launch), so the
+ * plan's partial mask has to be padded and its merge context sized in 8-page
+ * units, not R3DH_D_TILE=16's 4-page units.  A 16-key padded plan leaves the
+ * last 16-key m-tile of a 32-key decode tile with an all-ones mask. */
+constexpr int kR3dG8UnionTile = 32;
+constexpr int kR3dG8UnionUp = (kR3dG8UnionR * kR3dG8UnionMaxSp + 7) & ~7;
+static_assert(kR3dG8UnionR * 8 <= 64, "a group's rows are one 64-row workgroup");
+static_assert(kR3dG8UnionR * kR3dG8UnionMaxSp < kR3dG8UnionHash,
+              "the largest union fits the hash");
+
+struct R3dG8UnionPlan {
+    int* u; uint32_t* m; int* gctx; int* cu; int* fs;
+    long long bytes;
+};
+static R3dG8UnionPlan r3d_g8_union_plan(void* base, long long rows, int up) {
+    const long long G = (rows + kR3dG8UnionR - 1) / kR3dG8UnionR;
+    R3dG8UnionPlan p{};
+    // Size queries have no backing allocation. Never offset or subtract null pointers.
+    p.bytes = (2 * G * up + 2 * G + 1 + rows) * (long long)sizeof(int);
+    if (!base) return p;
+    int* w = (int*)base;
+    p.u = w;                       w += G * up;
+    p.m = (uint32_t*)w;            w += G * up;
+    p.gctx = w;                    w += G;
+    p.cu = w;                      w += G + 1;
+    p.fs = w;
+    return p;
+}
+
+__device__ __forceinline__ uint32_t r3d_g8_union_hash(int pg) {
+    return ((uint32_t)pg * 2654435761u) >> (32 - 12);
+}
+
+static __global__ __launch_bounds__(256) void r3d_g8_union_plan_kernel(
+    const int* __restrict__ sel, int sp, const int* __restrict__ su, int rows, int up,
+    int* __restrict__ U, uint32_t* __restrict__ M, int* __restrict__ gctx, int* __restrict__ cu,
+    int* __restrict__ fs, int fsv) {
+    __shared__ int hk[kR3dG8UnionHash], hv[kR3dG8UnionHash];
+    __shared__ uint32_t sm[kR3dG8UnionUp];
+    __shared__ int wcnt[8];
+    __shared__ int s_base;
+    const int g = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    for (int i = tid; i < kR3dG8UnionHash; i += 256) hk[i] = -1;
+    for (int i = tid; i < up; i += 256) sm[i] = 0u;
+    if (tid == 0) s_base = 0;
+    __syncthreads();
+    auto lookup = [&](int pg) {
+        uint32_t h = r3d_g8_union_hash(pg);
+        for (;;) {
+            const int k = hk[h];
+            if (k == pg) return hv[h];
+            if (k == -1) return -1;
+            h = (h + 1) & (kR3dG8UnionHash - 1);
+        }
+    };
+    for (int r = 0; r < kR3dG8UnionR; ++r) {
+        const int row = g * kR3dG8UnionR + r;
+        if (row >= rows) break;
+        const int c = su[row];
+        const int n = c > 0 ? min((c + 3) / 4, sp) : 0;
+        for (int j0 = 0; j0 < n; j0 += 256) {
+            const int j = j0 + tid;
+            const int pg = j < n ? sel[(size_t)row * sp + j] : -1;
+            const bool isnew = pg >= 0 && lookup(pg) < 0;
+            const unsigned bal = (unsigned)__ballot(isnew);
+            if (lane == 0) wcnt[wave] = __popc(bal);
+            __syncthreads();
+            int pre = 0, tot = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) { pre += w < wave ? wcnt[w] : 0; tot += wcnt[w]; }
+            if (isnew) {
+                const int idx = s_base + pre + __popc(bal & ((1u << lane) - 1u));
+                U[(size_t)g * up + idx] = pg;
+                uint32_t h = r3d_g8_union_hash(pg);
+                for (;;) {
+                    const int prev = atomicCAS(&hk[h], -1, pg);
+                    if (prev == -1) { hv[h] = idx; break; }
+                    h = (h + 1) & (kR3dG8UnionHash - 1);
+                }
+            }
+            __syncthreads();
+            if (tid == 0) s_base += tot;
+            __syncthreads();
+        }
+    }
+    const int cnt = s_base;
+    for (int r = 0; r < kR3dG8UnionR; ++r) {
+        const int row = g * kR3dG8UnionR + r;
+        if (row >= rows) break;
+        const int c = su[row];
+        const int n = c > 0 ? min((c + 3) / 4, sp) : 0;
+        for (int j = tid; j < n; j += 256) {
+            const int pg = sel[(size_t)row * sp + j];
+            if (pg < 0) continue;
+            const int u = lookup(pg);
+            const int tk = j == n - 1 ? min(c - 4 * j, 4) : 4;
+            atomicOr(&sm[u], (uint32_t)tk << (4 * r));
+        }
+        if (tid == 0) fs[row] = c > 0 ? fsv : 0;
+    }
+    __syncthreads();
+    const int padded = (cnt + kR3dG8UnionTile / 4 - 1) & ~(kR3dG8UnionTile / 4 - 1);
+    for (int i = tid; i < padded; i += 256) M[(size_t)g * up + i] = i < cnt ? sm[i] : 0u;
+    if (tid == 0) {
+        gctx[g] = 4 * cnt;
+        cu[g] = g * kR3dG8UnionR;
+        if (g == (int)gridDim.x - 1) cu[g + 1] = rows;
+    }
+}
+
+/* Declare-time bytes: the per-row partials at one split for max_seqs rows, the plan after them. */
+static int64_t r3d_g8_union_scratch(const RadArgs* a, int64_t base) {
+    if (base < 0 || split_of(a) > 1 || r3dh_geti_or(a, "q_len", 1) != 1 ||
+        r3dh_geti_or(a, "window", 0) != 0) return base;
+    const long long n_head = r3dh_geti_or(a, "n_head", 0);
+    const long long rows = r3dh_geti_or(a, "max_seqs", 0);
+    if (n_head <= 0 || rows < kR3dG8UnionMinRows) return base;
+    const long long part = rows * n_head * (256 * 2 + 8);
+    const int64_t need = ((part + 255) & ~255LL) +
+                         r3d_g8_union_plan(nullptr, rows, kR3dG8UnionUp).bytes;
+    return std::max(base, need);
+}
+
 /* Split-KV partial buffer size at declare time, for a plugin row's scratch hook.
  *
  * Declare passes parameters and no tensors (the batch is not known yet), so parameters are the
@@ -1384,7 +1516,6 @@ static int64_t decode_scratch(const RadArgs* a, long long row = 0, int rep = 1,
                               bool q_pitched = false) {
     const int sp = split_of(a);
     if (sp < 0) return R3DH_NO(RAD_E_INVAL);
-
     HaloArgs r;
     const long long n_head   = r3dh_geti_or(a, "n_head", 0);
     const long long max_seqs = r3dh_geti_or(a, "max_seqs", 0);
@@ -1457,11 +1588,14 @@ static int decode_common(const RadArgs* a, HaloArgs* r, long long row = 0, int r
 // MAXR: the q_len * gqa rows one workgroup may hold, 64 (four row tiles) unless the geometry's unit
 // raises it to 128, which takes eight row tiles past four (gqa 16: a verify of seven drafts in the
 // decode kernel); a row tile past the last query row computes a copy of it and stores nothing.
-template <int HEAD_DIM, int GQA, int BS, int OPT, int KVP, int WIN = 0, int MAXR = 64>
-static int decode_launch(const HaloArgs* a, hipStream_t s, const HaloGateQuant* gq = nullptr) {
+template <int HEAD_DIM, int GQA, int BS, int OPT, int KVP, int WIN = 0, int MAXR = 64,
+          int ATILE = 0>
+static int decode_launch(const HaloArgs* a, hipStream_t s, const HaloGateQuant* gq = nullptr,
+                         const HaloArgs* merge = nullptr) {
     static_assert(MAXR == 64 || (MAXR == 128 && r3dh_dec_ds(HEAD_DIM) == 1) || MAXR < 64,
                   "eight row tiles only where a row tile is one wave");
     constexpr int TILE = R3DH_D_TILE, JPB = R3DH_D_JPB, VECMIN = R3DH_D_VECMIN;
+    constexpr int KERNEL_TILE = ATILE ? ATILE : TILE;
     constexpr int PF16 = (OPT & O_PF16) ? 1 : 0;
     if (a->head_dim != HEAD_DIM || a->block_size != BS) return -1;
     if (a->q_heads / a->kv_heads != GQA) return -2;
@@ -1472,10 +1606,10 @@ static int decode_launch(const HaloArgs* a, hipStream_t s, const HaloGateQuant* 
 
 #define R3DH_D_LAUNCH(NW)                                                                           \
     if (a->chain)                                                                                   \
-        hipLaunchKernelGGL((r3dh_r4dchain_attn_decode<NW, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>),     \
+        hipLaunchKernelGGL((r3dh_r4dchain_attn_decode<NW, KERNEL_TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>), \
                            dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * r3dh_dec_ds(HEAD_DIM) * 32), 0, s, *a, splits); \
     else                                                                                            \
-        hipLaunchKernelGGL((r3dh_attn_decode_kernel<NW, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>),   \
+        hipLaunchKernelGGL((r3dh_attn_decode_kernel<NW, KERNEL_TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>), \
                            dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * r3dh_dec_ds(HEAD_DIM) * 32), 0, s, *a, splits)
     // Split-D (head 256) launches only the two- and four-tile kernels: one row tile takes two, three
     // take four, the extra tile's rows clamped to the last query and never stored. A one-tile
@@ -1498,7 +1632,8 @@ static int decode_launch(const HaloArgs* a, hipStream_t s, const HaloGateQuant* 
     // enough rows to fill the GPU and the split count fits a wave -- its wave sum reproduces the LDS
     // tree's association only while splits <= 64. The gated form carries the gate and the quantiser
     // in the merge's epilogue; GQ 2 is the int8 quantiser and GQ 1 E4M3.
-    const int jobs3  = r3dh_q_total(*a) * a->q_heads;
+    const HaloArgs& mg = merge ? *merge : *a;
+    const int jobs3  = r3dh_q_total(mg) * mg.q_heads;
     const bool vec   = splits <= 64 && jobs3 >= VECMIN;
     const int blocks = (jobs3 + JPB - 1) / JPB;
     // A rotated cache's partials are un-rotated in the merge (ROT), in f32 before the row is
@@ -1508,41 +1643,85 @@ static int decode_launch(const HaloArgs* a, hipStream_t s, const HaloGateQuant* 
         /* GQ 3: the rotated int8 quantiser (attn_paged_gate_had_quant) */
         if (vec)
             hipLaunchKernelGGL((r3dh_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 3, ROT>),
-                               dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, TILE, *gq);
+                               dim3(blocks), dim3(32 * JPB), 0, s, mg, splits, TILE, *gq);
         else
             hipLaunchKernelGGL((r3dh_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 3, ROT>),
-                               dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, *a,
+                               dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, mg,
                                splits, TILE, *gq);
     } else if (gq) {
         if (vec && gq->i8)
             hipLaunchKernelGGL((r3dh_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 2, ROT>),
-                               dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, TILE, *gq);
+                               dim3(blocks), dim3(32 * JPB), 0, s, mg, splits, TILE, *gq);
         else if (vec)
             hipLaunchKernelGGL((r3dh_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 1, ROT>),
-                               dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, TILE, *gq);
+                               dim3(blocks), dim3(32 * JPB), 0, s, mg, splits, TILE, *gq);
         else if (gq->i8)
             hipLaunchKernelGGL((r3dh_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 2, ROT>),
-                               dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, *a,
+                               dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, mg,
                                splits, TILE, *gq);
         else
             hipLaunchKernelGGL((r3dh_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 1, ROT>),
-                               dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, *a,
+                               dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, mg,
                                splits, TILE, *gq);
-    } else if (vec && a->chain) {
+    } else if (vec && mg.chain) {
         hipLaunchKernelGGL((r3dh_r4dchain_attn_splitkv_combine_vec<HEAD_DIM, 4, PF16, JPB, WIN, ROT>),
-                           dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, TILE);
+                           dim3(blocks), dim3(32 * JPB), 0, s, mg, splits, TILE);
     } else if (vec) {
         hipLaunchKernelGGL((r3dh_attn_splitkv_combine_vec_kernel<HEAD_DIM, 4, PF16, JPB, WIN, ROT>),
-                           dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, TILE);
-    } else if (a->chain) {
+                           dim3(blocks), dim3(32 * JPB), 0, s, mg, splits, TILE);
+    } else if (mg.chain) {
         hipLaunchKernelGGL((r3dh_r4dchain_attn_splitkv_combine<HEAD_DIM, 4, PF16, WIN, ROT>), dim3(jobs3),
-                           dim3(HEAD_DIM), splits * sizeof(float), s, *a, splits, TILE);
+                           dim3(HEAD_DIM), splits * sizeof(float), s, mg, splits, TILE);
     } else {
         hipLaunchKernelGGL((r3dh_attn_splitkv_combine_kernel<HEAD_DIM, 4, PF16, WIN, ROT>), dim3(jobs3),
-                           dim3(HEAD_DIM), splits * sizeof(float), s, *a, splits, TILE);
+                           dim3(HEAD_DIM), splits * sizeof(float), s, mg, splits, TILE);
     }
     e = hipGetLastError();
     return e == hipSuccess ? 0 : -100 - (int)e;
+}
+
+/* QSA sparse prefill, the gqa8 / 4-token-page form: seven rows over the union of their selected
+ * pages, then the ordinary gated merge with `fs` giving every row its one partial.  Returns 1
+ * when the launch is not a union shape, so the caller keeps the per-row decode. */
+template <int OPT, int KVP>
+static int r3d_g8_union_launch(const HaloArgs* a, long long scratch_bytes, hipStream_t s,
+                               const HaloGateQuant* gq) {
+    if (!gq || a->chain || a->cu_q || a->q_len != 1 || a->num_seqs < kR3dG8UnionMinRows ||
+        a->k_descale || a->v_descale || a->window != 0 || a->kv_rep > 1 || a->q_ld != 0 ||
+        a->head_dim != 256 || a->block_size != 4 || a->kv_heads <= 0 ||
+        a->q_heads != 8LL * a->kv_heads || a->max_blocks <= 0 ||
+        a->max_blocks > kR3dG8UnionMaxSp || a->splits > 1)
+        return 1;
+    constexpr int PF16 = (OPT & O_PF16) ? 1 : 0;
+    static_assert(PF16, "the partials are f16");
+    const long long rows = a->num_seqs;
+    const long long G = (rows + kR3dG8UnionR - 1) / kR3dG8UnionR;
+    const int up = (kR3dG8UnionR * a->max_blocks + 7) & ~7;
+    const long long part = rows * a->q_heads * (256 * 2 + 8);
+    const long long off = (part + 255) & ~255LL;
+    if (!a->scratch || off + r3d_g8_union_plan(nullptr, rows, up).bytes > scratch_bytes)
+        return 1;
+    R3dG8UnionPlan pl = r3d_g8_union_plan((char*)a->scratch + off, rows, up);
+    hipLaunchKernelGGL(r3d_g8_union_plan_kernel, dim3((unsigned)G), dim3(256), 0, s,
+                       a->block_table, a->max_blocks, a->seqused_k, (int)rows, up, pl.u, pl.m,
+                       pl.gctx, pl.cu, pl.fs, kR3dG8UnionTile);
+    const hipError_t plan_error = hipGetLastError();
+    if (plan_error != hipSuccess) return -100 - (int)plan_error;
+    HaloArgs u = *a;
+    u.num_seqs = (int)G;
+    u.q_len = kR3dG8UnionR;
+    u.cu_q = pl.cu;
+    u.total_q = (int)rows;
+    u.block_table = pl.u;
+    u.max_blocks = up;
+    u.seqused_k = pl.gctx;
+    u.umask = pl.m;
+    u.splits = 1;
+    u.chain = 0;
+    HaloArgs m = *a;
+    m.seqused_k = pl.fs;
+    m.chain = 0;
+    return decode_launch<256, 8, 4, OPT | O_UNION, KVP, 0, 64, kR3dG8UnionTile>(&u, s, gq, &m);
 }
 
 /* ---- the entry points: int8 cache, head_dim 256, 6 queries per KV head, block 16 ---- */
@@ -1586,7 +1765,7 @@ static int decode_rot(const RadArgs* a, RadStream s) {
 }
 #define A_ROT_ENTRIES(G)                                                                        \
 extern "C" int64_t r3d_rad_attn_decode_h256_gqa##G##_i4r_scratch(const RadArgs* a) {           \
-    return decode_scratch<A_HEAD_DIM, G, A_BS4, R3DH_D_OPT>(a, A_I4R_ROW);                      \
+    return decode_scratch<A_HEAD_DIM, G, A_BS4, R3DH_D_OPT>(a, A_I4R_ROW);                       \
 }                                                                                               \
 extern "C" int64_t r3d_rad_attn_decode_h256_gqa##G##_i6r_scratch(const RadArgs* a) {           \
     return decode_scratch<A_HEAD_DIM, G, A_BS4, R3DH_D_OPT>(a, A_I6R_ROW);                      \
@@ -1895,7 +2074,7 @@ extern "C" int r3d_rad_attn_decode_h256_gqa8_bs4_bf16(const RadArgs* a, RadStrea
 }
 
 extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa8_bs4_i8_scratch(const RadArgs* a) {
-    return r3d_rad_attn_decode_h256_gqa8_bs4_i8_scratch(a);
+    return r3d_g8_union_scratch(a, r3d_rad_attn_decode_h256_gqa8_bs4_i8_scratch(a));
 }
 
 extern "C" int r3d_rad_attn_decode_ghq_h256_gqa8_bs4_i8(const RadArgs* a, RadStream s) {
@@ -1905,11 +2084,14 @@ extern "C" int r3d_rad_attn_decode_ghq_h256_gqa8_bs4_i8(const RadArgs* a, RadStr
     HaloGateQuant gq{};
     const int gqrc = gate_had_quant_args(a, r, &gq);
     if (gqrc != RAD_OK) return gqrc;
+    if (const int uc = r3d_g8_union_launch<R3DH_D_OPT | O_KVI8, 0>(
+            &r, a->scratch_bytes, (hipStream_t)s, &gq); uc <= 0)
+        return uc;
     return decode_launch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s, &gq);
 }
 
 extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16_scratch(const RadArgs* a) {
-    return decode_scratch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a);
+    return r3d_g8_union_scratch(a, decode_scratch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a));
 }
 
 extern "C" int r3d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16(const RadArgs* a, RadStream s) {
@@ -1919,6 +2101,9 @@ extern "C" int r3d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16(const RadArgs* a, RadS
     HaloGateQuant gq{};
     const int gqrc = gate_had_quant_args(a, r, &gq);
     if (gqrc != RAD_OK) return gqrc;
+    if (const int uc = r3d_g8_union_launch<R3DH_D_OPT, 1>(
+            &r, a->scratch_bytes, (hipStream_t)s, &gq); uc <= 0)
+        return uc;
     return decode_launch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT, 1>(&r, (hipStream_t)s, &gq);
 }
 
@@ -1935,12 +2120,18 @@ static int decode_ghq_rot(const RadArgs* a, RadStream s) {
     HaloGateQuant gq{};
     const int gqrc = gate_had_quant_args(a, r, &gq);
     if (gqrc != RAD_OK) return gqrc;
+    if constexpr (GQA == 8 && BITS == 4) {
+        const int uc = r3d_g8_union_launch<R3DH_D_OPT | O_KVI4R, 0>(
+            &r, a->scratch_bytes, (hipStream_t)s, &gq);
+        if (uc <= 0) return uc;
+    }
     return decode_launch<A_HEAD_DIM, GQA, A_BS4, R3DH_D_OPT | (BITS == 6 ? O_KVI6R : O_KVI4R), 0>(
         &r, (hipStream_t)s, &gq);
 }
 #define A_GHQ_ROT_ENTRIES(G)                                                                    \
 extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa##G##_i4r_scratch(const RadArgs* a) {       \
-    return r3d_rad_attn_decode_h256_gqa##G##_i4r_scratch(a);                                    \
+    const int64_t base = r3d_rad_attn_decode_h256_gqa##G##_i4r_scratch(a);                      \
+    return G == 8 ? r3d_g8_union_scratch(a, base) : base;                                       \
 }                                                                                               \
 extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa##G##_i6r_scratch(const RadArgs* a) {       \
     return r3d_rad_attn_decode_h256_gqa##G##_i6r_scratch(a);                                    \

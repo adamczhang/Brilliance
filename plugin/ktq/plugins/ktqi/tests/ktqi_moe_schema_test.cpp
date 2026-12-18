@@ -37,10 +37,12 @@ int main() {
         std::printf("FAIL: down param or operand count mismatch\n");
         ++fails;
     }
-    if (u->n_params != 11 || u->n_operands != KTQI_UP_N_OPD ||
+    if (u->n_params != 12 || u->n_operands != KTQI_UP_N_OPD ||
         std::strcmp(u->params[10].key, "act") != 0 || u->params[10].type != RAD_P_STR ||
-        u->params[10].required != RAD_REQUIRED) {
-        std::printf("FAIL: moe_ktq_up schema slot 10 or operand count mismatch\n");
+        u->params[10].required != RAD_REQUIRED ||
+        std::strcmp(u->params[11].key, "limit") != 0 || u->params[11].type != RAD_P_F64 ||
+        u->params[11].required != RAD_OPTIONAL) {
+        std::printf("FAIL: moe_ktq_up schema slots 10..11 or operand count mismatch\n");
         ++fails;
     }
     for (int i = 0; i < 10; ++i) {
