@@ -1335,6 +1335,16 @@ private:
         ~Readback();
     };
     Readback             readback_;
+    /* Pinned landing buffer for an encoder pass's output rows (and aux planes). A device-to-host
+     * copy into pageable memory bounces through the runtime's staging buffer and stalls the step
+     * loop, the reason Readback above is pinned. Reused across passes. */
+    struct PinnedBytes {
+        void* p = nullptr;
+        int64_t bytes = 0;
+        void* reserve(int64_t want);
+        ~PinnedBytes();
+    };
+    PinnedBytes enc_readback_;
     /* Embedding program (rad_declare_pooled): no sampler; a step's answer is the pooled buffer's
      * first n_seq rows. `pooled_host_` is their pinned landing area, [max_seqs, pooled_dim_] f32;
      * collect_pooled copies them behind the step and hands each row to its sink after the
@@ -1741,6 +1751,9 @@ private:
     /* Brilliance: every other process's use of each rank's card when the budget read it (plan()),
      * rank order; the settle check compares a later reading with it (mem/vram_others.h). */
     std::vector<VramHolders> vram_others_read_;
+    /* That reading as context for a host admission refusal (vram_others_host_note); "" when no
+     * serving card is known to be held by another process. */
+    std::string vram_others_host_context() const;
     std::string vram_fit_notice_;
     /* Brilliance (issue #22): per rank, what other processes held beyond the card's free reading at
      * the budget read (vram_held_call), which the budget counted as already held. The settle check

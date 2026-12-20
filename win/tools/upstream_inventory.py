@@ -28,7 +28,7 @@ CLASSES = ('exact sweep', 'portable carry', 'native seam', 'project adaptation',
 # EXCLUDE): private like them, so the shipped ledger names none (win/tests/public_tree_test.py).
 INTERNAL_PATHS = 'win/investigations/upstream-paths-internal.tsv'
 SOURCES = {'radiance', 'brilliance', 'third-party', 'hy4flash', 'generated', 'ktq', 'ernie55', 'qwen4',
-           'looper', 'pp2xtp2', 'opencast', 'nemochonk', 'pearcenator'}
+           'looper', 'pp2xtp2', 'opencast', 'nemochonk', 'pearcenator', 'gguf-on-radiance'}
 
 
 def git(*args, data=None):
@@ -186,8 +186,11 @@ def check_transport(text, errors):
             'return stream_push((HostStream*)st, t);')
     ordered('win/brt/hip_device.cpp', 'int n_memcpy_ranges_async(', 'prefix & 15', '!host_readable(ranges)',
             '(r.src | r.dst | r.bytes) & 3', 'vm_backed(d + ranges[i].dst', 'vm_backed(f + ranges[i].src',
-            'hipStream_t hs = (hipStream_t)s;', 'if (copy_kernels())',
-            'brl_hip_copy_ranges(d, f, (uint64_t)prefix, ranges, n, s)', 'return RAD_OK;',
+            'hipStream_t hs = (hipStream_t)s;', 'bool kernel = copy_kernels();',
+            'kd = kernel_addr(d, 0, s, dvm);', 'ks = kd ? kernel_addr(f, 0, s, svm) : nullptr;',
+            'kernel_addr(ranges, (int64_t)n * (int64_t)sizeof(RadCopyRange), s)', 'if (kernel)',
+            'brl_hip_copy_ranges(const_cast<void*>(kd), ks, (uint64_t)part_prefix, on_card, count, s)',
+            'return RAD_OK;',
             'hipMemcpyAsync(d, f, (size_t)prefix, hipMemcpyDefault, hs)', 'cs + cb == r.src && cd + cb == r.dst',
             'hipMemcpyAsync(d + cd, f + cs, (size_t)cb, hipMemcpyDefault, hs)',
             'ops.memcpy_ranges_async = n_memcpy_ranges_async;')

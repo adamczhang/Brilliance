@@ -1,0 +1,32 @@
+# Brilliance profile: Qwen3.8-Flash-Next GSQ-RCO Coder IQ1_M
+# Experimental Windows port of gguf-on-radiance v0.1.1 for one 32 GiB RDNA4 card.
+# Supply the packed .rad with -Model. The pack must include the Flash-Next MTP head.
+# For a pack without that head, set num-speculative-tokens to 0 and draft-coupling to off.
+# See docs/GGUF-CODER.md for the prebuilt model, packing steps and tested scope.
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: q4g_kernels,libr4d,libgeneric,spechub,libavx,libref
+memory:
+  gpu-headroom-mib: 1536
+scheduler:
+  load-timeout: 600s
+models:
+  qwen3.8-flash-next-coder:
+    model: D:/models/hf/local/Flash-Next-Coder-GGUF/qwen3.8-flash-next-coder-iq1_m.rad
+    tp: 1
+    max-model-len: 32768
+    max-num-seqs: 1
+    max-num-batched-tokens: 512
+    kv-cache-dtype: i8
+    num-speculative-tokens: 1
+    draft-window: fixed
+    draft-coupling: on
+    vision-tower-placement: ram
+    placement: expert_tiered
+    host-pool-mib: 8192
+    ngram-placement: disk
+    prefix-cache-mib: 1024
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20

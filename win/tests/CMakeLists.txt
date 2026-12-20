@@ -444,7 +444,7 @@ set_tests_properties(test_log_test PROPERTIES LABELS unit TIMEOUT 120
 # the test hands in; no card, no HIP.
 add_executable(pin_limit_test pin_limit_test.cpp)
 target_include_directories(pin_limit_test PRIVATE "${CMAKE_SOURCE_DIR}/tests" "${CMAKE_SOURCE_DIR}/win/device"
-                           "${CMAKE_SOURCE_DIR}/core")
+                           "${CMAKE_SOURCE_DIR}/core" "${CMAKE_SOURCE_DIR}/win")
 target_compile_features(pin_limit_test PRIVATE cxx_std_20)
 set_target_properties(pin_limit_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 add_test(NAME pin_limit_test COMMAND pin_limit_test)
@@ -483,6 +483,82 @@ if(CMAKE_GENERATOR STREQUAL "Ninja")
     -P "${CMAKE_CURRENT_SOURCE_DIR}/host_budget_isolation.cmake")
   set_tests_properties(host_budget_isolation_test PROPERTIES LABELS unit TIMEOUT 60)
 endif()
+
+# Two Windows resources given back (runtime review 2026-12-19, finding 12): brl_usleep's per-thread
+# waitable timer is closed when its thread exits (the process's handle count over many short-lived
+# sleeping threads), and os::amd_lane_widths loads the driver's ADL library from System32, frees
+# what it allocated and unloads it. No card, no HIP; ADL is a read-only driver query.
+add_executable(thread_timer_test thread_timer_test.cpp)
+target_include_directories(thread_timer_test PRIVATE "${CMAKE_SOURCE_DIR}/tests" "${CMAKE_SOURCE_DIR}/win")
+target_compile_features(thread_timer_test PRIVATE cxx_std_20)
+set_target_properties(thread_timer_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME thread_timer_test COMMAND thread_timer_test)
+set_tests_properties(thread_timer_test PROPERTIES
+  LABELS unit
+  SKIP_RETURN_CODE 77
+  TIMEOUT 60
+  ENVIRONMENT "HIP_VISIBLE_DEVICES=-1;RAD_TEST_STRICT=1;RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+
+# A console event during a stop (runtime review 2026-12-18, finding 7a): a child of this program
+# registers os::on_terminate, starts its stop (the parent's Ctrl-Break, or os::request_terminate as a
+# service stop asks) and "drains" while the parent sends more Ctrl-Breaks to its process group. It
+# must survive them and leave with its own exit status. No card, no HIP, no model.
+add_executable(console_stop_test console_stop_test.cpp)
+target_include_directories(console_stop_test PRIVATE "${CMAKE_SOURCE_DIR}/tests" "${CMAKE_SOURCE_DIR}/win")
+target_compile_features(console_stop_test PRIVATE cxx_std_20)
+set_target_properties(console_stop_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME console_stop_test COMMAND console_stop_test)
+set_tests_properties(console_stop_test PROPERTIES
+  LABELS unit
+  SKIP_RETURN_CODE 77
+  TIMEOUT 180
+  ENVIRONMENT "HIP_VISIBLE_DEVICES=-1;RAD_TEST_STRICT=1;RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+
+# A child inherits its standard handles and nothing else (win/os/child_handles.h, runtime review
+# finding 10a; the process-per-card supervisor starts its ranks through it). The test starts itself
+# as a child that looks through its own handle table for a file the parent holds inheritable: found
+# when started the old way, absent with the list, with given, non-inheritable, own and console
+# standard handles. No card, no HIP, no model.
+add_executable(child_handles_test child_handles_test.cpp)
+target_include_directories(child_handles_test PRIVATE "${CMAKE_SOURCE_DIR}/tests" "${CMAKE_SOURCE_DIR}/win")
+target_compile_features(child_handles_test PRIVATE cxx_std_20)
+set_target_properties(child_handles_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME child_handles_test COMMAND child_handles_test)
+set_tests_properties(child_handles_test PROPERTIES
+  LABELS unit
+  SKIP_RETURN_CODE 77
+  TIMEOUT 120
+  ENVIRONMENT "HIP_VISIBLE_DEVICES=-1;RAD_TEST_STRICT=1;RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+
+# The POSIX layer's posix_spawn, posix_spawnp and waitpid (win/compat/src/compat_spawn.cpp, runtime
+# review finding 10b): a dup2 of a closed descriptor is EBADF and not the end of the process, a
+# child gets its standard handles and no stray one, two waits on one child share it safely, and
+# posix_spawnp starts `file`. The test starts itself as the child. No card, no HIP, no model.
+add_executable(compat_spawn_test compat_spawn_test.cpp)
+target_include_directories(compat_spawn_test PRIVATE "${CMAKE_SOURCE_DIR}/tests" "${CMAKE_SOURCE_DIR}/win")
+target_compile_features(compat_spawn_test PRIVATE cxx_std_20)
+set_target_properties(compat_spawn_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME compat_spawn_test COMMAND compat_spawn_test)
+set_tests_properties(compat_spawn_test PROPERTIES
+  LABELS unit
+  SKIP_RETURN_CODE 77
+  TIMEOUT 120
+  ENVIRONMENT "HIP_VISIBLE_DEVICES=-1;RAD_TEST_STRICT=1;RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+
+# The POSIX layer's mprotect over a range that is part committed and part reserved
+# (win/compat/src/compat_mman.cpp, runtime review finding 12b): each region is committed or
+# re-protected as it stands, PROT_NONE over reserved space is not an error, a range that runs off its
+# mapping is ENOMEM with nothing changed, and munmap still takes the split mapping whole.
+add_executable(compat_mman_test compat_mman_test.cpp)
+target_include_directories(compat_mman_test PRIVATE "${CMAKE_SOURCE_DIR}/tests" "${CMAKE_SOURCE_DIR}/win")
+target_compile_features(compat_mman_test PRIVATE cxx_std_20)
+set_target_properties(compat_mman_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME compat_mman_test COMMAND compat_mman_test)
+set_tests_properties(compat_mman_test PROPERTIES
+  LABELS unit
+  SKIP_RETURN_CODE 77
+  TIMEOUT 60
+  ENVIRONMENT "HIP_VISIBLE_DEVICES=-1;RAD_TEST_STRICT=1;RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
 
 # A Windows job object's memory limit (win/os/job_limit.h, GitHub issue #1): the verdict and the
 # messages on handed-in figures, then os::job_memory_limit() on a real job this test process joins
@@ -557,7 +633,7 @@ set_tests_properties(brt_ledger_test PROPERTIES
 # a stale plan rechecked, and a dry run that reserves nothing. No GPU and no machine reading.
 set(_brt_rank_tests brt_tower_pin_test.cpp rank_cpu_test.cpp io_event_test.cpp brt_rank_probe_test.cpp brt_rank_transport_test.cpp brt_rank_session_test.cpp brt_rank_tiers_test.cpp brt_rank_tower_test.cpp brt_rank_backing_test.cpp brt_rank_mover_file_test.cpp brt_rank_ngram_test.cpp brt_rank_page_test.cpp brt_ppc_launch_test.cpp brt_ppc_identity_test.cpp brt_ppc_rank_test.cpp brt_ppc_mailbox_evidence_test.cpp)
 list(APPEND _brt_rank_tests brt_ppc_order_test.cpp brt_ppc_inputs_test.cpp brt_ppc_agreement_test.cpp
-            brt_ppc_consume_test.cpp brt_copy_list_test.cpp)
+            brt_ppc_consume_test.cpp brt_copy_list_test.cpp brt_vm_pending_test.cpp)
 # The private qualification job supplies the fixture root explicitly. Public
 # builds have no dependency on machine-specific profiles. Require the complete
 # set when selected, even if an earlier build staged copies of these files.
@@ -837,6 +913,26 @@ if(RAD_HIP_FOUND)
   set_target_properties(stall_watch_card_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   add_test(NAME stall_watch_card_test COMMAND stall_watch_card_test)
   set_tests_properties(stall_watch_card_test PROPERTIES
+    LABELS gpu
+    RUN_SERIAL TRUE
+    SKIP_RETURN_CODE 77
+    TIMEOUT 120
+    ENVIRONMENT "RAD_TEST_STRICT=1;RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
+endif()
+
+# Copies to and from a registered view (rad_dev_map_file, rad_dev_map_shared) through the copy
+# kernels, on a card (runtime review 2026-12-19, finding 1): the kernels are given the card's
+# address of the view, never its host address. OPT-IN: it skips unless BRL_VIEW_COPY_CARD_TEST=1
+# and BRILLIANCE_COPY_KERNELS=on are set, and is run by hand as a class F job on one card, on a
+# build that has the fix. A few seconds; label gpu.
+if(RAD_HIP_FOUND)
+  add_executable(view_copy_card_test view_copy_card_test.cpp)
+  target_include_directories(view_copy_card_test PRIVATE "${CMAKE_SOURCE_DIR}/tests" "${CMAKE_SOURCE_DIR}/core")
+  target_link_libraries(view_copy_card_test PRIVATE rad_core)
+  target_compile_features(view_copy_card_test PRIVATE cxx_std_20)
+  set_target_properties(view_copy_card_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  add_test(NAME view_copy_card_test COMMAND view_copy_card_test)
+  set_tests_properties(view_copy_card_test PROPERTIES
     LABELS gpu
     RUN_SERIAL TRUE
     SKIP_RETURN_CODE 77

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// Derived from StillDeadcode/radiance tests/rad_test.h.
 /* A minimal test harness: no framework, no dependency.
  *   TEST(name) { CHECK(cond); CHECK_EQ(a, b); }
  *   RAD_TEST_MAIN()

@@ -137,6 +137,9 @@ once for the largest card in the process rather than once per card.
   that started the server. An unavailable private-commit reading is not an out-of-memory result.
 - `unknown-ram` or `unknown-budget`: Windows did not supply enough information to confirm a fit.
   Check memory reporting. For `no-devices`, check the selected buses and which GPUs are visible.
+- A refusal also lists the other programs holding VRAM on each serving card. They are context,
+  not the reason: the check counts host memory. Closing them, or setting them to Power saving in
+  Windows' graphics settings, gives the cards back VRAM, so fewer experts need host memory.
 
 ## 4. One process a card
 

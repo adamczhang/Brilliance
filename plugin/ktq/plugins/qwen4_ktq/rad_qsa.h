@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance arch/qwen4 and kernels/libr4d (v2.9.0), modified for KTQ.
 /* rad_qsa.h -- Qwen4-Exp's QSA indexer: decides which blocks of key history a full-attention
  * layer's attention reads.

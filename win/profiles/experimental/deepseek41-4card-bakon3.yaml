@@ -1,0 +1,38 @@
+# Brilliance profile: DeepSeek-V4.1-Flash-1214, TP4 bakon3 with DSpark
+# Experimental. Uses the embedded template and MXFP4 DSpark stages.
+# Supply the existing file with -Model. Keep the original filename. No external heat profile.
+# bakon3/DeepSeek-V4.1-Flash-1214-Uncensored-Radiance at cf9e2fdfe3ea0f0d5461611aa71068e291194dc5
+# SHA256 35b1b467734a81ac95ddd6e10c122d813f90dd6b88af2feabfaeaeed4d7480dc
+# Four 32 GiB cards, 44 GiB host pool. Actual memory use and throughput need hardware validation.
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,spechub,libref
+  process-per-card: true
+scheduler:
+  load-timeout: 1200s
+models:
+  deepseek-v4.1-flash:
+    model: D:/models/hf/bakon3/DeepSeek-V4.1-Flash-1214-Uncensored-Radiance/deepseek-v4.1-flash-1214-uncensored.rad
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 45056
+    weights-disk-tier: true
+    expert-ram-mib: 8192
+    max-model-len: 8192
+    max-num-seqs: 1
+    max-num-batched-tokens: 512
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 5
+    draft-coupling: on
+    draft-depth: fixed
+    draft-verify: traversal
+    checkpoint-draft-window: true
+    ngram-placement: disk
+    deterministic: true
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    weight-prefetch: off

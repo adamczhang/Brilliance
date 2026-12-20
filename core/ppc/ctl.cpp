@@ -468,7 +468,10 @@ int Ctl::ring_next(const uint8_t** src, uint16_t* type, int64_t* bytes, uint32_t
             const char* why = nullptr;
             if (fr.magic != kFrameMagic) why = "a frame with no magic";
             else if (fr.seq != read_seq_ + 1) why = "a frame out of sequence";
-            else if ((int64_t)fr.bytes < 0 || pos + up64((int64_t)sizeof fr + (int64_t)fr.bytes) > rv.size)
+            /* Unsigned and before up64(): a damaged length near INT64_MAX must not wrap the sum and
+             * send the checksum past the section. `pos + sizeof fr <= rv.size` holds here. */
+            else if (fr.bytes > (uint64_t)(rv.size - pos) - sizeof fr ||
+                     (uint64_t)up64((int64_t)sizeof fr + (int64_t)fr.bytes) > (uint64_t)(rv.size - pos))
                 why = "a frame running past the ring";
             else if (fnv1a(rv.frames + pos + sizeof fr, (size_t)fr.bytes) != fr.checksum)
                 why = "a frame whose checksum does not match";
@@ -485,12 +488,19 @@ int Ctl::ring_next(const uint8_t** src, uint16_t* type, int64_t* bytes, uint32_t
             return RAD_OK;
         }
         if (aborted()) return RAD_E_CANCELLED;
+        /* The leader's STOP with nothing queued: this follower's stop record was never written
+         * (Engine::ppc_stop_followers skips a ring it cannot reserve), so it leaves here instead of
+         * waiting out the stop grace. The leader publishes its frames before the word, so a frame
+         * seen missing after the word is seen set is truly absent; queued frames are handed out
+         * first, above. The caller tells this from the abort with aborted(). */
+        if (stopped() && rv.head->write_seq.load(std::memory_order_seq_cst) <= read_seq_)
+            return RAD_E_CANCELLED;
         const auto now = std::chrono::steady_clock::now();
         if (timeout_ms && now - t0 > std::chrono::milliseconds(timeout_ms)) return RAD_E_FULL;
         if (++spins < 4096) { _mm_pause(); continue; }
         /* Park: raise `waiting`, look once more, then sleep on the doorbell. */
         st->waiting.store(1, std::memory_order_seq_cst);
-        if (rv.head->write_seq.load(std::memory_order_seq_cst) <= read_seq_ && !aborted())
+        if (rv.head->write_seq.load(std::memory_order_seq_cst) <= read_seq_ && !aborted() && !stopped())
             WaitForSingleObject((HANDLE)ev_cmd_[(size_t)rank_], 50);
         st->waiting.store(0, std::memory_order_relaxed);
         beat();

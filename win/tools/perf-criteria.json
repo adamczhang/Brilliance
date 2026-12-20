@@ -19,7 +19,7 @@
     "tuning": {
       "board_power_offset_pct": -20,
       "board_power_limit_w": 240,
-      "voltage_offset_mv": -50,
+      "voltage_offset_mv": -20,
       "vram_mhz": 2518
     },
     "reboot_after_tuning_write_before_prefill_tokens_at_least": 32768,

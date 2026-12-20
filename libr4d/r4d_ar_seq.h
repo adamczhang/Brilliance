@@ -139,7 +139,9 @@ __device__ __forceinline__ bool r4d_ar_seq_behind(unsigned int flag, unsigned in
 //
 // Which kernels: those passing a nonzero `op` (R4D_AR_OP_*), which the four two-rank kernels of the
 // TP2 serve do exactly when they run as a host twin (`md != 0`: only build() makes a host instance's
-// VRAM mirror, and it sizes that instance's flags for the control words below). Every other caller,
+// VRAM mirror, and it sizes that instance's flags for the control words below). From 2026-12-19
+// the three two-rank fused all-reduce kernels' host twins too (R4D_AR_OP_ARNORM, _ARNORM_I8 and
+// _LN_HAD, below; the C1 gap), with this stop and no exchange. Every other caller,
 // and every caller on Linux, keeps R4D_AR_GIVE_UP. The healthy path is unchanged: the deadline is
 // tested only in a try that failed, and the flag spin's clock only once the first load found the flag
 // behind.
@@ -220,7 +222,20 @@ enum {
 #define R4D_AR_OP_WHT6        5u   // r4d_ar_oneshot_2rank_wht6_kernel
 #define R4D_AR_OP_HC_WHT6     6u   // r4d_ar_hc_write_wht6_kernel, without the gather
 #define R4D_AR_OP_GHC_WHT6    7u   // r4d_ar_hc_write_wht6_kernel, with the MoE gather
-#define R4D_AR_OP_LAST        7u
+#define R4D_AR_OP_LAST        7u   // the last op with the exchange (its counters, diagnostics, names)
+// Brilliance (2026-12-19; they had op 0, so no stop on Windows, until then): the two-rank fused
+// all-reduce kernels' host twins, with the bounded failure (stage 1, the loud stop) and no exchange. Past
+// R4D_AR_OP_LAST on purpose: they have no exchange counters, diagnostics or resend, so nothing
+// sized by the exchange's op count moves. Their fault record names them, and the injection takes
+// stage 1's modes (lose, dup and stuck damage one 16-byte word of a block's push; noflag).
+#define R4D_AR_OP_ARNORM      8u   // r4d_fused_quant.hip: ar_rmsnorm_quant_fp8_kernel (every form)
+#define R4D_AR_OP_ARNORM_I8   9u   // r4d_rmsnorm_quant_i8.hip: ar_rmsnorm_quant_i8_kernel
+#define R4D_AR_OP_LN_HAD      10u  // r4d_ar_ln_had_quant_i8.hip: r4d_ar_ln_had_quant_i8_kernel
+#define R4D_AR_OP_S1_LAST     10u  // below the four-rank ops (R4D_AR_OP_W_*, from 16)
+// The stop-only kernels' injection, from bits [R4D_AR_INJ_SHIFT, 32) of their int `drain` (the
+// shim puts r4d_ar_inj_pick's word there): true when block `b` is the damaged one and `mode`
+// matches. Thread 0 alone acts on it, after its own pushes.
+#define R4D_AR_S1_INJ(iw, b, m) (((iw) & 15u) == (m) && ((iw) >> 4 & 511u) == (unsigned)(b))
 // wall_clock64 ticks: 30 s for the flag. Both rank threads issue a step behind one barrier, so a
 // legitimate skew is far below it; past it, a flag store was lost (or the peer is not running).
 #define R4D_AR_FLAG_DEADLINE 3000000000ull

@@ -230,6 +230,7 @@ TEST(mistrallarge5_serves_an_iq8r_trunk) {
             REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
             CHECK_EQ(mistrallarge5::models[rank]->have_mtp, spec > 0);
             CHECK(mistrallarge5::models[rank]->trunk_i8);
+            CHECK_EQ(b.weights[mistrallarge5::models[rank]->head - 1].d.dtype, (uint32_t)RAD_BF16);
             CHECK(!mistrallarge5::models[rank]->g.w_bf16);
             int q = 0;
             for (const RecOp& o : b.ops)
@@ -242,6 +243,45 @@ TEST(mistrallarge5_serves_an_iq8r_trunk) {
             if (spec) {
                 /* The trunk as a 4-row prefill chunk a sequence; the verify window is in
                  * mistrallarge5_speculates_at_mtp_depth_three_lint_clean. */
+                auto ver = kit(b, {}, std::vector<int>(2, 4), 40);
+                auto his = history_pass(b, *ver);
+                auto r2 = round_pass(b, 2, 2);
+                auto w = run_passes(b, mistrallarge5::step, { ver.get(), his.get(), r2.get() },
+                                    rank, world);
+                CHECK_PASSES(b, w);
+            }
+        }
+}
+
+/* The IQ8R-head recipe (nemochonk-nano-iq8r-head.recipe): the trunk as above and output.weight int8
+ * with a bf16 scale per (row, 128 of K), unrotated. The head is declared at int8 at one and two
+ * ranks, with and without the MTP head, and the draft reads the same declared head as the trunk. */
+TEST(mistrallarge5_serves_an_int8_head) {
+    Chonk f;
+    for (int spec : { 0, 3 })
+    for (int world : { 1, 2 })
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            iq8r_encs(b);
+            /* The entries match by substring, first wins: attn_output must not take the head's. */
+            b.encs.insert(b.encs.begin(),
+                          { { "attn_output.weight", rad_enc_plain(RAD_BF16) },
+                            { "output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) } });
+            RadBuildCtx ctx = build_ctx(rank, world);
+            ctx.max_spec = spec;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            const mistrallarge5::Model& m = *mistrallarge5::models[rank];
+            CHECK_EQ(b.weights[m.head - 1].d.dtype, (uint32_t)RAD_I8);
+            CHECK_EQ(b.weights[m.token - 1].d.dtype, (uint32_t)RAD_BF16);
+            CHECK(m.trunk_i8);
+            if (spec) {
+                CHECK(m.have_mtp);
+                CHECK_EQ(m.mtp.w.head, m.head);   /* one head, the draft's and the trunk's */
+            }
+            auto trunk = kit(b, { 1, 1 }, { 8 });
+            auto v = run_passes(b, mistrallarge5::step, { trunk.get() }, rank, world);
+            CHECK_PASSES(b, v);
+            if (spec) {
                 auto ver = kit(b, {}, std::vector<int>(2, 4), 40);
                 auto his = history_pass(b, *ver);
                 auto r2 = round_pass(b, 2, 2);
@@ -433,6 +473,7 @@ TEST(mistrallarge5_probe_opts_into_shape_probes) {
     RadArchProbe pr{};
     REQUIRE_EQ(mistrallarge5::probe(f.meta(), &pr), RAD_OK);
     CHECK_EQ(pr.shape_probe_ok, 1);
+    CHECK_EQ(pr.chain_pays, (int)RAD_CHAIN_NONE);
     /* The head is in the container (mtp.n_layers 1): its depth, 3, so `auto` resolves to it. */
     CHECK_EQ(pr.draft_depth, 3);
     CHECK_EQ(pr.draft_depth_fixed, 0);
@@ -440,6 +481,7 @@ TEST(mistrallarge5_probe_opts_into_shape_probes) {
     f.kv.set("mtp.n_layers", "0");
     RadArchProbe none{};
     REQUIRE_EQ(mistrallarge5::probe(f.meta(), &none), RAD_OK);
+    CHECK_EQ(none.chain_pays, (int)RAD_CHAIN_NONE);
     CHECK_EQ(none.draft_depth, 0);
     CHECK_EQ(none.draft_depth_fixed, 0);
 }
@@ -585,6 +627,9 @@ TEST(mistrallarge5_serves_flash_iq8r_trunk_all_linears) {
     REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
     CHECK(!mistrallarge5::models[0]->mtp.shortcut);
     CHECK(mistrallarge5::models[0]->trunk_i8);
+    const auto& flash = *mistrallarge5::models[0];
+    CHECK_EQ(b.weights[flash.head - 1].d.dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(flash.mtp.w.head, flash.head);
     int q = 0;
     for (const RecOp& o : b.ops) if (o.op == "gemm_nt_q") ++q;
     CHECK(q >= 20);

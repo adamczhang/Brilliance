@@ -69,7 +69,7 @@ constexpr RadConstraint fp4[] = {ROPE_PARAMS, C_IN("format", "fp4_e2m1"), C_IN("
 
 const RadKernelInfo kKernels[] = {
     ROW_DEV_NOTUNE("pearce_mhc_mix_bf16", "mhc_mix", "norm",
-        "Stage BF16 activations once per 1024-column chunk", "M >= 64, hc 4",
+        "Shared DS41 mix with 1024-column chunks", "M >= 64, hc 4",
         "BF16 input, FP32 gates", 100, mix, r4d_rad_mhc_mix, r4d_rad_mhc_mix_scratch,
         nullptr, nullptr, r4d_shape_mhc_mix),
     ROW_DEV_NOTUNE("pearce_rope_rows_roundtrip_fp8_bf16", "rope_rows_roundtrip", "attn",

@@ -50,7 +50,7 @@ import docs_check  # noqa: E402  (RELEASE_DOCS: the shipped documents and their 
 THIRD = "share/doc/radiance/third_party"
 INDEX = THIRD + "/THIRD-PARTY.md"
 TEXT_RE = re.compile(r"`([A-Za-z0-9_.+-]+\.(?:LICENSE|LICENSES|NOTICE|EULA|PATENTS|SOURCE)"
-                     r"(?:\.[A-Za-z0-9-]+)?|[A-Za-z0-9_.+-]+\.LICENSE\.txt)`")
+                     r"(?:\.[A-Za-z0-9-]+)?|[A-Za-z0-9_.+-]+\.(?:LICENSE\.txt|THIRD_PARTY\.md))`")
 # The models' licence texts the server shows at /terms/licenses, and their source in the repository.
 MODELS = "share/doc/radiance/model-licenses"
 MODELS_SRC = "win/model-licenses"

@@ -32,6 +32,7 @@
 #include "kvstream/bringup.h"
 #include "kvstream/stage.h"
 #include "place/rtrace.h"
+#include "runtime/xprefetch.h"
 #include "sample/accept.h"
 #include "sched/scheduler.h"
 #include "server/bridges.h"
@@ -1675,7 +1676,8 @@ void Engine::tiering_dispatch(Rank& r, int step, bool prefill) {
         const int reps = r.ctx.last_histogram_reports(hr.layer, hr.bank);
         if (rt) rt->row(step, r.ctx.last_histogram_step(hr.layer, hr.bank), hr.layer, reps, hr.h,
                         n_ex, r.heat);
-        r.heat.observe(hr.layer, hr.h, n_ex, reps > 1 ? (float)reps : 1.0f);
+        const bool pf = r.ctx.last_histogram_prefill(hr.layer, hr.bank);
+        r.heat.observe(hr.layer, hr.h, n_ex, reps > 1 ? (float)reps : 1.0f, pf);
         /* The row is in cache now. */
         if (xs) xstats_credit(xs, r.ctx, hr.layer, hr.bank, hr.h);
         r.heat_seen[(size_t)hr.layer] = r.ctx.last_histogram_step(hr.layer, hr.bank);
@@ -1897,6 +1899,15 @@ void Engine::rank_loop(int index) {
             if (what != kIssueSampler && b->draft_pass == 0 && r.heat.enabled()) {
                 if (xs_early_publish_) (void)r.mover.publish_landed(&r.heat);
                 if (r.mover.pacing()) r.mover.pace_begin(r.ctx.n_route_layers());
+            }
+            if (what != kIssueSampler && r.ctx.xp_on()) {
+                const uint64_t ep = r.mover.pool_ranges_epoch();
+                if (ep != r.xp_pool_epoch) {
+                    uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
+                    const int n = r.mover.pool_ranges(lo, hi, st, kXpMaxPools);
+                    r.ctx.xp_update_pools(lo, hi, st, n);
+                    r.xp_pool_epoch = ep;
+                }
             }
             int s = what == kIssueSampler ? RAD_OK : r.ctx.run_step(b);
 #if defined(_WIN32)

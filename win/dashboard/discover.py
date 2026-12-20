@@ -408,8 +408,7 @@ def shipped_plugins(win):
     if tree.is_dir():
         plugins = {path.name.lower() for path in tree.iterdir() if path.is_dir() and path.name != "common"}
         # Only stock architectures are visible here. Overlay homes are opt-in.
-        for folder, arch in (("nemochonk/arch", "mistrallarge5"), ("ktq/plugins", "nemochonk_ktq"),
-                             ("relicy2k/arch", "relicy2k")):
+        for folder, arch in (("nemochonk/arch", "mistrallarge5"), ("ktq/plugins", "nemochonk_ktq")):
             if (win.parent / "plugin" / folder / arch).is_dir():
                 plugins.add(arch)
         return plugins

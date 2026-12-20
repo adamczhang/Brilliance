@@ -544,6 +544,55 @@ int standin(const std::string& job, int rank, int world, const std::string& how)
 
 }  /* namespace */
 
+/* Runtime review 2026-12-18, finding 7b: the supervisor's Ctl was reached through a bare pointer
+ * from the console's and the service's threads while supervise tore it down. */
+namespace {
+struct SlowTarget {
+    std::atomic<int>  inside{0}, calls{0};
+    std::atomic<bool> release{false};
+    void request_stop() {
+        inside.store(1);
+        while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        calls.fetch_add(1);
+        inside.store(0);
+    }
+};
+}  /* namespace */
+
+TEST(a_stop_slot_is_not_cleared_under_a_stop_in_progress) {
+    StopSlot<SlowTarget> slot;
+    CHECK(!slot.request_stop());   /* nothing to ask yet */
+    SlowTarget target;
+    slot.set(&target);
+    std::thread stop([&] { CHECK(slot.request_stop()); });
+    while (!target.inside.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    /* The owner leaves while the stop is inside its object: clear() must wait for it. */
+    std::atomic<bool> cleared{false};
+    std::thread owner([&] {
+        slot.clear();
+        cleared.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(!cleared.load());
+    CHECK_EQ(target.inside.load(), 1);
+    target.release.store(true);
+    stop.join();
+    owner.join();
+    CHECK(cleared.load());
+    CHECK_EQ(target.calls.load(), 1);
+    /* After clear() a late stop finds nothing, and never touches the object. */
+    CHECK(!slot.request_stop());
+    CHECK_EQ(target.calls.load(), 1);
+}
+
+TEST(a_missing_leader_is_a_launch_failure) {
+    const JobResult r = watch_job({}, nullptr, quick());
+    CHECK(r.end == JobEnd::LaunchFailed);
+    CHECK_EQ(r.exit_code, 1);
+    CHECK(r.codes.empty());
+    CHECK_EQ(r.first, -1);
+}
+
 TEST(a_clean_stop_ends_every_rank) {
     const std::string job = fresh_job();
     Ctl sup;

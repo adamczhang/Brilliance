@@ -257,6 +257,14 @@ temperature for the dashboard. They are taken from the ADL SDK's headers (`adl_s
 `atiadlxx.dll`, comes with the AMD driver and is loaded at run time from System32. AMD's newer
 ADLX is not used; its SDK licence does not allow an open-source engine to carry it.
 
+## gguf-on-radiance
+
+The Flash-Next Coder importer, architecture and opt-in GPU plugin come from
+[zzpanic/gguf-on-radiance v0.1.1](https://github.com/zzpanic/gguf-on-radiance/tree/621c09f1c4c5efcd3fb9c84874faab1214d135af).
+See `gguf-on-radiance.LICENSE` (Apache-2.0), `gguf-on-radiance.NOTICE`,
+`gguf-on-radiance.radiance.NOTICE`, `gguf-on-radiance.ggml.LICENSE` (MIT)
+and `gguf-on-radiance.THIRD_PARTY.md` for copied and adapted code.
+
 ## radiance-exl3, radiance-ktq and exllamav3
 
 `NOTICE`, one directory up, names radiance-exl3 (Apache-2.0) and exllamav3 (MIT) for the EXL3-V3
@@ -266,7 +274,7 @@ https://github.com/turboderp-org/exllamav3).
 
 Since 0.4.1 the package ships `ktqi` (`share\radiance\kernels\ktqi.dll`), the KTQ / EXL3-V3 trellis
 kernels that serve keptn's Hy4-flash EXL3 files, built from keptn42's radiance-ktq
-(https://codeberg.org/keptn42/radiance-ktq, base `4d799bfd664137472dbf1f9fe6a98b84ebe12369` plus the mapped int8 changes from `cc1ad86607e3564ab6ffc358a7bbe6fb36e672a5`), Apache-2.0: `radiance-ktq.LICENSE`
+(https://codeberg.org/keptn42/radiance-ktq, mapped sources at tag `ktq-2.11.0-r0.7.0`, `a7f42cac01122ecdc39cef61fc2a0ba794b57cc0`), Apache-2.0: `radiance-ktq.LICENSE`
 and its notice `radiance-ktq.NOTICE` (Copyright 2026 keptn42 and the radiance contributors; its
 routed-expert rows derive from radiance-exl3, Copyright 2026 Dylan Johnston; its decode is a
 clean-room transcription of exllamav3's EXL3 format), with exllamav3's MIT text as
@@ -281,7 +289,7 @@ Qwen4 KTQ architecture plugin from the same radiance-ktq tag, under the same lic
 `bailing_exl3` at `exl3-2.4.1-r3.1` (`09d77fc18ff38d6928e073b4c6503e548e6fc92a`) under ABI 51.
 Its Apache-2.0 licence and notices are in the same packaged files.
 
-The Windows package omits OpenCast. The retained source comes from Code000-211's
+The optional OpenCast 6.5.0 kernel DLL and bundle tool come from Code000-211's
 RadianceOpenCast (https://github.com/Code000-211/RadianceOpenCast, `main` at
 `4e0b5bf08c81cb739bd2f2f41e8be98f5fac87e9`), Apache-2.0: `RadianceOpenCast.LICENSE` (Copyright 2026
 RadianceOpenCast Contributors). The upstream has no separate notice; `NOTICE`, one directory up,

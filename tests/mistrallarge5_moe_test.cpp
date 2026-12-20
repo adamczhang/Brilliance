@@ -191,7 +191,10 @@ TEST(mistrallarge5_moe_declares_latent_router_experts_norm_up_shared_and_combine
         "rmsnorm", "rmsnorm",                                     /* the plugin's two inputs */
         "gemm_nt", "quant_act_fp8",                               /* down_proj, MXFP8 codes */
         "gemm_nt_f32", "router_sigmoid_topk",                     /* the router over shortcut */
-        "moe_scatter", "moe_gemm_q", "relu2_clamped", "quant_act_fp8", "moe_gemm_q", "moe_gather",
+        /* Radiance 2.11.0's MoeQ: the routed clamp + FP8 quant fused, and fused again into the
+         * gate GEMM where the step can (arch/common/rad_block_moe_q.h). */
+        "moe_scatter", "moe_gemm_q", "relu2_clamped_quant_fp8", "moe_gemm_q_relu2_fp8",
+        "moe_gemm_q", "moe_gather",
         "rmsnorm", "gemm_nt",                                     /* latent norm, up_proj */
         "gemm_nt", "relu2_clamped", "gemm_nt",                    /* the shared expert */
         "add" };
@@ -232,9 +235,10 @@ TEST(mistrallarge5_moe_declares_latent_router_experts_norm_up_shared_and_combine
              std::string("layers.5.routed_expert_up_proj.weight"));
 
     /* MXFP8 activations (32, E8M0) and MXFP4 experts on both GEMMs, ungated: w1 is expert_ff
-     * wide, read from `w1`, and the expert activation is the bf16-rounded clamp at 16. */
+     * wide, read from `w1`, and the expert activation is the fused bf16-rounded clamp + FP8 quant. */
     const RecOp* q_lat = nth_op(b, "quant_act_fp8", 0);
-    const RecOp* q_eff = nth_op(b, "quant_act_fp8", 1);
+    const RecOp* q_eff = nth_op(b, "relu2_clamped_quant_fp8", 0);
+    REQUIRE(q_lat != nullptr && q_eff != nullptr);
     for (const RecOp* q : { q_lat, q_eff }) {
         CHECK_EQ(pint(q, "group"), 32);
         CHECK_EQ(pint(q, "ue8m0"), 1);
@@ -254,10 +258,19 @@ TEST(mistrallarge5_moe_declares_latent_router_experts_norm_up_shared_and_combine
     CHECK_EQ(pint(ed, "a_group"), 32);
     CHECK_EQ(join(find_map(b, nm_exp(1, 0).c_str())->src),
              std::string("layers.5.experts.0.w1.weight"));
-    const RecOp* ar = nth_op(b, "relu2_clamped", 0);
-    CHECK_NEAR(pflt(ar, "limit"), 16.0, 0);
-    CHECK_EQ(pint(ar, "round"), 1);
-    CHECK_EQ(pint(ar, "n"), 4096);
+    CHECK_NEAR(pflt(q_eff, "limit"), 16.0, 0);
+    CHECK_EQ(pint(q_eff, "round"), 1);
+    const RecOp* ef = find_op(b, "moe_gemm_q_relu2_fp8");
+    REQUIRE(ef != nullptr);
+    CHECK_EQ(pstr(ef, "dtype"), std::string("mxfp4a8"));
+    CHECK_EQ(pint(ef, "N"), 4096);
+    CHECK_EQ(pint(ef, "K"), 768);
+    CHECK_EQ(pint(ef, "a_group"), 32);
+    CHECK_EQ(pint(ef, "parts"), 1);
+    CHECK_NEAR(pflt(ef, "limit"), 16.0, 0);
+    CHECK_EQ(pint(ef, "round"), 1);
+    CHECK_EQ(pint(ef, "out_group"), 32);
+    CHECK_EQ(pint(ef, "ue8m0"), 1);
 
     /* routed_expert_norm over the latent at eps 1e-5, then up; the shared expert's clamp squares
      * in f32 (no `round`), and the combine adds it into the block output. */
@@ -266,7 +279,9 @@ TEST(mistrallarge5_moe_declares_latent_router_experts_norm_up_shared_and_combine
     CHECK_NEAR(pflt(ln, "eps"), 1e-5, 1e-12);
     CHECK_EQ(join(find_map(b, "blk.1.ffn_latent_norm.weight")->src),
              std::string("layers.5.routed_expert_norm.weight"));
-    const RecOp* sa = nth_op(b, "relu2_clamped", 1);
+    const RecOp* sa = nth_op(b, "relu2_clamped", 0);
+    REQUIRE(sa != nullptr);
+    CHECK_NEAR(pflt(sa, "limit"), 16.0, 0);
     CHECK(!param(sa, "round"));
     CHECK_EQ(pint(sa, "n"), 4096);
     CHECK_EQ(pint(nth_op(b, "gemm_nt", 2), "N"), 4096);
@@ -300,12 +315,13 @@ TEST(mistrallarge5_moe_steps_in_declaration_order_and_lint_clean) {
                 const std::vector<std::string> got = issued_ops(b, *v[0]);
                 const int64_t T = k->b.n_tok;
                 const int64_t passes = rows > 0 ? (T + rows - 1) / rows : 1;
-                /* Per layer: down_proj, quant, 8 routed per pass (router 2 + scatter, gemm, act,
-                 * quant, gemm, gather), norm, up_proj, shared 3, add. */
+                /* Per layer: down_proj, quant, 6 routed per pass (router 2 + scatter,
+                 * moe_gemm_q_relu2_fp8, gemm, gather), norm, up_proj, shared 3, add. */
                 CHECK_EQ((int64_t)got.size(),
-                         2 + 2 * (2 + 8 * passes + 2 + 3 + (combine ? 1 : 0)));
-                CHECK_EQ(count_issued(got, "relu2_clamped"), (int)(2 * (passes + 1)));
-                if (rows == 0) CHECK_EQ(join(got), join(op_names(b)));
+                         2 + 2 * (2 + 6 * passes + 2 + 3 + (combine ? 1 : 0)));
+                CHECK_EQ(count_issued(got, "moe_gemm_q_relu2_fp8"), (int)(2 * passes));
+                CHECK_EQ(count_issued(got, "relu2_clamped_quant_fp8"), 0);
+                CHECK_EQ(count_issued(got, "relu2_clamped"), 2);
             }
         }
 }
@@ -428,10 +444,11 @@ TEST(clamped_relu2_gate_quant_and_moe_q_contract) {
         GateQuant q;
         q.relu2_round = true;
         REQUIRE_EQ(q.declare(&b, g, gu, a, 256, "relu2", 0, true, false, 16.0), RAD_OK);
-        CHECK_EQ(join(op_names(b)), join({ "relu2_clamped", "quant_act_fp8" }));
-        CHECK_EQ(pint(find_op(b, "relu2_clamped"), "round"), 1);
-        CHECK_EQ(pint(find_op(b, "quant_act_fp8"), "group"), 32);
-        CHECK_EQ(pint(find_op(b, "quant_act_fp8"), "ue8m0"), 1);
+        /* Radiance 2.11.0's GateQuant fuses the pair into relu2_clamped_quant_fp8 (rad_linear.h). */
+        CHECK_EQ(join(op_names(b)), join({ "relu2_clamped_quant_fp8" }));
+        CHECK_EQ(pint(find_op(b, "relu2_clamped_quant_fp8"), "round"), 1);
+        CHECK_EQ(pint(find_op(b, "relu2_clamped_quant_fp8"), "group"), 32);
+        CHECK_EQ(pint(find_op(b, "relu2_clamped_quant_fp8"), "ue8m0"), 1);
         /* SwiGLU's knobs mean nothing to relu^2. */
         GateQuant bad;
         CHECK_EQ(bad.declare(&b, g, gu, a, 256, "relu2", 0, true, false, 16.0, true), RAD_E_INVAL);

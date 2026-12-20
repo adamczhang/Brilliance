@@ -1278,11 +1278,14 @@ TEST(each_rank_declares_its_share_and_reduces_twice_a_layer) {
                 if (o.op != "gemm_nt_f32" || o.w.empty()) continue;
                 const auto& weight = b.weights.at(o.w[0] - 1);
                 if (weight.name.find(".glm_router.weight") == std::string::npos) continue;
-                CHECK_EQ(pint(&o, "weight_bf16") == 1, weight.d.dtype == RAD_BF16);
+                /* Radiance 2.11.0 spells the stored bf16 weight `w_dtype` "bf16" (the schema
+                 * still takes Brilliance's `weight_bf16`). */
+                CHECK_EQ(pstr(&o, "w_dtype") == "bf16", weight.d.dtype == RAD_BF16);
                 packed_projections += weight.d.dtype == RAD_BF16;
             }
-            /* Eight experts split into four f32 logits per rank at TP2. */
-            CHECK_EQ(packed_projections, world == 2 ? 2 : 1);
+            /* A bf16 projection is computed whole on every rank (2.11's SplitF32Proj: BF16 WMMA
+             * beats half the GEMM plus an F32 all_gather), so no rank declares a split part. */
+            CHECK_EQ(packed_projections, 1);
             int based = 0;
             for (const auto& o : b.ops)
                 if (param(&o, "expert_base")) {
@@ -1484,13 +1487,15 @@ TEST(the_moe_gather_reads_the_sorts_inverse_table) {
         std::vector<std::string> undecl;
         int invg;    /* per MoE layer: moe_gather_inv (1) or moe_gather (0) */
         int writers; /* ops that write the inverse table: the fused selection and the separate
-                      * scatter above it (the block declares both, each for a size of pass) */
+                      * scatter above it (the block declares both, each for a size of pass), and,
+                      * with the bf16 router, 2.11's router GEMM fused with them (decode band) */
+        int gemm;    /* of those, router_sigmoid_gemm_topk_scatter */
     };
     const Case cases[] = {
-        { "the fused selection", {}, 1, 4 },
-        { "the separate sort", { "router_sigmoid_topk_scatter" }, 1, 2 },
+        { "the fused selection", {}, 1, 5, 1 },
+        { "the separate sort", { "router_sigmoid_topk_scatter" }, 1, 2, 0 },
         { "no device rows", { "router_sigmoid_topk_scatter", "moe_scatter_inv", "moe_gather_inv" },
-          0, 0 },
+          0, 0, 0 },
     };
     for (const Case& c : cases) {
         fprintf(stderr, "case %s\n", c.what);
@@ -1502,12 +1507,16 @@ TEST(the_moe_gather_reads_the_sorts_inverse_table) {
         const rad_buf sorted = buf_named(d.b, "moe.expert_sorted");
         REQUIRE(inv != 0);
         REQUIRE(sorted != 0);
-        int writers = 0;
+        int writers = 0, gemm = 0;
         for (const auto& o : d.b.ops)
-            if (in(o.writes, inv)) ++writers;
+            if (in(o.writes, inv)) {
+                ++writers;
+                if (o.op == "router_sigmoid_gemm_topk_scatter") ++gemm;
+            }
         CHECK_EQ(count_op(d.b, "moe_gather_inv"), c.invg * 2);
         CHECK_EQ(count_op(d.b, "moe_gather"), (1 - c.invg) * 2);
         CHECK_EQ(writers, c.writers);
+        CHECK_EQ(gemm, c.gemm);
         for (int i = 0; i < c.invg * 2; ++i) {
             const RecOp* o = find_op(d.b, "moe_gather_inv", i);
             REQUIRE(o != nullptr);

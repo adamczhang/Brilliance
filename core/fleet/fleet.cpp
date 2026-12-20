@@ -1932,6 +1932,7 @@ bool Fleet::unload(Model& m, int64_t drain_ms, const std::string& why) {
     m.held.store(false);       /* Brilliance: any unload that goes ahead ends a hold */
     const auto t0 = std::chrono::steady_clock::now();
     RAD_INFO("model %s: unloading: %s", m.entry.name.c_str(), why.c_str());
+    const int64_t held0 = host_held(), avail0 = host_available();
     std::map<int, int64_t> before;
     for (int c : m.cards) before[c] = free_on(c);
     /* What the engine holds on each card is at most its charge less what a park took off, and
@@ -1989,7 +1990,11 @@ bool Fleet::unload(Model& m, int64_t drain_ms, const std::string& why) {
     }
     if (!parked_cards.empty())
         (void)trim_quiet_queues(m, parked_cards, queue_keep_, "unloaded");
-    RAD_INFO("model %s: unloaded in %.2f s", m.entry.name.c_str(), secs_since(t0));
+    /* Available memory that rose by less than the pinned memory let go is host memory the
+     * process still holds outside its own accounting (driver-side buffers, say). */
+    RAD_INFO("model %s: unloaded in %.2f s; host: %.2f GiB pinned let go, %.2f GiB more available",
+             m.entry.name.c_str(), secs_since(t0), (double)(held0 - host_held()) / (1 << 30),
+             (double)(host_available() - avail0) / (1 << 30));
     return true;
 }
 
@@ -3900,7 +3905,7 @@ std::string Fleet::reload(bool warm_only, json* report) {
              * same lock hold that registers it -- no request can see it registered but unrouted. */
             front_.add(e.name, e.aliases, nf.load_timeout_ms, required, {},
                        e.cfg.control_vector_slots > 0, e.cfg.max_ctx, false, e.capabilities,
-                       e.cfg.lora, e.metadata);
+                       e.cfg.lora, e.metadata, e.request_defaults);
             front_.seed_caps(e.name, caps_cache_.recall(e));
             RAD_INFO("model %s: added", e.name.c_str());
             rep[e.name] = json({ { "action", "added" } });
@@ -3929,13 +3934,13 @@ std::string Fleet::reload(bool warm_only, json* report) {
         if (live_eng) live_eng->set_front_aliases(e.aliases);
         front_.update(e.name, e.aliases, nf.load_timeout_ms, required,
                       e.cfg.control_vector_slots > 0, e.cfg.max_ctx, e.capabilities, reconfigured,
-                      e.cfg.lora, e.metadata);
+                      e.cfg.lora, e.metadata, e.request_defaults);
         front_.seed_caps(e.name, caps_cache_.recall(e));
     }
     /* Virtual ids follow the file: (re)register the ones it names, drop the ones it does not. */
     for (const VirtualEntry& v : nf.virtuals) {
         front_.add(v.name, v.aliases, nf.load_timeout_ms, false, v.members, false, 0, v.balance,
-                   {}, {}, v.metadata);
+                   {}, {}, v.metadata, v.request_defaults);
         front_.set_spill(v.name, v.spill);
     }
     for (const VirtualEntry& v : fc_.virtuals)
@@ -4869,8 +4874,9 @@ int Fleet::run() {
         }
     }
 #if defined(_WIN32)
-    /* Brilliance: Ctrl-C, Ctrl-Break and the console closing drain like SIGINT and SIGTERM, and a
-     * second one ends the process (os::on_terminate). Windows has no SIGHUP: a named event takes its
+    /* Brilliance: Ctrl-C, Ctrl-Break and the console closing drain like SIGINT and SIGTERM. A
+     * second one changes nothing here: the drain goes on (os::on_terminate), where the POSIX code
+     * below lets a second signal end the process. Windows has no SIGHUP: a named event takes its
      * place (os::on_reload; win\tools\reload-server.ps1 sets it), beside POST /admin/reload. */
     if (estimate_bus_ < 0) {
         rad::stoplog::arm_from_env();   /* before the handler: a stop records from its first moment */
@@ -4904,7 +4910,7 @@ int Fleet::run() {
         const bool required = e.preloads(fc_.models.size());
         front_.add(e.name, e.aliases, fc_.load_timeout_ms, required, {},
                    e.cfg.control_vector_slots > 0, e.cfg.max_ctx, false, e.capabilities,
-                   e.cfg.lora, e.metadata);
+                   e.cfg.lora, e.metadata, e.request_defaults);
         front_.seed_caps(e.name, caps_cache_.recall(e));
         if (required) preload.push_back(e.name);
     }
@@ -4912,7 +4918,7 @@ int Fleet::run() {
      * too, and a virtual name of its own loads nothing until a request routes through it. */
     for (const VirtualEntry& v : fc_.virtuals) {
         front_.add(v.name, v.aliases, fc_.load_timeout_ms, false, v.members, false, 0, v.balance,
-                   {}, {}, v.metadata);
+                   {}, {}, v.metadata, v.request_defaults);
         front_.set_spill(v.name, v.spill);
     }
 #if defined(_WIN32) && defined(BRL_BRT_THREADED)
@@ -4932,13 +4938,19 @@ int Fleet::run() {
 #endif
         add_routes();
     const std::vector<int> qcards = startup_queue_cards();
-    RAD_INFO("fleet: %zu model(s) on card(s) %s; queue-reserve %d hardware queue(s) (%s of a card, "
-             "offload leaves %d) on card(s) %s; %s",
-             fc_.models.size(), cards_str(cards_).c_str(), queue_reserve_,
-             humanb((int64_t)queue_reserve_ * kQueueBytes).c_str(), queue_keep_,
-             cards_str(qcards).c_str(),
-             preload.empty() ? "each loads when a request first names it"
-                             : (std::to_string(preload.size()) + " load now, the rest on demand").c_str());
+    const std::string load_mode =
+        preload.empty() ? "each loads when a request first names it"
+                        : (std::to_string(preload.size()) + " load now, the rest on demand");
+    if (fc_.models.size() >= 2) {
+        RAD_INFO("fleet: %zu model(s) on card(s) %s; queue-reserve %d hardware queue(s) (%s of a card, "
+                 "offload leaves %d) on card(s) %s; %s",
+                 fc_.models.size(), cards_str(cards_).c_str(), queue_reserve_,
+                 humanb((int64_t)queue_reserve_ * kQueueBytes).c_str(), queue_keep_,
+                 cards_str(qcards).c_str(), load_mode.c_str());
+    } else {
+        RAD_INFO("fleet: %zu model(s) on card(s) %s; %s",
+                 fc_.models.size(), cards_str(cards_).c_str(), load_mode.c_str());
+    }
 
     {
         std::lock_guard<std::recursive_mutex> room(room_mu_);

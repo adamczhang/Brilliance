@@ -74,7 +74,7 @@ struct Protocol {
     U32 control, step_and_sampler, mailbox, radiance, sdk;
     bool operator==(const Protocol&) const = default;
 };
-inline constexpr Protocol kProtocol{ppc::kCtlVersion, ppc::kWireVersion, 1, 51, 2};
+inline constexpr Protocol kProtocol{ppc::kCtlVersion, ppc::kWireVersion, 1, 52, 2};
 inline constexpr uint32_t kMailboxMagic = 0x424d4252u;  // r4d_mbsec::kMagic
 inline constexpr uint32_t kMagic = 0x4c505242u;  // BRPL
 inline constexpr uint32_t kVersion = 1;

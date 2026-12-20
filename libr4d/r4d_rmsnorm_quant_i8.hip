@@ -319,6 +319,12 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_kernel(
     int4* const ps = peer_base + (size_t)s_slot * slot_stride16;
     const int4* ms = my_base + (size_t)s_slot * slot_stride16;
     const long long md = r4d_archk_md(stage, my_base);   // the host mailbox's VRAM mirror (r4d_ar_seq.h)
+    /* Brilliance (the C1 gap): a host twin's waits end in a fault record, the loud stop, instead of
+     * spinning for ever on Windows; and its injection word (BRILLIANCE_AR_INJECT=arnorm8:...), 0
+     * unless the switch is on. Both r4d_ar_seq.h. */
+    const unsigned int fop = md ? R4D_AR_OP_ARNORM_I8 : 0u;
+    const unsigned int injw = (unsigned int)drain >> R4D_AR_INJ_SHIFT;
+    drain &= (1 << R4D_AR_INJ_SHIFT) - 1;
 
     /* push my rows into the peer's slot; `x` is a tight [M][n] of bf16 */
     const int wpr = (int)(n >> 3);
@@ -329,24 +335,29 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_kernel(
         ps[k] = v;
         hck += r4d_archk_u4(v, 4u * (unsigned)k);
     }
+    /* The injection's lose, dup and stuck: thread 0's first pushed dword (row r0's first) goes out
+     * complemented, after its own first store. The check word keeps the intended sum. */
+    if (injw && tid == 0 && r1 > r0 &&
+        (R4D_AR_S1_INJ(injw, b, R4D_AR_INJ_LOSE) || R4D_AR_S1_INJ(injw, b, R4D_AR_INJ_DUP) ||
+         R4D_AR_S1_INJ(injw, b, R4D_AR_INJ_STUCK))) {
+        asm volatile("s_wait_storecnt 0x0" ::: "memory");
+        ((unsigned int*)ps)[(size_t)r0 * (n >> 1)] = ~((const unsigned int*)x)[(size_t)r0 * (n >> 1)];
+    }
     r4d_archk_put(hck, peer_flags, nbw, s_slot, (unsigned)b, sq);
     if (drain == 1) __threadfence_system();
     else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
     __syncthreads();
     if (tid == 0) {
         if (drain == 2) __threadfence_system();
-        arq8_store_rel(&peer_flags[b], sq);
-        unsigned long long z = 0;
-        while (r4d_ar_seq_behind(arq8_load_acq(&my_flags[b]), sq)) {
-            if (++z > R4D_ARQ8_SPIN_MAX) R4D_AR_GIVE_UP();
-        }
+        if (!(injw && R4D_AR_S1_INJ(injw, b, R4D_AR_INJ_NOFLAG))) arq8_store_rel(&peer_flags[b], sq);
+        (void)r4d_ar_flag_wait(my_flags, nbw, (unsigned)b, sq, R4D_ARQ8_SPIN_MAX, fop, s_slot);
     }
     __syncthreads();
     if (acq) __threadfence_system();
     r4d_archk_wait(my_flags, nbw, s_slot, (unsigned)b, sq, [&](unsigned int& h) {
         for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR)
             h += r4d_archk_u4(r4d_archk_keep(&ms[k], md), 4u * (unsigned)k);
-    });
+    }, fop);
     ms = r4d_archk_moved(ms, md);
 
     const uint16_t* __restrict__ P = (const uint16_t*)ms;   /* the peer's rows, in my scratch */
@@ -835,7 +846,10 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_sp_kernel(R4D_ARQ8S_P
 }
 template <uint32_t EPT, uint32_t THR, int WS>
 __global__ __launch_bounds__(THR) void r4dchain_ar_rmsnorm_quant_i8_sp(R4D_ARQ8S_PARAMS) {
-    r4d_chain_wait_vec();
+    /* Not wait_vec: the junction reads the scale (scalar_of) and, in the EPT 4-16 / THR 512-1024
+     * instantiations, the gains through scalar loads behind the acquire; the full wait keeps the
+     * scalar-cache invalidate they need. */
+    r4d_chain_wait();
     ar_rmsnorm_quant_i8_sp_body<EPT, THR, WS>(R4D_ARQ8S_ARGS);
     r4d_chain_done();
 }

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
- * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42
+ * Derived from StillDeadcode/radiance kernels/libr4d/r4d_chain.h, adapted for ktqi. */
 /* ktqi_chain.hip.h -- ABI 48 kernel chaining wait and completion for ktqi (RadKernelChainFn,
  * rad_abi.h).
  *

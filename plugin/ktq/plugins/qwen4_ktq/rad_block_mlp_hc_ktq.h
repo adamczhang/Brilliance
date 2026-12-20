@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* rad_block_mlp_hc_ktq.h -- dense SwiGLU feed-forward block under HyperConn (GatedResidual)
  * for Qwen4 dense (`model_type: qwen4`).
  *

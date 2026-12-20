@@ -1,5 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42
+ * SPDX-FileCopyrightText: Copyright 2026 rkcth
+ * SPDX-FileCopyrightText: Copyright 2026 Nunze
  * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 // ktqi_rate.hip.h -- the rate policies of ktqi's kernels: how a lane finds and decodes its fragment of one tile at
 // rate m / 16 in codebook CB. The kernels (ktqi_nt.hip.h) take one as a template parameter R:

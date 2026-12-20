@@ -93,14 +93,14 @@ if [ -n "$WIN" ]; then
   sdk_dir=$(cat "$W/sdk/sdk-dir.txt")
   mkdir -p "$W/vanilla"
   if cmake -S "$S/tests/oot_sdk" -B "$W/sdk" -G "$GEN" -DSDK_PREFIX="$W/vanilla" > "$W/logs/stale-sdk.log" 2>&1 ||
-     ! grep -q 'Expected Brilliance SDK ABI 2 (Radiance 51)' "$W/logs/stale-sdk.log"; then
+     ! grep -q 'Expected Brilliance SDK ABI 2 (Radiance 52)' "$W/logs/stale-sdk.log"; then
     fail "cached radiance_DIR outside the requested prefix was accepted"
   fi
   cp "$sdk_dir/radiance-config-version.cmake" "$W/vanilla/"
-  echo 'set(RADIANCE_ABI_VERSION 51)' > "$W/vanilla/radiance-config.cmake"
+  echo 'set(RADIANCE_ABI_VERSION 52)' > "$W/vanilla/radiance-config.cmake"
   if cmake -S "$S/tests/oot_sdk" -B "$W/bad-sdk" -G "$GEN" -DSDK_PREFIX="$W/vanilla" > "$W/logs/bad-sdk.log" 2>&1 ||
-     ! grep -q 'Expected Brilliance SDK ABI 2 (Radiance 51)' "$W/logs/bad-sdk.log"; then
-    fail "vanilla Radiance 51 prefix did not trigger Brilliance SDK refusal"
+     ! grep -q 'Expected Brilliance SDK ABI 2 (Radiance 52)' "$W/logs/bad-sdk.log"; then
+    fail "vanilla Radiance 52 prefix did not trigger Brilliance SDK refusal"
   fi
 fi
 
@@ -143,8 +143,16 @@ for d in "$S"/arch/*/ "$S"/plugin/*/; do
   # not compared: the tree's home has no copy of it. A device library there is built with the
   # others below.
   case "$d" in
+    # Brilliance: Radiance 2.11's stock NemoChonk stays unbuilt in the tree (arch/CMakeLists.txt);
+    # plugin/nemochonk's mistrallarge5 is the one built, below.
+    "$S"/arch/mistrallarge5/)
+      continue ;;
     # The KTQ bundle (radiance-ktq, plugin/ktq: named for the project, not a plugin) makes ktqi,
     # qwen4_ktq and bailing_ktq. A host build makes qwen4_ktq, where ktqi itself is absent.
+    # Install the two stock GGUF plugins together. The device DLL goes
+    # into a sibling home and is compared separately below.
+    "$S"/plugin/gguf-on-radiance/)
+      in_tree_home qwen4exp_gguf || continue ;;
     "$S"/plugin/ktq/)
       in_tree_home ktqi || in_tree_home qwen4_ktq || continue ;;
     "$S"/plugin/*)
@@ -159,7 +167,8 @@ for d in "$S"/arch/*/ "$S"/plugin/*/; do
 done
 # Standalone SDK entry points for the bundled stock architectures. Never
 # compare alternate homes (e.g. Looper) against a stock plugin of the same name.
-for d in plugin/nemochonk/arch/mistrallarge5 plugin/relicy2k/arch/relicy2k; do
+# Relic-Y2K's architecture is the stock arch/relicy2k since 2.11, built in the glob above.
+for d in plugin/nemochonk/arch/mistrallarge5; do
   if in_tree_home "$(basename "$d")"; then small="$small $d"; fi
 done
 
@@ -263,6 +272,15 @@ for so in "$H"/kernels/*.$SO; do
 done
 say "2. same schemas"
 
+if [ -n "$HIPC" ] && [ -f "$B/radiance_home_q4g/kernels/q4g_kernels.$SO" ]; then
+  q4g="kernels/q4g_kernels.$SO"
+  [ "$(sets "$H-q4g")" = "$q4g" ] || fail "unexpected standalone Qwen GGUF home"
+  "$B/bin/rad-schemas" "$B/radiance_home_q4g/$q4g" > "$W/schemas.tree.q4g.txt"
+  "$B/bin/rad-schemas" "$H-q4g/$q4g" > "$W/schemas.oot.q4g.txt"
+  cmp -s "$W/schemas.tree.q4g.txt" "$W/schemas.oot.q4g.txt" ||
+    fail "q4g_kernels declares a different vocabulary out of tree"
+fi
+
 # Brilliance: libr4d_ernie55 (plugin/ernie55, RadianceErnie55's ERNIE-5.5 library) ships in a plugin home of its
 # own (radiance_home_ernie55 in the tree, share/radiance-ernie55 in a package), never in the stock one compared
 # above. With the tree's HIP compiler it is built against the installed package into a home of its own here,
@@ -297,7 +315,14 @@ if [ -n "$WIN" ]; then
     cmp -s "$W/qwen4.tree.schemas" "$W/qwen4.oot.schemas" || fail "Qwen4 schemas differ out of tree"
     say "2c. the Qwen4 home: the same plugins and schemas out of tree"
   fi
-  [ ! -d "$P/share/radiance-opencast" ] || fail "disabled opencast home was installed"
+  cast_home="$B/radiance_home_opencast"
+  cast_oot="$W/opencasthome"
+  build_one plugin/opencast "$J" "$cast_oot"
+  install_one plugin/opencast
+  [ "$(sets "$cast_home")" = "$(sets "$cast_oot")" ] || fail "OpenCast home differs out of tree"
+  "$B/bin/rad-schemas" "$cast_home/kernels/opencast.dll" > "$W/opencast.tree.schemas"
+  "$B/bin/rad-schemas" "$cast_oot/kernels/opencast.dll" > "$W/opencast.oot.schemas"
+  cmp -s "$W/opencast.tree.schemas" "$W/opencast.oot.schemas" || fail "OpenCast schemas differ out of tree"
   # Looper keeps its replacement architecture outside the stock home.
   L="$P/share/radiance-looper"
   [ -f "$L/kernels/loopk.dll" ] && [ -f "$L/architectures/qwen4exp_fp8.dll" ] || fail "incomplete installed Looper home"

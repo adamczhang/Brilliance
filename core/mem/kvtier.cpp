@@ -283,6 +283,12 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
     if (!host_on() || max_entries <= 0) return;
     std::lock_guard lk(mu_);
     const size_t first = out->size();
+    /* forget() erases a queued record but leaves its key in wb_q_, so a republish can queue the
+     * key again. The records planned here turn pending only after the loop, so without this a
+     * second occurrence would plan a second job on the same record. That job could report after
+     * a forget-and-republish reset the record and install its slot, gathered from blocks the
+     * cache had already released, as the entry's host copy (issue #37 audit). */
+    std::unordered_set<BlockHash, BlockHashHash> planned;
     while (!wb_q_.empty() && (int64_t)(out->size() - first) < max_entries) {
         const BlockHash key = wb_q_.front();
         wb_q_.pop_front();
@@ -290,7 +296,7 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
         if (it == recs_.end()) continue;
         Rec& r = it->second;
         r.queued = false;
-        if (!wants_copy(r)) continue;
+        if (!wants_copy(r) || !planned.insert(key).second) continue;
         TierJob j;
         j.kind = TierJob::Kind::WriteBack;
         j.key = key;

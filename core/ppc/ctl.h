@@ -228,8 +228,10 @@ public:
 
     /* ---- the ring, follower side: the next frame, in order, waiting up to `timeout_ms` (0: no
      * bound). `idle` runs about every 50 ms while it waits (heartbeat, rpc_serve). RAD_OK with the
-     * frame; RAD_E_CANCELLED on the job's abort (at once, even with a frame queued); RAD_E_STATE on a damaged frame (bad magic, wrong
-     * sequence, checksum); RAD_E_FULL when the bound passed with nothing. The payload stays valid
+     * frame; RAD_E_CANCELLED on the job's abort (at once, even with a frame queued), and on the
+     * leader's STOP word once no queued frame remains (queued frames are handed out first; the
+     * caller tells the two apart with aborted()); RAD_E_STATE on a damaged frame (bad magic, wrong
+     * sequence, a length past the ring, checksum); RAD_E_FULL when the bound passed with nothing. The payload stays valid
      * until ring_done. */
     int  ring_next(const uint8_t** src, uint16_t* type, int64_t* bytes, uint32_t timeout_ms,
                    const std::function<void()>& idle = {});

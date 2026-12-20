@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "brl_compat.h"
+#include "compat_internal.h"
 #include "spawn.h"
 #include "sys/wait.h"
 
@@ -55,8 +57,35 @@ void append_quoted(std::wstring& cmd, const std::wstring& a) {
     cmd += L'"';
 }
 
-std::mutex                          g_mu;
-std::unordered_map<pid_t, HANDLE>   g_children;
+// A CHILD THIS LAYER STARTED. Its process handle is closed when the last holder lets go: the table
+// holds one reference and every waitpid in progress holds one. A wait therefore never sits on a
+// handle another waitpid has closed -- a value Windows may have handed to a new object since -- and
+// the handle is closed once, however many waiters there were.
+struct Child {
+    HANDLE h;
+    explicit Child(HANDLE process) : h(process) {}
+    ~Child() { CloseHandle(h); }
+    Child(const Child&) = delete;
+    Child& operator=(const Child&) = delete;
+};
+
+std::mutex                                           g_mu;
+std::unordered_map<pid_t, std::shared_ptr<Child>>    g_children;
+
+// Take an ended child out of the table and report its status. False when it is no longer there:
+// another waitpid reaped it first, and POSIX gives the later caller ECHILD.
+bool reap(pid_t pid, const std::shared_ptr<Child>& c, int* status) {
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        auto it = g_children.find(pid);
+        if (it == g_children.end() || it->second != c) return false;
+        g_children.erase(it);
+    }
+    DWORD code = 0;
+    GetExitCodeProcess(c->h, &code);
+    if (status) *status = (int)code;
+    return true;
+}
 
 // posix_spawn_file_actions_t points at one of these: the dup2s, in order.
 struct Actions {
@@ -73,7 +102,7 @@ HANDLE inheritable(HANDLE h) {
     return d;
 }
 
-int spawn(pid_t* pid, const char* path, char* const argv[], char* const envp[],
+int spawn(pid_t* pid, const std::wstring& app, char* const argv[], char* const envp[],
           const Actions* actions = nullptr) {
     std::wstring cmd;
     for (int i = 0; argv && argv[i]; ++i) {
@@ -89,40 +118,77 @@ int spawn(pid_t* pid, const char* path, char* const argv[], char* const envp[],
         }
         env.push_back(L'\0');
     }
-    STARTUPINFOW si{};
-    si.cb = sizeof si;
-    // With dup2 actions the child's three standard handles are given explicitly: each is this
-    // process's own, or the descriptor a dup2 names, as an inheritable duplicate closed again once
-    // the child has it (posix_spawn's dup2 likewise leaves the parent's descriptors as they were).
-    HANDLE std3[3] = { nullptr, nullptr, nullptr };
-    if (actions && !actions->dup2.empty()) {
-        const DWORD which[3] = { STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE };
-        HANDLE src[3];
-        for (int i = 0; i < 3; ++i) src[i] = GetStdHandle(which[i]);
+    // THE CHILD INHERITS ITS THREE STANDARD HANDLES AND NOTHING ELSE. Each is this process's own,
+    // or the descriptor a dup2 names, as an inheritable duplicate closed again once the child has
+    // it (posix_spawn's dup2 likewise leaves the parent's descriptors as they were). They are named
+    // in a handle list: bInheritHandles alone would give the child every inheritable handle this
+    // process holds at that instant -- every descriptor the CRT has open, other children's pipes --
+    // which is what POSIX does with descriptors not marked close-on-exec, and on Windows it leaves
+    // files that cannot be deleted and pipes that never reach end of file while the child lives.
+    // No caller passes a child anything but 0, 1 and 2.
+    //
+    // A descriptor that is not open is EBADF. The CRT's own _get_osfhandle ends the process on one
+    // (compat_internal.h, QuietCrt).
+    const DWORD which[3] = { STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE };
+    HANDLE src[3];
+    for (int i = 0; i < 3; ++i) src[i] = GetStdHandle(which[i]);
+    const bool redirected = actions && !actions->dup2.empty();
+    if (redirected) {
         for (const auto& a : actions->dup2) {
-            const HANDLE h = (HANDLE)_get_osfhandle(a.first);
+            const HANDLE h = brl::osfhandle(a.first);
             if (h == INVALID_HANDLE_VALUE) return EBADF;
             src[a.second] = h;
         }
-        for (int i = 0; i < 3; ++i) std3[i] = inheritable(src[i]);
-        si.dwFlags |= STARTF_USESTDHANDLES;
-        si.hStdInput = std3[0];
-        si.hStdOutput = std3[1];
-        si.hStdError = std3[2];
+    }
+    HANDLE std3[3] = { nullptr, nullptr, nullptr };
+    std::vector<HANDLE> list;
+    for (int i = 0; i < 3; ++i) {
+        std3[i] = inheritable(src[i]);
+        if (std3[i]) list.push_back(std3[i]);
+    }
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof si.StartupInfo;
+    if (redirected || !list.empty()) {
+        si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = std3[0];
+        si.StartupInfo.hStdOutput = std3[1];
+        si.StartupInfo.hStdError = std3[2];
+    }
+    std::vector<unsigned char> attr_buf;
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = nullptr;
+    DWORD err = 0;
+    if (!list.empty()) {
+        SIZE_T bytes = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+        attr_buf.resize(bytes);
+        auto* made_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+        if (!InitializeProcThreadAttributeList(made_list, 1, 0, &bytes)) {
+            err = GetLastError();
+        } else {
+            attrs = made_list;
+            if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list.data(),
+                                           list.size() * sizeof(HANDLE), nullptr, nullptr))
+                err = GetLastError();
+        }
+        si.StartupInfo.cb = sizeof si;
+        si.lpAttributeList = attrs;
     }
     PROCESS_INFORMATION pi{};
-    const std::wstring app = widen(path);
-    const BOOL made =
-        CreateProcessW(app.empty() ? nullptr : app.c_str(), cmd.empty() ? nullptr : &cmd[0], nullptr,
-                       nullptr, TRUE, CREATE_UNICODE_ENVIRONMENT, envp ? env.data() : nullptr, nullptr,
-                       &si, &pi);
-    const DWORD err = made ? 0 : GetLastError();
+    BOOL made = FALSE;
+    if (!err) {   // a list that cannot be built fails the spawn; it does not inherit everything
+        made = CreateProcessW(app.empty() ? nullptr : app.c_str(), cmd.empty() ? nullptr : &cmd[0], nullptr,
+                              nullptr, list.empty() ? FALSE : TRUE,
+                              CREATE_UNICODE_ENVIRONMENT | (attrs ? EXTENDED_STARTUPINFO_PRESENT : 0),
+                              envp ? env.data() : nullptr, nullptr, &si.StartupInfo, &pi);
+        if (!made) err = GetLastError();
+    }
+    if (attrs) DeleteProcThreadAttributeList(attrs);
     for (HANDLE h : std3)
         if (h) CloseHandle(h);
     if (!made) return brl_errno_from_win32(err);
     CloseHandle(pi.hThread);
     std::lock_guard<std::mutex> lk(g_mu);
-    g_children[(pid_t)pi.dwProcessId] = pi.hProcess;
+    g_children[(pid_t)pi.dwProcessId] = std::make_shared<Child>(pi.hProcess);
     if (pid) *pid = (pid_t)pi.dwProcessId;
     return 0;
 }
@@ -153,47 +219,74 @@ int posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t* fa, int fd, int
 int posix_spawn(pid_t* pid, const char* path, const posix_spawn_file_actions_t* actions,
                 const posix_spawnattr_t* attr, char* const argv[], char* const envp[]) {
     if (attr && *attr) return ENOTSUP;
-    return spawn(pid, path, argv, envp,
+    return spawn(pid, widen(path), argv, envp,
                  actions && *actions ? static_cast<const Actions*>(*actions) : nullptr);
 }
 
+// `file` IS THE PROGRAM; argv[0] is only what the child is told its name is. A name with a
+// directory in it is used as it stands. A bare name is looked for where Windows looks for a program
+// (this program's directory, the system directories, the current directory, then PATH), with .exe
+// added when it has no extension, and is ENOENT when it is nowhere. (This used to pass no program
+// at all, which made CreateProcessW search for argv[0] instead.)
 int posix_spawnp(pid_t* pid, const char* file, const posix_spawn_file_actions_t* actions,
                  const posix_spawnattr_t* attr, char* const argv[], char* const envp[]) {
-    if ((actions && *actions) || (attr && *attr)) return ENOTSUP;
-    return spawn(pid, nullptr, argv, envp);   // CreateProcessW searches PATH for argv[0]
-    (void)file;
+    if (attr && *attr) return ENOTSUP;
+    if (!file || !*file) return ENOENT;
+    std::wstring app = widen(file);
+    if (app.find_first_of(L"/\\") == std::wstring::npos) {
+        const DWORD need = SearchPathW(nullptr, app.c_str(), L".exe", 0, nullptr, nullptr);
+        if (!need) return ENOENT;
+        std::wstring full(need, L'\0');
+        const DWORD got = SearchPathW(nullptr, app.c_str(), L".exe", need, &full[0], nullptr);
+        if (!got || got >= need) return ENOENT;
+        full.resize(got);
+        app = std::move(full);
+    }
+    return spawn(pid, app, argv, envp,
+                 actions && *actions ? static_cast<const Actions*>(*actions) : nullptr);
 }
 
 pid_t waitpid(pid_t pid, int* status, int options) {
+    const bool poll = (options & WNOHANG) != 0;
     if (pid == -1) {
         // Any child: the first of them to end. WaitForMultipleObjects takes 64 at a time, so more
         // children than that are polled a group at a time.
         for (;;) {
             std::vector<pid_t> ids;
+            std::vector<std::shared_ptr<Child>> held;
             std::vector<HANDLE> hs;
             {
                 std::lock_guard<std::mutex> lk(g_mu);
-                for (const auto& c : g_children) { ids.push_back(c.first); hs.push_back(c.second); }
+                for (const auto& c : g_children) {
+                    ids.push_back(c.first);
+                    held.push_back(c.second);
+                    hs.push_back(c.second->h);
+                }
             }
             if (hs.empty()) {
                 errno = ECHILD;
                 return -1;
             }
-            const bool one_pass = (options & WNOHANG) != 0;
-            const DWORD wait_ms = one_pass ? 0 : (hs.size() <= MAXIMUM_WAIT_OBJECTS ? INFINITE : 10);
-            for (size_t at = 0; at < hs.size(); at += MAXIMUM_WAIT_OBJECTS) {
+            const DWORD wait_ms = poll ? 0 : (hs.size() <= MAXIMUM_WAIT_OBJECTS ? INFINITE : 10);
+            bool taken = false;   // an ended child that another waitpid reaped first: look again
+            for (size_t at = 0; at < hs.size() && !taken; at += MAXIMUM_WAIT_OBJECTS) {
                 const DWORD n = (DWORD)std::min<size_t>(MAXIMUM_WAIT_OBJECTS, hs.size() - at);
                 const DWORD w = WaitForMultipleObjects(n, hs.data() + at, FALSE, wait_ms);
-                if (w < WAIT_OBJECT_0 + n) return waitpid(ids[at + (w - WAIT_OBJECT_0)], status, 0);
                 if (w == WAIT_FAILED) {
                     errno = brl_errno_from_win32(GetLastError());
                     return -1;
                 }
+                if (w < WAIT_OBJECT_0 + n) {
+                    const size_t i = at + (w - WAIT_OBJECT_0);
+                    if (reap(ids[i], held[i], status)) return ids[i];
+                    taken = true;
+                }
             }
-            if (one_pass) return 0;
+            if (poll && !taken) return 0;
         }
     }
-    HANDLE h = nullptr;
+    // One child. The reference keeps its handle open for this wait whatever another waitpid does.
+    std::shared_ptr<Child> c;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         auto it = g_children.find(pid);
@@ -201,16 +294,18 @@ pid_t waitpid(pid_t pid, int* status, int options) {
             errno = ECHILD;
             return -1;
         }
-        h = it->second;
+        c = it->second;
     }
-    const DWORD w = WaitForSingleObject(h, (options & WNOHANG) ? 0 : INFINITE);
+    const DWORD w = WaitForSingleObject(c->h, poll ? 0 : INFINITE);
     if (w == WAIT_TIMEOUT) return 0;
-    DWORD code = 0;
-    GetExitCodeProcess(h, &code);
-    if (status) *status = (int)code;
-    std::lock_guard<std::mutex> lk(g_mu);
-    CloseHandle(h);
-    g_children.erase(pid);
+    if (w != WAIT_OBJECT_0) {   // WAIT_FAILED: no status was read, and the child stays in the table
+        errno = brl_errno_from_win32(GetLastError());
+        return -1;
+    }
+    if (!reap(pid, c, status)) {
+        errno = ECHILD;
+        return -1;
+    }
     return pid;
 }
 

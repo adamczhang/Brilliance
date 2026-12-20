@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode and the radiance contributors; OOT adaptations Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* rad_qsa_ktq.h -- thin OOT wrapper around Radiance v2.7.0's QsaIndexer.
  *
  * Radiance v2.7.0 natively declares and issues fused `qsa_work_bkey_tail` inside

@@ -2419,12 +2419,12 @@ extern "C" int ocast_hc_cast_route_hip(const RadArgs* a, RadStream stream) {
     const float   ood_max    = (bi && bi->d_rtbl) ? bi->ood_max_dist : (float)p_f64(a, "ood_max_dist", -1.0);
     const int     ood_norm   = (int)p_int(a, "ood_norm", 1);
     const uint32_t param_gf  = (uint32_t)p_int(a, "guard_flags", 0);
-    if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 16 || max_slots < 1) return RAD_E_INVAL;
+    if (n <= 0 || hc < 1 || hc > 8 || n_routes < 1 || n_routes > 16 || max_slots < 1) return RAD_E_INVAL;
 
     const int64_t hn   = hc * n;
     const int64_t rows = rows_of(h, hn);
     const int64_t hrow = row_pitch(h, hn);
-    if (rows <= 0 || rad_tensor_numel(on) < rows || rad_tensor_numel(seq_route) < max_slots)
+    if (rows <= 0 || rows > 65535 || rad_tensor_numel(on) < rows || rad_tensor_numel(seq_route) < max_slots)
         return RAD_E_STRIDE;
     if (!bi || !bi->d_rtbl) {
         if (rad_tensor_numel(rtbl) < (int64_t)(1 + n_routes) * hn + n_routes) return RAD_E_STRIDE;
@@ -2518,7 +2518,7 @@ extern "C" int ocast_hc_cast_add_hip(const RadArgs* a, RadStream stream) {
     if (bi && bi->d_v) {
         scale *= bi->alpha_scale;
     }
-    if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 16 ||
+    if (n <= 0 || hc < 1 || hc > 8 || n_routes < 1 || n_routes > 16 ||
         n_experts < 1 || n_experts > 16 || max_slots < 1 ||
         lr_rank < 0 || lr_rank > kCastLowRankMax)
         return RAD_E_INVAL;
@@ -2526,7 +2526,7 @@ extern "C" int ocast_hc_cast_add_hip(const RadArgs* a, RadStream stream) {
     const int64_t hn   = hc * n;
     const int64_t rows = rows_of(h, hn);
     const int64_t hrow = row_pitch(h, hn);
-    if (rows <= 0 || rad_tensor_numel(on) < rows || rad_tensor_numel(seq_route) < max_slots ||
+    if (rows <= 0 || rows > 65535 || rad_tensor_numel(on) < rows || rad_tensor_numel(seq_route) < max_slots ||
         rad_tensor_numel(rmap) < (int64_t)n_routes * 3)
         return RAD_E_STRIDE;
     if (!bi || !bi->d_v) {
@@ -2598,7 +2598,7 @@ extern "C" int ocast_hc_token_gate_eval_hip(const RadArgs* a, RadStream stream) 
     const int     raw_mode        = (int)p_int(a, "raw_mode", 0);
     const int     k_protos        = (bi && bi->d_gtbl) ? bi->k_protos        : (int)p_int(a, "k_protos", 1);
     const int     stream_mean_cos = (bi && bi->d_gtbl) ? bi->stream_mean_cos : (int)p_int(a, "stream_mean_cos", 0);
-    if (n <= 0 || hc < 1 || n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES ||
+    if (n <= 0 || hc < 1 || hc > 8 || n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES ||
         k_protos < 1 || k_protos > kMaxProtos)
         return RAD_E_INVAL;
 
@@ -2606,7 +2606,7 @@ extern "C" int ocast_hc_token_gate_eval_hip(const RadArgs* a, RadStream stream) 
     const int64_t rows  = rows_of(h, hn);
     const int64_t hrow  = row_pitch(h, hn);
     const int64_t rgrow = row_pitch(row_gates, n_gates);
-    if (rows <= 0 || rad_tensor_numel(on) < rows || rad_tensor_numel(row_gates) < rows * n_gates)
+    if (rows <= 0 || rows > 65535 || rad_tensor_numel(on) < rows || rad_tensor_numel(row_gates) < rows * n_gates)
         return RAD_E_STRIDE;
     if (!bi || !bi->d_gtbl) {
         if (rad_tensor_numel(gtbl) < (int64_t)(1 + k_protos) * n_gates * hn ||
@@ -2662,7 +2662,7 @@ extern "C" int ocast_hc_token_gate_pid_hip(const RadArgs* a, RadStream stream) {
     const int64_t rows  = rows_of(row_gates, n_gates);
     const int64_t rgrow = row_pitch(row_gates, n_gates);
     const int64_t cu_n  = rad_tensor_numel(cu);
-    if (rows <= 0 || cu_n < 2) return RAD_E_STRIDE;
+    if (rows <= 0 || rows > 65535 || cu_n < 2 || cu_n - 1 > 65535) return RAD_E_STRIDE;
     const int n_seq = (int)(cu_n - 1);
     if (rad_tensor_numel(pid_cfg) < (int64_t)n_gates * 5 ||
         rad_tensor_numel(gcfg) < (int64_t)n_gates * 5 ||
@@ -2737,14 +2737,14 @@ extern "C" int ocast_hc_token_gate_add_hip(const RadArgs* a, RadStream stream) {
     if (bi && bi->d_tv) {
         scale *= bi->alpha_scale;
     }
-    if (n <= 0 || hc < 1 || n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
+    if (n <= 0 || hc < 1 || hc > 8 || n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
         return RAD_E_INVAL;
 
     const int64_t hn    = hc * n;
     const int64_t rows  = rows_of(h, hn);
     const int64_t hrow  = row_pitch(h, hn);
     const int64_t rgrow = row_pitch(row_gates, n_gates);
-    if (rows <= 0 || rad_tensor_numel(row_gates) < rows * n_gates) return RAD_E_STRIDE;
+    if (rows <= 0 || rows > 65535 || rad_tensor_numel(row_gates) < rows * n_gates) return RAD_E_STRIDE;
     if (!bi || !bi->d_tv) {
         if (rad_tensor_numel(tv) < (int64_t)n_gates * hn) return RAD_E_STRIDE;
         if (gsteer && rad_tensor_numel(gsteer) < (int64_t)n_gates * 4) return RAD_E_STRIDE;
@@ -2823,7 +2823,7 @@ extern "C" int ocast_hc_cast_tgate_add_hip(const RadArgs* a, RadStream stream) {
     if (bi && bi->d_tv) {
         tscale *= bi->alpha_scale;
     }
-    if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 16 ||
+    if (n <= 0 || hc < 1 || hc > 8 || n_routes < 1 || n_routes > 16 ||
         n_experts < 1 || n_experts > 16 || max_slots < 1 ||
         n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES ||
         lr_rank < 0 || lr_rank > kCastLowRankMax)
@@ -2833,7 +2833,7 @@ extern "C" int ocast_hc_cast_tgate_add_hip(const RadArgs* a, RadStream stream) {
     const int64_t rows  = rows_of(h, hn);
     const int64_t hrow  = row_pitch(h, hn);
     const int64_t rgrow = row_pitch(row_gates, n_gates);
-    if (rows <= 0 || rad_tensor_numel(on) < rows || rad_tensor_numel(seq_route) < max_slots ||
+    if (rows <= 0 || rows > 65535 || rad_tensor_numel(on) < rows || rad_tensor_numel(seq_route) < max_slots ||
         rad_tensor_numel(rmap) < (int64_t)n_routes * 3 ||
         rad_tensor_numel(row_gates) < rows * n_gates)
         return RAD_E_STRIDE;

@@ -5,9 +5,44 @@
 #pragma once
 
 #include <windows.h>
+#include <sddl.h>
 #include <mutex>
 
 namespace brl::brt {
+
+// WHO MAY SEE THE RESERVATION. The name is machine-wide (Global\), so a load in another session or
+// under another Windows account -- the service beside a signed-in user's server, an elevated
+// console beside a plain one -- has to find this one busy. With no security attributes the event
+// took the creator's default DACL, which names only the creator and SYSTEM: every other account's
+// CreateEventW was refused with ERROR_ACCESS_DENIED and reported "cannot reserve", not "busy".
+//
+// So the DACL is explicit: SYSTEM, the Administrators group and the owner have full access, and any
+// other authenticated account on this machine may SYNCHRONIZE and nothing more -- enough to open the
+// event and learn it is there (claim's probe, a follower's join), not enough to set or reset it or
+// to change its security. A kernel object name cannot be reached from another machine.
+inline constexpr wchar_t kLoadReservationSddl[] =
+    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x00100000;;;AU)";
+
+class LoadSecurity {
+    PSECURITY_DESCRIPTOR sd_ = nullptr;
+    SECURITY_ATTRIBUTES sa_{};
+    DWORD error_ = ERROR_SUCCESS;
+public:
+    explicit LoadSecurity(const wchar_t* sddl = kLoadReservationSddl) {
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd_, nullptr)) {
+            sa_.nLength = sizeof sa_;
+            sa_.lpSecurityDescriptor = sd_;
+            sa_.bInheritHandle = FALSE;
+        } else {
+            error_ = GetLastError() ? GetLastError() : ERROR_GEN_FAILURE;
+        }
+    }
+    ~LoadSecurity() { if (sd_) LocalFree(sd_); }
+    LoadSecurity(const LoadSecurity&) = delete;
+    LoadSecurity& operator=(const LoadSecurity&) = delete;
+    DWORD error() const { return error_; }
+    SECURITY_ATTRIBUTES* attributes() { return &sa_; }
+};
 
 class LoadDomain {
     friend class LoadReservation;
@@ -43,13 +78,32 @@ public:
 
     // Never wait under a Fleet or PPC lock. The caller retries with a fresh
     // Available/commit snapshot. A failed namespace lookup also fails closed.
+    //
+    // ERROR_ALREADY_EXISTS is "another load holds it", whoever's it is. CreateEventW on a name that
+    // exists asks for full access to it, which another account's reservation does not give: that
+    // refusal (ERROR_ACCESS_DENIED) is followed by opening the event for SYNCHRONIZE alone, which
+    // the reservation's DACL does give, and an event found that way is busy like any other.
+    // ERROR_ACCESS_DENIED is returned only when even that is refused: the name is taken by an
+    // object this account may not wait on (a reservation made with a default DACL by another
+    // account, or another program's object). Still a refusal; the caller says which.
     DWORD claim(LoadDomain& domain = machine_load_domain()) {
         if (domain_ || peer_) return ERROR_INVALID_STATE;
         std::lock_guard lock(domain.mu_);
         if (!domain.owners_) {
+            LoadSecurity security;
+            if (security.error()) return security.error();
             SetLastError(ERROR_SUCCESS);
-            HANDLE h = CreateEventW(nullptr, TRUE, FALSE, domain.name_);
+            HANDLE h = CreateEventW(security.attributes(), TRUE, FALSE, domain.name_);
             const DWORD err = GetLastError();
+            if (!h && err == ERROR_ACCESS_DENIED) {
+                HANDLE seen = OpenEventW(SYNCHRONIZE, FALSE, domain.name_);
+                if (seen) {
+                    CloseHandle(seen);
+                    return ERROR_ALREADY_EXISTS;
+                }
+                // Gone between the two calls: its holder has just finished, and the caller retries.
+                return GetLastError() == ERROR_FILE_NOT_FOUND ? ERROR_ALREADY_EXISTS : ERROR_ACCESS_DENIED;
+            }
             if (!h) return err ? err : ERROR_GEN_FAILURE;
             if (err == ERROR_ALREADY_EXISTS) {
                 CloseHandle(h);

@@ -1,0 +1,63 @@
+# Brilliance profile: Meta Muse Glimmer 1.5 30B, keptn's KTQ-v1 M500 for one card, with its DFlash2
+# drafter on ONE Radeon AI PRO R9700, as keptn's TP1 example serves it: an int8 KV cache, 1,048,576
+# tokens of context and eight requests at once, 2,048-token batches, the drafter's own depth (up to 15
+# drafted tokens), and the BF16 vision tower in host memory so the context fits beside the weights.
+# Text, tools, pictures and video in.
+# Format: KTQ-v1 (Knapsack Trellis Quant, EXL3-V3 `mad`), mixed precision at about 5 bits a weight, read
+# by keptn's museglimmer_ktq architecture plugin with the ktqi and libr4d_museglimmer kernels (radiance-ktq
+# ktq-2.11.0-r0.7.0). Brilliance picks the KTQ plugin from the file and adds ktqi and libr4d_museglimmer
+# after the stock kernels by itself.
+# The model thinks before it answers unless the request sends chat_template_kwargs
+# {"enable_thinking": false} and no tools. A request that names no effort thinks at high here
+# (reasoning-effort: high; the template's own default is xhigh, which a request can still ask for,
+# as xhigh or max). A client's token limit counts the reasoning too, so give a thinking request a few
+# thousand tokens.
+# Media requests think too, even with thinking off: give pictures and video a few thousand tokens.
+# Checked on Windows (2026-12-19, one R9700): Chat Completions, Responses and Messages, whole and
+# streamed; typed tool calls and round trips; a picture; video in both colour orders; audio refused;
+# thinking high and low; eight requests at once. Peak 31.05 GiB on the card, 11.64 GiB pinned host memory.
+# Speed card: 79.0 tok/s for one request, 222.1 total at eight.
+#
+#   .\serve.ps1 muse-glimmer-1.5-30b-ktq-1card -Bus 3 -Advise
+#   .\serve.ps1 muse-glimmer-1.5-30b-ktq-1card -Bus 3
+#
+# The model file: keptn/muse-glimmer-1.5-30b-ktq on Hugging Face (revision 57cac21248), keptn's KTQ-v1
+# quantization of Meta's Muse Glimmer 1.5 30B with the DFlash2 assistant and the BF16 vision tower,
+# muse-glimmer-1.5-30b-ktq-v1-m500-tp1.rad, 25.19 GiB (27,051,655,168 bytes), SHA-256
+# cbdc712d2773af195156fad1ea9ba75e4ee3e3aac7d27665a3fbc893c169335c. Point `model:` at where it is, or
+# `.\serve.ps1 muse-glimmer-1.5-30b-ktq-1card -Fetch` downloads it (the line below), checks the SHA-256
+# and serves it without an edit here.
+#
+# LICENCE: Apache 2.0, as Meta's Muse Glimmer 1.5 30B, with Meta's Muse Glimmer Usage Policy: you must
+# not use the model, or allow others to use it, for the uses it lists. The server shows both at
+# /terms/licenses/apache-2.0 and /terms/licenses/muse-glimmer-usage-policy, and the terms template
+# (TERMS-OF-USE.md) passes the policy on; read it before serving the model to anyone.
+#
+# The card: name ONE with serve.ps1's -Bus (PCI bus) or -Device (HIP index). With one card visible
+# HIP virtual memory is on and the KV cache is elastic.
+#
+# Loopback only and no key. To serve the local network: .\serve.ps1 muse-glimmer-1.5-30b-ktq-1card -Bus 3
+# -Listen 0.0.0.0 -ApiKey env:NAME (or -ApiKey off), and allow the port for the private network only.
+# brilliance-fetch: keptn/muse-glimmer-1.5-30b-ktq 57cac2124833a088fb6e4de0622145b111113d46 muse-glimmer-1.5-30b-ktq-v1-m500-tp1.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+models:
+  muse-glimmer-1.5:
+    model: D:/models/hf/keptn/muse-glimmer-1.5-30b-ktq/muse-glimmer-1.5-30b-ktq-v1-m500-tp1.rad
+    tp: 1
+    max-num-seqs: 8
+    max-model-len: 1048576
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    num-speculative-tokens: auto
+    vision-tower-placement: ram
+    prefix-cache-mib: 4096
+    checkpoint-slots: 32
+    temp: 1.0
+    top-p: 0.95
+    top-k: 64
+    reasoning-effort: high
+    reasoning-effort-map: max=xhigh
+    default-max-tokens: 16384
+    max-tokens-cap: 16384

@@ -350,12 +350,14 @@ const RadOptionSpec kPluginOptions[] = {
       "Path to .ocast control-vector bundle (fallback: $OPENCAST_BUNDLE)" },
     { "profile",  RAD_OPT_STRING, "auto",           nullptr, 0,
       "Active steering profile name or 'auto' (fallback: $OPENCAST_PROFILE)" },
+#ifndef _WIN32
     { "ttc-port", RAD_OPT_INT,    "0",              nullptr, 0,
       "Embedded Multi-Stream TTC gateway listen port (0 = disabled; fallback: $OPENCAST_TTC_PORT)" },
     { "ttc-host", RAD_OPT_STRING, "127.0.0.1",      nullptr, 0,
       "Embedded Multi-Stream TTC gateway listen host (fallback: $OPENCAST_TTC_HOST)" },
     { "backend",  RAD_OPT_STRING, "127.0.0.1:8080", nullptr, 0,
       "Radiance HTTP server host:port used by embedded TTC gateway (fallback: $OPENCAST_BACKEND)" },
+#endif
 };
 constexpr int kNumPluginOptions = (int)(sizeof(kPluginOptions) / sizeof(kPluginOptions[0]));
 
@@ -363,7 +365,9 @@ constexpr int kNumPluginOptions = (int)(sizeof(kPluginOptions) / sizeof(kPluginO
 
 std::mutex            g_rt_mu;
 ocast::RuntimeBundle  g_rt_bundle;
+#ifndef _WIN32
 ocast::TtcGateway     g_ttc_gateway;
+#endif
 
 std::string str_to_lower(std::string s) {
     for (char& c : s) c = (char)std::tolower((unsigned char)c);
@@ -395,53 +399,100 @@ bool build_route_te_table(const ocast::BundlePolicy& pol, std::vector<float>* ou
 }
 #endif
 
-void ensure_bundle_loaded_locked(const char* opt_bundle, const char* opt_profile) {
-    if (!g_rt_bundle.loaded) {
-        const char* env_b = std::getenv("OPENCAST_BUNDLE");
-        const std::string cand = (env_b && *env_b) ? std::string(env_b)
-                               : ((opt_bundle && *opt_bundle) ? std::string(opt_bundle) : std::string());
-        if (cand.empty()) return;
-        if (g_rt_bundle.attempted && g_rt_bundle.path == cand) return;
-        g_rt_bundle.attempted = true;
-        g_rt_bundle.path      = cand;
-        std::string err;
-        if (ocast::load_file(g_rt_bundle.path, &g_rt_bundle.file, &err) != 0) {
-            std::fprintf(stderr, "opencast: failed to load bundle '%s': %s\n",
-                         g_rt_bundle.path.c_str(), err.c_str());
-            return;
-        }
-        g_rt_bundle.loaded = true;
-        const char* prof_env = std::getenv("OPENCAST_PROFILE");
-        std::string req_prof = (prof_env && *prof_env) ? std::string(prof_env) : std::string();
-        if (req_prof.empty() && opt_profile && *opt_profile && str_to_lower(opt_profile) != "auto") {
-            req_prof = opt_profile;
-        }
-        const ocast::ProfilePolicy* pp = g_rt_bundle.file.policy.resolve_profile(req_prof, false, "");
-        if (pp) {
-            g_rt_bundle.profile        = *pp;
-            g_rt_bundle.active_profile = pp->name;
-        } else {
-            g_rt_bundle.active_profile = g_rt_bundle.file.policy.default_profile;
-        }
-        std::fprintf(stderr,
-                     "opencast: loaded bundle %s (%zu tensors, low_rank_rank=%d, k_protos=%d, "
-                     "route_te=%d, ttc=%d, profile=%s)\n",
-                     g_rt_bundle.path.c_str(), g_rt_bundle.file.tensors.size(),
-                     g_rt_bundle.file.policy.low_rank_rank, g_rt_bundle.file.policy.k_protos,
-                     (int)(!g_rt_bundle.file.policy.think_exit_by_route.empty()),
-                     (int)g_rt_bundle.file.policy.multi_stream_ttc.enabled,
-                     g_rt_bundle.active_profile.c_str());
-    } else if (opt_profile && *opt_profile && str_to_lower(opt_profile) != "auto") {
-        const char* prof_env = std::getenv("OPENCAST_PROFILE");
-        if (!prof_env || !*prof_env) {
-            if (const auto* pp = g_rt_bundle.file.policy.resolve_profile(opt_profile, false, "")) {
-                g_rt_bundle.profile        = *pp;
-                g_rt_bundle.active_profile = pp->name;
-            }
-        }
+bool valid_bundle_shapes(const ocast::BundleFile& file) {
+    const auto& policy = file.policy;
+    const auto* mean = file.find("router.mu");
+    if (!mean || !mean->ndim || policy.hc < 1 || policy.hc > 8 ||
+        policy.n_routes < 1 || policy.n_routes > 16 || policy.n_experts < 1 || policy.n_experts > 16 ||
+        policy.low_rank_rank < 0 || policy.low_rank_rank > 8 || policy.ood_rank < 0 ||
+        policy.k_protos < 1 || policy.k_protos > 8 || policy.token_gates.size() > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
+        return false;
+    const uint64_t width = mean->dims[mean->ndim - 1] * policy.hc;
+    const auto matches = [&](const std::string& name, uint64_t elements) {
+        const auto* tensor = file.find(name);
+        return tensor && tensor->numel() == elements;
+    };
+    if (mean->numel() != width || !matches("router.w", policy.n_routes * width) ||
+        (policy.ood_rank && !matches("router.ood_basis", policy.ood_rank * width)) ||
+        (file.find("router.ood_whiten") && !matches("router.ood_whiten", width)) ||
+        (file.find("router.ood_inv_std") && !matches("router.ood_inv_std", width))) return false;
+    const auto valid_band = [](int32_t first, int32_t last) {
+        return first >= 0 && first <= last && last < OPENCAST_MAX_MODEL_LAYERS;
+    };
+    if (!valid_band(policy.layer_first, policy.layer_last)) return false;
+    const uint64_t directions = policy.n_experts * width;
+    for (int32_t layer = policy.layer_first; layer <= policy.layer_last; ++layer) {
+        const auto suffix = std::to_string(layer);
+        if (!matches("direction." + suffix, directions)) return false;
+        if (policy.low_rank_rank &&
+            (!matches("lowrank.u." + suffix, directions * policy.low_rank_rank) ||
+             !matches("lowrank.v." + suffix, directions * policy.low_rank_rank) ||
+             !matches("lowrank.b." + suffix, policy.n_experts * policy.hc * policy.low_rank_rank))) return false;
     }
+    const auto gates = static_cast<int32_t>(policy.token_gates.size());
+    if (gates && ((!matches("tgate.mu", width) && !matches("tgate.mu", gates * width)) ||
+                  !matches(file.find("tgate.c_mp") ? "tgate.c_mp" : "tgate.c", gates * width * policy.k_protos)))
+        return false;
+    for (int32_t gate = 0; gate < gates; ++gate) {
+        int32_t first, last;
+        policy.resolve_gate_bounds(gate, &first, &last);
+        if (!valid_band(first, last)) return false;
+    }
+    return true;
 }
 
+int ensure_bundle_loaded_locked(const char* opt_bundle, const char* opt_profile) {
+    const char* env_b = std::getenv("OPENCAST_BUNDLE");
+    const char* path = env_b && *env_b ? env_b : opt_bundle;
+    const char* env_p = std::getenv("OPENCAST_PROFILE");
+    const char* profile = env_p && *env_p ? env_p : opt_profile;
+    const bool explicit_profile = profile && *profile && str_to_lower(profile) != "auto";
+    if (g_rt_bundle.loaded) {
+        // A process owns a single bundle. Never silently bind another model's policy.
+        if (path && *path && g_rt_bundle.path != path) return RAD_E_INVAL;
+        if (!explicit_profile) return RAD_OK;
+        const auto* pp = g_rt_bundle.file.policy.resolve_profile(profile, false, "");
+        if (!pp) {
+            std::fprintf(stderr, "opencast: unknown profile '%s'\n", profile);
+            return RAD_E_INVAL;
+        }
+        g_rt_bundle.profile = *pp;
+        g_rt_bundle.active_profile = pp->name;
+        return RAD_OK;
+    }
+    if (!path || !*path) return RAD_OK;
+    ocast::RuntimeBundle bundle;
+    bundle.path = path;
+    std::string err;
+    if (ocast::load_file(path, &bundle.file, &err) != 0) {
+        std::fprintf(stderr, "opencast: failed to load bundle '%s': %s\n", path, err.c_str());
+        return RAD_E_INVAL;
+    }
+    if (!valid_bundle_shapes(bundle.file)) {
+        std::fprintf(stderr, "opencast: inconsistent CAST policy or tensor dimensions in %s\n", path);
+        return RAD_E_INVAL;
+    }
+    const auto* pp = bundle.file.policy.resolve_profile(explicit_profile ? profile : "", false, "");
+    if (explicit_profile && !pp) {
+        std::fprintf(stderr, "opencast: unknown profile '%s'\n", profile);
+        return RAD_E_INVAL;
+    }
+    if (pp) bundle.profile = *pp;
+    bundle.active_profile = pp ? pp->name : bundle.file.policy.default_profile;
+    bundle.loaded = bundle.attempted = true;
+    g_rt_bundle = std::move(bundle);
+    std::fprintf(stderr,
+                 "opencast: loaded bundle %s (%zu tensors, low_rank_rank=%d, k_protos=%d, "
+                 "route_te=%d, ttc_policy=%d, profile=%s)\n",
+                 g_rt_bundle.path.c_str(), g_rt_bundle.file.tensors.size(),
+                 g_rt_bundle.file.policy.low_rank_rank, g_rt_bundle.file.policy.k_protos,
+                 (int)(!g_rt_bundle.file.policy.think_exit_by_route.empty()),
+                 (int)g_rt_bundle.file.policy.multi_stream_ttc.enabled,
+                 g_rt_bundle.active_profile.c_str());
+    return RAD_OK;
+}
+
+#ifndef _WIN32
 void ensure_ttc_gateway_started_locked(const RadParam* p, int np, int rank) {
     if (rank != 0 || g_ttc_gateway.running() || !g_rt_bundle.loaded) return;
     int64_t ttc_port = 0;
@@ -491,6 +542,7 @@ void ensure_ttc_gateway_started_locked(const RadParam* p, int np, int rank) {
                  g_rt_bundle.file.policy.multi_stream_ttc.n_streams,
                  g_rt_bundle.file.policy.multi_stream_ttc.routes.size());
 }
+#endif
 
 #ifdef OCAST_WITH_HIP
 struct LayerGpuBuffers {
@@ -707,6 +759,9 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
     db->min_margin = pol.min_margin;
     db->refcount   = 1;
 
+    // Remember failures for optional tables too. Null normally means that the
+    // policy did not request a feature, never that a requested upload failed.
+    bool upload_ok = true;
     std::string err;
     /* 1. Upload router table: [mu (hn), w (n_routes * hn), bias (n_routes)] */
     if (const auto* r_w_t = bf.find("router.w"); r_mu_t && r_w_t && db->n_routes > 0) {
@@ -871,7 +926,7 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
                                      (size_t)RAD_CONTROL_VECTOR_MAX_TOKEN_GATES *
                                      (size_t)OPENCAST_PID_HIST_CAP * 2u;
             if (hipMalloc(&db->d_slot_ema_hist, ema_elems * sizeof(float)) == hipSuccess) {
-                (void)hipMemset(db->d_slot_ema_hist, 0, ema_elems * sizeof(float));
+                upload_ok &= hipMemset(db->d_slot_ema_hist, 0, ema_elems * sizeof(float)) == hipSuccess;
             }
             db->has_gate_ema = (db->d_gate_ema_cfg != nullptr && db->d_slot_ema_hist != nullptr) ? 1 : 0;
         }
@@ -882,7 +937,10 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
             gguard[(size_t)g] = pol.token_gates[(size_t)g].guard_suspend_mask;
             if (gguard[(size_t)g] != 0u) any_gate_guard = true;
         }
-        if (any_gate_guard) db->d_gate_guard_mask = hip_upload_u32(gguard);
+        if (any_gate_guard) {
+            db->d_gate_guard_mask = hip_upload_u32(gguard);
+            upload_ok &= db->d_gate_guard_mask != nullptr;
+        }
 
         std::vector<float> inh_mat = pol.resolved_gate_inhibit_matrix();
         bool any_inh = false;
@@ -896,7 +954,10 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
                 }
             }
         }
-        if (any_inh) db->d_gate_inhibit = hip_upload_f32(inh_mat);
+        if (any_inh) {
+            db->d_gate_inhibit = hip_upload_f32(inh_mat);
+            upload_ok &= db->d_gate_inhibit != nullptr;
+        }
     }
 
     if (db->n_experts > 0 && !pol.expert_guard_suspend_mask.empty()) {
@@ -906,7 +967,10 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
             eguard[(size_t)e] = pol.expert_guard_suspend_mask[(size_t)e];
             if (eguard[(size_t)e] != 0u) any_exp_guard = true;
         }
-        if (any_exp_guard) db->d_exp_guard_mask = hip_upload_u32(eguard);
+        if (any_exp_guard) {
+            db->d_exp_guard_mask = hip_upload_u32(eguard);
+            upload_ok &= db->d_exp_guard_mask != nullptr;
+        }
     }
     db->cond_probe_mask      = pol.cond_probe_gate_mask();
     db->require_cond_gmask   = pol.require_cond_gate_mask();
@@ -956,27 +1020,27 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
         {
             std::vector<int32_t> neg_ones((size_t)OPENCAST_MAX_PLUGIN_SLOTS, -1);
             if (hipMalloc(&db->d_slot_route, neg_ones.size() * sizeof(int32_t)) == hipSuccess) {
-                (void)hipMemcpy(db->d_slot_route, neg_ones.data(),
-                                neg_ones.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+                upload_ok &= hipMemcpy(db->d_slot_route, neg_ones.data(),
+                                neg_ones.size() * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess;
             }
             if (hipMalloc(&db->d_slot_think_route, neg_ones.size() * sizeof(int32_t)) == hipSuccess) {
-                (void)hipMemcpy(db->d_slot_think_route, neg_ones.data(),
-                                neg_ones.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+                upload_ok &= hipMemcpy(db->d_slot_think_route, neg_ones.data(),
+                                neg_ones.size() * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess;
             }
             if (hipMalloc(&db->d_slot_blend_route2, neg_ones.size() * sizeof(int32_t)) == hipSuccess) {
-                (void)hipMemcpy(db->d_slot_blend_route2, neg_ones.data(),
-                                neg_ones.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+                upload_ok &= hipMemcpy(db->d_slot_blend_route2, neg_ones.data(),
+                                neg_ones.size() * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess;
             }
         }
         if (hipMalloc(&db->d_slot_blend_w2, (size_t)OPENCAST_MAX_PLUGIN_SLOTS * sizeof(float)) == hipSuccess) {
-            (void)hipMemset(db->d_slot_blend_w2, 0, (size_t)OPENCAST_MAX_PLUGIN_SLOTS * sizeof(float));
+            upload_ok &= hipMemset(db->d_slot_blend_w2, 0, (size_t)OPENCAST_MAX_PLUGIN_SLOTS * sizeof(float)) == hipSuccess;
         }
         if (hipMalloc(&db->d_slot_difficulty, (size_t)OPENCAST_MAX_PLUGIN_SLOTS * sizeof(float)) == hipSuccess) {
-            (void)hipMemset(db->d_slot_difficulty, 0, (size_t)OPENCAST_MAX_PLUGIN_SLOTS * sizeof(float));
+            upload_ok &= hipMemset(db->d_slot_difficulty, 0, (size_t)OPENCAST_MAX_PLUGIN_SLOTS * sizeof(float)) == hipSuccess;
         }
         const size_t true_pid_elems = (size_t)OPENCAST_MAX_PLUGIN_SLOTS * (size_t)OPENCAST_PID_HIST_CAP * 2u;
         if (hipMalloc(&db->d_slot_true_pid, true_pid_elems * sizeof(float)) == hipSuccess) {
-            (void)hipMemset(db->d_slot_true_pid, 0, true_pid_elems * sizeof(float));
+            upload_ok &= hipMemset(db->d_slot_true_pid, 0, true_pid_elems * sizeof(float)) == hipSuccess;
         }
         std::vector<float> route_te;
         if (build_route_te_table(pol, &route_te)) {
@@ -984,11 +1048,11 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
             db->has_route_te   = (db->d_route_te_cfg != nullptr) ? 1 : 0;
         }
         if (hipMalloc(&db->d_row_fp, (size_t)OPENCAST_MAX_ROW_FP * sizeof(float)) == hipSuccess) {
-            (void)hipMemset(db->d_row_fp, 0, (size_t)OPENCAST_MAX_ROW_FP * sizeof(float));
+            upload_ok &= hipMemset(db->d_row_fp, 0, (size_t)OPENCAST_MAX_ROW_FP * sizeof(float)) == hipSuccess;
         }
         const size_t ring_elems = (size_t)OPENCAST_MAX_PLUGIN_SLOTS * (size_t)OPENCAST_LOOP_RING_LEN;
         if (hipMalloc(&db->d_slot_fp_ring, ring_elems * sizeof(float)) == hipSuccess) {
-            (void)hipMemset(db->d_slot_fp_ring, 0, ring_elems * sizeof(float));
+            upload_ok &= hipMemset(db->d_slot_fp_ring, 0, ring_elems * sizeof(float)) == hipSuccess;
         }
     }
 
@@ -1167,10 +1231,19 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
                 gsteer[g * 4 + 3] = g_cos;
             }
             lb.d_tv     = hip_upload_f32(tv);
-            if (any_tv2) lb.d_tv2 = hip_upload_f32(tv2);
+            if (any_tv2) {
+                lb.d_tv2 = hip_upload_f32(tv2);
+                upload_ok &= lb.d_tv2 != nullptr;
+            }
             lb.d_gsteer = hip_upload_f32(gsteer);
         }
         db->layers[lid] = lb;
+        if ((has_cast && (!lb.d_v || !lb.d_ecfg || (db->lr_rank && (!lb.d_lr_u || !lb.d_lr_v || !lb.d_lr_b)) ||
+                          (exp_rho_t && !lb.d_exp_rho) || (exp_ss_t && !lb.d_exp_sscale))) ||
+            (has_tg && (!lb.d_tv || !lb.d_gsteer))) {
+            free_device_bundle(db);
+            return nullptr;
+        }
         if (lid >= 0 && lid < OPENCAST_MAX_MODEL_LAYERS) {
             auto& lv      = db->layer_table.layers[lid];
             lv.present    = true;
@@ -1195,6 +1268,21 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
     db->layer_table.cast_stride_bytes  = (db->n_experts > 0) ? ((size_t)db->n_experts * (size_t)hn * sizeof(float)) : 0;
     db->layer_table.tgate_stride_bytes = (db->n_gates > 0)   ? ((size_t)db->n_gates   * (size_t)hn * sizeof(float)) : 0;
 
+    if (!upload_ok || !db->d_rtbl || (db->ood_rank && !db->d_ood_b) ||
+        (ois && !db->d_ood_is) || (bf.find("router.think_w") && !db->d_think_rtbl) ||
+        (bf.find("router.mlp_p") && !db->d_mlp_tbl) ||
+        (pol.any_gate_ema_or_hysteresis() && !db->has_gate_ema) ||
+        (pol.think_exit.enabled && !pol.think_exit_by_route.empty() && !db->has_route_te) ||
+        !db->d_slot_ood_scale || !db->d_slot_pos || !db->d_slot_proposed ||
+        !db->d_slot_fp_len || !db->d_slot_fp_proposed || !db->d_slot_skip_answer ||
+        !db->d_slot_cond_latch || !db->d_slot_guard_flags || !db->d_slot_route ||
+        !db->d_slot_think_route || !db->d_slot_blend_route2 || !db->d_slot_blend_w2 ||
+        !db->d_slot_difficulty || !db->d_slot_true_pid || !db->d_row_fp || !db->d_slot_fp_ring ||
+        (db->n_gates && (!db->d_gtbl || !db->d_gcfg || (bf.find("gate.rho") && !db->d_gate_rho) ||
+                         (bf.find("gate.stream_scale") && !db->d_gate_sscale)))) {
+        free_device_bundle(db);
+        return nullptr;
+    }
     g_dev_bundles[dev] = db;
     std::fprintf(stderr,
                  "opencast: uploaded .ocast to GPU %d (n=%lld, hc=%lld, routes=%d, experts=%d, gates=%d, r=%d, K=%d, cast=%d..%d, tgate=%d..%d, layers=%zu, profile=%s)\n",
@@ -1208,8 +1296,9 @@ template <int OP_KIND>
 int opencast_init_dev_op(const RadParam* p, int np, int rank, int /*world*/, void** out_inst) {
     *out_inst = nullptr;
     std::lock_guard<std::mutex> lk(g_rt_mu);
-    ensure_bundle_loaded_locked(param_s(p, np, "option.bundle"),
-                                param_s(p, np, "option.profile"));
+    const int status = ensure_bundle_loaded_locked(param_s(p, np, "option.bundle"),
+                                                   param_s(p, np, "option.profile"));
+    if (status != RAD_OK) return status;
     if (!g_rt_bundle.loaded) return RAD_OK;
 
     const int64_t M  = param_i(p, np, "M", 0);
@@ -1218,22 +1307,31 @@ int opencast_init_dev_op(const RadParam* p, int np, int rank, int /*world*/, voi
     const auto& pol = g_rt_bundle.file.policy;
     const auto* ref_t = g_rt_bundle.file.find("router.mu");
     if (!ref_t) ref_t = g_rt_bundle.file.find("tgate.mu");
-    if (!ref_t || ref_t->ndim < 1) return RAD_OK;
+    if (!ref_t || ref_t->ndim < 1) return RAD_E_SHAPE;
     const int64_t bn = (int64_t)ref_t->dims[ref_t->ndim - 1];
-    if (OP_KIND == 5) {
-        const int64_t ng = param_i(p, np, "n_gates", 0);
-        if (ng != (int64_t)pol.token_gates.size()) return RAD_OK;
-    } else {
-        if (n != bn || hc != pol.hc) return RAD_OK;  /* Different model/test: fall back to RadArgs::t[]. */
+    const auto gates = static_cast<int64_t>(pol.token_gates.size());
+    if ((OP_KIND != 5 && (n != bn || hc != pol.hc)) ||
+        param_i(p, np, "n_routes", pol.n_routes) != pol.n_routes ||
+        param_i(p, np, "n_experts", pol.n_experts) != pol.n_experts ||
+        param_i(p, np, "n_gates", gates) != gates ||
+        param_i(p, np, "max_slots", 1) > OPENCAST_MAX_PLUGIN_SLOTS) {
+        std::fprintf(stderr, "opencast: bundle does not match graph dimensions for op %d\n", OP_KIND);
+        return RAD_E_SHAPE;
     }
 
     int dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess) return RAD_OK;
+    if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
     DeviceBundle* db = get_or_upload_device_bundle(dev);
-    if (!db) return RAD_OK;
+    if (!db) {
+        std::fprintf(stderr, "opencast: incomplete bundle upload on GPU %d\n", dev);
+        return RAD_E_DEVICE;
+    }
 
-    /* Start embedded TTC gateway once device 0's mapped telemetry ring is registered. */
+#ifndef _WIN32
     ensure_ttc_gateway_started_locked(p, np, rank);
+#else
+    (void)rank;
+#endif
 
     auto* bi = new ocast::BoundOpInstance();
     bi->op_kind              = OP_KIND;
@@ -1397,9 +1495,14 @@ void opencast_fini_dev_op(void* inst) {
 int opencast_init_host_op(const RadParam* p, int np, int rank, int /*world*/, void** out_inst) {
     *out_inst = nullptr;
     std::lock_guard<std::mutex> lk(g_rt_mu);
-    ensure_bundle_loaded_locked(param_s(p, np, "option.bundle"),
-                                param_s(p, np, "option.profile"));
+    const int status = ensure_bundle_loaded_locked(param_s(p, np, "option.bundle"),
+                                                   param_s(p, np, "option.profile"));
+    if (status != RAD_OK) return status;
+#ifndef _WIN32
     ensure_ttc_gateway_started_locked(p, np, rank);
+#else
+    (void)rank;
+#endif
     return RAD_OK;
 }
 
@@ -1482,16 +1585,19 @@ namespace ocast {
 
 int plugin_open() {
     std::lock_guard<std::mutex> lk(g_rt_mu);
-    ensure_bundle_loaded_locked(nullptr, nullptr);
-#ifndef OCAST_WITH_HIP
+    const int status = ensure_bundle_loaded_locked(nullptr, nullptr);
+    if (status != RAD_OK) return status;
+#if !defined(OCAST_WITH_HIP) && !defined(_WIN32)
     ensure_ttc_gateway_started_locked(nullptr, 0, 0);
 #endif
     return RAD_OK;
 }
 
 void plugin_close() {
+#ifndef _WIN32
     /* Stop embedded TTC gateway before acquiring g_rt_mu / freeing telemetry memory. */
     g_ttc_gateway.stop();
+#endif
     std::lock_guard<std::mutex> lk(g_rt_mu);
     ocast::set_active_route_telemetry(nullptr);
 #ifdef OCAST_WITH_HIP

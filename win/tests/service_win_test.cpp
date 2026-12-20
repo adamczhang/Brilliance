@@ -533,6 +533,96 @@ TEST(service_control_stop_before_the_engine_registers) {
 }
 
 /* ------------------------------------------------------------------ the real radiance.exe */
+/* Runtime review 2026-12-18, finding 7c: the pump and the console's stop watcher were detached
+ * threads that could call the Control after its owner had returned. */
+TEST(service_helpers_pump_ends_at_finish_not_after_its_period) {
+    std::atomic<int> steps{0};
+    std::atomic<int64_t> last_ms{-1};
+    {
+        svc::Helpers h;
+        h.start_pump([&](int64_t ms) { last_ms.store(ms); steps.fetch_add(1); return true; }, 20);
+        h.start_pump([&](int64_t) { steps.fetch_add(1000); return true; }, 20);   // one pump: ignored
+        for (int i = 0; steps.load() < 3 && i < 500; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(steps.load() >= 3);
+        CHECK(steps.load() < 1000);
+        CHECK(last_ms.load() >= 20);
+        h.finish();
+        const int at_finish = steps.load();
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        CHECK_EQ(steps.load(), at_finish);   // joined: no step after finish() returned
+        h.start_pump([&](int64_t) { steps.fetch_add(1000); return true; }, 1);   // nothing after finish
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK_EQ(steps.load(), at_finish);
+    }
+    // A pump in the middle of a long period is woken, not waited out (it slept the two seconds).
+    std::atomic<int> late{0};
+    svc::Helpers slow;
+    slow.start_pump([&](int64_t) { late.fetch_add(1); return true; }, 60000);
+    const auto t0 = std::chrono::steady_clock::now();
+    slow.finish();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(ms < 5000);
+    CHECK_EQ(late.load(), 0);
+    // A pump whose step says STOPPED leaves by itself, and finish() still returns.
+    std::atomic<int> once{0};
+    svc::Helpers ends;
+    ends.start_pump([&](int64_t) { once.fetch_add(1); return false; }, 10);
+    for (int i = 0; once.load() < 1 && i < 500; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    ends.finish();
+    CHECK_EQ(once.load(), 1);
+}
+
+TEST(service_helpers_watch_calls_once_on_its_event_and_never_after_finish) {
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    REQUIRE(ev != nullptr);
+    std::atomic<int> calls{0};
+    {
+        svc::Helpers h;
+        h.watch(ev, [&] { calls.fetch_add(1); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK_EQ(calls.load(), 0);
+        SetEvent(ev);
+        for (int i = 0; calls.load() < 1 && i < 500; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK_EQ(calls.load(), 1);
+        h.finish();
+    }
+    ResetEvent(ev);
+    calls.store(0);
+    {
+        // Never set: finish() ends the wait and the function is not called, then or later.
+        svc::Helpers h;
+        h.watch(ev, [&] { calls.fetch_add(1); });
+        const auto t0 = std::chrono::steady_clock::now();
+        h.finish();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(ms < 5000);
+        SetEvent(ev);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK_EQ(calls.load(), 0);
+    }
+    ResetEvent(ev);
+    {
+        // A stop that starts the pump from the watcher's own thread while the owner finishes: the
+        // service's console stop does exactly this (control() -> stop_begun -> start_pump).
+        svc::Helpers h;
+        std::atomic<int> pumped{0};
+        h.watch(ev, [&] {
+            calls.fetch_add(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            h.start_pump([&](int64_t) { pumped.fetch_add(1); return true; }, 5);
+        });
+        SetEvent(ev);
+        for (int i = 0; calls.load() < 1 && i < 500; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        h.finish();   // returns: no deadlock with the watcher entering start_pump
+        const int at_finish = pumped.load();
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        CHECK_EQ(pumped.load(), at_finish);
+        CHECK_EQ(calls.load(), 1);
+    }
+    CloseHandle(ev);
+}
+
 TEST(service_console_run_serves_and_stops_through_the_service_path) {
     const std::string dir = win_path(radtest::tmp_path("svc-a"));
     rad::os::make_dirs(dir);

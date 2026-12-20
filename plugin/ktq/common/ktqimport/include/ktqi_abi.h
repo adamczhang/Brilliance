@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Hero422, keptn42, and the radiance contributors */
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42 */
 /* ktqi_abi.h -- the interface of KTQ's dense linear, `ktqi_dense`: its schema, its operand positions, the
  * weight planes it reads (include/ktqi_encoding.h), and one parse of its geometry. Header-only C.
  *
@@ -161,6 +163,7 @@ static inline const RadOpSchema* ktqi_schema_at(int i) {
         { "limit",    RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "post",     RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "scale",    RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "post_eps", RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
     };
     static const RadOperandSpec aq_opd[KTQI_AQ_N_OPD] = {
         { "x",      RAD_OPD_IN,     0 },

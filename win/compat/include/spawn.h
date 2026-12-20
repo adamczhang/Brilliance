@@ -6,7 +6,17 @@
  * buffer of its own. No other file action and no attributes (attr must be null). The child's pid
  * is its Windows process id; waitpid() (sys/wait.h) waits on it, or on any child for pid -1, and
  * reports its exit code, or for a crash the NTSTATUS (0xC0000005 ...), which WIFSIGNALED reads as
- * "signalled". */
+ * "signalled".
+ *
+ * ONE DIFFERENCE FROM POSIX, ON PURPOSE: the child gets descriptors 0, 1 and 2 (this process's, or
+ * the ones the dup2 actions name) and NO other open descriptor or handle of this process. POSIX
+ * passes every descriptor not marked close-on-exec; on Windows that keeps files undeletable and
+ * pipes open for as long as the child lives, and no caller passes a child anything else.
+ *
+ * A dup2 of a descriptor that is not open makes posix_spawn return EBADF. A child is reported by
+ * waitpid once: a second call for it, from this thread or another, is -1 with ECHILD.
+ * posix_spawnp starts `file`: a bare name is searched for as Windows searches for a program, with
+ * .exe added when it has no extension. */
 #pragma once
 #include "brl_compat.h"
 

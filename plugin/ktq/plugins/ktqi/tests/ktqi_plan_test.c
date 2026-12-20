@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors */
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42
+ * SPDX-FileCopyrightText: Copyright 2026 rkcth */
 /* ktqi_plan_test.c -- ktqi_plan.h against the oracle (common/ktqi_decode.c), on the host: for every fractional
  * rate (m even, 2..126, m % 16 != 0), every lane and both runs, the lane's extraction exactly as the device does it
  * (alignbit of words woff, a third word and `mid` past KA 4, ubfe at off, the salt XOR) must give the oracle's state

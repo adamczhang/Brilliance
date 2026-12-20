@@ -3,6 +3,7 @@
 #include "../brt/startup_log_win32.h"
 #include <fcntl.h>
 #include "../../core/place/host_admit.h"
+#include <aclapi.h>
 #include <cstdio>
 #include <string>
 
@@ -28,6 +29,55 @@ static bool child(const std::wstring& name, const wchar_t* mode) {
 }
 
 #define EXPECT(x) do { if (!(x)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #x); return 1; } } while (0)
+
+// An event made the way another account's would look to this one: `sddl` is all this process gets.
+static HANDLE held_with(const std::wstring& name, const wchar_t* sddl) {
+    brl::brt::LoadSecurity security(sddl);
+    if (security.error()) return nullptr;
+    return CreateEventW(security.attributes(), TRUE, FALSE, name.c_str());
+}
+
+static bool is_sid(PSID sid, WELL_KNOWN_SID_TYPE type) {
+    BYTE buf[SECURITY_MAX_SID_SIZE];
+    DWORD n = sizeof buf;
+    return CreateWellKnownSid(type, nullptr, buf, &n) && EqualSid(sid, buf);
+}
+
+// The reservation's DACL: full access for SYSTEM, Administrators and the owner; SYNCHRONIZE and
+// nothing else for other authenticated accounts; no other entry (runtime review finding 11).
+static int check_dacl(const std::wstring& name) {
+    HANDLE seen = OpenEventW(READ_CONTROL, FALSE, name.c_str());
+    EXPECT(seen);
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    EXPECT(GetSecurityInfo(seen, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr,
+                           &sd) == ERROR_SUCCESS);
+    CloseHandle(seen);
+    EXPECT(dacl);
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    EXPECT(GetSecurityDescriptorControl(sd, &control, &revision) && (control & SE_DACL_PROTECTED));
+    int others = 0, full = 0;
+    for (DWORD i = 0; i < dacl->AceCount; ++i) {
+        void* raw = nullptr;
+        EXPECT(GetAce(dacl, i, &raw));
+        auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+        EXPECT(ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE);
+        PSID sid = &ace->SidStart;
+        if (is_sid(sid, WinAuthenticatedUserSid)) {
+            EXPECT(ace->Mask == SYNCHRONIZE);
+            ++others;
+        } else {
+            EXPECT(is_sid(sid, WinLocalSystemSid) || is_sid(sid, WinBuiltinAdministratorsSid) ||
+                   is_sid(sid, WinCreatorOwnerRightsSid));
+            EXPECT(ace->Mask == EVENT_ALL_ACCESS);
+            ++full;
+        }
+    }
+    LocalFree(sd);
+    EXPECT(others == 1 && full == 3);
+    return 0;
+}
 
 int wmain(int argc, wchar_t** argv) {
     if (argc == 3) {
@@ -85,6 +135,38 @@ int wmain(int argc, wchar_t** argv) {
     EXPECT(child(name, L"exit"));
     LoadReservation retry;
     EXPECT(retry.claim(domain) == ERROR_SUCCESS);
+    EXPECT(check_dacl(name) == 0);
+    {
+        // ANOTHER ACCOUNT'S RESERVATION, as it looks from here: an event this process may wait on
+        // and no more (the owner's rights are cut to the same). CreateEventW is refused; the claim
+        // must still read it as busy. It used to return ERROR_ACCESS_DENIED: "cannot reserve".
+        const std::wstring other = name + L".other";
+        HANDLE h = held_with(other, L"D:P(A;;0x00100000;;;WD)(A;;0x00120000;;;OW)");
+        EXPECT(h);
+        SetLastError(ERROR_SUCCESS);
+        EXPECT(!CreateEventW(nullptr, TRUE, FALSE, other.c_str()) && GetLastError() == ERROR_ACCESS_DENIED);
+        LoadDomain theirs(other.c_str());
+        LoadReservation mine, follower;
+        EXPECT(mine.claim(theirs) == ERROR_ALREADY_EXISTS);
+        EXPECT(follower.join(theirs) == ERROR_SUCCESS);
+        CloseHandle(h);
+    }
+    {
+        // A name held by an object this process may not even wait on (a reservation another account
+        // made with a default DACL, or another program's): refused as ERROR_ACCESS_DENIED, which
+        // the engine reports as a load under another account. Free again once its holder is gone.
+        const std::wstring closed = name + L".closed";
+        HANDLE h = held_with(closed, L"D:P(A;;RC;;;OW)");
+        EXPECT(h);
+        LoadDomain theirs(closed.c_str());
+        {
+            LoadReservation mine;
+            EXPECT(mine.claim(theirs) == ERROR_ACCESS_DENIED);
+        }
+        CloseHandle(h);
+        LoadReservation mine;
+        EXPECT(mine.claim(theirs) == ERROR_SUCCESS);
+    }
     plan.avail -= plan.pins; // a settled server is already reflected in Available
     EXPECT(!rad::host_admit(plan).ok);
     plan.avail = plan.pins + plan.misc + plan.floor;

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ.
 /* embed_tq.hip -- the device row of embed_tq (embed_tq.h): one workgroup of 128 threads a token, one thread a
  * column of each 128-column block. The decode and the butterfly are the host row's, step for step (the same

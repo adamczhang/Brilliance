@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // test_r16.hip -- the R16 row order (ktqi_encoding.h version 3, the head): the layout hook gives an R16 encoding's
 // record the dtype KTQI_DT_TILES_R16, and the launch writes output s at row ktqi_r16_row(s, N). Usage:
 //   test_r16 KTQI.so

@@ -119,6 +119,12 @@ class LicenceChecksTest(unittest.TestCase):
                 self.assertEqual({k: v["verdict"] for k, v in results.items()},
                                  {"profile-scope": "pass", "runtime-licences": "pass"}, results)
 
+    def test_repeated_scope_section_cannot_hide_routes(self):
+        self.source[SCOPE] = b'{"profiles": {},' + self.source[SCOPE].lstrip()[1:]
+        result = self.checks()["profile-scope"]
+        self.assertEqual(result["verdict"], "fail")
+        self.assertIn("duplicate JSON key 'profiles'", result["reason"])
+
     def test_experimental_route_uses_licence_checks_without_a_support_label(self):
         scope = json.loads(self.source[SCOPE])
         scope["experimental"] = {"opt-in": {"models": {"tiny-route": "tiny-model"}}}
@@ -223,6 +229,15 @@ class LicenceChecksTest(unittest.TestCase):
             report = Report()
             check_licences(stage, root, report)
             return report
+
+    def test_indexed_plugin_attribution_is_required(self):
+        name = "plugin.THIRD_PARTY.md"
+        self.source[RUNTIME_INDEX] += f"`{name}`\n".encode()
+        self.assert_failure(self.checks(), "runtime-licences", name)
+        files = package_fixture(self.source, hip=False)
+        self.assertIn(name + " is required", "\n".join(self.audit(files).errors))
+        files[THIRD + "/" + name] = b"Third-party credits"
+        self.assertEqual(self.audit(files).errors, [])
 
     def test_cpu_only_package_audit(self):
         report = self.audit(package_fixture(self.source, hip=False))
@@ -378,10 +393,10 @@ class PluginAuditTest(unittest.TestCase):
         rep = self.package(drop={"share/radiance/kernels/libr4d.dll"})
         self.assertIn("libr4d.dll is missing", "\n".join(rep.errors))
 
-    def test_opencast_absent_from_catalog(self):
-        with (TOOLS.parent / "cmake/package.tsv").open(encoding="utf-8") as catalog:
-            projects = {line.split("\t", 1)[0] for line in catalog}
-        self.assertNotIn("opencast", projects)
+    def test_opencast_home_is_complete(self):
+        for path in ("kernels/opencast.dll", "python/ocast_cli.py"):
+            rep = self.package(drop={"share/radiance-opencast/" + path})
+            self.assertIn(path + " is missing", "\n".join(rep.errors))
 
     def test_looper_requires_both_homes(self):
         stock = "share/radiance/architectures/qwen4exp_fp8.dll"
@@ -407,6 +422,17 @@ class PluginAuditTest(unittest.TestCase):
         self.assertIn("libr4d_ernie55", text)
         self.assertIn("bailing_ktq.dll is missing", text)
 
+    def test_coder_private_kernel_and_host_importer(self):
+        for cpu in (True, False):
+            expected = expected_plugins(cpu)
+            self.assertIn("share/radiance/architectures/qwen4exp_gguf.dll", expected)
+            self.assertIn("share/radiance/quantizers/ggufimport.dll", expected)
+            self.assertEqual("share/radiance-q4g/kernels/q4g_kernels.dll" in expected, not cpu)
+            self.assertFalse(any(p.endswith(("q4g_ref.dll", "q4g_stub.dll")) for p in expected))
+        for stem in ("q4g_ref", "q4g_stub", "q4g_kernels"):
+            wrong = f"share/radiance/kernels/{stem}.dll"
+            self.assertIn("unexpected plugin file: " + wrong, "\n".join(self.package(extra={wrong}).errors))
+
     def test_nemochonk_stock_architectures_and_gpu_kernels(self):
         for cpu in (False, True):
             expected = expected_plugins(cpu)
@@ -414,7 +440,7 @@ class PluginAuditTest(unittest.TestCase):
                 path = f"share/radiance/architectures/{stem}.dll"
                 self.assertIn(path, expected)
                 self.assertIn(path + " is missing", "\n".join(self.package(drop={path}, cpu=cpu).errors))
-            for stem in ("nano_r4d", "ktqi"):
+            for stem in ("nano_r4d", "ktqi", "libr4d_nemochonk"):
                 self.assertEqual(f"share/radiance/kernels/{stem}.dll" in expected, not cpu)
 
     def test_cpu_package_requires_only_its_catalog(self):

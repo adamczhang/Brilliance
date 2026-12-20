@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42
  * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 // ktqi_a8q.hip.h -- the A8 activation quantiser's per-wave pieces (ktqi_a8.h's arithmetic on rotate128_math's values):
 // what ktqi_a8_prep.hip's actq / AQ kernels and the mad GEMV (ktqi_mad.hip.h) share, so a row's int8 values are the

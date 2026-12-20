@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
-// Derived from StillDeadcode/radiance arch/common (v2.9.0), modified for KTQ.
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // ktq_kernel_opts.h -- the kernel options a KTQ architecture plugin serves one model with.
 //
 // Some kernel settings want a value by file rather than one constant for every container: which
@@ -78,8 +78,11 @@ inline const KtqKoptDefaults& ktq_kopt_defaults(const char* arch) {
         { "bailing_ktq", 1, 0.0 },
         /* Nemotron-H 74B (nemotronh_ktq): automatic int8_verify up to 5.10 bpw (off at K6) */
         { "nemotronh_ktq", 0, 5.1 },
-        /* Nemotron-3.5-Embed/Rerank (nemotron35_embed_ktq): automatic int8_verify to 5.10 bpw (off at 6 bpw) */
+        /* Nemotron-3.5-Embed/Rerank/Decision (Ministral-3): automatic int8_verify to 5.10 bpw (off at 6 bpw) */
         { "nemotron35_embed_ktq", 0, 5.1 },
+        { "nemotron35_decision_ktq", 0, 5.1 },
+        /* Muse Glimmer 1.0 / 1.5 dense KTQ: automatic int8_verify to 5.10 bpw (off at 6 bpw) */
+        { "museglimmer_ktq", 0, 5.1 },
         { "*", 0, 0.0 },
     };
     const KtqKoptDefaults* any = nullptr;

@@ -15,6 +15,7 @@
 #include <initializer_list>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -65,7 +66,7 @@ static RadArgs make_args(std::vector<RadTensor>& ts, std::vector<RadParam>& ps) 
     a.world_size = 1;
     return a;
 }
-struct UselOut { std::vector<uint8_t> o, q, s; int rc = 0; };
+struct UselOut { std::vector<uint8_t> o, q; std::vector<float> s; int rc = 0; };
 struct UselWork {
     int64_t NR = 0, W = 513, pages = 0;
     std::vector<int32_t> table, used;       /* [NR, W] page ids, -1 padded; [NR] keys */
@@ -142,9 +143,13 @@ static int run_row(const KernelPlugin& pl, const RowCase& row) {
                 "tolerance rel<=2e-2, int8 codes within 1\n", row.rn, (long long)hd,
                 (long long)nq, (long long)nkv, (long long)bs);
     int failures = 0;
-    for (int kind : {0, 1, 2}) {
-        for (const int64_t NR : {64, 300}) {
-            const UselWork w = usel_work(NR, 3000, kind, (uint32_t)NR);
+    for (const int64_t NR : {64, 300}) {
+        // Kind 0 walks consecutive positions. At 3000 the last page is full;
+        // with 300 rows the last group sees that page both partial and full.
+        // At 64 rows the last group contains just one query.
+        for (const auto& [kind, ctx] : {std::pair{0, 3000}, {1, 3000}, {2, 3000},
+                                       {0, 3001}, {0, 3002}, {0, 3003}}) {
+            const UselWork w = usel_work(NR, ctx, kind, (uint32_t)NR);
             std::vector<uint8_t> kv((size_t)(w.pages * nkv * bs * rowb));
             for (size_t i = 0; i < kv.size(); i += (bytes ? 1 : 2)) {
                 const uint32_t x = st_mix32((uint32_t)i ^ 0x2468ace1u);
@@ -163,6 +168,19 @@ static int run_row(const KernelPlugin& pl, const RowCase& row) {
                     std::memcpy(rowp(pg, h, t) + rowb - 4, &ks, 2);
                     std::memcpy(rowp(pg, h, t) + rowb - 2, &vs, 2);
                 }
+            // Only the physical tail beyond the last query is unwritten. Poison
+            // V alone, using one head each for quiet NaN and positive infinity.
+            if (ctx % bs) {
+                const int32_t pg = w.page[ctx / bs];
+                for (int64_t h = 0; h < nkv; ++h) {
+                    const uint16_t poison = bytes ? (h ? 0x7c00 : 0x7e00) : (h ? 0x7f80 : 0x7fc0);
+                    for (int64_t t = ctx % bs; t < bs; ++t) {
+                        uint8_t* rp = rowp(pg, h, t);
+                        for (int64_t off = bytes ? rowb - 2 : 2 * hd; off < rowb; off += 2)
+                            std::memcpy(rp + off, &poison, 2);
+                    }
+                }
+            }
             auto kf = [&](int64_t page, int64_t h, int64_t t, int64_t e) -> float {
                 const uint8_t* rp = rowp(page, h, t);
                 if (i8) { _Float16 sc; std::memcpy(&sc, rp + 2 * hd, 2); return (float)(int8_t)rp[e] * (float)sc; }
@@ -267,7 +285,16 @@ static int run_row(const KernelPlugin& pl, const RowCase& row) {
                     out[form].o.resize(ob); out[form].q.resize(q8b);
                     st_memcpy(out[form].o.data(), d_o, ob, hipMemcpyDeviceToHost);
                     st_memcpy(out[form].q.data(), d_q8, q8b, hipMemcpyDeviceToHost);
+                    out[form].s.resize(sb / sizeof(float));
+                    st_memcpy(out[form].s.data(), d_s, sb, hipMemcpyDeviceToHost);
                     dfree_all();
+                    for (float scale : out[form].s) {
+                        if (!std::isfinite(scale) || scale <= 0) {
+                            std::fprintf(stderr, "FAIL %s ctx=%d pitch=%lld invalid output scale\n",
+                                         row.rn, ctx, (long long)W);
+                            return 1;
+                        }
+                    }
                 }
                 double worst = 0.0; int64_t qdiff = 0, live = 0; int printed = 0;
                 if (out[0].rc == RAD_OK && out[1].rc == RAD_OK) {
@@ -279,7 +306,8 @@ static int run_row(const KernelPlugin& pl, const RowCase& row) {
                             std::memcpy(&ub, &out[1].o[(size_t)((rh * hd + e) * 2)], 2);
                             const float fa = h_bf16(ua), fb = h_bf16(ub);
                             if (!std::isfinite(fa) || !std::isfinite(fb)) {
-                                std::fprintf(stderr, "FAIL %s non-finite output\n", row.rn);
+                                std::fprintf(stderr, "FAIL %s ctx=%d row=%lld h=%lld non-finite output\n",
+                                             row.rn, ctx, (long long)(rh / nq), (long long)(rh % nq));
                                 return 1;
                             }
                             top = std::max(top, std::max(std::fabs(fa), std::fabs(fb)));
@@ -305,8 +333,8 @@ static int run_row(const KernelPlugin& pl, const RowCase& row) {
                 }
                 const bool ok = out[0].rc == RAD_OK && out[1].rc == RAD_OK && worst < 2e-2 &&
                                 qdiff == 0 && live > 0;
-                std::printf("  %s  %s kind=%d NR=%lld outside=%d worst_rel=%.3g qdiff=%lld live=%lld rc=%d/%d\n",
-                            ok ? "ok  " : "FAIL", row.rn, kind, (long long)NR, outside, worst,
+                std::printf("  %s  %s kind=%d ctx=%d NR=%lld outside=%d worst_rel=%.3g qdiff=%lld live=%lld rc=%d/%d\n",
+                            ok ? "ok  " : "FAIL", row.rn, kind, ctx, (long long)NR, outside, worst,
                             (long long)qdiff, (long long)live, out[0].rc, out[1].rc);
                 if (!ok) ++failures;
             }
@@ -324,6 +352,15 @@ int main(int argc, char** argv) {
     const bool catalogue = !std::strcmp(argv[2], "--catalogue-only");
     if (!catalogue) {
         if (const int skip = rad_devtest::require_hip_device(argv[1])) return skip;
+#ifdef _WIN32
+        // The Windows RDNA3 build ships only the gfx1100 code object.
+        hipDeviceProp_t device{};
+        hipcheck(hipGetDeviceProperties(&device, 0), "device properties");
+        if (std::strncmp(device.gcnArchName, "gfx1100", 7) != 0) {
+            std::printf("card %s is not gfx1100: skipped\n", device.gcnArchName);
+            return 77;
+        }
+#endif
     }
     KernelPlugin r3d;
     if (!r3d.open(argv[1], false)) { std::fprintf(stderr, "cannot open %s\n", argv[1]); return 1; }

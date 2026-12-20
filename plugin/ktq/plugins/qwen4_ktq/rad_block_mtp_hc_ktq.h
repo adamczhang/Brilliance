@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode and the radiance contributors; KTQ/OOT adaptations Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
 /* rad_block_mtp_hc_ktq.h -- KTQ multi-token-prediction head for wide gated-residual
  * (HyperConn) streams in Qwen4-Exp / Qwen4-MoE.
  *
@@ -126,7 +128,8 @@ inline int MtpHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, 
     wt_lm = lm_head;
     rows = g.max_tok;
     depth = draft_depth;
-    ngroup = hc.hc;
+    /* Flat GemmaRMSNorm over the full [hc*n] wide row (matching vLLM/SGLang and stock v2.11.0). */
+    ngroup = 1;
     q2 = false;
     mtp_attn_i8 = false;
     mtp_sh_i8 = false;
@@ -701,7 +704,8 @@ inline int MtpHcDenseKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, in
     wt_lm = lm_head;
     rows = g.max_tok;
     depth = draft_depth;
-    ngroup = hc.hc;
+    /* Flat GemmaRMSNorm over the full [hc*n] wide row (matching vLLM/SGLang and stock v2.11.0). */
+    ngroup = 1;
     q2 = false;
     w_lm_rr = 0;
     op_rr_ext = 0;

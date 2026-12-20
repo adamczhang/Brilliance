@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 keptn42 and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42
  * Derived from turboderp/exllamav3 specification (MIT, clean-room C99 transcription), modified for KTQ. */
 /* ktqi_decode.h -- THE ORACLE for "ktqi" weights (include/ktqi_encoding.h): plain C99, slow and readable on purpose.
  * Every ktqi decoder (the quantiser's decode hook, the device rows' tests) is checked against this file.

@@ -11,6 +11,50 @@ See [upstream discussion](https://codeberg.org/StillDeadcode/radiance/issues/138
 `bbf93b222d9ca589f8c5242030ef29cf65c3dfa1`. Nano H385 uses the separate
 [keptn KTQ architecture](../ktq/UPSTREAM.md). Both use this project's device kernels.
 
+## Radiance 2.11.0, 2026-12-19
+
+Radiance 2.11.0 brought NemoChonk into stock as `arch/mistrallarge5`, with its kernels and
+references. This folder stays the Windows home, rebuilt against ABI 52. The stock arch is left out
+of the build. Under `BRL_NEMOCHONK_PLUGIN` (set in `libr4d/CMakeLists.txt`), libref's `ref_gdp`,
+`ref_sdsa` and `ref_wres` and libr4d's `r4d_gdp`, `r4d_attn_mqa_sparse_h256` and
+`r4d_quant_pow2_e4m3` units stay out, and so do the libr4d rows of every op this plugin claims.
+libr4d keeps stock's fused rows: `relu2_clamped_quant_fp8`, which stock's MoeQ declares for the
+routed experts, and the fused IQ8R `had_quant_i8g` forms. The stock version also has Pixtral
+vision, which this plugin lacks. Before this folder is retired, the stock version needs Windows
+qualification on Nano IQ8R, on Flash with logit-bias routing and on KTQ H385.
+
+Stock's `tests/declare_matrix_test.cpp` follows this plugin where `nano_r4d` is built: its NemoChonk
+cases load `nano_r4d` ahead of `libr4d`, model what `nemochonk-nano-iq8r-head.recipe` keeps in BF16
+(the MTP head, `ffn_latent_out`, `ffn_down_shexp`),
+run the head-MTP cases on one and two cards, and leave out the FP8-KV cases, which this
+architecture refuses.
+
+## Nano indexer and optional int8 head, 2026-12-18
+
+Windows port of the supplied [hazyumps/radiance update](https://codeberg.org/hazyumps/radiance/commit/8883f39bbb5f961594788899ed03bab6a591af1f)
+from `7b321246` through `8883f39bbb5f961594788899ed03bab6a591af1f`.
+Keep the Flash changes below when refreshing the Nano branch. Windows serves text only
+and sets `RAD_CHAIN_NONE` with or without MTP. Upstream chained timings do not qualify this port.
+
+* `dsa_token_score_fp8_h4` packs four heads per query and shares key tiles across
+  queries only for a single sequence. Flash uses `dsa_token_score_fp8_padded` at eight heads.
+* `dsa_token_select_nemo_i32` serves top 2048 at window zero for both. The planner supplies
+  parameters alone. Reserve up to 64 rows of scratch at 256 chunks of 4096 tokens per row,
+  even for a larger prefill band. At launch, split for at most 64 rows and 4 through 256
+  chunks when the actual table fits the supplied aligned scratch. Otherwise use batched
+  compaction. Strides and scratch arithmetic are 64-bit on Windows.
+* Keep `nano_r4d` ahead of `libr4d` in the kernel list. The first matching plugin wins.
+  The generic selector remains available in the shared DLL. The dedicated device test
+  exercises both DLLs, including scratch limits, ties, multiple sequences and Flash.
+* `data/recipes/nemochonk-nano-iq8r-head.recipe` adds one unrotated int8 `output.weight`
+  rule to the nine trunk rules. Each row has one BF16 scale per 128 input columns.
+  The embedding stays BF16. The trunk and serial draft share the same head, including
+  the original BF16 head when present. Declaration tests cover one and two ranks.
+  The recipe is optional and changes no preset.
+
+This intake is a source review. Windows compilation, device comparisons and checkpoint
+qualification remain pending.
+
 ## Flash text intake, 2026-12-18
 
 [Flash changes](https://codeberg.org/hazyumps/radiance/pulls/2) by Marek Wyborski,
@@ -48,9 +92,9 @@ The optional MTP preset uses two serial passes. Rotated sparse KV and vision rem
   Windows uses 64-bit strides and a separate scratch query in nano_r4d.
   The DLL claims its own ID. No stock architecture is shadowed.
 * `libr4d/` builds `nano_r4d` from the new GDP, wide residual, activation,
-  quantization and sparse attention units. The branch's padded DSA score row
-  covers the head counts missing from the shared scorer. Existing multiples of
-  16 through 64, index storage and selection stay in the shared library.
+  quantization and sparse attention units. The packed and padded DSA rows cover the head
+  counts missing from the shared scorer. Existing multiples of 16 through 64,
+  index storage and generic selection stay in the shared library.
   The common row vocabulary comes from `abi/rad_op_schemas.h`. The ABI layout
   stays unchanged. Device checks use dedicated binaries.
 * `libref/` and `libavx/` hold the GDP, sparse attention and residual sources.
@@ -68,7 +112,7 @@ The optional MTP preset uses two serial passes. Rotated sparse KV and vision rem
 * Windows packages include the plugin DLLs and text template. The
   [plugin status](../../docs/NEMOCHONK.md) describes the pending KTQ qualification.
 
-On update compare against the above branch tip, review the two existing private
+On update compare against the Nano and Flash revisions above, review the two existing private
 overlays' schema pins, then run the checkpoint, tokenizer, chat, reference,
 architecture, GDP and sparse attention regressions on the Windows build.
 Do not infer real-model qualification from generated fixtures.

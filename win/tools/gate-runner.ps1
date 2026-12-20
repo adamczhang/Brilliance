@@ -9,7 +9,7 @@
       -Plan <plan.json> -Zip <Brilliance-...-win64.zip> -Out <evidence folder> `
       [-Inputs <inputs.json>] [-Pkg <unpacked>] [-Source <build clone>] [-Criteria <criteria.json>] `
       [-AllowCards 3,9] [-SoloWindow '<note>'] [-BuildLease <folder>] [-LeaseWait 600] `
-      [-Only S2.docs_check,S3.package_check] [-KeepGoing] [-Resume] [-List]
+      [-Only S2.docs_check,S3.package_check] [-KeepGoing] [-Resume] [-List] [-Waivers <run folder>\waivers.json]
 
   Writes <Out>\evidence.json, <Out>\EVIDENCE.md and <Out>\logs\. Exit 0 ready, 1 fail, 2 incomplete,
   3 a usage error: read the verdict from EVIDENCE.md all the same.
@@ -34,6 +34,7 @@ param(
   [switch]$KeepGoing,
   [switch]$Resume,
   [switch]$List,
+  [string]$Waivers = '',
   [string]$Python = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -62,6 +63,7 @@ if ($Only.Count) { $argv += @('--only', ($Only -join ',')) }
 if ($KeepGoing) { $argv += '--keep-going' }
 if ($Resume) { $argv += '--resume' }
 if ($List) { $argv += '--list' }
+if ($Waivers) { $argv += @('--waivers', $Waivers) }
 
 # A native command's stderr line is not a failure: the code comes from $LASTEXITCODE, never from $?.
 $ErrorActionPreference = 'Continue'

@@ -60,8 +60,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 51 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 51, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 52 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 52, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -82,19 +82,20 @@ void print_table(const std::vector<Row>& rows) {
 
 #if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
 TEST(the_windows_loader_requires_the_current_abi_fingerprint) {
-    CHECK_EQ(RAD_ABI_VERSION, 51u);
-    CHECK_EQ(rad_abi_layout(), 0x9a22f6fcbbdfb824ull);
+    CHECK_EQ(RAD_ABI_VERSION, 52u);
+    CHECK_EQ(rad_abi_layout(), 0x93378f09242847a1ull);
     CHECK_EQ(rad_plugin_abi_layout(), rad_abi_layout());
     CHECK(!rad::plugin_abi_layout_matches(0xf522516bd1b5d30bull));
     CHECK(!rad::plugin_abi_layout_matches(0x9590ed9d8b3fea05ull));
     CHECK(rad::plugin_abi_layout_matches(rad_abi_layout()));
     CHECK(!rad::plugin_abi_layout_matches(0x9c9e47f4e54c4b19ull));
     CHECK(!rad::plugin_abi_layout_matches(0x7f149ddad09b7e69ull));
+    CHECK(!rad::plugin_abi_layout_matches(0x9a22f6fcbbdfb824ull));  /* ABI 51 (Radiance 2.10.1) */
 }
 
 TEST(the_windows_sdk_descriptor_is_bounded_and_identical_in_c_and_cpp) {
-    const uint8_t expected[] = { 'B','R','L','1', 28,0,0,0, 2,0,0,0, 51,0,0,0,
-                                 208,0,0,0, 240,0,0,0, 56,2,0,0 };
+    const uint8_t expected[] = { 'B','R','L','1', 28,0,0,0, 2,0,0,0, 52,0,0,0,
+                                 208,0,0,0, 240,0,0,0, 64,2,0,0 };
     for (auto query : { brl_plugin_sdk_v1, brl_write_plugin_sdk_v1 }) {
         uint8_t bytes[30];
         std::memset(bytes, 0xab, sizeof bytes);
@@ -140,7 +141,7 @@ TEST(the_first_bad_export_stops_the_windows_abi_check) {
     baseline = 49;
     check(AbiFailure::missing_version, 1, 0, "rad_plugin_abi_version");
     check(AbiFailure::version, 1, 1);
-    baseline = 51;
+    baseline = 52;
     check(AbiFailure::missing_sdk, 2, 1, "brl_plugin_sdk_v1");
     corrupt = 0;
     for (uint32_t bad : { 0u, 12u, 29u, UINT32_MAX }) {
@@ -355,7 +356,8 @@ TEST(the_slice_layer_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadBatch, prefill_tail_h), (size_t)552);
     CHECK_EQ(offsetof(RadBatch, layer_lo), (size_t)560);
     CHECK_EQ(offsetof(RadBatch, layer_hi), (size_t)564);
-    CHECK_EQ(sizeof(RadBatch), (size_t)568);
+    CHECK_EQ(offsetof(RadBatch, mm_cu), (size_t)568);            /* Radiance's ABI 52 field, after Brilliance's */
+    CHECK_EQ(sizeof(RadBatch), (size_t)576);
 }
 
 /* Forced alignment: RadAudioFormat's three fields sit past its old end (n_languages), so an

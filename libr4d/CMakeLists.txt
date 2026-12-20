@@ -107,6 +107,9 @@ set(R4D_UNITS
   # Unlimited-OCR's SAM tower: windowed attention with decomposed relative position.
   "r4d_sam_attn_bf16|"
   "r4d_nemotron_bf16|"
+  # NemoChonk-Nano's (mistrallarge5) elementwise ops: the clamped relu^2 between its expert GEMMs
+  # and the wide residual's read and write ports.
+  "r4d_nemochonk_elem_bf16|"
   # The image generator: attention over a paged prefix plus the pass's own rows, the causal
   # head_dim-128 dense form and the 1152-wide decoder head; plus the sampler, adaptive norm,
   # implicit-GEMM convolution and pixel ops.
@@ -132,6 +135,9 @@ set(R4D_UNITS
   "r4d_gdn_chunk_scan_k128_v128_c64_bf16|-mcumode"
   "r4d_gdn_kkt_solve_k128_c64_bf16|"
   "r4d_gdn_recurrent_update_k128_v128_bf16_fp32state|"
+  # NemoChonk's gated DeltaProduct: gdp_update (one wave a 32-row state slice) and gdp_chunk
+  # (the WY block with its exact-operand products on the matrix cores).
+  "r4d_gdp|"
   # The hyper-connection gated residual (in place of pre-norm plus residual add). hc_read is two
   # launches behind one entry point: the mix depends on every column of the low-rank waist, so it
   # needs a grid-wide barrier.
@@ -142,6 +148,10 @@ set(R4D_UNITS
   "r4d_mla_sink|"
   "r4d_hca|"
   "r4d_ernie_dsa|"
+  # NemoChonk's sparse attention: the head_dim-256 MQA core over per-row slots (bf16 and the
+  # 528-byte FP8 row) and its power-of-two E4M3 quantisers.
+  "r4d_attn_mqa_sparse_h256|"
+  "r4d_quant_pow2_e4m3|"
   # Mamba-2's selective state update (Nemotron-H), the KDA kernel's register layout.
   # The all-reduce kernels share one instance (peer scratch, IPC-equivalent pointers, per-block
   # flags, device sequence counters) set up by one rendezvous across ranks, so all entry points
@@ -151,6 +161,8 @@ set(R4D_UNITS
   "r4d_ar_gather_Nrank|"
   "r4d_ar_oneshot_2rank_exact|"
   # Hy4-flash's iHC junction behind the exact all-reduce (two ranks, four ranks).
+  # Brilliance: Radiance 2.11's r4d_ar_wres_i8g (NemoChonk's fused ar_wres_write forms) is left out;
+  # Windows keeps its own two-rank all-reduce (host-mailbox exchange, kept at the v2.11.0 merge).
   "r4d_ar_oneshot_2rank_wht6|"
   "r4d_ar_oneshot_Nrank_exact|"
   "r4d_ar_twoshot_Nrank_exact|"
@@ -227,6 +239,7 @@ set(R4D_UNITS
   # Routed MoE: router, scatter, the grouped expert GEMM and gather, in one unit because
   # the other three only feed the GEMM.
   "r4d_moe|"
+  "r4d_router_sigmoid|"
   # Inkling 2 loop controller and plane-copy fusions (device-only).
   "r4d_inkling|"
   # The GEMMs over llama.cpp's native blocks (GGUF imports): gemm_nt_ggml, moe_gemm_ggml,
@@ -259,6 +272,19 @@ set(R4D_UNITS
   "r4d_dfly|"
   "r4d_idx_util|"
 )
+
+# Brilliance (radiance-2110): Radiance 2.11 builds NemoChonk's device kernels into libr4d. Windows
+# keeps them in the nano_r4d plugin (plugin/nemochonk/UPSTREAM.md, "Radiance 2.11"), whose rows and
+# schemas differ (Flash's decay bound and logit-bias routing, 64-bit strides), so the rows of the ops it
+# claims are compiled out (BRL_NEMOCHONK_PLUGIN) and the three units holding only those ops leave libr4d.
+# r4d_nemochonk_elem_bf16 stays: its fused rows (relu2_clamped_quant_fp8 and the IQ8R had_quant_i8g
+# forms) claim ops nano_r4d does not, and the stock Nano's routed experts need the first of them.
+set(BRL_NEMOCHONK_PLUGIN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../plugin/nemochonk/libr4d")
+if(IS_DIRECTORY "${BRL_NEMOCHONK_PLUGIN_DIR}")
+  set(BRL_NEMOCHONK_PLUGIN ON)
+  list(FILTER R4D_UNITS EXCLUDE REGEX
+       "^(r4d_gdp|r4d_attn_mqa_sparse_h256|r4d_quant_pow2_e4m3)(\\|.*)?$")
+endif()
 
 set(R4D_SRC "")
 foreach(u ${R4D_UNITS})
@@ -320,6 +346,9 @@ rad_add_plugin(libr4d kernels
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(libr4d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
 target_compile_definitions(libr4d PRIVATE R4D_BUILD_TARGET="${R4D_BUILD_TARGET}")
+if(BRL_NEMOCHONK_PLUGIN)
+  target_compile_definitions(libr4d PRIVATE BRL_NEMOCHONK_PLUGIN=1)
+endif()
 if(R4D_HAVE_GGML)
   target_compile_definitions(libr4d PRIVATE R4D_HAVE_GGML=1)
   target_include_directories(libr4d PRIVATE ${R4D_GGML_DIR})

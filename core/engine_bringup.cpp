@@ -3498,10 +3498,11 @@ void Engine::probe_arena_levels() {
     const int64_t rows_min = cfg_.max_seqs * per_seq;
     while (lo < rows_min) lo <<= 1;
     lo = std::max<int64_t>(lo, 256);
-    std::vector<int64_t> want;
-    for (int64_t R = lo; R < cfg_.max_tok; R *= 4) want.push_back(R);
     arena_span_rows_ = 0;
     const int64_t span_rows = prefill_span_enabled(cfg_) ? prefill_shared_tok(cfg_) : 0;
+    const int64_t ladder_cap = span_rows > 0 ? std::min(span_rows, cfg_.max_tok) : cfg_.max_tok;
+    std::vector<int64_t> want;
+    for (int64_t R = lo; R < ladder_cap; R *= 4) want.push_back(R);
     if (span_rows >= lo && span_rows < cfg_.max_tok &&
         std::find(want.begin(), want.end(), span_rows) == want.end()) {
         want.push_back(span_rows);
@@ -3612,7 +3613,7 @@ static_assert(ppc::kDefaultFloor == kHostRamFloor,
 static int expert_tier_admission_traced(const Config& cfg, int64_t pins, int64_t ram_store,
                                         int64_t relay_scratch, const char* when,
                                         std::string* why_out, int64_t* cap_out, int64_t* avail_out,
-                                        HostAdmitTrace* trace) {
+                                        HostAdmitTrace* trace, const std::string& context = {}) {
     HostAdmitIn in;
 #if defined(_WIN32)
     const os::MemInfo m = os::mem_info();
@@ -3665,8 +3666,10 @@ static int expert_tier_admission_traced(const Config& cfg, int64_t pins, int64_t
         if (why_out) *why_out = std::string("host admission (") + when + "): " + o.why;
         // The optional store's caller reports a single disk fallback, not a failed load.
         if (fit_ram_store(cfg)) return RAD_E_NOMEM;
-        RAD_ERR("host admission (%s): refused: %s. Nothing was allocated for it.", when,
-                o.why.c_str());
+        /* `context`: the other processes' VRAM on the serving cards (vram_others_host_note), named
+         * beside the refusal, not as a figure in it. */
+        RAD_ERR("host admission (%s): refused: %s. Nothing was allocated for it.%s%s", when,
+                o.why.c_str(), context.empty() ? "" : " ", context.c_str());
         return RAD_E_NOMEM;
     }
     RAD_INFO("host admission (%s): admitted: peak %s (pinned pools %s, expert RAM %s, relayout "
@@ -3683,9 +3686,21 @@ static int expert_tier_admission_traced(const Config& cfg, int64_t pins, int64_t
 
 int expert_tier_admission(const Config& cfg, int64_t pins, int64_t ram_store,
                           int64_t relay_scratch, const char* when,
-                          std::string* why_out, int64_t* cap_out, int64_t* avail_out) {
+                          std::string* why_out, int64_t* cap_out, int64_t* avail_out,
+                          const std::string& context) {
     return expert_tier_admission_traced(cfg, pins, ram_store, relay_scratch, when, why_out, cap_out,
-                                        avail_out, nullptr);
+                                        avail_out, nullptr, context);
+}
+
+std::string Engine::vram_others_host_context() const {
+    if (vram_others_read_.empty()) return "";
+    std::vector<int> cards;
+    std::vector<std::string> bdfs;
+    for (const auto& r : ranks_) {
+        cards.push_back(r->device);
+        bdfs.push_back(dev_pci_address(r->device));
+    }
+    return vram_others_host_note(cards, bdfs, vram_others_read_);
 }
 
 /* The relayout threads' inputs at most, every rank's: a thread's input never exceeds one read
@@ -3706,12 +3721,12 @@ static int card_prefix_room(const CardPrefixBudget& p, int64_t floor, int64_t po
         !brl::brt::card_bytes_fit({pools, p.pending, pageable, p.pageable, misc, floor}) ||
         !brl::brt::card_bytes_fit({vram, p.device, pageable, p.pageable, misc})) return RAD_E_INVAL;
     const auto mem = os::mem_info();
-    const auto job = os::job_memory_limit().binding();
     hb::Snapshot machine;
     machine.ram_avail = hb::reading(mem.avail);
     machine.commit_avail = hb::reading(mem.commit_avail);
-    machine.job_object = job < 0 ? hb::Bytes::unbounded() : hb::Bytes::known(job);
-    if (job >= 0) machine.process_commit = os::process_commit();
+    /* Unknown when Windows did not answer: the check below then refuses (job_limit.h). */
+    machine.job_object = job_limit_room(os::job_memory_limit());
+    if (machine.job_object.state != hb::State::Unbounded) machine.process_commit = os::process_commit();
     hb::Charges claim;
     claim.count_staging = false;  // planning_cap has already withheld the staging reserve
     int64_t pinned = 0, mapped = 0;
@@ -3743,6 +3758,13 @@ static int card_prefix_room(const CardPrefixBudget& p, int64_t floor, int64_t po
 static int admit_pool_commit(const Config& cfg, const std::vector<Config>& rank_configs,
                              int64_t pool_pins, int64_t pending) {
     const JobMemoryLimit job = os::job_memory_limit();
+    if (job.unknown) {   /* an unread limit is not "no limit": job_limit_verdict refuses */
+        const JobLimitVerdict verdict = job_limit_verdict(job, os::process_commit(), 0, 0);
+        RAD_ERR("host: %s. Nothing was allocated for it.", verdict.message.c_str());
+        if (cfg.plan_only) RAD_ERR("--plan-only: stopped before loading: the job object's "
+                                    "memory limit could not be read");
+        return RAD_E_NOMEM;
+    }
     if (job.binding() >= 0) {
         const int64_t MiB = (int64_t)1 << 20;
         if (!brl::brt::card_bytes_fit({pool_pins, pending})) return RAD_E_INVAL;
@@ -5258,7 +5280,7 @@ StartupStatus Engine::plan() {
             const int rc = expert_tier_admission_traced(cfg_, planned_pins, store,
                                                         expert_tiers ? relay_scratch_bound(cfg_.tp) : 0,
                                                         when, &plan_fig_.refusal, &plan_fig_.proc_cap,
-                                                        &plan_fig_.avail, traced);
+                                                        &plan_fig_.avail, traced, vram_others_host_context());
 #if defined(_WIN32)
             if (traced) {
                 trace.stage = from_plans ? brl::brt::VerdictStage::FromThePlans
@@ -6207,6 +6229,11 @@ int Engine::start() {
             if (error == ERROR_ALREADY_EXISTS)
                 RAD_ERR("host admission: another Brilliance process is loading a model. "
                         "Retry after that load finishes so Windows can report its RAM use.");
+            else if (error == ERROR_ACCESS_DENIED)
+                RAD_ERR("host admission: another Brilliance load is in progress under a different Windows "
+                        "account, and this account may not wait on its startup reservation "
+                        "(Global\\Brilliance.HostLoad.v1). Retry after that load finishes. If no other "
+                        "Brilliance is running, another program holds that name.");
             else if (error)
                 RAD_ERR("host admission: cannot reserve Windows model startup (error %lu). "
                         "Check for a competing load or access restrictions.", error);
@@ -6815,7 +6842,10 @@ int Engine::start() {
             RAD_TRY(rad_dev_set(r->device));
             uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
             const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
-            if (n > 0) r->ctx.xp_open(lo, hi, st, n);
+            if (n > 0) {
+                r->ctx.xp_open(lo, hi, st, n);
+                r->xp_pool_epoch = r->mover.pool_ranges_epoch();
+            }
         }
     /* Expert streaming X1 (b): the mover's paced copies go out from the routed layers' marks
      * (Ctx::xp_mark), which recorded passes then carry. Not beside the TP1 prefetch, which rides
@@ -6842,8 +6872,8 @@ int Engine::start() {
         else
             for (auto& r : ranks_) {
                 RAD_TRY(rad_dev_set(r->device));
-                uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
-                const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
+                uint64_t lo[kXpMaxPools], hi[kXpMaxPools];
+                const int n = r->mover.pool_extents(lo, hi, kXpMaxPools);
                 if (n > 0) r->ctx.ct_open(lo, hi, n);
             }
     }

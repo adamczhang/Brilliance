@@ -14,7 +14,7 @@ the selected model until Stop. This file is derived from the single-model profil
 Process-per-card profiles (server: process-per-card: true) get no entry: they need a process a card.
 Looper profiles (a looper-* plugin option, docs/LOOP.md) get none either: they need the Looper's plugin
 home, which replaces the stock qwen4exp_fp8 for every model of the process.
-Profiles whose kernels: list names libr4d_ernie55 (ERNIE-5.5, plugin/ernie55) or libr4d_qwen4 (plugin/qwen4)
+Profiles whose kernels: list names libr4d_ernie55 (ERNIE-5.5, plugin/ernie55), libr4d_qwen4 or opencast
 get none: each library lives in a plugin home of its own, which serve.ps1 adds only for them, so the
 Sandbox's other models never load it.
 A profile's memory keys go into its own entry (Brilliance, 2026-12-06): gpu-headroom-mib,
@@ -114,7 +114,7 @@ def render():
         # process; the Sandbox's other Qwen4 entries need the stock one, so it has no entry here.
         if any(re.match(r"^\s+looper-(mode|adapter|passes)\s*:", b) for b in body):
             continue
-        # A profile naming libr4d_ernie55 (plugin/ernie55) or libr4d_qwen4 (plugin/qwen4) is served with its
+        # A profile naming libr4d_ernie55 (plugin/ernie55), libr4d_qwen4 or opencast is served with its
         # plugin home first on the search path; the Sandbox's process has the stock home only, so it has no
         # entry here either.
         with open(os.path.join(PROFILES, f), encoding="utf-8") as fh:

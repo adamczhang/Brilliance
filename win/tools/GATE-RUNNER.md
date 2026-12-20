@@ -13,7 +13,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File win\tool
 
 The same command without PowerShell is
 `python -I win/tools/gate_runner.py --plan ... --zip ... --out ... [--inputs ...] [--pkg ...] [--source ...]`.
-`-List` (`--list`) prints the plan's gates and exits.
+`-List` (`--list`) prints the plan's gates and exits. `--waivers <waivers.json>` (or the inputs' `waivers`
+path) applies the candidate's recorded waivers (see "Waivers" below).
 
 It writes these files in `-Out`:
 
@@ -185,6 +186,55 @@ another candidate fails its gate.
 
 Anything less is an `error`. A gate cannot be both skipped and carried over.
 
+## Waivers
+
+A waiver records that one exact known failure of this candidate is accepted. It replaces hand-edited copies
+of the plan (2026.12.19). The waiver file, schema `brilliance-gate-waivers/1`, is kept in the candidate's run
+folder and given with `--waivers`, or by the inputs' `waivers` path (relative to the inputs file). The record
+hashes it.
+
+```json
+{"schema": "brilliance-gate-waivers/1",
+ "waivers": [
+  {"gate": "S3.package_check", "line": "FAIL Nano excludes ... nemochonk-nano-native.recipe",
+   "unmet": ["^every check passed"],
+   "reason": "...", "approved_by": "...", "date": "2026-12-19", "candidate": {"commit": "<40 hex>"}},
+  {"gate": "S3.host_suite", "test": "q4g_pack_windows", "status": "Failed",
+   "reason": "...", "approved_by": "...", "date": "2026-12-19", "candidate": {"commit": "<40 hex>"}}]}
+```
+
+Each entry names one `command` or `log` gate and exactly one match:
+
+- `test` and `status`: a ctest result with that exact name and status (`Failed`, `Timeout`, `Skipped`,
+  `Not Run`, ...), in a gate whose judge has `ctest: true`. A waived failed test leaves the failed list,
+  and a waived skip is accepted like an expected skip.
+- `line`: one whole log line (trailing spaces aside) that a `forbid` pattern hit. A substring does not match.
+
+Only a waiver whose own match was found may also excuse its consequences, each stated exactly:
+
+- `unmet`: require patterns, exactly as the plan has them, that the waived failure leaves unmet (a package
+  check that failed one check never prints `every check passed`). A listed pattern the log meets fails the
+  gate.
+- `exit`: for a command gate, the exit code the failure leaves (a log gate's exit is not judged).
+
+Every entry also gives `reason`, `approved_by`, `date` (`YYYY-MM-DD`) and `candidate` (`commit`, 40 hex,
+and/or `zip_sha256`). The rules:
+
+- **Exact only.** Any failure no waiver matches still fails the gate, with only the unwaived items named.
+- **Never a silent pass.** A gate whose only failures were waived passes with the reason "passed with N
+  waived item(s)", its details list each item with what it matched, and the record's `summary.waived` and
+  EVIDENCE.md's **Waived items** section list every applied waiver with its approver, date and reason.
+- **A waiver that matches nothing fails.** Its gate fails ("waiver #n ... matched nothing"), the record's
+  `summary.failed` names `waivers`, and EVIDENCE.md marks it **NOTHING**. A waiver whose gate was left out
+  by `--only` is listed as not judged instead. A waiver for a gate that was skipped, carried over or
+  blocked is unmatched too. Waivers never apply to carried-over evidence.
+- **This candidate only.** A waiver whose `candidate` is another commit or ZIP makes its gate an `error`.
+- A gate with waivers is never reused by `--resume`.
+- A malformed file is a usage error (exit 3, nothing judged): an unknown field or gate, both or neither
+  of `test` and `line`, a test waiver on a gate without ctest, a line waiver on a gate without forbid
+  patterns, an `unmet` pattern the gate does not have, `exit` on a log gate, a missing reason, approver,
+  date or candidate, or the same item twice.
+
 ## Where the logs come from
 
 The runner judges logs; it does not make them. For a release they come from two sets of private
@@ -316,7 +366,7 @@ by naming an `evaluator` module, which returns the same verdict dict as a check.
 {"schema": "brilliance-perf-measurements/1",
  "candidate": {"zip_sha256": "<this ZIP>"},
  "conditions": {"tuning": {"board_power_offset_pct": -20, "board_power_limit_w": 240,
-                           "voltage_offset_mv": -50, "vram_mhz": 2518}, "window": "<the solo window>"},
+                           "voltage_offset_mv": -20, "vram_mhz": 2518}, "window": "<the solo window>"},
  "cases": {"flashnext_tp2_default_prefill": {"buses": [3, 9], "rank_buses": [3, 9],
                                              "evidence": ["<a1.json>", "<a2.json>"]},
            "flashnext_tp4_standard": {"buses": [3, 6, 9, 32],
@@ -354,7 +404,12 @@ check plug-ins, a criteria file and measurements. The test exercises:
 - the build lease, both free and held;
 - refused plans;
 - release steps: each result's step, the Step column, and a step the plan lacks or a plan without
-  steps refused.
+  steps refused;
+- waivers: a line with its unmet require and two tests waived to a ready record listed under Waived items;
+  an extra FAIL line or failed test still failing; a waiver that matches nothing, a substring line, a
+  different ctest status and an absent line each failing; another candidate's waiver an error; `--only`
+  reporting it not judged; the inputs' relative `waivers` path; a command gate's `exit`; and malformed
+  files refused with exit 3.
 
 A separate check of the release plan, kept with the plan outside the public source and not in
 ctest, checks the five steps, every gate in one, `S2.docs_check --release`, the `S3.build` rule on fixture

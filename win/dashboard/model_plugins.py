@@ -20,6 +20,14 @@ IDENT = re.compile(r"[a-z][a-z0-9_-]{0,47}")
 RESERVED = {"opencast", "looper", "loopk", "hc-cascade", "hc_cascade"}
 LOOPER_OPTIONS = re.compile(r"(?im)^[ \t]*looper-(?:mode|adapter|passes)[ \t]*:")
 STANDARD = ("libr4d", "libavx", "libgeneric", "libref", "spechub")
+# KTQ architectures whose kernels ship in a separate delta library beside ktqi (radiance-ktq
+# ktq-2.11.0-r0.7.0). The NemoChonk Nano KTQ presets also name libr4d_nemochonk themselves, and
+# Ling's exl3 presets name libr4d_bailing in their own kernel lists.
+KTQ_DELTAS = {
+    "museglimmer": "libr4d_museglimmer",
+    "bailinghybrid": "libr4d_bailing",
+    "mistrallarge5": "libr4d_nemochonk",
+}
 BUILTINS = (
     dict(id="qwen4", label="Code000-211 / RadianceQwen4", arch="qwen4exp", quant="",
          model_type="qwen4_moe", n_layers=40, n_embd=2048, kernel="libr4d_qwen4"),
@@ -84,13 +92,18 @@ def identity(path):
         return result
 
 
-def rdna3_only(root, homes=None):
-    """Use the same stock kernel folders as activation, including executable overrides."""
+def kernel_folders(root, homes=None):
+    """The stock kernel folders activation uses, including executable overrides."""
     if homes is None:
         root = Path(root)
         homes = [root / "share/radiance" if (root / "bin/radiance.exe").is_file()
                  else root.parent / "build-win/hip/radiance_home"]
-    kernels = [Path(home) / "kernels" for home in homes]
+    return [Path(home) / "kernels" for home in homes]
+
+
+def rdna3_only(root, homes=None):
+    """Use the same stock kernel folders as activation, including executable overrides."""
+    kernels = kernel_folders(root, homes)
     rdna3 = any((d / "libr3d.dll").is_file() for d in kernels)
     if rdna3 and any((d / "libr4d.dll").is_file() for d in kernels):
         raise ValueError("Choose separate plugin homes for RDNA3 and RDNA4.")
@@ -160,6 +173,19 @@ def resolve(path, source, root, plugin="", *, homes=None):
     except (OSError, ValueError, RuntimeError, struct.error):
         model = {}
     rdna3 = rdna3_only(root, homes)
+    coder = model.get("arch") == "qwen4exp" and model.get("quant") == "gguf"
+    if "q4g_kernels" in kernels:
+        if rdna3:
+            raise ValueError("Flash-Next Coder requires RDNA4 (gfx12).")
+        if LOOPER_OPTIONS.search(source) or choice not in ("", "auto", "q4g"):
+            raise ValueError("This Coder preset requires the GGUF plugin and cannot use other patches.")
+        if model and (not coder or model.get("ktq") or model.get("n_layers", 48) != 48
+                      or model.get("n_embd", 2560) != 2560):
+            raise ValueError("Choose the Flash-Next Coder .rad packed from the IQ1_M GGUF.")
+        return dict(choices=[dict(id="q4g", label="zzpanic / GGUF Coder")], selected="q4g",
+                    required=False, fixed=True, reason="Using the Flash-Next Coder GGUF kernels."), None, ""
+    if coder:
+        raise ValueError("Use the experimental Flash-Next Coder GGUF profile for this container.")
     if "nano_r4d" in kernels:
         if rdna3:
             raise ValueError("NemoChonk GPU profiles require RDNA4 (gfx12).")
@@ -241,7 +267,7 @@ def resolve(path, source, root, plugin="", *, homes=None):
         return decision, None, ""
     # Keep support libraries (including SpecHub) and stock fallback order. An
     # explicitly selected patch takes precedence over the profile's patch.
-    removable = {r["kernel"] for r in BUILTINS} | {"ktqi"}
+    removable = {r["kernel"] for r in BUILTINS} | {"ktqi", *KTQ_DELTAS.values()}
     order = [k for k in (kernels or standard) if k not in removable]
     if rdna3:
         order = list(dict.fromkeys("libr3d" if k == "libr4d" else k for k in order))
@@ -251,6 +277,13 @@ def resolve(path, source, root, plugin="", *, homes=None):
             order.remove(row["kernel"])
         if active == "ktq":
             order.append(row["kernel"])
+            # A KTQ architecture with its own delta kernels (radiance-ktq r0.7.0's museglimmer_ktq,
+            # bailing_ktq and nemochonk_ktq) needs them too: an explicit list loads only what it names. Upstream's TP1 and TP2
+            # examples omit server.kernels, and the engine's unconfigured load then ranks
+            # libr4d_museglimmer after libr4d and ktqi (filename order, core/plugin/loader.cpp).
+            delta = KTQ_DELTAS.get(model.get("arch"))
+            if delta and any((d / (delta + ".dll")).is_file() for d in kernel_folders(root, homes)):
+                order.append(delta)
         else:
             order.insert(0, row["kernel"])
     home = active if active not in ("off", "auto", "glm", "ktq", "qwen4", "ernie55") else ""

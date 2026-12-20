@@ -4,7 +4,7 @@
 server:
   host: 127.0.0.1
   port: 8000
-  kernels: libr4d,libavx,ktqi
+  kernels: libr4d,libavx,ktqi,libr4d_bailing
 memory:
   gpu-headroom-mib: 1536
 scheduler:

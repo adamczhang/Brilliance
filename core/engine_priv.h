@@ -35,7 +35,7 @@ int64_t relay_scratch_bound(int tp);
 int expert_tier_admission(const Config& cfg, int64_t pins, int64_t ram_store,
                           int64_t relay_scratch, const char* when,
                           std::string* why_out = nullptr, int64_t* cap_out = nullptr,
-                          int64_t* avail_out = nullptr);
+                          int64_t* avail_out = nullptr, const std::string& context = {});
 
 /* Brilliance (ppcdraft-041): the most the loader pins at once beside the pools -- PinRing's ring,
  * the sweep's ring and eight staging windows of at most kSweepWindowMax (static_asserted against
@@ -57,6 +57,7 @@ struct Engine::Rank {
     DiskTower disk_tower;       /* metadata only, bound for one encoder pass at a time */
     Pools     pools;
     Mover     mover;
+    uint64_t  xp_pool_epoch = 0;
     /* The policy half of tiered placement, bound to the plan at bring-up and off unless the plan
      * is dynamic. `heat_seen[l]` is the last step whose layer-l histogram was credited: a
      * histogram stays in its bank until the next report overwrites it, and must not be counted

@@ -49,6 +49,7 @@ The full text of each licence is at `/terms/licenses` on this server.
 | Ling 3.0 Flash Sante | MIT | None |
 | Qwen4-35B-A3B | Apache 2.0 | None |
 | Muse Glimmer 30B | Apache 2.0, with Meta's Muse Glimmer Usage Policy | Yes, below: the usage policy's prohibited uses |
+| Muse Glimmer 1.5 30B | Apache 2.0, with Meta's Muse Glimmer Usage Policy | Yes, below: the usage policy's prohibited uses |
 | FLUX.3 [klein] (pictures) | FLUX Kommunity License | Yes, below: non-commercial use, except Qualifying Users; section 4's restrictions |
 | Krea 2 Turbo (pictures) | Krea 2 Community License Agreement | Yes, below: commercial use under US$1M a year in revenue; section 4's restrictions and Krea's Acceptable Use Policy |
 | Ideogram 4.6 Dev (pictures) | Ideogram Non-Commercial Model Agreement | Yes, below: non-commercial and limited small-business use, redistribution conditions and the Acceptable Use Policy |
@@ -204,9 +205,9 @@ disclosure, metadata, watermark or content-provenance feature of a video (sectio
 licence). Wherever you publish a video or place it in any context, say plainly that it is machine
 generated (Attachment A, item 5).
 
-## Muse Glimmer 30B
+## Muse Glimmer 30B and 1.5 30B
 
-Muse Glimmer 30B is licensed under Apache 2.0 (`/terms/licenses/apache-2.0` on this server), with
+Muse Glimmer 30B and Muse Glimmer 1.5 30B are licensed under Apache 2.0 (`/terms/licenses/apache-2.0` on this server), with
 Meta's Muse Glimmer Usage Policy (`/terms/licenses/muse-glimmer-usage-policy`). By using Muse Glimmer
 here you agree to follow the Muse Glimmer Usage Policy, and it is an enforceable part of these terms.
 Its prohibited uses, as Meta states them:

@@ -18,7 +18,7 @@ from user_data import load_json, store_json
 def engine_port(config, folder):
     job = os.environ.get("RED_SCHED_JOB")
     if config["scheduler"] or scheduler_script():
-        # Publication or recovery of the job ID can race manager approval.
+        # Publication or recovery of the job ID can race the scheduler's release of a held job.
         for _ in range(40):
             if config.get("job"):
                 break

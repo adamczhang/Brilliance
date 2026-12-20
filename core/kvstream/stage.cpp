@@ -203,11 +203,13 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
             /* In-ring covered prefill reset: wipe dirty/scrambled maps and restore only
              * pre-existing prefix blocks (if any) at block-id identity. Fresh prompts (ctx == 0)
              * copy zero bytes from the host mirror. */
-            kb->stage_dirty = false;
             kb->handoff_runs.clear();
             if (blocks > 0 && layers > 0 && ks->slots > 0 && ks->slots < blocks) {
                 stage_pipe_drain(c, st, /*sync_stream=*/false);
                 bool ok = wipe_maps(c, ks, layers, blocks) >= 0;
+                /* Clean once the maps are wiped; dirty again only if a partial refill cannot be
+                 * wiped back (Radiance 2.11.0). */
+                kb->stage_dirty = !ok;
                 const std::vector<KVStageRun>* pre =
                     kb->has_copy_runs ? &kb->copy_runs : &kb->stage_runs;
                 bool partial = false, ident = true;
@@ -215,7 +217,8 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                 if (ok && pre && !pre->empty()) {
                     ok = ring_prefill_from_mirror(c, kb, ks, b->kv[i].block_size, &partial,
                                                   &filled, &ident, pre);
-                    if (!ok && partial) wipe_maps(c, ks, layers, blocks);
+                    if (!ok && partial && wipe_maps(c, ks, layers, blocks) < 0)
+                        kb->stage_dirty = true;
                 }
                 if (IKVManager* kv = c->kv_iface()) {
                     const int32_t gi = (int32_t)b->kv[i].group;
@@ -226,18 +229,23 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                         kv->set_stream_gate(gi, false);
                     }
                 }
+            } else {
+                kb->stage_dirty = false;
             }
         } else if (was_dirty && kb->depth == 0) {
-            kb->stage_dirty = false;
             if (blocks > 0 && layers > 0 && ks->slots > 0 && ks->slots < blocks) {
                 /* A list of the pass that just ended lands before the refill, not after it. */
                 stage_pipe_drain(c, st, /*sync_stream=*/false);
                 bool partial = false, ident = false;
                 int64_t filled = 0;
-                const bool ok = wipe_maps(c, ks, layers, blocks) >= 0 &&
-                                ring_prefill_from_mirror(c, kb, ks, b->kv[i].block_size,
-                                                         &partial, &filled, &ident);
-                if (!ok && partial) wipe_maps(c, ks, layers, blocks);
+                bool ok = wipe_maps(c, ks, layers, blocks) >= 0;
+                kb->stage_dirty = !ok;
+                if (ok) {
+                    ok = ring_prefill_from_mirror(c, kb, ks, b->kv[i].block_size,
+                                                  &partial, &filled, &ident);
+                    if (!ok && partial && wipe_maps(c, ks, layers, blocks) < 0)
+                        kb->stage_dirty = true;
+                }
                 if (IKVManager* kv = c->kv_iface()) {
                     const int32_t gi = (int32_t)b->kv[i].group;
                     if (ok && filled > 0 && ident) {
@@ -247,6 +255,8 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                         kv->set_stream_gate(gi, false);
                     }
                 }
+            } else {
+                kb->stage_dirty = false;
             }
             kb->handoff_runs.clear();
         } else if (kb->depth == 1 && b->draft_pass == 0) {

@@ -4603,6 +4603,40 @@ TEST(a_failed_copy_leaves_the_entry_in_vram_and_tries_again) {
     CHECK_EQ(retry.size(), 1u);
 }
 
+/* Issue #37 audit. forget() erases a queued record but cannot take its key out of the write-back
+ * queue, so a republish queues the key a second time. One plan must still issue one copy: two
+ * jobs on one record leave the second to report after a forget-and-republish has reset the
+ * record, and that job's slot, gathered from blocks the cache had already released, would be
+ * taken as the entry's host copy. */
+TEST(a_key_queued_twice_by_a_forget_and_republish_is_copied_once) {
+    IdleTiers t;
+    init_tiers(t, 8 * 1024, 1024);
+    t.note_used(bh(1), {10}, 1 * SEC);
+    t.forget(bh(1));                              /* queued, not pending: the record is erased */
+    t.note_used(bh(1), {11}, 2 * SEC);            /* republished in other blocks: queued again */
+
+    auto jobs = writeback_jobs(t, 16);
+    REQUIRE_EQ(jobs.size(), 1u);
+    REQUIRE_EQ(jobs[0].blocks.size(), 1u);
+    CHECK_EQ(jobs[0].blocks[0], 11);
+    CHECK_EQ(t.arena().used_slots(), 1);
+
+    /* Forgotten mid-copy and republished again: the one job reports into a reborn record, which
+     * discards the job's slot and asks for a fresh copy of the new blocks. */
+    t.forget(bh(1));
+    t.note_used(bh(1), {12}, 3 * SEC);
+    t.report(jobs[0], true);
+    CHECK(!t.droppable(bh(1)));                   /* no host copy yet: the old one was discarded */
+    CHECK_EQ(t.arena().used_slots(), 0);
+    auto fresh = writeback_jobs(t, 16);
+    REQUIRE_EQ(fresh.size(), 1u);
+    CHECK_EQ(fresh[0].blocks[0], 12);
+    t.report(fresh[0], true);
+    CHECK(t.droppable(bh(1)));
+    CHECK_EQ(t.arena().used_slots(), 1);
+    CHECK_EQ(writeback_jobs(t, 16).size(), 0u);
+}
+
 /* One copy per run keeps long conversations affordable at a 4-token block, so entries planned
  * together take consecutive slots. */
 TEST(a_batch_of_copies_takes_consecutive_arena_slots) {

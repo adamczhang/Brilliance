@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // test_ks.hip -- the K split across workgroups (KS, ktqi_nt.hip.h / nt.c ks_slices) against the unsplit nt_pass: the
 // decode form (T <= 16) and the staged-slab form (T 17 .. KTQI_KS_MAX_ROWS, the speculative verify's rows), through the
 // plugin ABI on random trellis weights at the trunk shapes. Usage:

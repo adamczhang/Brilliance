@@ -45,7 +45,7 @@ commits the preceding step before issuing the next target forward pass. Raw comp
 recognized reasoning span follow the base graph.
 
 The engine passes the reasoning-row mask to the plugin through `abi/rad_reasoning_rows.h`, a
-Brilliance extension to Radiance ABI 51 ([LOOP.md](LOOP.md), "How the port fits the engine"). If you list kernel
+Brilliance extension to Radiance ABI 52 ([LOOP.md](LOOP.md), "How the port fits the engine"). If you list kernel
 libraries yourself (`kernels:`), include `loopk`.
 
 HC-Cascade uses a fixed execution schedule; `looper-passes` applies to Flash-Next only.

@@ -1,5 +1,5 @@
-/* SPDX-License-Identifier: Apache-2.0 */
-/* Copyright 2026 keptn42 and the radiance contributors */
+/* SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42 */
 /* embed_packed.h -- `embed_lookup_packed`, host gather for per-row lossless packed tables (Issue #326).
  *
  * Reads a `scheme = "ktq_hpack"` table (header, uint64 offsets, packed bitstream, optional scale)

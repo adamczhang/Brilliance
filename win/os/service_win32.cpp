@@ -352,6 +352,54 @@ bool Control::stop_asked() const {
     return stop_asked_;
 }
 
+Helpers::Helpers() : quit_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+
+Helpers::~Helpers() {
+    finish();
+    if (quit_) CloseHandle((HANDLE)quit_);
+}
+
+void Helpers::start_pump(std::function<bool(int64_t)> step, int64_t period_ms) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (done_ || pumping_ || !quit_ || !step) return;
+    pumping_ = true;
+    pump_ = std::thread([quit = (HANDLE)quit_, step = std::move(step), period_ms] {
+        const auto t0 = std::chrono::steady_clock::now();
+        // The period is a wait on the quit event, not a sleep: finish() ends it at once.
+        while (WaitForSingleObject(quit, (DWORD)std::max<int64_t>(period_ms, 1)) == WAIT_TIMEOUT) {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0).count();
+            if (!step(ms)) return;
+        }
+    });
+}
+
+void Helpers::watch(void* event, std::function<void()> fn) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (done_ || watching_ || !quit_ || !event || !fn) return;
+    watching_ = true;
+    watch_ = std::thread([quit = (HANDLE)quit_, ev = (HANDLE)event, fn = std::move(fn)] {
+        // The quit event first: when both are set, finish() has been called and fn must not run.
+        const HANDLE both[2] = {quit, ev};
+        if (WaitForMultipleObjects(2, both, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) fn();
+    });
+}
+
+void Helpers::finish() {
+    std::thread pump, watcher;
+    {
+        // The threads are joined outside the lock: the watcher's fn may be on its way into
+        // start_pump (a stop starts the pump), which then finds done_ and returns.
+        std::lock_guard<std::mutex> lk(mu_);
+        done_ = true;
+        if (quit_) SetEvent((HANDLE)quit_);
+        pump.swap(pump_);
+        watcher.swap(watch_);
+    }
+    if (pump.joinable()) pump.join();
+    if (watcher.joinable()) watcher.join();
+}
+
 Status Control::status() const {
     std::lock_guard<std::mutex> lk(mu_);
     return st_;
@@ -420,6 +468,7 @@ std::string            g_args_error;          // parse()'s complaint, reported t
 int                    (*g_run)(int, char**) = nullptr;
 SERVICE_STATUS_HANDLE  g_handle = nullptr;
 Control*               g_ctl = nullptr;
+service::Helpers*      g_helpers = nullptr;   // the pump and the console's stop watcher
 std::atomic<int>       g_rc{0};
 bool                   g_console = false;     // started from a console, not by the SCM
 
@@ -462,15 +511,7 @@ void report(const service::Status& s) {
 
 /* From the first stop until STOPPED: the next checkpoint every two seconds (Control::pump). */
 void start_pump() {
-    std::thread([] {
-        const auto t0 = std::chrono::steady_clock::now();
-        for (;;) {
-            Sleep((DWORD)Control::kPumpMs);
-            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                std::chrono::steady_clock::now() - t0).count();
-            if (!g_ctl->pump(ms)) return;
-        }
-    }).detach();
+    g_helpers->start_pump([](int64_t ms) { return g_ctl->pump(ms); });
 }
 
 DWORD WINAPI handler(DWORD control, DWORD, LPVOID, LPVOID) { return g_ctl->control(control); }
@@ -596,9 +637,19 @@ int service_main(int argc, char** argv, int (*run_engine)(int, char**)) {
     g_run = run_engine;
     std::string why;
     if (!service::parse(argc, argv, &g_args, &why)) g_args_error = why;
-    static Control ctl({report, request_terminate, log_line, start_pump}, g_args.stop_timeout_ms,
-                       (long)GetCurrentProcessId());
+    // The Control and its helper threads' owner live for the rest of the process: neither is
+    // ever destroyed, so no exit path -- this function's return or an exit() from inside the
+    // engine -- runs a destructor under a thread that still calls them. On this function's own
+    // returns the helpers are also finished first (woken and joined), so nothing of the service
+    // is running when main returns.
+    static Control& ctl = *new Control({report, request_terminate, log_line, start_pump},
+                                       g_args.stop_timeout_ms, (long)GetCurrentProcessId());
+    static service::Helpers& helpers = *new service::Helpers;
     g_ctl = &ctl;
+    g_helpers = &helpers;
+    struct Finish {
+        ~Finish() { g_helpers->finish(); }
+    } finish;
 
     // For a SERVICE_WIN32_OWN_PROCESS service the name in the table is not used, so a command line
     // that names none can still be dispatched and say what is wrong with it.
@@ -631,10 +682,7 @@ int service_main(int argc, char** argv, int (*run_engine)(int, char**)) {
                  "  setting the event %s, which takes the service's own STOP path.\n",
                  g_args.name.c_str(), g_args.log.c_str(), GetCurrentProcessId(), narrow(ev_name).c_str());
     std::fflush(stderr);
-    if (ev)
-        std::thread([ev] {
-            if (WaitForSingleObject(ev, INFINITE) == WAIT_OBJECT_0) g_ctl->control(service::kControlStop);
-        }).detach();
+    if (ev) helpers.watch(ev, [] { g_ctl->control(service::kControlStop); });
     return run(g_args);
 }
 

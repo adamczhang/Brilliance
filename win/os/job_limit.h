@@ -14,6 +14,7 @@
  *
  * WHAT IS DONE ABOUT IT:
  *   - os::job_memory_limit() reads the limits of the job this process runs in (os_win32.cpp);
+ *     a failed Windows query is `unknown`, which every admission refuses (job_limit_room);
  *   - startup logs them beside the pin limit (win/device/hipnative.cpp);
  *   - Engine::plan refuses before any pool is allocated when the pools alone pass the limit
  *     (job_limit_verdict), naming the limit and the figure that would clear it;
@@ -36,14 +37,59 @@ struct JobMemoryLimit {
     bool    in_job  = false;
     int64_t job     = -1;   /* JOB_OBJECT_LIMIT_JOB_MEMORY: every process in the job together; -1 none */
     int64_t process = -1;   /* JOB_OBJECT_LIMIT_PROCESS_MEMORY: each process in the job; -1 none */
+    /* Windows did not answer (IsProcessInJob or QueryInformationJobObject failed): whether a limit
+     * binds is not known. Never read as "no limit": job_limit_room is Unknown and every admission
+     * refuses, as brt's live reader does (win/brt/live_machine_win32.cpp). */
+    bool    unknown = false;
+    uint32_t query_error = 0;   /* GetLastError of the failed call, for the message */
 
-    /* The limit that binds this process: the smaller one set, or -1 when neither is. */
+    /* The limit that binds this process: the smaller one set, or -1 when neither is. Not an
+     * answer while `unknown`: use job_limit_room for admission. */
     int64_t binding() const {
         if (job < 0) return process;
         if (process < 0) return job;
         return job < process ? job : process;
     }
 };
+
+/* The reading from what the two Windows calls answered: `asked`, IsProcessInJob succeeded and said
+ * `in_job`; `queried`, QueryInformationJobObject succeeded and gave `job` and `process` (-1 where
+ * the limit's flag is not set). A failed call is unknown; outside a job nothing limits. */
+inline JobMemoryLimit job_limit_reading(bool asked, bool in_job, bool queried, int64_t job,
+                                        int64_t process, uint32_t error = 0) {
+    JobMemoryLimit j;
+    if (!asked) {
+        j.unknown = true;
+        j.query_error = error;
+        return j;
+    }
+    if (!in_job) return j;
+    j.in_job = true;
+    if (!queried) {
+        j.unknown = true;
+        j.query_error = error;
+        return j;
+    }
+    j.job = job;
+    j.process = process;
+    return j;
+}
+
+/* The limit as host admission takes it (hb::Snapshot::job_object): Unknown when Windows did not
+ * answer, so the check refuses; Unbounded outside a job or in one with no memory limit. */
+inline hb::Bytes job_limit_room(const JobMemoryLimit& j) {
+    if (j.unknown) return hb::Bytes::unknown();
+    const int64_t b = j.binding();
+    return b < 0 ? hb::Bytes::unbounded() : hb::Bytes::known(b);
+}
+
+/* What to say when the limit could not be read. */
+inline std::string job_limit_unknown_text(const JobMemoryLimit& j) {
+    char s[160];
+    std::snprintf(s, sizeof s, "Windows could not report this process's job object or its memory "
+                  "limit (error %u), so a start cannot be shown to fit it", (unsigned)j.query_error);
+    return s;
+}
 
 inline std::string job_limit_gib(int64_t b) {
     char s[48];
@@ -62,6 +108,7 @@ inline std::string job_limit_which(const JobMemoryLimit& j) {
 
 /* A sentence for a refusal or an out-of-memory message; empty when no limit is set. */
 inline std::string job_limit_note(const JobMemoryLimit& j) {
+    if (j.unknown) return job_limit_unknown_text(j);
     if (j.binding() < 0) return {};
     return "This process runs in a Windows job object that limits its committed memory (" +
            job_limit_which(j) +
@@ -86,6 +133,11 @@ struct JobLimitVerdict {
 inline JobLimitVerdict job_limit_verdict(const JobMemoryLimit& j, int64_t committed_now,
                                          int64_t vram, int64_t pins, bool vram_charged = true) {
     JobLimitVerdict v;
+    if (j.unknown) {   /* fail closed: an unread limit is not "no limit" */
+        v.limited = v.refuse = true;
+        v.message = hb::refusal(hb::Reason::JobObject, job_limit_unknown_text(j));
+        return v;
+    }
     const int64_t lim = j.binding();
     if (lim < 0) return v;
     v.limited = true;

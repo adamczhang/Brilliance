@@ -236,7 +236,14 @@ int brl_usleep(unsigned long long usec) {
         SwitchToThread();
         return 0;
     }
-    static thread_local HANDLE t = nullptr;
+    // One timer a thread, closed when the thread exits: a bare thread_local HANDLE left one kernel
+    // handle behind for every short-lived thread that ever slept.
+    struct Timer {
+        HANDLE h = nullptr;
+        ~Timer() { if (h) CloseHandle(h); }
+    };
+    static thread_local Timer timer;
+    HANDLE& t = timer.h;
     if (!t) {
         t = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                    TIMER_ALL_ACCESS);

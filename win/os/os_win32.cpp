@@ -585,17 +585,18 @@ int64_t process_commit() {
 /* Brilliance (issue #1): queried without a handle, Windows answers for the job this process runs
  * in, the innermost when jobs nest. A limit is read only where its flag is set. */
 JobMemoryLimit job_memory_limit() {
-    JobMemoryLimit j;
+    /* A failed call is `unknown`, never "no limit": admission then refuses (job_limit.h). */
     BOOL in = FALSE;
-    if (!IsProcessInJob(GetCurrentProcess(), nullptr, &in) || !in) return j;
-    j.in_job = true;
+    if (!IsProcessInJob(GetCurrentProcess(), nullptr, &in))
+        return job_limit_reading(false, false, false, -1, -1, GetLastError());
+    if (!in) return job_limit_reading(true, false, false, -1, -1);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
     if (!QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &li, sizeof li, nullptr))
-        return j;
+        return job_limit_reading(true, true, false, -1, -1, GetLastError());
     const DWORD f = li.BasicLimitInformation.LimitFlags;
-    if (f & JOB_OBJECT_LIMIT_JOB_MEMORY) j.job = (int64_t)li.JobMemoryLimit;
-    if (f & JOB_OBJECT_LIMIT_PROCESS_MEMORY) j.process = (int64_t)li.ProcessMemoryLimit;
-    return j;
+    return job_limit_reading(true, true, true,
+                             f & JOB_OBJECT_LIMIT_JOB_MEMORY ? (int64_t)li.JobMemoryLimit : -1,
+                             f & JOB_OBJECT_LIMIT_PROCESS_MEMORY ? (int64_t)li.ProcessMemoryLimit : -1);
 }
 
 // ------------------------------------------------------------------------------- paths
@@ -1602,37 +1603,59 @@ namespace {
 std::atomic<void (*)(int)> g_term_fn{nullptr};
 std::atomic<int>           g_term_seen{0};
 std::atomic<int>           g_term_pending{0};   // a request_terminate() before on_terminate()
-HANDLE                     g_term_done = nullptr;
+// Set at the process's exit. Made once, before the handler that waits on it is registered, and
+// read on Windows' control thread: atomic, so that thread never reads it half-written.
+std::atomic<HANDLE>        g_term_done{nullptr};
 
 // The registered function, once per process whichever way the termination came.
 void deliver_term(void (*fn)(int), int sig) {
-    if (g_term_seen.fetch_add(1) == 0) fn(sig);
+    if (g_term_seen.exchange(1) == 0) fn(sig);
 }
 
 void signal_term_done() {
-    if (g_term_done) SetEvent(g_term_done);
+    if (HANDLE done = g_term_done.load()) SetEvent(done);
 }
 
+// EVERY EVENT IS TAKEN HERE; NONE REACHES WINDOWS' DEFAULT HANDLER, WHICH ENDS THE PROCESS.
+//
+// The first termination, whichever way it came (a console event here, or request_terminate from a
+// service stop or a process-per-card job's stop), starts the one drain. A later event finds that
+// drain running, with a step on the cards or their memory being released, and changes nothing:
+// the drain finishes and the process exits by itself. It used to be left to the default handler
+// (the POSIX code's SA_RESETHAND), so a second Ctrl-Break -- an operator's retry, a script that
+// stops twice, the console's close after a stop -- or the FIRST console event after a requested
+// stop ended the process with work on a GPU, which has taken the display driver down with it
+// (README "Stop it"). A drain is bounded from inside (drain-timeout, then the server's own outer
+// limits and the stall exit), so nothing here needs a way to cut it short.
 BOOL WINAPI console_handler(DWORD type) {
-    if (g_term_seen.fetch_add(1) > 0) return FALSE;   // second event: the default handler ends us
-    const int sig = type == CTRL_C_EVENT ? SIGINT : SIGTERM;
-    if (auto fn = g_term_fn.load()) fn(sig);
-    // Closing the console ends the process as soon as this handler returns; give the engine the
-    // few seconds Windows allows to finish its step and release the cards. (Log-off and shut-down
-    // are never delivered here: the engine loads gdi32 for the GPU telemetry, and Windows sends
-    // those to a console process with gdi32 or user32 loaded only as window messages. A server that
-    // must drain at shut-down runs as the service, whose PRESHUTDOWN control is.)
-    if (type == CTRL_CLOSE_EVENT || type == CTRL_LOGOFF_EVENT || type == CTRL_SHUTDOWN_EVENT)
-        WaitForSingleObject(g_term_done, 4500);
+    const bool closing = type == CTRL_CLOSE_EVENT || type == CTRL_LOGOFF_EVENT || type == CTRL_SHUTDOWN_EVENT;
+    if (g_term_seen.exchange(1) == 0) {
+        const int sig = type == CTRL_C_EVENT ? SIGINT : SIGTERM;
+        if (auto fn = g_term_fn.load()) fn(sig);
+    } else if (!closing) {
+        std::fputs("radiance: already stopping: the drain goes on and the process exits by itself. "
+                   "Another Ctrl-C or Ctrl-Break does not end it\n", stderr);
+        std::fflush(stderr);
+    }
+    // Closing the console ends the process as soon as this handler returns, and after about five
+    // seconds whether it returns or not; give the engine the few seconds Windows allows to finish
+    // its step and release the cards -- also when the close comes after a stop already asked for.
+    // (Log-off and shut-down are never delivered here: the engine loads gdi32 for the GPU
+    // telemetry, and Windows sends those to a console process with gdi32 or user32 loaded only as
+    // window messages. A server that must drain at shut-down runs as the service, whose
+    // PRESHUTDOWN control is.)
+    if (closing)
+        if (HANDLE done = g_term_done.load()) WaitForSingleObject(done, 4500);
     return TRUE;
 }
 }   // namespace
 
 void on_terminate(void (*fn)(int sig)) {
     g_term_fn.store(fn);
-    if (!g_term_done) {
-        g_term_done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        std::atexit(signal_term_done);
+    if (!g_term_done.load()) {
+        HANDLE made = CreateEventW(nullptr, TRUE, FALSE, nullptr), none = nullptr;
+        if (made && g_term_done.compare_exchange_strong(none, made)) std::atexit(signal_term_done);
+        else if (made) CloseHandle(made);
     }
     SetConsoleCtrlHandler(console_handler, TRUE);
     // A service stopped while the engine was still starting asked before there was anyone to
@@ -1870,8 +1893,34 @@ void console_init() {
 /* ---- the slot's lane width, from AMD's ADL (os.h) -------------------------------------------- */
 namespace {
 
-/* ADL returns what it allocates through this, and frees nothing itself. */
-void* __stdcall adl_alloc(int n) { return std::malloc(n > 0 ? (size_t)n : 1); }
+/* ADL returns what it allocates through this, and frees nothing itself: every block is noted, and
+ * amd_lane_widths frees them once its ADL context is destroyed. The callback carries no context,
+ * so one query runs at a time (g_adl_query_mu) and the list has its own lock. */
+std::mutex         g_adl_query_mu;
+std::mutex         g_adl_blocks_mu;
+std::vector<void*> g_adl_blocks;
+
+void* __stdcall adl_alloc(int n) {
+    void* p = std::malloc(n > 0 ? (size_t)n : 1);
+    if (!p) return nullptr;
+    try {
+        std::lock_guard<std::mutex> lk(g_adl_blocks_mu);
+        g_adl_blocks.push_back(p);
+    } catch (...) {   /* nothing may unwind into ADL */
+        std::free(p);
+        return nullptr;
+    }
+    return p;
+}
+
+void adl_free_blocks() {
+    std::vector<void*> blocks;
+    {
+        std::lock_guard<std::mutex> lk(g_adl_blocks_mu);
+        blocks.swap(g_adl_blocks);
+    }
+    for (void* p : blocks) std::free(p);
+}
 
 /* AdapterInfo on Windows (ADL SDK, adl_structures.h): iSize, iAdapterIndex, strUDID[256],
  * iBusNumber, iDeviceNumber, iFunctionNumber, iVendorID, strAdapterName[256], strDisplayName[256],
@@ -1885,7 +1934,10 @@ constexpr int kAdlBusNumberOff     = 264;
 
 std::vector<PciLanes> amd_lane_widths() {
     std::vector<PciLanes> out;
-    HMODULE h = LoadLibraryA("atiadlxx.dll");
+    std::lock_guard<std::mutex> one(g_adl_query_mu);
+    /* The driver's own copy only, as gpu_win32.cpp loads it: never one beside the executable or
+     * on PATH. */
+    HMODULE h = LoadLibraryExW(L"atiadlxx.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!h) return out;
     typedef void* (__stdcall *AllocCb)(int);
     typedef int (*CreateFn)(AllocCb, int, void**);
@@ -1928,6 +1980,8 @@ std::vector<PciLanes> amd_lane_widths() {
         }
         destroy(ctx);
     }
+    /* After the context is gone and before the library is: nothing of ADL's still points at them. */
+    adl_free_blocks();
     FreeLibrary(h);
     return out;
 }

@@ -16,6 +16,7 @@
 #include "util/json.h"
 #include "rad_internal.h"
 
+#include <algorithm>
 #include <cstring>
 #include <new>
 

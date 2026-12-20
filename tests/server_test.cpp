@@ -3699,6 +3699,9 @@ TEST(the_model_entry_and_server_info_report_the_same_capabilities) {
     CHECK(info.value("tools", false));
     f.tmpl.tools_ok = false;
     CHECK(!json::parse(f.get("/v1/models").body)["data"][0]["capabilities"].value("tools", true));
+    CHECK(!info.value("documents", true));
+    Fixture d(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.docs.enabled = true; }});
+    CHECK(json::parse(d.get("/server_info").body)["capabilities"].value("documents", false));
 }
 
 TEST(embeddings_without_an_embedder_is_501_not_an_empty_200) {
@@ -3944,7 +3947,7 @@ TEST(version_load_and_ping_answer_the_shapes_clients_read) {
     CHECK(has(v.body, "\"version\""));
 #ifdef _WIN32
     const auto version = json::parse(v.body);
-    CHECK(version.at("abi_version") == 51);
+    CHECK(version.at("abi_version") == 52);
     CHECK(version.at("brilliance").at("windows_plugin_abi") == 2);
 #endif
 

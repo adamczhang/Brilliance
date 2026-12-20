@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Dylan Johnston, keptn42, and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Dylan Johnston
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42
+ * SPDX-FileCopyrightText: Copyright 2026 Nunze
  * Derived from Dyluhn/radiance-exl3, modified for KTQ. */
 /* moe_ref.c -- the host reference of moe_ktq_gate_up / moe_ktq_down over ktqi experts (include/ktqi_moe_abi.h is the
  * contract, step for step). Written to be read: one row at a time, an expert's weight decoded once a launch by the

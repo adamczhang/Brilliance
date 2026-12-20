@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 keptn42 and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42
  * Derived from turboderp/exllamav3 specification (MIT, clean-room C99 transcription), modified for KTQ. */
 /* ktq_decode.h -- shared KTQ numerics for ktqi decoders: fp16 conversions, 128-point
  * Sylvester Hadamard, and trellis tile <-> ring-position permutation. Plain C99, no dependencies.

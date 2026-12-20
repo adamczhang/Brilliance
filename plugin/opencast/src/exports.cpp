@@ -1,4 +1,4 @@
-/* exports.cpp -- Official Radiance ABI-49 kernel plugin exports for RadianceOpenCast. */
+/* exports.cpp -- Official Radiance ABI kernel plugin exports for RadianceOpenCast. */
 #include "opencast_plugin.h"
 #include "rad_abi_layout.h"
 
@@ -15,7 +15,7 @@ const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "opencast",
     "6.5.0",
-    "CAST v6.5 out-of-tree plugin: Multi-View SiLU Residual-MLP Router, Top-2 Geodesic Soft-Blending, Difficulty Value-Head, TTC Gateway",
+    "CAST v6.5 out-of-tree plugin: Multi-View SiLU Residual-MLP Router, Top-2 Geodesic Soft-Blending, Difficulty Value-Head",
     OPENCAST_BUILD_TARGET,
 };
 }  /* namespace */

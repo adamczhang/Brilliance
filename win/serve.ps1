@@ -858,7 +858,7 @@ function Find-BrlProfile([string]$Name) {
   $red = Join-Path $PSScriptRoot "profiles\red\$Name.yaml"
   if (Test-Path -LiteralPath $red -PathType Leaf) { return $red }
   # Only these opt-in names also work without the experimental\ prefix.
-  if ($Name -in 'deepseek41-2card-wave4', 'deepseek41-4card-pool36', 'deepseek41-2card-pearcenator', 'deepseek41-4card-pearcenator',
+  if ($Name -in 'deepseek41-2card-wave4', 'deepseek41-4card-pool36', 'deepseek41-2card-pearcenator', 'deepseek41-4card-pearcenator', 'deepseek41-4card-bakon3', 'flashnext-coder-gguf-1card',
                 'nemochonk-nano-ktq-2card', 'nemochonk-flash-4card',
                 'nemochonk-nano-ktq-2card-mtp', 'nemochonk-flash-4card-mtp') {
     $experiment = Join-Path $PSScriptRoot "profiles\experimental\$Name.yaml"
@@ -2020,13 +2020,19 @@ foreach ($s in $served) {
 # same container. The normal engine still owns architecture claims and ABI checks.
 $directive = @($lines -match '^\s*#\s*brilliance-plugin:')
 $pluginHome = ''
+# OpenCast uses a separate catalog home and explicit kernel order. A model
+# patch must never silently replace the user's steering configuration.
+$openCast = $selection.Kernels -contains 'opencast'
+if ($openCast -and ($Plugin -or $directive.Count)) {
+  throw 'Choose either an OpenCast profile or a model patch.'
+}
 $effectivePlugin = if ($selection.Looper) { 'looper' } else { '' }
 if ($Plugin -or $directive.Count) {
   if ($Cpu -or $served.Count -ne 1 -or $service) { throw 'Select a plugin for a single GPU-backed model outside service mode.' }
 }
-if (-not $service -and -not $Cpu -and $served.Count -eq 1 -and
+if (-not $openCast -and -not $service -and -not $Cpu -and $served.Count -eq 1 -and
     ($Plugin -or $directive.Count -or (-not $selection.Looper -and
-     (-not $selection.Kernels.Count -or $selection.Kernels -contains 'nano_r4d' -or $DesktopGeneration -ge 0 -or $SwitchCheck)))) {
+     (-not $selection.Kernels.Count -or $selection.Kernels -contains 'nano_r4d' -or $selection.Kernels -contains 'q4g_kernels' -or $DesktopGeneration -ge 0 -or $SwitchCheck)))) {
   $inputModel = $served[0].Model
   if (-not $serverEnv['BRILLIANCE_MODEL_PATH']) { $inputModel = $inputModel.Trim().Trim('"', "'") }
   $resolver = Join-Path $PSScriptRoot 'dashboard\model_plugins.py'
@@ -2073,6 +2079,11 @@ if ($pluginHome) {
   $activation = $looperActivation
 } else {
   $activation = Resolve-BrlActivation $selection $bin $env:RADIANCE_HOME $Profile ($WhatIf -or $Check)
+}
+if ($selection.Kernels -contains 'q4g_kernels') {
+  # Only the selected child receives this switch. Coupled MTP depends on it.
+  $serverEnv['Q4G_DRAFT_RERANK'] = '1'
+  $serverFrom['Q4G_DRAFT_RERANK'] = 'Flash-Next Coder plugin'
 }
 if ($activation.Reason) {
   $serverEnv['RADIANCE_HOME'] = $activation.Homes -join ';'

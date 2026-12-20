@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
 /* qwen4_ktq_plugin.cpp -- multi-claim ABI 48 architecture plugin for Qwen4-Exp (`qwen4exp`),
  * Qwen4-MoE (`qwen4moe`), and Qwen4 dense (`qwen4`) KTQ containers.
  *
@@ -116,6 +117,10 @@ static const char* const kOptF32RouterVals[] = { "auto", "on", "off" };
 static const RadOptionSpec kOptions[] = {
     { "f32-router", RAD_OPT_ENUM, "auto", kOptF32RouterVals, 3,
       "keep MoE router logits in f32 through top-k (auto follows RADIANCE_Q4_F32_ROUTER, default off)" },
+    /* radiance-ktq 4c6322e (with Radiance 2.11's flat MTP norm). */
+    { "mtp-draft-head-q2", RAD_OPT_ENUM, "on", kOptF32RouterVals, 3,
+      "2-bit MTP draft head: on uses it when present, auto skips it when unreranked "
+      "(world > 1 without vocab sharding), off always uses lm_head" },
 };
 
 extern "C" int rad_plugin_option_count(void) {

@@ -1,5 +1,5 @@
 # Brilliance profile: Ling 3.0 Flash Sante EXL3-V3 m300 on four Radeon AI PRO R9700s.
-# The bailing_ktq architecture uses the ktqi kernels for this EXL3 container.
+# The bailing_ktq architecture uses the ktqi and libr4d_bailing kernels for this EXL3 container.
 # All routed experts are resident in VRAM.
 # 65,536 tokens of context, 8 concurrent requests, BF16 KV and fixed native MTP depth 3.
 # Exact BF16 tensor-parallel exchanges use the Windows host transport.
@@ -17,7 +17,7 @@
 server:
   host: 127.0.0.1
   port: 8000
-  kernels: libr4d,libavx,ktqi
+  kernels: libr4d,libavx,ktqi,libr4d_bailing
 memory:
   gpu-headroom-mib: 768
 scheduler:

@@ -37,7 +37,7 @@ In Desktop, open Models and choose the matching experimental profile. From
 PowerShell, use the commands below with your own PCI bus numbers. Omit
 `-Fetch` when you already have the file at the profile path. Both presets use
 one session, exact TP exchanges and BF16 KV. Choose the `-mtp` variant for
-two-token drafting with the model?s built-in head. The base name disables
+two-token drafting with the model’s built-in head. The base name disables
 drafting. The two variants share one download. If you need to compare outputs,
 keep the prompt and sampling settings fixed. Generated text can differ.
 
@@ -49,7 +49,9 @@ The profile selects only
 (50.93 GiB). It uses a 32,768-token context and an 8 GiB host pool. The
 `nemochonk_ktq` architecture loads `ktqi` for the 12 compressed expert layers.
 The other 16 routed layers keep native MXFP4 weights. The trunk and output
-head use integer weights. The log should report `quant=ktq`.
+head use integer weights. The experimental KTQ profiles put `libr4d_nemochonk` before
+`nano_r4d` and `ktqi` for optimized sparse attention, routing and GDP.
+A two-bit draft head can use reranking when present. The log should report `quant=ktq`.
 
 ```powershell
 .\serve.ps1 experimental/nemochonk-nano-ktq-2card-mtp -Fetch -Bus 3,9
@@ -77,6 +79,33 @@ Linux host pool and rotated KV cache settings do not apply to this preset.
 ```powershell
 .\serve.ps1 experimental/nemochonk-flash-4card-mtp -Fetch -Bus 3,6,9,32
 ```
+
+## Converting a Nano release yourself
+
+You can convert Mistral's native Nano release, or a fine-tune in the same layout, with
+the package's `bin\rad-convert.exe`. Conversion uses the CPU only. The release ships
+`tekken.json` and no `tokenizer.json`. Make one first with `bin\tekken-to-hf.cmd`,
+which runs `libexec\brilliance\tekken_to_hf.py` with the package's own Python:
+
+```powershell
+.\bin\tekken-to-hf.cmd <release>\tekken.json <release>\hf-tokenizer --chat-template share\radiance\chat-templates\mistrallarge5.jinja
+```
+
+Then convert with one of the recipes in `share\radiance\recipes`. Pass `--max-spec 2`.
+Without it, rad-convert leaves out the MTP draft head and warns. Drafting profiles,
+including `nemochonk-nano-2card`, then refuse the file with "the container has no
+MTP head".
+
+```powershell
+.\bin\rad-convert.exe <release> --recipe share\radiance\recipes\nemochonk-nano-iq8r.recipe --tokenizer <release>\hf-tokenizer\tokenizer.json --chat-template share\radiance\chat-templates\mistrallarge5.jinja --set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128 --max-spec 2 -o nemochonk-nano-iq8r.rad
+```
+
+An IQ8R Nano file serves on one or two cards only. Four cards refuse it, because
+each card's share of `blk.*.gdp_out` is 384 columns wide and an int8 weight needs
+whole 256-column scale groups. For four cards, convert the release without a recipe,
+or with `nemochonk-nano-native.recipe`, and pass `--max-spec 2`. The native file
+is larger and keeps the BF16 trunk. Both kinds skip the vision tensors, as the
+Windows plugin serves text only.
 
 ## Model licence
 

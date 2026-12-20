@@ -25,6 +25,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -159,6 +160,35 @@ private:
     bool            stop_asked_ = false;
     int64_t         next_log_ms_ = kDrainLogMs;
     bool            overdue_ = false;
+};
+
+/* THE SERVICE'S HELPER THREADS, OWNED. The stop pump and, in a console, the watcher of the stop
+ * event both call the Control. They were detached threads: the pump slept two seconds between
+ * steps and the watcher waited without end, so either could wake and call a Control whose owner
+ * had already returned and was being destroyed. Here each waits on one quit event as well as its
+ * own, and finish() wakes them and returns only when both have left. */
+class Helpers {
+public:
+    Helpers();
+    ~Helpers();   /* finish() */
+    Helpers(const Helpers&) = delete;
+    Helpers& operator=(const Helpers&) = delete;
+
+    /* The pump: step(milliseconds since this call) every `period_ms`, until it returns false or
+     * finish() is called. Nothing after finish(), and one pump a Helpers. */
+    void start_pump(std::function<bool(int64_t since_ms)> step, int64_t period_ms = Control::kPumpMs);
+    /* fn() once, on a thread of its own, when `event` (a Win32 event handle, which must stay open
+     * until finish()) is set; never if finish() comes first. One watcher a Helpers. */
+    void watch(void* event, std::function<void()> fn);
+    /* Wakes both threads and waits for them to return. After it nothing here calls step or fn
+     * again. Not to be called from step or fn. */
+    void finish();
+
+private:
+    std::mutex  mu_;
+    void*       quit_ = nullptr;   /* manual-reset event */
+    std::thread pump_, watch_;
+    bool        pumping_ = false, watching_ = false, done_ = false;
 };
 
 }   // namespace rad::os::service

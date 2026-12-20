@@ -444,6 +444,9 @@ int Registry::commit_(Staged& s, int order) {
         /* Optional: absent means an audio generator's prompt takes a request's texts as given. */
         p.arch_text_prepare = dl_fn<int64_t (*)(int, const char*, char*, int64_t)>(
             s.handle, "rad_arch_text_prepare");
+        /* Optional: absent means a transcript's words are its whitespace-separated pieces. */
+        p.arch_align_words = dl_fn<int (*)(const char*, const char*)>(s.handle,
+                                                                      "rad_arch_align_words");
         /* A video generator's rotary positions; the driver refuses to start without it. */
         p.arch_video_positions = dl_fn<int64_t (*)(int, const RadVideoGeom*, float*, int64_t)>(
             s.handle, "rad_arch_video_positions");
@@ -679,19 +682,21 @@ int Registry::commit_(Staged& s, int order) {
 
     /* Called once after load, before any selection (rad_abi.h). A plugin that cannot open is
      * refused. */
-    if (auto open = dl_fn<RadPluginOpenFn>(s.handle, "rad_plugin_open")) {
-        int st = open();
-        /* RAD_E_UNSUPPORTED: the plugin does not serve this machine (e.g. a library for another
-         * card). A skip, not a failure. */
-        if (st == RAD_E_UNSUPPORTED) {
-            RAD_INFO("plugin '%s' declines this machine and is not loaded", p.name.c_str());
-            unstage_(s);
-            return 1;
-        }
-        if (st < 0) {
-            err_("plugin '%s' refused to open: %s", p.name.c_str(), rad_strerror(st));
-            unstage_(s);
-            return st;
+    if (!set_->skip_open) {
+        if (auto open = dl_fn<RadPluginOpenFn>(s.handle, "rad_plugin_open")) {
+            int st = open();
+            /* RAD_E_UNSUPPORTED: the plugin does not serve this machine (e.g. a library for another
+             * card). A skip, not a failure. */
+            if (st == RAD_E_UNSUPPORTED) {
+                RAD_INFO("plugin '%s' declines this machine and is not loaded", p.name.c_str());
+                unstage_(s);
+                return 1;
+            }
+            if (st < 0) {
+                err_("plugin '%s' refused to open: %s", p.name.c_str(), rad_strerror(st));
+                unstage_(s);
+                return st;
+            }
         }
     }
 
@@ -1044,7 +1049,9 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
 #if defined(_WIN32)
             if (!is_plugin_file(n)) continue;   /* Brilliance: *.dll */
             // Keep the optional prefill override out of automatic discovery.
-            if (hierarchy.empty() && _stricmp(n.c_str(), "pearce_r4d.dll") == 0) continue;
+            if (hierarchy.empty() && (_stricmp(n.c_str(), "pearce_r4d.dll") == 0 ||
+                                      _stricmp(n.c_str(), "libr4d_nemochonk.dll") == 0 ||
+                                      _stricmp(n.c_str(), "q4g_kernels.dll") == 0)) continue;
 #else
             if (n.size() < 4 || n.compare(n.size() - 3, 3, ".so") != 0) continue;
 #endif

@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors */
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42 */
 /* ktqi_rerank_host_test.c -- ktqi_rerank's host reference (rerank_ref.c, include/ktqi_rerank.h) against two
  * independent evaluations of the head, no device:
  *   (A) the decode form's value in double: every row of the head from the oracle's W_hat (ktqi_decode_what_rows; the

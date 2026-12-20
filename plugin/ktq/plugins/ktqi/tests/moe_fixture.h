@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors */
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42 */
 // moe_fixture.h -- synthetic routed-expert cases for the moe_ktq_* tests (tests/ktqi_moe_host_test.cpp, tests/test_moe.hip):
 // experts with random records (any words are a valid trellis) and quantiser-like scales, a routing made the way
 // radiance's moe_scatter makes one (distinct experts a token, runs grouped by expert, dropped slots, protected rows,

@@ -122,6 +122,60 @@ TEST(ranged_upload_orders_rewrites_and_stops_on_a_failed_group) {
     CHECK_EQ(groups, 1);
 }
 
+// Review finding 1 (2026-12-19): the host address of a registered view never reaches a copy kernel.
+TEST(a_copy_kernel_is_never_given_the_host_address_of_a_view) {
+    using brl::brt::CopyEnd;
+    using brl::brt::CopyMem;
+    using brl::brt::kernel_address;
+    /* The 2026-11-17 measurement: a view at 0x209e1e60000, the cards' address 0x20ac00000. */
+    const uintptr_t view = 0x209e1e60000ull, card = 0x20ac00000ull;
+    const int64_t len = 1 << 20;
+    auto in_view = [&](uintptr_t off, uintptr_t device) {
+        return CopyEnd{CopyMem::View, view + off, len - (int64_t)off, view, device};
+    };
+    /* Translated: the device address plus the offset into the view. */
+    CHECK_EQ(kernel_address(in_view(0, card), 4096), card);
+    CHECK_EQ(kernel_address(in_view(0x1230, card), 64), card + 0x1230);
+    CHECK_EQ(kernel_address(in_view(0x1230, card), len - 0x1230), card + 0x1230);
+    CHECK_EQ(kernel_address(in_view(0, card), 0), card);
+    /* No device address, no kernel: the caller uses the runtime's copy or refuses. */
+    CHECK_EQ(kernel_address(in_view(0, 0), 4096), (uintptr_t)0);
+    CHECK_EQ(kernel_address(in_view(0x1230, 0), 64), (uintptr_t)0);
+    /* A copy that leaves the view, or whose extent is unknown, has none either. */
+    CHECK_EQ(kernel_address(in_view(0x1230, card), len - 0x1230 + 1), (uintptr_t)0);
+    CHECK_EQ(kernel_address(in_view(0, card), -1), (uintptr_t)0);
+    CHECK_EQ(kernel_address(CopyEnd{CopyMem::View, view, -1, view, card}, 64), (uintptr_t)0);
+    CHECK_EQ(kernel_address(CopyEnd{CopyMem::View, view - 4096, len, view, card}, 64), (uintptr_t)0);
+    CHECK_EQ(kernel_address(CopyEnd{CopyMem::View, view, len, 0, card}, 64), (uintptr_t)0);
+    /* A device address that is not a page-for-page image of the view is not used. */
+    CHECK_EQ(kernel_address(in_view(0, card + 16), 64), (uintptr_t)0);
+    CHECK_EQ(kernel_address(CopyEnd{CopyMem::View, UINTPTR_MAX - 4095, 16, 4096, UINTPTR_MAX - 8191}, 16),
+             (uintptr_t)0);
+    /* The invariant, over offsets and sizes: whatever comes back is never inside the host view
+     * when the cards reach it somewhere else. */
+    for (uintptr_t off = 0; off < (uintptr_t)len; off += 4099)
+        for (int64_t bytes : {(int64_t)0, (int64_t)1, (int64_t)4096, len, len + 1}) {
+            const uintptr_t k = kernel_address(in_view(off, card), bytes);
+            CHECK(k == 0 || (k == card + off && bytes <= len - (int64_t)off));
+            CHECK(k < view || k >= view + (uintptr_t)len);
+        }
+    /* A view the cards reach at its host address (Linux, or a driver that maps it so) is itself. */
+    CHECK_EQ(kernel_address(in_view(0x40, view), 64), view + 0x40);
+
+    /* One address for the host and the cards: device memory and hipHostMalloc pins, as before. */
+    for (CopyMem m : {CopyMem::Device, CopyMem::Pinned, CopyMem::HipDevice})
+        CHECK_EQ(kernel_address(CopyEnd{m, 0x7000, -1, 0, 0}, 1 << 20), (uintptr_t)0x7000);
+    /* Pageable and unknown memory never had a kernel address. */
+    CHECK_EQ(kernel_address(CopyEnd{CopyMem::Pageable, 0x7000, 64, 0, 0}, 64), (uintptr_t)0);
+    CHECK_EQ(kernel_address(CopyEnd{CopyMem::Unknown, 0x7000, -1, 0, 0x7000}, 64), (uintptr_t)0);
+    CHECK_EQ(kernel_address(CopyEnd{}, 0), (uintptr_t)0);
+    /* Host memory someone else registered: only where HIP gives the same address for the cards. */
+    CHECK_EQ(kernel_address(CopyEnd{CopyMem::HipHost, 0x7000, -1, 0, 0x7000}, 64), (uintptr_t)0x7000);
+    CHECK_EQ(kernel_address(CopyEnd{CopyMem::HipHost, 0x7000, -1, 0, 0x9000}, 64), (uintptr_t)0);
+    CHECK_EQ(kernel_address(CopyEnd{CopyMem::HipHost, 0x7000, -1, 0, 0}, 64), (uintptr_t)0);
+    static_assert(kernel_address(CopyEnd{CopyMem::View, 0x209e1e60000ull, 4096, 0x209e1e60000ull, 0}, 64) == 0);
+}
+
 TEST(copy_extent_checks_cover_interior_offsets_and_pitched_rows) {
     char buf[128]{};
     using brl::brt::copy_span;

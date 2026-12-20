@@ -57,6 +57,7 @@ RELEASE_DOCS = [
     ("win/rdna4/VALIDATE-GFX1200.md", "docs/VALIDATE-GFX1200.md"),   # the 0.4.5 name: points at VALIDATE-RDNA4.md
     ("win/SERVER.md", "docs/SERVER.md"),
     ("win/TERMS-OF-USE.md", "docs/TERMS-OF-USE.md"),
+    ("docs/GGUF-CODER.md", "docs/GGUF-CODER.md"),
     ("docs/NEMOCHONK.md", "docs/NEMOCHONK.md"),
     ("docs/LOOP.md", "docs/LOOP.md"),
     ("docs/HC-CASCADE.md", "docs/HC-CASCADE.md"),
@@ -79,6 +80,9 @@ PACKAGE_FILES = {
     "serve.ps1": "win/serve.ps1",
     "Brilliance Desktop.exe": None,
     "Brilliance Server.cmd": "win/app/Brilliance Server.cmd",
+    "tools/gguf-coder/q4g_stub.dll": None,
+    **{"tools/gguf-coder/" + name: "plugin/gguf-on-radiance/tools/" + name for name in
+       ("pack_windows.py", "gguflib.py", "skeleton.py", "tokenizer.py", "vision.py", "drafter.py")},
     "tools/dashboard.ps1": "win/dashboard.ps1",
     **{pkg: source for source, pkg in RELEASE_DOCS if pkg},
     "MANIFEST.json": None,
@@ -99,6 +103,7 @@ PACKAGE_FILES = {
     "libexec/brilliance/settings.ps1": "win/libexec/settings.ps1",
     "libexec/brilliance/recommended.json": None,
     "libexec/brilliance/resolve-stacks.py": "win/tools/stacks/resolve-stacks.py",
+    "libexec/brilliance/tekken_to_hf.py": "tools/tekken_to_hf.py",
     "share/doc/radiance": None,
     "share/doc/radiance/LICENSE": "LICENSE",
     "share/doc/radiance/third_party": "win/licenses",
@@ -106,18 +111,20 @@ PACKAGE_FILES = {
     "share/radiance": None,
     "share/radiance/chat-templates/mistrallarge5.jinja": "deploy/chat-templates/mistrallarge5.jinja",
     "share/radiance/recipes": None,
+    "share/radiance-q4g": None,
     "share/radiance-looper": None,
     # ERNIE-5.5's plugin home (plugin/ernie55): libr4d_ernie55, from the build.
     "share/radiance-ernie55": None,
     # RadianceQwen4's plugin home (plugin/qwen4): libr4d_qwen4, from the build.
     "share/radiance-qwen4": None,
+    "share/radiance-opencast": None,
     "profiles": "win/profiles",
     "bin": None,
     "tools": None,
     "libexec/brilliance": None,
 }
 BIN_NAMES = {
-    "radiance.exe", "radiance.map", "brl-stacks.exe", "rad-export", "rad-export.cmd", "rad-convert.exe",
+    "radiance.exe", "radiance.map", "brl-stacks.exe", "rad-export", "rad-export.cmd", "rad-convert.exe", "tekken-to-hf.cmd",
     "amdhip64_7.dll", "amd_comgr.dll", "rocm_kpack.dll", "libomp.dll", "avcodec-62.dll",
     "avformat-62.dll", "avutil-60.dll", "swresample-6.dll", "swscale-9.dll",
     "device_test.exe",   # the GPU package's RDNA4 validation kit runs it
@@ -269,7 +276,7 @@ def check_tick(root, doc, n, tok, rep):
         return
     if t.startswith("share/radiance/") and not t.startswith("share/radiance/recipes"):
         return
-    if t.startswith(("share/radiance-looper/", "share/radiance-ernie55/", "share/radiance-qwen4/")):
+    if t.startswith(("share/radiance-q4g/", "share/radiance-looper/", "share/radiance-ernie55/", "share/radiance-qwen4/", "share/radiance-opencast/")):
         return
     if t.startswith("share/radiance/recipes/"):
         # The build installs data/recipes as share/radiance/recipes (win/cmake/RadWindows.cmake),
@@ -359,7 +366,7 @@ C_EXT = (".cpp", ".h", ".hpp", ".c", ".hip", ".cc")
 # how a table of names (`for (k : {"GPU_MAX_HW_QUEUES", ...}) getenv(k)`) is read.
 ENV_CALL_RE = re.compile(r"\b(\w*env\w*)\s*\(\s*L?\"([A-Za-z_][A-Za-z0-9_]*)\"", re.I)
 ENV_NOT_READERS = {"_putenv_s", "putenv", "_putenv", "setenv", "_wputenv_s", "unsetenv"}
-ENV_PREFIX_RE = re.compile(r"\"((?:BRILLIANCE|RADIANCE|R4D|R3D|HALO|GPU|AMD|PAL|HIP|HSA|ROCR)_[A-Z0-9_]*[A-Z0-9])\"")
+ENV_PREFIX_RE = re.compile(r"\"((?:BRILLIANCE|RADIANCE|Q4G|R4D|R3D|HALO|GPU|AMD|PAL|HIP|HSA|ROCR)_[A-Z0-9_]*[A-Z0-9])\"")
 # Literals of that shape that are not variable names.
 ENV_NOT_NAMES = {
     "RADIANCE_VALUE_PROBE",   # core/text/chatfmt.cpp: a sentinel value rendered through a chat template
@@ -422,11 +429,12 @@ def env_reads(root):
     out = {}
     for top in ENV_C_TREES:
         for rel in _walk(root, top, C_EXT, ENV_C_SKIP_DIRS):
-            # OpenCast is retained for upstream tracking only.
-            if rel.startswith("plugin/opencast/"):
-                continue
             text = _strip_c_comments(_read(root, rel))
             for m in ENV_CALL_RE.finditer(text):
+                # OpenCast's POSIX gateway block is excluded from Windows builds.
+                if rel == "plugin/opencast/src/opencast_plugin.cpp" and m.group(2) in (
+                        "OPENCAST_TTC_HOST", "OPENCAST_TTC_PORT", "OPENCAST_BACKEND"):
+                    continue
                 if m.group(1) not in ENV_NOT_READERS:
                     _add(out, "env", m.group(2), rel, text, m.start(2))
             for m in ENV_PREFIX_RE.finditer(text):

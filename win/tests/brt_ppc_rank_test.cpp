@@ -79,6 +79,48 @@ TEST(ppc_bound_ds1214) {
     }
 }
 
+TEST(ppc_bound_bakon3_dspark) {
+    namespace id = brl::brt::ppc_identity::detail;
+    rad::Config c;
+    c.model = "C:/fixture/deepseek-v4.1-flash-1214-uncensored.rad";
+    c.tp = 4;
+    c.process_per_card = true;
+    c.tp_wire_exact = 1;
+    c.deterministic = true;
+    c.p2p = rad::RAD_P2P_OFF;
+    c.ngram_placement = rad::TablePlacement::Disk;
+    c.kernel_hierarchy = {"libr4d", "spechub", "libref"};
+    c.n_spec = 5;
+    c.draft_coupling = c.draft_verify_traversal = true;
+    for (const auto* kv : {"bf16", "fp8"}) {
+        c.kv_cache_dtype = kv;
+        REQUIRE(rank::eligible(c));
+        CHECK(id::requires_binding(c));
+    }
+    const auto reject = [&](auto change) {
+        auto bad = c;
+        change(bad);
+        CHECK(!rank::eligible(bad));
+        CHECK(id::requires_binding(bad));
+    };
+    reject([](auto& v) { v.tp = 2; });
+    reject([](auto& v) { v.n_spec = 4; });
+    reject([](auto& v) { v.override_chat_template = "C:/fixture/deepseek41-1214-minja.jinja"; });
+    reject([](auto& v) { v.expert_profile = "C:/fixture/ds41-1214-live-expert-profile-43l.json"; });
+    reject([](auto& v) { v.draft_model = "C:/fixture/other.rad"; });
+    reject([](auto& v) { v.kernel_hierarchy = {"libr4d", "libref"}; });
+    reject([](auto& v) { v.kernel_hierarchy.insert(v.kernel_hierarchy.begin(), "pearce_r4d"); });
+    reject([](auto& v) { v.draft_verify_traversal = false; });
+    reject([](auto& v) { v.draft_coupling = false; });
+    c.n_spec = 0;
+    c.draft_coupling = c.draft_verify_traversal = false;
+    c.kernel_hierarchy = {"libr4d", "libref"};
+    CHECK(!rank::eligible(c));
+    CHECK(id::requires_binding(c));
+    c.kv_cache_dtype = "bf16";
+    CHECK(!id::requires_binding(c));  // Existing undrafted launch stays available.
+}
+
 TEST(ppc_bound_decimal) {
     std::uint64_t n = 0;
     REQUIRE(rank::decimal("18446744073709551615", n));

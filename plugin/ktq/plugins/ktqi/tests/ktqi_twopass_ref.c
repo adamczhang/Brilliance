@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors */
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42 */
 /* ktqi_twopass_ref.c -- the two-pass prefill planes' C reference (ktqi_twopass_ref.h). Build with -ffp-contract=off. */
 #include "ktqi_twopass_ref.h"
 #include "ktqi_a8.h"

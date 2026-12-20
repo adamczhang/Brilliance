@@ -38,6 +38,8 @@ using Stamp = card_file::detail::Stamp;
 constexpr size_t kPath = 4096, kBlock = 262144, kFiles = 256;
 constexpr uint64_t kText = 8ull << 20, kImage = 1ull << 30, kTotal = 4ull << 30;
 constexpr wstring_view kModel = L"deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad";
+constexpr wstring_view kBakonModel = L"deepseek-v4.1-flash-1214-uncensored.rad";
+constexpr uint64_t kBakonBytes = 284954742784ull;
 constexpr wstring_view kExpert = L"ds41-1214-live-expert-profile-43l.json";
 inline constexpr Digest kExpertSha{
     0xd3, 0x8a, 0xca, 0xb2, 0xe9, 0x79, 0xd2, 0x6e,
@@ -137,10 +139,14 @@ inline Handle open(const wstring& p) {
 }
 
 enum class Role : uint64_t { Exe = 1, Hip, Kernel, Architecture, Quantizer, Adjacent,
-                             Profile, Model, Template, MatrixModel };
+                             Profile, Model, Template, MatrixModel, BakonModel };
+inline bool is_model(Role role) {
+    return role == Role::Model || role == Role::MatrixModel || role == Role::BakonModel;
+}
 inline bool acceptable(Role role, const Stamp& s) {
     if (!s.valid()) return false;
     if (role == Role::Model) return static_cast<uint64_t>(s.bytes) == kModelBytes;
+    if (role == Role::BakonModel) return static_cast<uint64_t>(s.bytes) == kBakonBytes;
     if (role == Role::MatrixModel) return s.bytes > 0;
     const auto limit = role == Role::Profile || role == Role::Template ? kText : kImage;
     return static_cast<uint64_t>(s.bytes) <= limit;
@@ -166,7 +172,7 @@ struct File {
         name = p;
         handle = open(name);
         if (!handle || !Native{}.read(handle.get(), stamp) || !acceptable(role, stamp)) return false;
-        if (role != Role::Model && role != Role::MatrixModel) {
+        if (!is_model(role)) {
             auto remaining = static_cast<uint64_t>(stamp.bytes);
             if (remaining > left) return false;
             left -= remaining;
@@ -198,7 +204,7 @@ struct File {
         h.number(stamp.changed);
         h.number(stamp.attributes);
         h.number(stamp.links);
-        if (role != Role::Model && role != Role::MatrixModel) h.digest(sha);
+        if (!is_model(role)) h.digest(sha);
     }
 
     // Borrow a live image base from the loader/registry. Confirm both the loader
@@ -424,12 +430,12 @@ inline bool requires_binding(const rad::Config& c) {
     auto named = [](std::string_view s, wstring_view name) {
         s.remove_prefix(s.find_last_of("/\\") + 1);
         while (!s.empty() && (s.back() == '.' || s.back() == ' ')) s.remove_suffix(1);
-        // Both reserved leaves are ASCII. Match even if the directory
+        // The reserved leaves are ASCII. Match even if the directory
         // spelling would be refused by the local-only bound reader.
         return s.size() == name.size() && equal(wstring(s.begin(), s.end()), name);
     };
     return named(c.expert_profile, kExpert) ||
-        (named(c.model, kModel) &&
+        ((named(c.model, kModel) || named(c.model, kBakonModel)) &&
          (!c.expert_profile.empty() || c.n_spec != 0 || c.draft_coupling ||
           c.draft_verify_traversal || c.kv_cache_dtype == "fp8"));
 }
@@ -437,6 +443,10 @@ inline bool requires_binding(const rad::Config& c) {
 inline const Layout* dspark_layout(const rad::Config& c) {
     static const Layout coupled{kModel, L"deepseek41.dll", kModelBytes,
         {L"libr4d.dll", L"libgeneric.dll", L"spechub.dll", L"libref.dll"}};
+    static const Layout bakon{kBakonModel, L"deepseek41.dll", kBakonBytes, coupled.kernels};
+    if (equal(leaf(path(c.model)), kBakonModel))
+        return c.kernel_hierarchy == std::vector<std::string>{"libr4d", "spechub", "libref"}
+            ? &bakon : nullptr;
     static const Layout pearce{kModel, L"deepseek41.dll", kModelBytes,
         {L"pearce_r4d.dll", L"libr4d.dll", L"libgeneric.dll", L"spechub.dll", L"libref.dll"}};
     if (c.kernel_hierarchy == std::vector<std::string>{"pearce_r4d", "libr4d", "spechub", "libref"})
@@ -446,10 +456,14 @@ inline const Layout* dspark_layout(const rad::Config& c) {
 }
 
 inline bool ds1214(const rad::Config& c) {
-    if ((c.tp != 2 && c.tp != 4) || !equal(leaf(path(c.model)), kModel) ||
-        !equal(leaf(path(c.override_chat_template)), kTemplate) ||
-        (!c.expert_profile.empty() && !equal(leaf(path(c.expert_profile)), kExpert)) ||
-        !c.plugin_options.empty() || !c.weight_sidecar.empty() || !c.prefill_model.empty() ||
+    const auto model = path(c.model);
+    if (equal(leaf(model), kBakonModel)) {
+        if (c.tp != 4 || c.n_spec != 5 || !c.override_chat_template.empty() ||
+            !c.expert_profile.empty()) return false;
+    } else if ((c.tp != 2 && c.tp != 4) || !equal(leaf(model), kModel) ||
+               !equal(leaf(path(c.override_chat_template)), kTemplate) ||
+               (!c.expert_profile.empty() && !equal(leaf(path(c.expert_profile)), kExpert))) return false;
+    if (!c.plugin_options.empty() || !c.weight_sidecar.empty() || !c.prefill_model.empty() ||
         !c.draft_model.empty() || (c.kv_cache_dtype != "bf16" && c.kv_cache_dtype != "fp8") ||
         c.draft_verify_block || c.draft_depth_adaptive || c.draft_window != rad::DraftWindow::Fixed ||
         c.draft_suffix || c.draft_hybrid || c.draft_hybrid_max || c.draft_depth0 ||
@@ -507,6 +521,7 @@ struct Companions {
     const Layout* draft{};
     std::vector<File> extra;
     std::string expert_bytes;
+    bool embedded_chat() const { return draft && draft->name == kBakonModel; }
     bool acquire_expert(const rad::Config& c, uint64_t& left) {
         const auto p = path(c.expert_profile);
         return equal(leaf(p), kExpert) &&
@@ -517,8 +532,10 @@ struct Companions {
         row = layout(c);
         const auto m = path(c.model), t = path(c.override_chat_template);
         if (!row) {
+            if (!ds1214(c)) return false;
             draft = dspark_layout(c);
-            return ds1214(c) && model.acquire(Role::Model, m, left) &&
+            if (embedded_chat()) return model.acquire(Role::BakonModel, m, left);
+            return model.acquire(Role::Model, m, left) &&
                    chat.acquire(Role::Template, t, left) &&
                    (c.expert_profile.empty() || acquire_expert(c, left));
         }
@@ -537,7 +554,7 @@ struct Companions {
         return true;
     }
     bool stable(const File& chat) const {
-        if ((chat.handle || !row) && !chat.stable()) return false;
+        if ((chat.handle || (!row && !embedded_chat())) && !chat.stable()) return false;
         return std::all_of(extra.begin(), extra.end(), [](const File& f) { return f.stable(); });
     }
 };
@@ -628,6 +645,10 @@ inline bool configuration(const File& exe, const File& profile, const File& mode
         if (chat.handle) chat.write(h);
         h.number(companions->extra.size());
         for (const auto& f : companions->extra) f.write(h);
+    } else if (companions && companions->embedded_chat()) {
+        // The locked model also supplies the template. Never accept an external companion.
+        if (chat.handle || !companions->extra.empty() || model.role != Role::BakonModel) return false;
+        h.text("brt/ds1214/embedded-chat/1");
     } else {
         chat.write(h);
         if (companions && !companions->extra.empty()) {

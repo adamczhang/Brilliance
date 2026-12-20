@@ -1,5 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42
+ * SPDX-FileCopyrightText: Copyright 2026 rkcth
+ * SPDX-FileCopyrightText: Copyright 2026 Nunze
  * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 /* ktqi_moe_dev.h -- what the routed-expert ops' host side (moe.c) hands their device side (ktqi_moe.hip.h): the GEMM's
  * argument block (ktqi_dev.h: the class records are the expert TABLES here) and the unit table. By value (< 512 B). */
@@ -66,13 +70,20 @@ static inline int ktqi_moe_rw_for_exp(int64_t T, int64_t top_k, int64_t n_expert
 #ifndef KTQI_MOE_I8_GU_MT
 #define KTQI_MOE_I8_GU_MT 4
 #endif
+#ifndef KTQI_MOE_I8_BM128_MT
+#define KTQI_MOE_I8_BM128_MT 8
+#endif
+#ifndef KTQI_MOE_BM128_MULT_DEFAULT
+#define KTQI_MOE_BM128_MULT_DEFAULT 64
+#endif
 static inline int ktqi_moe_rw_i8(int gate_up) { return 16 * (gate_up ? KTQI_MOE_I8_GU_MT : KTQI_MOE_I8_MT); }
+static inline int ktqi_moe_rw_i8_bm128(void) { return 16 * KTQI_MOE_I8_BM128_MT; }
 /* LDS bytes of the int8 prefill tile at rw rows a unit:
- *   gate_up (mats == 2): single-buffered [2][rw][136] B + [2][rw] f32 = 17.9 KiB at rw=64 (with VGPR prefetch of
- *     kb+1 across the WMMA loop; halves LDS from 35.8 KiB so 2 WGs/CU = 4 waves/SIMD fit on gfx1201).
- *   down / up (mats == 1): double-buffered [2][1][rw][136] B + [2][1][rw] f32 = 17.9 KiB at rw=64 (fits 3 WGs/CU
- *     and accommodates the 16 KiB epilogue staging for 8-wave 2-column-block down prefill). */
-#define KTQI_MOE_I8_LDS(mats, rw) ((size_t)((mats) == 2 ? 1 : 2) * (size_t)(mats) * (size_t)(rw) * (136 + 4))
+ *   gate_up (mats == 2, rw == 64, !SSUH): single-buffered [2][64][136] B + [2][64] f32 = 17,920 B (17.5 KiB).
+ *   down / up (mats == 1, rw == 64): double-buffered [2][1][64][136] B + [2][1][64] f32 = 17,920 B (17.5 KiB).
+ *   down (mats == 1, rw == 128, NPW=1, MT=8): single-buffered [1][1][128][136] B + [1][1][128] f32 = 17,920 B (17.5 KiB). */
+#define KTQI_MOE_I8_LDS(mats, rw) \
+    ((size_t)(((mats) == 2 || (rw) >= 128) ? 1 : 2) * (size_t)((rw) >= 128 ? 1 : (mats)) * (size_t)(rw) * (136 + 4))
 
 #define KTQI_A8_ROW_BYTES(K) (((int64_t)(K) + 4 * ((int64_t)(K) / 128) + 255) / 256 * 256)
 
@@ -144,9 +155,9 @@ typedef struct KtqiMoe {
     uint8_t     moe_mode;   /* KTQI_MOE_MODE_* (from KTQI_MOE_MODE env var) */
     uint8_t     h_a8;       /* 1: down reads fused a8g128 (aq + sa + mad bs) directly from h and skips moe_prep */
     uint8_t     acc_gather; /* 1: moe_ktq_down_gather deterministic int32 fixed-point gather mode */
-    uint8_t     ew_f32;     /* 1: expert weights are f32, 0: bf16 */
-    const void* ew;         /* routing weights [M, top_k] for down_gather */
-    int32_t     ew_pitch;   /* row pitch of ew in elements */
+    uint8_t     ew_f32;     /* down_gather: 1=f32 ew, 0=bf16; gate_up/up prefill: 1=allow shared-suh fast path */
+    const void* ew;         /* down_gather: routing weights [M, top_k]; gate_up/up prefill: ssuh_flag device slot */
+    int32_t     ew_pitch;   /* down_gather: row pitch of ew; gate_up/up prefill: ssuh_gen generation counter */
     int32_t     M_tok;      /* token count M for down_gather */
 } KtqiMoe;
 
@@ -165,6 +176,15 @@ static KTQI_MOE_HD inline int ktqi_moe_ew_f32(const KtqiMoe* a) { return a->ew_f
 static KTQI_MOE_HD inline int32_t* ktqi_moe_acc_i32(const KtqiMoe* a) { return (int32_t*)a->q.kctr; }
 static KTQI_MOE_HD inline void* ktqi_moe_ovf(const KtqiMoe* a) { return (void*)a->q.part; }
 static KTQI_MOE_HD inline int32_t ktqi_moe_M_tok(const KtqiMoe* a) { return a->M_tok; }
+static KTQI_MOE_HD inline int ktqi_moe_shared_suh(const KtqiMoe* a) {
+    return a->acc_gather ? 0 : (a->ew_f32 != 0);
+}
+static KTQI_MOE_HD inline unsigned* ktqi_moe_ssuh_flag(const KtqiMoe* a) {
+    return a->acc_gather ? (unsigned*)0 : (unsigned*)a->ew;
+}
+static KTQI_MOE_HD inline uint32_t ktqi_moe_ssuh_gen(const KtqiMoe* a) {
+    return a->acc_gather ? 0u : (uint32_t)a->ew_pitch;
+}
 #undef KTQI_MOE_HD
 
 /* The launch (mad, the one codebook; ktqi_moe_mad_*.hip): decode runs prep (when rot != 0 or a8) + GEMM with
@@ -172,6 +192,7 @@ static KTQI_MOE_HD inline int32_t ktqi_moe_M_tok(const KtqiMoe* a) { return a->M
  * synchronises. */
 int ktqi_launch_moe_mad(const KtqiMoe* a, void* stream);
 int ktqi_launch_moe_finalize(const KtqiMoeFinalize* f, void* stream);
+void ktqi_moe_ssuh_freed(const void* base, int64_t bytes);
 
 #ifdef __cplusplus
 }  /* extern "C" */

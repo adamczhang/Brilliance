@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
 /* qwen4_ktq_claim_test.cpp -- verify ABI 48 multi-claim exports for qwen4_ktq.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>
@@ -100,7 +101,7 @@ int main(int argc, char** argv) {
     check(claims_fn != nullptr, "rad_arch_claims");
     check(opt_cnt_fn != nullptr && opt_at_fn != nullptr, "ABI 50 plugin-options exports present");
     if (opt_cnt_fn && opt_at_fn) {
-        check(opt_cnt_fn() == 1, "rad_plugin_option_count == 1");
+        check(opt_cnt_fn() == 3, "rad_plugin_option_count == 3");
         const RadOptionSpec* o0 = opt_at_fn(0);
         check(o0 != nullptr && o0->key && std::string(o0->key) == "f32-router",
               "option 0 key == f32-router");
@@ -112,7 +113,23 @@ int main(int argc, char** argv) {
               std::string(o0->values[1]) == "on" &&
               std::string(o0->values[2]) == "off",
               "f32-router enum values == {auto, on, off}");
-        check(opt_at_fn(-1) == nullptr && opt_at_fn(1) == nullptr,
+        const RadOptionSpec* o1 = opt_at_fn(1);
+        check(o1 != nullptr && o1->key && std::string(o1->key) == "mtp-draft-head-q2" &&
+              o1->type == RAD_OPT_ENUM && o1->deflt && std::string(o1->deflt) == "on" &&
+              o1->n_values == 3,
+              "option 1 == mtp-draft-head-q2 {auto, on, off}, default on");
+        const RadOptionSpec* o2 = opt_at_fn(2);
+        check(o2 != nullptr && o2->key && std::string(o2->key) == "mtp-draft-head-q2",
+              "option 2 key == mtp-draft-head-q2");
+        check(o2 != nullptr && o2->type == RAD_OPT_ENUM, "mtp-draft-head-q2 type == RAD_OPT_ENUM");
+        check(o2 != nullptr && o2->deflt && std::string(o2->deflt) == "on",
+              "mtp-draft-head-q2 default == on");
+        check(o2 != nullptr && o2->n_values == 3 && o2->values &&
+              std::string(o2->values[0]) == "auto" &&
+              std::string(o2->values[1]) == "on" &&
+              std::string(o2->values[2]) == "off",
+              "mtp-draft-head-q2 enum values == {auto, on, off}");
+        check(opt_at_fn(-1) == nullptr && opt_at_fn(3) == nullptr,
               "rad_plugin_option_at out-of-range == nullptr");
     }
 

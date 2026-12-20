@@ -17,7 +17,11 @@
     runtime\brt\     the HIP-free supervisor for supported process-per-card launches
     share\radiance\   the plugin home radiance finds beside its bin\ (kernels, architectures,
                       quantizers, vectors), and recipes\, the conversion recipes rad-convert and
-                      rad-export use (bin\rad-export.cmd runs rad-export with the machine's Python)
+                      rad-export use (bin\rad-export.cmd runs rad-export with the machine's Python;
+                      bin\tekken-to-hf.cmd runs libexec\brilliance\tekken_to_hf.py with runtime\python
+                      to make a Mistral release's tokenizer.json from its tekken.json)
+    share\radiance-opencast\  Opt-in CAST kernels (kernels\opencast.dll) and the bundle tool
+                      (python\ocast_cli.py). Trained bundles and the TTC gateway are excluded.
     share\radiance-looper\  Looper's architectures\qwen4exp_fp8.dll and kernels\loopk.dll. Profiles
                       with Looper options use this home ahead of share\radiance.
     share\radiance-ernie55\  ERNIE-5.5's kernel library from RadianceErnie55 (kernels\libr4d_ernie55.dll,
@@ -266,6 +270,13 @@ New-Item -ItemType Directory -Force (Join-Path $stage 'tools') | Out-Null
 Copy-Item (Join-Path $PSScriptRoot 'tools\serve-bg.ps1'), (Join-Path $PSScriptRoot 'tools\stop-server.ps1') (Join-Path $stage 'tools')
 Copy-Item (Join-Path $PSScriptRoot 'tools\serve-pipe.ps1'), (Join-Path $PSScriptRoot 'tools\pipe_proxy.py') (Join-Path $stage 'tools')
 Copy-Item (Join-Path $PSScriptRoot 'tools\support-report.ps1') (Join-Path $stage 'tools')
+# A Mistral release (NemoChonk Nano) ships tekken.json, not the tokenizer.json rad-convert reads.
+# tools\tekken_to_hf.py (standard library only) makes it, and bin\tekken-to-hf.cmd runs it with
+# runtime\python. Copied here, not installed by win\cmake\RadWindows.cmake, whose blob the private
+# overlay reviews pin (win\upstream\upstream-pairs.tsv).
+New-Item -ItemType Directory -Force (Join-Path $stage 'libexec\brilliance') | Out-Null
+Copy-Item (Join-Path $PSScriptRoot '..\tools\tekken_to_hf.py') (Join-Path $stage 'libexec\brilliance')
+Copy-Item (Join-Path $PSScriptRoot 'libexec\tekken-to-hf.cmd') $bin
 Copy-Item (Join-Path $PSScriptRoot 'support\contract\v1\policy.json') (Join-Path $stage 'libexec\brilliance\support-v1.json')
 Copy-Item (Join-Path $PSScriptRoot 'tools\stacks\README.md') (Join-Path $stage 'tools\STACKS.md')
 
@@ -279,7 +290,8 @@ if ((Get-Item $map).LastWriteTimeUtc -lt (Get-Item (Join-Path $BuildDir 'bin\rad
 }
 Copy-Item $map $bin
 foreach ($need in 'bin\brl-stacks.exe', 'libexec\brilliance\resolve-stacks.py', 'libexec\brilliance\hfget.ps1',
-                  'libexec\brilliance\update.ps1', 'libexec\brilliance\settings.ps1', 'bin\rad-export', 'bin\rad-export.cmd', 'share\radiance\recipes') {
+                  'libexec\brilliance\update.ps1', 'libexec\brilliance\settings.ps1', 'bin\rad-export', 'bin\rad-export.cmd',
+                  'bin\tekken-to-hf.cmd', 'libexec\brilliance\tekken_to_hf.py', 'share\radiance\recipes') {
   if (-not (Test-Path (Join-Path $stage $need))) { throw "the install did not produce $need" }
 }
 $docs = New-Item -ItemType Directory -Force (Join-Path $stage 'docs')
@@ -293,6 +305,7 @@ Copy-Item (Join-Path $PSScriptRoot 'SUPPORT.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot 'SUPPORT-UPLOADS.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot 'TERMS-OF-USE.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot '..\REFERENCE.md') $docs.FullName
+Copy-Item (Join-Path $PSScriptRoot '..\docs\GGUF-CODER.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot '..\docs\NEMOCHONK.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot '..\docs\LOOP.md') $docs.FullName
 Copy-Item (Join-Path $PSScriptRoot '..\docs\HC-CASCADE.md') $docs.FullName

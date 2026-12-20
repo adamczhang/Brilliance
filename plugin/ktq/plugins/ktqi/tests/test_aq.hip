@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // test_aq.hip -- AQ (ktqi_abi.h version 3) on the card: ktqi_actq's planes against the host reference quantiser
 // (ktqi_ref_actq: the A8 path's own a8g128 arithmetic) byte for byte, and the dense op's A8 output with aq (its planes
 // at aq_plane of aq_planes) against its output quantising itself, byte for byte. Usage: test_aq KTQI.so
@@ -396,15 +398,19 @@ static int test_sandwich(const char* libr4d) {
     }
     if (!rn || !ad) { std::fprintf(stderr, "test_aq: missing rmsnorm_bf16/add_bf16 in %s\n", libr4d); ++FAILS; return 1; }
 
-    struct Case { int K, T, planes, form, use_scl, hmode; };
+    struct Case { int K, T, planes, form, use_scl, hmode; double eps, post_eps, wadd; float rscale; };
     const Case cases[] = {
-        { 5376,   1, 2, KTQI_AQ_FORM_XB, 0, 0 },
-        { 5376,   1, 3, KTQI_AQ_FORM_XB, 1, 0 },
-        { 5376,   4, 2, KTQI_AQ_FORM_XB, 1, 1 },
-        { 5376,  17, 2, KTQI_AQ_FORM_I8, 0, 0 },
-        { 5376,  17, 3, KTQI_AQ_FORM_I8, 1, 2 },
-        { 5376, 129, 2, KTQI_AQ_FORM_I8, 0, 0 },
-        { 5376, 256, 3, KTQI_AQ_FORM_I8, 1, 0 },
+        { 5376,   1, 2, KTQI_AQ_FORM_XB, 0, 0, 1e-6, 0.0,  0.0, 1.0f },
+        { 5376,   1, 3, KTQI_AQ_FORM_XB, 1, 0, 1e-6, 0.0,  0.0, 1.0f },
+        { 5376,   4, 2, KTQI_AQ_FORM_XB, 1, 1, 1e-6, 0.0,  0.0, 1.0f },
+        { 5376,  17, 2, KTQI_AQ_FORM_I8, 0, 0, 1e-6, 0.0,  0.0, 1.0f },
+        { 5376,  17, 3, KTQI_AQ_FORM_I8, 1, 2, 1e-6, 0.0,  0.0, 1.0f },
+        { 5376, 129, 2, KTQI_AQ_FORM_I8, 0, 0, 1e-6, 0.0,  0.0, 1.0f },
+        { 5376, 256, 3, KTQI_AQ_FORM_I8, 1, 0, 1e-6, 0.0,  0.0, 1.0f },
+        /* Muse-Glimmer dual-eps sandwich: post_eps=1e-8 != eps=1e-5, small res to expose eps drift. */
+        { 6656,   1, 2, KTQI_AQ_FORM_XB, 0, 0, 1e-5, 1e-8, 1.0, 2e-3f },
+        { 6656,  17, 2, KTQI_AQ_FORM_I8, 0, 2, 1e-5, 1e-8, 1.0, 2e-3f },
+        { 6656, 256, 2, KTQI_AQ_FORM_I8, 0, 0, 1e-5, 1e-8, 1.0, 2e-3f },
     };
     auto randf = []() -> float { return ((int)(rnd() & 0xFFFF) - 32768) / 16384.0f; };
     int n = 0;
@@ -412,10 +418,11 @@ static int test_sandwich(const char* libr4d) {
         for (bool split : { false, true }) {
             if (split && c.T > 128) continue;
             const int K = c.K, T = c.T, np = c.planes, form = c.form;
+            const double ref_post_eps = c.post_eps > 0.0 ? c.post_eps : c.eps;
             const int64_t rb = form == KTQI_AQ_FORM_XB ? ktqi_aq_xb_row_bytes(K, np) : ktqi_aq_row_bytes(K, np);
             std::vector<uint16_t> hx((size_t)T * K), hr((size_t)T * K), hg((size_t)K), hwp((size_t)K), hscl(1);
             for (auto& v : hx) v = f2bf(randf());
-            for (auto& v : hr) v = f2bf(randf());
+            for (auto& v : hr) v = f2bf(randf() * c.rscale);
             for (auto& v : hg) v = f2bf(1.f + 0.25f * randf());
             for (auto& v : hwp) v = f2bf(1.f + 0.25f * randf());
             hscl[0] = f2bf(0.375f);
@@ -441,8 +448,8 @@ static int test_sandwich(const char* libr4d) {
             /* Reference chain: rmsnorm(r0; w_post) -> add(x0, r0) -> [scale(x0)] -> rmsnorm(x0; g) -> actq(none). */
             int rc = RAD_OK;
             {
-                RadParam p[5] = { RAD_INT("M", T), RAD_INT("n", K), f64p("eps", 1e-6), RAD_STR("dtype", "bf16"),
-                                  f64p("wadd", 0.0) };
+                RadParam p[5] = { RAD_INT("M", T), RAD_INT("n", K), f64p("eps", ref_post_eps), RAD_STR("dtype", "bf16"),
+                                  f64p("wadd", c.wadd) };
                 RadTensor t[3] = { tensor(r0, RAD_BF16, T, K), tensor(dwp, RAD_BF16, 1, K), tensor(r0, RAD_BF16, T, K) };
                 t[1].rank = 1; t[1].shape[0] = K; t[1].stride[0] = 1;
                 RadArgs a{}; a.world_size = 1; a.p = p; a.n_p = 5; a.t = t; a.n_t = 3;
@@ -459,8 +466,8 @@ static int test_sandwich(const char* libr4d) {
                                    (uint16_t*)x0, (const uint16_t*)dscl, T * K);
             }
             if (rc == RAD_OK) {
-                RadParam p[5] = { RAD_INT("M", T), RAD_INT("n", K), f64p("eps", 1e-6), RAD_STR("dtype", "bf16"),
-                                  f64p("wadd", 0.0) };
+                RadParam p[5] = { RAD_INT("M", T), RAD_INT("n", K), f64p("eps", c.eps), RAD_STR("dtype", "bf16"),
+                                  f64p("wadd", c.wadd) };
                 RadTensor t[3] = { tensor(x0, RAD_BF16, T, K), tensor(dg, RAD_BF16, 1, K), tensor(dy, RAD_BF16, T, K) };
                 t[1].rank = 1; t[1].shape[0] = K; t[1].stride[0] = 1;
                 RadArgs a{}; a.world_size = 1; a.p = p; a.n_p = 5; a.t = t; a.n_t = 3;
@@ -479,10 +486,12 @@ static int test_sandwich(const char* libr4d) {
             }
             if (!split) test_pin(KTQI_PIN_AQ_RES_SPLIT_OFF, 1);
             {
-                RadParam p[10] = { RAD_INT("M", form == KTQI_AQ_FORM_XB ? 8 : 2048), RAD_INT("K", K), RAD_INT("planes", np),
-                                   RAD_STR("pre", "rmsnorm"), f64p("eps", 1e-6), f64p("wadd", 0.0),
+                RadParam p[11] = { RAD_INT("M", form == KTQI_AQ_FORM_XB ? 8 : 2048), RAD_INT("K", K), RAD_INT("planes", np),
+                                   RAD_STR("pre", "rmsnorm"), f64p("eps", c.eps), f64p("wadd", c.wadd),
                                    RAD_STR("form", form == KTQI_AQ_FORM_XB ? "xb" : "int8"),
-                                   RAD_INT("res", 1), RAD_INT("post", 1), RAD_INT("scale", c.use_scl) };
+                                   RAD_INT("res", 1), RAD_INT("post", 1), RAD_INT("scale", c.use_scl),
+                                   f64p("post_eps", c.post_eps) };
+                int np_arg = c.post_eps > 0.0 ? 11 : 10;
                 RadTensor t[KTQI_AQ_N_OPD]{};
                 t[KTQI_AQ_X] = tensor(x1, RAD_BF16, T, K);
                 for (int i = 0; i < np; ++i) t[KTQI_AQ_S0 + i] = tensor(ds[i], RAD_F16, 1, K);
@@ -493,7 +502,7 @@ static int test_sandwich(const char* libr4d) {
                 t[KTQI_AQ_XO] = tensor(x1, RAD_BF16, T, K);
                 t[KTQI_AQ_WPOST] = tensor(dwp, RAD_BF16, 1, K);
                 if (c.use_scl) t[KTQI_AQ_SCALAR] = tensor(dscl, RAD_BF16, 1, 1);
-                RadArgs a{}; a.p = p; a.n_p = 10; a.t = t; a.n_t = KTQI_AQ_N_OPD; a.world_size = 1;
+                RadArgs a{}; a.p = p; a.n_p = np_arg; a.t = t; a.n_t = KTQI_AQ_N_OPD; a.world_size = 1;
                 e1 = RQ->launch(&a, nullptr);
             }
             test_pin(KTQI_PIN_AQ_RES_SPLIT_OFF, 0);

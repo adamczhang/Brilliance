@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode and the radiance contributors; KTQ/OOT adaptations Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
 /* qwen4_ktq.cpp -- Qwen4-Exp / Qwen4-MoE / Qwen4 dense KTQ architecture plugin (ABI 48).
  *
  * One source builds three architecture plugins (mirroring plugins/qwen35_ktq/):
@@ -45,7 +48,6 @@
 #include "rad_block_ple.h"
 #include <arch/rad_block_vit.h>
 #include "rad_qsa_ktq.h"
-#include "rad_pipe_relay.h"
 
 #include "ktq_dense_op.h"
 #include "ktq_fuse.h"
@@ -224,7 +226,6 @@ static int build_layer_schedule(const RadModelMeta* meta, int64_t n_layer,
 
 struct Layer {
     int         full  = 0;
-    bool        owned = true;
     HyperConn   hc_mix;
     HyperConn   hc_ffn;
     AttnQsaKTQ    attn;
@@ -347,7 +348,6 @@ struct Model {
     HyperConn             mixer{};
     MediaRows             mrows{};
     VisionTower           vit{};
-    rad::ktq::PipePassthroughEncoder pipe_vis{};
 #if QWEN4_KTQ_DENSE
     MtpHcDenseKTQ        mtp{};
 #else
@@ -355,15 +355,6 @@ struct Model {
     std::vector<PleEntry> ples;
 #endif
     std::vector<Layer>    layers;
-
-    PipeStageConfig            pipe{};
-    std::unique_ptr<PipeRelay> relay;
-    PipePackLayout             pipe_pack{};
-    int                        n_stage0_taps = 0;
-    int                        stage0_tap_idx[MAX_TAPS] = {};
-    rad_buf                    b_pipe_pack = 0;
-    rad_op                     op_pipe_pack = 0;
-    rad_op                     op_pipe_unpack_tap = 0;
 
     rad_op  op_embed = 0, op_embed_copy = 0, op_embed_zero = 0, op_embed_ar = 0, op_rope_cs = 0;
     rad_op  op_gather_h = 0, op_gather = 0, op_logits = 0;
@@ -677,8 +668,8 @@ static bool qwen4_fuse_hc_junction_on() {
 
 /* Prefill tuning switches:
  *   RADIANCE_Q4_PREFILL_PIPE:  0 / unset (default) = stock (pipelined on TP4; 4K pass_step on TP2),
- *                              1 = opt-in two-stream pipelined prefill on TP2 and PP2xTP2 stages.
- *   RADIANCE_Q4_SP_HC:         0 = disable Sequence-Parallel HyperConn inside TP2/PP2xTP2 pipelined prefill.
+ *                              1 = opt-in two-stream pipelined prefill on TP2.
+ *   RADIANCE_Q4_SP_HC:         0 = disable Sequence-Parallel HyperConn inside TP2 pipelined prefill.
  *   RADIANCE_Q4_PREFILL_WREAD: 0 = disable fused hc_write_read on non-AR prefill slices (TP1 / pipelined). */
 static int qwen4_prefill_pipe_mode() {
     const char* v = std::getenv("RADIANCE_Q4_PREFILL_PIPE");
@@ -1088,33 +1079,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     std::vector<int> is_full;
     RAD_ARCH_TRY(build_layer_schedule(meta, g.n_layer, &is_full));
 
-    /* ---- Pipeline parallel stage configuration (RADIANCE_PIPE_STAGE). */
-    {
-        const int prc = pipe_stage_from_env(g.n_layer, &m.pipe);
-        if (prc < 0) {
-            const char* raw = std::getenv("RADIANCE_PIPE_STAGE");
-            std::fprintf(stderr,
-                         "radiance: %s: invalid RADIANCE_PIPE_STAGE='%s' for %lld layers\n",
-                         QWEN4_KTQ_ARCH_ID, raw ? raw : "", (long long)g.n_layer);
-            return prc;
-        }
-        if (m.pipe.pipe_active() && g.world > PipeRelay::kReaders) {
-            std::fprintf(stderr,
-                         "radiance: %s: pipeline parallel supports at most %d TP ranks per "
-                         "stage (got world=%d)\n",
-                         QWEN4_KTQ_ARCH_ID, PipeRelay::kReaders, g.world);
-            return RAD_E_UNSUPPORTED;
-        }
-        if (m.pipe.pipe_active() && m.pipe.used_range_syntax) {
-            rad_note(b, "%s: RADIANCE_PIPE_STAGE range syntax [%lld, %lld) does not activate "
-                        "core PipeTokens (use s/S, e.g. 0/2 or 1/2, for two-process serving)",
-                     QWEN4_KTQ_ARCH_ID, (long long)m.pipe.layer_lo, (long long)m.pipe.layer_hi);
-        }
-    }
-
     int64_t n_full = 0, n_linear = 0;
     for (int64_t l = 0; l < g.n_layer; ++l) {
-        if (!m.pipe.owns_layer(l)) continue;
         if (is_full[(size_t)l]) ++n_full;
         else                    ++n_linear;
     }
@@ -1299,8 +1265,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             return RAD_E_INVAL;
         }
 
-        /* Probe first owned layer expert 0 to verify KTQ (format 15) records. */
-        const int64_t probe_l = m.pipe.pipe_active() ? m.pipe.layer_lo : 0;
+        /* Probe layer 0 expert 0 to verify KTQ (format 15) records. */
+        const int64_t probe_l = 0;
         mc.probed_expert = 0;
         {
             MoeQKTQ::Src ps{};
@@ -1383,8 +1349,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              m.has_qsa ? "on" : "off", ple_layers.size());
 #endif
 
-    /* ---- DFlash2 tap schedule and native MTP flags (needed before KV groups, token_embd,
-     * and PipeRelay). Require rad_ctx_draft_head(ctx) so --spec-ngram / --draft-head off
+    /* ---- DFlash2 tap schedule and native MTP flags (needed before KV groups and token_embd).
+     * Require rad_ctx_draft_head(ctx) so --spec-ngram / --draft-head off
      * (max_spec > 0, draft_head_off != 0) skips drafter declarations while rad-convert
      * (max_spec > 0, draft_head_off == 0) still maps drafter weights. */
     const bool draft_on = rad_ctx_draft_head(ctx) != 0;
@@ -1411,18 +1377,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         for (int t = 0; t < m.n_taps; ++t) {
             if (m.tap_layer[t] + 1 == (int)g.n_layer) m.has_tail_tap = true;
         }
-        if (m.pipe.pipe_active() && m.n_taps > 0) {
-            const int64_t split_layer =
-                m.pipe.is_first_stage() ? m.pipe.layer_hi : m.pipe.layer_lo;
-            for (int t = 0; t < m.n_taps; ++t) {
-                if ((int64_t)m.tap_layer[t] + 1 < split_layer)
-                    m.stage0_tap_idx[m.n_stage0_taps++] = t;
-            }
-        }
     }
     const int64_t nextn = meta_int_q4(meta, "mtp_num_hidden_layers", 0);
-    const bool want_df  = draft_on && m.pipe.is_last_stage() && m.n_taps > 0;
-    const bool mtp_want = draft_on && m.pipe.is_last_stage() && nextn > 0 && m.n_taps == 0;
+    const bool want_df  = draft_on && m.n_taps > 0;
+    const bool mtp_want = draft_on && nextn > 0 && m.n_taps == 0;
     const bool need_kv_full = (n_full > 0) || mtp_want;
     g.kv_stream_layers = n_full;
 
@@ -1502,18 +1460,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     const char* pre = "model.language_model.layers";
     m.layers.resize((size_t)g.n_layer);
-    for (int64_t l = 0; l < g.n_layer; ++l)
-        m.layers[(size_t)l].owned = m.pipe.owns_layer(l);
 
 #if !QWEN4_KTQ_DENSE
     /* Probe dense trunk format (hybrid i8a8h vs pure-KTQ / BF16 / mixed per-tensor int8) before
-     * declaring buffers and HyperConn reads. When any owned trunk weight is ktqi, keep
+     * declaring buffers and HyperConn reads. When any trunk weight is ktqi, keep
      * trunk_i8=false so KtqDenseWeight + KtqI8In serve mixed ktqi, rotated int8, and BF16 layers
      * cleanly in one container. */
     {
         bool any_trunk_ktq = false;
         for (int64_t l = 0; l < g.n_layer && !any_trunk_ktq; ++l) {
-            if (!m.pipe.owns_layer(l)) continue;
             const char* wns[4] = {};
             int nwn = 0;
             if (is_full[(size_t)l]) {
@@ -1537,7 +1492,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         bool probed_full = false;
         for (int64_t l = 0; l < g.n_layer; ++l) {
-            if (!m.pipe.owns_layer(l) || !is_full[(size_t)l]) continue;
+            if (!is_full[(size_t)l]) continue;
             probed_full = true;
             const char* qg_wn  = nm.f("blk.%lld.attn_qg.weight", (long long)l);
             const char* qg_src = nm.ckpt("%s.%lld.self_attn.q_proj.weight", pre, (long long)l);
@@ -1565,7 +1520,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         if (!any_trunk_ktq && !probed_full && n_linear > 0) {
             for (int64_t l = 0; l < g.n_layer; ++l) {
-                if (!m.pipe.owns_layer(l) || is_full[(size_t)l]) continue;
+                if (is_full[(size_t)l]) continue;
                 const char* inz_wn = nm.f("blk.%lld.ssm_inz.weight", (long long)l);
                 const char* qkv_wn = nm.f("blk.%lld.ssm_qkv.weight", (long long)l);
                 RadEncoding enc{};
@@ -1592,7 +1547,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         if (m.trunk_i8 && n_linear > 0) {
             for (int64_t l = 0; l < g.n_layer; ++l) {
-                if (!m.pipe.owns_layer(l) || is_full[(size_t)l]) continue;
+                if (is_full[(size_t)l]) continue;
                 const char* inz_wn = nm.f("blk.%lld.ssm_inz.weight", (long long)l);
                 const char* qkv_wn = nm.f("blk.%lld.ssm_qkv.weight", (long long)l);
                 RadEncoding enc{};
@@ -1621,7 +1576,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * - New conversion (rad-convert, neither present): default to fused BF16 ssm_ab. */
     if (!m.trunk_i8 && n_linear > 0) {
         for (int64_t l = 0; l < g.n_layer; ++l) {
-            if (!m.pipe.owns_layer(l) || is_full[(size_t)l]) continue;
+            if (is_full[(size_t)l]) continue;
             const char* ab_wn = nm.f("blk.%lld.ssm_ab.weight", (long long)l);
             const char* a_wn  = nm.f("blk.%lld.ssm_a.weight",  (long long)l);
             RadEncoding enc{};
@@ -1637,28 +1592,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     const bool want_mtp = mtp_want && m.kv_full;
-    const bool need_tok = m.pipe.is_first_stage() || want_df || want_mtp;
-
-    m.pipe_pack.stream_cols   = HN;
-    m.pipe_pack.tap_cols      = g.n_embd;
-    m.pipe_pack.n_stage0_taps = m.n_stage0_taps;
-    m.pipe_pack.elem_bytes    = rad_dtype_bytes(g.act_dtype, 1);
-    if (m.pipe.pipe_active()) {
-        PipeRelay* relay_raw = nullptr;
-        RAD_ARCH_TRY(pipe_open_if_live(m.pipe, ctx, g.rank, m.pipe_pack.row_bytes(), &relay_raw));
-        m.relay.reset(relay_raw);
-        rad_note(b,
-                 "%s: pipeline stage %d/%d, layers [%lld, %lld) of %lld; shm %s "
-                 "(%d stage-0 tap(s))",
-                 QWEN4_KTQ_ARCH_ID, m.pipe.stage, m.pipe.stages,
-                 (long long)m.pipe.layer_lo, (long long)m.pipe.layer_hi, (long long)g.n_layer,
-                 pipe_shm_path(), m.n_stage0_taps);
-    }
 
     /* ---- Embeddings and LM head. */
     const bool tied = meta_int_q4(meta, "tie_word_embeddings", 0) != 0;
     const char* lm_src = tied ? "model.language_model.embed_tokens.weight" : "lm_head.weight";
-    if (need_tok) {
+    {
         RAD_ARCH_TRY(map_copy(b, "token_embd.weight", "model.language_model.embed_tokens.weight"));
         RadEncoding te{};
         const bool known = weight_enc(b, "token_embd.weight", &te);
@@ -1675,7 +1613,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    if (m.pipe.is_last_stage()) {
+    {
         RAD_ARCH_TRY(map_copy(b, "output.weight", lm_src));
         RadEncoding lm_enc{};
         const bool lm_known = weight_enc(b, "output.weight", &lm_enc);
@@ -1705,8 +1643,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    /* ---- Media vision tower check (BF16, stage 0 only). */
-    m.media = m.pipe.is_first_stage() && VisionTower::present(meta) && ctx->max_enc_patches > 0;
+    /* ---- Media vision tower check (BF16). */
+    m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
 
     /* ---- Working buffers. */
     const int64_t T  = g.max_tok;
@@ -1723,10 +1661,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.cvec_has_pid = (ctx->cvec && ctx->cvec->tgate_has_pid != 0);
         const int pipe_mode = qwen4_prefill_pipe_mode();
         if (pipe_mode == 0) {
-            m.pipe_on = !m.pipe.pipe_active() && m.span_on && g.world > 1 &&
+            m.pipe_on = m.span_on && g.world > 1 &&
                         ar_exact_write_rows(g) < g.max_tok;
         } else {
-            /* Unlock two-stream pipelined prefill across TP2, TP4, and PP2xTP2 stages. */
+            /* Unlock two-stream pipelined prefill across TP2 and TP4. */
             m.pipe_on = m.span_on && g.world > 1;
         }
 #if !QWEN4_KTQ_DENSE
@@ -1745,9 +1683,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 #if !QWEN4_KTQ_DENSE
     if (m.pass_step) {
+        /* Prefill runs I8 activations (KTQI_A8_ROW_BYTES, not 4x dot_run); cap pass rows safely under
+         * AMDGPU raw_buffer_load's 2 GiB num_records bound without splitting 16K batches. */
         const int64_t max_rsrc_rows = (g.n_embd > 0 && m.moecfg.top_k > 0)
             ? std::max<int64_t>(2048, ((int64_t)0x70000000LL) /
-                                      (m.moecfg.top_k * 2 * ((4 * g.n_embd + 12 * ((g.n_embd + 127) / 128) + 255) / 256 * 256)))
+                                      (m.moecfg.top_k * 2 * ((g.n_embd + 12 * ((g.n_embd + 127) / 128) + 255) / 256 * 256)))
             : g.max_tok;
         m.moecfg.rows = std::min(g.max_tok, max_rsrc_rows);
     }
@@ -1779,10 +1719,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_inj2   = decl_b(b, nm.f("hc_inj2"),   g.act_dtype, {T, m.hccfg.hc});
     if (m.b_inj)  RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_inj));
     if (m.b_inj2) RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_inj2));
-    if (m.pipe.is_last_stage()) {
-        m.b_hout = decl_b(b, nm.f("hout"), g.act_dtype, {g.max_logit_rows, g.n_embd});
-        if (!m.b_hout) return RAD_E_INVAL;
-    }
+    m.b_hout = decl_b(b, nm.f("hout"), g.act_dtype, {g.max_logit_rows, g.n_embd});
+    if (!m.b_hout) return RAD_E_INVAL;
     const int64_t lcols = (m.wt_lm_head.is_ktq && m.wt_lm_head.replicated)
                               ? g.n_vocab_all : g.n_vocab;
     m.b_logits = decl_b(b, nm.f("logits"), RAD_F32, {g.max_logit_rows, lcols});
@@ -1794,30 +1732,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_inj2));
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
 
-    /* ---- DFlash2 trunk taps and optional PP packed relay buffer (declared before layers). */
-    if (m.pipe.pipe_active() && m.n_stage0_taps > 0) {
-        m.b_pipe_pack = decl_b(b, nm.f("pipe_pack"), g.act_dtype,
-                               {T, m.pipe_pack.total_cols()});
-        if (!m.b_pipe_pack) return RAD_E_INVAL;
-    }
+    /* ---- DFlash2 trunk taps (declared before layers). */
     if (want_df) {
         m.b_dfsrc = decl_b(b, nm.f("dflash_src"), g.act_dtype,
                            {T, (int64_t)m.n_taps * g.n_embd});
         if (!m.b_dfsrc) return RAD_E_INVAL;
-        if (m.n_taps > m.n_stage0_taps) {
-            m.op_tap = rw(b, RAD_OP(b, "cast",
-                              RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", g.n_embd),
-                                         RAD_STR("from", g.dtype), RAD_STR("to", g.dtype)),
-                              RAD_NOWEIGHTS),
-                          {m.a_x.x}, {m.b_dfsrc});
-            if (!m.op_tap) return RAD_E_INVAL;
-        }
-    } else if (!m.pipe.is_last_stage() && m.n_stage0_taps > 0) {
         m.op_tap = rw(b, RAD_OP(b, "cast",
                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", g.n_embd),
                                      RAD_STR("from", g.dtype), RAD_STR("to", g.dtype)),
                           RAD_NOWEIGHTS),
-                      {m.a_x.x}, {m.b_pipe_pack});
+                      {m.a_x.x}, {m.b_dfsrc});
         if (!m.op_tap) return RAD_E_INVAL;
     }
 
@@ -1963,8 +1887,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 #endif
 
-    /* ---- Embed + HyperConn stream entry (stage 0) or PP unpack ops (stage 1). */
-    if (m.pipe.is_first_stage()) {
+    /* ---- Embed + HyperConn stream entry. */
+    {
         if (m.tok_host.active()) {
             m.b_x_host = decl_b(b, nm.f("x_host"), g.act_dtype, {T, g.n_embd}, RAD_BUF_TRANSIENT,
                                 RAD_DOMAIN_HOST);
@@ -1993,18 +1917,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.op_embed_ar = decl_all_reduce_exact(b, g, m.a_x.x, g.n_embd, T, g.dtype);
         }
         RAD_ARCH_TRY(m.enter.declare(b, g, m.hccfg.hc, m.a_x.x, m.b_h));
-    } else if (m.n_stage0_taps > 0) {
-        m.op_pipe_pack = rw(b, RAD_OP(b, "cast",
-                              RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", HN),
-                                         RAD_STR("from", g.dtype), RAD_STR("to", g.dtype)),
-                              RAD_NOWEIGHTS),
-                            {m.b_pipe_pack}, {m.b_h});
-        m.op_pipe_unpack_tap = rw(b, RAD_OP(b, "cast",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", g.n_embd),
-                                               RAD_STR("from", g.dtype), RAD_STR("to", g.dtype)),
-                                    RAD_NOWEIGHTS),
-                                  {m.b_pipe_pack}, {m.b_dfsrc});
-        if (!m.op_pipe_pack || !m.op_pipe_unpack_tap) return RAD_E_INVAL;
     }
 
     /* ---- Control vector switch and row-gate buffers (shared across layers). */
@@ -2075,7 +1987,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full[(size_t)l];
-        if (!lay.owned) continue;
         lay.attn.ar_overlap = lay.gdn.ar_overlap = lay.mlp.ar_overlap = pipe_overlap;
 
 #if !QWEN4_KTQ_DENSE
@@ -2132,8 +2043,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                         m.hccfg, hw, mixs));
 
         /* Fused BF16 HyperConn junction from previous layer's FFN into this layer's attn/GDN
-         * (skipped across stage boundaries or when a PLE sits on this layer). */
-        if (l > 0 && m.layers[(size_t)(l - 1)].owned &&
+         * (skipped when a PLE sits on this layer). */
+        if (l > 0 &&
             !std::binary_search(ple_layers.begin(), ple_layers.end(), l)) {
             Layer& prev = m.layers[(size_t)(l - 1)];
             if (qwen4_prefill_wread_on()) {
@@ -2289,10 +2200,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (lay.mlp.c.expert_ktqi && g.world == 1 && lay.hc_ffn.op_write != 0 &&
             lay.mlp.c.rows >= lay.mlp.dng_min_rows) {
             lay.mlp.declare_ktqi_down_gather(b, lay.hc_ffn.w.inj, lay.hc_ffn.w.h, m.hccfg.hc);
-        } else if (lay.mlp.c.expert_ktqi && g.world > 1 && !m.moecfg.calib &&
-                   lay.mlp.c.rows >= 129) {
-            lay.mlp.dng_min_rows = 129;
-            lay.mlp.declare_ktqi_down_gather(b);
         }
         {
             HyperConn::GatherSrc gs{};
@@ -2304,12 +2211,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 gs.sg = lay.mlp.w.sgate;
             }
             gs.top_k = lay.mlp.c.top_k;
-            gs.rows  = (g.world > 1 && lay.mlp.op_dn_gather)
-                         ? std::min<int64_t>(lay.mlp.c.rows, lay.mlp.dng_min_rows - 1)
-                         : lay.mlp.c.rows;
+            gs.rows  = lay.mlp.c.rows;
             RAD_ARCH_TRY(lay.hc_ffn.declare_gather(b, gs));
             lay.mlp.gather_out_rows  = lay.hc_ffn.gather_rows;
             lay.mlp.gather_out_rows6 = lay.hc_ffn.gather_rows6;
+            const bool ar_gather_covers_pass =
+                lay.hc_ffn.gather_rows >= lay.mlp.c.rows &&
+                (!lay.hc_ffn.op_ar_write6 || lay.hc_ffn.gather_rows6 >= lay.mlp.c.rows);
+            if (lay.mlp.c.expert_ktqi && !lay.mlp.op_dn_gather && g.world > 1 &&
+                !m.moecfg.calib && !ar_gather_covers_pass &&
+                lay.mlp.c.rows >= 129) {
+                lay.mlp.dng_min_rows = 129;
+                lay.mlp.declare_ktqi_down_gather(b);
+            }
             if (g.world == 1 && !lay.mlp.op_combine && !lay.mlp.gather_q8 &&
                 !lay.mlp.gather_inv) {
                 const int64_t grows = std::min<int64_t>(std::min<int64_t>(g.max_tok, gs.rows),
@@ -2331,8 +2245,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
 #if !QWEN4_KTQ_DENSE
     for (size_t l = 0; l + 1 < m.layers.size(); ++l) {
-        if (m.layers[l].owned && m.layers[l + 1].owned)
-            m.layers[l].mlp.xp_next = &m.layers[l + 1].mlp;
+        m.layers[l].mlp.xp_next = &m.layers[l + 1].mlp;
     }
 #endif
 
@@ -2341,14 +2254,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * un-overlapped SP-HC in regular step() adds a serial P2P sync and is intentionally omitted. */
     if (m.pipe_on && g.world == 2 && qwen4_sp_hc_on() && g.act_dtype == RAD_BF16 &&
         m.piece_rows >= 256 && rad_op_declared(b, "all_gather")) {
-        int64_t sp_lo = m.pipe.layer_lo;
+        int64_t sp_lo = 0;
 #if !QWEN4_KTQ_DENSE
         for (const PleEntry& pe : m.ples) {
             if (pe.layer >= sp_lo) sp_lo = pe.layer;
         }
 #endif
         const int64_t sp_half = m.piece_rows / 2;
-        if (sp_lo < m.pipe.layer_hi && sp_half >= 128) {
+        if (sp_lo < g.n_layer && sp_half >= 128) {
             m.b_sp_x = decl_b(b, nm.f("sp_hc_x"), g.act_dtype, {sp_half, g.n_embd});
             m.b_sp_h = decl_b(b, nm.f("sp_hc_h"), g.act_dtype, {sp_half, HN});
             if (!m.b_sp_x || !m.b_sp_h) return RAD_E_INVAL;
@@ -2404,7 +2317,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * and router prefetches enabled. */
     if (!ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
         for (Layer& lay : m.layers) {
-            if (!lay.owned) continue;
             if (!lay.full && (lay.gdn.cfg.trunk_i8 || !lay.gdn.wt_out.is_ktq)) {
                 const int64_t gdn_pf_b = lay.gdn.pf_out_bytes(kGdnOutPrefetchBytes);
                 lay.gdn.op_pf_out     = decl_prefetch(b, lay.gdn.pf_out_weight(), gdn_pf_b);
@@ -2442,17 +2354,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    if (!m.pipe.is_last_stage() && m.n_stage0_taps > 0) {
-        m.op_pipe_pack = rw(b, RAD_OP(b, "cast",
-                              RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", HN),
-                                         RAD_STR("from", g.dtype), RAD_STR("to", g.dtype)),
-                              RAD_NOWEIGHTS),
-                            {m.b_h}, {m.b_pipe_pack});
-        if (!m.op_pipe_pack) return RAD_E_INVAL;
-    }
-
-    if (m.pipe.is_last_stage()) {
     /* ---- Sparse prefill gather of wide stream before output_hc (when no tail tap). */
+    {
     if (!m.has_tail_tap) {
         m.b_h_out = decl_b(b, nm.f("hc_out_gather"), g.act_dtype, {g.max_logit_rows, HN});
         if (!m.b_h_out) return RAD_E_INVAL;
@@ -2572,14 +2475,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         {m.b_hout}, {m.b_logits});
     }
     }
-    if ((m.pipe.is_first_stage() && !m.op_embed) ||
-        (m.pipe.is_last_stage() && (!m.op_gather || !m.op_logits)))
+    if (!m.op_embed || !m.op_gather || !m.op_logits)
         return RAD_E_INVAL;
-    if (m.pipe.is_last_stage()) {
-        /* op_logits reads m.a_x.x directly when op_gather is bypassed on identity decode steps. */
-        RAD_ARCH_TRY(rad_op_reads(b, m.op_logits_gather ? m.op_logits_gather : m.op_logits,
-                                  &m.a_x.x, 1));
-    }
+    /* op_logits reads m.a_x.x directly when op_gather is bypassed on identity decode steps. */
+    RAD_ARCH_TRY(rad_op_reads(b, m.op_logits_gather ? m.op_logits_gather : m.op_logits,
+                              &m.a_x.x, 1));
 
     /* ---- Optional DFlash2 block-diffusion drafter (replaces native MTP when packed). */
     if (want_df) {
@@ -2598,7 +2498,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         /* Optional 2-bit MTP draft head (u2 shortlist + top-8 rerank + --draft-coupling). */
         const char* mtp_dh_name = MtpHcKTQ::head_name(nm);
-        if (mtp_draft_head_q2(b, mtp_dh_name, lm_src)) {
+        const char* q2_opt =
+            rad_param_gets(meta->options, meta->n_options, "mtp-draft-head-q2", "on");
+        const bool q2_off =
+            std::strcmp(q2_opt, "off") == 0 ||
+            (std::strcmp(q2_opt, "auto") == 0 && g.world > 1 && !vocab_head_sharded(g));
+        if (q2_off && ctx->draft_coupling) {
+            std::fprintf(stderr,
+                         "radiance: %s: --draft-coupling on requires the 2-bit candidate "
+                         "head's reranked top8 (incompatible with mtp-draft-head-q2=%s)\n",
+                         QWEN4_KTQ_ARCH_ID, q2_opt);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (!q2_off && mtp_draft_head_q2(b, mtp_dh_name, lm_src)) {
             const int64_t dmpad = ((g.max_logit_rows + 15) / 16) * 16;
             m.b_mtp_dq   = decl_b(b, nm.f("mtp_dq"),   RAD_I8,  {g.max_logit_rows, g.n_embd});
             m.b_mtp_ds   = decl_b(b, nm.f("mtp_ds"),   RAD_F32, {g.max_logit_rows, 1});
@@ -2862,21 +2774,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- Multimodal BF16 vision tower (last so its activations share the arena cleanly). */
     if (m.media) {
         RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64));
-    } else if (m.pipe.pipe_active() && !m.pipe.is_first_stage() &&
-               VisionTower::present(meta) && ctx->max_enc_patches > 0) {
-        const int64_t chans    = rad_meta_geti(meta, "vision_config.in_channels", 3);
-        const int64_t temporal = rad_meta_geti(meta, "vision_config.temporal_patch_size", 0);
-        const int64_t patch    = rad_meta_geti(meta, "vision_config.patch_size", 0);
-        const int64_t merge    = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
-        if (chans <= 0 || temporal <= 0 || patch <= 0 || merge <= 0 ||
-            merge > INT64_MAX / merge || patch > INT64_MAX / patch ||
-            temporal > INT64_MAX / (patch * patch) ||
-            chans > INT64_MAX / (temporal * patch * patch))
-            return RAD_E_INVAL;
-        RAD_ARCH_TRY(m.pipe_vis.declare(
-            b, ctx, RAD_MM_IMAGE | RAD_MM_VIDEO, chans * temporal * patch * patch,
-            merge * merge, g.n_embd, /*bidirectional=*/0,
-            "pipe.vis.out", "pipe_vision_passthrough"));
     }
 
     return RAD_OK;
@@ -2927,19 +2824,15 @@ static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
 }
 
 /* Two-stream pipelined prefill for steps wider than piece_rows: overlaps piece p's compute on
- * lane 0 with piece p+/-1's all_reduce (and SP-HC all_gather on TP2) on lane 1. Supports TP2,
- * TP4, and PP2xTP2 Stage 0 / Stage 1 cleanly. */
+ * lane 0 with piece p+/-1's all_reduce (and SP-HC all_gather on TP2) on lane 1. */
 static bool pipelined(const Model& m, int64_t T) {
     const int64_t R = m.piece_rows;
     if (!m.pipe_on || R <= 0 || T <= R) return false;
 #if !QWEN4_KTQ_DENSE
     if (m.moecfg.calib) return false;
 #endif
-    if (m.pipe.is_first_stage() && !m.tok_host.active() && !m.op_embed_ar) return false;
-    bool any_owned = false;
+    if (!m.tok_host.active() && !m.op_embed_ar) return false;
     for (const Layer& l : m.layers) {
-        if (!l.owned) continue;
-        any_owned = true;
         if (m.g.world > 2 && (l.hc_mix.takes_ar(T) || l.hc_ffn.takes_ar(T))) return false;
         if (!l.hc_mix.op_write || !l.hc_ffn.op_write) return false;
         if (!(l.full ? l.attn.issues_ar() : l.gdn.issues_ar())) return false;
@@ -2959,7 +2852,7 @@ static bool pipelined(const Model& m, int64_t T) {
         }
 #endif
     }
-    return any_owned;
+    return !m.layers.empty();
 }
 
 struct MixAr {
@@ -2977,19 +2870,10 @@ static void mix_ar_piece(void* u, int64_t r0, int64_t n) {
 }
 
 static void issue_taps_after_read(RadCtx* c, const Model& m, int64_t read_li, int64_t T) {
-    if (!m.pipe.is_last_stage()) {
-        for (int i = 0; i < m.n_stage0_taps; ++i) {
-            const int t = m.stage0_tap_idx[i];
-            if (m.tap_layer[t] + 1 != (int)read_li) continue;
-            RAD_ISSUE_N(c, m.op_tap, T, brows(m.a_x.x, T),
-                        bcol(m.b_pipe_pack, m.pipe_pack.tap_col_offset(i), m.g.n_embd, T));
-        }
-    } else {
-        for (int t = 0; t < m.n_taps; ++t) {
-            if (m.tap_layer[t] + 1 != (int)read_li) continue;
-            RAD_ISSUE_N(c, m.op_tap, T, brows(m.a_x.x, T),
-                        bcol(m.b_dfsrc, (int64_t)t * m.g.n_embd, m.g.n_embd, T));
-        }
+    for (int t = 0; t < m.n_taps; ++t) {
+        if (m.tap_layer[t] + 1 != (int)read_li) continue;
+        RAD_ISSUE_N(c, m.op_tap, T, brows(m.a_x.x, T),
+                    bcol(m.b_dfsrc, (int64_t)t * m.g.n_embd, m.g.n_embd, T));
     }
 }
 
@@ -3080,7 +2964,7 @@ static bool step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                          use_sp ? " (SP-HC active)" : "");
     }
 
-    if (m.pipe.is_first_stage()) {
+    {
         if (m.tok_host.active()) {
             const bool mm_active = m.media && m.mrows.op && batch->n_mm_rows > 0;
             if (m.op_embed_zero && mm_active) {
@@ -3110,27 +2994,6 @@ static bool step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         for (const PleEntry& pe : m.ples) pe.ple.ids(c, batch);
 #endif
         m.enter.step(c, T);
-    } else {
-        if (!m.relay) {
-            rad_step_fail(c, "pipeline relay is not open");
-            return false;
-        }
-        if (m.n_stage0_taps > 0) {
-            if (!pipe_consume(c, *m.relay, m.pipe.stage, g.rank, m.b_pipe_pack, T)) return false;
-            RAD_ISSUE_N(c, m.op_pipe_pack, T,
-                        bcol(m.b_pipe_pack, 0, HN, T), brows(m.b_h, T));
-            for (int i = 0; i < m.n_stage0_taps; ++i) {
-                const int t = m.stage0_tap_idx[i];
-                RAD_ISSUE_N(c, m.op_pipe_unpack_tap, T,
-                            bcol(m.b_pipe_pack, m.pipe_pack.tap_col_offset(i), g.n_embd, T),
-                            bcol(m.b_dfsrc, (int64_t)t * g.n_embd, g.n_embd, T));
-            }
-        } else {
-            if (!pipe_consume(c, *m.relay, m.pipe.stage, g.rank, m.b_h, T)) return false;
-        }
-#if !QWEN4_KTQ_DENSE
-        for (const PleEntry& pe : m.ples) pe.ple.ids(c, batch);
-#endif
     }
     if (m.op_rope_cs && T <= ktq_qk_rows(g) && !rope_mixed(batch))
         RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
@@ -3139,8 +3002,8 @@ static bool step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                          batch->ckpt_cut <= 0
                        ? pcu : nullptr;
 
-    const int64_t lo = m.pipe.layer_lo;
-    const int64_t hi = m.pipe.layer_hi;
+    const int64_t lo = 0;
+    const int64_t hi = g.n_layer;
 #if !QWEN4_KTQ_DENSE
     size_t ple_idx = 0;
     auto has_ple_at = [&](int64_t li) {
@@ -3334,12 +3197,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (!batch->enc && T <= 0) return;
 
     if (batch->enc) {
-        if (m.pipe_vis.on) {
-            m.pipe_vis.step(c, batch);
-            return;
-        }
-        if (!m.pipe.is_first_stage() || !m.media) {
-            rad_step_fail(c, "vision encoder batch on stage without vision tower");
+        if (!m.media) {
+            rad_step_fail(c, "vision encoder batch without vision tower");
             return;
         }
         m.vit.step(c, batch);
@@ -3383,7 +3242,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (no_ckpt_cut && pipelined(m, T) && !pid_serial) {
         if (!step_pipelined(c, batch, m, pcu)) return;
     } else {
-    if (m.pipe.is_first_stage()) {
+    {
         if (m.tok_host.active()) {
             const bool mm_active = m.media && m.mrows.op && batch->n_mm_rows > 0;
             if (m.op_embed_zero && mm_active) {
@@ -3406,24 +3265,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE);
         }
         m.enter.step(c, T);
-    } else {
-        if (!m.relay) {
-            rad_step_fail(c, "pipeline relay is not open");
-            return;
-        }
-        if (m.n_stage0_taps > 0) {
-            if (!pipe_consume(c, *m.relay, m.pipe.stage, g.rank, m.b_pipe_pack, T)) return;
-            RAD_ISSUE_N(c, m.op_pipe_pack, T,
-                        bcol(m.b_pipe_pack, 0, HN, T), brows(m.b_h, T));
-            for (int i = 0; i < m.n_stage0_taps; ++i) {
-                const int t = m.stage0_tap_idx[i];
-                RAD_ISSUE_N(c, m.op_pipe_unpack_tap, T,
-                            bcol(m.b_pipe_pack, m.pipe_pack.tap_col_offset(i), g.n_embd, T),
-                            bcol(m.b_dfsrc, (int64_t)t * g.n_embd, g.n_embd, T));
-            }
-        } else {
-            if (!pipe_consume(c, *m.relay, m.pipe.stage, g.rank, m.b_h, T)) return;
-        }
     }
 
 #if !QWEN4_KTQ_DENSE
@@ -3450,7 +3291,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
 #endif
     for (size_t li = 0; li < m.layers.size(); ++li) {
         const Layer& l = m.layers[li];
-        if (!l.owned) continue;
 #if !QWEN4_KTQ_DENSE
         while (ple_idx < m.ples.size() && m.ples[ple_idx].layer == (int64_t)li) {
             m.ples[ple_idx].ple.step(c, batch);
@@ -3545,8 +3385,16 @@ static void step(RadCtx* c, const RadBatch* batch) {
             l.hc_mix.write(c, T, 0, T);
             l.hc_ffn.read_pieces(c, T, batch->ckpt_cut);
         }
+        const bool last_layer = (li + 1 == m.layers.size());
+        const HyperConn& next_hc = last_layer ? m.mixer : m.layers[li + 1].hc_mix;
+        const bool fuse_ffn_next =
+            !li_sp && l.op_ffn_to_next != 0 && no_ckpt_cut && !cvec_active &&
+            !(last_layer && (sparse_tail || skip_mixer)) &&
+            T >= 1 && T <= l.ffn_next_rows &&
+            (!l.ffn_next_ar || ar_exact_write_takes(g, T));
 #if QWEN4_KTQ_DENSE
-        l.mlp.step(c, batch, li_sp ? true : !l.hc_ffn.takes_ar(T));
+        const bool ffn_ar_folded = l.hc_ffn.takes_ar(T) || (fuse_ffn_next && l.ffn_next_ar);
+        l.mlp.step(c, batch, li_sp ? true : !ffn_ar_folded);
 #else
         l.mlp.step(c, batch);
         if (li_sp && l.hc_ffn.takes_ar(T)) {
@@ -3554,14 +3402,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
             l.mlp.issue_ar(c, 0, T, false);
         }
 #endif
-        const bool last_layer = (li + 1 == m.layers.size());
-        const bool last_owned = ((int64_t)li + 1 == m.pipe.layer_hi);
-        const HyperConn& next_hc = last_layer ? m.mixer : m.layers[li + 1].hc_mix;
-        const bool fuse_ffn_next =
-            !li_sp && l.op_ffn_to_next != 0 && no_ckpt_cut && !cvec_active &&
-            !(last_layer && (sparse_tail || skip_mixer)) &&
-            T >= 1 && T <= l.ffn_next_rows &&
-            (!l.ffn_next_ar || ar_exact_write_takes(g, T));
         if (fuse_ffn_next) {
 #if !QWEN4_KTQ_DENSE
             if (l.ffn_next_gather)
@@ -3572,7 +3412,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             mix_read_done = true;
         } else if (li_sp) {
             const bool next_sp_wread =
-                !last_owned && next_hc.op_wread && l.hc_ffn.w.inj == next_hc.inj_prev;
+                !last_layer && next_hc.op_wread && l.hc_ffn.w.inj == next_hc.inj_prev;
             if (next_sp_wread) {
                 for (int64_t p = 0; p < K_sp; ++p) {
                     const int64_t half = sp_pn(p) / 2;
@@ -3610,21 +3450,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
         for (int64_t p = 0; p < K_sp; ++p)
             issue_sp_gather_h(c, m, sp_p0(p), sp_pn(p) / 2);
     }
-    }
-
-    if (!m.pipe.is_last_stage()) {
-        if (!m.relay) {
-            rad_step_fail(c, "pipeline relay is not open");
-            return;
-        }
-        if (m.n_stage0_taps > 0) {
-            RAD_ISSUE_N(c, m.op_pipe_pack, T,
-                        brows(m.b_h, T), bcol(m.b_pipe_pack, 0, HN, T));
-            pipe_produce(c, *m.relay, m.pipe.stage, g.rank, m.b_pipe_pack, T);
-        } else {
-            pipe_produce(c, *m.relay, m.pipe.stage, g.rank, m.b_h, T);
-        }
-        return;
     }
 
     if (sparse_tail) {
@@ -3700,7 +3525,7 @@ static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_m
 
     bool has_full_attention = false;
     for (const Layer& layer : m.layers) {
-        if (!layer.owned || !layer.full) continue;
+        if (!layer.full) continue;
         if (layer.attn.kv_block != 4) return 0;
         has_full_attention = true;
     }

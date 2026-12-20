@@ -51,8 +51,16 @@ int r4d_rad_ar_mhc_wide_init(const RadParam*, int, int rank, int world, void** o
 int r4d_rad_ar_mhc_wide_host_init(const RadParam*, int, int rank, int world, void** out);
 int r4d_rad_moe_gemm_i8a8_gated(const RadArgs*, RadStream);
 int r4d_shape_moe_gemm_i8_gated(const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_rad_moe_mxfp4_relu2_fp8(const RadArgs*, RadStream);
 int r4d_rad_gemm_i8a8_gated(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_i8a8_gated_scratch(const RadArgs*);
+int r4d_rad_gemm_i8a8_quant_fp8(const RadArgs*, RadStream);
+int r4d_rad_gemm_i8a8_relu2_had_i8g(const RadArgs*, RadStream);
+int64_t r4d_rad_gemm_i8a8_relu2_had_i8g_scratch(const RadArgs*);
+int r4d_rad_router_sigmoid_gemm_topk_scatter_init(const RadParam*, int, int rank, int world, void** out);
+void r4d_rad_router_sigmoid_gemm_topk_scatter_fini(void*);
+int r4d_rad_router_sigmoid_gemm_topk_scatter(const RadArgs*, RadStream);
+int r4d_shape_router_sigmoid_gemm_topk_scatter(const RadParam*, int, int operand, RadOpdDesc*);
 }
 
 #include <cstdlib>
@@ -1294,6 +1302,12 @@ static const RadConstraint cAttnDenseH80[] = {
 static const RadConstraint cAttnDenseH96[] = {
     C_EQ("head_dim", 96), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
 };
+/* head_dim 160 without GQA: Cohere Transcribe 2's conformer, eight heads of 160 over a 1280-wide
+ * encoder, bidirectional over cu_seqlens segments -- the same shape as the vision towers' at 80
+ * and 96, and so the same instantiation. */
+static const RadConstraint cAttnDenseH160[] = {
+    C_EQ("head_dim", 160), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
+};
 /* head_dim 256 without GQA, sequences past the small kernel's. */
 static const RadConstraint cAttnDenseH256G1[] = {
     C_EQ("head_dim", 256), C_EQ("gqa", 1), C_GE("max_seqlen", 33), C_IN("dtype", "bf16"),
@@ -1339,6 +1353,20 @@ static const RadConstraint cGdnKktSolve[] = {
 };
 static const RadConstraint cGdnRecurrentUpdate[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128),
+};
+/* r4d_gdp.hip: head_k is compiled in, head_v is whole 32-row slices (a wave's lanes, or the
+ * chunk kernel's two 16-row value tiles). The chunk kernel holds a block's query rows in 32 LDS
+ * rows, which 64 steps fill only at householder >= 2; `chunk` is not constrained because the
+ * kernel always blocks at 64 steps, which equals any other block to summation order (OPS.md). */
+static const RadConstraint cGdpUpdate[] = {
+    C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
+    C_GE("householder", 1), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
+    C_IN("mode", "prefill verify"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGdpChunk[] = {
+    C_EQ("head_k", 128), C_GE("head_v", 32), C_LE("head_v", 128), C_DIV("head_v", 32),
+    C_GE("householder", 2), C_LE("householder", 4), C_GE("heads", 1), C_LE("heads", 65535),
+    C_IN("dtype", "bf16"),
 };
 /* q_len <= 8 is the register window: the fold preloads a sequence's tokens into registers and
  * indexes them at compile time, as the standalone update does. The entry point checks the conv
@@ -1538,6 +1566,23 @@ static const RadConstraint cLoraShrinkWmmaQ[] = {
 static const RadConstraint cScaleRows[] = {
     C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
 };
+/* NemoChonk's (mistrallarge5) elementwise ops, bf16 rows (r4d_nemochonk_elem_bf16.hip). The entry
+ * points take any n and row pitch (eight columns a thread where pitches and bases allow) and at
+ * most 8 streams, ref_wres.cpp's bound. */
+static const RadConstraint cRelu2Clamped[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cWres[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cWresHadQuantI8g[] = {
+    C_GE("M", 1), C_DIV("n", R4D_I8_GROUP), C_GE("streams", 1), C_LE("streams", 8),
+    C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGdpGateNormHadQuantI8g[] = {
+    C_GE("M", 1), C_DIV("n", R4D_I8_GROUP), C_EQ("head_dim", 64),
+    C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"),
+};
 /* The gated residual. `n <= 7552` and `hc <= 4` bound hc*n at 30208, inside the 30576 bf16
  * elements kernel A can hold the normed row in after its 4384 bytes of static planes in 64 KiB
  * (kHcLdsMaxHN); no device fallback exists for a wider stream (libref is host domain). 7552 is the
@@ -1635,7 +1680,8 @@ static const RadConstraint cDsaIndexStore[] = { C_GE("M", 1), C_EQ("n", 128), C_
 static const RadConstraint cDsaTokenScore[] = { C_GE("M", 1),
                                                 C_LE("M", 65535),
                                                 C_EQ("n", 128),
-                                                C_IN("heads", "16 32 48 64"),
+                                                C_GE("heads", 1),
+                                                C_LE("heads", 64),
                                                 C_GE("window", 0),
                                                 C_GE("block_size", 1),
                                                 C_GE("seqs", 1),
@@ -1646,6 +1692,29 @@ static const RadConstraint cDsaTokenSelect[] = { C_GE("M", 1),
                                                  C_GE("window", 0),
                                                  C_GE("block_size", 1),
                                                  C_GE("seqs", 1) };
+/* NemoChonk's sparse attention (r4d_attn_mqa_sparse_h256.hip, r4d_quant_pow2_e4m3.hip). */
+/* NemoChonk's indexer (rad_block_sdsa.h): 4 heads, and top 2048 at window 0. ERNIE keeps the
+ * generic rows above. */
+static const RadConstraint cDsaTokenScoreH4[] = { C_GE("M", 1), C_LE("M", 65535), C_EQ("n", 128),
+                                                  C_EQ("heads", 4), C_GE("window", 0),
+                                                  C_GE("block_size", 1), C_GE("seqs", 1),
+                                                  C_IN("dtype", "fp8_e4m3") };
+static const RadConstraint cDsaTokenSelectNemo[] = { C_GE("M", 1), C_LE("M", 65535),
+                                                     C_EQ("topk", 2048), C_EQ("window", 0),
+                                                     C_GE("block_size", 1), C_GE("seqs", 1) };
+static const RadConstraint cMqaSparseBf16[] = { C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1),
+                                                C_LE("heads", 64), C_EQ("head_dim", 256),
+                                                C_GE("block_size", 1), C_IN("dtype", "bf16"),
+                                                C_IN("kv_dtype", "bf16") };
+static const RadConstraint cMqaSparseFp8ds[] = { C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1),
+                                                 C_LE("heads", 64), C_EQ("head_dim", 256),
+                                                 C_GE("block_size", 1), C_IN("dtype", "bf16"),
+                                                 C_IN("kv_dtype", "fp8_ds") };
+static const RadConstraint cDsaQuantPow2[] = { C_GE("M", 1), C_GE("n", 1), C_LE("n", 4096),
+                                               C_IN("dtype", "bf16") };
+static const RadConstraint cKvStoreFp8ds[] = { C_GE("M", 1), C_GE("head_dim", 128),
+                                               C_LE("head_dim", 4096), C_DIV("head_dim", 128),
+                                               C_GE("block_size", 1) };
 static const RadConstraint cMlaAttnSparseI8[] = { C_GE("M", 1),
                                                   C_LE("M", 65535),
                                                   C_EQ("latent_dim", 512),
@@ -1774,6 +1843,10 @@ static const RadConstraint cRouterSigmoidScatter[] = { C_GE("M", 1),        C_LE
                                                        C_GE("n_expert", 1), C_LE("n_expert", 512),
                                                        C_GE("top_k", 1),    C_LE("top_k", 32),
                                                        C_IN("dtype", "f32") };
+static const RadConstraint cRouterSigmoidGemmTopkScatter[] = {
+    C_GE("M", 1), C_LE("M", 64), C_DIV("K", 16), C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "bf16"),
+};
 /* The selection's bounds and the skinny GEMM's decode band: four 16-row tiles. */
 static const RadConstraint cRouterGemmTopkScatter[] = {
     C_GE("M", 1), C_LE("M", 64), C_DIV("K", 16), C_GE("n_expert", 1), C_LE("n_expert", 512),
@@ -1787,6 +1860,73 @@ static const RadConstraint cMoeMx[] = {
     C_GE("n_expert", 2), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
     C_EQ("group", 128), C_IN("dtype", "mxfp4a8"),
 };
+static const RadConstraint cMoeMxRelu2Fp8[] = {
+    C_GE("M", 1), C_LE("M", 32767), C_DIV("N", 32), C_DIV("K", 128),
+    C_GE("n_expert", 2), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
+    C_EQ("group", 128), C_IN("a_order", "token"), C_IN("dtype", "mxfp4a8"),
+};
+static int shape_moe_mxfp4_relu2_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = rad_param_getdim(p, n_p, "M", 0);
+    const int64_t N = rad_param_getdim(p, n_p, "N", 0);
+    const int64_t K = rad_param_getdim(p, n_p, "K", 0);
+    const int64_t N1 = rad_param_geti(p, n_p, "N_odd", N);
+    const int64_t K1 = rad_param_geti(p, n_p, "K_odd", K);
+    const int64_t ne = rad_param_getdim(p, n_p, "n_expert", 0);
+    const int64_t top = rad_param_getdim(p, n_p, "top_k", 0);
+    const int64_t ag = rad_param_geti(p, n_p, "a_group", 128);
+    const int64_t og = rad_param_geti(p, n_p, "out_group", 32);
+    const int64_t parts = rad_param_geti(p, n_p, "parts", 1);
+    if (M <= 0 || N <= 0 || K <= 0 || N1 <= 0 || K1 <= 0 || ne < 2 || top <= 0 ||
+        (ag != 128 && ag != 32) || og != 32 || parts != 1 || (K % 128) || (K1 % 128))
+        return RAD_E_UNSUPPORTED;
+    const int64_t nn = N > N1 ? N : N1;
+    const int64_t nk = K > K1 ? K : K1;
+    if (nn % 32) return RAD_E_UNSUPPORTED;
+    const char* order = rad_param_gets(p, n_p, "a_order", "");
+    const int64_t ar = !std::strcmp(order, "sorted") ? M * top : M;
+    auto mk = [](uint32_t dt, int64_t d0, int64_t d1 = 0, int64_t d2 = 0) {
+        RadOpdDesc d{};
+        d.dtype = dt;
+        d.fill = RAD_FILL_NORMAL;
+        d.idx_const = -1;
+        if (d0 > 0) d.shape[d.rank++] = d0;
+        if (d1 > 0) d.shape[d.rank++] = d1;
+        if (d2 > 0) d.shape[d.rank++] = d2;
+        return d;
+    };
+    RadOpdDesc s0 = mk((uint32_t)RAD_U8, (ne + 1) / 2, N, K / 32);
+    RadOpdDesc s1 = mk((uint32_t)RAD_U8, ne / 2, N1, K1 / 32);
+    s0.fill = s1.fill = RAD_FILL_INDEX;
+    s0.idx_const = s1.idx_const = 127;
+    RadOpdDesc st = mk((uint32_t)RAD_I32, M * top);
+    st.fill = RAD_FILL_INDEX;
+    st.idx_max = M * top;
+    st.flags = RAD_OPD_F_IDX_UNIQUE;
+    RadOpdDesc eo = mk((uint32_t)RAD_I32, ne + 1);
+    eo.fill = RAD_FILL_INDEX;
+    eo.idx_max = M * top + 1;
+    eo.flags = RAD_OPD_F_IDX_PREFIX;
+    RadOpdDesc none{};
+    none.idx_const = -1;
+    none.flags = RAD_OPD_F_ABSENT;
+    const RadOpdDesc l[] = {
+        mk((uint32_t)RAD_F8E4M3, ar, nk),
+        mk((uint32_t)RAD_F32, ar, nk / ag),
+        mk((uint32_t)RAD_FP4E2M1, (ne + 1) / 2, N, K),
+        s0,
+        st,
+        eo,
+        mk((uint32_t)RAD_FP4E2M1, ne / 2, N1, K1),
+        s1,
+        mk((uint32_t)RAD_F8E4M3, M * top, nn),
+        mk((uint32_t)RAD_F32, M * top, nn / og),
+        none,
+    };
+    if (operand < 0 || operand >= (int)(sizeof(l) / sizeof(l[0]))) return RAD_E_SHAPE;
+    *out = l[operand];
+    return RAD_OK;
+}
 /* The same op at a four-bit expert weight: same band and operands, only the stored weight plane
  * and scale grid differ, so the dtype string alone separates the rows.
  *
@@ -1892,6 +2032,16 @@ static const RadConstraint cGemmNt64[] = {
  * mostly clamped rows; those shapes (the GDN a|b at 48, the shared-expert gate at 1) stay skinny. */
 static const RadConstraint cGemmNtTiled[] = {
     C_GE("M", 65), C_LE("M", 2147483647), C_GE("N", 128), C_DIV("K", 64), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cGemmNtF32M16[] = {
+    C_LE("M", 16), C_DIV("K", 256), C_IN("dtype", "bf16"), C_IN("w_dtype", "bf16"),
+};
+static const RadConstraint cGemmNtF32M64[] = {
+    C_LE("M", 2147483647), C_DIV("K", 16), C_IN("dtype", "bf16"), C_IN("w_dtype", "bf16"),
+};
+static const RadConstraint cGemmNtF32Tiled[] = {
+    C_GE("M", 65), C_LE("M", 2147483647), C_GE("N", 128), C_DIV("K", 64),
+    C_IN("dtype", "bf16"), C_IN("w_dtype", "bf16"),
 };
 /* The same GEMM over a bf16x12 weight (r4d_gemm_bf16x12_nt_m64.hip): the skinny bands, K in whole
  * 32-blocks. The M <= 16 row is the m64 row under its own name, so decode has a tuning entry of
@@ -2011,6 +2161,14 @@ static const RadConstraint cGemmNtQGatedIqr[] = {
 static const RadConstraint cGemmNtQGatedI8[] = {
     C_LE("M", 64), C_DIV("K", R4D_I8_GROUP), C_DIV("N", 256), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
+};
+static const RadConstraint cGemmNtQQuantFp8I8[] = {
+    C_LE("M", 64), C_DIV("K", R4D_I8_GROUP), C_DIV("N", 32), C_EQ("group", R4D_I8_GROUP),
+    C_EQ("out_group", 32), C_IN("dtype", "i8a8h"),
+};
+static const RadConstraint cGemmNtQRelu2HadI8g[] = {
+    C_LE("M", 64), C_DIV("K", R4D_I8_GROUP), C_DIV("N", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
+    C_IN("dtype", "i8a8h"),
 };
 static const RadConstraint cGemmNtIqrTiled[] = {
     C_DIV("K", 256), C_DIV("N", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
@@ -3226,6 +3384,38 @@ static const RadKernelInfo kKernels[] = {
 
 
 
+#ifndef BRL_NEMOCHONK_PLUGIN /* Brilliance: these NemoChonk rows are the nano_r4d plugin's on Windows */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#endif /* BRL_NEMOCHONK_PLUGIN */
 
 
 
@@ -4675,12 +4865,35 @@ static const RadKernelInfo kKernels[] = {
 
 
 
+
+
+
+
+
+
 /* -------------------------------------------------------------------------- gated delta net */
 
 
 
 
 
+
+#ifndef BRL_NEMOCHONK_PLUGIN /* Brilliance: these NemoChonk rows are the nano_r4d plugin's on Windows */
+/* NemoChonk's gated DeltaProduct. Both keep the state's products in f32 terms (the chunk kernel's
+ * matrix-core operands are exact bf16 inputs or f32 split as a bf16 pair), so they match libref
+ * to summation order rather than to FLA's bf16 chunk precision; tests/gdp_device_test.cpp. */
+
+
+
+
+
+
+
+
+
+
+
+#endif /* BRL_NEMOCHONK_PLUGIN */
 
 
 
@@ -4804,13 +5017,13 @@ ROW_DEV_NOTUNE("hc_read_e4m3", "hc_read", "norm",
     R4D_PRIO_ONLY, cHcReadE4m3, r4d_rad_hc_read, r4d_rad_hc_read_scratch, r4d_rad_layout_hc_e4m3, r4d_rad_relayout_hc_e4m3, r4d_shape_hc_read, r4d_rad_unrelayout_hc_e4m3),
 
 ROW_DEV_NOTUNE("hc_write_read_bf16", "hc_write_read", "norm",
-    "the previous connection's hc_write folded into hc_read_bf16's first launch: one launch fewer a connection at decode",
+    "the previous connection's hc_write and hc_read_bf16 in one op, in the read's kernels and bytes: the write folded into kernel A where the read's rule picks a per-row form (one launch fewer), in front of decode forms G and S and the tiled forms",
     "any M; n a multiple of 128 and at most 7552; hc 2..4; any lowrank; group 0 or 128",
     "as hc_read_bf16, plus bf16 inj_prev",
     R4D_PRIO_ONLY, cHcRead, r4d_rad_hc_write_read, r4d_rad_hc_read_scratch, nullptr, nullptr, r4d_shape_hc_write_read),
 
 ROW_DEV_NOTUNE("hc_write_read_e4m3", "hc_write_read", "norm",
-    "the previous connection's hc_write folded into hc_read_e4m3's first launch: one launch fewer a connection at decode",
+    "the previous connection's hc_write and hc_read_e4m3 in one op, in the read's kernels and bytes: the write folded into kernel A where the read's rule picks a per-row form (one launch fewer), in front of decode forms G and S and the tiled forms",
     "any M; n a multiple of 512 and at most 7552; hc 2..4; lowrank a multiple of 64 up to 512; group 0 or 128",
     "as hc_read_e4m3, plus bf16 inj_prev",
     R4D_PRIO_ONLY, cHcReadE4m3, r4d_rad_hc_write_read, r4d_rad_hc_read_scratch, r4d_rad_layout_hc_e4m3, r4d_rad_relayout_hc_e4m3, r4d_shape_hc_write_read, r4d_rad_unrelayout_hc_e4m3),
@@ -4981,6 +5194,24 @@ ROW_DEV_NOTUNE("hc_write_read_e4m3", "hc_write_read", "norm",
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 /* The bf16 GEMM over a bf16x12 weight. The layout hook lays the four planes out for the kernel
  * (r4d_layout.cpp). No operand description: the weight is a stored form whose size the hook owns,
  * and a fill is no valid packed weight. */
@@ -5086,6 +5317,18 @@ ROW_DEV_NOTUNE("gemm_i8a8_multi_m16", "gemm_nt_q_multi", "gemm",
     "M <= 16; K a multiple of 128; each N a multiple of 16; every y 16-byte aligned",
     "gemm_i8a8_nt_m16's: i8 A with an f32 scale per (row, 128 K), i8 W with a bf16 scale per ROW per 128 K, bf16 C",
     R4D_PRIO_ONLY, cGemmNtQMultiI8, r4d_rad_gemm_i8a8_multi, nullptr, r4d_rad_layout_i8_multi, r4d_rad_relayout_i8_multi, nullptr, r4d_rad_unrelayout_i8_multi),
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -5228,6 +5471,86 @@ ROW_DEV_NOTUNE("gemm_i8a8_rb32_tiled", "gemm_nt_q", "gemm",
 
 
 /* Band read off the entry point's own rejection tests. */
+
+
+
+
+
+
+
+
+
+
+
+
+
+#ifndef BRL_NEMOCHONK_PLUGIN /* Brilliance: these NemoChonk rows are the nano_r4d plugin's on Windows */
+
+
+
+
+
+#endif /* BRL_NEMOCHONK_PLUGIN */
+/* Brilliance (radiance-2110): the fused rows below stay in libr4d on Windows. nano_r4d does not claim
+ * their ops, and arch/common declares relu2_clamped_quant_fp8 for the stock Nano's routed experts. */
+
+
+
+
+
+
+
+
+
+
+
+
+
+#ifndef BRL_NEMOCHONK_PLUGIN /* Brilliance: the nano_r4d plugin claims this op on Windows */
+
+
+
+
+
+#endif /* BRL_NEMOCHONK_PLUGIN */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#ifndef BRL_NEMOCHONK_PLUGIN /* Brilliance: the nano_r4d plugin claims this op on Windows */
+
+
+
+
+
+#endif /* BRL_NEMOCHONK_PLUGIN */
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -5548,6 +5871,12 @@ ROW_DEV_NOTUNE("gemm_i8a8_rb32_tiled", "gemm_nt_q", "gemm",
 
 
 
+
+
+
+
+
+
 /* The rotated E4M3 twin, used by rotated codebook down projections. */
 
 
@@ -5774,6 +6103,11 @@ ROW_DEV_NOTUNE("gemm_i8a8_rb32_tiled", "gemm_nt_q", "gemm",
 
 #endif
 
+
+/* Brilliance: Radiance 2.11's ar_gather_rmsnorm_had_quant_i8g / _iq8r and ar_wres_write,
+ * ar_wres_write_read_had_quant_i8g / _iq8r rows are left out: they need 2.11's two-rank all-reduce
+ * rewrite, and Windows keeps its own (host-mailbox exchange, kept at the v2.11.0 merge).
+ * NemoChonk's blocks fall back to the unfused ops when these are undeclared. */
 
 
 
@@ -6609,7 +6943,7 @@ extern "C" int rad_kernel_chain(int i) {
                 "add_rmsnorm_bf16",
                 "dflash_conv_had_quant_i8g_bf16", "dflash_conv_add_rmsnorm_bf16",
         /* several int8 linears in one K-parallel launch (gemm_nt_q_multi) */
-        "gemm_i8a8_multi_m16", "gemm_i8a8_gated",
+        "gemm_i8a8_multi_m16", "gemm_i8a8_gated", "gemm_i8a8_quant_fp8", "gemm_i8a8_relu2_had_i8g",
         /* IQ8R's decode chain: the narrow GEMM, the activation quantiser and the fused norm,
          * gated and gate producers. Of their 128-group twins the gated and gate producers are
          * in (below, beside the trellis GEMMs they feed); the other two stay out: a quantiser
@@ -6618,6 +6952,7 @@ extern "C" int rad_kernel_chain(int i) {
         "gemm_iq8r_nt_m16", "had_quant_act_iq8r", "rmsnorm_had_quant_iq8r",
         "gated_had_quant_iq8r", "gate_had_quant_iq8r",
         "gemm_bf16_nt_m16", "gemm_bf16_nt_m64",
+        "gemm_bf16_nt_f32_m16", "gemm_bf16_nt_f32_m64",
         /* ...and its biased form (gemm_nt_bias at decode heights) */
         "gemm_bf16_nt_bias_m64",
         /* Ming-3.0-tts's frame: the flow head's rotary and attention, and the talker's windowed
@@ -6651,7 +6986,7 @@ extern "C" int rad_kernel_chain(int i) {
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
         "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
         "hc_read_e4m3", "hc_write_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
-        "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g",
+        "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g", "gated_quant_fp8_g32",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and their tree verify forms (TREE instances, the same launch shape) */
         "gdn_conv_recurrent_update_tree_k128_v128_bf16",
@@ -6664,7 +6999,7 @@ extern "C" int rad_kernel_chain(int i) {
         "ar_hc_write_4rank", "ar_gather_hc_write_4rank",
         /* the routed GEMM's other formats at decode heights (r4d_moe.hip's decode band, the
          * sorted operand's down kernel among them) */
-        "moe_gemm_w4a8", "moe_gemm_w4a8_mod4",
+        "moe_gemm_w4a8", "moe_gemm_w4a8_mod4", "moe_gemm_mxfp4a8", "moe_mxfp4_relu2_fp8",
         "moe_gemm_i8a8", "moe_gemm_i8a8_gated", "moe_gemm_i8a8_mod4", "moe_gemm_w4a8i8", "moe_gemm_w4a8i8_mod4",
         /* the sparse-attention layers' selection: the pages' work list and tail store, the block
          * keys, the WMMA score, the per-query select (its split forms stay plain), and the
@@ -6702,6 +7037,12 @@ extern "C" int rad_kernel_chain(int i) {
          * the rotary table, the n-gram block's gate, convolution and sum */
         "hc_enter_bf16", "rope_table_f32",
         "add_bf16", "mul_bf16",
+        "relu2_clamped_bf16", "relu2_clamped_quant_fp8_g32", "relu2_clamped_had_quant_i8g",
+        "wres_read_bf16", "wres_read_had_quant_i8g", "wres_read_had_quant_i8g_dual", "gdp_gate_norm_had_quant_i8g", "wres_write_bf16",
+        "gdp_update_k128_bf16",
+        "mqa_attn_sparse_h256_bf16", "mqa_attn_sparse_h256_fp8ds",
+        "dsa_index_store_fp8", "dsa_token_score_fp8_h4", "dsa_token_select_nemo_i32",
+        "dsa_quant_pow2_e4m3", "kv_store_fp8ds",
         /* Gemma 3's decode layer: the GELU product, the bf16 cache's store, the 128-wide q|k|v
          * norm and rotation, and its decode attention and merge at two query heads a KV head */
         "gelu_mul_bf16", "kv_store_bf16", "qkv_norm_rope_h128_bf16", "attn_decode_h128_gqa2_bf16kv",
@@ -6740,6 +7081,7 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_rel_h128_gqa8_bf16kv", "attn_rel_h128_gqa8_i8kv",
         "gemm_nt_f32_bf16",
         "router_sigmoid_topk_f32", "router_sigmoid_topk_scatter_f32",
+        "router_sigmoid_gemm_topk_scatter_bf16",
         "loop_ctl_bf16", "loop_ctl_blend_bf16", "plane_copy_bf16",
         "kv_clip_norm_store_bf16", "kv_clip_norm_store_i8", "qr_l2_clip_bf16",
         "attn_res_mix3_bf16", "attn_res_mix4_bf16",

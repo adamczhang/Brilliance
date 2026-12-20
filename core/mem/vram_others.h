@@ -122,6 +122,15 @@ std::string vram_others_nomem_hint(StartupStatus status, const std::vector<int>&
                                    const std::vector<std::string>& bdfs,
                                    const std::vector<VramHolders>& h);
 
+/* A host memory refusal (place/host_admit.h: host RAM, commit or the pin limit) on cards other processes
+ * hold VRAM on. A tester's four-card start (2026-12-19) stopped on one rank with "host memory check
+ * [commit]: ... room for pins: 0.00 GiB" while two desktop applications held 1.46 GiB of that rank's
+ * card; closed, the start loaded. That check adds up host memory, not VRAM, so the holders are not a
+ * figure in it: the note names them as context per card (process sum and names, as the startup report
+ * reads them), says so, and gives what to do. "" when no serving card is known to hold any. */
+std::string vram_others_host_note(const std::vector<int>& cards, const std::vector<std::string>& bdfs,
+                                  const std::vector<VramHolders>& h);
+
 /* One process's growth between two readings of a card: its use now, and how much more than at the
  * first reading (a process absent then grew by all of its use). */
 struct VramGrowth {

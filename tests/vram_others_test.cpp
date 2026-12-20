@@ -442,6 +442,51 @@ TEST(issue22_out_of_memory_names_the_other_processes_and_what_to_do) {
     CHECK(vram_others_nomem_hint({RAD_E_NOMEM, true}, { 0 }, { "0000:03:00.0" }, { VramHolders{} }).empty());
 }
 
+/* A tester's four-card start (2026-12-19): rank 3 stopped on "host memory check [commit]: ... room for
+ * pins: 0.00 GiB" while two desktop applications held 1.46 GiB of its card, and nothing in the refusal
+ * named them. The note names them per card, beside the refusal and not as its cause. */
+TEST(a_host_refusal_names_other_processes_vram_per_card_as_context) {
+    const std::vector<int> cards{ 0, 1, 2, 3 };
+    const std::vector<std::string> bdfs{ "0000:03:00.0", "0000:06:00.0", "0000:09:00.0", "0000:0c:00.0" };
+    const VramHolders busy = known({ VramHolder{ 9002, "chrome.exe", 395 * MiB },
+                                     VramHolder{ 9001, "Cherry Studio.exe", 1100 * MiB } });
+    const std::string s = vram_others_host_note(cards, bdfs, { known({}), known({}), VramHolders{}, busy });
+    CHECK(has(s, "Other programs hold VRAM on this start's cards, per Windows' counters: card 3 "
+                 "(0000:0c:00.0) 1.46 GiB: Cherry Studio.exe (pid 9001) 1.07 GiB, chrome.exe (pid 9002) "
+                 "395.00 MiB."));
+    CHECK(!has(s, "card 0"));
+    CHECK(!has(s, "card 2"));
+    CHECK(has(s, "counts host memory, not VRAM, so they are context, not a figure in it"));
+    CHECK(has(s, "graphics preference to another GPU"));
+    CHECK(has(s, "memory.card-headroom-mib, {CARD: MiB}"));
+    CHECK(has(s, "gpu-headroom-mib on every card."));
+    /* Two held cards: one entry each, summed per card, in rank order. */
+    const std::string two = vram_others_host_note(cards, bdfs, { known({ kT3, kHold }), known({}), known({}), busy });
+    CHECK(has(two, "card 0 (0000:03:00.0) 736.00 MiB: T3 Code (Nightly).exe (pid 19340) 720.00 MiB, "
+                   "red-linkhold.exe (pid 4242) 16.00 MiB; card 3 (0000:0c:00.0) 1.46 GiB"));
+    /* Nothing known to be held: no note. Unknown is not "none", and is not named either. */
+    CHECK(vram_others_host_note(cards, bdfs, { known({}), known({}), known({}), known({}) }).empty());
+    CHECK(vram_others_host_note(cards, bdfs, { VramHolders{}, VramHolders{}, VramHolders{}, VramHolders{} }).empty());
+    CHECK(vram_others_host_note({}, {}, {}).empty());
+    CHECK(vram_others_host_note({ 0 }, { "" }, { known({ VramHolder{ 7, "x.exe", 0 } }) }).empty());
+    /* A process-per-card rank holds one card: its note names that card alone. */
+    CHECK(has(vram_others_host_note({ 0 }, { "0000:0c:00.0" }, { busy }),
+              "card 0 (0000:0c:00.0) 1.46 GiB: Cherry Studio.exe"));
+#if defined(_WIN32)
+    /* The refusal the note goes beside: commit room for the store and the loader, none for the pins.
+     * Its figures are host RAM, commit and the pin cap; no VRAM reading enters them. */
+    HostAdmitIn in;
+    in.avail = 64 * 1024 * MiB;
+    in.ram_store = 8 * 1024 * MiB;
+    in.commit_avail = in.ram_store + in.misc;
+    in.pins = 512 * MiB;
+    const auto o = host_admit(in);
+    REQUIRE(!o.ok);
+    CHECK(has(o.why, "host memory check [commit]"));
+    CHECK(has(o.why, "room for pins: 0.00 GiB"));
+#endif
+}
+
 TEST(issue29_only_a_vram_shortfall_names_the_other_processes) {
     const auto hint = [](StartupStatus status, const VramHolders& holders) {
         return vram_others_nomem_hint(status, {0}, {"0000:09:00.0"}, {holders});

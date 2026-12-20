@@ -134,18 +134,50 @@ int munmap(void* addr, size_t len) {
 }
 
 int mprotect(void* addr, size_t len, int prot) {
-    DWORD old = 0;
     const DWORD pr = prot == PROT_NONE         ? PAGE_NOACCESS
                      : (prot & PROT_WRITE)      ? PAGE_READWRITE
                                                 : PAGE_READONLY;
-    if (prot != PROT_NONE) {
-        // Access to reserved-only pages needs a commit first, which is what a POSIX mprotect over
-        // PROT_NONE anonymous memory amounts to.
+    if (!len) return 0;
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    const uintptr_t pg = si.dwPageSize;
+    const uintptr_t lo = (uintptr_t)addr & ~(pg - 1);
+    const uintptr_t hi = ((uintptr_t)addr + len + pg - 1) & ~(pg - 1);
+    if (hi <= lo) return fail_i(EINVAL);
+    // THE RANGE IS WALKED A REGION AT A TIME. A PROT_NONE mapping is reserved address space here,
+    // and a caller that opens it up piece by piece leaves a range that is part committed and part
+    // reserved. Windows has no one call for such a range: VirtualProtect refuses one that holds a
+    // reserved page, and only a commit gives a reserved page access. (This used to look at the
+    // first page alone and treat the whole range as whatever that page was, so a range that began
+    // committed and ran on into reserved pages failed with EINVAL.)
+    //
+    // First that every page belongs to a mapping, so a range that runs off the end of one is
+    // refused (ENOMEM, as POSIX has it) before anything is changed.
+    for (uintptr_t p = lo; p < hi;) {
         MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(addr, &mbi, sizeof mbi) && mbi.State == MEM_RESERVE)
-            return VirtualAlloc(addr, len, MEM_COMMIT, pr) ? 0 : fail_i(ENOMEM);
+        if (!VirtualQuery((const void*)p, &mbi, sizeof mbi) || mbi.State == MEM_FREE) return fail_i(ENOMEM);
+        const uintptr_t end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        if (end <= p) return fail_i(ENOMEM);
+        p = end;
     }
-    return VirtualProtect(addr, len, pr, &old) ? 0 : fail_i(EINVAL);
+    for (uintptr_t p = lo; p < hi;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery((const void*)p, &mbi, sizeof mbi) || mbi.State == MEM_FREE) return fail_i(ENOMEM);
+        uintptr_t end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        if (end <= p) return fail_i(ENOMEM);
+        if (end > hi) end = hi;
+        if (mbi.State == MEM_RESERVE) {
+            // Reserved and never committed: there is no access to take away, and access needs a
+            // commit first, which is what a POSIX mprotect over PROT_NONE anonymous memory amounts to.
+            if (prot != PROT_NONE && !VirtualAlloc((void*)p, end - p, MEM_COMMIT, pr)) return fail_i(ENOMEM);
+        } else {
+            DWORD old = 0;
+            if (!VirtualProtect((void*)p, end - p, pr, &old))
+                return fail_i(GetLastError() == ERROR_ACCESS_DENIED ? EACCES : EINVAL);
+        }
+        p = end;
+    }
+    return 0;
 }
 
 int madvise(void* addr, size_t len, int advice) {

@@ -383,7 +383,7 @@ __device__ __forceinline__ void qsa_pair_epilogue(
 
 /* ============================================================================
  * Kernel 1: Zero-LDS BQ=2 paired-row sparse QSA prefill kernel (num_seqs >= 32)
- * Grid: (ceil(num_seqs / (2 * kPairWaves)), kv_heads, 1), Block: kPairWaves * 32
+ * Grid: (ceil(num_seqs / (2 * kPairWaves)) * kv_heads, 1, 1), flattened, Block: kPairWaves * 32
  * ============================================================================ */
 __global__ __launch_bounds__(kPairWaves * 32)
 void r4d_attn_qsa_pair_ghq_i8_kernel(const QsaAttnArgs a) {
@@ -392,8 +392,13 @@ void r4d_attn_qsa_pair_ghq_i8_kernel(const QsaAttnArgs a) {
     const int warp  = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int c     = lane & 15;
     const int h     = lane >> 4;
-    const int kvh   = __builtin_amdgcn_readfirstlane((int)blockIdx.y);
-    const int pair  = __builtin_amdgcn_readfirstlane((int)blockIdx.x * kPairWaves + warp);
+    /* 1D flattened grid (gx * kv_heads): avoids reading blockIdx.y (TTMP7 on gfx12, where LLVM omits
+     * the 16-bit mask when blockIdx.z is unused and upper bits restored by CWSR can leak into kvh;
+     * see gen_qsa_select_bf16.hip). gx is recomputed exactly as the launch computes it. */
+    const int gx    = ((a.num_seqs + 1) / 2 + kPairWaves - 1) / kPairWaves;
+    const int bid   = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
+    const int kvh   = bid / gx;
+    const int pair  = __builtin_amdgcn_readfirstlane((bid - kvh * gx) * kPairWaves + warp);
     const int r0    = 2 * pair;
     const int r1    = r0 + 1;
     if (r0 >= a.num_seqs) return;
@@ -549,7 +554,7 @@ void r4d_attn_qsa_pair_ghq_i8_kernel(const QsaAttnArgs a) {
 
 /* ============================================================================
  * Kernel 1b: Zero-LDS BQ=4 quad-row sparse QSA prefill kernel (gqa=4, num_seqs >= 32)
- * Grid: (ceil(ceil(num_seqs / 4) / kPairWaves), kv_heads, 1), Block: kPairWaves * 32
+ * Grid: (ceil(ceil(num_seqs / 4) / kPairWaves) * kv_heads, 1, 1), flattened, Block: kPairWaves * 32
  * ============================================================================ */
 __global__ __launch_bounds__(kPairWaves * 32)
 void r4d_attn_qsa_quad_ghq_i8_kernel(const QsaAttnArgs a) {
@@ -559,8 +564,13 @@ void r4d_attn_qsa_quad_ghq_i8_kernel(const QsaAttnArgs a) {
     const int warp  = __builtin_amdgcn_readfirstlane(tid >> 5);
     const int c     = lane & 15;
     const int h     = lane >> 4;
-    const int kvh   = __builtin_amdgcn_readfirstlane((int)blockIdx.y);
-    const int quad  = __builtin_amdgcn_readfirstlane((int)blockIdx.x * kPairWaves + warp);
+    /* 1D flattened grid (gx * kv_heads): avoids reading blockIdx.y (TTMP7 on gfx12, where LLVM omits
+     * the 16-bit mask when blockIdx.z is unused and upper bits restored by CWSR can leak into kvh;
+     * see gen_qsa_select_bf16.hip). gx is recomputed exactly as the launch computes it. */
+    const int gx    = ((a.num_seqs + 3) / 4 + kPairWaves - 1) / kPairWaves;
+    const int bid   = __builtin_amdgcn_readfirstlane((int)blockIdx.x);
+    const int kvh   = bid / gx;
+    const int quad  = __builtin_amdgcn_readfirstlane((bid - kvh * gx) * kPairWaves + warp);
     const int r0    = 4 * quad;
     if (r0 >= a.num_seqs) return;
 
@@ -913,13 +923,13 @@ extern "C" int r4d_try_attn_qsa_pair_ghq_i8(const RadArgs* a, RadStream stream) 
         const unsigned quads = (unsigned)((r.num_seqs + 3) / 4);
         const unsigned gx    = (quads + kPairWaves - 1) / kPairWaves;
         hipLaunchKernelGGL(r4d_attn_qsa_quad_ghq_i8_kernel,
-                           dim3(gx, (unsigned)r.kv_heads, 1),
+                           dim3(gx * (unsigned)r.kv_heads, 1, 1),
                            dim3(kPairWaves * 32), 0, (hipStream_t)stream, r);
     } else {
         const unsigned pairs = (unsigned)((r.num_seqs + 1) / 2);
         const unsigned gx    = (pairs + kPairWaves - 1) / kPairWaves;
         hipLaunchKernelGGL(r4d_attn_qsa_pair_ghq_i8_kernel,
-                           dim3(gx, (unsigned)r.kv_heads, 1),
+                           dim3(gx * (unsigned)r.kv_heads, 1, 1),
                            dim3(kPairWaves * 32), 0, (hipStream_t)stream, r);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;

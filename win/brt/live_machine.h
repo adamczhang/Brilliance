@@ -21,8 +21,8 @@
  *
  * NO FABRICATED FIGURE. A reading the operating system did not give is Unknown, never 0 and never
  * Unbounded: -1 from os::mem_info or os::process_commit stays unread, and a job object whose limits
- * cannot be queried is Unknown (os::job_memory_limit folds that failure into "no limit"; this file
- * reads the same two calls itself so it does not). Only a process the operating system says is in
+ * cannot be queried is Unknown (os::job_memory_limit reports that failure as `unknown`, which this
+ * file carries as JobRead::Failed). Only a process the operating system says is in
  * no job, or a job with no memory limit, reads Unbounded. A figure that is neither a reading nor
  * "not read" (below -1, Available past the total, a job reported with limits but not in a job, a
  * clock that did not read or ran backwards, a malformed retained input) fails the reading with the

@@ -746,7 +746,7 @@ try {
   foreach ($nemo in @(
     @{ Route = 'nemochonk-nano-ktq'; Cards = 2; Repo = 'keptn\nemochonk-nano-95B-a7b-preview-ktq'
        Revision = '640356d15c98956f79b83c9803dcb6bfc53be5c5'; File = 'nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad'
-       Kernels = 'nano_r4d,ktqi,libr4d,libgeneric,libavx,libref' }
+       Kernels = 'libr4d_nemochonk,nano_r4d,ktqi,libr4d,libgeneric,libavx,libref' }
     @{ Route = 'nemochonk-flash'; Cards = 4; Repo = 'EuLocal-Ai\NemoChonk-Flash-422B-A24B-IQ8R-Radiance'
        Revision = '68675b76221ad90de109982d763fd0b489ea6e60'; File = 'nemochonk-flash-422b-a24b-preview-iq8r.rad'
        Kernels = 'nano_r4d,libr4d,libgeneric,libavx,libref' }

@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -96,6 +97,31 @@ std::string job_result_text(const JobResult& r);
  * same code tests/ppc_job_test.cpp drives with stand-in CPU processes. `procs` in rank order. */
 JobResult watch_job(const std::vector<void*>& procs, class Ctl* ctl, const Policy& p,
                     const std::function<void(const char* phase)>& tick = {});
+
+/* THE OBJECT A STOP FROM ANOTHER THREAD IS DELIVERED TO, while it exists. The supervisor's Ctl
+ * lives on supervise's stack, and a service stop or the console's close asks it to stop from
+ * Windows' own threads (os::on_terminate) at any time, including the moment supervise returns. One
+ * lock holds the pointer and the call made through it: clear() returns only when no request_stop()
+ * is inside the object, and a stop that comes after it finds nothing. So the object may be
+ * destroyed as soon as clear() has returned. T::request_stop must not come back to the slot. */
+template <class T>
+class StopSlot {
+    std::mutex mu_;
+    T*         target_ = nullptr;
+
+public:
+    void set(T* target) {
+        std::lock_guard<std::mutex> lk(mu_);
+        target_ = target;
+    }
+    void clear() { set(nullptr); }
+    /* True when there was an object to ask. */
+    bool request_stop() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (target_) target_->request_stop();
+        return target_ != nullptr;
+    }
+};
 
 /* main.cpp's entry: run the job for this configuration. Returns the process exit code. */
 int supervise(int argc, char** argv, const Config& cfg, const std::string& config_path);

@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#ifndef _WIN32
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -29,6 +30,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 namespace ocast {
 
@@ -39,12 +41,14 @@ namespace {
 RouteTelemetryShared                      g_default_telem{};
 std::atomic<RouteTelemetryShared*>        g_active_telem{ &g_default_telem };
 
+#ifndef _WIN32
 #ifdef MSG_NOSIGNAL
 constexpr int kSendFlags = MSG_NOSIGNAL;
 #else
 constexpr int kSendFlags = 0;
 #endif
 
+#endif
 std::string trim_sv(std::string_view sv) {
     size_t a = 0, b = sv.size();
     while (a < b && std::isspace((unsigned char)sv[a])) ++a;
@@ -59,6 +63,7 @@ std::string ascii_lower(std::string_view sv) {
     return out;
 }
 
+#ifndef _WIN32
 std::string utf8_safe_head(const std::string& s, size_t max_bytes) {
     if (s.size() <= max_bytes) return s;
     size_t end = max_bytes;
@@ -66,6 +71,7 @@ std::string utf8_safe_head(const std::string& s, size_t max_bytes) {
     return s.substr(0, end);
 }
 
+#endif
 std::string utf8_safe_tail(const std::string& s, size_t max_bytes) {
     if (s.size() <= max_bytes) return s;
     size_t start = s.size() - max_bytes;
@@ -660,6 +666,7 @@ bool parse_json(std::string_view sv, JsonVal* out) {
     return rd.i == rd.n;
 }
 
+#ifndef _WIN32
 void dump_json_str(const std::string& s, std::string* out) {
     out->push_back('"');
     for (unsigned char c : s) {
@@ -1405,6 +1412,7 @@ bool sanitize_sse_event_for_client(const std::string& raw_data,
     return true;
 }
 
+#endif
 std::string extract_content_text_json(const JsonVal& c) {
     if (c.type == JsonVal::Str) return c.str;
     if (c.type == JsonVal::Arr) {
@@ -1423,6 +1431,7 @@ std::string extract_content_text_json(const JsonVal& c) {
     return {};
 }
 
+#ifndef _WIN32
 std::string extract_orig_user_prompt(const JsonVal& req_j) {
     const JsonVal* msgs = req_j.get("messages");
     if (!msgs || msgs->type != JsonVal::Arr) return {};
@@ -1449,6 +1458,7 @@ std::string extract_orig_user_prompt(const JsonVal& req_j) {
     return acc;
 }
 
+#endif
 uint32_t compute_guard_flags_json(const JsonVal& j) {
     if (j.type != JsonVal::Obj) return 0u;
     uint32_t flags = 0u;
@@ -1522,6 +1532,7 @@ uint32_t extract_request_guard_flags_json(const std::string& json_body) {
     return compute_guard_flags_json(j);
 }
 
+#ifndef _WIN32
 namespace {
 
 bool is_ttc_eligible_chat_json(const JsonVal& j) {
@@ -2625,4 +2636,5 @@ TtcGatewayStats TtcGateway::stats() const {
     return s;
 }
 
+#endif
 }  /* namespace ocast */

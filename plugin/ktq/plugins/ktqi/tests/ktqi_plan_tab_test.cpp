@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 rkcth
 /* ktqi_plan_tab_test.cpp -- ktqi_plan_tab.h (the compile-time lane plans RateFrac reads) against ktqi_plan() (the
  * run-time plan, itself checked against the oracle by ktqi_plan_test.c): every fractional / sub-1 rate (m even 2..126,
  * m % 16 != 0), every lane, both runs, every field the kernels read (woff, shift, off, xr), and zero rows at integer

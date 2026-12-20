@@ -108,6 +108,57 @@ class ModelPlugins(unittest.TestCase):
         self.rad("bailinghybrid")
         self.assertFalse(self.choose()[0]["choices"])
 
+    def test_glimmer_ktq_adds_its_delta_kernels_when_installed(self):
+        # radiance-ktq r0.7.0's museglimmer_ktq needs ktqi and libr4d_museglimmer; an explicit list
+        # loads only what it names, so the delta library follows ktqi when a kernel home has it.
+        self.root = self.root / "win"
+        self.rad("museglimmer", quant="ktq", model="muse_glimmer", scheme=b"ktqi")
+        self.assertEqual(self.choose()[1], [*mp.STANDARD, "ktqi"])
+        kernels = self.root.parent / "build-win/hip/radiance_home/kernels"
+        kernels.mkdir(parents=True)
+        (kernels / "libr4d_museglimmer.dll").touch()
+        decision, order, home = self.choose()
+        self.assertEqual((decision["selected"], order, home), ("ktq", [*mp.STANDARD, "ktqi", "libr4d_museglimmer"], ""))
+        self.assertNotIn("libr4d_museglimmer", self.choose(plugin="off")[1])
+        # An explicit profile list is kept as written, and other KTQ architectures are unchanged.
+        self.assertIsNone(self.choose("server:\n  kernels: libr4d,ktqi\n")[1])
+        self.rad("bailinghybrid", quant="ktq", scheme=b"ktqi")
+        self.assertEqual(self.choose()[1], [*mp.STANDARD, "ktqi"])
+        external = self.root / "external"
+        (external / "kernels").mkdir(parents=True)
+        (external / "kernels" / "libr4d.dll").touch()
+        self.rad("museglimmer", quant="ktq", model="muse_glimmer", scheme=b"ktqi")
+        self.assertEqual(mp.resolve(self.path, "", self.root, homes=[external])[1], [*mp.STANDARD, "ktqi"])
+
+    def test_ling_ktq_adds_libr4d_bailing_when_installed(self):
+        # radiance-ktq r0.7.0's bailing_ktq fuses its grouped router through libr4d_bailing.
+        self.root = self.root / "win"
+        self.rad("bailinghybrid", quant="exl3", model="bailing_hybrid", scheme=b"exl3i")
+        self.assertEqual(self.choose()[1], [*mp.STANDARD, "ktqi"])
+        kernels = self.root.parent / "build-win/hip/radiance_home/kernels"
+        kernels.mkdir(parents=True)
+        (kernels / "libr4d_bailing.dll").touch()
+        (kernels / "libr4d_museglimmer.dll").touch()
+        decision, order, home = self.choose()
+        self.assertEqual((decision["selected"], order, home), ("ktq", [*mp.STANDARD, "ktqi", "libr4d_bailing"], ""))
+        self.assertNotIn("libr4d_bailing", self.choose(plugin="off")[1])
+        # The shipped Ling exl3 presets name it in their own lists.
+        for name in ("ling-sante-exl3-m300-2card", "ling-sante-exl3-m300-2card-depth2", "ling-sante-exl3-m300-4card"):
+            source = (WIN / f"profiles/{name}.yaml").read_text(encoding="utf-8")
+            self.assertEqual(mp.profile_choice(source)[1], ["libr4d", "libavx", "ktqi", "libr4d_bailing"], name)
+
+    def test_nemochonk_ktq_adds_libr4d_nemochonk_when_installed(self):
+        # Without a NemoChonk preset the generic KTQ path still loads nemochonk_ktq's delta kernels.
+        self.root = self.root / "win"
+        self.rad("mistrallarge5", quant="ktq", model="mistrallarge5", scheme=b"ktqi", layers=72, width=3072)
+        self.assertEqual(self.choose()[1], [*mp.STANDARD, "ktqi"])
+        kernels = self.root.parent / "build-win/hip/radiance_home/kernels"
+        kernels.mkdir(parents=True)
+        (kernels / "libr4d_nemochonk.dll").touch()
+        decision, order, home = self.choose()
+        self.assertEqual((decision["selected"], order, home), ("ktq", [*mp.STANDARD, "ktqi", "libr4d_nemochonk"], ""))
+        self.assertNotIn("libr4d_nemochonk", self.choose(plugin="off")[1])
+
     def test_multiple_choices_require_selection(self):
         self.patch()
         self.assertTrue(self.choose()[0]["required"])
@@ -160,6 +211,24 @@ class ModelPlugins(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "NemoChonk"):
             self.choose(source)
 
+    def test_coder_is_explicit_and_does_not_override_stock_qwen(self):
+        preset = (WIN / "profiles/experimental/flashnext-coder-gguf-1card.yaml").read_text(encoding="utf-8")
+        self.assertEqual(mp.profile_choice(preset)[1][0], "q4g_kernels")
+        with self.assertRaisesRegex(ValueError, "IQ1_M"):
+            self.choose(preset)
+        self.rad(quant="gguf", layers=48, width=2560)
+        for choice in ("", "auto", "q4g"):
+            decision, order, home = self.choose(preset, choice)
+            self.assertEqual((decision["selected"], decision["fixed"], order, home), ("q4g", True, None, ""))
+        for choice in ("off", "qwen4", "looper"):
+            with self.assertRaisesRegex(ValueError, "requires the GGUF"):
+                self.choose(preset, choice)
+        with self.assertRaisesRegex(ValueError, "Coder GGUF profile"):
+            self.choose()
+        self.rad(quant="gguf", layers=40)
+        with self.assertRaisesRegex(ValueError, "IQ1_M"):
+            self.choose(preset)
+
     def test_nemochonk_experimental_kernel_order_and_claims(self):
         folder = WIN / "profiles/experimental"
         ktq = (folder / "nemochonk-nano-ktq-2card.yaml").read_text(encoding="utf-8")
@@ -167,7 +236,7 @@ class ModelPlugins(unittest.TestCase):
         stock = (WIN / "profiles/nemochonk-nano-2card.yaml").read_text(encoding="utf-8")
         order = ["nano_r4d", "libr4d", "libgeneric", "libavx", "libref"]
         self.assertEqual(mp.profile_choice(flash)[1], order)
-        self.assertEqual(mp.profile_choice(ktq)[1], ["nano_r4d", "ktqi", *order[1:]])
+        self.assertEqual(mp.profile_choice(ktq)[1], ["libr4d_nemochonk", "nano_r4d", "ktqi", *order[1:]])
         for quant in ("ktq", "exl3"):
             self.rad(arch="mistrallarge5", quant=quant, layers=72, width=3072, layer_alias="72")
             for choice in ("", "auto", "ktq"):

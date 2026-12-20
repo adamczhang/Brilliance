@@ -1388,12 +1388,14 @@ static const char* const k_inj_mode[] = { "?", "lose", "dup", "stuck", "noflag",
 static const char* const k_inj_op[] = { "?", "ar_oneshot_2rank_exact", "ar_hc_write",
                                         "ar_gather_hc_write", "ar_gather_2rank",
                                         "ar_oneshot_2rank_wht6", "ar_hc_write_wht6",
-                                        "ar_gather_hc_write_wht6" };
+                                        "ar_gather_hc_write_wht6", "ar_rmsnorm (fused norm)",
+                                        "ar_rmsnorm_quant_i8", "ar_ln_had_quant_i8" };
+static_assert(sizeof(k_inj_op) / sizeof(*k_inj_op) == R4D_AR_OP_S1_LAST + 1, "an op without a name");
 
 unsigned int r4d_ar_inj_pick(long long drain64, unsigned int op, int nb, int n16, int wk) {
   const unsigned int mode = (unsigned int)(((unsigned long long)drain64 >> 32) & 15ull);
   const unsigned long long ord = (unsigned long long)drain64 >> 36;
-  if (!mode || mode > R4D_AR_INJ_MODES || op > R4D_AR_OP_LAST || nb < 1 || n16 < 1) return 0u;
+  if (!mode || mode > R4D_AR_INJ_MODES || op > R4D_AR_OP_S1_LAST || nb < 1 || n16 < 1) return 0u;
   /* The blocks that hold words: all of them, or with the kernel's own width `wk` the first
    * ceil(n16 / wk). The kernel's pair partner is block + 1 unless the block is the grid's last, so
    * where empty blocks follow, pair picks from all but the last block with words, whose partner

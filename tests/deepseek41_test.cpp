@@ -29,11 +29,11 @@ struct Ds41Meta {
     std::vector<const char*> kp, vp;
     RadModelMeta meta{};
     /* `vision_cfg`: the config's vision_config stated, as in a container converted without the
-     * tower's weights. `dspark`: one DSpark stage (blk.3) proposing blocks of 3, fed from layers
+     * tower's weights. `dspark`: by default one stage (blk.3) proposing blocks of 3, fed from layers
      * 1 and 2. `n_layer`: layers at ratios 0, r, r, ... (the decode-switch tests take 4).
      * `engram`: an Engram block at layer 1 (2-grams and 3-grams, two heads each, 32 wide). */
     explicit Ds41Meta(int r, bool vision_cfg = false, bool dspark = false, int n_layer = 3,
-                      bool engram = false) {
+                      bool engram = false, int stages = 1, int block = 3) {
         std::string ratios = "0";
         for (int l = 1; l < n_layer; ++l) ratios += "," + std::to_string(r);
         const std::string layers = std::to_string(n_layer);
@@ -64,9 +64,10 @@ struct Ds41Meta {
         for (const auto& e : kv) { k.push_back(e.first); v.push_back(e.second); }
         if (vision_cfg) { k.push_back("vision_config.hidden_size"); v.push_back("1152"); }
         if (dspark) {
+            const std::string ns = std::to_string(stages), size = std::to_string(block);
             const std::pair<const char*, const char*> dk[] = {
-                { "deepseek41.nextn_predict_layers", "1" },
-                { "deepseek41.dspark.block_size", "3" },
+                { "deepseek41.nextn_predict_layers", ns.c_str() },
+                { "deepseek41.dspark.block_size", size.c_str() },
                 { "deepseek41.dspark.noise_token_id", "5" },
                 { "deepseek41.dspark.target_layers", "1,2" },
                 { "deepseek41.dspark.markov_rank", "32" },
@@ -456,6 +457,72 @@ TEST(ds41_sizing_declares_keep_the_real_model_and_the_work_rows) {
     }
 }
 
+TEST(ds41_split_index_preserves_run_ownership_and_gather_order) {
+    for (int world : { 2, 3, 4, 6 }) for (int rank = 0; rank < world; ++rank) {
+        Ds41Meta dm(1);
+        dm.meta.n_expert = 24;
+        for (size_t i = 0; i < dm.k.size(); ++i) {
+            if (dm.k[i] == "deepseek41.attention.output_group_count") dm.vp[i] = "4";
+            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "24";
+            if (dm.k[i] == "deepseek41.attention.indexer.top_k") dm.vp[i] = "512";
+        }
+        RadBuildCtx c = ds41_ctx(RAD_F8E4M3, rank, world);
+        c.max_tok = 8192;
+        c.max_ctx = 262144;
+        RadBuilder b;
+        b.kv_block = 1;
+        ds41_encs(b);
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+        const auto& m = *deepseek41::models[rank];
+        const auto& L = m.layers[1];
+        const int aw = (int)m.aw;
+        REQUIRE(L.i_join && m.sel_part);
+        REQUIRE_EQ(m.irows, 256);
+        RadBuildCtx probe = c;
+        probe.max_tok = 256;
+        probe.shape_probe = 1;
+        RadBuilder small;
+        small.kv_block = 1;
+        ds41_encs(small);
+        REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &probe), RAD_OK);
+        CHECK_EQ(ops_differing(b, small, 256), 0);
+        for (int t : { 1024, 2048, 2049, 4096, 8192 }) {
+            auto k = kit(b, {}, { t });
+            const auto steps = run_passes(b, deepseek41::step, { k.get() }, rank, world);
+            REQUIRE(steps_ok(steps));
+            const int passes = (t == 2048 || t == 4096 || t == 8192)
+                                   ? (t + aw * 1024 - 1) / (aw * 1024)
+                                   : 0;
+            const int part = passes ? t / (aw * passes) : 0;
+            int joins = 0, scores = 0, selected = 0;
+            for (const auto& issue : steps[0]->issues) {
+                if (issue.op == L.i_join) {
+                    CHECK_EQ(issue.n, part * 512);
+                    CHECK_EQ(issue.opd[1].offset, joins * part * aw * 512);
+                    CHECK_EQ(issue.opd[1].rows, world * part);
+                    if (rank < aw) CHECK_EQ(selected, (joins + 1) * part);
+                    ++joins;
+                }
+                if (passes && rank < aw && issue.op == L.i_topk) {
+                    CHECK_EQ(issue.opd.back().handle, m.sel_part);
+                    CHECK_EQ(issue.opd.back().offset, (selected % part) * 512);
+                    selected += (int)issue.n;
+                }
+                if (std::find(L.i_runs.begin(), L.i_runs.end(), issue.op) != L.i_runs.end()) {
+                    if (passes) {
+                        const int p = (joins * aw + rank) * (part / 256) + scores % (part / 256);
+                        REQUIRE(p < (int)L.i_runs.size());
+                        CHECK_EQ(issue.op, L.i_runs[(size_t)p]);
+                    }
+                    ++scores;
+                }
+            }
+            CHECK_EQ(joins, passes);
+            CHECK_EQ(scores, rank >= aw ? 0 : passes ? t / (256 * aw) : (t + 255) / 256);
+        }
+    }
+}
+
 /* The core compares a sizing declare's ops with the real declare's: the same op at every index, and
  * the same fixed parameters (a capacity -- qsa_work's work -- may only be no larger). At a deep
  * context the indexer scores a step in several runs, one index_score op each; a smaller max_tok must
@@ -486,6 +553,39 @@ TEST(ds41_sizing_declares_name_the_real_graph_at_a_deep_context) {
                 CHECK_EQ(small.bufs[i].d.shape[d], full.bufs[i].d.shape[d]);
             if (full.bufs[i].d.rank > 0) CHECK(small.bufs[i].d.shape[0] <= full.bufs[i].d.shape[0]);
         }
+    }
+}
+
+/* With 65537 compressed positions the real score plane holds 1023 rows. A
+ * smaller step fits in one run, but must still declare the full op list. */
+TEST(ds41_score_plane_follows_the_arena_level_up_to_one_run) {
+    Ds41Meta dm(2);
+    RadBuildCtx c = ds41_ctx(RAD_F8E4M3, 0, 1);
+    c.max_tok = 4096;
+    c.max_ctx = 131072;
+    RadBuilder full;
+    full.kv_block = 2;
+    ds41_encs(full);
+    REQUIRE_EQ(deepseek41::declare(&full, &dm.meta, &c), RAD_OK);
+    const auto* real = deepseek41::models[0].get();
+    REQUIRE(real && real->iparts > 1 && real->irows > 256);
+    const RecBuf* plane = find_b(full, "index_score");
+    REQUIRE(plane);
+    CHECK_EQ(plane->d.shape[0], real->irows);
+    for (int64_t rows : { 256, 1024 }) {
+        RadBuildCtx q = c;
+        q.max_tok = rows;
+        q.shape_probe = 1;
+        RadBuilder small;
+        small.kv_block = 2;
+        ds41_encs(small);
+        REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &q), RAD_OK);
+        CHECK_EQ(ops_differing(full, small, rows), 0);
+        const RecBuf* score = find_b(small, "index_score");
+        REQUIRE(score);
+        CHECK_EQ(score->d.shape[0], std::min(rows, real->irows));
+        CHECK_EQ(score->d.shape[1], plane->d.shape[1]);
+        CHECK(deepseek41::models[0].get() == real);
     }
 }
 
@@ -552,6 +652,91 @@ TEST(ds41_sizing_declares_with_the_drafter_keep_its_query_planes) {
     }
 }
 
+/* DSpark's context and query use different row ranges. Expand the device-only chains back to
+ * their single ops and compare both passes with the separate-op trace, including every row
+ * count. Exercise missing declarations (libref), resolution failures, and partial coverage. */
+TEST(ds41_dspark_fuses_only_resolved_chains_and_preserves_all_rows) {
+    const char* names[] = { "rmsnorm_rope_roundtrip", "rope_rows_roundtrip", "mhc_collapse_rmsnorm" };
+    using Trace = std::vector<std::pair<std::string, int64_t>>;
+    for (int world : { 1, 3, 6 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            Trace stock[2];
+            const int stages = world == 6 ? 3 : 1, block = world == 6 ? 5 : 3;
+            for (int mask : { 0, 1, 2, 4, 7, 8 }) {
+                Ds41Meta dm(2, false, true, 3, false, stages, block);
+                RadBuilder b;
+                b.kv_block = 2;
+                ds41_encs(b);
+                for (int i = 0; i < 3; ++i) {
+                    if (mask == 8) b.refuse.insert(names[i]);
+                    else if (!(mask & (1 << i))) b.undeclared.insert(names[i]);
+                }
+                auto c = ds41_ctx(RAD_BF16, rank, world);
+                c.max_spec = block;
+                REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+                const auto& m = *deepseek41::models[rank];
+                REQUIRE(m.dsp.on);
+                const auto trunk = kit(b, {}, { 12, 8 }, 0);
+                const auto context = context_pass(b, *trunk);
+                const auto query = query_pass(b, 2, block, block);
+                const auto passes = run_passes(b, deepseek41::step, { context.get(), query.get() }, rank, world);
+                REQUIRE(steps_ok(passes));
+                for (int pass : { 0, 1 }) {
+                    Trace expanded;
+                    int fused[3]{};
+                    for (const auto& issue : passes[pass]->issues) {
+                        const RecOp* op = b.op_of(issue.op);
+                        REQUIRE(op && op->resolved);
+                        const auto emit = [&](const char* name) { expanded.emplace_back(name, issue.n); };
+                        if (op->op == names[0] || op->op == names[1]) {
+                            const bool key = op->op == names[0];
+                            ++fused[key ? 0 : 1];
+                            CHECK_EQ(issue.n, pass ? 2 * block : 20);
+                            REQUIRE(param(op, "M") != nullptr);
+                            CHECK_EQ(param(op, "M")->ihi, pass ? m.dsp.Q : c.max_tok);
+                            CHECK_EQ(pint(op, "inverse"), key ? 0 : 1);
+                            REQUIRE_EQ(issue.opd.size(), key ? (size_t)5 : (size_t)3);
+                            const auto& d = m.dsp;
+                            CHECK_EQ(issue.opd[0].handle, !key ? d.o : pass ? d.kv_ : d.ckv);
+                            if (key) CHECK_EQ(issue.opd[2].handle, pass ? d.kvn : d.ckvn);
+                            CHECK(issue.opd.back().raw == passes[pass]->batch->positions);
+                            CHECK_EQ(pint(op, "block"), 32);
+                            CHECK(pstr(op, "format") == "fp8_e4m3");
+                            CHECK(pstr(op, "scale") == "ue8m0");
+                            if (key) emit("rmsnorm");
+                            emit("ds41_rope_rows");
+                            emit("quant_roundtrip");
+                        } else if (op->op == names[2]) {
+                            ++fused[2];
+                            CHECK_EQ(issue.n, 2 * block);
+                            REQUIRE_EQ(issue.opd.size(), (size_t)5);
+                            const auto& d = m.dsp;
+                            const bool ffn = issue.opd[4].handle == d.act.x;
+                            CHECK_EQ(issue.opd[0].handle, ffn ? d.h1 : d.h0);
+                            CHECK_EQ(issue.opd[1].handle, ffn ? d.pre_a : d.pre_f);
+                            CHECK_EQ(issue.opd[2].handle, d.x);
+                            emit("mhc_collapse");
+                            emit("rmsnorm");
+                        } else {
+                            emit(op->op.c_str());
+                        }
+                    }
+                    CHECK_EQ(fused[0], !m.zero && (mask & 1) ? stages : 0);
+                    CHECK_EQ(fused[1], pass && !m.zero && (mask & 2) ? stages : 0);
+                    /* Brilliance's DSpark folds each collapse that follows a sublayer's mhc_post
+                     * into post_collapse_norm (deepseek41.cpp dsp_stage_ops and the final norm),
+                     * which stock 2.11 leaves as collapse + rmsnorm. Only the first stage's
+                     * attention collapse is left for mhc_collapse_rmsnorm, and none when the
+                     * attention is zero; the trace check below still proves the same work. */
+                    CHECK_EQ(fused[2], pass && (mask & 4) ? (m.zero ? 0 : 1) : 0);
+                    if (mask == 0) stock[pass] = expanded;
+                    else CHECK(expanded == stock[pass]);
+                }
+            }
+        }
+    }
+}
+
 RAD_TEST_MAIN()
 
 /* ==================================================================== opt-in decode switches */
@@ -596,6 +781,31 @@ size_t new_lint(const std::set<std::string>& got, const std::set<std::string>& s
 }
 
 }  // namespace
+
+/* Two output groups leave the third rank without any attention heads.
+ * Neither its trunk nor its block drafter reads rotary positions. */
+TEST(ds41_attention_zero_omits_rotary_tables) {
+    for (int rank : { 0, 2 }) {
+        Ds41Meta dm(2, false, true);
+        RadBuildCtx c = ds41_ctx(RAD_BF16, rank, 3);
+        c.max_spec = 3;
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+        const bool attention = rank == 0;
+        CHECK_EQ(find_b(b, "rope_window") != nullptr, attention);
+        CHECK_EQ(find_b(b, "rope_compressed") != nullptr, attention);
+        auto trunk = kit(b, {}, { 8 }, 0);
+        auto ctx = context_pass(b, *trunk);
+        auto query = query_pass(b, 1, 3, 3);
+        auto passes = run_passes(b, deepseek41::step, { trunk.get(), ctx.get(), query.get() }, rank, 3);
+        REQUIRE(steps_ok(passes));
+        REQUIRE_EQ(passes.size(), (size_t)3);
+        for (const auto& pass : passes)
+            CHECK_EQ(issue_of(b, *pass, "rope_table") != nullptr, attention);
+    }
+}
 
 /* The fused all-reduce + post + collapse at three ranks, against the separate all-reduce (ar_pcn3
  * cleared): every world but three declares and issues the same program either way, and four ranks
@@ -698,6 +908,56 @@ TEST(ds41_ar_pcn3_fuses_at_three_ranks_where_tp4_does) {
             const auto ws = run_passes(s.b, deepseek41::step, { wide.get() }, rank, world);
             CHECK(steps_ok(ws));
             CHECK(issued_ops(s.b, *ws[0]) == stock_wide);
+        }
+    }
+}
+
+/* When ar_wide_write_rows exceeds kArPcnMaxRows (e.g. TP4 with max_seqs=8, max_spec=5 -> 48 > 32),
+ * steps with T in (32, 48] fall back to the plain post-collapse norm instead of ar_pcn_a, so MoeQ
+ * must still issue its own all_reduce rather than deferring to ar_taken() / ar_wide_write_exact().
+ * Verified at T=32 (fused), T=40 (in the (32, 48] gap), and T=56 (> 48) on TP4 (exact and lossy)
+ * and TP3 (exact). */
+TEST(ds41_moe_ar_out_rows_overrides_ar_wide_write_rows) {
+    const std::string fused = "ar_mhc_post_collapse_rmsnorm";
+    struct Case { int world; int wire_lossy; };
+    for (const Case& tc : std::vector<Case>{ { 4, 0 }, { 4, 1 }, { 3, 0 } }) {
+        Ds41Meta dm(2, false, false, 4);
+        MetaKV mk(dm.meta);
+        mk.set("deepseek41.expert_count", "24");   /* divisible by 2*world for both TP3 and TP4 */
+        mk.m.n_expert = 24;
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        RadBuildCtx build = ds41_ctx(RAD_BF16, 0, tc.world);
+        build.max_tok = 64;
+        build.max_seqs = 8;
+        build.max_spec = 5;            /* ar_wide_write_rows = 8 * 6 = 48 > kArPcnMaxRows (32) */
+        build.tp_wire_lossy = tc.wire_lossy;
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, mk.meta(), &build); });
+        if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& m = *deepseek41::models[0];
+        REQUIRE(rad::arch::ar_wide_write_rows(m.g) == 48);
+        int n_fused_a = 0, n_fused_f = 0;
+        for (int l = 0; l < 4; ++l) {
+            n_fused_a += m.layers[(size_t)l].ar_pcn_a != 0;
+            n_fused_f += m.layers[(size_t)l].ar_pcn_f != 0;
+        }
+        REQUIRE_EQ(n_fused_a, 3);      /* layers 1..3 fuse the previous layer's MoE all_reduce */
+        for (int T : { 32, 40, 56 }) {
+            const bool inside = T <= deepseek41::kArPcnMaxRows;
+            for (int l = 0; l < 3; ++l)
+                CHECK_EQ(m.layers[(size_t)l].moe.issues_ar(T, T), !inside);
+            CHECK(m.layers[3].moe.issues_ar(T, T));   /* last layer has no next ar_pcn_a */
+            auto k = kit(b, {}, { T }, 0);
+            const auto ws = run_passes(b, deepseek41::step, { k.get() }, 0, tc.world);
+            CHECK(steps_ok(ws));
+            const auto ops = issued_ops(b, *ws[0]);
+            /* Embedding + 4 layers * (attention + MoE) = 9 collectives total: fused or all_reduce. */
+            const int want_fused = inside ? (n_fused_a + n_fused_f) : 0;
+            CHECK_EQ(count_issued(ops, fused), want_fused);
+            CHECK_EQ(count_issued(ops, "all_reduce"), 9 - want_fused);
         }
     }
 }
@@ -1704,6 +1964,72 @@ TEST(ds41_1214_fp8_and_five_token_dspark_tp2_tp4) {
     }
 }
 
+// GGML trunk and native MXFP4 DSpark experts share neither encoding nor activation planes.
+TEST(ds41_1214_ggml_trunk_mxfp4_dspark_tp4) {
+    Ds41Meta dm(2, false, true, 3, true);
+    MetaKV mk(dm.meta);
+    ds41_mixed_meta(mk, true, false);
+    mk.set("deepseek41.embedding_length_per_layer_input", "256");
+    mk.set("deepseek41.dspark.block_size", "5");
+    mk.set("deepseek41.dspark.expert_count", "8");
+    mk.set("deepseek41.dspark.expert_used_count", "2");
+    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    const auto iq2 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_IQ2_XXS);
+    const auto iq3 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_IQ3_XXS);
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuilder b;
+        b.kv_block = 2;
+        for (int l = 0; l < 4; ++l) {
+            const auto enc = l == 3 ? mx : l == 2 ? iq3 : iq2;
+            for (auto name : {".ffn_gate_up_exps", ".ffn_down_exps"})
+                b.encs.push_back({"blk." + std::to_string(l) + name, enc});
+        }
+        auto ctx = ds41_ctx(RAD_BF16, rank, 4);
+        ctx.max_tok = 128;
+        ctx.max_spec = 5;
+        ctx.draft_coupling = true;
+        REQUIRE_EQ(deepseek41::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& m = *deepseek41::models[rank];
+        CHECK(!m.tp_iqr);
+        REQUIRE(m.dsp.on && m.dsp.st.size() == 1);
+        auto verify = kit(b, {6, 6}, {});
+        auto context = context_pass(b, *verify);
+        auto query = query_pass(b, 2, 5, 5);
+        query->b.seq_ids = query->sidx.data();
+        const auto steps = run_passes(b, deepseek41::step,
+            {verify.get(), context.get(), query.get()}, rank, 4);
+        REQUIRE(steps_ok(steps));
+        CHECK_EQ(count_issued(issued_ops(b, *steps[0]), "moe_gemm_ggml"), 6);
+        CHECK_EQ(count_issued(issued_ops(b, *steps[2]), "dflash_couple_propose"), 1);
+        int projections = 0;
+        bool quantized = false;
+        for (const auto& is : steps[2]->issues) {
+            const auto* op = b.op_of(is.op);
+            REQUIRE(op);
+            if (is.op == m.dsp.st[0].quant_f) {
+                CHECK_EQ(op->op, "quant_act_fp8");
+                CHECK_EQ(projections, 0);
+                quantized = true;
+            }
+            if (op->op != "moe_gemm_q") continue;
+            CHECK(quantized);
+            CHECK_EQ(pstr(op, "dtype"), "mxfp4a8");
+            CHECK_EQ(pint(op, "a_group"), 32);
+            const auto& a = projections ? m.dsp.mw.eff : m.dsp.mw.h;
+            REQUIRE(is.opd.size() >= 2 && a.q && a.s);
+            CHECK_EQ(is.opd[0].handle, a.q);
+            CHECK_EQ(is.opd[1].handle, a.s);
+            ++projections;
+        }
+        CHECK_EQ(projections, 2);
+    }
+    RadBuilder bad;
+    bad.kv_block = 2;
+    bad.encs = {{"ffn_gate_up_exps", mx}, {"ffn_down_exps", mx}};
+    auto ctx = ds41_ctx(RAD_BF16, 0, 4);
+    CHECK(deepseek41::declare(&bad, mk.meta(), &ctx) != RAD_OK);
+}
+
 /* Same input and K, different transform. A plain KV cannot consume Q-A's
  * rotated bytes even when both projections use the very same scratch. */
 TEST(ds41_1214_dedup_does_not_cross_activation_transforms) {
@@ -1785,7 +2111,19 @@ TEST(ds41_1214_mixed_rate_refusals) {
             CHECK(rc < 0);
         }
     }
-    for (int world : {1, 3, 8}) {
+    /* Radiance 2.11.0's MoeQ relabels a whole-model sigmoid router (n_group 1) itself, so one rank
+     * holding every expert now serves the mixed rates; a slice of the experts still needs the
+     * architecture's order (worlds 3 and 8 below). */
+    {
+        Ds41Meta dm(2);
+        MetaKV mk(dm.meta);
+        ds41_mixed_meta(mk, false, false);
+        auto ctx = ds41_ctx(RAD_BF16, 0, 1);
+        RadBuilder b;
+        ds41_mixed_encs(b, 2, true);
+        CHECK(deepseek41::declare(&b, mk.meta(), &ctx) >= 0);
+    }
+    for (int world : {3, 8}) {
         Ds41Meta dm(2);
         MetaKV mk(dm.meta);
         ds41_mixed_meta(mk, world == 8, false);

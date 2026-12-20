@@ -2743,7 +2743,8 @@ StartupStatus Engine::load_weights() {
         for (const auto& r : ranks_) ram += r->plan.ram_bytes;
         if (ram > 0) {
             const int rc = expert_tier_admission(cfg_, late_step_host_bytes_, ram,
-                                                  relay_scratch_bound(cfg_.tp), "before the RAM store");
+                                                  relay_scratch_bound(cfg_.tp), "before the RAM store",
+                                                  nullptr, nullptr, nullptr, vram_others_host_context());
             if (rc < 0) {
 #if defined(_WIN32) && defined(BRL_BRT_THREADED)
                 if (planned_pages) return rc;  // Never alter an admitted pair.

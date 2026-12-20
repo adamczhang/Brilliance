@@ -106,7 +106,7 @@ Snapshot probe(int visible, int selected, const std::vector<int64_t>& matched_bu
     snapshot.ram_avail = reading(memory.avail);
     snapshot.commit_avail = reading(memory.commit_avail);
     snapshot.process_commit = os::process_commit();
-    snapshot.job_object = from_pin_limit(os::job_memory_limit().binding());
+    snapshot.job_object = job_limit_room(os::job_memory_limit());   /* Unknown when unreadable */
 
     set_pin_inputs(snapshot, matched_budgets, override_gib);
     return snapshot;

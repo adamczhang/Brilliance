@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// Derived from StillDeadcode/radiance tests/arch_fakes.h, extended for KTQ OOT tests.
 /* arch_fakes.h -- the recording builder, the run-phase fakes, the step lint and the fixtures the
  * architecture tests share (arch_test.cpp, glm5next_test.cpp).
  *

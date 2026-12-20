@@ -1,0 +1,5 @@
+gguf-on-radiance
+Copyright 2026 zzpanic and Claude
+
+This product includes code copied or adapted from Radiance 2.9.0 and 2.10.0, llama.cpp and
+r9700-exact-serving; see THIRD_PARTY.md and NOTICE.radiance.

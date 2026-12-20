@@ -10,6 +10,7 @@
 #include "rad_test.h"
 
 #include "pin_ledger.h"
+#include "pin_snapshot.h"
 #include "place/host_admit.h"
 #include "place/ngram_auto.h"
 
@@ -253,6 +254,36 @@ TEST(the_runtime_limit_and_its_fallback_come_from_one_function) {
     /* A 7 GiB budget (a small-RAM PC) over four visible devices: no room, as the allocator sees it. */
     CHECK_EQ(rad::process_pin_limit(7 * kGiB, 0, 4, nullptr).limit, (int64_t)0);
     CHECK_EQ(rad::kPinMarginBytes, kMargin);
+}
+
+/* Review finding 9 (2026-12-19): what the device layer's free does to the pin account. A view whose
+ * unregister or unmap failed may still hold its locked pages, so it stays charged; a checked
+ * release reads Released only when the release was confirmed, for a view as for a pin. */
+TEST(a_failed_release_keeps_its_pin_charge) {
+    using rad::PinFree;
+    using rad::PinOutcome;
+    using rad::pin_free_end;
+    for (PinOutcome before : {PinOutcome::Unknown, PinOutcome::Refused, PinOutcome::Released}) {
+        /* Unchecked frees: the outcome word is left alone. */
+        CHECK(pin_free_end(PinFree::HostFreed, before).uncharge);
+        CHECK(pin_free_end(PinFree::ViewReleased, before).uncharge);
+        CHECK(!pin_free_end(PinFree::ViewFailed, before).uncharge);
+        /* An unchecked hipHostFree that failed gives the bytes back, as it always has. */
+        CHECK(pin_free_end(PinFree::HostFreeFailed, before).uncharge);
+        for (PinFree how : {PinFree::HostFreed, PinFree::HostFreeFailed, PinFree::ViewReleased,
+                            PinFree::ViewFailed})
+            CHECK(pin_free_end(how, before).outcome == before);
+    }
+    const PinOutcome checking = PinOutcome::CheckingRelease;
+    CHECK(pin_free_end(PinFree::HostFreed, checking).uncharge);
+    CHECK(pin_free_end(PinFree::HostFreed, checking).outcome == PinOutcome::Released);
+    /* The checked release of a mapped view is confirmed like a pin's (it was left at Checking). */
+    CHECK(pin_free_end(PinFree::ViewReleased, checking).uncharge);
+    CHECK(pin_free_end(PinFree::ViewReleased, checking).outcome == PinOutcome::Released);
+    CHECK(!pin_free_end(PinFree::ViewFailed, checking).uncharge);
+    CHECK(pin_free_end(PinFree::ViewFailed, checking).outcome == checking);
+    CHECK(!pin_free_end(PinFree::HostFreeFailed, checking).uncharge);
+    CHECK(pin_free_end(PinFree::HostFreeFailed, checking).outcome == checking);
 }
 
 RAD_TEST_MAIN()

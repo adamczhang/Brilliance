@@ -1607,6 +1607,39 @@ TEST(qwen4_native_json_arguments_preserve_embedded_markup) {
     }
 }
 
+TEST(qwen4_mcp_tool_accepts_non_null_argument_schema) {
+    const Model model{ "qwen4", "qwen4", "", "<|im_end|>", { "<|im_end|>" } };
+    const std::string name = "reorder_work_items_mcp_issue-tracker";
+    const json tools = json::parse(R"([{"type":"function","function":{
+        "name":"reorder_work_items_mcp_issue-tracker",
+        "parameters":{"type":"object","required":["action","project","team","ids"],"properties":{
+            "action":{"type":"string"},
+            "project":{"type":"string"},
+            "team":{"type":"string"},
+            "ids":{"not":{"type":"null"},"description":"Positive work item IDs, e.g. [123, 456]."}
+        }}
+    }}])");
+    Bench* b = bench(model, ChatRequest{}, tools);
+    REQUIRE(b);
+    const auto grammar = make_grammar(b->format(), tools, b->prompt().generation_prompt);
+
+    // Tagged strings are written raw. The text "null" is a string, while the array is JSON.
+    for (const json& value : { json::array({ 123, 456 }), json("null") }) {
+        const json args{ { "action", "reorder" }, { "project", "example" },
+                         { "team", "example-team" }, { "ids", value } };
+        const std::string reply = b->render_reply(message("Ready.", "", { call(name, args) }));
+        const auto start = reply.find("<tool_call>");
+        REQUIRE(start != std::string::npos);
+        CHECK_EQ(gbnf_admits(b->prompt().grammar, reply.substr(start)), 1);
+        CHECK_EQ(gbnf_admits(grammar.text, reply.substr(start)), 1);
+        const auto parsed = b->new_parse(reply);
+        REQUIRE_EQ(parsed.calls.size(), size_t(1));
+        CHECK_EQ(parsed.calls[0].name, name);
+        CHECK(parsed.calls[0].closed);
+        CHECK(json::parse(parsed.calls[0].arguments) == args);
+    }
+}
+
 TEST(cdata_tool_arguments_preserve_markup_and_trailing_newlines) {
     const RadChatFormat abi = qwen_abi();
     const ChatFormat format = abi_format(&abi);
@@ -3620,6 +3653,31 @@ TEST(a_muse_reply_that_only_starts_like_the_content_header_is_unchanged) {
         muse_reads(rp, "to=users are asked to wait<|eot|>", "to=users are asked to wait");
         muse_reads(rp, "to=user\n<|message|>x", "to=user\n<|message|>x");
     }
+}
+
+/* With tools on, an answer that ends in the start of a word-shaped call opener is the answer,
+ * whole. Muse's format also opens a call at `name="` alone, so an answer ending in "n", "na", ... "name=" was
+ * held back at the end and lost those bytes (a Windows tool round trip, 2026-12-19: "Light rai"). */
+TEST(a_muse_answer_ending_in_the_start_of_a_call_opener_keeps_its_last_bytes) {
+    const auto rp = muse_parser(true);
+    for (const char* tail : { "n", "na", "nam", "name", "name=" }) {
+        const std::string answer = std::string("Light rain, ") + tail;
+        muse_reads(rp, " to=user<|message|>" + answer, answer);
+        muse_reads(rp, " to=self<|message|>r<|eom|><|start|>assistant to=user<|message|>" + answer,
+                   answer, "r");
+    }
+    /* A tail that starts with markup is a call cut off by the token limit: dropped, as every
+     * format drops one (the differential checks hold Qwen and MiniCPM to it). */
+    for (const char* tail : { "<", "<atem:", "<atem:function_calls" }) {
+        const std::string answer = std::string("Light rain.") + tail;
+        muse_reads(rp, " to=user<|message|>" + answer, "Light rain.");
+        muse_reads(rp, " to=self<|message|>r<|eom|><|start|>assistant to=user<|message|>" + answer,
+                   "Light rain.", "r");
+    }
+    muse_reads(rp, " to=self<|message|>We need the weather.<|eom|><|start|>assistant to=user<|message|>"
+                   "Right now in **Paris**:\n\n- **Temperature:** 14\xC2\xB0" "C\n- **Conditions:** Light rain",
+               "Right now in **Paris**:\n\n- **Temperature:** 14\xC2\xB0" "C\n- **Conditions:** Light rain",
+               "We need the weather.");
 }
 
 /* Reasoning first, then the user channel: the header after the block is reasoning_close's, and

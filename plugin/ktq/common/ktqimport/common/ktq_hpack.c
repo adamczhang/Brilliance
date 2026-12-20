@@ -1,5 +1,5 @@
-/* SPDX-License-Identifier: Apache-2.0 */
-/* Copyright 2026 keptn42 and the radiance contributors */
+/* SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42 */
 /* ktq_hpack.c -- self-contained per-row lossless Huffman host lookup table codec (Issue #326). */
 #include "ktq_hpack.h"
 

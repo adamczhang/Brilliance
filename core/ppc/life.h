@@ -7,9 +7,11 @@
  * service stop, which the supervisor turns into the job's `stop` event, Ctl::request_stop):
  *   - the supervisor and the followers shield themselves (shield_console_interrupt);
  *   - the leader drains its in-flight requests as a single process does (os::on_terminate), its
- *     step loop ends, and leader_stopped() writes the STOP word; each follower leaves after the
- *     command in hand (ring_next returns RAD_E_CANCELLED for STOP as for an abort, or the
- *     follower reads stop_seen()) and calls rank_leaving();
+ *     step loop ends, and leader_stopped() writes the STOP word; each follower applies
+ *     the records already queued, leaves on its stop record, and calls rank_leaving(). A follower
+ *     whose stop record could not be queued leaves on the word instead: once nothing is queued,
+ *     ring_next returns RAD_E_CANCELLED for STOP as for an abort, and the follower tells the two
+ *     apart with Ctl::aborted() (an abort hands out no queued record; a STOP hands out all);
  *   - the supervisor sees the leader exit 0 and gives the rest the clean grace.
  *
  * ABORT (any rank's error, a W1/C1 fault record the engine's poll found, a rank that died): the
@@ -87,7 +89,7 @@ int  leader_check(Ctl& c, Fault* f = nullptr);
 /* ------------------------------------------------------------------ the ordered stop */
 
 /* The leader, after its drain, once its step loop has ended: state STOPPING, then the STOP word,
- * which wakes every follower (Ctl::set_stop). Followers leave after the command in hand. */
+ * which wakes every follower (Ctl::set_stop). A follower applies what is queued, then leaves. */
 void leader_stopped(Ctl& c);
 /* A follower: has the leader written STOP? */
 bool stop_seen(const Ctl& c);

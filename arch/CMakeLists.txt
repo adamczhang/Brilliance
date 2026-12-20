@@ -59,6 +59,12 @@ foreach(d ${RAD_ARCH_DIRS})
   if(a STREQUAL "common")
     continue()
   endif()
+  # Brilliance: plugin/nemochonk is NemoChonk's home (it builds its own mistrallarge5 target and the
+  # nano_r4d kernels). Radiance 2.11's arch/mistrallarge5 stays in the tree, unbuilt, until it is
+  # qualified on Windows (a follow-up from the v2.11.0 merge).
+  if(a STREQUAL "mistrallarge5")
+    continue()
+  endif()
   if(EXISTS ${d}/CMakeLists.txt)
     # Each plugin's own build rules, the same ones it uses out of tree.
     add_subdirectory(${a})

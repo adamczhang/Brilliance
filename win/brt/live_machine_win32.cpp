@@ -38,24 +38,18 @@ MemReading WindowsMachineOs::memory() {
 /* GetProcessMemoryInfo's PrivateUsage through os::process_commit: -1 when the call fails. */
 std::int64_t WindowsMachineOs::process_commit() { return rad::os::process_commit(); }
 
-/* The same two calls os::job_memory_limit makes, read here so that a failed query is Failed
- * (Unknown) rather than "no limit": os::job_memory_limit returns in_job with no limits in that case,
- * which hb::probe reads as Unbounded. Queried without a handle, Windows answers for the job this
- * process runs in, the innermost when jobs nest. A limit is read only where its flag is set. */
+/* os::job_memory_limit's reading: a failed Windows query is `unknown` there and Failed (Unknown)
+ * here, never "no limit". Queried without a handle, Windows answers for the job this process runs
+ * in, the innermost when jobs nest. A limit is read only where its flag is set. */
 JobReading WindowsMachineOs::job() {
     JobReading r;   /* Failed until a call answers */
-    BOOL in = FALSE;
-    if (!IsProcessInJob(GetCurrentProcess(), nullptr, &in)) return r;
-    if (!in) {
+    const rad::JobMemoryLimit limit = rad::os::job_memory_limit();
+    if (limit.unknown) return r;
+    if (!limit.in_job) {
         r.state = JobRead::NotInJob;
         return r;
     }
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
-    if (!QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &li, sizeof li, nullptr)) return r;
-    r.limit.in_job = true;
-    const DWORD flags = li.BasicLimitInformation.LimitFlags;
-    if (flags & JOB_OBJECT_LIMIT_JOB_MEMORY) r.limit.job = static_cast<std::int64_t>(li.JobMemoryLimit);
-    if (flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY) r.limit.process = static_cast<std::int64_t>(li.ProcessMemoryLimit);
+    r.limit = limit;
     r.state = JobRead::Limits;
     return r;
 }

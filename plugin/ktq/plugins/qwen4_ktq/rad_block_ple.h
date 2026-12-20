@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
 // Derived from StillDeadcode/radiance arch/qwen4 and kernels/libr4d (v2.9.0), modified for KTQ.
 /* rad_block_ple.h -- Qwen4-Exp's Per-Layer Embedding, declared and issued.
  *

@@ -3,7 +3,7 @@
 ## Windows integration
 
 Brilliance builds revision `51df99a0` as a separate plugin for the
-[Windows SDK ABI 2](../../win/PLUGINS.md) and Radiance ABI 51. The three opt-in profiles live
+[Windows SDK ABI 2](../../win/PLUGINS.md) and Radiance ABI 52. The three opt-in profiles live
 in `win/profiles/`. Build both DLLs with the matching Brilliance SDK.
 
 - Upstream: adamczhang/Radiance-Looper, https://github.com/adamczhang/Radiance-Looper (Apache-2.0, a

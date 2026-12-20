@@ -159,7 +159,8 @@ int64_t process_rss();
 /* Brilliance (issue #1): this process's private commit (PrivateUsage), bytes; -1 unreadable. */
 int64_t process_commit();
 /* Brilliance (issue #1): the memory limits of the Windows job object this process runs in
- * (job_limit.h); in_job false and no limits outside one. */
+ * (job_limit.h); in_job false and no limits outside one; `unknown` when Windows did not answer,
+ * which admission refuses (job_limit_room). */
 JobMemoryLimit job_memory_limit();
 
 /* Brilliance: every AMD adapter's negotiated PCIe lane width, by PCI bus number.
@@ -363,11 +364,19 @@ private:
 void*       spawn(const std::string& cmdline);
 void        terminate_and_wait(void* proc);
 
-/* Call `fn` once on Ctrl-C, Ctrl-Break or the console's closing (on the handler's own thread). A
- * second such event is left to the default handler, which ends the process: the SA_RESETHAND
- * behaviour of the POSIX code. Log-off and shut-down do not arrive here -- Windows sends them to a
- * process that has gdi32 or user32 loaded, as the engine does, only as window messages -- so a
- * console server is ended at shut-down without its drain; the service is told (PRESHUTDOWN). */
+/* Call `fn` once on Ctrl-C, Ctrl-Break or the console's closing (on the handler's own thread).
+ *
+ * A LATER EVENT NEVER ENDS THE PROCESS. Once `fn` has been called -- for a console event or for
+ * request_terminate() -- every further Ctrl-C or Ctrl-Break is taken and changes nothing (one line
+ * on stderr says so): the drain `fn` started goes on and the process exits by itself. The POSIX
+ * code gives a second signal the default disposition (SA_RESETHAND); here that would be Windows'
+ * default handler ending a process with work on a GPU, which is never done from outside its own
+ * drain. A console that is closed still ends the process when Windows' few seconds are up; the
+ * handler waits those seconds for the exit, on a first event and on a later one.
+ *
+ * Log-off and shut-down do not arrive here -- Windows sends them to a process that has gdi32 or
+ * user32 loaded, as the engine does, only as window messages -- so a console server is ended at
+ * shut-down without its drain; the service is told (PRESHUTDOWN). */
 void        on_terminate(void (*fn)(int sig));
 
 /* Console: UTF-8 output and ANSI escape processing on stdout/stderr where they are consoles. */

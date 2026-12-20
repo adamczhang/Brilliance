@@ -100,11 +100,20 @@ def verify_terms(model, licence_text, table, parts, errors):
             errors.append(f"TERMS-OF-USE.md: {heading!r} must carry the full licence passage starting {start!r}")
 
 
+def unique_keys(pairs):
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError(f"duplicate JSON key {name!r}")
+        result[name] = value
+    return result
+
+
 def run(ctx):
     if ctx.zip and not ctx.source:
         return {"verdict": "skip", "reason": "profile-scope.json needs the candidate source clone (--source)"}
     try:
-        scope = json.loads(ctx.source_read(SCOPE))
+        scope = json.loads(ctx.source_read(SCOPE), object_pairs_hook=unique_keys)
         if scope.get("schema") != SCHEMA:
             raise ValueError(f"expected schema {SCHEMA}")
         profiles, models = scope["profiles"], scope["models"]

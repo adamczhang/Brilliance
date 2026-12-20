@@ -265,7 +265,7 @@ TEST(live_machine_job_object_states) {
     REQUIRE(brt::read_live_machine(ask_for(5, 1), p, brt::PoolBacking::Unknown, os, &m, &why));
     CHECK(m.machine.job_object.state == hb::State::Unknown);
     os.job_now = brt::JobReading{};
-    os.job_now.limit.in_job = true;   /* os::job_memory_limit's shape after a failed query */
+    os.job_now.limit.in_job = true;   /* in a job whose limits Windows would not give */
     REQUIRE(brt::read_live_machine(ask_for(6, 1), p, brt::PoolBacking::Unknown, os, &m, &why));
     CHECK(m.machine.job_object.state == hb::State::Unknown);
 }

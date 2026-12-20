@@ -1,6 +1,6 @@
 /* ocast_plugin_test.cpp -- Standalone tests for RadianceOpenCast (.ocast v1 loader, SHA-256,
  * Low-Rank mode==4 100x scale invariance & norm preservation, K=4 Multi-Prototype stream-mean
- * cosine, and dlopen ABI-49 verification of opencast.so). */
+ * cosine, and dlopen ABI verification of opencast.so). */
 #include "ocast_format.h"
 #include "ocast_ttc_gateway.h"
 #include "opencast_kernels.h"
@@ -14,12 +14,15 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <mutex>
+#include <fstream>
+#ifndef _WIN32
 #include <netinet/in.h>
 #include <poll.h>
-#include <string>
 #include <sys/socket.h>
-#include <thread>
 #include <unistd.h>
+#endif
+#include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -363,7 +366,7 @@ void test_host_tgate_add_gsteer_and_nonnull() {
     CHECK_NEAR(h[3], 0.0f, 1e-6); /* gate 2 skipped because active=0 */
 }
 
-void test_dlopen_plugin_abi49() {
+void test_dlopen_plugin_abi() {
 #ifdef OPENCAST_PLUGIN_SO
     void* dl = dlopen(OPENCAST_PLUGIN_SO, RTLD_NOW | RTLD_LOCAL);
     if (!dl) {
@@ -411,6 +414,69 @@ void test_dlopen_plugin_abi49() {
     } else {
         /* Host-only builds must NOT export r4d_cast_think_exit_bias (prevents CPU deref on device logits). */
         CHECK(r4d_bias == nullptr);
+    }
+    auto open_fn = reinterpret_cast<int(*)()>(dlsym(dl, "rad_plugin_open"));
+    auto close_fn = reinterpret_cast<void(*)()>(dlsym(dl, "rad_plugin_close"));
+    CHECK(open_fn && close_fn);
+    if (open_fn && close_fn) {
+        const char* path = "ocast-test-runtime.ocast";
+        const auto write_bundle = [&](uint32_t size) {
+            const auto bytes = build_ocast(
+                R"({"hc":1,"layer_range":[1,1],"cast":{"n_routes":1,"n_experts":1},"profiles":{"quality":{}}})",
+                {{"router.mu", {{1, 4}, std::vector<float>(4)}}, {"router.w", {{1, 4}, std::vector<float>(4)}},
+                 {"direction.1", {{1, size}, std::vector<float>(size)}}});
+            std::ofstream output(path, std::ios::binary);
+            output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            CHECK(output.good());
+        };
+        setenv("OPENCAST_BUNDLE", path, 1);
+        setenv("OPENCAST_PROFILE", "quality", 1);
+        write_bundle(3);
+        CHECK(open_fn() == RAD_E_INVAL);
+        CHECK(open_fn() == RAD_E_INVAL);
+        close_fn();
+        write_bundle(4);
+        setenv("OPENCAST_PROFILE", "missing", 1);
+        CHECK(open_fn() == RAD_E_INVAL);
+        close_fn();
+        setenv("OPENCAST_PROFILE", "quality", 1);
+        CHECK(open_fn() == RAD_OK);
+        if (plugin_has_hip && kat_fn) {
+            // Refuse a graph for a different model before any HIP runtime call.
+            const auto* route = kat_fn(0);
+            CHECK(route && route->init);
+            if (route && route->init) {
+                RadParam dims[] = {pi("M", 1), pi("n", 8), pi("hc", 1), pi("n_routes", 1)};
+                void* instance = nullptr;
+                CHECK(route->init(dims, 4, 0, 1, &instance) == RAD_E_SHAPE);
+                CHECK(instance == nullptr);
+            }
+        }
+        close_fn();
+        unsetenv("OPENCAST_PROFILE");
+        unsetenv("OPENCAST_BUNDLE");
+        if (kat_fn && kcnt_fn) {
+            const auto* host = kat_fn(kcnt_fn() - 1);
+            CHECK(host && host->domain == RAD_DOMAIN_HOST && host->init);
+            if (host && host->init) {
+                RadParam opts[] = {ps("option.bundle", path), ps("option.profile", "missing")};
+                void* instance = nullptr;
+                CHECK(host->init(opts, 2, 0, 1, &instance) == RAD_E_INVAL);
+                opts[1] = ps("option.profile", "quality");
+                CHECK(host->init(opts, 2, 0, 1, &instance) == RAD_OK);
+                opts[1] = ps("option.profile", "missing");
+                CHECK(host->init(opts, 2, 0, 1, &instance) == RAD_E_INVAL);
+                close_fn();
+            }
+        }
+        setenv("OPENCAST_BUNDLE", path, 1);
+        CHECK(std::remove(path) == 0);
+        CHECK(open_fn() == RAD_E_INVAL);
+        close_fn();
+        unsetenv("OPENCAST_PROFILE");
+        unsetenv("OPENCAST_BUNDLE");
+        CHECK(open_fn() == RAD_OK);
+        close_fn();
     }
     dlclose(dl);
 #endif
@@ -1380,14 +1446,19 @@ void test_v63_plugin_options_abi() {
         if (info) CHECK(std::strcmp(info->version, "6.5.0") == 0);
     }
     if (opt_n_fn && opt_at) {
-        CHECK(opt_n_fn() == 5);
+#ifdef _WIN32
+        const char* expected_keys[] = { "bundle", "profile" };
+#else
         const char* expected_keys[5] = { "bundle", "profile", "ttc-port", "ttc-host", "backend" };
-        for (int i = 0; i < 5; ++i) {
+#endif
+        constexpr int count = sizeof(expected_keys) / sizeof(expected_keys[0]);
+        CHECK(opt_n_fn() == count);
+        for (int i = 0; i < count; ++i) {
             const RadOptionSpec* o = opt_at(i);
             CHECK(o != nullptr && o->key != nullptr && o->deflt != nullptr && o->help != nullptr);
             if (o && o->key) CHECK(std::strcmp(o->key, expected_keys[i]) == 0);
         }
-        CHECK(opt_at(-1) == nullptr && opt_at(5) == nullptr);
+        CHECK(opt_at(-1) == nullptr && opt_at(count) == nullptr);
     }
     dlclose(dl);
 #endif
@@ -1625,6 +1696,7 @@ void test_v63_ttc_helpers_and_gateway_e2e() {
               "Here is the code:\n```python\n# comment\ndef f(x):  \n    return x + 1\n```\n",
               "python_backend") == "PY:def f(x):\n    return x + 1");
 
+#ifndef _WIN32
     /* 2. Spin up an in-process Mock Radiance HTTP/SSE backend that exercises real RouteTelemetryShared
      *    via `ocast_hc_cast_route_host` on every request! */
     ocast_host_reset_plugin_state();
@@ -1945,6 +2017,7 @@ void test_v63_ttc_helpers_and_gateway_e2e() {
     (void)::shutdown(mock_lfd, SHUT_RDWR);
     ::close(mock_lfd);
     if (mock_srv.joinable()) mock_srv.join();
+#endif
 }
 
 void test_v631_v3_derived_hc_inference() {
@@ -2830,7 +2903,7 @@ int main(int argc, char** argv) {
     test_host_mp_tgate_k4_stream_mean_cos();
     test_host_mp_tgate_multigate_layout();
     test_host_tgate_add_gsteer_and_nonnull();
-    test_dlopen_plugin_abi49();
+    test_dlopen_plugin_abi();
     test_ocast_v2_extensions();
     test_host_v2_runtime_rho_sscale_ans_scale_and_skip_flags();
     test_host_v62_pid_attenuation_and_loop_breaker();

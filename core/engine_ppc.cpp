@@ -643,6 +643,14 @@ int Engine::follow() {
 #endif
         int st = ppc_->ring_next(&src, &type, &n, 0, idle);
         if (st == RAD_E_CANCELLED) {
+            /* The leader's STOP with no stop record queued for this rank (ppc_stop_followers could
+             * not reserve or publish it): every queued record has been applied, so this is the
+             * ordered stop. An abort, also when it came after the STOP, stays the failure. */
+            if (!ppc_->aborted() && ppc_->stopped()) {
+                RAD_INFO("process-per-card: rank %d: the leader stopped without a stop record; "
+                         "leaving", index);
+                break;
+            }
             RAD_ERR("process-per-card: rank %d: the job was aborted; leaving", index);
             rc = st;
             break;

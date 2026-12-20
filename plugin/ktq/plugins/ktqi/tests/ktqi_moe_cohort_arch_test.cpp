@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* ktqi_moe_cohort_arch_test.cpp -- host unit tests for multi-rate MoE cohorts in
  * KtqiMoeBank / MoeQKTQ, gather_q8 + op_dn_gather threshold coexistence, and
  * DFlash2 on_wire ktqi_rerank candidate buffer sizing. */

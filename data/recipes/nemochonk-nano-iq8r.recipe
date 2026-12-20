@@ -5,7 +5,19 @@
 #       --recipe data/recipes/nemochonk-nano-iq8r.recipe \
 #       --tokenizer <tokenizer.json> --chat-template deploy/chat-templates/mistrallarge5.jinja \
 #       --set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128 \
-#       -o nemochonk-nano-iq8r.rad
+#       --max-spec 2 -o nemochonk-nano-iq8r.rad
+#
+# --max-spec 2 keeps the checkpoint's MTP draft head. rad-convert leaves it out of a mistrallarge5
+# container when --max-spec is not given, and a profile that drafts (nemochonk-nano-2card) then
+# refuses the file: "the container has no MTP head".
+#
+# tekken.json is not read by rad-convert; make tokenizer.json from it first:
+#   tekken-to-hf.cmd <release>\tekken.json <out dir> --chat-template <mistrallarge5.jinja>
+# (bin\ of the Windows package, run with its own Python; tools/tekken_to_hf.py in the source).
+#
+# At most two cards. Split four ways, each rank's blk.*.gdp_out is 3072x384, and an int8
+# weight takes K in whole 256-column scale groups, so four cards refuse the file. For four cards
+# convert the release natively (nemochonk-nano-native.recipe, or no recipe) with --max-spec 2.
 #
 # The trunk's linears become int8 codes in -127..127 with one u8 scale per (row, 256 of K) under
 # one bf16 scale a row, each 128 of K rotated by the unnormalised Hadamard before rounding

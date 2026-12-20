@@ -21,7 +21,7 @@
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(ktqi LANGUAGES C CXX)
-  find_package(radiance 51 CONFIG REQUIRED)
+  find_package(radiance 52 CONFIG REQUIRED)
   if(RAD_HIP_FOUND)
     enable_language(HIP)
   endif()
@@ -69,19 +69,12 @@ target_link_libraries(ktq_import_c PUBLIC ktq_import_headers)
 # 2. keptn's shared architecture helpers (common/ktq_arch/, the layer his root CMakeLists.txt calls
 #    ktq_arch_common) and his host test headers (common/tests/). Defined before plugins/ktqi, whose
 #    ktqi_moe_cohort_arch_test links both when they exist (as his root CMakeLists.txt orders them).
-#    KTQ_ENABLE_PP2XTP2 is his switch for keptn's PP2xTP2 shm relay (common/ktq_arch/rad_pipe_relay.h);
-#    the relay is POSIX (flock, mmap of /dev/shm), so it is off on Windows and a RADIANCE_PIPE_STAGE
-#    request is refused there with RAD_E_UNSUPPORTED.
-if(WIN32)
-  set(KTQ_ENABLE_PP2XTP2 OFF CACHE BOOL "keptn's PP2xTP2 shm relay for the KTQ plugins (POSIX only)" FORCE)
-else()
-  option(KTQ_ENABLE_PP2XTP2 "Compile opt-in experimental PP2xTP2 pipeline stage support" ON)
-endif()
+#    keptn's PP2xTP2 shm relay left his main at ktq-2.11.0-r0.7.0 (archived to his exp/pp2xtp2
+#    branch), so the KTQ_ENABLE_PP2XTP2 switch and its relay test are gone here too.
 find_package(Threads REQUIRED)
 add_library(ktq_arch_common INTERFACE)
 target_include_directories(ktq_arch_common INTERFACE ${KTQ_OOT_ROOT}/common/ktq_arch)
 target_link_libraries(ktq_arch_common INTERFACE ktq_import_headers Threads::Threads)
-target_compile_definitions(ktq_arch_common INTERFACE KTQ_ENABLE_PP2XTP2=$<BOOL:${KTQ_ENABLE_PP2XTP2}>)
 add_library(ktq_test_headers INTERFACE)
 target_include_directories(ktq_test_headers INTERFACE ${KTQ_OOT_ROOT}/common/tests)
 target_link_libraries(ktq_test_headers INTERFACE radiance::abi)
@@ -121,14 +114,17 @@ function(ktq_add_claim_test target source)
   add_test(NAME ${target} COMMAND ${target} ${_files})
   set_tests_properties(${target} PROPERTIES LABELS "host;unit;fast")
 endfunction()
-if(KTQ_BUILD_TESTS AND KTQ_ENABLE_PP2XTP2)
-  # keptn's relay test drives the POSIX shm ring; not built where the relay is off (Windows).
-  add_executable(pipe_relay_test ${KTQ_OOT_ROOT}/common/tests/pipe_relay_test.cpp)
-  target_link_libraries(pipe_relay_test PRIVATE ktq_arch_common ktq_test_headers)
-  add_test(NAME pipe_relay_test COMMAND pipe_relay_test)
-  set_tests_properties(pipe_relay_test PROPERTIES LABELS "host;unit;fast")
-endif()
 
 add_subdirectory(plugins/qwen4_ktq)
 add_subdirectory(plugins/bailing_ktq)
 add_subdirectory(plugins/nemochonk_ktq)
+add_subdirectory(plugins/libr4d_nemochonk)
+# 4b. keptn's Bailing / Ling delta kernels (`libr4d_bailing`: chained group-limited sigmoid router +
+#    scatter, `router_sigmoid_group_topk_scatter`), used by bailing_ktq through common/ktq_arch.
+add_subdirectory(plugins/libr4d_bailing)
+# 5. keptn's Muse Glimmer 1.0 / 1.5 dense KTQ architecture plugin (`museglimmer_ktq`, claims
+#    museglimmer at quant `ktq`) and its gfx12 delta kernels (`libr4d_museglimmer`: QK-norm/RoPE/KV,
+#    the sigmoid gate, sandwich norms and the TP2 all-reduce sandwich with its host-mailbox twins, which
+#    Windows' p2p-off TP2 uses). Its ops are its own names, so automatic discovery may load it.
+add_subdirectory(plugins/museglimmer_ktq)
+add_subdirectory(plugins/libr4d_museglimmer)

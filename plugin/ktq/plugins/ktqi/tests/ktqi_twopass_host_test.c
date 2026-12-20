@@ -1,5 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors */
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42
+ * SPDX-FileCopyrightText: Copyright 2026 rkcth
+ * SPDX-FileCopyrightText: Copyright 2026 Nunze */
 /* ktqi_twopass_host_test.c -- the two-pass prefill's host test: no device. The planes' layout byte for byte, the
  * device passes' index arithmetic emulated lane by lane, the arena plan at every trunk shape, the dispatch of the
  * real nt.c / rows.c (compiled in, the device launchers stubbed: they record their argument blocks), and the
@@ -93,6 +97,7 @@ int ktqi_aq_actq(const KtqiAqArgs* a, void* s) { (void)s; ++n_aq; last_aq = *a; 
 int ktqi_a8_gemmd(const KtqiA8Args* a, void* s) { int rc = ktqi_a8_wdec8(a, s); return rc == RAD_OK ? ktqi_a8_gemm(a, s) : rc; }
 void ktqi_nt_freed(const void* base, int64_t bytes) { (void)base; (void)bytes; }
 void ktqi_a8_freed(const void* base, int64_t bytes) { (void)base; (void)bytes; }
+void ktqi_moe_ssuh_freed(const void* base, int64_t bytes) { (void)base; (void)bytes; }
 
 /* Standalone OOT build has no access to upstream Radiance's private libr4d/r4d_fp8_frag.h;
  * section B verifies ktqi_i8plane_off and wdec8 lane arithmetic directly against ktqi_decode_what_rows. */
@@ -975,9 +980,10 @@ static void test_aq(void) {
         bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.res != 0 || last_aq.xo != 0; ++n;
         /* version 9: sandwich norm post=1, scale=1 with w_post [K] and scalar [1] */
         {
-            RadParam psw[9] = { RAD_INT("M", 2048), RAD_INT("K", K), RAD_INT("planes", 2),
-                                RAD_STR("pre", "rmsnorm"), RAD_F64("eps", 1e-6), RAD_F64("wadd", 0.0),
-                                RAD_INT("res", 1), RAD_INT("post", 1), RAD_INT("scale", 1) };
+            RadParam psw[10] = { RAD_INT("M", 2048), RAD_INT("K", K), RAD_INT("planes", 2),
+                                 RAD_STR("pre", "rmsnorm"), RAD_F64("eps", 1e-5), RAD_F64("wadd", 1.0),
+                                 RAD_INT("res", 1), RAD_INT("post", 1), RAD_INT("scale", 1),
+                                 RAD_F64("post_eps", 1e-8) };
             uint16_t scl_v = 0x3f80;
             RadTensor tsw[KTQI_AQ_N_OPD];
             memcpy(tsw, t, sizeof tsw);
@@ -992,7 +998,15 @@ static void test_aq(void) {
             a.p = psw; a.n_p = 9; a.t = tsw; a.n_t = KTQI_AQ_N_OPD;
             n_aq = 0;
             bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.gp != gain || last_aq.scl != &scl_v ||
-                   last_aq.gp_f32 != 0 || last_aq.scl_f32 != 0; ++n;
+                   last_aq.gp_f32 != 0 || last_aq.scl_f32 != 0 || last_aq.post_eps != last_aq.eps; ++n;
+            /* custom post_eps != eps (e.g. Muse Glimmer 1e-8 post-norm vs 1e-5 pre-norm) */
+            a.n_p = 10; n_aq = 0;
+            bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.eps != (float)1e-5 ||
+                   last_aq.post_eps != (float)1e-8; ++n;
+            /* invalid post_eps <= 0: refused */
+            psw[9] = (RadParam)RAD_F64("post_eps", 0.0);
+            bad += rq->launch(&a, 0) != RAD_E_SHAPE; ++n;
+            psw[9] = (RadParam)RAD_F64("post_eps", 1e-8); a.n_p = 9;
             /* post=1 without w_post: refused */
             tsw[KTQI_AQ_WPOST].data = 0;
             bad += rq->launch(&a, 0) != RAD_E_INVAL; ++n;
@@ -1947,6 +1961,7 @@ static void test_moe_qwen4_dispatch(void) {
     check(ktqi_moe_ks_slices_for_test(10, 16, 2560) == 1, "R: K=2560 160 wgs (> 256/2) -> ksn=1");
     check(ktqi_moe_ks_slices_dn_for_test(8, 9, 1536) == 2, "R: Nemotron-H narrow down 72 wgs K=1536 -> ksn=2");
     check(ktqi_moe_ks_slices_dn_for_test(8, 9, 2560) == 4, "R: Nemotron-H narrow down 72 wgs K=2560 -> ksn=4 (288 <= 512)");
+    check(ktqi_moe_ks_slices_dn_for_test(6, 40, 4096) == 2, "R: NemoChonk narrow down 240 wgs K=4096 -> ksn=2 (480 <= 512)");
     check(ktqi_moe_ks_slices_dn_ep_for_test(22, 8, 768) == 2, "R: Gemma4 EP4 down 176 wgs K=768 -> ksn=2 (352 <= 512)");
     check(ktqi_moe_ks_slices_dn_ep_for_test(22, 16, 768) == 1, "R: Gemma4 EP4 down 352 wgs K=768 -> ksn=1");
     check(ktqi_moe_ks_slices_for_test(2, 8, 256) == 1, "R: K=256 (< 512) -> ksn=1");
@@ -2197,13 +2212,14 @@ static void test_issue_257_opts_ksplit_validation(void) {
     const int n0 = CHECKS;
 
     /* 1. ABI 50 plugin options exported and valid. */
-    check(rad_plugin_option_count() == 4, "T: rad_plugin_option_count == 4");
-    check(rad_plugin_option_at(-1) == NULL && rad_plugin_option_at(4) == NULL,
+    check(rad_plugin_option_count() == 5, "T: rad_plugin_option_count == 5");
+    check(rad_plugin_option_at(-1) == NULL && rad_plugin_option_at(5) == NULL,
           "T: rad_plugin_option_at out-of-range returns NULL");
     const RadOptionSpec* o0 = rad_plugin_option_at(0);
     const RadOptionSpec* o1 = rad_plugin_option_at(1);
     const RadOptionSpec* o2 = rad_plugin_option_at(2);
     const RadOptionSpec* o3 = rad_plugin_option_at(3);
+    const RadOptionSpec* o4 = rad_plugin_option_at(4);
     check(o0 && strcmp(o0->key, "moe-h-a8") == 0 && o0->type == RAD_OPT_ENUM && strcmp(o0->deflt, "auto") == 0,
           "T: option 0 is moe-h-a8 enum default auto");
     check(o1 && strcmp(o1->key, "moe-mode") == 0 && o1->type == RAD_OPT_ENUM && strcmp(o1->deflt, "auto") == 0,
@@ -2212,6 +2228,8 @@ static void test_issue_257_opts_ksplit_validation(void) {
           "T: option 2 is moe-i8-wide-mult int default 16");
     check(o3 && strcmp(o3->key, "moe-ksn") == 0 && o3->type == RAD_OPT_ENUM && strcmp(o3->deflt, "auto") == 0,
           "T: option 3 is moe-ksn enum default auto");
+    check(o4 && strcmp(o4->key, "moe-shared-suh") == 0 && o4->type == RAD_OPT_ENUM && strcmp(o4->deflt, "auto") == 0,
+          "T: option 4 is moe-shared-suh enum default auto");
 
     /* 2. ktqi_moe_init / fini parse valid options and reject invalid ones. */
     {
@@ -2220,15 +2238,21 @@ static void test_issue_257_opts_ksplit_validation(void) {
             RAD_STR(RAD_OPTION_PARAM_PREFIX "moe-mode", "i8"),
             RAD_INT(RAD_OPTION_PARAM_PREFIX "moe-i8-wide-mult", 16),
             RAD_STR(RAD_OPTION_PARAM_PREFIX "moe-ksn", "4"),
+            RAD_STR(RAD_OPTION_PARAM_PREFIX "moe-shared-suh", "on"),
         };
         void* inst = NULL;
-        check(ktqi_moe_init(ok_p, 4, 0, 1, &inst) == RAD_OK && inst != NULL, "T: ktqi_moe_init accepts valid options");
+        check(ktqi_moe_init(ok_p, 5, 0, 1, &inst) == RAD_OK && inst != NULL, "T: ktqi_moe_init accepts valid options");
         ktqi_moe_fini(inst);
 
         RadParam bad_p[] = { RAD_STR(RAD_OPTION_PARAM_PREFIX "moe-h-a8", "bogus") };
         inst = NULL;
         check(ktqi_moe_init(bad_p, 1, 0, 1, &inst) == RAD_E_INVAL && inst == NULL,
               "T: ktqi_moe_init refuses invalid moe-h-a8");
+
+        RadParam bad_ss[] = { RAD_STR(RAD_OPTION_PARAM_PREFIX "moe-shared-suh", "bogus") };
+        inst = NULL;
+        check(ktqi_moe_init(bad_ss, 1, 0, 1, &inst) == RAD_E_INVAL && inst == NULL,
+              "T: ktqi_moe_init refuses invalid moe-shared-suh");
 
         RadParam bad_m[] = { RAD_INT(RAD_OPTION_PARAM_PREFIX "moe-i8-wide-mult", -1) };
         inst = NULL;
@@ -2255,8 +2279,20 @@ static void test_issue_257_opts_ksplit_validation(void) {
             memset(&an, 0, sizeof an);
             an.p = p_narrow; an.n_p = 8;
             const int64_t s_narrow = rdn->scratch(&an);
-            const int64_t min_ks = KTQI_MOE_F16_KS_PART_BYTES(1, KTQI_MOE_KS_MAX_WGS);
-            check(s_narrow >= min_ks, "T: narrow-N down (N=1024, K=1536) reserves K-split scratch");
+            const int64_t min_dot = KTQI_MOE_KS_PART_BYTES(1, KTQI_MOE_KS_MAX_WGS);
+            const int64_t min_f16 = KTQI_MOE_F16_KS_PART_BYTES(1, KTQI_MOE_KS_MAX_WGS);
+            check(s_narrow >= min_dot && s_narrow < min_f16,
+                  "T: narrow-N down (N=1024, K=1536, n_expert=512) reserves DOT K-split scratch without F16 over-reservation");
+            RadParam p_narrow_f16[] = {
+                RAD_RANGE("M", 1, 1), RAD_INT("N", 1024), RAD_INT("K", 1536),
+                RAD_INT("n_expert", 128), RAD_INT("top_k", 8), RAD_STR("dtype", "4"),
+                RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1),
+            };
+            RadArgs an_f16;
+            memset(&an_f16, 0, sizeof an_f16);
+            an_f16.p = p_narrow_f16; an_f16.n_p = 8;
+            check(rdn->scratch(&an_f16) >= min_f16,
+                  "T: narrow-N down (N=1024, K=1536, n_expert=128) reserves F16 K-split scratch");
         }
     }
 

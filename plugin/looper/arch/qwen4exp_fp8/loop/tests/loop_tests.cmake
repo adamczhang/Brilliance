@@ -42,10 +42,17 @@ set(LOOP_TEST_GOLDEN "" CACHE PATH
     "Radiance Looper tests: the reference's golden directory (empty: written into the build tree from tests/ref/ when LOOP_TEST_ADAPTER is set, else loop_module_test skips)")
 set(HC_CASCADE_TEST_ADAPTER "" CACHE FILEPATH
     "Radiance Looper tests: the HC-Cascade v4 safetensors (empty: that case skips)")
-# The stock 2.10 commit before restoring the plugin: the stock plugin the looper must leave unchanged. Move it only
-# together with a reviewed change to qwen4exp_fp8 or arch/common that is meant to change the graph.
-set(LOOP_TEST_STOCK_REF "24e0aae529be" CACHE STRING
+# The stock plugin the looper must leave unchanged. Move it only together with a reviewed change to qwen4exp_fp8 or
+# arch/common that is meant to change the graph. Moved 2026-12-19 from 24e0aae529be (stock 2.10) to the Radiance
+# 2.11.0 merge's last qwen4exp_fp8 / arch/common commit: 2.11's flat MTP norm (rad_block_mtp_hc.h, ngroup 1) and
+# the mtp-draft-head-q2 option change the declared graph's hash; every step trace and op count stays the same.
+set(LOOP_TEST_STOCK_REF "44b0b14a2d27" CACHE STRING
     "Radiance Looper tests: the commit whose qwen4exp_fp8 the stock fingerprint and source checks compare with")
+# A build tree configured before the move keeps the old value in its cache; move it there too.
+if(LOOP_TEST_STOCK_REF STREQUAL "24e0aae529be")
+  set(LOOP_TEST_STOCK_REF "44b0b14a2d27" CACHE STRING
+      "Radiance Looper tests: the commit whose qwen4exp_fp8 the stock fingerprint and source checks compare with" FORCE)
+endif()
 
 get_filename_component(_loop_dir ${CMAKE_CURRENT_LIST_DIR} DIRECTORY)
 get_filename_component(_loop_q4 ${_loop_dir} DIRECTORY)

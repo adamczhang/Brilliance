@@ -140,7 +140,12 @@ int rank_main(const std::string& job, int rank, int world, const std::string& mo
         uint16_t type = 0;
         int64_t bytes = 0;
         const int s = c->ring_next(&src, &type, &bytes, 100);
-        if (s == RAD_E_CANCELLED) { rank_leaving(*c, true); return 2; }
+        if (s == RAD_E_CANCELLED) {
+            /* The STOP word with nothing queued (ctl.h) is the ordered stop; the abort is not. */
+            if (!c->aborted() && stop_seen(*c)) { rank_leaving(*c, false); return 0; }
+            rank_leaving(*c, true);
+            return 2;
+        }
         if (s == RAD_E_FULL) {
             if (stop_seen(*c)) { rank_leaving(*c, false); return 0; }
             continue;

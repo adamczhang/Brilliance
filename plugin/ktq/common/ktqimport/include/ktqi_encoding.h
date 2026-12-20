@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Hero422, keptn42, and the radiance contributors */
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42 */
 /* ktqi_encoding.h -- KTQ weight encoding, "ktqi" (with dual-read compatibility for legacy "exl3i" containers
  * until r0.9.0, issue #71): the trellis at any rate K = m / 16 (m even, 2..128: fractional rates, 1/8 steps,
  * sub-1 K), in its one codebook, mad. A transform that names any other codebook is refused. Header-only C.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 hazyumps
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// Derived from StillDeadcode/radiance#1394 (mistrallarge5), adapted for nemochonk_ktq.
 /* NemoChonk-Nano (Mistral Tekken v15) reply format: [THINK]...[/THINK] and
  * [TOOL_CALLS]NAME[ARGS]{json}.
  *

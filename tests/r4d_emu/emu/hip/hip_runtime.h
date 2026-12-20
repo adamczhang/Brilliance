@@ -89,6 +89,8 @@ unsigned emu_ballot(bool p);
 inline unsigned long long __ballot(int p) { return emu_ballot(p != 0); }
 inline int __popcll(unsigned long long v) { return __builtin_popcountll(v); }
 inline int __popc(unsigned v) { return __builtin_popcount(v); }
+/* the high 32 bits of an unsigned 32x32 product */
+inline unsigned __umulhi(unsigned a, unsigned b) { return (unsigned)(((unsigned long long)a * b) >> 32); }
 constexpr int warpSize = 32;
 /* v_readfirstlane_b32: a cross-lane op is a wave barrier here, so every lane is active, lane 0 first */
 #define __builtin_amdgcn_readfirstlane(v) emu_readlane((v), 0)

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 rkcth
 // Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ.
 // ktqi_a8_prep.hip -- the A8 path's two producer passes (ktqi_a8.h): the rows' rotation and int8 quantisation
 // (actq), and the weight's decode into radiance's int8 fragment plane (wdec8). Both use the shared device
@@ -261,7 +264,8 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
       float tot1 = 0.0f;
 #pragma unroll
       for (int w = 0; w < 8; ++w) tot1 += lds[w];
-      s1 = rsqrtf(tot1 / (float)a.K + a.eps);
+      const float peps = a.post_eps > 0.0f ? a.post_eps : a.eps;
+      s1 = rsqrtf(tot1 / (float)a.K + peps);
       lds_barrier();
     }
   }
@@ -472,9 +476,12 @@ extern "C" int ktqi_aq_actq(const KtqiAqArgs* a, void* stream) {
     return RAD_E_SHAPE;
   if (a->res && (a->pre != KTQI_AQ_PRE_RMSNORM || !a->xo)) return RAD_E_INVAL;
   if ((a->gp || a->scl) && !a->res) return RAD_E_INVAL;
+  if (a->gp && a->post_eps != 0.0f && (!std::isfinite(a->post_eps) || a->post_eps <= 0.0f))
+    return RAD_E_SHAPE;
   const long long tasks = (long long)a->M * (a->K / 128);
   if ((tasks + 7) / 8 > 0x7FFFFFFFLL) return RAD_E_SHAPE;
   KtqiAqArgs q = *a;
+  if (q.post_eps == 0.0f) q.post_eps = q.eps;
   q.rctr = nullptr;
   q.psplit = 0;
   void* args[] = {&q};

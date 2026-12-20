@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 rkcth
 // test_moe.hip -- Device verification and microbenchmark for routed-expert ops
 // (moe_ktq_gate_up, moe_ktq_down, moe_ktq_up) against moe_ref.c through the plugin ABI.
 //
@@ -220,7 +223,7 @@ struct DevRun {
 };
 
 static DevRun run_dev(const Case& c, bool stacked, bool one_class, const std::vector<uint16_t>* h_in = nullptr,
-                      bool chain = false, int64_t container_W = 0) {
+                      bool chain = false, int64_t container_W = 0, int repeats = 1) {
     DevRun r;
     Arena ar;
     const int64_t T = c.rt.T;
@@ -242,12 +245,18 @@ static DevRun run_dev(const Case& c, bool stacked, bool one_class, const std::ve
         return r;
     if ((r.rc = build_dev(c, KTQI_MOE_DOWN, stacked, one_class, th, ty, ar, &d, hd, true, chain, container_W)) != RAD_OK)
         return r;
-    if ((r.rc = launch(first_row, g)) != RAD_OK) return r;
-    HIPCHECK(hipDeviceSynchronize());
+    for (int rep = 0; rep < repeats; ++rep) {
+        if (rep > 0) HIPCHECK(hipMemcpy(dh, r.h.data(), r.h.size() * 2, hipMemcpyHostToDevice));
+        if ((r.rc = launch(first_row, g)) != RAD_OK) return r;
+        HIPCHECK(hipDeviceSynchronize());
+    }
     HIPCHECK(hipMemcpy(r.h.data(), dh, r.h.size() * 2, hipMemcpyDeviceToHost));
     if (h_in) HIPCHECK(hipMemcpy(dh, h_in->data(), h_in->size() * 2, hipMemcpyHostToDevice));
-    if ((r.rc = launch(PI.dn, d)) != RAD_OK) return r;
-    HIPCHECK(hipDeviceSynchronize());
+    for (int rep = 0; rep < repeats; ++rep) {
+        if (rep > 0) HIPCHECK(hipMemcpy(dy, r.y.data(), r.y.size() * 2, hipMemcpyHostToDevice));
+        if ((r.rc = launch(PI.dn, d)) != RAD_OK) return r;
+        HIPCHECK(hipDeviceSynchronize());
+    }
     HIPCHECK(hipMemcpy(r.y.data(), dy, r.y.size() * 2, hipMemcpyDeviceToHost));
     return r;
 }
@@ -773,27 +782,87 @@ static void test_i8_wide_units() {
     const std::string keep = env_mode_raw ? env_mode_raw : "";
     set_env_opt("KTQI_MOE_MODE", "i8");
     long n = 0;
+    auto check_case = [&](const char* tag, int m, const Case& c) {
+        set_env_opt("KTQI_MOE_FORM", "prefill");
+        const DevRun wide = run_dev(c, false, false);
+        set_env_opt("KTQI_MOE_BM128_MULT", "0");
+        const DevRun rw64 = run_dev(c, false, false);
+        set_env_opt("KTQI_MOE_BM128_MULT", nullptr);
+        set_env_opt("KTQI_MOE_I8_WIDE", "0");
+        const DevRun narrow = run_dev(c, false, false);
+        set_env_opt("KTQI_MOE_I8_WIDE", nullptr);
+        set_env_opt("KTQI_MOE_FORM", nullptr);
+        ++n;
+        if (wide.rc != RAD_OK || rw64.rc != RAD_OK || narrow.rc != RAD_OK ||
+            wide.h != narrow.h || wide.y != narrow.y ||
+            wide.h != rw64.h || wide.y != rw64.y) {
+            char s[160];
+            std::snprintf(s, sizeof s, "W [i8] %s m%d: bm128/rw64 units != narrow units", tag, m);
+            fail(s);
+        }
+    };
     for (int m : {48, 64, 80, 40, 104}) {
         for (bool ungated : {false, true}) {
             for (int ntok : {120, 301}) {   // 480 / 1204 rows over 9 experts: runs of ~50 / ~130 rows
                 const Case c = make_case(m, ungated ? 384 : 256, 256, 9, 4, ntok, 1, 1, 2, 24, 2, true, ungated);
-                set_env_opt("KTQI_MOE_FORM", "prefill");
-                const DevRun wide = run_dev(c, false, false);
-                set_env_opt("KTQI_MOE_I8_WIDE", "0");
-                const DevRun narrow = run_dev(c, false, false);
-                set_env_opt("KTQI_MOE_I8_WIDE", nullptr);
-                set_env_opt("KTQI_MOE_FORM", nullptr);
-                ++n;
-                if (wide.rc != RAD_OK || narrow.rc != RAD_OK || wide.h != narrow.h || wide.y != narrow.y) {
-                    char s[160];
-                    std::snprintf(s, sizeof s, "W [i8] %s m%d tok%d: wide units != ktqi_moe_rw_for's units", ungated ? "up" : "gu", m, ntok);
-                    fail(s);
+                char tag[32];
+                std::snprintf(tag, sizeof tag, "%s tok%d", ungated ? "up" : "gu", ntok);
+                check_case(tag, m, c);
+            }
+        }
+        // down K=1024, T=576 == 64*9: exercises BM=128 down vs BM=64 and narrow bit-exact parity.
+        const Case c1024 = make_case(m, 1024, 256, 9, 4, 144, 1, 1, 2, 24, 2, true, false);
+        check_case("gu+dn K1024 tok144", m, c1024);
+    }
+    set_env_opt("KTQI_MOE_MODE", keep.empty() ? nullptr : keep.c_str());
+    std::printf("W int8 prefill units [i8] (bit-exact): %ld checks over 5 rates x ({120, 301}x{gu, up} + K1024 BM128)\n", n);
+}
+
+// Shared-suh fast path verification: bit-exact parity (KTQI_MOE_SHARED_SUH=0 vs 1) on
+// gate_up and up across integer/fractional rates, regular (MT=2) and wide (MT=4) I8 prefill,
+// dropped slots, and 1-bit mismatch fallback on the last expert.
+static void test_shared_suh_suite() {
+    const char* env_mode_raw = std::getenv("KTQI_MOE_MODE");
+    const std::string keep_mode = env_mode_raw ? env_mode_raw : "";
+    const char* env_ssuh_raw = std::getenv("KTQI_MOE_SHARED_SUH");
+    const std::string keep_ssuh = env_ssuh_raw ? env_ssuh_raw : "";
+    set_env_opt("KTQI_MOE_MODE", "i8");
+    long n = 0;
+    for (int m : {48, 56, 64, 72, 96, 104}) {
+        for (bool ungated : {false, true}) {
+            for (int ntok : {120, 301}) {
+                for (int mismatch : {0, 1}) {
+                    if (mismatch && ntok != 120) continue;
+                    Case c = make_case(m, ungated ? 384 : 256, 512, 9, 4, ntok, 1, 1, 2, 24, 2, true, ungated);
+                    for (size_t e = 0; e < c.gu.size(); ++e) {
+                        c.gu[e].suh = c.gu[0].suh;
+                        if (!ungated) c.gu[e].suh1 = c.gu[0].suh;
+                    }
+                    if (mismatch) {
+                        if (!ungated) c.gu.back().suh1.back() ^= 1u;
+                        else c.gu.back().suh.back() ^= 1u;
+                    }
+                    set_env_opt("KTQI_MOE_FORM", "prefill");
+                    set_env_opt("KTQI_MOE_SHARED_SUH", "0");
+                    const DevRun ref_r = run_dev(c, false, false);
+                    set_env_opt("KTQI_MOE_SHARED_SUH", "1");
+                    // repeats=2: call 1 populates the host seqlock; call 2 runs the single-launch path.
+                    const DevRun ssuh_r = run_dev(c, false, false, nullptr, false, 0, 2);
+                    set_env_opt("KTQI_MOE_FORM", nullptr);
+                    ++n;
+                    if (ref_r.rc != RAD_OK || ssuh_r.rc != RAD_OK || ref_r.h != ssuh_r.h || ref_r.y != ssuh_r.y) {
+                        char s[160];
+                        std::snprintf(s, sizeof s, "S [i8] %s m%d tok%d mis%d: shared_suh != per-expert",
+                                      ungated ? "up" : "gu", m, ntok, mismatch);
+                        fail(s);
+                    }
                 }
             }
         }
     }
-    set_env_opt("KTQI_MOE_MODE", keep.empty() ? nullptr : keep.c_str());
-    std::printf("W int8 prefill units [i8] (bit-exact): %ld checks over 5 rates x {120, 301} tokens x {gu, up}\n", n);
+    set_env_opt("KTQI_MOE_SHARED_SUH", keep_ssuh.empty() ? nullptr : keep_ssuh.c_str());
+    set_env_opt("KTQI_MOE_MODE", keep_mode.empty() ? nullptr : keep_mode.c_str());
+    std::printf("S shared-suh [i8] (bit-exact): %ld checks over 6 rates x {MT=2, MT=4, mismatch} x {gu, up}\n", n);
 }
 
 // Multi-mode cross-check: runs each case across f16, auto (unset), dot, and i8 once per CPU reference.
@@ -1539,6 +1608,7 @@ struct BenchShape {
     int64_t W, D, ne, k;
     int h_rot;
     double limit;
+    bool ungated = false;
 };
 
 struct BenchWeights {
@@ -1551,16 +1621,22 @@ struct BenchWeights {
     char cbn[8]{"mad"};
 };
 
+static bool BENCH_SHARED_SUH = false;            // --shared-suh: identical suh == suh1 across all gate_up experts
+
 static bool build_bench_weights(const BenchShape& sh, Arena& war, BenchWeights* bw) {
     ktqi_rate_str(sh.m_gu, bw->rate_gu);
     ktqi_rate_str(sh.m_dn, bw->rate_dn);
     const int n_class = 2;
+    const int first_op = sh.ungated ? KTQI_MOE_UP : KTQI_MOE_GATE_UP;
+    const int64_t N_first = sh.ungated ? sh.W : 2 * sh.W;
 
     bw->gu_p = {
-        RAD_INT("M", 1), RAD_INT("N", 2 * sh.W), RAD_INT("K", sh.D), RAD_INT("n_expert", sh.ne),
+        RAD_INT("M", 1), RAD_INT("N", N_first), RAD_INT("K", sh.D), RAD_INT("n_expert", sh.ne),
         RAD_INT("top_k", sh.k), RAD_STR("dtype", bw->rate_gu), RAD_STR("codebook", bw->cbn),
-        RAD_INT("h_rot", sh.h_rot), RAD_INT("a_rot", 0),
+        RAD_INT("h_rot", sh.h_rot),
     };
+    if (sh.ungated) bw->gu_p.push_back(RAD_STR("act", "relu2"));
+    else bw->gu_p.push_back(RAD_INT("a_rot", 0));
     if (sh.limit > 0.0) bw->gu_p.push_back(RAD_F64("limit", sh.limit));
 
     bw->dn_p = {
@@ -1570,23 +1646,33 @@ static bool build_bench_weights(const BenchShape& sh, Arena& war, BenchWeights* 
     };
 
     RadEncoding enc_gu, enc_dn;
-    if (ktqi_encoding_make(sh.m_gu, KTQI_CB_MAD, 1, 2 * sh.W, sh.D, &enc_gu) != RAD_OK ||
+    if (ktqi_encoding_make(sh.m_gu, KTQI_CB_MAD, sh.ungated ? 0 : 1, N_first, sh.D, &enc_gu) != RAD_OK ||
         ktqi_encoding_make(sh.m_dn, KTQI_CB_MAD, 0, sh.D, sh.W, &enc_dn) != RAD_OK)
         return false;
 
     const float gs = 12.f / std::sqrt((float)sh.D), ds = 12.f / std::sqrt((float)sh.W);
     std::vector<Expert> gu((size_t)sh.ne), dn((size_t)sh.ne);
     for (int64_t e = 0; e < sh.ne; ++e) {
-        gu[(size_t)e] = make_expert(sh.m_gu, 2 * sh.W, sh.D, true, gs);
+        gu[(size_t)e] = make_expert(sh.m_gu, N_first, sh.D, !sh.ungated, gs);
         dn[(size_t)e] = make_expert(sh.m_dn, sh.D, sh.W, false, ds);
+    }
+    if (BENCH_SHARED_SUH && sh.ne > 0) {
+        for (int64_t e = 0; e < sh.ne; ++e) {
+            gu[(size_t)e].suh = gu[0].suh;
+            if (!sh.ungated) gu[(size_t)e].suh1 = gu[0].suh;
+        }
     }
 
     auto upload_op_tabs = [&](int op, const std::vector<RadParam>& pa, std::vector<RadTensor>* out_tabs) -> bool {
         const bool gate_up = op == KTQI_MOE_GATE_UP;
-        const RadKernelInfo* row = gate_up ? PI.gu : PI.dn;
+        const bool is_up = op == KTQI_MOE_UP;
+        const bool first_proj = gate_up || is_up;
+        const RadKernelInfo* row = is_up ? PI.up : (gate_up ? PI.gu : PI.dn);
+        if (!row) return false;
         const KtqiMoePos* at = ktqi_moe_positions(op);
-        const int64_t N = gate_up ? 2 * sh.W : sh.D, K = gate_up ? sh.D : sh.W;
-        const int m = gate_up ? sh.m_gu : sh.m_dn;
+        const int64_t N = gate_up ? 2 * sh.W : (is_up ? sh.W : sh.D);
+        const int64_t K = first_proj ? sh.D : sh.W;
+        const int m = first_proj ? sh.m_gu : sh.m_dn;
         out_tabs->assign((size_t)at->n_opd, RadTensor{});
         for (int cl = 0; cl < n_class; ++cl) {
             for (int p = 0; p < KTQI_MP_N; ++p) {
@@ -1594,14 +1680,14 @@ static bool build_bench_weights(const BenchShape& sh, Arena& war, BenchWeights* 
                 if (opd < 0 || (p == KTQI_MP_DN_SUH && !sh.h_rot)) continue;
                 const int64_t ent = ktqi_moe_class_entries(sh.ne, n_class, cl);
                 const bool rec = p == KTQI_MP_RECORD;
-                const RadEncoding* enc = (gate_up && p != KTQI_MP_DN_SUH) ? &enc_gu : &enc_dn;
+                const RadEncoding* enc = (first_proj && p != KTQI_MP_DN_SUH) ? &enc_gu : &enc_dn;
                 const int plane = rec ? KTQI_PLANE_RECORD : p == KTQI_MP_SVH ? KTQI_PLANE_SVH
                                   : p == KTQI_MP_SUH1 ? KTQI_PLANE_SUH1 : KTQI_PLANE_SUH;
                 std::vector<void*> ptrs((size_t)ent);
                 RadLayout L{};
                 for (int64_t j = 0; j < ent; ++j) {
                     const int64_t e = j * n_class + cl;
-                    const Expert& ex = (gate_up && p != KTQI_MP_DN_SUH) ? gu[(size_t)e] : dn[(size_t)e];
+                    const Expert& ex = (first_proj && p != KTQI_MP_DN_SUH) ? gu[(size_t)e] : dn[(size_t)e];
                     const void* src = rec ? (const void*)ex.rec.data()
                                           : p == KTQI_MP_SVH ? (const void*)ex.svh.data()
                                           : p == KTQI_MP_SUH1 ? (const void*)ex.suh1.data()
@@ -1633,7 +1719,7 @@ static bool build_bench_weights(const BenchShape& sh, Arena& war, BenchWeights* 
         return true;
     };
 
-    return upload_op_tabs(KTQI_MOE_GATE_UP, bw->gu_p, &bw->gu_tabs) &&
+    return upload_op_tabs(first_op, bw->gu_p, &bw->gu_tabs) &&
            upload_op_tabs(KTQI_MOE_DOWN, bw->dn_p, &bw->dn_tabs);
 }
 
@@ -1828,6 +1914,7 @@ static void test_down_gather_suite() {
     run_dng_case("DNG hc4+y both M70",       84, 256, 512,  16, 4,  70, false, true,  true,  4, true,  1.0f, 0);
     run_dng_case("DNG overflow replay M32",  64, 256, 512,   8, 4,  32, true,  true,  true,  4, true,  5e4f, 0);
     run_dng_case("DNG top_k9 no int32 wrap", 64, 256, 512,  18, 9,  24, true,  false, false, 0, true,  8e3f, 0);
+    run_dng_case("DNG bm128 M256",           72, 1024, 512, 16, 4, 256, true,  true,  true,  4, true,  1.0f, 9);
 
     set_env_opt("KTQI_MOE_MODE", nullptr);
     std::printf("D down_gather: %ld cases (incl. hc=4, shared, drops, overflow, bit-exact repeat); worst rel_rms y %.3g hc %.3g\n",
@@ -1838,20 +1925,27 @@ static void bench_shape(const BenchShape& sh) {
     Arena war;
     BenchWeights bw;
     RNG = 0x5A17FACE00000001ull ^ (uint64_t)(sh.W * 131 + sh.D * 17 + sh.ne + sh.m_gu * 7 + sh.m_dn);
+    if (sh.ungated && !PI.up) {
+        std::printf("\n%s: moe_ktq_up row missing\n", sh.name);
+        return;
+    }
+    const int first_op = sh.ungated ? KTQI_MOE_UP : KTQI_MOE_GATE_UP;
+    const RadKernelInfo* first_row = sh.ungated ? PI.up : PI.gu;
+    const int64_t N_first = sh.ungated ? sh.W : 2 * sh.W;
     if (!build_bench_weights(sh, war, &bw)) {
         std::printf("\n%s: weight layout/relayout failed\n", sh.name);
         return;
     }
-    std::printf("\n%s | gu K%s dn K%s | E=%lld k=%lld [gu %lldx%lld, dn %lldx%lld] h_rot=%d limit=%.1f\n",
-                sh.name, bw.rate_gu, bw.rate_dn, (long long)sh.ne, (long long)sh.k,
-                (long long)(2 * sh.W), (long long)sh.D, (long long)sh.D, (long long)sh.W, sh.h_rot, sh.limit);
+    std::printf("\n%s | %s K%s dn K%s | E=%lld k=%lld [%s %lldx%lld, dn %lldx%lld] h_rot=%d limit=%.1f\n",
+                sh.name, sh.ungated ? "up" : "gu", bw.rate_gu, bw.rate_dn, (long long)sh.ne, (long long)sh.k,
+                sh.ungated ? "up" : "gu", (long long)N_first, (long long)sh.D, (long long)sh.D, (long long)sh.W, sh.h_rot, sh.limit);
     std::printf("%4s %5s %4s | %8s %8s %8s %8s %9s | %8s %8s %8s %9s\n",
                 "M", "rows", "live",
                 "ch0_gu", "ch0_dn", "ch0_dng", "ch0_pair", "ch0_tok/s",
                 "ch1_gu", "ch1_dn", "ch1_pair", "ch1_tok/s");
     std::fflush(stdout);
 
-    const KtqiMoePos* at_gu = ktqi_moe_positions(KTQI_MOE_GATE_UP);
+    const KtqiMoePos* at_gu = ktqi_moe_positions(first_op);
     const KtqiMoePos* at_dn = ktqi_moe_positions(KTQI_MOE_DOWN);
     const std::vector<int64_t> toks = BENCH_TOKENS.empty() ? std::vector<int64_t>{1, 2, 4, 6, 8, 16, 64, 256, 2048} : BENCH_TOKENS;
     for (int64_t ntok : toks) {   // 2048: a prefill chunk (~128 rows an expert at top_k 8 of 128)
@@ -1895,7 +1989,7 @@ static void bench_shape(const BenchShape& sh) {
         RadArgs ag{}, ad{};
         ag.p = g.p.data(); ag.n_p = (int)g.p.size();
         ad.p = d.p.data(); ad.n_p = (int)d.p.size();
-        g.scratch_bytes = PI.gu->scratch(&ag);
+        g.scratch_bytes = first_row->scratch(&ag);
         d.scratch_bytes = PI.dn->scratch(&ad);
         if (g.scratch_bytes < 0 || d.scratch_bytes < 0) {
             std::printf("%4lld scratch failed\n", (long long)ntok);
@@ -1919,9 +2013,9 @@ static void bench_shape(const BenchShape& sh) {
         }
         size_t ci = 0;
         auto nxt = [&] { const size_t c = ci; ci = (ci + 1) % gs.size(); return c; };
-        const double tg0 = time_us([&] { if (launch(PI.gu, gs[nxt()]) != RAD_OK) std::exit(3); }, it);
+        const double tg0 = time_us([&] { if (launch(first_row, gs[nxt()]) != RAD_OK) std::exit(3); }, it);
         const double td0 = time_us([&] { if (launch(PI.dn, ds[nxt()]) != RAD_OK) std::exit(3); }, it);
-        const double tp0 = time_us([&] { const size_t c = nxt(); if (launch(PI.gu, gs[c]) != RAD_OK || launch(PI.dn, ds[c]) != RAD_OK) std::exit(3); }, it);
+        const double tp0 = time_us([&] { const size_t c = nxt(); if (launch(first_row, gs[c]) != RAD_OK || launch(PI.dn, ds[c]) != RAD_OK) std::exit(3); }, it);
 
         double tdng0 = 0.0;
         if (PI.dng && ntok >= 65) {
@@ -1967,9 +2061,9 @@ static void bench_shape(const BenchShape& sh) {
             DevOp g1 = g, d1 = d;
             g1.p.push_back(RAD_INT("chain", 1));
             d1.p.push_back(RAD_INT("chain", 1));
-            const double tg1 = time_us([&] { if (launch(PI.gu, g1) != RAD_OK) std::exit(3); }, it);
+            const double tg1 = time_us([&] { if (launch(first_row, g1) != RAD_OK) std::exit(3); }, it);
             const double td1 = time_us([&] { if (launch(PI.dn, d1) != RAD_OK) std::exit(3); }, it);
-            const double tp1 = time_us([&] { if (launch(PI.gu, g1) != RAD_OK || launch(PI.dn, d1) != RAD_OK) std::exit(3); }, it);
+            const double tp1 = time_us([&] { if (launch(first_row, g1) != RAD_OK || launch(PI.dn, d1) != RAD_OK) std::exit(3); }, it);
             char c1g[16], c1d[16], c1p[16], c1t[16];
             std::snprintf(c1g, sizeof c1g, "%.1f", tg1);
             std::snprintf(c1d, sizeof c1d, "%.1f", td1);
@@ -1996,7 +2090,8 @@ static void run_bench() {
                 (ha8_env && *ha8_env) ? ha8_env : "<unset (0)>");
     std::printf("r4dchain: ch0 = chain=0 (unchained), ch1 = chain=1 (r4dchain for M <= 64, n/a above 64)\n");
     std::printf("timing: warmup >= 30 ms, 7 reps x iters (M<=16: 200, M=64: 60, M=256: 30, M=2048: 6), min rep (us)\n");
-    std::printf("routings cycled a timed loop: %d%s\n", BENCH_COLD, BENCH_COLD > 1 ? " (--cold)" : "");
+    std::printf("routings cycled a timed loop: %d%s, shared_suh: %s\n",
+                BENCH_COLD, BENCH_COLD > 1 ? " (--cold)" : "", BENCH_SHARED_SUH ? "on" : "off");
     std::fflush(stdout);
 
     const BenchShape shapes[] = {
@@ -2026,6 +2121,7 @@ static void run_bench() {
         { "Gemma-4 26B-A4B TP2 (K3.0)",        48, 48,  768, 2816,  64,  8, 1,  0.0 },
         { "Gemma-4 26B-A4B TP2 (K4.0)",        64, 64,  768, 2816,  64,  8, 1,  0.0 },
         { "Gemma-4 26B-A4B TP2 (K5.0)",        80, 80,  768, 2816,  64,  8, 1,  0.0 },
+        { "NemoChonk-95B TP2 (K3.5)",          56, 56, 2048,  768, 512, 10, 1, 16.0, true },
     };
     for (const BenchShape& sh : shapes) {
         bool take = BENCH_SHAPES.empty();
@@ -2068,6 +2164,8 @@ int main(int argc, char** argv) {
         } else if (!std::strcmp(argv[i], "--cold") && i + 1 < argc) {
             BENCH_COLD = std::atoi(argv[++i]);
             if (BENCH_COLD < 1) { std::fprintf(stderr, "--cold %s: want N >= 1\n", argv[i]); return 2; }
+        } else if (!std::strcmp(argv[i], "--shared-suh")) {
+            BENCH_SHARED_SUH = true;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
             return 2;
@@ -2101,6 +2199,7 @@ int main(int argc, char** argv) {
         test_refusals();
         if (active_mode == "i8") {
             test_i8_wide_units();
+            test_shared_suh_suite();
             test_down_gather_suite();
         }
     } else {
@@ -2114,6 +2213,7 @@ int main(int argc, char** argv) {
         test_multimode_suite();
         test_qwen4_suite();
         test_i8_wide_units();
+        test_shared_suh_suite();
         test_down_gather_suite();
     }
 

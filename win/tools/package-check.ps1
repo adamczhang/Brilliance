@@ -110,6 +110,7 @@ $exe = Join-Path $root 'bin\radiance.exe'
 
 # 1b. what it must carry, and every file against the manifest
 $want = 'bin\brl-stacks.exe', 'bin\radiance.map', 'bin\rad-convert.exe', 'bin\rad-export.cmd',
+        'bin\tekken-to-hf.cmd', 'libexec\brilliance\tekken_to_hf.py',
         'libexec\brilliance\hfget.ps1', 'libexec\brilliance\resolve-stacks.py', 'serve.ps1',
         'tools\serve-bg.ps1', 'tools\stop-server.ps1', 'tools\reload-server.ps1', 'tools\STACKS.md',
         'tools\serve-pipe.ps1', 'tools\pipe_proxy.py', 'profiles\experimental\flashnext-pp2tp2.yaml',
@@ -120,6 +121,11 @@ $want = 'bin\brl-stacks.exe', 'bin\radiance.map', 'bin\rad-convert.exe', 'bin\ra
         'share\radiance\recipes\relic-y2k-20b-iq8r-v4.recipe',
         'share\radiance\architectures\mistrallarge5.dll', 'docs\NEMOCHONK.md',
         'share\radiance\architectures\nemochonk_ktq.dll',
+        'share\radiance\architectures\qwen4exp_gguf.dll', 'share\radiance\quantizers\ggufimport.dll',
+        'profiles\experimental\flashnext-coder-gguf-1card.yaml', 'docs\GGUF-CODER.md',
+        'tools\gguf-coder\q4g_stub.dll', 'tools\gguf-coder\pack_windows.py',
+        'tools\gguf-coder\drafter.py', 'tools\gguf-coder\gguflib.py', 'tools\gguf-coder\skeleton.py',
+        'tools\gguf-coder\tokenizer.py', 'tools\gguf-coder\vision.py',
         'profiles\experimental\nemochonk-nano-ktq-2card.yaml', 'profiles\experimental\nemochonk-flash-4card.yaml',
         'profiles\experimental\nemochonk-nano-ktq-2card-mtp.yaml', 'profiles\experimental\nemochonk-flash-4card-mtp.yaml',
         'share\radiance\chat-templates\mistrallarge5.jinja', 'profiles\nemochonk-nano-2card.yaml',
@@ -129,6 +135,7 @@ $want = 'bin\brl-stacks.exe', 'bin\radiance.map', 'bin\rad-convert.exe', 'bin\ra
         'profiles\experimental\deepseek41-4card-pool36.yaml', 'profiles\deepseek41-4card-heat36.yaml',
         'profiles\deepseek41-4card-wave4.yaml',
         'profiles\experimental\deepseek41-2card-pearcenator.yaml',
+        'profiles\experimental\deepseek41-4card-bakon3.yaml',
         'profiles\experimental\deepseek41-4card-pearcenator.yaml', 'docs\DEEPSEEK-COMPUTER-USE.md',
         'profiles\DeepSeek-1214-NOTICE.txt', 'profiles\experimental\deepseek41-2card-wave4.yaml', 'profiles\ds41-1214-live-expert-profile-43l.json',
         'tools\support-report.ps1', 'libexec\brilliance\support-v1.json',
@@ -177,7 +184,8 @@ if (Test-Path -LiteralPath (Join-Path $root 'MANIFEST.json')) {
   if ($pm.PSObject.Properties['variant']) { Result $false "MANIFEST names a package variant ($($pm.variant)); one package covers every chip" }
   if ("$($pm.package)" -notlike '*-cpu') {
     $want += 'share\radiance\kernels\nano_r4d.dll', 'share\radiance\kernels\ktqi.dll'
-    $want += 'share\radiance\kernels\pearce_r4d.dll'
+    $want += 'share\radiance\kernels\pearce_r4d.dll', 'share\radiance\kernels\libr4d_nemochonk.dll', 'share\radiance\kernels\libr4d_museglimmer.dll', 'share\radiance\kernels\libr4d_bailing.dll'
+    $want += 'share\radiance-q4g\kernels\q4g_kernels.dll'
     $chips = @($pm.toolchain.gpu_targets)
     Result ((@($chips | Sort-Object) -join ';') -eq 'gfx1200;gfx1201') "GPU targets in MANIFEST: $($chips -join ', ')"
     $kit = @('docs\VALIDATE-RDNA4.md', 'tools\validate-rdna4.ps1', 'docs\VALIDATE-GFX1200.md', 'tools\validate-gfx1200.ps1', 'bin\device_test.exe')
@@ -186,7 +194,7 @@ if (Test-Path -LiteralPath (Join-Path $root 'MANIFEST.json')) {
   }
 }
 Result (-not (Compare-Object $expectedRoot $rootFiles)) "package root files ($($rootFiles -join ', '))"
-$nanoNative = @('tools\tekken_to_hf.py', 'share\radiance\recipes\nemochonk-nano-native.recipe',
+$nanoNative = @('tools\tekken_to_hf.py',
                 'profiles\experimental\nemochonk-nano-2card.yaml', 'profiles\experimental\nemochonk-nano-4card.yaml')
 $unwanted = @($nanoNative | Where-Object { Test-Path -LiteralPath (Join-Path $root $_) })
 Result ($unwanted.Count -eq 0) "Nano excludes conversion tools and retired native profiles$(if ($unwanted.Count) { ', unexpected files ' + ($unwanted -join ', ') })"
@@ -220,6 +228,8 @@ if ($lack.Count -eq 0) {
   Result ($probe.code -eq 0 -and $probe.out -match 'private runtime ready') "private Python imports its standard library and DLLs ($($probe.out.Trim()))"
   $bench = Invoke-Minimal $python @('-I', '-B', '-c', 'import betterbench,numpy; numpy.linalg.svd(numpy.eye(2)); print(betterbench.__version__, numpy.__version__)')
   Result ($bench.code -eq 0 -and $bench.out -match '^\s*26\.12\.2\.2\s+2\.5\.5\s*$') "bundled BetterBench and NumPy import under private Python ($($bench.out.Trim()))"
+  $tekken = Invoke-Minimal $python @('-I', '-B', (Join-Path $root 'libexec\brilliance\tekken_to_hf.py'), '--help')
+  Result ($tekken.code -eq 0 -and $tekken.out -match 'tekken\.json') 'tekken_to_hf.py runs under private Python (--help)'
 }
 $manifest = Join-Path $root 'MANIFEST.json'
 if (Test-Path -LiteralPath $manifest) {

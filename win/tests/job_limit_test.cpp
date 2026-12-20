@@ -108,8 +108,62 @@ TEST(virtual_memory_pools_are_not_counted_against_the_limit) {
     CHECK(has(vm_small.message, "HIP virtual memory, which commit does not count"));
 }
 
+/* A Windows query that fails is not "no limit" (runtime review #5): the reading is unknown, the
+ * room handed to host admission is Unknown, and every check refuses, naming the job object. */
+TEST(a_failed_query_is_unknown_and_refuses) {
+    /* IsProcessInJob failed. */
+    const rad::JobMemoryLimit a = rad::job_limit_reading(false, false, false, -1, -1, 5);
+    CHECK(a.unknown);
+    CHECK(!a.in_job);
+    CHECK_EQ(a.query_error, (uint32_t)5);
+    CHECK(rad::job_limit_room(a).state == rad::hb::State::Unknown);
+    /* In a job, and QueryInformationJobObject failed: limits handed in are not believed. */
+    const rad::JobMemoryLimit b = rad::job_limit_reading(true, true, false, 56 * kGiB, 40 * kGiB, 5);
+    CHECK(b.unknown);
+    CHECK(b.in_job);
+    CHECK_EQ(b.binding(), (int64_t)-1);
+    CHECK(rad::job_limit_room(b).state == rad::hb::State::Unknown);
+    for (const rad::JobMemoryLimit& j : { a, b }) {
+        const rad::JobLimitVerdict v = rad::job_limit_verdict(j, 2 * kGiB, 0, 0);
+        CHECK(v.limited);
+        CHECK(v.refuse);
+        CHECK(has(v.message, "job-object"));
+        CHECK(has(v.message, "could not report"));
+        CHECK(has(v.message, "error 5"));
+        CHECK(has(rad::job_limit_note(j), "could not report"));
+        /* The room as hb::probe, vision_pin_room and card_prefix_room hand it to admission. */
+        rad::hb::Snapshot machine;
+        machine.shared_budget = machine.ram_avail = machine.commit_avail = rad::hb::Bytes::unbounded();
+        machine.job_object = rad::job_limit_room(j);
+        machine.process_commit = 2 * kGiB;
+        rad::hb::Charges claim;
+        claim.pins_new = 1;
+        const auto verdict = rad::hb::admit(machine, claim);
+        CHECK(!verdict.ok);
+        CHECK(verdict.why == rad::hb::Reason::JobObject);
+        CHECK(has(verdict.text, "could not report"));
+    }
+    /* The answers that are answers: outside a job and a job with no memory limit are unbounded;
+     * a set limit is the room. */
+    const rad::JobMemoryLimit outside = rad::job_limit_reading(true, false, false, -1, -1);
+    CHECK(!outside.unknown && !outside.in_job);
+    CHECK(rad::job_limit_room(outside).state == rad::hb::State::Unbounded);
+    const rad::JobMemoryLimit plain = rad::job_limit_reading(true, true, true, -1, -1);
+    CHECK(!plain.unknown && plain.in_job);
+    CHECK(rad::job_limit_room(plain).state == rad::hb::State::Unbounded);
+    const rad::JobMemoryLimit set = rad::job_limit_reading(true, true, true, 56 * kGiB, 40 * kGiB);
+    CHECK(rad::job_limit_room(set) == rad::hb::Bytes::known(40 * kGiB));
+    rad::hb::Snapshot machine;
+    machine.shared_budget = machine.ram_avail = machine.commit_avail = rad::hb::Bytes::unbounded();
+    machine.job_object = rad::job_limit_room(outside);
+    rad::hb::Charges claim;
+    claim.pins_new = 1;
+    CHECK(rad::hb::admit(machine, claim).ok);
+}
+
 TEST(zz_a_real_job_s_limits_are_read_back) {
     const rad::JobMemoryLimit before = rad::os::job_memory_limit();
+    CHECK(!before.unknown);   /* this process can always ask about itself */
     CHECK(rad::os::process_commit() > 0);
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
     CHECK(job != nullptr);
@@ -127,6 +181,7 @@ TEST(zz_a_real_job_s_limits_are_read_back) {
     }
     const rad::JobMemoryLimit after = rad::os::job_memory_limit();
     CHECK(after.in_job);
+    CHECK(!after.unknown);
     CHECK_EQ(after.job, 1024 * kGiB);
     CHECK_EQ(after.process, 1024 * kGiB);
     CHECK_EQ(after.binding(), 1024 * kGiB);

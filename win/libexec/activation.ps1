@@ -1,14 +1,14 @@
 function Select-BrlActivation([string[]]$Lines, $Catalog, [bool]$Cpu) {
   $stock = $Catalog | Where-Object project -eq 'radiance' | Select-Object -First 1
   $shadows = @($Catalog | Where-Object type -eq 'shadow-architecture')
-  if ($Lines -match '^\s*kernels\s*:[^#]*\b(?:lib)?opencast\b') {
-    throw 'OpenCast is disabled in this build. Choose a stock profile.'
-  }
   # Even mode off needs the shadow's option schema. A kernel name alone must
   # never replace qwen4exp_fp8 for every model in the process.
   $looper = [bool]($Lines -match '^\s*looper-(mode|adapter|passes)\s*:')
   if (-not $looper -and ($Lines -match '^\s*kernels\s*:[^#]*\b(?:lib)?loopk\b')) {
     throw 'loopk requires a Looper profile with looper-mode under qwen4exp_fp8.'
+  }
+  if ($Lines -match '^\s*kernels\s*:[^#]*\bq4g_kernels\b' -and ($Cpu -or $looper)) {
+    throw 'Flash-Next Coder needs an RDNA4 GPU and cannot be combined with Looper.'
   }
   $selected = @(
     $overlays = @($Catalog | Where-Object type -eq 'private-overlay')
@@ -95,8 +95,9 @@ function Resolve-BrlActivation($Selection, $Bin, $Inherited, $Profile, [bool]$Pr
   $result = [pscustomobject]@{ Homes = $homes; Reason = $reason }
   if (-not $Selection.Kernels.Count -or -not $homes.Count) { return $result }
   if (@($homes | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Container) }).Count) { return $result }
-  if ($Selection.Kernels -contains 'nano_r4d') {
-    $arch = if ($Selection.Kernels -contains 'ktqi') { 'nemochonk_ktq' } else { 'mistrallarge5' }
+  if ($Selection.Kernels -contains 'nano_r4d' -or $Selection.Kernels -contains 'q4g_kernels') {
+    $arch = if ($Selection.Kernels -contains 'q4g_kernels') { 'qwen4exp_gguf' }
+            elseif ($Selection.Kernels -contains 'ktqi') { 'nemochonk_ktq' } else { 'mistrallarge5' }
     if (-not ($homes | Where-Object { Test-Path -LiteralPath (Join-Path $_ "architectures\$arch.dll") -PathType Leaf })) {
       $why = "profile $Profile needs the architecture plugin $arch.dll in the stock plugin home. Extract the whole Brilliance ZIP again into a new folder"
       if (-not $Preview) { throw $why }

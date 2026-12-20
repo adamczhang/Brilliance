@@ -135,8 +135,8 @@ model in that process uses the Looper's build. This has some consequences:
 
 ## How the port fits the engine
 
-Both stock and Looper DLLs use Radiance ABI 51 and Brilliance Windows SDK ABI 2.
-The original Looper fork also calls its ABI 51, but adds a field to `RadBatch`. Its binaries
+Both stock and Looper DLLs use Radiance ABI 52 and Brilliance Windows SDK ABI 2.
+The original Looper fork calls its ABI 51, but adds a field to `RadBatch`. Its binaries
 are incompatible with Brilliance. Use both DLLs from the same Brilliance package.
 
 Brilliance exposes the reasoning mask through two host functions in `abi/rad_reasoning_rows.h`.

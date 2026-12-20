@@ -181,6 +181,28 @@ std::string vram_others_nomem_hint(StartupStatus status, const std::vector<int>&
            "--max-model-len";
 }
 
+std::string vram_others_host_note(const std::vector<int>& cards, const std::vector<std::string>& bdfs,
+                                  const std::vector<VramHolders>& h) {
+    std::string s;
+    for (size_t i = 0; i < h.size(); ++i) {
+        const int64_t t = h[i].known ? vram_holders_total(h[i]) : 0;
+        if (t <= 0) continue;
+        if (!s.empty()) s += "; ";
+        s += fmt("card %d", i < cards.size() ? cards[i] : (int)i);
+        if (i < bdfs.size() && !bdfs[i].empty()) s += " (" + bdfs[i] + ")";
+        s += fmt(" %s: %s", humanb(t).c_str(), vram_holders_text(h[i]).c_str());
+    }
+    if (s.empty()) return "";
+    /* The card is named by address as well as number: a process-per-card rank numbers its one card
+     * itself, which need not be the profile's number for it, so the advice keeps {CARD: MiB}. */
+    return "Other programs hold VRAM on this start's cards, per Windows' counters: " + s +
+           ". This check counts host memory, not VRAM, so they are context, not a figure in it; VRAM "
+           "they hold can leave fewer experts on the card and more in host memory. Close the "
+           "applications you can, or set their graphics preference to another GPU (Windows Settings > "
+           "System > Display > Graphics), and start again. If they stay open, memory.card-headroom-mib, "
+           "{CARD: MiB}, keeps VRAM free for them on one card, and gpu-headroom-mib on every card.";
+}
+
 int64_t vram_growth_total(const std::vector<VramGrowth>& g) {
     int64_t t = 0;
     for (const VramGrowth& x : g) t += x.grew;

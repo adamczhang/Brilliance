@@ -1,5 +1,5 @@
-/* SPDX-License-Identifier: Apache-2.0 */
-/* Copyright 2026 keptn42 and the radiance contributors */
+/* SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42 */
 /* embed_packed_test.cpp -- host unit tests and microbenchmark for ktq_hpack and
  * embed_lookup_packed (Issue #326). */
 

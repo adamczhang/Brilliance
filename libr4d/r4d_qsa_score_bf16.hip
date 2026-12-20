@@ -64,7 +64,7 @@ __global__ __launch_bounds__(kThreads) R4D_WAVES(HEADS * VPL >= 32 ? 6 : 8) void
     const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ nc, float* __restrict__ out,
-    int n, int heads, int nb, int nseq, int q_ld, int bk_ld, int bt_ld, int out_ld) {
+    int n, int heads, int nb, int nseq, int q_ld, int bk_ld, int bt_ld, int out_ld, int gx) {
 
     __shared__ int sh_seq;
     const int lane = threadIdx.x & (kWave - 1), wave = threadIdx.x >> 5;
@@ -73,7 +73,9 @@ __global__ __launch_bounds__(kThreads) R4D_WAVES(HEADS * VPL >= 32 ? 6 : 8) void
      * need not be a multiple of anything). */
     const int kvec = ((VPL & 3) == 0 && (bk_ld & 3) == 0) ? 4
                    : ((VPL & 1) == 0 && (bk_ld & 1) == 0) ? 2 : 1;
-    const int m0 = (int)blockIdx.y * kQT;
+    /* 1D flattened grid (gx * query tiles), as in the matrix form below. */
+    const int bid = (int)blockIdx.x, by = bid / gx, bx = bid - by * gx;
+    const int m0 = by * kQT;
 
     /* The tile walks its queries one sequence at a time (block table row, complete-block count
      * and block bound are per sequence). Usually one iteration. Start at cu[0] when a tile
@@ -101,7 +103,7 @@ __global__ __launch_bounds__(kThreads) R4D_WAVES(HEADS * VPL >= 32 ? 6 : 8) void
          *
          * The skip path still needs the barrier: the next part starts with thread 0 resetting
          * sh_seq, and a wave that has not read this part's value would leave early. */
-        const int b0 = (int)blockIdx.x * (kWaves * kBPW);
+        const int b0 = bx * (kWaves * kBPW);
         if (nbs <= 0 || b0 >= nbs) {
             m = mend;
             if (m < m0 + kQT) lds_barrier();
@@ -250,14 +252,18 @@ constexpr long long kMxMinTiles    = 4;
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,                             \
     const int32_t* __restrict__ nc, float* __restrict__ out,                                    \
     const int32_t* __restrict__ pos, int ratio, int M, int nb, int nseq,                        \
-    int tpw, int q_ld, int bk_ld, int bt_ld, int out_ld, int vec
+    int tpw, int q_ld, int bk_ld, int bt_ld, int out_ld, int vec, int gx
 template <int HEADS>
 __device__ __forceinline__ void qsa_score_mx_body(QSA_SCORE_MX_PARAMS) {
 
     const int lane = threadIdx.x & (kWave - 1), wave = threadIdx.x >> 5;
     const int half = lane >> 4, col = lane & 15;
-    const int m0 = (int)blockIdx.y * kMxQ;
-    const int wb0 = ((int)blockIdx.x * kMxWaves + wave) * tpw * 16;
+    /* 1D flattened grid (gx * query tiles): avoids reading blockIdx.y (TTMP7 on gfx12, where LLVM
+     * omits the 16-bit mask when blockIdx.z is unused and upper bits restored by CWSR can leak into
+     * the tile index; see gen_qsa_select_bf16.hip). */
+    const int bid = (int)blockIdx.x, by = bid / gx, bx = bid - by * gx;
+    const int m0 = by * kMxQ;
+    const int wb0 = (bx * kMxWaves + wave) * tpw * 16;
     if (m0 >= M || wb0 >= nb) return;       /* wave-uniform, and nothing below synchronises */
     /* Causal early exit before loading the 16 query rows: qsa_select only reads blocks
      * b < (pos[row] + 1) / ratio, so a wave whose first block lies past every query in this
@@ -370,7 +376,7 @@ __global__ __launch_bounds__(kMxWaves * kWave)
 void qsa_score_mx_kernel(QSA_SCORE_MX_PARAMS) {
     if (CH::on) r4d_chain_wait();
     qsa_score_mx_body<HEADS>(q, bk, bt, cu, nc, out, pos, ratio, M, nb, nseq, tpw, q_ld, bk_ld,
-                             bt_ld, out_ld, vec);
+                             bt_ld, out_ld, vec, gx);
     if (CH::on) r4d_chain_done();
 }
 #undef QSA_SCORE_MX_PARAMS
@@ -416,12 +422,12 @@ static int r4d_qsa_score_bf16_emit(long long q, long long bk, long long bt, long
         const unsigned gx = (unsigned)((tiles + tpw * kMxWaves - 1) / (tpw * kMxWaves));
         const int vec = (out_ld % 4 == 0) && ((out & 15) == 0);
 #define RAD_QSA_MX_E(H, CH_)                                                                      \
-        emit_rc = R4D_EMIT(stream, (qsa_score_mx_kernel<H, CH_>), dim3(gx, (unsigned)qt),         \
+        emit_rc = R4D_EMIT(stream, (qsa_score_mx_kernel<H, CH_>), dim3(gx * (unsigned)qt),         \
                            dim3(kMxWaves * kWave), 0, (const unsigned short*)q,                   \
                            (const unsigned short*)bk,                                             \
                            (const int32_t*)bt, (const int32_t*)cu, (const int32_t*)nc,            \
                            (float*)out, (const int32_t*)pos, ratio, M, nb, nseq, (int)tpw, q_ld,  \
-                           bk_ld, bt_ld, out_ld, vec)
+                           bk_ld, bt_ld, out_ld, vec, (int)gx)
 #define RAD_QSA_MX(H)                                                                             \
         do { if (chain) RAD_QSA_MX_E(H, r4dchain); else RAD_QSA_MX_E(H, R4dUnchained); } while (0)
         switch (heads) {
@@ -441,10 +447,10 @@ static int r4d_qsa_score_bf16_emit(long long q, long long bk, long long bt, long
      * and the block key a runtime-indexed array in scratch. The instantiations cover every n and
      * head count the checks admit (n % 32 == 0, n <= 256, heads <= 8). */
 #define RAD_QSA_GO(V, H)                                                                       \
-    emit_rc = R4D_EMIT(stream, (qsa_score_kernel<V, H>), dim3(nbg, nmg), dim3(kThreads), 0,      \
+    emit_rc = R4D_EMIT(stream, (qsa_score_kernel<V, H>), dim3(nbg * nmg), dim3(kThreads), 0,      \
                        (const __hip_bfloat16*)q, (const __hip_bfloat16*)bk, (const int32_t*)bt, \
                        (const int32_t*)cu, (const int32_t*)nc,                                  \
-                       (float*)out, n, heads, nb, nseq, q_ld, bk_ld, bt_ld, out_ld)
+                       (float*)out, n, heads, nb, nseq, q_ld, bk_ld, bt_ld, out_ld, (int)nbg)
 #define RAD_QSA_HEADS(V)                                        \
     switch (heads) {                                            \
         case 1: RAD_QSA_GO(V, 1); break;                        \

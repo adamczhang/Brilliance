@@ -5,6 +5,7 @@
         [--inputs INPUTS.json] [--pkg <unpacked package>] [--source <build clone>]
         [--criteria CRITERIA.json] [--allow-cards 3,9] [--solo-window <note>]
         [--build-lease <folder>] [--only ID,ID] [--keep-going] [--parallel-package] [--resume] [--list]
+        [--waivers WAIVERS.json]
 
 (win/tools/gate-runner.ps1 is the same command from PowerShell.) How it works, the plan and inputs
 formats, the verdicts and the two extension points are in win/tools/GATE-RUNNER.md.
@@ -43,6 +44,8 @@ INPUTS_SCHEMA = "brilliance-gate-inputs/1"
 RECORD_SCHEMA = "brilliance-gate-record/1"
 CRITERIA_SCHEMA = "brilliance-perf-criteria/1"
 MEASURE_SCHEMA = "brilliance-perf-measurements/1"
+WAIVERS_SCHEMA = "brilliance-gate-waivers/1"
+WAIVER_KEYS = {"gate", "test", "status", "line", "unmet", "exit", "reason", "approved_by", "date", "candidate", "note"}
 # A four-card case's bus-32 link (criteria cases.<id>.bus32_link) counts as slower than its
 # reference's below this fraction of the reference's probed GB/s: on the test machine Gen5 x4 probes
 # about 13.7 GB/s and Gen4 x4 about 6.9.
@@ -195,33 +198,58 @@ def expand(s, tok, regex=False):
     return s
 
 
-def judge_text(text, judge, tok, exit_code=None):
-    """Apply a plan's judge to a log. Returns (problems, details, counts, skips)."""
+def line_at(text, pos):
+    """The whole line holding text[pos], without its line ending or trailing spaces."""
+    return text[text.rfind("\n", 0, pos) + 1:].split("\n", 1)[0].rstrip()
+
+
+def judge_text(text, judge, tok, exit_code=None, waivers=(), hits=None):
+    """Apply a plan's judge to a log. Returns (problems, details, counts, skips).
+
+    `waivers` are this gate's recorded waivers (see load_waivers), each with its index `n`. A waiver applies only to
+    an exact match: its `line` to a whole log line a forbid pattern hit, its `test` and `status` to a ctest result
+    of that name and status. Only a waiver whose own match was found may also excuse its listed `unmet` require
+    patterns and its `exit`. Each applied waiver is appended to `hits` ({"n", "matched"}); the caller fails a waiver
+    that matched nothing."""
     problems, details, counts = [], [], {}
     skips = []
+    hits = [] if hits is None else hits
+    found = set()
     flags = re.MULTILINE
     want_exit = judge.get("exit")
-    if exit_code is not None and want_exit is not None and exit_code != want_exit:
-        problems.append("exit %d, expected %d" % (exit_code, want_exit))
-    for pat in judge.get("require", []):
-        if not re.search(expand(pat, tok, True), text, flags):
-            problems.append("missing required line /%s/" % pat)
+    exit_problem = exit_code is not None and want_exit is not None and exit_code != want_exit
+    unmet = [pat for pat in judge.get("require", []) if not re.search(expand(pat, tok, True), text, flags)]
     allow_after = judge.get("allow_after") or {}
+    by_line = {}
+    for w in waivers:
+        if w.get("line") is not None:
+            by_line.setdefault(w["line"].rstrip(), []).append(w)
     for pat in judge.get("forbid", []):
-        hits = [m for m in re.finditer(expand(pat, tok, True), text, flags)]
-        if not hits:
+        hits_all = [m for m in re.finditer(expand(pat, tok, True), text, flags)]
+        kept = []
+        for m in hits_all:
+            line = line_at(text, m.start())
+            ws = by_line.get(line)
+            if ws:
+                for w in ws:
+                    found.add(w["n"])
+                    hits.append({"n": w["n"], "matched": "line /%s/: %s" % (pat, line[:200])})
+            else:
+                kept.append(m)
+        if not kept:
             continue
+        hits_all = kept
         rule = allow_after.get(pat)
         if rule:
             first = re.search(expand(rule, tok, True), text, flags)
-            bad = [m for m in hits if not first or m.start() < first.start()]
+            bad = [m for m in hits_all if not first or m.start() < first.start()]
             if bad:
                 problems.append("/%s/ %d time(s) before /%s/" % (pat, len(bad), rule))
             else:
-                details.append("/%s/ %d time(s), all after /%s/ (allowed)" % (pat, len(hits), rule))
+                details.append("/%s/ %d time(s), all after /%s/ (allowed)" % (pat, len(hits_all), rule))
             continue
-        line = text[text.rfind("\n", 0, hits[0].start()) + 1:].split("\n", 1)[0].strip()
-        problems.append("forbidden /%s/ %d time(s), first: %s" % (pat, len(hits), line[:160]))
+        line = line_at(text, hits_all[0].start()).strip()
+        problems.append("forbidden /%s/ %d time(s), first: %s" % (pat, len(hits_all), line[:160]))
     for name, pat in (judge.get("count") or {}).items():
         counts[name] = len(re.findall(expand(pat, tok, True), text, flags))
     for name, rng in (judge.get("expect_counts") or {}).items():
@@ -232,12 +260,32 @@ def judge_text(text, judge, tok, exit_code=None):
         elif n < lo or (hi is not None and n > hi):
             problems.append("%s counted %d, expected %s" % (name, n, "%d..%s" % (lo, hi if hi is not None else "")))
     if judge.get("ctest"):
-        p, d, c, s = judge_ctest(text, judge)
+        p, d, c, s = judge_ctest(text, judge, waivers, hits, found)
         problems += p
         details += d
         counts.update(c)
         skips = s
-    return problems, details, counts, skips
+    # A matched waiver may also excuse what its own failure causes: the require patterns it lists as unmet and the
+    # exit it names. Each must be exactly what happened, or the waiver does not hold.
+    excused_unmet, excused_exit = set(), False
+    for w in waivers:
+        if w["n"] not in found:
+            continue
+        for pat in w.get("unmet", []):
+            if pat in unmet:
+                excused_unmet.add(pat)
+                hits.append({"n": w["n"], "matched": "unmet require /%s/" % pat})
+            else:
+                problems.append("waiver #%d lists /%s/ as unmet, and the log meets it" % (w["n"], pat))
+        if w.get("exit") is not None:
+            if exit_problem and exit_code == w["exit"]:
+                excused_exit = True
+                hits.append({"n": w["n"], "matched": "exit %d (the plan expects %d)" % (exit_code, want_exit)})
+            else:
+                problems.append("waiver #%d names exit %s, and the command exited %s" % (w["n"], w["exit"], exit_code))
+    head = ["exit %d, expected %d" % (exit_code, want_exit)] if exit_problem and not excused_exit else []
+    head += ["missing required line /%s/" % pat for pat in unmet if pat not in excused_unmet]
+    return head + problems, details, counts, skips
 
 
 # A smoke summary's layout line (written by the release's smoke runner, and any runner that writes the
@@ -289,8 +337,19 @@ CTEST_NOTRUN = re.compile(r"^\s*(\d+) - (\S+) \((Skipped|Not Run|Disabled)\)", r
 CTEST_FAILED = re.compile(r"^\s*(\d+) - (\S+) \((Failed|Timeout|SEGFAULT|Exception|[^)]*)\)", re.MULTILINE)
 
 
-def judge_ctest(text, judge):
+def waived_test(waivers, name, status, hits, found):
+    """The waivers (exact test name and status, case of the status ignored) that cover one ctest result."""
+    ws = [w for w in waivers if w.get("test") == name and w.get("status", "").lower() == status.lower()]
+    for w in ws:
+        found.add(w["n"])
+        hits.append({"n": w["n"], "matched": "test %s (%s)" % (name, status)})
+    return bool(ws)
+
+
+def judge_ctest(text, judge, waivers=(), hits=None, found=None):
     problems, details, counts = [], [], {}
+    hits = [] if hits is None else hits
+    found = set() if found is None else found
     m = list(CTEST_SUMMARY.finditer(text))
     if not m:
         return ["no ctest summary line ('N% tests passed ... out of M')"], [], {}, []
@@ -298,15 +357,19 @@ def judge_ctest(text, judge):
     counts.update({"tests": total, "failed": failed})
     if failed:
         tail = text[m[-1].end():]
-        names = [x.group(2) for x in CTEST_FAILED.finditer(tail) if x.group(3) not in ("Skipped", "Not Run", "Disabled")]
-        problems.append("%d of %d tests failed: %s" % (failed, total, ", ".join(names) or "(names not in the log)"))
+        results = [(x.group(2), x.group(3)) for x in CTEST_FAILED.finditer(tail)
+                   if x.group(3) not in ("Skipped", "Not Run", "Disabled")]
+        names = [n for n, st in results if not waived_test(waivers, n, st, hits, found)]
+        if names or len(results) != failed:
+            problems.append("%d of %d tests failed: %s" % (failed, total, ", ".join(names) or "(names not in the log)"))
     minimum = judge.get("min_tests")
     if minimum and total < minimum:
         problems.append("%d tests ran, fewer than the plan's %d" % (total, minimum))
-    notrun = sorted({x.group(2) for x in CTEST_NOTRUN.finditer(text)})
+    status_of = {x.group(2): x.group(3) for x in CTEST_NOTRUN.finditer(text)}
+    notrun = sorted(status_of)
     counts["skipped"] = len(notrun)
     expected = set(judge.get("expected_skips", []))
-    unexpected = [n for n in notrun if n not in expected]
+    unexpected = [n for n in notrun if n not in expected and not waived_test(waivers, n, status_of[n], hits, found)]
     if unexpected:
         problems.append("skipped and not in the expected list: %s" % ", ".join(unexpected))
     gone = sorted(expected - set(notrun))
@@ -320,8 +383,10 @@ def judge_ctest(text, judge):
 
 # ----------------------------------------------------------------- the runner
 class Runner:
-    def __init__(self, args, plan, inputs, plan_path, inputs_path):
+    def __init__(self, args, plan, inputs, plan_path, inputs_path, waivers=(), waivers_path=""):
         self.a = args
+        self.waivers = list(waivers)
+        self.hits = {}  # gate id -> what its waivers matched (gates can run in parallel: --parallel-package)
         self.plan = plan
         self.inputs = inputs
         self.plan_path = plan_path
@@ -338,7 +403,8 @@ class Runner:
         crit = self.criteria_path()
         self.fixed = {"script_sha256": sha256_file(__file__), "plan": evidence_entry(plan_path),
                       "inputs": evidence_entry(inputs_path) if inputs_path else None,
-                      "criteria": evidence_entry(crit) if crit else None}
+                      "criteria": evidence_entry(crit) if crit else None,
+                      "waivers": evidence_entry(waivers_path) if waivers_path else None}
 
     # --- record
     def record(self, started, finished=None, summary=None):
@@ -349,6 +415,7 @@ class Runner:
                        "python": sys.version.split()[0],
                        "plan": self.fixed["plan"], "plan_name": self.plan.get("name"),
                        "inputs": self.fixed["inputs"], "criteria": self.fixed["criteria"],
+                       "waivers": self.fixed["waivers"],
                        "argv": sys.argv[1:]},
             "started": stamp(started), "finished": stamp(finished) if finished else None,
             "leases": {"cards": sorted(self.allow_cards), "solo_window": self.solo or None,
@@ -433,9 +500,61 @@ class Runner:
             elif r["required"] and r["verdict"] == "pass" \
                     and BINDING_RANK.get(r["binding"], 0) < BINDING_RANK[r["min_binding"]]:
                 not_ready.append("%s: bound only as '%s', the plan asks '%s'" % (r["id"], r["binding"], r["min_binding"]))
+        waived, unmatched, not_judged = self.waiver_summary()
+        if unmatched:
+            failed.append("waivers")
         verdict = "fail" if failed else ("incomplete" if not_ready else "ready")
         return {"verdict": verdict, "counts": counts, "failed": failed, "not_ready": not_ready,
+                "waived": waived, "waivers_unmatched": unmatched, "waivers_not_judged": not_judged,
                 "candidate": {"zip_sha256": self.cand.zip_sha256, "source_commit": self.cand.commit}}
+
+    # --- waivers (a recorded, approved acceptance of one exact known failure; see load_waivers)
+    def gate_waivers(self, gate):
+        return [w for w in self.waivers if w["gate"] == gate["id"]]
+
+    def waiver_summary(self):
+        """Every waiver, sorted into applied (with what it matched), unmatched (it fails the record) and not judged
+        (its gate was left out by --only, so nothing could match)."""
+        res = {r["id"]: r for r in self.results}
+        waived, unmatched, not_judged = [], [], []
+        for w in self.waivers:
+            r = res.get(w["gate"])
+            applied = [x for x in (r or {}).get("waived", []) if x["n"] == w["n"]]
+            if applied:
+                waived.append(applied[0])
+            elif r and r["verdict"] == "skip" and r["reason"].startswith("not selected (--only"):
+                not_judged.append(waiver_card(w, "its gate was not selected (--only)"))
+            else:
+                why = "it matched nothing in the gate's log" if r and "waived" in r \
+                    else "its gate was not judged here (%s: %s)" % (r["verdict"], r["reason"]) if r else "no result"
+                unmatched.append(waiver_card(w, why))
+        return waived, unmatched, not_judged
+
+    def settle_waivers(self, gate, r, ws):
+        """After a judged gate: list what each waiver matched; a waiver that matched nothing fails the gate."""
+        hits = self.hits.pop(gate["id"], [])
+        if not r.get("judged"):
+            return r
+        waived, missing = [], []
+        for w in ws:
+            got = [h["matched"] for h in hits if h["n"] == w["n"]]
+            if got:
+                waived.append(dict(waiver_card(w), matched=sorted(set(got))))
+            else:
+                missing.append(w)
+        r["waived"] = waived
+        r["details"] = list(r.get("details", [])) + ["WAIVED #%d (%s): %s; approved by %s on %s; reason: %s"
+                                                     % (x["n"], x["item"], "; ".join(x["matched"]), x["approved_by"],
+                                                        x["date"], x["reason"]) for x in waived]
+        if missing:
+            r["verdict"] = "fail"
+            nothing = "; ".join("waiver #%d (%s) matched nothing" % (w["n"], waiver_item(w)) for w in missing)
+            r["reason"] = nothing if r["reason"] == gate.get("pass_text", "every check in the log passed") \
+                and not r.get("problems") else nothing + "; " + r["reason"]
+        elif r["verdict"] == "pass" and waived:
+            r["reason"] = "passed with %d waived item(s), listed under Waived items: %s" % (
+                len(waived), ", ".join(x["item"] for x in waived))
+        return r
 
     def result(self, gate, verdict, reason, **kw):
         r = {"id": gate["id"], "title": gate.get("title", ""), "kind": gate["kind"], "step": gate.get("step"),
@@ -473,16 +592,29 @@ class Runner:
         why = self.preconditions(gate)
         if why:
             return self.result(gate, "skip", why, details=["skipped by the runner: a precondition is not met"])
-        reused = self.reuse(gate)
+        ws = self.gate_waivers(gate)
+        for w in ws:
+            want = w["candidate"]
+            if (want.get("commit") and want["commit"] != self.cand.commit) or \
+                    (want.get("zip_sha256") and want["zip_sha256"].lower() != self.cand.zip_sha256):
+                return self.result(gate, "error", "waiver #%d is for candidate %s, not this one (commit %s, ZIP %s...)"
+                                   % (w["n"], want.get("commit") or want.get("zip_sha256"), (self.cand.commit or "?")[:12],
+                                      (self.cand.zip_sha256 or "?")[:16]))
+        reused = None if ws else self.reuse(gate)
         if reused:
             return reused
         t0 = now()
+        self.hits[gate["id"]] = []
         try:
             r = getattr(self, "gate_" + gate["kind"])(gate)
         except UsageError as e:
             r = self.result(gate, "error", str(e))
         except Exception as e:  # a gate the runner could not judge is an error, never a pass
             r = self.result(gate, "error", "%s: %s" % (type(e).__name__, e))
+        if ws:
+            r = self.settle_waivers(gate, r, ws)
+        r.pop("judged", None)
+        r.pop("problems", None)
         t1 = now()
         r["started"], r["finished"] = stamp(t0), stamp(t1)
         r["seconds"] = round((t1 - t0).total_seconds(), 1)
@@ -707,12 +839,14 @@ class Runner:
         text = read_text(log)
         if code is None:
             return self.result(gate, "fail", "no exit within %s s" % timeout, log=evidence_entry(log), binding="run")
-        problems, details, counts, skips = judge_text(text, gate.get("judge", {}), tok, exit_code=code)
+        problems, details, counts, skips = judge_text(text, gate.get("judge", {}), tok, exit_code=code,
+                                                      waivers=self.gate_waivers(gate), hits=self.hits.setdefault(gate["id"], []))
         details.insert(0, "exit %d; verdict read from the log" % code)
         run_s = round((now() - t_run).total_seconds(), 1)
         if lease:
             details.insert(1, "build lease: waited %.0f s for it, then held it %.0f s for this command" % (waited, run_s))
-        r = dict(log=evidence_entry(log), binding="run", details=details, counts=counts, run_s=run_s)
+        r = dict(log=evidence_entry(log), binding="run", details=details, counts=counts, run_s=run_s, judged=True,
+                 problems=problems)
         if lease:
             r["lease_wait_s"] = waited
         if skips:
@@ -740,20 +874,22 @@ class Runner:
         text = "\n".join(texts)
         judge = dict(gate.get("judge", {}))
         judge.pop("exit", None)
+        # Waivers are for this candidate's own logs, never a carried-over run's.
+        ws = self.gate_waivers(gate) if for_carry is None else []
         if judge.get("min_logs") and len(texts) < judge["min_logs"]:
             problems.append("%d log(s) given, the plan asks at least %d" % (len(texts), judge["min_logs"]))
         if judge.get("per_log"):
             # every log must pass on its own (one smoke summary per layout, say), not just the whole
             pr, de, co, sk = [], [], {}, []
             for p, t in zip(paths, texts):
-                a, b, c, d = judge_text(t, judge, tok)
+                a, b, c, d = judge_text(t, judge, tok, waivers=ws, hits=self.hits.setdefault(gate["id"], []))
                 pr += ["%s: %s" % (os.path.basename(p), x) for x in a]
                 de += ["%s: %s" % (os.path.basename(p), x) for x in b]
                 for k, v in c.items():
                     co[k] = co.get(k, 0) + v
                 sk += d
         else:
-            pr, de, co, sk = judge_text(text, judge, tok)
+            pr, de, co, sk = judge_text(text, judge, tok, waivers=ws, hits=self.hits.setdefault(gate["id"], []))
         problems += pr
         details += de
         counts.update(co)
@@ -792,7 +928,8 @@ class Runner:
                     and not self.cand.commit.startswith(declared):
                 problems.append("the inputs say this log is for %s, not this candidate" % declared)
         r = dict(evidence=entries, binding=binding, details=["intake: verdict read from %d log(s) made outside "
-                                                             "this run" % len(entries)] + details, counts=counts)
+                                                             "this run" % len(entries)] + details, counts=counts,
+                 judged=for_carry is None, problems=problems)
         if ev.get("note"):
             r["details"].append("note: " + ev["note"])
         if skips:
@@ -1234,6 +1371,24 @@ def render_md(rec):
         L += ["", "## Not ready", ""]
         L += ["- failed: %s" % x for x in s["failed"]]
         L += ["- %s" % x for x in s["not_ready"]]
+    if s.get("waived") or s.get("waivers_unmatched") or s.get("waivers_not_judged"):
+        # Waived items are listed apart from the gate table: an accepted known failure, never a silent pass.
+        L += ["", "## Waived items", "",
+              "Each is a recorded waiver (`%s`) that accepted one exact known failure of this candidate."
+              % ((rec["runner"].get("waivers") or {}).get("path") or "waivers"), "",
+              "| # | Gate | Waived | Matched | Approved | Reason |", "|---|---|---|---|---|---|"]
+        for x in s.get("waived", []):
+            L.append("| %d | %s | %s | %s | %s, %s | %s |" % (
+                x["n"], x["gate"], x["item"].replace("|", "\\|"), "; ".join(x["matched"]).replace("|", "\\|"),
+                x["approved_by"], x["date"], x["reason"].replace("|", "\\|")))
+        for x in s.get("waivers_unmatched", []):
+            L.append("| %d | %s | %s | **NOTHING: %s** | %s, %s | %s |" % (
+                x["n"], x["gate"], x["item"].replace("|", "\\|"), x["why"].replace("|", "\\|"), x["approved_by"],
+                x["date"], x["reason"].replace("|", "\\|")))
+        for x in s.get("waivers_not_judged", []):
+            L.append("| %d | %s | %s | not judged: %s | %s, %s | %s |" % (
+                x["n"], x["gate"], x["item"].replace("|", "\\|"), x["why"], x["approved_by"], x["date"],
+                x["reason"].replace("|", "\\|")))
     L += ["", "## Details", ""]
     for g in rec["gates"]:
         L.append("### %s: %s" % (g["id"], g.get("title") or ""))
@@ -1260,6 +1415,90 @@ def render_md(rec):
                                                      ",".join(map(str, c.get("buses") or [])) or "?", measured))
         L.append("")
     return "\n".join(L)
+
+
+# ----------------------------------------------------------------- waivers
+def waiver_item(w):
+    return ("test %s (%s)" % (w["test"], w["status"])) if w.get("test") is not None else "line \"%s\"" % w["line"]
+
+
+def waiver_card(w, why=None):
+    card = {"n": w["n"], "gate": w["gate"], "item": waiver_item(w), "reason": w["reason"],
+            "approved_by": w["approved_by"], "date": w["date"], "candidate": w["candidate"]}
+    for k in ("unmet", "exit", "note"):
+        if k in w:
+            card[k] = w[k]
+    if why:
+        card["why"] = why
+    return card
+
+
+def load_waivers(path, gates):
+    """The waiver file (schema brilliance-gate-waivers/1), kept in the candidate's run folder: each entry accepts one
+    exact known failure of one gate, with the reason, who approved it, the date and the candidate it is for. The
+    runner applies an entry only to an exact match, lists it under Waived items, and fails the record when an entry
+    matched nothing. A malformed file is a usage error: nothing is judged."""
+    doc = load_json(path, "waivers")
+    if doc.get("schema") != WAIVERS_SCHEMA:
+        raise UsageError("waivers schema %r, expected %s" % (doc.get("schema"), WAIVERS_SCHEMA))
+    entries = doc.get("waivers")
+    if not isinstance(entries, list) or not entries:
+        raise UsageError("waivers: 'waivers' is a non-empty list")
+    byid = {g["id"]: g for g in gates}
+    out, seen = [], set()
+    for n, w in enumerate(entries, 1):
+        def bad(why):
+            raise UsageError("waiver #%d: %s" % (n, why))
+        if not isinstance(w, dict):
+            bad("not an object")
+        extra = sorted(set(w) - WAIVER_KEYS)
+        if extra:
+            bad("unknown field(s) %s" % ", ".join(extra))
+        g = byid.get(w.get("gate"))
+        if g is None:
+            bad("gate %r is not in the plan" % w.get("gate"))
+        if g["kind"] not in ("command", "log"):
+            bad("gate %s is a %s gate; only command and log gates judge logs a waiver can match" % (g["id"], g["kind"]))
+        judge = g.get("judge", {})
+        has_test, has_line = w.get("test") is not None, w.get("line") is not None
+        if has_test == has_line:
+            bad("give exactly one of 'test' (a ctest result) or 'line' (a whole log line)")
+        if has_test:
+            if not isinstance(w["test"], str) or not w["test"].strip() or not isinstance(w.get("status"), str) \
+                    or not w["status"].strip():
+                bad("a test waiver gives the test's exact name and its ctest status (Failed, Skipped, Timeout, ...)")
+            if not judge.get("ctest"):
+                bad("gate %s does not parse ctest results" % g["id"])
+        else:
+            if not isinstance(w["line"], str) or not w["line"].strip() or "\n" in w["line"] or "status" in w:
+                bad("a line waiver gives one whole log line, and no status")
+            if not judge.get("forbid"):
+                bad("gate %s forbids no line" % g["id"])
+        for k in ("reason", "approved_by"):
+            if not isinstance(w.get(k), str) or not w[k].strip():
+                bad("no %s" % k)
+        try:
+            datetime.date.fromisoformat(w.get("date") or "")
+        except (TypeError, ValueError):
+            bad("date %r is not YYYY-MM-DD" % w.get("date"))
+        cand = w.get("candidate")
+        if not isinstance(cand, dict) or not (cand.get("commit") or cand.get("zip_sha256")) or set(cand) - {"commit", "zip_sha256"}:
+            bad("candidate is {\"commit\": <40 hex>} and/or {\"zip_sha256\": <64 hex>}")
+        if cand.get("commit") and not re.fullmatch(r"[0-9a-f]{40}", cand["commit"]):
+            bad("candidate commit is a full 40-hex commit id")
+        if cand.get("zip_sha256") and not re.fullmatch(r"[0-9a-fA-F]{64}", cand["zip_sha256"]):
+            bad("candidate zip_sha256 is 64 hex")
+        unmet = w.get("unmet", [])
+        if not isinstance(unmet, list) or any(p not in judge.get("require", []) for p in unmet):
+            bad("unmet lists require patterns exactly as gate %s's judge has them" % g["id"])
+        if "exit" in w and (g["kind"] != "command" or not isinstance(w["exit"], int) or isinstance(w["exit"], bool)):
+            bad("exit is an integer, and only for a command gate (a log gate's exit is not judged)")
+        key = (w["gate"], waiver_item(w))
+        if key in seen:
+            bad("repeats %s for %s" % (key[1], key[0]))
+        seen.add(key)
+        out.append(dict(w, n=n))
+    return out
 
 
 # ----------------------------------------------------------------- the plan
@@ -1338,12 +1577,20 @@ def main(argv=None):
     ap.add_argument("--keep-going", action="store_true", help="judge every gate after a failure")
     ap.add_argument("--resume", action="store_true", help="reuse passes in --out's record for the same candidate")
     ap.add_argument("--list", action="store_true", help="print the plan's gates and exit")
+    ap.add_argument("--waivers", default="", help="the candidate's recorded waivers (JSON, %s); else the "
+                                                 "inputs' 'waivers' path" % WAIVERS_SCHEMA)
     a = ap.parse_args(argv)
     try:
         plan = load_json(a.plan, "plan")
         gates = check_plan(plan)
         inputs = load_json(a.inputs, "inputs") if a.inputs else {}
         check_inputs(inputs, gates)
+        wpath = a.waivers or ""
+        if not wpath and inputs.get("waivers"):
+            wpath = inputs["waivers"]
+            if not os.path.isabs(wpath):
+                wpath = os.path.join(os.path.dirname(os.path.abspath(a.inputs)), wpath)
+        waivers = load_waivers(wpath, gates) if wpath else []
         if a.list:
             for g in gates:
                 print("%-24s %-9s class %s%s  %s" % (g["id"], g["kind"], g.get("class", "D"),
@@ -1356,7 +1603,8 @@ def main(argv=None):
                 ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
             except Exception:
                 pass
-        return Runner(a, plan, inputs, os.path.abspath(a.plan), os.path.abspath(a.inputs) if a.inputs else "").run()
+        return Runner(a, plan, inputs, os.path.abspath(a.plan), os.path.abspath(a.inputs) if a.inputs else "",
+                      waivers, os.path.abspath(wpath) if wpath else "").run()
     except UsageError as e:
         print("gate_runner: " + str(e), file=sys.stderr)
         return 3

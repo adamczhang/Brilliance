@@ -622,6 +622,12 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     int4* const ps = peer_base + (size_t)s_slot * slot_stride16;
     const int4* ms = my_base + (size_t)s_slot * slot_stride16;
     const long long md = r4d_archk_md(stage, my_base);   // the host mailbox's VRAM mirror (r4d_ar_seq.h)
+    /* Brilliance (the C1 gap): a host twin's waits end in a fault record, the loud stop, instead of
+     * spinning for ever on Windows; and its injection word (BRILLIANCE_AR_INJECT=arnorm:...), 0
+     * unless the switch is on. Both r4d_ar_seq.h. */
+    const unsigned int fop = md ? R4D_AR_OP_ARNORM : 0u;
+    const unsigned int injw = (unsigned int)drain >> R4D_AR_INJ_SHIFT;
+    drain &= (1 << R4D_AR_INJ_SHIFT) - 1;
     /* The slot is split as in the standalone compressed all-reduce: packed symbols from the base,
      * bf16 group scales from half way up. Group indices are global over the [M][n] message. */
     char* const p_pay = (char*)ps;
@@ -725,6 +731,19 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
                 Lpk[((size_t)c * ARQ_NWORD + wi) * ARQ_WV + lane] = acc[wi];
         }
     }
+    /* The injection's lose, dup and stuck (r4d_ar_seq.h): the block's first pushed dword goes out
+     * complemented. Thread 0 stored it (row r0's first word, or lane 0's first dword of chunk c00),
+     * so its own second store lands after the first. The check word keeps the intended sum. */
+    if (injw && tid == 0 && (R4D_AR_S1_INJ(injw, b, R4D_AR_INJ_LOSE) ||
+                             R4D_AR_S1_INJ(injw, b, R4D_AR_INJ_DUP) ||
+                             R4D_AR_S1_INJ(injw, b, R4D_AR_INJ_STUCK)) &&
+        (WIRE == 0 ? r1 > r0 : cpb > 0)) {
+        asm volatile("s_wait_storecnt 0x0" ::: "memory");
+        if constexpr (WIRE == 0)
+            ((unsigned int*)ps)[(size_t)r0 * (n >> 1)] = ~((const unsigned int*)x)[(size_t)r0 * (n >> 1)];
+        else
+            *(unsigned int*)(p_pay + (size_t)c00 * ARQ_CBYTES) = ~Lpk[(size_t)c00 * ARQ_NWORD * ARQ_WV];
+    }
     r4d_archk_put(hck, peer_flags, nbw, s_slot, (unsigned)b, sq);
     /* The drain modes are r4d_ar_oneshot_2rank_exact's, selected by the same variant table. */
     if (drain == 1) __threadfence_system();
@@ -732,13 +751,10 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     __syncthreads();
     if (tid == 0) {
         if (drain == 2) __threadfence_system();
-        arq_store_rel(&peer_flags[b], sq);
-        unsigned long long z = 0;
+        if (!(injw && R4D_AR_S1_INJ(injw, b, R4D_AR_INJ_NOFLAG))) arq_store_rel(&peer_flags[b], sq);
         /* A handshake that cannot complete is a lockstep violation; trap rather than sum a slot the
-         * peer never filled. */
-        while (r4d_ar_seq_behind(arq_load_acq(&my_flags[b]), sq)) {
-            if (++z > R4D_ARQ_SPIN_MAX) R4D_AR_GIVE_UP();
-        }
+         * peer never filled (a host twin on Windows records a fault instead, r4d_ar_seq.h). */
+        (void)r4d_ar_flag_wait(my_flags, nbw, (unsigned)b, sq, R4D_ARQ_SPIN_MAX, fop, s_slot);
     }
     __syncthreads();
     if (acq) __threadfence_system();
@@ -778,7 +794,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
                 }
             }
         }
-    });
+    }, fop);
     ms = r4d_archk_moved(ms, md);
     m_pay = r4d_archk_moved(m_pay, md);
     m_sc = r4d_archk_moved(m_sc, md);

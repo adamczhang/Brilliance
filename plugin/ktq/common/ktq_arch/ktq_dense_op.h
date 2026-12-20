@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance arch/common (v2.9.0), modified for KTQ.
 #ifndef KTQ_DENSE_OP_H
 #define KTQ_DENSE_OP_H
@@ -669,22 +671,26 @@ struct KtqAq {
      * and non-AR-fused TP2/TP4 steps (prefill, int8_verify, and overlap slices). */
     void declare_sandwich(RadBuilder* b, KtqAqBuf* ab, rad_buf x_res_buf, rad_buf branch_buf,
                           rad_weight gain, rad_weight w_post, rad_weight w_scalar,
-                          double eps_in, double wadd_in, bool allow_xb = true) {
+                          double eps_in, double wadd_in, bool allow_xb = true,
+                          double post_eps_in = 0.0) {
         if (!op || !b || !ab || !x_res_buf || !branch_buf || !gain || !w_post) return;
         std::vector<rad_weight> wts(s, s + KTQI_AQ_MAX_PLANES);
         wts.push_back(gain);
         wts.push_back(w_post);
         if (w_scalar) wts.push_back(w_scalar);
         const int has_scl = w_scalar ? 1 : 0;
+        const bool custom_post_eps = post_eps_in > 0.0 && post_eps_in != eps_in;
         for (int xb = 0; xb < 2; ++xb) {
             if (xb && (!allow_xb || !all_mad || !ktq_aq_xb_enabled() || !ab->name_xb)) continue;
             const int64_t mx = xb ? std::min<int64_t>(max_tok, KTQI_AQ_XB_ISSUE_ROWS) : max_tok;
             if (xb && (ab->rows_xb < mx || ab->width_xb < ktqi_aq_xb_row_bytes(K, planes))) continue;
-            RadParam p[] = { RAD_RANGE("M", 1, mx), RAD_INT("K", K), RAD_INT("planes", planes),
-                             RAD_STR("pre", "rmsnorm"), RAD_F64("eps", eps_in), RAD_F64("wadd", wadd_in),
-                             RAD_INT("res", 1), RAD_INT("post", 1), RAD_INT("scale", has_scl),
-                             RAD_STR("form", "xb") };
-            const rad_op o = rad_decl_op(b, KTQI_OP_ACTQ, p, xb ? 10 : 9, wts.data(), (int)wts.size());
+            RadParam p[11] = { RAD_RANGE("M", 1, mx), RAD_INT("K", K), RAD_INT("planes", planes),
+                               RAD_STR("pre", "rmsnorm"), RAD_F64("eps", eps_in), RAD_F64("wadd", wadd_in),
+                               RAD_INT("res", 1), RAD_INT("post", 1), RAD_INT("scale", has_scl) };
+            int np = 9;
+            if (custom_post_eps) p[np++] = RAD_F64("post_eps", post_eps_in);
+            if (xb) p[np++] = RAD_STR("form", "xb");
+            const rad_op o = rad_decl_op(b, KTQI_OP_ACTQ, p, np, wts.data(), (int)wts.size());
             if (!o || !rad_op_resolved(b, o)) continue;
             rad_buf out = aq;
             if (xb) {

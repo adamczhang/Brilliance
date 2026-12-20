@@ -1,5 +1,5 @@
-/* SPDX-License-Identifier: Apache-2.0 */
-/* Copyright 2026 keptn42 and the radiance contributors */
+/* SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42 */
 /* embed_packed.cpp -- host kernel, schema, shape, and layout hooks for `embed_lookup_packed`. */
 #include "embed_packed.h"
 #include "ktq_hpack.h"

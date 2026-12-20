@@ -617,6 +617,104 @@ def main():
     p, rec = run(tmp, "steps-none", bad, None, zpath, pkg)
     check("a step in a plan without steps exits 3", p.returncode == 3 and rec is None, p.stdout + p.stderr)
 
+    # 9. waivers: a recorded acceptance of one exact known failure (2026.12.19: the judged plan copies retired) ---
+    print("9. waivers: exact matches only, listed apart, a waiver that matches nothing fails")
+    known = "FAIL stale list: share\\recipes\\nano.recipe"
+    pc_log = write(os.path.join(logs, "pc-known.log"), "PASS unzip %s\n%s\n1 check(s) FAILED\n"
+                   % (os.path.basename(zpath), known))
+    pc_extra = write(os.path.join(logs, "pc-extra.log"), "PASS unzip %s\n%s\nFAIL another\n2 check(s) FAILED\n"
+                     % (os.path.basename(zpath), known))
+    suite_known = write(os.path.join(logs, "suite-known.log"),
+                        open(bad_log, encoding="utf-8").read().replace(
+                            "\t 85 - vhead_test (Skipped)\n", "\t 85 - vhead_test (Skipped)\n\t 99 - new_device_test (Skipped)\n"))
+    suite_extra = write(os.path.join(logs, "suite-extra.log"),
+                        open(suite_known, encoding="utf-8").read().replace("1 tests failed", "2 tests failed")
+                        .replace("\t 7 - terms_test (Failed)\n", "\t 7 - terms_test (Failed)\n\t 8 - util_test (Failed)\n"))
+    who = {"reason": "known, fixed next", "approved_by": "the manager", "date": "2026-12-19",
+           "candidate": {"commit": COMMIT}}
+    W = [dict(gate="pkgcheck", line=known, unmet=["^every check passed$"], **who),
+         dict(gate="suite", test="terms_test", status="Failed", **who),
+         dict(gate="suite", test="new_device_test", status="Skipped", **who)]
+    plan = base_plan([pkgcheck_gate, suite_gate])
+
+    def wrun(tag, waivers, pc=pc_log, suite=suite_known, extra=(), plan=plan, inputs_extra=None):
+        wp = wjson(os.path.join(tmp, tag + "-waivers.json"), {"schema": "brilliance-gate-waivers/1", "waivers": waivers})
+        ids = {g["id"] for g in plan["gates"]}
+        inputs = {"evidence": {k: v for k, v in (("pkgcheck", {"log": pc}), ("suite", {"log": suite})) if k in ids}}
+        inputs.update(inputs_extra or {})
+        return run(tmp, tag, plan, inputs, zpath, extra=["--waivers", wp, "--keep-going"] + list(extra))
+
+    p, rec = run(tmp, "w-none", plan, {"evidence": {"pkgcheck": {"log": pc_log}, "suite": {"log": suite_known}}}, zpath,
+                 extra=["--keep-going"])
+    check("without waivers both known failures fail", rec and gate(rec, "pkgcheck")["verdict"] == "fail"
+          and gate(rec, "suite")["verdict"] == "fail")
+    p, rec = wrun("w-pass", W)
+    check("the waived record is ready (exit 0)", p.returncode == 0 and rec and rec["summary"]["verdict"] == "ready",
+          p.stdout + p.stderr)
+    check("each waived gate says so in its reason, never a plain pass",
+          rec and all(gate(rec, g)["verdict"] == "pass" and "waived item" in gate(rec, g)["reason"]
+                      for g in ("pkgcheck", "suite")), rec and str([gate(rec, g)["reason"] for g in ("pkgcheck", "suite")]))
+    check("the record lists the three waived items with what each matched",
+          rec and [(x["n"], x["gate"]) for x in rec["summary"]["waived"]] == [(1, "pkgcheck"), (2, "suite"), (3, "suite")]
+          and any("unmet require" in m for m in rec["summary"]["waived"][0]["matched"]), rec and str(rec["summary"]))
+    md = open(os.path.join(tmp, "w-pass", "out", "EVIDENCE.md"), encoding="utf-8").read() if rec else ""
+    check("EVIDENCE.md has a Waived items section naming the line, the tests and the approver",
+          "## Waived items" in md and "stale list" in md and "test terms_test (Failed)" in md and "the manager, 2026-12-19" in md)
+    check("the record hashes the waiver file", rec and len((rec["runner"].get("waivers") or {}).get("sha256", "")) == 64)
+    p, rec = wrun("w-extra", W, pc_extra, suite_extra)
+    check("an extra FAIL line still fails the waived gate", rec and gate(rec, "pkgcheck")["verdict"] == "fail"
+          and "FAIL another" in gate(rec, "pkgcheck")["reason"], rec and gate(rec, "pkgcheck")["reason"])
+    check("an extra failed test still fails, named alone", rec and gate(rec, "suite")["verdict"] == "fail"
+          and "util_test" in gate(rec, "suite")["reason"] and "terms_test" not in gate(rec, "suite")["reason"],
+          rec and gate(rec, "suite")["reason"])
+    p, rec = wrun("w-unused", W + [dict(gate="suite", test="vhead_test", status="Failed", **who)])
+    check("a waiver that matches nothing fails its gate and the record", p.returncode == 1 and rec
+          and gate(rec, "suite")["verdict"] == "fail" and "#4" in gate(rec, "suite")["reason"]
+          and "matched nothing" in gate(rec, "suite")["reason"] and "waivers" in rec["summary"]["failed"],
+          rec and gate(rec, "suite")["reason"])
+    md = open(os.path.join(tmp, "w-unused", "out", "EVIDENCE.md"), encoding="utf-8").read() if rec else ""
+    check("EVIDENCE.md marks the unmatched waiver", "**NOTHING:" in md)
+    sub = [dict(W[0], line=known[:-7])] + W[1:]
+    p, rec = wrun("w-substring", sub)
+    check("a line waiver must match the whole line", rec and gate(rec, "pkgcheck")["verdict"] == "fail"
+          and "matched nothing" in gate(rec, "pkgcheck")["reason"])
+    p, rec = wrun("w-status", [W[0], dict(W[1], status="Timeout"), W[2]])
+    check("a test waiver must match the ctest status", rec and gate(rec, "suite")["verdict"] == "fail"
+          and "terms_test" in gate(rec, "suite")["reason"])
+    p, rec = wrun("w-unmet-met", [dict(W[0], unmet=["^every check passed$"])], pc=bound_log,
+                  plan=base_plan([pkgcheck_gate]))
+    check("a waiver whose line is absent matches nothing", rec and gate(rec, "pkgcheck")["verdict"] == "fail")
+    p, rec = wrun("w-other", [dict(W[0], candidate={"commit": OLD_COMMIT})], plan=base_plan([pkgcheck_gate]))
+    check("a waiver for another candidate is an error", rec and gate(rec, "pkgcheck")["verdict"] == "error"
+          and "another" not in gate(rec, "pkgcheck")["reason"] and OLD_COMMIT in gate(rec, "pkgcheck")["reason"])
+    p, rec = wrun("w-only", W, extra=["--only", "suite"])
+    check("--only leaving a waiver's gate out reports it as not judged, not as a failure",
+          rec and [x["n"] for x in rec["summary"]["waivers_not_judged"]] == [1] and "waivers" not in rec["summary"]["failed"]
+          and gate(rec, "suite")["verdict"] == "pass", rec and str(rec["summary"]))
+    p, rec = run(tmp, "w-inputs", plan, {"evidence": {"pkgcheck": {"log": pc_log}, "suite": {"log": suite_known}},
+                                         "waivers": "../w-pass-waivers.json"}, zpath)
+    check("the inputs may name the waiver file, relative to themselves", p.returncode == 0 and rec
+          and len(rec["summary"]["waived"]) == 3, p.stdout + p.stderr)
+    cplan = base_plan([cmd_gate("cmdk", "print('FAIL known one'); raise SystemExit(1)",
+                                {"exit": 0, "forbid": ["^FAIL "]})])
+    p, rec = wrun("w-exit", [dict(who, gate="cmdk", line="FAIL known one", exit=1)], plan=cplan)
+    check("a command gate's waiver names the exit its failure leaves", rec and gate(rec, "cmdk")["verdict"] == "pass",
+          rec and gate(rec, "cmdk")["reason"])
+    p, rec = wrun("w-noexit", [dict(who, gate="cmdk", line="FAIL known one")], plan=cplan)
+    check("... without it the exit still fails the gate", rec and gate(rec, "cmdk")["verdict"] == "fail"
+          and "exit 1" in gate(rec, "cmdk")["reason"])
+    for tag, bad in (("w-noapprover", [dict(W[0], approved_by="")]),
+                     ("w-nodate", [dict(W[0], date="19 Dec")]),
+                     ("w-badunmet", [dict(W[0], unmet=["^every check$"])]),
+                     ("w-badgate", [dict(W[0], gate="nope")]),
+                     ("w-logexit", [dict(W[0], exit=1)]),
+                     ("w-both", [dict(W[1], line="x")]),
+                     ("w-dup", [W[1], W[1]]),
+                     ("w-unknown", [dict(W[0], scope="all")])):
+        p, rec = wrun(tag, bad)
+        check("a malformed waiver file exits 3, nothing judged (%s)" % tag[2:], p.returncode == 3 and rec is None,
+              p.stdout + p.stderr)
+
     if not FAILS:
         shutil.rmtree(tmp, ignore_errors=True)
     print("gate_runner_test: %d failed" % len(FAILS))

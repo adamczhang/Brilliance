@@ -2,12 +2,12 @@ Brilliance: what this tree changes in Radiance
 
 Brilliance is a fork of Radiance (https://codeberg.org/StillDeadcode/radiance), under the
 Apache License 2.0 (LICENSE; NOTICE credits Radiance's authors). This tree is upstream's
-commit fb0b4a3cfdf4f810592f1bdb3d02dd1f10fa8949 plus the Windows port.
+commit 127f164786e107d2c93c7021d9711db1c06a4a43 plus the Windows port.
 As section 4(b) of the licence asks, this file states which of upstream's files Brilliance
-has changed: the 685 listed under "Modified" carry changes made for Brilliance. Files under
+has changed: the 711 listed under "Modified" carry changes made for Brilliance. Files under
 "Added" are Brilliance's own. Every other file is upstream's, unchanged.
 
-Modified (685)
+Modified (711)
 
   .gitignore
   CMakeLists.txt
@@ -117,6 +117,7 @@ Modified (685)
   core/mem/ckpt_store.h
   core/mem/kv.cpp
   core/mem/kv.h
+  core/mem/kvtier.cpp
   core/mem/pools.cpp
   core/mem/pools.h
   core/mem/prefix.cpp
@@ -226,6 +227,8 @@ Modified (685)
   core/util/json.h
   core/util/rad_util.cpp
   core/util/stallwatch.cpp
+  dashboard/THIRD-PARTY-LICENSES.txt
+  dashboard/package-lock.json
   dashboard/src/App.tsx
   dashboard/src/lib/api.ts
   dashboard/src/lib/format.ts
@@ -236,6 +239,10 @@ Modified (685)
   data/kbench_rows/kbench_rows_kernels_libr4d.txt
   data/kbench_rows/kbench_rows_kernels_moe_libr4d.txt
   data/kernels_moe.rkb
+  data/recipes/nemochonk-nano-iq8r-head.recipe
+  data/recipes/nemochonk-nano-iq8r.recipe
+  data/recipes/nemochonk-nano-native.recipe
+  deploy/chat-templates/mistrallarge5.jinja
   docs/ARCHITECTURES.md
   docs/GUIDE.md
   docs/MULTIMODEL.md
@@ -263,7 +270,6 @@ Modified (685)
   libavx/avx_common.h
   libavx/avx_dispatch.cpp
   libavx/avx_dsa.cpp
-  libavx/avx_elementwise.cpp
   libavx/avx_ernie.cpp
   libavx/avx_glm.cpp
   libavx/avx_had.h
@@ -442,6 +448,7 @@ Modified (685)
   libr4d/isa/wmmamix.hip
   libr4d/isa/wmmapeak.hip
   libr4d/r4d.h
+  libr4d/r4d_ar_arc2.h
   libr4d/r4d_ar_entry.hip
   libr4d/r4d_ar_gather_2rank.hip
   libr4d/r4d_ar_gather_Nrank.hip
@@ -459,12 +466,16 @@ Modified (685)
   libr4d/r4d_ar_twoshot_4rank_coded_u4.h
   libr4d/r4d_ar_twoshot_Nrank_exact.hip
   libr4d/r4d_ar_wide.h
+  libr4d/r4d_ar_wres.h
+  libr4d/r4d_ar_wres_i8g.h
+  libr4d/r4d_ar_wres_i8g.hip
   libr4d/r4d_args.h
   libr4d/r4d_attn_args.h
   libr4d/r4d_attn_decode_h256_gqa6.hip
   libr4d/r4d_attn_dense_bf16.hip
   libr4d/r4d_attn_dense_rope_h64.hip
   libr4d/r4d_attn_gen.hip
+  libr4d/r4d_attn_mqa_sparse_h256.hip
   libr4d/r4d_attn_paged_gqa8.hip
   libr4d/r4d_attn_paged_h128_gqa2w.hip
   libr4d/r4d_attn_paged_h128_gqa4.hip
@@ -501,6 +512,7 @@ Modified (685)
   libr4d/r4d_fwht.h
   libr4d/r4d_gdn_chunk_scan_k128_v128_c64_bf16.hip
   libr4d/r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip
+  libr4d/r4d_gdp.hip
   libr4d/r4d_gemm_bf16_nt_m64.hip
   libr4d/r4d_gemm_bf16_nt_tiled.hip
   libr4d/r4d_gemm_bf16x12_nt_m64.hip
@@ -537,6 +549,7 @@ Modified (685)
   libr4d/r4d_moe_iqr.hip
   libr4d/r4d_moe_mxfp4.hip
   libr4d/r4d_moe_sort.h
+  libr4d/r4d_nemochonk_elem_bf16.hip
   libr4d/r4d_nemotron_bf16.hip
   libr4d/r4d_plugin.h
   libr4d/r4d_qk_norm_rope_gate.hip
@@ -546,7 +559,9 @@ Modified (685)
   libr4d/r4d_qsa_work_pool_tail_bf16.hip
   libr4d/r4d_quant_act_fp8.hip
   libr4d/r4d_quant_args.h
+  libr4d/r4d_quant_pow2_e4m3.hip
   libr4d/r4d_rmsnorm_quant_i8.hip
+  libr4d/r4d_router_sigmoid.hip
   libr4d/r4d_rows.cpp
   libr4d/r4d_sam_attn_bf16.hip
   libr4d/r4d_selftest.cpp
@@ -558,7 +573,6 @@ Modified (685)
   libref/ref_collective.cpp
   libref/ref_common.h
   libref/ref_dsa.cpp
-  libref/ref_elementwise.cpp
   libref/ref_gemm.cpp
   libref/ref_glm.cpp
   libref/ref_hca.cpp
@@ -596,6 +610,7 @@ Modified (685)
   tests/dashboard_test.cpp
   tests/data/chat/golden/cases.json
   tests/decision_e2e.h
+  tests/declare_matrix_test.cpp
   tests/deepseek41_test.cpp
   tests/device_test.cpp
   tests/device_test_util.h
@@ -613,6 +628,8 @@ Modified (685)
   tests/format_test.cpp
   tests/front_test.cpp
   tests/gbnf_test.cpp
+  tests/gdp_device_test.cpp
+  tests/gen/mk_sdsa_golden.py
   tests/gen_lora_test.cpp
   tests/generator_lora_engine_test.cpp
   tests/glm5next_test.cpp
@@ -628,6 +645,10 @@ Modified (685)
   tests/kernel_table_selftest.cpp
   tests/loader_transfer_test.cpp
   tests/mem_test.cpp
+  tests/mistrallarge5_chat_test.cpp
+  tests/mistrallarge5_moe_test.cpp
+  tests/mistrallarge5_sdsa_test.cpp
+  tests/mistrallarge5_test.cpp
   tests/mm_test.cpp
   tests/mtp_rrs_test.cpp
   tests/museglimmer_test.cpp
@@ -656,6 +677,7 @@ Modified (685)
   tests/sample_test.cpp
   tests/sched_fakes.h
   tests/sched_test.cpp
+  tests/sdsa_device_test.cpp
   tests/server_test.cpp
   tests/shape_test.cpp
   tests/shard_auto_test.cpp
@@ -672,6 +694,7 @@ Modified (685)
   tests/util_test.cpp
   tests/vhead_test.py
   tests/videos_test.cpp
+  tests/voxcpm2_arch_test.cpp
   tests/wire_test.cpp
   tests/work_counter.h
   tools/CMakeLists.txt
@@ -682,6 +705,7 @@ Modified (685)
   tools/kbench_core.cpp
   tools/kbench_core.h
   tools/kbench_timer.cpp
+  tools/mistrallarge5_chat_check.py
   tools/rad_add_vision.cpp
   tools/rad_convert.cpp
   tools/rad_gbnf_check.cpp
@@ -690,12 +714,14 @@ Modified (685)
   tools/rad_schemas.cpp
   tools/rad_sidecar.cpp
   tools/rad_tokcheck.cpp
+  tools/tekken_ref.py
+  tools/tekken_to_hf.py
   tools/vhead.py
   vendor/SHA256SUMS
   vendor/UPSTREAM
   vendor/llama/src/unicode.cpp
 
-Added (1242)
+Added (1378)
 
   .gitattributes
   .github/ISSUE_TEMPLATE/bug_report.yml
@@ -782,10 +808,8 @@ Added (1242)
   data/recipes/hy4-flash-w5nl64-rtn.recipe
   data/recipes/hy4-flash-w6nl64-rtn.recipe
   data/recipes/inkling2-mini-i8-experts.recipe
-  data/recipes/nemochonk-nano-iq8r.recipe
-  data/recipes/relic-y2k-20b-iq8r-v4.recipe
-  deploy/chat-templates/mistrallarge5.jinja
   docs/DEEPSEEK-COMPUTER-USE.md
+  docs/GGUF-CODER.md
   docs/GUIDE-BRILLIANCE.md
   docs/HC-CASCADE.md
   docs/HY4FLASH-QUANT.md
@@ -796,13 +820,14 @@ Added (1242)
   docs/WINDOWS-CORE.md
   docs/img/banner.png
   docs/img/contributors.svg
+  docs/img/radiance-devs.svg
   libavx/avx_ngram_pf.h
   libr3d/r3d_attn_dense_rope_h64.hip
   libr3d/r3d_attn_kv_sink_shim.hip
+  libr3d/r3d_qsa_union.h
   libr3d/r3d_vsa_fp8.h
   libr3d/r3d_vsa_shim.hip
   libr4d/r4d_ar4_weights.h
-  libr4d/r4d_ar_arc2.h
   libr4d/r4d_ar_diagnostics.h
   libr4d/r4d_ar_init_inject.h
   libr4d/r4d_ar_rv.h
@@ -836,6 +861,71 @@ Added (1242)
   plugin/ernie55/libr4d_ernie55/r4d_ernie55_rows.cpp
   plugin/ernie55/merge_upstream.py
   plugin/ernie55/overlay.tsv
+  plugin/gguf-on-radiance/CMakeLists.txt
+  plugin/gguf-on-radiance/LICENSE
+  plugin/gguf-on-radiance/LICENSE.llama-cpp
+  plugin/gguf-on-radiance/NOTICE
+  plugin/gguf-on-radiance/NOTICE.radiance
+  plugin/gguf-on-radiance/THIRD_PARTY.md
+  plugin/gguf-on-radiance/UPSTREAM.md
+  plugin/gguf-on-radiance/plugins/ggufimport/gguf_src.h
+  plugin/gguf-on-radiance/plugins/ggufimport/ggufimport.cpp
+  plugin/gguf-on-radiance/plugins/q4g_kernels/LICENSE.llama-cpp
+  plugin/gguf-on-radiance/plugins/q4g_kernels/LICENSE.radiance
+  plugin/gguf-on-radiance/plugins/q4g_kernels/NOTICE
+  plugin/gguf-on-radiance/plugins/q4g_kernels/NOTICE.radiance
+  plugin/gguf-on-radiance/plugins/q4g_kernels/q4g_dev.h
+  plugin/gguf-on-radiance/plugins/q4g_kernels/q4g_gemv_body.inc
+  plugin/gguf-on-radiance/plugins/q4g_kernels/q4g_hc.hip
+  plugin/gguf-on-radiance/plugins/q4g_kernels/q4g_kernels.hip
+  plugin/gguf-on-radiance/plugins/q4g_kernels/q4g_layout.cpp
+  plugin/gguf-on-radiance/plugins/q4g_kernels/q4g_plugin.cpp
+  plugin/gguf-on-radiance/plugins/q4g_kernels/q4g_rerank.h
+  plugin/gguf-on-radiance/plugins/q4g_kernels/q4g_rows.h
+  plugin/gguf-on-radiance/plugins/q4g_kernels/q4g_sb2.h
+  plugin/gguf-on-radiance/plugins/q4g_kernels/q4g_schema.h
+  plugin/gguf-on-radiance/plugins/q4g_kernels/q4g_shapes.h
+  plugin/gguf-on-radiance/plugins/q4g_kernels/q4g_wm_body.inc
+  plugin/gguf-on-radiance/plugins/q4g_kernels/q4g_wmma.h
+  plugin/gguf-on-radiance/plugins/q4g_kernels/q4g_wmma.hip
+  plugin/gguf-on-radiance/plugins/q4g_kernels/r4d_args.h
+  plugin/gguf-on-radiance/plugins/q4g_kernels/r4d_common.h
+  plugin/gguf-on-radiance/plugins/q4g_kernels/r4d_emit.h
+  plugin/gguf-on-radiance/plugins/q4g_kernels/r4d_fwht.h
+  plugin/gguf-on-radiance/plugins/q4g_kernels/r4d_q8.h
+  plugin/gguf-on-radiance/plugins/q4g_ref/q4g_ref.cpp
+  plugin/gguf-on-radiance/plugins/qwen4exp_gguf/LICENSE.radiance
+  plugin/gguf-on-radiance/plugins/qwen4exp_gguf/arch/q4g_fold_types.h
+  plugin/gguf-on-radiance/plugins/qwen4exp_gguf/arch/rad_block_attn_gated_q.h
+  plugin/gguf-on-radiance/plugins/qwen4exp_gguf/arch/rad_block_gdn_q.h
+  plugin/gguf-on-radiance/plugins/qwen4exp_gguf/arch/rad_block_moe_q.h
+  plugin/gguf-on-radiance/plugins/qwen4exp_gguf/q4g_ngram_warm.h
+  plugin/gguf-on-radiance/plugins/qwen4exp_gguf/qwen4exp_gguf.cpp
+  plugin/gguf-on-radiance/plugins/qwen4exp_gguf/rad_block_mtp_hc.h
+  plugin/gguf-on-radiance/plugins/qwen4exp_gguf/rad_block_ple.h
+  plugin/gguf-on-radiance/plugins/qwen4exp_gguf/rad_qsa.h
+  plugin/gguf-on-radiance/tests/CMakeLists.txt
+  plugin/gguf-on-radiance/tests/layout_hook_test.cpp
+  plugin/gguf-on-radiance/tests/pack_blocks.cpp
+  plugin/gguf-on-radiance/tests/pack_windows_test.py
+  plugin/gguf-on-radiance/tests/q4g_device_test.cpp
+  plugin/gguf-on-radiance/tests/rerank_cases.h
+  plugin/gguf-on-radiance/tests/rerank_ref_test.cpp
+  plugin/gguf-on-radiance/tests/sb2_roundtrip.cpp
+  plugin/gguf-on-radiance/tests/stub_kernels.cpp
+  plugin/gguf-on-radiance/tools/PACK_WINDOWS.md
+  plugin/gguf-on-radiance/tools/drafter.py
+  plugin/gguf-on-radiance/tools/gguflib.py
+  plugin/gguf-on-radiance/tools/pack_windows.py
+  plugin/gguf-on-radiance/tools/skeleton.py
+  plugin/gguf-on-radiance/tools/tokenizer.py
+  plugin/gguf-on-radiance/tools/vision.py
+  plugin/gguf-on-radiance/vendor/libquant/LICENSE.radiance
+  plugin/gguf-on-radiance/vendor/libquant/README.md
+  plugin/gguf-on-radiance/vendor/libquant/lq_ggml_planes.cpp
+  plugin/gguf-on-radiance/vendor/libquant/lq_ggml_planes.h
+  plugin/gguf-on-radiance/vendor/libquant/lq_ggml_port.h
+  plugin/gguf-on-radiance/vendor/libquant/lq_ggml_tables.cpp
   plugin/gpu-raid0/UPSTREAM.md
   plugin/ktq/CMakeLists.txt
   plugin/ktq/LICENSE
@@ -851,7 +941,6 @@ Added (1242)
   plugin/ktq/common/ktq_arch/rad_block_dflash2_ktq.h
   plugin/ktq/common/ktq_arch/rad_block_mlp_ktq.h
   plugin/ktq/common/ktq_arch/rad_block_moe_q_ktq.h
-  plugin/ktq/common/ktq_arch/rad_pipe_relay.h
   plugin/ktq/common/ktqimport/common/ktq_decode.c
   plugin/ktq/common/ktqimport/common/ktq_decode.h
   plugin/ktq/common/ktqimport/common/ktq_hpack.c
@@ -863,10 +952,17 @@ Added (1242)
   plugin/ktq/common/ktqimport/include/ktqi_encoding.h
   plugin/ktq/common/ktqimport/include/ktqi_moe_abi.h
   plugin/ktq/common/ktqimport/include/ktqi_rerank.h
+  plugin/ktq/common/r4d/r4d_ar_seq.h
+  plugin/ktq/common/r4d/r4d_args.h
+  plugin/ktq/common/r4d/r4d_common.h
+  plugin/ktq/common/r4d/r4d_dt16.h
+  plugin/ktq/common/r4d/r4d_emit.h
+  plugin/ktq/common/r4d/r4d_fwht.h
+  plugin/ktq/common/r4d/r4d_q8.h
+  plugin/ktq/common/r4d_chain.h
   plugin/ktq/common/tests/arch_fakes.h
   plugin/ktq/common/tests/ktq_arch_m1_test.cpp
   plugin/ktq/common/tests/oot_claim_stubs.cpp
-  plugin/ktq/common/tests/pipe_relay_test.cpp
   plugin/ktq/common/tests/rad_test.h
   plugin/ktq/plugins/bailing_ktq/CMakeLists.txt
   plugin/ktq/plugins/bailing_ktq/README.md
@@ -945,6 +1041,66 @@ Added (1242)
   plugin/ktq/plugins/ktqi/tests/test_r16.hip
   plugin/ktq/plugins/ktqi/tests/test_rerank.hip
   plugin/ktq/plugins/ktqi/tests/test_twopass.hip
+  plugin/ktq/plugins/libr4d_bailing/CMakeLists.txt
+  plugin/ktq/plugins/libr4d_bailing/README.md
+  plugin/ktq/plugins/libr4d_bailing/r4d_args.h
+  plugin/ktq/plugins/libr4d_bailing/r4d_chain.h
+  plugin/ktq/plugins/libr4d_bailing/r4d_common.h
+  plugin/ktq/plugins/libr4d_bailing/r4d_emit.h
+  plugin/ktq/plugins/libr4d_bailing/r4d_plugin.h
+  plugin/ktq/plugins/libr4d_bailing/r4d_router_group_scatter.hip
+  plugin/ktq/plugins/libr4d_bailing/r4d_rows.cpp
+  plugin/ktq/plugins/libr4d_bailing/r4d_shapes.cpp
+  plugin/ktq/plugins/libr4d_bailing/tests/libr4d_bailing_claim_test.cpp
+  plugin/ktq/plugins/libr4d_bailing/tests/libr4d_bailing_gpu_test.hip
+  plugin/ktq/plugins/libr4d_bailing/tests/libr4d_bailing_host_test.cpp
+  plugin/ktq/plugins/libr4d_bailing/tests/libr4d_bailing_schema_probe.cpp
+  plugin/ktq/plugins/libr4d_museglimmer/CMakeLists.txt
+  plugin/ktq/plugins/libr4d_museglimmer/README.md
+  plugin/ktq/plugins/libr4d_museglimmer/r4d_ar_seq.h
+  plugin/ktq/plugins/libr4d_museglimmer/r4d_args.h
+  plugin/ktq/plugins/libr4d_museglimmer/r4d_chain.h
+  plugin/ktq/plugins/libr4d_museglimmer/r4d_common.h
+  plugin/ktq/plugins/libr4d_museglimmer/r4d_emit.h
+  plugin/ktq/plugins/libr4d_museglimmer/r4d_muse_ar_sandwich.hip
+  plugin/ktq/plugins/libr4d_museglimmer/r4d_muse_elem.hip
+  plugin/ktq/plugins/libr4d_museglimmer/r4d_muse_qk_norm_rope_kv.hip
+  plugin/ktq/plugins/libr4d_museglimmer/r4d_plugin.h
+  plugin/ktq/plugins/libr4d_museglimmer/r4d_rows.cpp
+  plugin/ktq/plugins/libr4d_museglimmer/r4d_shapes.cpp
+  plugin/ktq/plugins/libr4d_museglimmer/tests/libr4d_museglimmer_claim_test.cpp
+  plugin/ktq/plugins/libr4d_museglimmer/tests/libr4d_museglimmer_gpu_test.hip
+  plugin/ktq/plugins/libr4d_nemochonk/CMakeLists.txt
+  plugin/ktq/plugins/libr4d_nemochonk/LICENSE
+  plugin/ktq/plugins/libr4d_nemochonk/NOTICE
+  plugin/ktq/plugins/libr4d_nemochonk/r4d_ar_wres_write.hip
+  plugin/ktq/plugins/libr4d_nemochonk/r4d_draft_ids_remap.hip
+  plugin/ktq/plugins/libr4d_nemochonk/r4d_gdp_post_i8g.hip
+  plugin/ktq/plugins/libr4d_nemochonk/r4d_gdp_update_rsplit.hip
+  plugin/ktq/plugins/libr4d_nemochonk/r4d_gemm_f32_wmma.hip
+  plugin/ktq/plugins/libr4d_nemochonk/r4d_layernorm_bf16.hip
+  plugin/ktq/plugins/libr4d_nemochonk/r4d_moe_mxfp4_decode.hip
+  plugin/ktq/plugins/libr4d_nemochonk/r4d_mqa_sparse_pair_h256.hip
+  plugin/ktq/plugins/libr4d_nemochonk/r4d_mtp_fused.hip
+  plugin/ktq/plugins/libr4d_nemochonk/r4d_ple_conv_w4_bf16.hip
+  plugin/ktq/plugins/libr4d_nemochonk/r4d_plugin.h
+  plugin/ktq/plugins/libr4d_nemochonk/r4d_relu2_quant.hip
+  plugin/ktq/plugins/libr4d_nemochonk/r4d_router_sigmoid_fused.hip
+  plugin/ktq/plugins/libr4d_nemochonk/r4d_rows.cpp
+  plugin/ktq/plugins/libr4d_nemochonk/r4d_sdsa_fused.hip
+  plugin/ktq/plugins/libr4d_nemochonk/r4d_shapes.cpp
+  plugin/ktq/plugins/libr4d_nemochonk/r4d_upstream_tamas.hip
+  plugin/ktq/plugins/libr4d_nemochonk/r4d_wres_fused.hip
+  plugin/ktq/plugins/libr4d_nemochonk/tests/libr4d_nemochonk_claim_test.cpp
+  plugin/ktq/plugins/libr4d_nemochonk/tests/libr4d_nemochonk_gpu_test.hip
+  plugin/ktq/plugins/libr4d_nemochonk/tests/libr4d_nemochonk_schema_probe.cpp
+  plugin/ktq/plugins/museglimmer_ktq/CMakeLists.txt
+  plugin/ktq/plugins/museglimmer_ktq/README.md
+  plugin/ktq/plugins/museglimmer_ktq/museglimmer_ktq.cpp
+  plugin/ktq/plugins/museglimmer_ktq/rad_block_museglimmer_vision_ktq.h
+  plugin/ktq/plugins/museglimmer_ktq/rad_museglimmer_chat_ktq.h
+  plugin/ktq/plugins/museglimmer_ktq/tests/museglimmer_ktq_claim_test.cpp
+  plugin/ktq/plugins/museglimmer_ktq/tests/museglimmer_ktq_test.cpp
   plugin/ktq/plugins/nemochonk_ktq/CMakeLists.txt
   plugin/ktq/plugins/nemochonk_ktq/chat.h
   plugin/ktq/plugins/nemochonk_ktq/nemochonk_ktq.cpp
@@ -953,6 +1109,9 @@ Added (1242)
   plugin/ktq/plugins/nemochonk_ktq/rad_block_ml5_mtp.h
   plugin/ktq/plugins/nemochonk_ktq/rad_block_sdsa.h
   plugin/ktq/plugins/nemochonk_ktq/rad_block_wide_resid.h
+  plugin/ktq/plugins/nemochonk_ktq/rad_ml5_linear.h
+  plugin/ktq/plugins/nemochonk_ktq/tests/nemochonk_ktq_claim_test.cpp
+  plugin/ktq/plugins/nemochonk_ktq/tests/nemochonk_ktq_test.cpp
   plugin/ktq/plugins/qwen4_ktq/CMakeLists.txt
   plugin/ktq/plugins/qwen4_ktq/README.md
   plugin/ktq/plugins/qwen4_ktq/qwen4_ktq.cpp
@@ -1054,8 +1213,6 @@ Added (1242)
   plugin/qwen4/overlay.tsv
   plugin/qwen4/overlay_test.py
   plugin/relicy2k/UPSTREAM.md
-  plugin/relicy2k/arch/relicy2k/CMakeLists.txt
-  plugin/relicy2k/arch/relicy2k/relicy2k.cpp
   scripts/probe_tool_calls.py
   tests/ar_bytes_test.cpp
   tests/data/chat/hy4flash/LICENSE
@@ -1092,12 +1249,6 @@ Added (1242)
   tests/fixtures/host_budget/differences.txt
   tests/fixtures/host_budget/issue23.json
   tests/fixtures/host_budget/red.json
-  tests/gdp_device_test.cpp
-  tests/gdp_golden.h
-  tests/gen/mk_mistrallarge5_moe_golden.py
-  tests/gen/mk_relu2_clamped_vectors.py
-  tests/gen/mk_sdsa_golden.py
-  tests/gen/mkgdpgolden.py
   tests/gen/mknemochonkgolden.py
   tests/halo_emu/cfg_host.cpp
   tests/halo_emu/paged_rows.inc
@@ -1120,15 +1271,10 @@ Added (1242)
   tests/link_probe_test.cpp
   tests/mistral3_rope_test.cpp
   tests/mistral3_vision_test.cpp
-  tests/mistrallarge5_chat_test.cpp
-  tests/mistrallarge5_moe_golden.h
-  tests/mistrallarge5_moe_test.cpp
-  tests/mistrallarge5_sdsa_test.cpp
-  tests/mistrallarge5_test.cpp
   tests/mkhy4mmgolden.py
   tests/nemochonk_fixture.h
   tests/nemochonk_golden.h
-  tests/nemochonk_ktq_test.cpp
+  tests/nemochonk_ktq_h385_test.cpp
   tests/ngram_auto_test.cpp
   tests/ngram_prefetch_test.cpp
   tests/ngram_warm_test.cpp
@@ -1146,6 +1292,7 @@ Added (1242)
   tests/protect_gate_test.cpp
   tests/r3d_attn_kv_sink_device_test.cpp
   tests/r3d_qsa_union_device_test.cpp
+  tests/r3d_qsa_union_mask_test.cpp
   tests/r3d_vsa_device_test.cpp
   tests/r3d_vsa_e4m3_test.cpp
   tests/r4d_ar4_weights_test.cpp
@@ -1192,9 +1339,6 @@ Added (1242)
   tests/r4d_mbsec_test.cpp
   tests/r4d_selftest_modes.sh
   tests/ref_hy4_ops_test.cpp
-  tests/relicy2k_test.cpp
-  tests/sdsa_device_test.cpp
-  tests/sdsa_golden.h
   tests/stoplog_test.cpp
   tests/table_fill_test.cpp
   tests/terms_test.cpp
@@ -1205,12 +1349,9 @@ Added (1242)
   tools/hf_logits_to_kld.py
   tools/hy4flash_ready.py
   tools/hy4flash_rollback_gate.py
-  tools/mistrallarge5_chat_check.py
   tools/rad_drafter.cpp
   tools/rad_sidecar_mmproj.cpp
   tools/rad_warm_bench.cpp
-  tools/tekken_ref.py
-  tools/tekken_to_hf.py
   vendor/patches/0023-unicode-a-16-bit-wchar_t-keeps-one-unit-per-codepoint.patch
   vendor/patches/0025-jinja-str-format-and-none-membership.patch
   win/AGENT-INSTRUCTIONS.md
@@ -1344,6 +1485,7 @@ Added (1242)
   win/brt/thread_validation.h
   win/brt/threaded_broker_win32.h
   win/brt/threaded_main.cpp
+  win/brt/vm_pending.h
   win/build.ps1
   win/cmake/BrillianceCore.cmake
   win/cmake/BrillianceEmulation.cmake
@@ -1500,6 +1642,7 @@ Added (1242)
   win/libexec/native-local.yaml
   win/libexec/rad-export.cmd
   win/libexec/settings.ps1
+  win/libexec/tekken-to-hf.cmd
   win/libexec/update.ps1
   win/licenses/RadianceOpenCast.LICENSE
   win/licenses/THIRD-PARTY.md
@@ -1520,6 +1663,11 @@ Added (1242)
   win/licenses/dav1d.PATENTS
   win/licenses/elfio.NOTICE
   win/licenses/ffmpeg.SOURCE
+  win/licenses/gguf-on-radiance.LICENSE
+  win/licenses/gguf-on-radiance.NOTICE
+  win/licenses/gguf-on-radiance.THIRD_PARTY.md
+  win/licenses/gguf-on-radiance.ggml.LICENSE
+  win/licenses/gguf-on-radiance.radiance.NOTICE
   win/licenses/hip-clr.LICENSE
   win/licenses/hip.LICENSE
   win/licenses/interop-libelf.NOTICE
@@ -1572,6 +1720,7 @@ Added (1242)
   win/model-licenses/qwen-community-1.0.txt
   win/model-licenses/qwen-research.txt
   win/model-licenses/tencent-hy-1.0.txt
+  win/os/child_handles.h
   win/os/gpu_win32.cpp
   win/os/host_budget.cpp
   win/os/host_budget.h
@@ -1603,8 +1752,10 @@ Added (1242)
   win/profiles/ernie55-u21-2card.yaml
   win/profiles/experimental/deepseek41-2card-pearcenator.yaml
   win/profiles/experimental/deepseek41-2card-wave4.yaml
+  win/profiles/experimental/deepseek41-4card-bakon3.yaml
   win/profiles/experimental/deepseek41-4card-pearcenator.yaml
   win/profiles/experimental/deepseek41-4card-pool36.yaml
+  win/profiles/experimental/flashnext-coder-gguf-1card.yaml
   win/profiles/experimental/flashnext-pp2tp2.yaml
   win/profiles/experimental/hy4-2card-m300-batch2048.yaml
   win/profiles/experimental/nemochonk-flash-4card-mtp.yaml
@@ -1655,6 +1806,10 @@ Added (1242)
   win/profiles/mistral-medium-35-4card-q4ks-eagle.yaml
   win/profiles/mistral-medium-35-4card-vision.yaml
   win/profiles/mistral-medium-35-4card.yaml
+  win/profiles/muse-glimmer-1.5-30b-2card.yaml
+  win/profiles/muse-glimmer-1.5-30b-ktq-1card.yaml
+  win/profiles/muse-glimmer-1.5-30b-ktq-2card.yaml
+  win/profiles/muse-glimmer-1.5-30b-u5-1card.yaml
   win/profiles/muse-glimmer-30b-2card.yaml
   win/profiles/nemochonk-nano-2card.yaml
   win/profiles/nemotron-bolt-74b-2card-fixed.yaml
@@ -1749,7 +1904,12 @@ Added (1242)
   win/tests/brt_rank_transport_test.cpp
   win/tests/brt_test_access.h
   win/tests/brt_tower_pin_test.cpp
+  win/tests/brt_vm_pending_test.cpp
   win/tests/build_identity_test.ps1
+  win/tests/child_handles_test.cpp
+  win/tests/compat_mman_test.cpp
+  win/tests/compat_spawn_test.cpp
+  win/tests/console_stop_test.cpp
   win/tests/dashboard_benchmarks_test.py
   win/tests/dashboard_density_browser_test.mjs
   win/tests/dashboard_density_test.py
@@ -1856,10 +2016,12 @@ Added (1242)
   win/tests/support_report_test.ps1
   win/tests/terms_check.ps1
   win/tests/test_log_test.ps1
+  win/tests/thread_timer_test.cpp
   win/tests/transport_binding_test.cpp
   win/tests/transport_fixture.cpp
   win/tests/update_test.ps1
   win/tests/upstream_inventory_test.py
+  win/tests/view_copy_card_test.cpp
   win/tests/w5/deepseek41-1214-2card.yaml
   win/tests/zone_mark_launch_test.ps1
   win/tools/GATE-RUNNER.md

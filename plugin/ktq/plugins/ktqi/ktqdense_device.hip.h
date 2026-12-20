@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42
  * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 /* ktqdense_device.hip.h -- the device helpers the token-embedding gathers (embed_ktqi.hip) share: the codebook's fp16
  * constant K_INV (mad's grid step is 4 K_INV), the fp16 and bf16 roundings, and the fp16 conversion. The gather's own decode and rotation are in

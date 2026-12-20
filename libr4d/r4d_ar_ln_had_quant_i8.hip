@@ -147,6 +147,10 @@ __global__ __launch_bounds__(THR) void r4d_ar_ln_had_quant_i8_kernel(
   int4* ps = peer_base + (size_t)s_slot * slot_stride16;
   const int4* ms = my_base + (size_t)s_slot * slot_stride16;
   const long long md = r4d_archk_md(stage, my_base);   // the host mailbox's VRAM mirror (r4d_ar_seq.h)
+  // Brilliance (the C1 gap): a host twin's waits end in a fault record, the loud stop, instead of
+  // spinning for ever on Windows (r4d_ar_seq.h). No row of a shipped model issues this op, so it has
+  // no injection hook.
+  const unsigned int fop = md ? R4D_AR_OP_LN_HAD : 0u;
 
   // WIRE == 6 only. The slot is split as in the standalone compressed all-reduce: packed symbols
   // from the base, bf16 group scales from halfway. Chunk indices are global over the [M, K]
@@ -253,11 +257,9 @@ __global__ __launch_bounds__(THR) void r4d_ar_ln_had_quant_i8_kernel(
   if (tid == 0) {
     if (drain == 2) __threadfence_system();
     arn_store_rel(&peer_flags[b], sq);
-    unsigned long long z = 0;
-    // A handshake that cannot complete is a lockstep violation; trap rather than use stale bytes.
-    while (r4d_ar_seq_behind(arn_load_acq(&my_flags[b]), sq)) {
-      if (++z > R4D_ARN_SPIN_MAX) R4D_AR_GIVE_UP();
-    }
+    // A handshake that cannot complete is a lockstep violation; trap rather than use stale bytes
+    // (a host twin on Windows records a fault instead, r4d_ar_seq.h).
+    (void)r4d_ar_flag_wait(my_flags, nbw, (unsigned)b, sq, R4D_ARN_SPIN_MAX, fop, s_slot);
   }
   __syncthreads();
   if (acq) __threadfence_system();
@@ -294,7 +296,7 @@ __global__ __launch_bounds__(THR) void r4d_ar_ln_had_quant_i8_kernel(
         }
       }
     }
-  });
+  }, fop);
 
   ms = r4d_archk_moved(ms, md);
   m_pay = r4d_archk_moved(m_pay, md);

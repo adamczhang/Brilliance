@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42
+ * SPDX-FileCopyrightText: Copyright 2026 Nunze
  * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 /* rows.c -- ktqi, the gfx1201 kernel library for KTQ's dense linear (ktqi_dense): its identity, its rows, the
  * shape hook.
@@ -510,6 +513,8 @@ static const RadOptionSpec k_options[] = {
       "use wide rw=64 MoE I8 tiles at T >= mult * n_expert (0 disables)" },
     { "moe-ksn", RAD_OPT_ENUM, "auto", k_opt_ksn_vals, 5,
       "MoE decode K-split slice count (auto selects by workgroups and K)" },
+    { "moe-shared-suh", RAD_OPT_ENUM, "auto", k_opt_h_a8_vals, 3,
+      "auto-detect layer-shared suh == suh1 on MoE I8 prefill (auto follows KTQI_MOE_SHARED_SUH)" },
 };
 
 int rad_plugin_option_count(void) { return (int)(sizeof k_options / sizeof k_options[0]); }
@@ -534,6 +539,8 @@ const RadKernelInfo* rad_kernel_at(int i) { return i >= 0 && i < rad_kernel_coun
 void rad_plugin_freed(const void* base, int64_t bytes) {
     ktqi_nt_freed(base, bytes);
     ktqi_a8_freed(base, bytes);
+    ktqi_moe_ssuh_bump_gen();
+    ktqi_moe_ssuh_freed(base, bytes);
 }
 
 /* Concurrent (the engine may overlap launches with disjoint operands and scratch): the dense rows,

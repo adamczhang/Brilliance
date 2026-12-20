@@ -1826,8 +1826,9 @@ int acquire_at_least(const CacheKey& k, ArInst** out) {
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
         for (CacheSlot& s : g_cache)
-            if (s.key.rank == k.rank && s.key.world == k.world && s.key.dtype == k.dtype &&
-                s.key.host == k.host && s.key.numel >= k.numel && s.in) {
+            /* The group too (as kernelcommon/rad_ar_entry.h): another engine's ranks never share. */
+            if (s.key.group == k.group && s.key.rank == k.rank && s.key.world == k.world &&
+                s.key.dtype == k.dtype && s.key.host == k.host && s.key.numel >= k.numel && s.in) {
                 ++s.refs;
                 *out = s.in;
                 return RAD_OK;
@@ -3484,6 +3485,9 @@ static const char* arf_op_name(unsigned int op) {
     case R4D_AR_OP_WHT6:      return "ar_oneshot_2rank_wht6";
     case R4D_AR_OP_HC_WHT6:   return "ar_hc_write (wht6)";
     case R4D_AR_OP_GHC_WHT6:  return "ar_gather_hc_write (wht6)";
+    case R4D_AR_OP_ARNORM:    return "ar_rmsnorm (fused norm, r4d_fused_quant)";
+    case R4D_AR_OP_ARNORM_I8: return "ar_rmsnorm_quant_i8";
+    case R4D_AR_OP_LN_HAD:    return "ar_ln_had_quant_i8";
     case R4D_AR_OP_W_ONESHOT: return "ar_oneshot_4rank_exact";
     case R4D_AR_OP_W_PCN:     return "ar_mhc_post_collapse_rmsnorm_4rank_host";
     case R4D_AR_OP_W_TWOSHOT: return "ar_twoshot_4rank_exact";
@@ -4219,6 +4223,8 @@ static bool ar_inj_parse(const char* v, ArInjCfg* c) {
     else if (!std::strcmp(op, "wht6")) r.op = R4D_AR_OP_WHT6;
     else if (!std::strcmp(op, "hc6")) r.op = R4D_AR_OP_HC_WHT6;
     else if (!std::strcmp(op, "ghc6")) r.op = R4D_AR_OP_GHC_WHT6;
+    else if (!std::strcmp(op, "arnorm")) r.op = R4D_AR_OP_ARNORM;
+    else if (!std::strcmp(op, "arnorm8")) r.op = R4D_AR_OP_ARNORM_I8;
     else if (!std::strcmp(op, "hc4")) { r.op = R4D_AR_OP_W_HC; r.wide = true; }
     else if (!std::strcmp(op, "ghc4")) { r.op = R4D_AR_OP_W_GHC; r.wide = true; }
     else if (!std::strcmp(op, "pcn4")) { r.op = R4D_AR_OP_W_PCN; r.wide = true; }
@@ -4246,7 +4252,11 @@ static bool ar_inj_parse(const char* v, ArInjCfg* c) {
     else if (r.wide && !std::strcmp(mode, "multi")) r.mode = R4D_AR_INJ_MULTI;
     else if (r.wide && !std::strcmp(mode, "cross")) r.mode = R4D_AR_INJ_CROSS;
     else return false;
-    // PCN targets one whole-row block with W1's data or flag injections only.
+    // PCN targets one whole-row block with W1's data or flag injections only, and so do the
+    // stop-only fused norms (the C1 gap, r4d_ar_seq.h): they have no exchange.
+    if ((r.op == R4D_AR_OP_ARNORM || r.op == R4D_AR_OP_ARNORM_I8) && r.mode != R4D_AR_INJ_LOSE &&
+        r.mode != R4D_AR_INJ_DUP && r.mode != R4D_AR_INJ_STUCK && r.mode != R4D_AR_INJ_NOFLAG)
+        return false;
     if (r.op == R4D_AR_OP_W_PCN && r.mode != R4D_AR_INJ_LOSE && r.mode != R4D_AR_INJ_DUP &&
         r.mode != R4D_AR_INJ_STUCK && r.mode != R4D_AR_INJ_NOFLAG) return false;
     /* The exchange's own modes (pair, late, ctl-ack, ctl-rq) need the exchange, which every op's
@@ -4286,7 +4296,8 @@ static int ar_inj_set(const char* spec, bool from_env) {
         if (!on)
             r4d_log(1, "r4d: BRILLIANCE_AR_INJECT=\"%s\" is not <op>:<mode>:<every>[:<rank>] "
                     "(op hc|ghc|exact|gather|wht6|hc6|ghc6, mode lose|dup|stuck|noflag|ctl-flag|"
-                    "pair|late|ctl-ack|ctl-rq, every >= 1, rank 0|1) or <op>:<mode>:<every>[:<rank>"
+                    "pair|late|ctl-ack|ctl-rq, every >= 1, rank 0|1; op arnorm|arnorm8 with lose|"
+                    "dup|stuck|noflag|ctl-flag only) or <op>:<mode>:<every>[:<rank>"
                     "[:<peer>]] (op hc4|ghc4|exact4|gather4|ts4a|ts4b|ts4ca|ts4cb, mode lose|dup|stuck|noflag|"
                     "ctl-flag|pair|late|ctl-ack|ctl-rq|multi|cross, rank 0-3, peer 0-3 not the "
                     "rank) or pcn4 with lose|dup|stuck|noflag|ctl-flag and the same rank and peer; "
@@ -4325,6 +4336,18 @@ static long long ar_inj_take(const ArInst* in, unsigned op) {
     if (c.wide || op != c.op || in->rank != c.rank || c.every < 1) return 0;
     if (++g_inj_count[(const void*)in] % c.every) return 0;
     return (long long)((unsigned long long)c.mode << 32 | (unsigned long long)(g_inj_done++) << 36);
+}
+
+/* The C1 gap's stop-only kernels (r4d_ar_seq.h, R4D_AR_OP_ARNORM*): their launchers keep an int
+ * `drain`, so the shim picks the block itself and puts the kernel's word in bits
+ * [R4D_AR_INJ_SHIFT, 32). `nb` is the block count the kernel launches with, `n16` the message's
+ * 16-byte words (for the log). Unset, one relaxed load. */
+static int ar_inj_drain_s1(const ArInst* in, unsigned op, int drain, int nb, long long n16) {
+    const long long ij = ar_inj_take(in, op);
+    if (!ij) return drain;
+    const unsigned w = r4d_ar_inj_pick(ij, op, nb, n16 > 0x7fffffffLL ? 0x7fffffff : (int)n16);
+    if (!w) return drain;
+    return (int)(((unsigned)drain & ((1u << R4D_AR_INJ_SHIFT) - 1u)) | (w << R4D_AR_INJ_SHIFT));
 }
 
 /* The four-rank launchers' request (r4d_ar_wide_host.hip, inj_pick): 0, or the mode in bits 0-3, the
@@ -5256,6 +5279,7 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
     if (nblocks > kNbCap) nblocks = kNbCap;
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     if (nblocks < 1) nblocks = 1;
+    const int drain = ar_inj_drain_s1(in, R4D_AR_OP_ARNORM, cfgv.drain, nblocks, M * K / 8);
 
     const int e = hi8
         ? r4d_ar_rmsnorm_had_quant_i8g(
@@ -5264,7 +5288,7 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
               in->slot16, r4d_addr(x), r4d_addr(rs), r4d_addr(w), r4d_addr(ob), r4d_addr(q),
               r4d_addr(sc), (int)M, (int)K, eps, wadd, w_f32,
               (int)rp, (int)yp, (int)qp, (int)sp,
-              (long long)(uintptr_t)s, nblocks, nthreads, cfgv.drain, cfgv.acq, wire,
+              (long long)(uintptr_t)s, nblocks, nthreads, drain, cfgv.acq, wire,
               in->locpack, in->slot_bytes / 2, in->my_stage, (int)grp,
               r4d_geti_or(a, "chain", 0) != 0 ? 1 : 0)
         : r4d_ar_rmsnorm_quant_fp8(
@@ -5273,7 +5297,7 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
               in->slot16, r4d_addr(x), r4d_addr(rs), r4d_addr(w), r4d_addr(ob), r4d_addr(q),
               r4d_addr(sc), (int)M, (int)K, eps, wadd, w_f32,
               (int)rp, (int)yp, (int)qp, (int)sp,
-              (long long)(uintptr_t)s, nblocks, nthreads, cfgv.drain, cfgv.acq, wire,
+              (long long)(uintptr_t)s, nblocks, nthreads, drain, cfgv.acq, wire,
               in->locpack, in->slot_bytes / 2, wpo ? r4d_addr(wpo) : 0, in->my_stage);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
@@ -5326,12 +5350,13 @@ extern "C" int r4d_rad_ar_rmsnorm(const RadArgs* a, RadStream s) {
     if (nblocks > kNbCap) nblocks = kNbCap;
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     if (nblocks < 1) nblocks = 1;
+    const int drain = ar_inj_drain_s1(in, R4D_AR_OP_ARNORM, cfgv.drain, nblocks, M * K / 8);
 
     const int e = r4d_ar_rmsnorm_bf16(
         in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags, in->my_seq,
         in->slot16, r4d_addr(x), rs ? r4d_addr(rs) : 0, r4d_addr(w), r4d_addr(y), (int)M, (int)K,
         (float)r4d_getf(a, "eps", 1e-6), (float)r4d_getf(a, "wadd", 0.0), w->dtype == RAD_F32,
-        (int)rp, (int)yp, (long long)(uintptr_t)s, nblocks, 0, cfgv.drain, cfgv.acq, in->my_stage,
+        (int)rp, (int)yp, (long long)(uintptr_t)s, nblocks, 0, drain, cfgv.acq, in->my_stage,
         r4d_geti_or(a, "chain", 0) != 0 ? 1 : 0);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
@@ -5442,12 +5467,13 @@ static int rad_ar_rmsnorm_quant_i8(const RadArgs* a, RadStream s, bool grp) {
     if (nblocks > 256) nblocks = 256;
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     if (nblocks < 1) nblocks = 1;
+    const int drain = ar_inj_drain_s1(in, R4D_AR_OP_ARNORM_I8, cfgv.drain, nblocks, M * K / 8);
     const int e = r4d_ar_rmsnorm_quant_i8(
         in->peer_scratch[0], in->my_scratch, in->peer_flags[0], in->my_flags, in->my_seq,
         in->slot16, r4d_addr(v.x), r4d_addr(v.rs), r4d_addr(v.w), r4d_addr(v.wp), r4d_addr(v.sl),
         v.sl ? (v.sl->dtype == RAD_F32) : 0, r4d_addr(v.ob), r4d_addr(v.q), r4d_addr(v.sc), (int)M,
         (int)K, (float)r4d_getf(a, "eps", 1e-6), (float)r4d_getf(a, "wadd", 0.0),
-        v.w->dtype == RAD_F32, (int)v.rp, (int)v.yp, (long long)(uintptr_t)s, nblocks, cfgv.drain,
+        v.w->dtype == RAD_F32, (int)v.rp, (int)v.yp, (long long)(uintptr_t)s, nblocks, drain,
         cfgv.acq, grp ? 1 : 0, in->my_stage, r4d_geti_or(a, "chain", 0) != 0 ? 1 : 0);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }

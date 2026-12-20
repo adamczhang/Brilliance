@@ -120,6 +120,7 @@ CITE_ALLOW = {
         'submits to; its wording is the owner\'s to decide',
     ('win/dashboard/benchmarks.py', 'owner'): 'parses the private scheduler\'s own output line',
     ('win/tests/dashboard_benchmarks_test.py', 'owner'): 'a fixture of the private scheduler\'s output',
+    ('win/tests/dashboard_races_extras.mjs', 'owner'): 'waits for the state text win/dashboard/benchmarks.js shows',
     ('win/tools/fixtures/opencode-disk-after-tool.json', 'excluded'): 'a third-party agent\'s prompt, recorded as sent',
 }
 # A Markdown inline link's target, or a link definition's ([name]: target).

@@ -4266,6 +4266,14 @@ struct ReplyStream::Impl {
             lenient();
             section_active = false;
         }
+        /* The reply ended in content with the start of a call opener held back (`scan` keeps a
+         * partial match until it completes or fails). A held tail that starts with a name byte
+         * is the end of a word, not a cut-off opener: Muse Glimmer's opener is `name="` alone,
+         * so an answer ending in "...light rain" lost its "n" when the request had tools. Such
+         * bytes are the answer's last. A tail that starts with markup (`<`) is dropped as
+         * before: it is a call cut off by the token limit. */
+        if (st == St::Text && !hold.empty() && is_name_byte((unsigned char)hold[0]))
+            text_out(hold.data(), hold.size());
         hold.clear();
         ds = 0;
         if (think_hold_on) flush_think_hold(true);

@@ -1414,6 +1414,45 @@ TEST(embed_lookup_planes_gathers_imported_ggml_tables_in_place) {
     CHECK(ran >= 2);
 }
 
+/* embed_lookup_planes over E4M3 codes with an e8m0 scale per 32, the Engram table as
+ * DeepSeek-V4.1-Flash-1214 ships it, gathers the bytes embed_lookup gathers from the same table
+ * cast to bf16 at conversion (code times scale in f32, rounded once to nearest even). Every code
+ * but the two NaNs appears, under scales from 2^-127 (subnormal products) to 2^7; padding and the
+ * last row as embed_lookup. A table beside E4M3 codes is refused. */
+TEST(embed_lookup_planes_reads_e4m3_codes_as_their_bf16_cast) {
+    const int64_t V = 64, E = 256, G = 32, M = 6;
+    std::vector<uint8_t> cb((size_t)(V * E)), sb((size_t)(V * E / G)), wb((size_t)(V * E * 2));
+    for (int64_t i = 0; i < V * E; ++i) {
+        uint8_t c = (uint8_t)(i * 167 + i / 256);
+        if ((c & 0x7F) == 0x7F) c ^= 1;
+        cb[(size_t)i] = c;
+    }
+    for (int64_t i = 0; i < V * E / G; ++i) sb[(size_t)i] = (uint8_t)((i * 7) % 135);
+    for (int64_t i = 0; i < V * E; ++i) {
+        const uint16_t h = rad_f32_to_bf16(rad_fp8e4m3_to_f32(cb[(size_t)i]) *
+                                           rad_e8m0_to_f32(sb[(size_t)(i / G)]));
+        std::memcpy(&wb[(size_t)(2 * i)], &h, 2);
+    }
+    T codes(RAD_F8E4M3, {V, E}); codes.raw(cb);
+    T scale(RAD_E8M0, {V, E / G}); scale.raw(sb);
+    T wte(RAD_BF16, {V, E}); wte.raw(wb);
+    T tok(RAD_I32, {M}); tok.n({5, -1, 63, 0, 17, 40});
+    T x(RAD_BF16, {M, E}), y(RAD_BF16, {M, E});
+    REQUIRE_EQ(run("embed_lookup", A().t(tok).t(wte).t(x).i("M", M).i("n_embd", E)
+                                      .i("n_vocab", V).s("dtype", "bf16")), RAD_OK);
+    REQUIRE_EQ(run("embed_lookup_planes", A().t(tok).t(codes).t(scale).tnull().t(y).i("M", M)
+                                             .i("n_embd", E).i("n_vocab", V).i("group", G)
+                                             .s("dtype", "bf16")), RAD_OK);
+    CHECK(x.mem == y.mem);
+    int64_t nz = 0;
+    for (int64_t i = 0; i < M * E; ++i) nz += y.at(i) != 0.0f;
+    CHECK(nz > M * E / 2);
+    T tab(RAD_F32, {1, 256});
+    CHECK_EQ(run("embed_lookup_planes", A().t(tok).t(codes).t(scale).t(tab).t(y).i("M", M)
+                                            .i("n_embd", E).i("n_vocab", V).i("group", G)
+                                            .s("dtype", "bf16")), RAD_E_DTYPE);
+}
+
 TEST(manifold_sinkhorn_first_pass_and_epsilon_are_distinct) {
     T h(RAD_F32, {1, 2}); h.f({1, 3});
     T fn(RAD_F32, {8, 2}), scale(RAD_F32, {3}); scale.f({1, 1, 1});
@@ -3350,6 +3389,10 @@ TEST(op_vocabulary) {
         "seg_mean_bf16_sum",
         "pool_rows", "pool_cols", "point_fourier", "relu", "clamp", "conv2d", "conv2d_unfold",
         "conv1d_dw",
+        /* Cohere Transcribe 2's encoder: the subsampler's grouped and depthwise convolutions, the
+         * [256, 16] plane read as a GEMM's input, and the alignment head's clip-wide norm and
+         * subframe expansion. */
+        "seg_groupnorm", "subframe_expand",
         "rel_sinusoid",
         "seg_sinusoid", "attn_local_rel", "gelu", "silu", "sigmoid", "logit_softcap", "multimax", "scale",
         "fill",
@@ -3364,7 +3407,8 @@ TEST(op_vocabulary) {
         "gram_accum",
         /* The fused fp8 forms. A host run needs every op covered, so these keep a host-backend run
          * from failing with "site 'host' is unavailable for this band". */
-        "rmsnorm_quant_fp8", "gated_quant_fp8", "gemm_nt_q_gated", "dflash_select",
+        "rmsnorm_quant_fp8", "gated_quant_fp8", "gemm_nt_q_gated",
+        "gemm_nt_q_quant_fp8", "gemm_nt_q_relu2_had_i8g", "dflash_select",
         "dflash_markov_greedy", "dflash_markov_greedy_f32",
         /* Tree verification (rad_drafter_tree): the drafter's tree and the attention over it. */
         "dflash_tree", "attn_paged_tree", "attn_paged_anchor_window",
@@ -3387,7 +3431,9 @@ TEST(op_vocabulary) {
          * issues them has no other host path. */
         "qsa_score", "qsa_select", "qsa_tail_store", "qsa_work", "kv_resolve", "dflash_conv",
         "router_topk", "moe_scatter", "router_topk_scatter", "router_gemm_topk_scatter",
-        "moe_gemm", "moe_gemm_q", "moe_gemm_q_mod4", "moe_gemm_q_sparse6", "moe_gather", "moe_gather_inv",
+        "router_sigmoid_gemm_topk_scatter",
+        "moe_gemm", "moe_gemm_q", "moe_gemm_q_mod4", "moe_gemm_q_relu2_fp8",
+        "moe_gemm_q_sparse6", "moe_gather", "moe_gather_inv",
         "moe_gather_inv_i8g",
         "row_topk",
         "row_topk_merge", "pair_argmax", "logit_rerank",
@@ -3414,6 +3460,8 @@ TEST(op_vocabulary) {
         "attn_xca_apply", "gate_mix",
         /* SeedVR2's colour fix (arch/seedvr2). */
         "wavelet_blur",
+        /* U^2-Net's pooling (arch/u2net). */
+        "max_pool_nhwc",
         /* The music generator's (arch/minimaxmusic3): the codec's convolutions and activation, the
          * guided frame sampler and the frame embeddings, the window states of the latent
          * denoiser, and the index helpers that feed them. */
@@ -3475,6 +3523,9 @@ TEST(op_vocabulary) {
         "raon_mhc_route", "raon_mhc_agg", "raon_mhc_mix",
         /* NemoChonk's wide residual: the read port and the write port with retention. */
         "wres_read", "wres_write",
+        /* Fused NemoChonk quantisation ops. */
+        "relu2_clamped_quant_fp8", "relu2_clamped_had_quant_i8g",
+        "wres_read_had_quant_i8g", "gdp_gate_norm_had_quant_i8g",
         /* The GEMMs and the gather over llama.cpp's native blocks (a GGUF's own block types). */
         "gemm_nt_ggml", "moe_gemm_ggml", "logits_gemm_ggml", "embed_lookup_ggml",
         /* ERNIE-5.5 HCA & VHA ops. */
@@ -3490,6 +3541,8 @@ TEST(op_vocabulary) {
         "swiglu_oss", "moe_bias_add",
         /* Brilliance Hy4 graph fusions. */
         "engram_gate_ihc_attn", "engram_ids_multi",
+        /* VoxCPM2 audio / flow-matching ops. */
+        "fsq_tanh_round", "cfg_zero_euler",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -7140,6 +7193,99 @@ TEST(op_gemm_nt_q_gated_is_the_pair) {
     CHECK(differs > M * nout / 4);
 }
 
+TEST(op_gemm_nt_q_quant_fp8_is_the_pair) {
+    const int64_t M = 3, K = 256, N = 128;
+    const int64_t kb = K / 128, ng = N / 32;
+
+    uint32_t rs = 0x517cc1b7u;
+    auto rnd_i8 = [&]() -> int8_t {
+        rs = rs * 1664525u + 1013904223u;
+        return (int8_t)((int32_t)((rs >> 16) & 0xffu) - 128);
+    };
+
+    T a_(RAD_I8, {M, K});
+    for (int64_t i = 0; i < M * K; ++i) ((int8_t*)a_.t.data)[i] = rnd_i8();
+    T b_(RAD_I8, {N, K});
+    for (int64_t i = 0; i < N * K; ++i) ((int8_t*)b_.t.data)[i] = rnd_i8();
+    T as(RAD_F32, {M, kb});
+    for (int64_t i = 0; i < M * kb; ++i) st_dt(RAD_F32, as.t.data, i, 0.02f + 0.01f * (float)i);
+    T bs(RAD_BF16, {N, kb});
+    for (int64_t i = 0; i < N * kb; ++i) st_dt(RAD_BF16, bs.t.data, i, 0.03f + 0.005f * (float)(i % 17));
+
+    for (int ue : { 0, 1 }) {
+        T q1(RAD_F8E4M3, {M, N}), s1(RAD_F32, {M, ng}), y1(RAD_BF16, {M, N});
+        CHECK_OK(run("gemm_nt_q_quant_fp8", A().t(a_).t(as).t(b_).t(bs).t(q1).t(s1).t(y1)
+              .i("M", M).i("N", N).i("K", K).i("group", 128).i("out_group", 32)
+              .i("ue8m0", ue).s("dtype", "i8a8h")));
+
+        T y2(RAD_BF16, {M, N});
+        CHECK_OK(run("gemm_nt_q", A().t(a_).t(as).t(b_).t(bs).t(y2)
+              .i("M", M).i("N", N).i("K", K).i("group", 128).s("dtype", "i8a8h")));
+
+        T q2(RAD_F8E4M3, {M, N}), s2(RAD_F32, {M, ng});
+        CHECK_OK(run("quant_act_fp8", A().t(y2).t(q2).t(s2)
+              .i("M", M).i("n", N).i("group", 32).i("ue8m0", ue).s("dtype", "bf16")));
+
+        int64_t bad_q = 0, bad_s = 0, bad_y = 0;
+        for (int64_t i = 0; i < M * N; ++i) {
+            if (q1.mem[(size_t)i] != q2.mem[(size_t)i]) ++bad_q;
+            if (y1.mem[(size_t)(2 * i)]     != y2.mem[(size_t)(2 * i)] ||
+                y1.mem[(size_t)(2 * i + 1)] != y2.mem[(size_t)(2 * i + 1)]) ++bad_y;
+        }
+        for (int64_t i = 0; i < M * ng; ++i) if (s1.at(i) != s2.at(i)) ++bad_s;
+        CHECK_EQ(bad_q, (int64_t)0);
+        CHECK_EQ(bad_s, (int64_t)0);
+        CHECK_EQ(bad_y, (int64_t)0);
+    }
+}
+
+TEST(op_gemm_nt_q_relu2_had_i8g_is_the_pair) {
+    const int64_t M = 3, K = 256, N = 256;
+    const int64_t kb = K / 128, ng = N / 128;
+
+    uint32_t rs = 0x243f6a88u;
+    auto rnd_i8 = [&]() -> int8_t {
+        rs = rs * 1664525u + 1013904223u;
+        return (int8_t)((int32_t)((rs >> 16) & 0xffu) - 128);
+    };
+
+    T a_(RAD_I8, {M, K});
+    for (int64_t i = 0; i < M * K; ++i) ((int8_t*)a_.t.data)[i] = rnd_i8();
+    T b_(RAD_I8, {N, K});
+    for (int64_t i = 0; i < N * K; ++i) ((int8_t*)b_.t.data)[i] = rnd_i8();
+    T as(RAD_F32, {M, kb});
+    for (int64_t i = 0; i < M * kb; ++i) st_dt(RAD_F32, as.t.data, i, 0.02f + 0.01f * (float)i);
+    T bs(RAD_BF16, {N, kb});
+    for (int64_t i = 0; i < N * kb; ++i) st_dt(RAD_BF16, bs.t.data, i, 0.03f + 0.005f * (float)(i % 13));
+
+    for (int rd : { 0, 1 }) {
+        T q1(RAD_I8, {M, N}), s1(RAD_F32, {M, ng}), y1(RAD_BF16, {M, N});
+        CHECK_OK(run("gemm_nt_q_relu2_had_i8g", A().t(a_).t(as).t(b_).t(bs).t(q1).t(s1).t(y1)
+              .i("M", M).i("N", N).i("K", K).i("group", 128)
+              .d("limit", 16.0).i("round", rd).s("dtype", "i8a8h")));
+
+        T ym(RAD_BF16, {M, N});
+        CHECK_OK(run("gemm_nt_q", A().t(a_).t(as).t(b_).t(bs).t(ym)
+              .i("M", M).i("N", N).i("K", K).i("group", 128).s("dtype", "i8a8h")));
+
+        T q2(RAD_I8, {M, N}), s2(RAD_F32, {M, ng}), y2(RAD_BF16, {M, N});
+        CHECK_OK(run("relu2_clamped_had_quant_i8g", A().t(ym).t(q2).t(s2).t(y2)
+              .i("M", M).i("n", N).d("limit", 16.0).i("round", rd)
+              .i("group", 128).s("dtype", "bf16")));
+
+        int64_t bad_q = 0, bad_s = 0, bad_y = 0;
+        for (int64_t i = 0; i < M * N; ++i) {
+            if (q1.mem[(size_t)i] != q2.mem[(size_t)i]) ++bad_q;
+            if (y1.mem[(size_t)(2 * i)]     != y2.mem[(size_t)(2 * i)] ||
+                y1.mem[(size_t)(2 * i + 1)] != y2.mem[(size_t)(2 * i + 1)]) ++bad_y;
+        }
+        for (int64_t i = 0; i < M * ng; ++i) if (s1.at(i) != s2.at(i)) ++bad_s;
+        CHECK_EQ(bad_q, (int64_t)0);
+        CHECK_EQ(bad_s, (int64_t)0);
+        CHECK_EQ(bad_y, (int64_t)0);
+    }
+}
+
 /* gated_quant_fp8 into an int8 `q` (a shared expert's gate in front of its int8 down projection,
  * ActQ::q8_fed) writes quant_act_i8g's codes over the bf16 product, as libr4d's kernel does:
  * scale amax / 127 per group, not E4M3's amax / 448 saturated into int8. Checked against the pair
@@ -9461,6 +9607,40 @@ TEST(op_router_gemm_topk_scatter) {
     CHECK_NEAR(gate.at(0), 2.0f, 1e-6);
     CHECK_NEAR(gate.at(1), 3.0f, 1e-6);
     CHECK_NEAR(ew2.at(0) + ew2.at(1), 1.0f, 1e-6);   /* renormalised to sum to one */
+}
+
+TEST(op_router_sigmoid_gemm_topk_scatter) {
+    const int64_t M = 2, K = 3, ne = 4, k = 2;
+    T x(RAD_BF16, {M, K});  x.f({1, 0, 0,   0, 1, 0});
+    T w(RAD_BF16, {ne, K}); w.f({1, 0, 0,   0, 2, 0,   0, 0, 3,   1, 1, 0});
+    T bias(RAD_F32, {ne});  bias.f({0.0f, 0.5f, 0.0f, 0.25f});
+    T lg(RAD_F32, {M, ne});
+    T ids(RAD_I32, {M, k}), ew(RAD_F32, {M, k});
+    T sorted(RAD_I32, {M * k}), eoff(RAD_I32, {ne + 1}), ecnt(RAD_I32, {ne}), inv(RAD_I32, {M * k});
+    CHECK_OK(run("router_sigmoid_gemm_topk_scatter",
+                 A().t(x).t(w).t(bias).t(lg).t(ids).t(ew).t(sorted).t(eoff).t(ecnt).t(inv)
+                    .i("M", M).i("K", K).i("n_expert", ne).i("n_local", ne).i("top_k", k)
+                    .i("norm", 1).d("route_scale", 3.16).s("dtype", "bf16").i("expert_base", 0)));
+    CHECK_NEAR(lg.at(0), 1.0f, 1e-5);
+    CHECK_NEAR(lg.at(3), 1.0f, 1e-5);
+    CHECK_NEAR(lg.at(5), 2.0f, 1e-5);
+    /* Row 0: logits {1, 0, 0, 1}, bias {0, 0.5, 0, 0.25} -> sigmoid(0)+0.5=1.0 > sigmoid(1)+0.25=0.981. */
+    CHECK_EQ(ids.iat(0), 1LL); CHECK_EQ(ids.iat(1), 3LL);
+    /* Row 1: logits {0, 2, 0, 1}, bias {0, 0.5, 0, 0.25} -> experts 1 then 3. */
+    CHECK_EQ(ids.iat(2), 1LL); CHECK_EQ(ids.iat(3), 3LL);
+    CHECK_NEAR(ew.at(0) + ew.at(1), 3.16f, 1e-5);
+    CHECK_NEAR(ew.at(2) + ew.at(3), 3.16f, 1e-5);
+    /* Inverse maps each slot to its position in sorted_tok. */
+    for (int64_t p = 0; p < M * k; ++p) CHECK_EQ(inv.iat(sorted.iat(p)), p);
+
+    /* Optional bias and inverse absent. */
+    T lg2(RAD_F32, {M, ne}), ids2(RAD_I32, {M, k}), ew2(RAD_F32, {M, k});
+    T sorted2(RAD_I32, {M * k}), eoff2(RAD_I32, {ne + 1}), ecnt2(RAD_I32, {ne});
+    CHECK_OK(run("router_sigmoid_gemm_topk_scatter",
+                 A().t(x).t(w).tnull().t(lg2).t(ids2).t(ew2).t(sorted2).t(eoff2).t(ecnt2).tnull()
+                    .i("M", M).i("K", K).i("n_expert", ne).i("n_local", ne).i("top_k", k)
+                    .i("norm", 0).d("route_scale", 1.0).s("dtype", "bf16").i("expert_base", 0)));
+    CHECK_EQ(ids2.iat(0), 0LL); CHECK_EQ(ids2.iat(1), 3LL);
 }
 
 /* The four-class grouped GEMM: expert e is entry e / 4 of class e % 4, each class at its own
@@ -12020,6 +12200,44 @@ TEST(im2col_nhwc_times_the_weight_is_the_convolution) {
     A a; a.t(x).t(y).i("M", 8).i("cin", 1).i("k", 3).i("stride", 1).s("pad", "same").i("up", 1)
           .s("dtype", "f32");
     CHECK_EQ(run("im2col_nhwc", a), RAD_E_SHAPE);
+}
+
+/* im2col_nhwc at a dilation: the taps `dil` apart, the padding dil * (k / 2) a side, so the output
+ * keeps the input's size. */
+TEST(im2col_nhwc_dilates_its_taps) {
+    T x(RAD_F32, {5, 5});
+    std::vector<float> xv(25);
+    for (int i = 0; i < 25; ++i) xv[(size_t)i] = (float)(i + 1);
+    x.f(xv);
+    T u(RAD_F32, {25, 9});
+    CHECK_OK(run("im2col_nhwc", A().t(x).t(u).i("M", 25).i("cin", 1).i("k", 3).i("stride", 1)
+                                     .s("pad", "same").i("up", 1).i("dil", 2).s("dtype", "f32")));
+    /* The centre pixel (2, 2): rows 0, 2, 4 and columns 0, 2, 4. */
+    const float centre[9] = { 1, 3, 5, 11, 13, 15, 21, 23, 25 };
+    for (int t = 0; t < 9; ++t) CHECK_EQ(u.at(12 * 9 + t), centre[t]);
+    /* Pixel (0, 1): the row above and column -1 fall outside. */
+    const float edge[9] = { 0, 0, 0, 0, 2, 4, 0, 12, 14 };
+    for (int t = 0; t < 9; ++t) CHECK_EQ(u.at(1 * 9 + t), edge[t]);
+}
+
+/* max_pool_nhwc: 2 x 2 windows at stride 2 in ceil mode, so an odd side's last window is clipped
+ * to the one row or column left; each channel its own maximum. */
+TEST(max_pool_nhwc_takes_ceil_mode_window_maxima) {
+    T x(RAD_F32, {3, 3 * 2});
+    std::vector<float> xv(18);
+    for (int p = 0; p < 9; ++p) {
+        xv[(size_t)(2 * p)] = (float)p;
+        xv[(size_t)(2 * p + 1)] = (float)(-p);
+    }
+    x.f(xv);
+    T y(RAD_F32, {4, 2});
+    CHECK_OK(run("max_pool_nhwc", A().t(x).t(y).i("M", 4).i("cin", 2).i("k", 2).i("stride", 2)
+                                       .s("dtype", "f32")));
+    const float want[8] = { 4, 0, 5, -2, 7, -6, 8, -8 };
+    for (int i = 0; i < 8; ++i) CHECK_EQ(y.at(i), want[i]);
+    T short_y(RAD_F32, {3, 2});
+    CHECK_EQ(run("max_pool_nhwc", A().t(x).t(short_y).i("M", 3).i("cin", 2).i("k", 2)
+                                       .i("stride", 2).s("dtype", "f32")), RAD_E_SHAPE);
 }
 
 /* l2norm_chan: each pixel to unit L2, times sqrt(n), times gamma, then the optional silu; an
@@ -15737,6 +15955,8 @@ std::vector<Geo> geometries() {
         G("mul_weight", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("act_mul", "M", 3, a.i("M", R).i("n", 8).s("act", "silu").s("dtype", "f32")),
         G("seg_mean", "M", 6, a.i("M", R).i("n", 8).s("dtype", "f32").i("n_seq", 2)),
+        G("seg_groupnorm", "M", 6,
+          a.i("M", R).i("n", 8).s("dtype", "f32").d("eps", 1e-5).i("n_seq", 2)),
         G("seg_softmax_pool", "M", 6, a.i("M", R).i("n", 8).s("dtype", "f32").i("n_seq", 2)),
         G("seg_mean_bf16_sum", "M", 6, a.i("M", R).i("n", 8).s("dtype", "bf16").i("n_seq", 2)),
         G("vha_postmix", "M", 3, a.i("M", R).i("heads", 4).i("head_dim", 8).i("rank", 2)
@@ -15776,6 +15996,7 @@ std::vector<Geo> geometries() {
         G("conv2d_unfold", "M", 8, a.i("M", R).i("width", 4).i("cin", 2).i("kh", 3).i("kw", 3)
                                    .i("stride", 2).i("pad", 1).s("dtype", "f32")),
         G("conv1d_dw", "M", 8, a.i("M", R).i("n", 8).i("k", 3).s("dtype", "f32")),
+        G("subframe_expand", "M", 4, a.i("M", R).i("n", 8).i("mult", 3).s("dtype", "f32")),
         G("rel_sinusoid", "M", 5, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("seg_sinusoid", "M", 5, a.i("M", R).i("n", 8).i("period", 3).s("dtype", "f32")),
         G("attn_local_rel", "M", 8, a.i("M", R).i("head_dim", 8).i("n_head", 2).i("left", 3)
@@ -15829,6 +16050,10 @@ std::vector<Geo> geometries() {
                                                    .s("dtype", "f32")),
         G("gemm_nt_q_gated", "M", 3, a.i("M", R).i("N", 32).i("K", 128).i("group", 128)
                                      .s("dtype", "fp8a8").s("act", "silu")),
+        G("gemm_nt_q_quant_fp8", "M", 3, a.i("M", R).i("N", 64).i("K", 128).i("group", 128)
+                                         .i("out_group", 32).i("ue8m0", 1).s("dtype", "i8a8h")),
+        G("gemm_nt_q_relu2_had_i8g", "M", 3, a.i("M", R).i("N", 128).i("K", 128).i("group", 128)
+                                             .d("limit", 16.0).i("round", 0).s("dtype", "i8a8h")),
         G("dflash_select", "M", 2, a.i("M", R).i("steps", 3).i("top_k", 4).i("rank", 8)
                                    .i("n_vocab", 30).s("dtype", "bf16")),
         G("dflash_markov_greedy", "M", 2, a.i("M", R).i("steps", 3).i("rank", 32)
@@ -15939,6 +16164,9 @@ std::vector<Geo> geometries() {
         G("router_gemm_topk_scatter", "M", 3, a.i("M", R).i("K", 32).i("n_expert", 4)
                                               .i("n_local", 4).i("top_k", 2).i("norm", 0)
                                               .s("dtype", "f32")),
+        G("router_sigmoid_gemm_topk_scatter", "M", 3, a.i("M", R).i("K", 32).i("n_expert", 4)
+                                                      .i("n_local", 4).i("top_k", 2).i("norm", 1)
+                                                      .d("route_scale", 3.16).s("dtype", "bf16")),
         G("moe_scatter", "M", 3, a.i("M", R).i("n_expert", 6).i("top_k", 2)),
         G("moe_gemm", "M", 3, a.i("M", R).i("N", 16).i("K", 32).i("n_expert", 4).i("top_k", 2)
                               .s("a_order", "token").s("dtype", "f32")),
@@ -15957,6 +16185,11 @@ std::vector<Geo> geometries() {
         G("moe_gemm_q_mod4", "M", 3, a.i("M", R).i("N", 16).i("K", 128).i("n_expert", 5)
                                      .i("top_k", 2).i("group", 128).s("a_order", "sorted")
                                      .s("dtype", "fp8a8")),
+        G("moe_gemm_q_relu2_fp8", "M", 3, a.i("M", R).i("N", 64).i("K", 128).i("n_expert", 4)
+                                          .i("top_k", 2).i("group", 128).i("a_group", 32)
+                                          .i("parts", 1).d("limit", 16.0).i("round", 1)
+                                          .i("out_group", 32).i("ue8m0", 1)
+                                          .s("a_order", "token").s("dtype", "mxfp4a8")),
         G("moe_gemm_q_sparse6", "M", 3, a.i("M", R).i("N", 16).i("K", 128).i("n_expert", 13)
                                      .i("top_k", 2).i("group", 128).i("skip_mod6", 0)
                                      .s("a_order", "token").s("dtype", "fp8a8")),
@@ -16044,6 +16277,10 @@ std::vector<Geo> geometries() {
                                   .s("pad", "same").i("up", 1).s("dtype", "bf16")),
         G("im2col_nhwc", "M", 16, a.i("M", R).i("cin", 2).i("k", 3).i("stride", 1)
                                   .s("pad", "same").i("up", 1).s("dtype", "bf16")),
+        G("im2col_nhwc", "M", 16, a.i("M", R).i("cin", 2).i("k", 3).i("stride", 1)
+                                  .s("pad", "same").i("up", 1).i("dil", 2).s("dtype", "bf16")),
+        G("max_pool_nhwc", "M", 16, a.i("M", R).i("cin", 3).i("k", 2).i("stride", 2)
+                                    .s("dtype", "bf16")),
         G("l2norm_chan", "M", 3, a.i("M", R).i("n", 8).s("act", "silu").s("dtype", "f32")),
         G("d2s_add", "M", 16, a.i("M", R).i("cin", 4).i("cout", 2).i("ft", 1).s("dtype", "bf16")),
         G("s2d_avg_add", "M", 16, a.i("M", R).i("cin", 2).i("cout", 4).i("ft", 1).s("dtype", "bf16")),
@@ -16209,6 +16446,8 @@ std::vector<Geo> geometries() {
         G("grid_pos3", "M", 40, a.i("M", R).i("T", 2).i("H", 3).i("W", 4).i("period", 27)
                                 .d("scale", 1.0)),
         G("snake_aa", "M", 8, a.i("M", R).i("n", 8).i("ratio", 2).i("k", 12).s("dtype", "f32")),
+        G("fsq_tanh_round", "M", 4, a.i("M", R).i("n", 8).d("scale", 9.0).s("dtype", "f32")),
+        G("cfg_zero_euler", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         /* A 3 x 3 x 3 grid in boxes of 2 and two dense segments of its 27 rows; attn_vsa at
          * k = 1, the one selection its description draws. */
         G("vsa_select", "M", 81, a.i("M", R).i("head_dim", 8).i("tile_t", 2).i("tile_h", 2)
@@ -16320,6 +16559,14 @@ std::vector<Geo> geometries() {
                                        .i("n_vocab", 20).i("N", 10).i("vocab_off", 0)
                                        .i("anchor_stride", 2).s("dtype", "f32").i("form", 0)
                                        .i("succ_sharded", 1)),
+        G("relu2_clamped_quant_fp8", "M", 3, a.i("M", R).i("n", 32).d("limit", 16.0).i("group", 32)
+                                              .s("dtype", "bf16")),
+        G("relu2_clamped_had_quant_i8g", "M", 3, a.i("M", R).i("n", 128).d("limit", 16.0).i("group", 128)
+                                                  .s("dtype", "bf16")),
+        G("wres_read_had_quant_i8g", "M", 3, a.i("M", R).i("n", 128).i("streams", 2).d("eps", 1e-6)
+                                              .i("group", 128).s("dtype", "bf16")),
+        G("gdp_gate_norm_had_quant_i8g", "M", 3, a.i("M", R).i("n", 128).i("head_dim", 64)
+                                                  .d("eps", 1e-5).i("group", 128).s("dtype", "bf16")),
     };
 }
 #undef G
@@ -17393,4 +17640,92 @@ TEST(op_moe_gemm_q_sparse6_keeps_global_routes) {
         }
     }
 }
+TEST(op_moe_gemm_q_relu2_fp8_is_the_pair) {
+    const int64_t M = 4, top_k = 2, Trows = M * top_k, N = 64, K = 128, ne = 4;
+    const int64_t ne0 = (ne + 1) / 2, ne1 = ne / 2;
+    const int64_t ag = 32, og = 32, ngrp = N / og;
+
+    uint32_t rs = 0x9e3779b9u;
+    auto next_u8 = [&]() -> uint8_t {
+        rs = rs * 1664525u + 1013904223u;
+        return (uint8_t)(rs >> 24);
+    };
+
+    T act(RAD_F8E4M3, { M, K }), as(RAD_F32, { M, K / ag });
+    for (int64_t i = 0; i < M * K; ++i) {
+        const float v = ((float)(int)(next_u8() % 31) - 15.0f) * 0.125f;
+        st_dt(RAD_F8E4M3, act.t.data, i, v);
+    }
+    for (int64_t i = 0; i < M * (K / ag); ++i)
+        st_dt(RAD_F32, as.t.data, i, 0.25f + 0.125f * (float)(i % 5));
+
+    T w0(RAD_FP4E2M1, { ne0, N, K }), ws0(RAD_U8, { ne0, N, K / 32 });
+    T w1(RAD_FP4E2M1, { ne1, N, K }), ws1(RAD_U8, { ne1, N, K / 32 });
+    for (size_t i = 0; i < w0.mem.size(); ++i) w0.mem[i] = next_u8();
+    for (size_t i = 0; i < w1.mem.size(); ++i) w1.mem[i] = next_u8();
+    for (size_t i = 0; i < ws0.mem.size(); ++i) ws0.mem[i] = (uint8_t)(124 + (next_u8() % 6));
+    for (size_t i = 0; i < ws1.mem.size(); ++i) ws1.mem[i] = (uint8_t)(124 + (next_u8() % 6));
+
+    /* 6 live sorted rows across 4 experts + 2 dropped tail rows (-1). */
+    T sorted(RAD_I32, { Trows }), off(RAD_I32, { ne + 1 });
+    sorted.n({ 0, 3, 2, 5, 4, 7, -1, -1 });
+    off.n({ 0, 2, 3, 5, 6 });
+
+    for (int rd : { 0, 1 }) {
+        for (int ue : { 0, 1 }) {
+            for (int nzt : { 0, 1 }) {
+                T q1(RAD_F8E4M3, { Trows, N }), s1(RAD_F32, { Trows, ngrp });
+                std::fill(q1.mem.begin(), q1.mem.end(), (uint8_t)0x5au);
+                for (int64_t i = 0; i < Trows * ngrp; ++i) st_dt(RAD_F32, s1.t.data, i, -7.0f);
+
+                CHECK_OK(run("moe_gemm_q_relu2_fp8",
+                             A().t(act).t(as).t(w0).t(ws0).t(sorted).t(off).t(w1).t(ws1)
+                                 .t(q1).t(s1)
+                                 .i("M", M).i("N", N).i("K", K).i("n_expert", ne)
+                                 .i("top_k", top_k).i("group", 128).i("a_group", ag)
+                                 .i("parts", 1).d("limit", 16.0).i("round", rd)
+                                 .i("out_group", og).i("ue8m0", ue).i("no_zero_tail", nzt)
+                                 .s("a_order", "token").s("dtype", "mxfp4a8")));
+
+                T ym(RAD_BF16, { Trows, N });
+                CHECK_OK(run("moe_gemm_q",
+                             A().t(act).t(as).t(w0).t(ws0).t(sorted).t(off).t(w1).t(ws1).t(ym)
+                                 .i("M", M).i("N", N).i("K", K).i("n_expert", ne)
+                                 .i("top_k", top_k).i("group", 128).i("a_group", ag)
+                                 .i("parts", 1).s("a_order", "token").s("dtype", "mxfp4a8")));
+
+                T q2(RAD_F8E4M3, { Trows, N }), s2(RAD_F32, { Trows, ngrp });
+                CHECK_OK(run("relu2_clamped_quant_fp8",
+                             A().t(ym).t(q2).t(s2)
+                                 .i("M", Trows).i("n", N).d("limit", 16.0).i("round", rd)
+                                 .i("group", og).i("ue8m0", ue).s("dtype", "bf16")));
+
+                const int64_t live = 6;
+                const int64_t check_rows = nzt ? live : Trows;
+                int64_t bad_q = 0, bad_s = 0;
+                for (int64_t i = 0; i < check_rows * N; ++i)
+                    if (q1.mem[(size_t)i] != q2.mem[(size_t)i]) ++bad_q;
+                for (int64_t i = 0; i < check_rows * ngrp; ++i)
+                    if (s1.at(i) != s2.at(i)) ++bad_s;
+                CHECK_EQ(bad_q, (int64_t)0);
+                CHECK_EQ(bad_s, (int64_t)0);
+
+                if (nzt) {
+                    /* Tail rows must remain untouched at sentinel values. */
+                    for (int64_t i = live * N; i < Trows * N; ++i)
+                        CHECK_EQ(q1.mem[(size_t)i], (uint8_t)0x5au);
+                    for (int64_t i = live * ngrp; i < Trows * ngrp; ++i)
+                        CHECK_EQ(s1.at(i), -7.0f);
+                } else {
+                    /* Tail rows must be zero codes with unit scales. */
+                    for (int64_t i = live * N; i < Trows * N; ++i)
+                        CHECK_EQ(q1.mem[(size_t)i], (uint8_t)0);
+                    for (int64_t i = live * ngrp; i < Trows * ngrp; ++i)
+                        CHECK_EQ(s1.at(i), 1.0f);
+                }
+            }
+        }
+    }
+}
+
 RAD_TEST_MAIN()

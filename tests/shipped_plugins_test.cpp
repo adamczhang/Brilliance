@@ -106,6 +106,11 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
     const auto bailing_exl3 = keys.find({ "bailinghybrid", "exl3" });
     REQUIRE(bailing_exl3 != keys.end());
     CHECK_EQ(bailing_exl3->second, std::string("bailing_ktq"));
+#if defined(_WIN32)
+    const auto coder = keys.find({ "qwen4exp", "gguf" });
+    REQUIRE(coder != keys.end());
+    CHECK_EQ(coder->second, std::string("qwen4exp_gguf"));
+#endif
 }
 
 /* Every built plugin module across kernels, architectures and quantizers must resolve symbols
@@ -173,6 +178,25 @@ TEST(every_built_plugin_dlopens_eagerly_with_rtld_now) {
 }
 
 #ifdef _WIN32
+TEST(gguf_coder_kernels_are_isolated_from_default_discovery) {
+    Registry stock;
+    REQUIRE_OK(stock.load_dir(dir_of("kernels"), {}));
+    CHECK(!stock.plugin("q4g_kernels"));
+    CHECK(!stock.plugin("q4g_ref"));
+    CHECK(!stock.plugin("libr4d_nemochonk"));
+    const auto dir = home() + "/../radiance_home_q4g/kernels";
+    if (!std::filesystem::exists(dir + "/q4g_kernels.dll")) SKIP("no RDNA4 build");
+    Registry coder;
+    const int rc = coder.load_dirs({dir, dir_of("kernels")},
+        {"q4g_kernels", "libr4d", "libgeneric", "spechub", "libavx", "libref"});
+    if (!coder.load_errors().empty()) fprintf(stderr, "%s", errors(coder).c_str());
+    REQUIRE_OK(rc);
+    REQUIRE(coder.plugin("q4g_kernels"));
+    REQUIRE(coder.plugin("libr4d"));
+    CHECK(coder.plugin("q4g_kernels")->order < coder.plugin("libr4d")->order);
+    CHECK(!coder.plugin("q4g_ref"));
+}
+
 TEST(windows_package_uses_stock_qwen4_without_disabled_plugins) {
     Registry registry;
     CHECK_OK(registry.load_dirs({dir_of("architectures")}, {}));
@@ -577,8 +601,9 @@ TEST(opencast_is_isolated_and_registers_cast_rows) {
     CHECK_OK(registry.load_dirs({home() + "/../radiance_home_opencast/kernels", dir_of("kernels")}, libraries));
     REQUIRE(registry.plugin("opencast") != nullptr);
     REQUIRE(registry.plugin("libref") != nullptr);
+    CHECK_EQ(registry.plugin("opencast")->version, "6.5.0");
     CHECK(registry.plugin("opencast")->order < registry.plugin("libref")->order);
-    for (const char* op : {"hc_cast_route", "hc_cast_add", "hc_token_gate_eval", "hc_token_gate_add", "hc_cast_tgate_add"}) {
+    for (const char* op : {"hc_cast_route", "hc_cast_add", "hc_token_gate_eval", "hc_token_gate_add", "hc_cast_tgate_add", "hc_token_gate_pid"}) {
         REQUIRE(registry.schema(op) != nullptr);
         const auto* rows = registry.rows_for(op);
         REQUIRE(rows != nullptr);

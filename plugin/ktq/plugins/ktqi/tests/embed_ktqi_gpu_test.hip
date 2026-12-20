@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* embed_ktqi_gpu_test.hip -- the device row of embed_ktqi against its host row, bit for bit, then its time at the 27B's
  * token table (n_vocab 248320, n_embd 5120) beside embed_tq's (the Lloyd table it replaces), on one card.
  *

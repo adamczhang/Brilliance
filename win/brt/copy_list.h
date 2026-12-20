@@ -23,6 +23,56 @@ inline bool pitched_span(int64_t pitch, int64_t width, int64_t height, int64_t& 
     return true;
 }
 
+// WHICH ADDRESS A COPY KERNEL IS GIVEN. A kernel dereferences, on the card, the address it is
+// handed. Device memory and a hipHostMalloc pin have one address for the host and the cards. A
+// view registered with hipHostRegister (rad_dev_map_file, rad_dev_map_shared) does not on Windows:
+// the cards reach it at the address HIP gives for it (hipHostGetDevicePointer, asked on the card
+// the stream is on), and its host address is nothing a card may dereference. So the host address
+// of a view never reaches a kernel: it is translated, or there is no kernel address and the caller
+// uses the runtime's copy (which takes either address) or refuses.
+enum class CopyMem {
+    Device,     // this backend's device memory
+    Pinned,     // this backend's hipHostMalloc memory, pinned or mapped: one address
+    View,       // this backend's registered view of a file or section: its own device address
+    Pageable,   // this backend's pageable host memory
+    HipDevice,  // not this backend's; HIP says device memory
+    HipHost,    // not this backend's; HIP says host memory it holds registered or pinned
+    Unknown     // HIP does not know it
+};
+struct CopyEnd {
+    CopyMem   mem = CopyMem::Unknown;
+    uintptr_t host = 0;         // the address the caller named
+    int64_t   available = -1;   // bytes from it to the end of its allocation, -1 unknown
+    uintptr_t base = 0;         // View: the view's host base
+    uintptr_t device = 0;       // View: HIP's device address of `base` on the stream's card;
+                                // HipHost: HIP's device address for `host`; 0 none
+};
+// The address a kernel may be given for [host, host + bytes), 0 when there is none.
+constexpr uintptr_t kernel_address(const CopyEnd& e, int64_t bytes) {
+    switch (e.mem) {
+        case CopyMem::Device:
+        case CopyMem::Pinned:
+        case CopyMem::HipDevice:
+            return e.host;
+        case CopyMem::View: {
+            if (!e.device || !e.base || e.host < e.base) return 0;
+            // Only a copy that stays inside the view, whose extent this backend knows.
+            if (bytes < 0 || e.available < 0 || bytes > e.available) return 0;
+            // A page-for-page image of the view, so every alignment check made on the host
+            // address holds for the card's.
+            if ((e.device ^ e.base) & 4095u) return 0;
+            const uintptr_t off = e.host - e.base;
+            if (off > UINTPTR_MAX - e.device) return 0;
+            return e.device + off;
+        }
+        case CopyMem::HipHost:
+            // Memory someone else registered: usable only where HIP gives the same address.
+            return e.device == e.host ? e.host : 0;
+        default:
+            return 0;
+    }
+}
+
 // Workgroups in a single launch are unordered. Partition a validated list
 // into increasing, nonoverlapping destinations. Ordinary batch uploads stay
 // in one launch. A rewrite runs later on the same stream as its predecessor.

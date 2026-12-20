@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 rkcth
 // Derived from StillDeadcode/radiance arch/common (v2.9.0), modified for KTQ.
 /* rad_block_dflash2.h -- the DFlash2 block-diffusion drafter, bf16.
  *
@@ -922,6 +924,12 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                 op_gug[i] = decl_gated_fold_iqr(b, qrows, 2 * g.n_ff, g.n_embd, w_gu[i].w,
                                                 w_gu[i].s, {w.h2q, w.h2s}, {w.ffq, w.ffs},
                                                 &gated_rows_layer[i]);
+            } else if (!w_gu[i].mx && w_gu[i].w8h && w_gu[i].g8 == RAD_SCALE_GROUP &&
+                       cfg.act_i8 && qgr == 128 &&
+                       is_plain_i8h(nm.f("dflash.blk.%d.ffn_gate_up.weight", i))) {
+                op_gug[i] = decl_gated_fold_i8(b, qrows, 2 * g.n_ff, g.n_embd, w_gu[i].w,
+                                               w_gu[i].s, {w.h2q, w.h2s}, {w.ffq, w.ffs},
+                                               &gated_rows_layer[i]);
             }
             if (op_gug[i] && !rad_op_resolved(b, op_gug[i])) {
                 op_gug[i] = 0;

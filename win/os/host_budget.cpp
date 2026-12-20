@@ -206,7 +206,9 @@ Verdict admit_capped(const Snapshot& machine, const Charges& claim, Cap cap, con
     Reason reason = Reason::None;
     const auto result = evaluate(machine, claim, cap, policy, reason);
     auto text = explain(reason, result.admissible_pins, host_floor(policy));
-    if (reason == Reason::JobObject && machine.process_commit < 0)
+    if (reason == Reason::JobObject && machine.job_object.state == State::Unknown)
+        text = "Windows could not report this process's job object or its memory limit; cannot verify that this start fits it";
+    else if (reason == Reason::JobObject && machine.process_commit < 0)
         text = "the process's private commit reading is unavailable; cannot verify the Windows job object's memory limit";
     if (reason == Reason::ProcPinCap && result.proc_pin_cap == Bytes::known(0))
         text = "this process may pin no host memory for its cards; set --host-pool-mib 0, or hide the cards it does not use";

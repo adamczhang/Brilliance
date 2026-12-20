@@ -25,13 +25,13 @@ include_directories(${CMAKE_SOURCE_DIR}/plugin/ktq/common/ktqimport/include ${CM
 # depending on core/build/'s builder. With the archive linked, a new ABI call missing from the fake
 # would pull in rad_builder.cpp.o and collide on every rad_decl_* symbol; without it the error is a
 # single undefined reference.
-set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test laguna_arch_test nemotronh_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test nemochonk_ktq_test relicy2k_test qwen25_vit_test zimage_arch_test seedvr2_test flashvsr_arch_test hyv4flash_arch_test hyv4flash_calib_test)
+set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test laguna_arch_test nemotronh_test voxcpm2_arch_test moe_calib_rows_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test nemochonk_ktq_h385_test relicy2k_test qwen25_vit_test zimage_arch_test seedvr2_test flashvsr_arch_test hyv4flash_arch_test hyv4flash_calib_test)
 
 # Pure header-only / standalone host tests grouped into rad_suite_standalone (zero rad_core link).
 set(RAD_SUITE_STANDALONE_TESTS
     wan_patch_test wan_unipc_test convert_work_queue_test r4d_bf16_gemm_rows_test
     expert_restore_test protect_gate_test r4d_ar_links_test r4d_ar_rv_test
-    v20_signed_iqr_test rank_cards_test)
+    v20_signed_iqr_test rank_cards_test calib_rows_test)
 
 # Shared core/util/rad_util.cpp object compiled once for all no-core tests and standalone GPU helpers.
 add_library(rad_test_util OBJECT ${CMAKE_SOURCE_DIR}/core/util/rad_util.cpp)
@@ -48,7 +48,7 @@ set(RAD_SUITE_CORE_TESTS
     hostmem_test issue_div_test kernel_contract_test kld_test kv_i4r_test kv_prefix_state_test
     kv_window_test mtp_block_test mtp_rrs_test p4b_kv_ring_test place_test plugin_options_test
     plugin_test shard_auto_test share_test spechub_wiring_test systemone_test xstats_test xtrace_test
-    yarn_test)
+    yarn_test calib_rows_device_test)
 set(RAD_SUITE_TEXT_TESTS
     adversarial_input_test chat_test chatparse_harmony_test ernie55_chat_test json_test
     mistrallarge5_chat_test
@@ -153,6 +153,24 @@ if(TARGET libr3d)
   add_dependencies(r3d_sample_topk_ab libgeneric)
   add_test(NAME r3d_sample_topk_ab COMMAND r3d_sample_topk_ab $<TARGET_FILE:libgeneric>)
   set_tests_properties(r3d_sample_topk_ab PROPERTIES LABELS gpu RESOURCE_LOCK card SKIP_RETURN_CODE 77)
+endif()
+
+# NemoChonk indexer microbenchmark (tests/dsa_indexer_bench.cpp): dsa_token_score and
+# dsa_token_select timed at N keys by M rows, slot-checksummed, and checked against libref when
+# BENCH_REF names a libref.so. Not a correctness gate; the gpu label keeps it out of the default run.
+if(RAD_HIP_FOUND AND TARGET libr4d AND TARGET libref)
+  add_executable(dsa_indexer_bench dsa_indexer_bench.cpp)
+  target_include_directories(dsa_indexer_bench PRIVATE ${CMAKE_SOURCE_DIR}/core ${CMAKE_SOURCE_DIR}/abi
+                                             ${CMAKE_BINARY_DIR}/rad_include)
+  find_path(RAD_HIP_INCLUDE hip/hip_runtime.h HINTS /opt/rocm/include ENV ROCM_PATH)
+  target_include_directories(dsa_indexer_bench SYSTEM PRIVATE ${RAD_HIP_INCLUDE})
+  target_compile_definitions(dsa_indexer_bench PRIVATE RAD_HAVE_HIP=1 __HIP_PLATFORM_AMD__=1)
+  target_link_libraries(dsa_indexer_bench PRIVATE ${RAD_TEST_CORE} ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(dsa_indexer_bench libr4d libref)
+  add_test(NAME dsa_indexer_bench COMMAND dsa_indexer_bench ${RAD_PLUGIN_OUT}/kernels/libr4d.so
+                                  2048,131072 1,24 new)
+  set_tests_properties(dsa_indexer_bench PROPERTIES LABELS gpu SKIP_RETURN_CODE 77
+                       ENVIRONMENT "BENCH_REF=${RAD_PLUGIN_OUT}/kernels/libref.so")
 endif()
 # Their relayouts' vector loops, at every CPU level (libr4d/r4d_hsimd.h), built for these tests
 # whether or not libr4d itself is.
@@ -261,7 +279,7 @@ set(RAD_TEST_CPU_BUDGET_mtp_block_test 40)  # exact enumeration (g up to 4) plus
 set(RAD_TEST_CPU_BUDGET_quant_ggml_test 25)  # llama.cpp's iq1_s and iq2_* grid searches, ~13 s
 set(RAD_TEST_CPU_BUDGET_tokenizer_test 20)  # the reference encoder over every corpus: ~3 s built by GCC 16, ~10.5 s by GCC 14 (the image's Ubuntu)
 set(RAD_TEST_CPU_BUDGET_arch_test 15)  # every plugin's graph declared; ~10.8 s with the batched-tower case
-set(RAD_TEST_CPU_BUDGET_device_test 30)  # on a card, the paging and remap cases spin in stream waits: ~10 s; with no card (the image's test stage) they copy, write and compare on the host: 17-19 s
+set(RAD_TEST_CPU_BUDGET_device_test 50)  # the host fallback stubs rad::aql::chains, so this binary links at all and its 83 cases run: the disk-tier park and refill cases are 7 s and 3 s of that, and 40-46 s of CPU is what main and this branch both measure here
 set(RAD_TEST_CPU_BUDGET_glm5next_test 20)  # GLM-5.3-Flash's graphs and op schemas: ~4.8 s built by GCC 16, ~10.1 s by GCC 14 (the image's Ubuntu)
 set(RAD_TEST_CPU_BUDGET_museglimmer_test 10)  # Muse Glimmer's trunk and tower graphs and steps: ~2 s built by GCC 14
 set(RAD_TEST_CPU_BUDGET_ernie55_test 40)  # Brilliance: ERNIE-5.5's graphs plus the prefill lint sweep (TP1/2/4 x pipe x span x experts, over 300 step lints): 13.0 s alone (2026-12-12; 4.8-5.0 s before the sweep, 10.1-11.7 s at -j 32)
@@ -271,6 +289,7 @@ if(WIN32)
   # no margin under 25. It also runs serially on Windows (below).
   set(RAD_TEST_CPU_BUDGET_quant_ggml_test 30)
 endif()
+set(RAD_TEST_CPU_BUDGET_declare_matrix_test 40)  # full 3-backend (libr4d/libr3d/libhalo) declare matrix across 60 cases (~20.3 s CPU under GCC 14)
 
 # Binaries whose OpenMP team is busy for most of their run, so a parallel ctest counts them as a
 # team's worth of slots rather than one.
@@ -437,6 +456,9 @@ if(NOT RAD_HIP_FOUND)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel|vsa|gdp|sdsa)_device_test\\.cpp$")
   list(FILTER RAD_TESTS EXCLUDE REGEX "/deepseek41_hip_test\\.cpp$")
 endif()
+# Brilliance: Radiance 2.11's NemoChonk tower test compiles arch/mistrallarge5, which Brilliance does
+# not build (plugin/nemochonk is its NemoChonk home and has no Pixtral tower yet).
+list(FILTER RAD_TESTS EXCLUDE REGEX "/mistrallarge5_vision_test\\.cpp$")
 # A card test takes a plugin's path and is registered below, on the card only.
 list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|l2clip|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4|r3d_attn_kv_sink|r3d_vsa|r3d_qsa_union)_device_test\\.cpp$")
 # CMake initializes HIP_ARCHITECTURES from CMAKE_HIP_ARCHITECTURES even on host-only targets when
@@ -461,6 +483,19 @@ foreach(t ${RAD_TESTS})
       target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/core/format/safetensors.cpp
                                  ${CMAKE_SOURCE_DIR}/core/format/torch_zip.cpp)
       target_link_libraries(${n} PRIVATE rad_json rad_simd)
+    endif()
+    if(n STREQUAL "mistrallarge5_vision_test")
+      # The tower on host kernels, mistral_common's processor, and (opt-in) the release itself.
+      target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/core/mm/processor.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/mm/imaging.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/util/rowpool.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/mm/item.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/mm/media.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/format/safetensors.cpp)
+      target_compile_options(${n} PRIVATE -ffunction-sections -fdata-sections)
+      target_link_options(${n} PRIVATE -Wl,--gc-sections)
+      target_link_libraries(${n} PRIVATE rad_json rad_simd ${CMAKE_DL_LIBS})
+      add_dependencies(${n} libref)
     endif()
     if(n STREQUAL "nemotron35_test")
       target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/core/mm/processor.cpp
@@ -698,15 +733,19 @@ if(TARGET ref_test)
   target_include_directories(ref_test PRIVATE ${CMAKE_SOURCE_DIR}/libquant)
 endif()
 
-if(TARGET nemotronh_test)
+if(TARGET nemotronh_test OR TARGET deepseek41_test)
   add_library(rad_test_lq_ggml STATIC
     ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_planes.cpp
     ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_dequant.cpp
     ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_tables.cpp)
   target_include_directories(rad_test_lq_ggml PUBLIC
     ${CMAKE_SOURCE_DIR}/libquant ${CMAKE_SOURCE_DIR}/abi ${CMAKE_SOURCE_DIR}/core)
-  target_link_libraries(nemotronh_test PRIVATE rad_test_lq_ggml)
-  target_compile_definitions(nemotronh_test PRIVATE RAD_ARCH_HAVE_GGML=1)
+  foreach(t nemotronh_test deepseek41_test)
+    if(TARGET ${t})
+      target_link_libraries(${t} PRIVATE rad_test_lq_ggml)
+      target_compile_definitions(${t} PRIVATE RAD_ARCH_HAVE_GGML=1)
+    endif()
+  endforeach()
 endif()
 
 # mtp_rrs_test runs 14 chi-square Monte Carlo shards (~5 CPU minutes total): keep it in host/full
@@ -1017,7 +1056,7 @@ if(TARGET deepseek41_hip_test)
   endforeach()
   set_tests_properties(deepseek41_hip_test PROPERTIES LABELS gpu)
 endif()
-foreach(t arch_test breeze_arch_test flashvsr_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test nemochonk_ktq_test relicy2k_test)
+foreach(t arch_test breeze_arch_test voxcpm2_arch_test flashvsr_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test nemochonk_ktq_h385_test relicy2k_test)
   if(TARGET libref AND TARGET ${t})
     add_dependencies(${t} libref)
   endif()
@@ -1038,6 +1077,7 @@ if(TARGET libr4d_qwen4)
   target_compile_definitions(shipped_plugins_test PRIVATE RAD_TEST_HAS_LIBR4D_QWEN4=1)
 endif()
 if(TARGET opencast)
+  add_dependencies(shipped_plugins_test opencast)
   target_compile_definitions(shipped_plugins_test PRIVATE RAD_TEST_HAS_OPENCAST=1)
   get_target_property(_opencast_defs opencast COMPILE_DEFINITIONS)
   if("OCAST_WITH_HIP=1" IN_LIST _opencast_defs)
@@ -1077,6 +1117,25 @@ if(TARGET heat_replay_test AND TARGET rad-heat-replay)
   target_compile_definitions(heat_replay_test PRIVATE
     RAD_HEAT_REPLAY_BIN="$<TARGET_FILE:rad-heat-replay>")
   add_dependencies(heat_replay_test rad-heat-replay)
+endif()
+
+# declare_matrix_test loads real GPU kernel .so(s) (libr4d/libr3d/libhalo) + libgeneric + libref +
+# libquant + real architecture plugins into rad::Registry and verifies zero device-band misses
+# across authentic recipe encodings (IQR-V4, IQ8R, FP8, MXFP4, BF16) without needing a GPU.
+if(TARGET declare_matrix_test)
+  target_compile_definitions(declare_matrix_test PRIVATE
+    RAD_MATRIX_HOME="${RAD_PLUGIN_OUT}" RAD_MATRIX_RECIPES="${CMAKE_SOURCE_DIR}/data/recipes")
+  set_target_properties(declare_matrix_test PROPERTIES ENABLE_EXPORTS ON)
+  foreach(_dm_dep libref libquant libgeneric libr4d libr3d libhalo qwen4exp_fp8 qwen35_fp8
+                  qwen35_bf16 gemma4 gemma4_bf16 ernie55 mistrallarge5)
+    if(TARGET ${_dm_dep})
+      add_dependencies(declare_matrix_test ${_dm_dep})
+    endif()
+  endforeach()
+  set_tests_properties(declare_matrix_test PROPERTIES
+    LABELS "unit;fast"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 120)
 endif()
 
 # ================================================================== the device selftest

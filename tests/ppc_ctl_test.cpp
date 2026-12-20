@@ -311,6 +311,111 @@ TEST(a_damaged_frame_is_refused_and_aborts_the_job) {
     CHECK_EQ((uint32_t)(w & 0xffffffffu), (uint32_t)kAbortRingDamaged);
 }
 
+/* A frame whose length field was damaged to a huge value is ring damage, never a read past the
+ * section: the bound is checked unsigned, before the padded size or the checksum is taken. */
+TEST(a_forged_frame_length_is_ring_damage) {
+    const uint64_t forged[] = { 0x7ffffffffffffff0ull, 0xffffffffffffffffull, 0x8000000000000000ull,
+                                (uint64_t)(128 << 10), (uint64_t)(128 << 10) - 32 + 1 };
+    for (uint64_t bad : forged) {
+        const std::string job = fresh_job();
+        Ctl sup;
+        REQUIRE_OK(sup.create(job, 2, 128 << 10, 15));
+        Ctl lead, fol;
+        REQUIRE_OK(lead.open(job, 0, 2));
+        REQUIRE_OK(fol.open(job, 1, 2));
+        uint8_t* dst = nullptr;
+        REQUIRE_OK(lead.ring_reserve(1, 64, &dst, 100));
+        std::memset(dst, 7, 64);
+        REQUIRE_OK(lead.ring_publish(1, kFrameCmd, 64));
+        RingFrame fr;
+        std::memcpy(&fr, dst - sizeof fr, sizeof fr);
+        REQUIRE(fr.magic == kFrameMagic && fr.bytes == 64);
+        fr.bytes = bad;   /* magic and sequence stay right: only the length is forged */
+        std::memcpy(dst - sizeof fr, &fr, sizeof fr);
+        const uint8_t* p = nullptr;
+        uint16_t ty = 0;
+        int64_t n = 0;
+        CHECK_EQ(fol.ring_next(&p, &ty, &n, 1000), (int)RAD_E_STATE);
+        uint64_t w = 0;
+        CHECK(lead.aborted(&w));
+        CHECK_EQ((uint32_t)(w & 0xffffffffu), (uint32_t)kAbortRingDamaged);
+    }
+    /* The largest length that still fits the ring is not refused for its size. */
+    const std::string job = fresh_job();
+    Ctl sup;
+    REQUIRE_OK(sup.create(job, 2, 128 << 10, 16));
+    Ctl lead, fol;
+    REQUIRE_OK(lead.open(job, 0, 2));
+    REQUIRE_OK(fol.open(job, 1, 2));
+    std::vector<uint8_t> buf((60 << 10), 9);
+    REQUIRE_OK(lead.ring_write(1, kFrameRaw, buf.data(), (int64_t)buf.size(), 100));
+    const uint8_t* p = nullptr;
+    uint16_t ty = 0;
+    int64_t n = 0;
+    CHECK_OK(fol.ring_next(&p, &ty, &n, 1000));
+    CHECK_EQ(n, (int64_t)buf.size());
+    CHECK(!lead.aborted());
+}
+
+/* The leader's STOP word ends a follower's wait once nothing is queued: a follower whose stop
+ * record was never written does not wait out the supervisor's stop grace. Frames queued before the
+ * word are handed out first; the abort still hands out none. */
+TEST(the_stop_word_ends_a_followers_wait_after_the_queued_frames) {
+    const std::string job = fresh_job();
+    Ctl sup;
+    REQUIRE_OK(sup.create(job, 3, 128 << 10, 17));
+    Ctl lead, f1, f2;
+    REQUIRE_OK(lead.open(job, 0, 3));
+    REQUIRE_OK(f1.open(job, 1, 3));
+    REQUIRE_OK(f2.open(job, 2, 3));
+    /* Rank 2 parks on an empty ring with no bound, as Engine::follow does. */
+    std::atomic<int> got{ 1 };
+    std::thread t([&] {
+        const uint8_t* p;
+        uint16_t ty;
+        int64_t n;
+        got = f2.ring_next(&p, &ty, &n, 0);
+    });
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (!f2.status(2)->waiting.load() && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    /* Rank 1 has two frames queued when the word is written. */
+    const uint8_t a[4] = { 1, 2, 3, 4 }, b[4] = { 5, 6, 7, 8 };
+    REQUIRE_OK(lead.ring_write(1, kFrameRaw, a, 4, 100));
+    REQUIRE_OK(lead.ring_write(1, kFrameRaw, b, 4, 100));
+    const auto t0 = std::chrono::steady_clock::now();
+    leader_stopped(lead);
+    t.join();
+    CHECK_EQ(got.load(), (int)RAD_E_CANCELLED);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+    CHECK(f2.stopped());
+    CHECK(!f2.aborted());
+    const uint8_t* p = nullptr;
+    uint16_t ty = 0;
+    int64_t n = 0;
+    CHECK_OK(f1.ring_next(&p, &ty, &n, 0));
+    CHECK(n == 4 && !std::memcmp(p, a, 4));
+    f1.ring_done();
+    CHECK_OK(f1.ring_next(&p, &ty, &n, 0));
+    CHECK(n == 4 && !std::memcmp(p, b, 4));
+    f1.ring_done();
+    CHECK_EQ(f1.ring_next(&p, &ty, &n, 0), (int)RAD_E_CANCELLED);   /* unbounded, and it returns */
+    CHECK(!f1.aborted());
+    CHECK_EQ(lead.status(1)->consumed_seq.load(), (uint64_t)2);
+    /* After an abort the queued frame is not handed out, STOP or not. */
+    const std::string j2 = fresh_job();
+    Ctl s2, l2, g1;
+    REQUIRE_OK(s2.create(j2, 2, 128 << 10, 18));
+    REQUIRE_OK(l2.open(j2, 0, 2));
+    REQUIRE_OK(g1.open(j2, 1, 2));
+    REQUIRE_OK(l2.ring_write(1, kFrameRaw, a, 4, 100));
+    leader_stopped(l2);
+    s2.set_abort(-1, kAbortTest);
+    CHECK_EQ(g1.ring_next(&p, &ty, &n, 0), (int)RAD_E_CANCELLED);
+    CHECK(g1.aborted());
+    CHECK_EQ(l2.status(1)->consumed_seq.load(), (uint64_t)0);
+}
+
 TEST(rpc_is_answered_by_a_parked_follower) {
     const std::string job = fresh_job();
     Ctl sup;

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // test_twopass.hip -- the two-pass prefill's device test (ktqi_a8.h): both rows through the plugin ABI (layout /
 // relayout hooks, scratch hook, launch), the planes they leave in the op's scratch read back and compared with the C
 // reference (tests/ktqi_twopass_ref.c) byte for byte, then the GEMMs against references. Usage:

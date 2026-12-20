@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // ktqi_moe_host_test.cpp -- the routed-expert ops' host reference (moe_ref.c) against an independent computation and
 // its own invariants. No device.
 //   A  the reference vs the weight decoded whole by the oracle (ktqi_decode_rows: diag(svh) H What H diag(suh)) applied

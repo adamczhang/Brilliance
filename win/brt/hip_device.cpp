@@ -35,6 +35,7 @@
 #include "../device/stall_watch.h"
 #include "../device/coll_trace.h"
 #include "../device/transport.h"
+#include "../device/stream_card.h"   /* the stream's card, for a view's device address */
 #include "device/aql.h"     /* the AQL test hooks this backend answers in aql.cpp's place */
 #include "device/cvt.h"     /* rad_cvt::pair_ok, for the converting copy */
 #include "rad_format.h"     /* RAD_ALIGN_POOL */
@@ -47,6 +48,7 @@
 #include "brt/card_granule.h"
 #include "brt/card_stall.h"
 #include "brt/copy_list.h"
+#include "brt/vm_pending.h"
 #include "brt/packet_history.h"
 #include "brt/runtime.h"
 
@@ -280,6 +282,9 @@ struct Rec {
     int owner = 0;
     uint64_t serial = 0; // ordinary allocations and registered views always have zero
 #endif
+    /* A view registered with hipHostRegister (map_file, map_shared). Unlike every other record, its
+     * host address is not the cards' address (kernel_addr below). */
+    bool view = false;
 };
 struct RecState {
     std::shared_mutex        mu;
@@ -290,10 +295,12 @@ RecState& rec_state() {
     return *s;
 }
 
-void rec_add(void* p, int64_t bytes, int kind) {
+void rec_add(void* p, int64_t bytes, int kind, bool view = false) {
     auto& st = rec_state();
     std::unique_lock<std::shared_mutex> lk(st.mu);
-    st.recs[(uintptr_t)p] = Rec{ bytes, kind };
+    Rec r{ bytes, kind };
+    r.view = view;
+    st.recs[(uintptr_t)p] = r;
 }
 
 bool rec_take(void* p, Rec* out) {
@@ -311,19 +318,33 @@ bool rec_take(void* p, Rec* out) {
 
 /* The kind of the allocation holding `p`, or -1 when this backend did not make it (a pageable
  * allocation, an elastic range, memory a kernel library took from HIP itself). */
-int rec_kind(const void* p, int64_t* available = nullptr) {
-    if (available) *available = -1;
-    if (!p) return -1;
+struct RecAt {
+    int       kind = -1;         /* -1: not this backend's */
+    int64_t   available = -1;    /* bytes from the address to the end of its allocation */
+    bool      view = false;      /* a registered view (Rec::view) */
+    uintptr_t base = 0;          /* the allocation's first byte */
+};
+RecAt rec_at(const void* p) {
+    RecAt r;
+    if (!p) return r;
     const uintptr_t a = (uintptr_t)p;
     auto& st = rec_state();
     std::shared_lock<std::shared_mutex> lk(st.mu);
     auto it = st.recs.upper_bound(a);
-    if (it == st.recs.begin()) return -1;
+    if (it == st.recs.begin()) return r;
     --it;
     const uintptr_t offset = a - it->first;
-    if (offset >= (uintptr_t)it->second.bytes) return -1;
-    if (available) *available = it->second.bytes - (int64_t)offset;
-    return it->second.kind;
+    if (offset >= (uintptr_t)it->second.bytes) return r;
+    r.kind = it->second.kind;
+    r.available = it->second.bytes - (int64_t)offset;
+    r.view = it->second.view;
+    r.base = it->first;
+    return r;
+}
+int rec_kind(const void* p, int64_t* available = nullptr) {
+    const RecAt r = rec_at(p);
+    if (available) *available = r.available;
+    return r.kind;
 }
 
 /* ------------------------------------------------------------------ DXGI and the kernel's counters
@@ -602,6 +623,9 @@ const PinLimit& pin_limit_locked() {
                  "than one card is visible) to commit too, so the limit can cover the cards' pools "
                  "as well as the pinned and ordinary memory",
                  job_limit_which(j).c_str());
+    else if (j.unknown)
+        RAD_WARN("device: %s; the host memory checks refuse until it can be read",
+                 job_limit_unknown_text(j).c_str());
     return g_pin;
 }
 
@@ -770,7 +794,8 @@ void* n_alloc(int64_t bytes, int kind) { return n_alloc_as(bytes, kind, false); 
  * staging rings, done flags and every other pin keep the kind n_alloc gives them. */
 void* n_alloc_host_readonly(int64_t bytes) { return n_alloc_as(bytes, RAD_MEM_HOST_MAPPED, true); }
 
-bool unmap_file(void* p);   /* map_file's free, below */
+enum class ViewFree { NotAView, Released, Failed };
+ViewFree unmap_file(void* p);   /* map_file's free, below */
 
 void n_free(void* p, int kind) {
     if (!p) return;
@@ -791,13 +816,28 @@ void n_free(void* p, int kind) {
         case RAD_MEM_HOST_PINNED:
         case RAD_MEM_HOST_MAPPED:
             capture::forget(p);
-            if (!unmap_file(p)) {
-                if (pin_outcome == PinOutcome::CheckingRelease) {
-                    if (!hip_ok("host_free", hipHostFree(p))) return;  // retain the charge
-                    pin_outcome = PinOutcome::Released;
-                } else HIP_NOTE("host_free", hipHostFree(p));
+            {
+                /* The account follows what was released (pin_snapshot.h, pin_free_end): a view
+                 * that could not be unregistered or unmapped keeps its charge, and a checked
+                 * release is Released for a view as for a pin. */
+                PinFree how;
+                switch (unmap_file(p)) {
+                    case ViewFree::Released: how = PinFree::ViewReleased; break;
+                    case ViewFree::Failed:   how = PinFree::ViewFailed; break;
+                    default:
+                        if (pin_outcome == PinOutcome::CheckingRelease) {
+                            how = hip_ok("host_free", hipHostFree(p)) ? PinFree::HostFreed
+                                                                      : PinFree::HostFreeFailed;
+                        } else {
+                            HIP_NOTE("host_free", hipHostFree(p));
+                            how = PinFree::HostFreed;   /* unchecked: logged, the charge released */
+                        }
+                        break;
+                }
+                const PinFreeEnd end = pin_free_end(how, pin_outcome);
+                pin_outcome = end.outcome;
+                if (end.uncharge) unpin(r.bytes);
             }
-            unpin(r.bytes);
             break;
         case RAD_MEM_HOST:        os::aligned_free(p); break;
         default: monitor::report("free_unknown_kind", RAD_E_INVAL); break;
@@ -820,23 +860,38 @@ struct FileMap { HANDLE section; };
 std::mutex                 g_fmap_mu;
 std::map<uintptr_t, FileMap> g_fmaps;
 
-bool unmap_file(void* p) {
+/* NotAView: `p` is not a view of map_file or map_shared (a hipHostMalloc pin). Released: the view
+ * is unregistered and unmapped. Failed: HIP would not unregister it, or Windows would not unmap it;
+ * the caller keeps its pin charge. A view HIP still holds registered stays mapped, with its section
+ * and its entry here: the cards may still reach its pages, so nothing is taken from under them. */
+ViewFree unmap_file(void* p) {
     FileMap f{};
     {
         std::lock_guard<std::mutex> lk(g_fmap_mu);
         auto it = g_fmaps.find((uintptr_t)p);
-        if (it == g_fmaps.end()) return false;
+        if (it == g_fmaps.end()) return ViewFree::NotAView;
         f = it->second;
-        g_fmaps.erase(it);
     }
-    HIP_NOTE("host_unregister", hipHostUnregister(p));
+    if (const hipError_t e = observed("host_unregister", hipHostUnregister(p)); e != hipSuccess) {
+        clear_sticky(e);
+        RAD_WARN("rad_dev_free(%p): hipHostUnregister: %s; the view stays mapped and its pin "
+                 "charge is kept", p, hipGetErrorString(e));
+        return ViewFree::Failed;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_fmap_mu);
+        g_fmaps.erase((uintptr_t)p);
+    }
+    bool unmapped = true;
     if (!UnmapViewOfFile(p)) {
         const DWORD error = GetLastError();
+        unmapped = false;
         monitor::report("file_unmap", RAD_E_DEVICE);
-        RAD_WARN("rad_dev_free(%p): UnmapViewOfFile failed (error %lu)", p, error);
+        RAD_WARN("rad_dev_free(%p): UnmapViewOfFile failed (error %lu); its pin charge is kept", p,
+                 error);
     }
     if (!CloseHandle(f.section)) monitor::report("file_close", RAD_E_DEVICE);
-    return true;
+    return unmapped ? ViewFree::Released : ViewFree::Failed;
 }
 
 void* n_map_file(int fd, int64_t foff, int64_t bytes) {
@@ -907,7 +962,7 @@ void* n_map_file(int fd, int64_t foff, int64_t bytes) {
         std::lock_guard<std::mutex> lk(g_fmap_mu);
         g_fmaps[(uintptr_t)p] = FileMap{ sec };
     }
-    rec_add(p, len, RAD_MEM_HOST_MAPPED);
+    rec_add(p, len, RAD_MEM_HOST_MAPPED, /*view=*/true);
     capture::note_alloc(p);
     return p;
 }
@@ -968,7 +1023,7 @@ void* n_map_shared(const char* name, int64_t bytes, int* created) {  // PP2XTP2:
         std::lock_guard<std::mutex> lk(g_fmap_mu);
         g_fmaps[(uintptr_t)p] = FileMap{ sec };
     }
-    rec_add(p, len, RAD_MEM_HOST_MAPPED);
+    rec_add(p, len, RAD_MEM_HOST_MAPPED, /*view=*/true);
     capture::note_alloc(p);
     if (created) *created = made != ERROR_ALREADY_EXISTS ? 1 : 0;
     return p;
@@ -2280,7 +2335,11 @@ void n_event_destroy(RadEvent ev) {
 }
 
 /* Remakes `e` on card `dev`. Waits already enqueued on the old event keep the runtime's own
- * reference to its marker, so destroying it here does not release them early. */
+ * reference to its marker, so destroying it here does not release them early.
+ *
+ * The handle is swapped under the op log's event lock, and the old one destroyed after it: the stall
+ * watch's thread queries e->ev under that lock (slog::frontier), and must find either the old
+ * handle, still alive, or the new one, never one already destroyed. */
 int event_move(NEv* e, int dev) {
     int cur = -1;
     HIP_TRY("event_get", hipGetDevice(&cur));
@@ -2297,9 +2356,15 @@ int event_move(NEv* e, int dev) {
         }
     }
     if (r != hipSuccess) return hip_fail(r, "hipEventCreateWithFlags (moving an event to its stream's card)");
-    HIP_NOTE("event_retire", hipEventDestroy(e->ev));
-    e->ev = fresh;
-    e->dev = dev;
+    hipEvent_t old = nullptr;
+    {
+        auto& sl = slog::state();
+        std::lock_guard<std::mutex> lk(sl.ev_mu);
+        old = e->ev;
+        e->ev = fresh;
+        e->dev = dev;
+    }
+    HIP_NOTE("event_retire", hipEventDestroy(old));
     return RAD_OK;
 }
 
@@ -2430,8 +2495,10 @@ bool copy_kernels() {
     return on;
 }
 
-/* Whether a kernel can read or write `p` where it stands: device memory, or pinned or mapped host
- * memory. Pageable memory (this backend's RAD_MEM_HOST, or memory HIP never registered) cannot. */
+/* Whether the card reaches `p` at all, by some address: device memory, or pinned or mapped host
+ * memory. Pageable memory (this backend's RAD_MEM_HOST, or memory HIP never registered) it does
+ * not. This admits a copy; it does NOT say a kernel may be handed `p` itself: a registered view's
+ * host address is not the cards' (kernel_addr below), and only the runtime's copies take either. */
 bool card_reaches(const void* p) {
     const int k = rec_kind(p);
     if (k == RAD_MEM_DEVICE || k == RAD_MEM_HOST_PINNED || k == RAD_MEM_HOST_MAPPED) return true;
@@ -2443,6 +2510,79 @@ bool card_reaches(const void* p) {
     return a.type == hipMemoryTypeDevice || a.type == hipMemoryTypeHost;
 }
 
+/* THE ADDRESS A COPY KERNEL IS GIVEN FOR [p, p + bytes), or null when there is none (the decision
+ * is brt/copy_list.h's kernel_address, which win/tests/brt_copy_list_test.cpp drives).
+ *
+ * A kernel dereferences what it is handed, on the card. hipMalloc memory and a hipHostMalloc pin
+ * have one address. A VIEW REGISTERED WITH hipHostRegister (map_file, map_shared) HAS ITS OWN
+ * DEVICE ADDRESS on Windows (measured 2026-11-17, map_file above), so its host address handed to a
+ * kernel is an address the card never mapped: a GPU page fault. A view is therefore translated
+ * here, by HIP's own answer for the view's base on the card the stream is on (a card's address
+ * for it is that card's, hipHostGetDevicePointer reads the current card), plus the offset; when
+ * HIP gives none, there is no kernel address. Memory this backend did not make is taken as it
+ * stands only when HIP says it is device memory, or host memory whose device address is the same.
+ * A caller with no kernel address uses the runtime's copy, which takes either address, or refuses
+ * (the converting copy, which has no runtime form).
+ *
+ * `elastic`: the caller has already found `p` in an elastic reservation (vm_elastic), which is
+ * device memory at its own address; HIP is not asked again. `lost` (may be null) is set when the
+ * card does reach the memory and only the kernel's address is missing. */
+const void* kernel_addr(const void* p, int64_t bytes, RadStream s, bool elastic = false,
+                        bool* lost = nullptr) {
+    using brl::brt::CopyMem;
+    brl::brt::CopyEnd e;
+    e.host = (uintptr_t)p;
+    const RecAt r = rec_at(p);
+    e.available = r.available;
+    if (elastic && r.kind < 0) {
+        e.mem = CopyMem::Device;
+    } else if (r.view) {
+        e.mem = CopyMem::View;
+        e.base = r.base;
+        rad::OnStreamCard on((void*)s);
+        if (!on.status()) {
+            /* The address the engine's own kernels already read a view by (rad_dev_device_ptr, the
+             * n-gram gather), checked against hipHostGetDevicePointer: both must answer, alike. */
+            void* const by_attr = n_device_ptr((void*)r.base);
+            void* by_map = nullptr;
+            if (hip_ok("view_device_ptr", hipHostGetDevicePointer(&by_map, (void*)r.base, 0), HipUse::Pointer) &&
+                by_attr && by_attr == by_map)
+                e.device = (uintptr_t)by_attr;
+        }
+        /* ~OnStreamCard puts the thread back on its card. */
+    } else if (r.kind == RAD_MEM_DEVICE) {
+        e.mem = CopyMem::Device;
+    } else if (r.kind == RAD_MEM_HOST_PINNED || r.kind == RAD_MEM_HOST_MAPPED) {
+        e.mem = CopyMem::Pinned;
+    } else if (r.kind == RAD_MEM_HOST) {
+        e.mem = CopyMem::Pageable;
+    } else if (p) {
+        hipPointerAttribute_t a{};
+        if (hip_ok("card_pointer", hipPointerGetAttributes(&a, p), HipUse::Pointer)) {
+            if (a.type == hipMemoryTypeDevice) {
+                e.mem = CopyMem::HipDevice;
+            } else if (a.type == hipMemoryTypeHost) {
+                e.mem = CopyMem::HipHost;
+                e.device = (uintptr_t)a.devicePointer;
+            }
+        }
+    }
+    const uintptr_t k = brl::brt::kernel_address(e, bytes);
+    if (!k && lost && (e.mem == CopyMem::View || e.mem == CopyMem::HipHost)) *lost = true;
+    return (const void*)k;
+}
+
+/* Said once: a copy that the copy kernels would have taken went to the runtime instead, because
+ * an end of it has no address a kernel may be given. Stream order then rests on the runtime's. */
+void note_no_kernel_addr(const char* what, const void* dst, const void* src) {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        RAD_INFO("device: %s(%p <- %p): an end of this copy has no address a kernel may be given "
+                 "(a registered view HIP gave no device address for, or host memory mapped "
+                 "elsewhere for the cards); such copies use the runtime's hipMemcpyAsync", what, dst,
+                 src);
+}
+
 int n_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream s) {
     if (bytes == 0) return RAD_OK;
     if (!dst || !src || bytes < 0 || !s) {
@@ -2452,12 +2592,20 @@ int n_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream s) {
     }
     if (!vm_backed(dst, bytes, "rad_memcpy_async") || !vm_backed(src, bytes, "rad_memcpy_async"))
         return RAD_E_INVAL;
-    if (bytes <= kKernelCopyMax && copy_kernels() && card_reaches(dst) && card_reaches(src)) {
-        if (const int rc = brl_hip_copy(dst, src, (uint64_t)bytes, s); rc < 0)
-            return hip_fail(observed("launch_copy", static_cast<hipError_t>(-rc)), "brl_copy (a small copy's kernel)");
-        (void)slog::note(s, 'C', nullptr, nullptr, 0, bytes);
-        slog::note_copy(dst, bytes, s, 'C');
-        return RAD_OK;
+    if (bytes <= kKernelCopyMax && copy_kernels()) {
+        /* The kernel's addresses, never a view's host address (kernel_addr); an end the card does
+         * not reach (pageable memory) has none, and the copy is the runtime's, as before. */
+        bool lost = false;
+        const void* kd = kernel_addr(dst, bytes, s, false, &lost);
+        const void* ks = kd ? kernel_addr(src, bytes, s, false, &lost) : nullptr;
+        if (kd && ks) {
+            if (const int rc = brl_hip_copy(const_cast<void*>(kd), ks, (uint64_t)bytes, s); rc < 0)
+                return hip_fail(observed("launch_copy", static_cast<hipError_t>(-rc)), "brl_copy (a small copy's kernel)");
+            (void)slog::note(s, 'C', nullptr, nullptr, 0, bytes);
+            slog::note_copy(dst, bytes, s, 'C');
+            return RAD_OK;
+        }
+        if (lost) note_no_kernel_addr("rad_memcpy_async", dst, src);
     }
     HIP_TRY("copy", hipMemcpyAsync(dst, src, (size_t)bytes, hipMemcpyDefault, (hipStream_t)s));
     (void)slog::note(s, 'C', nullptr, nullptr, 0, bytes);
@@ -2481,13 +2629,19 @@ int n_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
     if (!vm_backed(dst, dext, "rad_memcpy_2d_async") ||
         !vm_backed(src, sext, "rad_memcpy_2d_async")) return RAD_E_INVAL;
     if (dext <= kKernelCopyMax && sext <= kKernelCopyMax &&
-        copy_kernels() && card_reaches(dst) && card_reaches(src)) {
-        if (const int rc = brl_hip_copy2d(dst, (uint64_t)dpitch, src, (uint64_t)spitch, (uint64_t)width,
-                           (uint64_t)height, s); rc < 0)
-            return hip_fail(observed("launch_copy_2d", static_cast<hipError_t>(-rc)), "brl_copy2d (a small pitched copy's kernel)");
-        (void)slog::note(s, 'C', nullptr, nullptr, 0, width * height);
-        slog::note_copy(dst, dext, s, '2');
-        return RAD_OK;
+        copy_kernels()) {
+        bool lost = false;
+        const void* kd = kernel_addr(dst, dext, s, false, &lost);
+        const void* ks = kd ? kernel_addr(src, sext, s, false, &lost) : nullptr;
+        if (kd && ks) {
+            if (const int rc = brl_hip_copy2d(const_cast<void*>(kd), (uint64_t)dpitch, ks, (uint64_t)spitch,
+                               (uint64_t)width, (uint64_t)height, s); rc < 0)
+                return hip_fail(observed("launch_copy_2d", static_cast<hipError_t>(-rc)), "brl_copy2d (a small pitched copy's kernel)");
+            (void)slog::note(s, 'C', nullptr, nullptr, 0, width * height);
+            slog::note_copy(dst, dext, s, '2');
+            return RAD_OK;
+        }
+        if (lost) note_no_kernel_addr("rad_memcpy_2d_async", dst, src);
     }
     hipError_t e = hipMemcpy2DAsync(dst, (size_t)dpitch, src, (size_t)spitch, (size_t)width,
                                     (size_t)height, hipMemcpyDefault, (hipStream_t)s);
@@ -2575,12 +2729,23 @@ int n_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* 
     if (!vm_backed(dst, dext, "rad_memcpy_2d_cvt_async") ||
         !vm_backed(src, sext, "rad_memcpy_2d_cvt_async"))
         return RAD_E_INVAL;
-    if (!card_reaches(dst) || !card_reaches(src)) {
-        device_set_error("rad_memcpy_2d_cvt_async(%p <- %p): both sides must be memory the card "
-                         "reaches (device or pinned host)", dst, src);
+    /* There is no runtime form of this copy: without an address a kernel may be given (device or
+     * pinned host memory as it stands, a view by its device address; kernel_addr), it is refused,
+     * never launched on a host address the card did not map. */
+    bool lost = false;
+    const void* kd = kernel_addr(dst, dext, s, false, &lost);
+    const void* ks = kd ? kernel_addr(src, sext, s, false, &lost) : nullptr;
+    if (!kd || !ks) {
+        if (lost)
+            device_set_error("rad_memcpy_2d_cvt_async(%p <- %p): a side has no address a kernel may "
+                             "be given (a mapped file or section view HIP gave no device address "
+                             "for, or host memory mapped elsewhere for the cards)", dst, src);
+        else
+            device_set_error("rad_memcpy_2d_cvt_async(%p <- %p): both sides must be memory the card "
+                             "reaches (device or pinned host)", dst, src);
         return RAD_E_UNSUPPORTED;
     }
-    if (const int rc = brl_hip_cvt2d(dst, (uint64_t)dpitch, dst_dtype, src, (uint64_t)spitch, src_dtype,
+    if (const int rc = brl_hip_cvt2d(const_cast<void*>(kd), (uint64_t)dpitch, dst_dtype, ks, (uint64_t)spitch, src_dtype,
                       (uint64_t)n, (uint64_t)height, s); rc < 0)
         return hip_fail(observed("launch_convert", static_cast<hipError_t>(-rc)), "brl_cvt2d (the converting pitched copy's kernel)");
     (void)slog::note(s, 'C', nullptr, nullptr, 0, sw * height);
@@ -2703,10 +2868,32 @@ int n_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadC
              !vm_backed(f + ranges[i].src, ranges[i].bytes, "rad_memcpy_ranges_async")))
             return RAD_E_INVAL;
     hipStream_t hs = (hipStream_t)s;
-    if (copy_kernels()) {
+    /* The kernel's addresses for both bases and for the range list it reads (kernel_addr): every
+     * range was checked against its allocation above, so a view's base stands for all of them. */
+    const void* kd = nullptr;
+    const void* ks = nullptr;
+    const void* kr = nullptr;
+    bool kernel = copy_kernels();
+    if (kernel) {
+        kd = kernel_addr(d, 0, s, dvm);
+        ks = kd ? kernel_addr(f, 0, s, svm) : nullptr;
+        kr = ks && n > 0 ? kernel_addr(ranges, (int64_t)n * (int64_t)sizeof(RadCopyRange), s) : nullptr;
+        kernel = kd && ks && (n == 0 || kr);
+        /* Every address passed the checks above, so the card reaches each; one of them has no
+         * address a kernel may be given, and the list goes to the runtime's copies below. */
+        if (!kernel) note_no_kernel_addr("rad_memcpy_ranges_async", dst, src);
+    }
+    if (kernel) {
+        /* The list is walked here by its host address; each launch is handed the card's address
+         * of the part it reads. */
         const int rc = brl::brt::ordered_ranges(prefix, ranges, n,
-            [&](int64_t prefix, const RadCopyRange* ranges, int n) {
-                return brl_hip_copy_ranges(d, f, (uint64_t)prefix, ranges, n, s);
+            [&](int64_t part_prefix, const RadCopyRange* part, int count) {
+                const RadCopyRange* on_card = count > 0
+                    ? reinterpret_cast<const RadCopyRange*>(static_cast<const char*>(kr) +
+                          (reinterpret_cast<const char*>(part) - reinterpret_cast<const char*>(ranges)))
+                    : nullptr;
+                return brl_hip_copy_ranges(const_cast<void*>(kd), ks, (uint64_t)part_prefix, on_card,
+                                           count, s);
             });
         if (rc < 0)
             return hip_fail(observed("launch_ranges", static_cast<hipError_t>(-rc)),
@@ -2830,6 +3017,10 @@ std::map<uintptr_t, VmMap>  g_vm_maps;         /* by mapping start */
  * takes g_vm_look_mu alone and never waits behind an unmap (a device sync, under g_vm_mu). */
 std::mutex                  g_vm_look_mu;
 std::atomic<int>            g_vm_res_n{0};     /* reservations held; 0: no copy needs the lookup */
+/* The ranges a commit is mapping right now, under g_vm_mu (brt/vm_pending.h): a commit leaves
+ * g_vm_mu for the runtime's calls, and its claim keeps a second commit off the same pages and a
+ * release of its reservation waiting until the mapping is recorded. */
+brl::brt::VmPending         g_vm_pending;
 
 /* A COPY INTO AN ELASTIC RANGE THAT IS NOT BACKED IS REFUSED HERE, because the runtime does not
  * refuse it. An address in a reservation with no mapping under it resolves to no memory object, so
@@ -3050,8 +3241,20 @@ int vm_unmap_span(uintptr_t a, uintptr_t b) {
 
 void n_vmem_release(void* base, int64_t bytes) {
     if (!base) return;
-    std::lock_guard<std::mutex> lk(g_vm_mu);
+    std::unique_lock<std::mutex> lk(g_vm_mu);
     auto it = g_vm_res.find((uintptr_t)base);
+    if (it != g_vm_res.end() &&
+        g_vm_pending.busy((uintptr_t)base, (uintptr_t)base + (uintptr_t)it->second.bytes)) {
+        /* A commit into this reservation is inside the runtime (n_vmem_commit). Freeing the address
+         * space under its map call would race it, so it finishes first: its mapping is then
+         * recorded, and is unmapped below with the rest. The wait gives up g_vm_mu, so the
+         * reservation is looked up again. */
+        monitor::report("vm_release_waits", RAD_E_DEVICE);
+        RAD_WARN("vmem_release(%p, %s): a commit into it is still running; waiting for it", base,
+                 humanb(bytes).c_str());
+        g_vm_pending.wait_clear(lk, (uintptr_t)base, (uintptr_t)base + (uintptr_t)it->second.bytes);
+        it = g_vm_res.find((uintptr_t)base);
+    }
     if (it == g_vm_res.end()) {
         monitor::report("vm_unknown", RAD_E_INVAL);
         RAD_WARN("vmem_release(%p): not a reservation of this backend", base);
@@ -3091,25 +3294,52 @@ void n_vmem_release(void* base, int64_t bytes) {
  * they are read). */
 int n_vmem_commit(void* addr, int64_t bytes) {
     if (!addr || bytes <= 0) return RAD_E_INVAL;
+    const uintptr_t a = (uintptr_t)addr;
     int dev = -1;
     {
         std::lock_guard<std::mutex> lk(g_vm_mu);
         if (const VmRes* r = vm_res_of(addr, bytes)) dev = r->device;
-        auto m = g_vm_maps.upper_bound((uintptr_t)addr + (uintptr_t)bytes - 1);
+        if (dev < 0) {
+            device_set_error("vmem_commit(%p, %s): not inside a reservation of this backend", addr,
+                             humanb(bytes).c_str());
+            return RAD_E_INVAL;
+        }
+        auto m = g_vm_maps.upper_bound(a + (uintptr_t)bytes - 1);
         if (m != g_vm_maps.begin()) {
             --m;
-            if (m->first + (uintptr_t)m->second.bytes > (uintptr_t)addr) {
+            if (m->first + (uintptr_t)m->second.bytes > a) {
                 device_set_error("vmem_commit(%p, %s): overlaps the mapping at %p", addr,
                                  humanb(bytes).c_str(), (void*)m->first);
                 return RAD_E_INVAL;
             }
         }
+        /* The runtime's calls below run without g_vm_mu. The claim is what the checks above
+         * cannot be once the lock is gone: a second commit over these pages is refused here, and
+         * n_vmem_release waits for the claim, so the reservation found above is still there when
+         * the mapping is recorded. */
+        uintptr_t busy = 0;
+        if (!g_vm_pending.claim(a, a + (uintptr_t)bytes, &busy)) {
+            device_set_error("vmem_commit(%p, %s): overlaps the commit still running at %p", addr,
+                             humanb(bytes).c_str(), (void*)busy);
+            return RAD_E_INVAL;
+        }
     }
-    if (dev < 0) {
-        device_set_error("vmem_commit(%p, %s): not inside a reservation of this backend", addr,
-                         humanb(bytes).c_str());
-        return RAD_E_INVAL;
-    }
+    /* Every way out from here settles the claim; a commit that succeeded records its mapping in
+     * the same step, so no moment has the range in neither. */
+    struct Claim {
+        uintptr_t                       a;
+        int64_t                         bytes;
+        bool                            mapped = false;
+        hipMemGenericAllocationHandle_t h{};
+        ~Claim() {
+            std::lock_guard<std::mutex> lk(g_vm_mu);
+            if (mapped) {
+                std::lock_guard<std::mutex> look(g_vm_look_mu);
+                g_vm_maps[a] = VmMap{ h, bytes };
+            }
+            g_vm_pending.settle(a);
+        }
+    } claim{ a, bytes };
     if (!card_has_room(dev, bytes, "vmem commit")) return RAD_E_NOMEM;
     hipMemAllocationProp p = vm_prop(dev);
     hipMemGenericAllocationHandle_t h{};
@@ -3138,9 +3368,8 @@ int n_vmem_commit(void* addr, int64_t bytes) {
         HIP_NOTE("vm_undo_release", hipMemRelease(h));
         return hip_fail(ae, "hipMemSetAccess");
     }
-    std::lock_guard<std::mutex> lk(g_vm_mu);
-    std::lock_guard<std::mutex> look(g_vm_look_mu);
-    g_vm_maps[(uintptr_t)addr] = VmMap{ h, bytes };
+    claim.h = h;
+    claim.mapped = true;   /* recorded as the claim settles, on return */
     return 1;
 }
 

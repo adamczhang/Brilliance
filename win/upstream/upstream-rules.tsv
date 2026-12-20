@@ -33,6 +33,7 @@ quant	portable carry	Quantization	Match packed formats and quantization algorith
 cpu	portable carry	CPU kernels	Keep scalar references and vectorized operations consistent for the supported rows.	ref_test, avx_check	abi emulator
 gpu	portable carry	GPU kernels	Carry operation implementations, row selection and shape fixes alongside canonical backends.	gpu_kernel_audit, kernel_schema_sync	abi emulator ernie qwen
 emulator	portable carry	Kernel emulation	Retain host comparisons for device operations without launching a GPU.	r4d_emu_mla, halo_emu_ref	cpu gpu fixtures
+q4g	project adaptation	Flash-Next Coder	Isolate the GGUF block importer, architecture and RDNA4 kernels from stock Qwen and Looper.	q4g_pack_windows, q4g_rerank_ref_test, q4g_device_test, shipped_plugins_test	sdk package launch gpu
 ktq	project adaptation	KTQ	Keep imported quantization, kernels and architecture plugins separately updatable under their original layout.	qwen4_ktq_test, ktqi_plan_test	sdk package
 ernie	project adaptation	ERNIE	Retain declared in-place architecture and reference changes; isolate private kernels from stock libr4d.	ernie55_test, ernie55_attn_test, upstream_inventory_test	gpu arch package
 qwen	project adaptation	Qwen4	Maintain private launch overrides and the declared selftest delta without substituting stock collectives.	upstream_inventory_test, shipped_plugins_test	gpu rows package

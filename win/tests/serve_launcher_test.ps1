@@ -220,7 +220,12 @@ try {
   New-Item -ItemType Directory (Join-Path $castHome 'kernels') -Force | Out-Null
   [IO.File]::WriteAllText((Join-Path $castHome 'kernels\opencast.dll'), '')
   $r = Serve @($castProfile, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $null }
-  Check ($r.Rc -ne 0 -and (HasW $r.Out 'OpenCast is disabled')) 'OpenCast must be refused even with a stale DLL'
+  Check ($r.Rc -eq 0 -and (Has $r.Out "home=$castHome;$shome")) "OpenCast gets its package home first: $($r.Out)"
+  $r = Serve @($castProfile, '-Exe', $estub, '-Cpu') @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -eq 0 -and -not (Has $r.Out "home=$castHome")) "CPU leaves out OpenCast: $($r.Out)"
+  Remove-Item -LiteralPath (Join-Path $castHome 'kernels\opencast.dll')
+  $r = Serve @($castProfile, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -ne 0 -and (HasW $r.Out 'no RadianceOpenCast plugin home')) "missing OpenCast stops the start: $($r.Out)"
 
   # Only a profile option opts into the alternate architecture. Both DLLs
   # must come from that home, even when another home has the same filename.
@@ -277,12 +282,31 @@ try {
   $r = Serve @($pk, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $shome }
   Check ($r.Rc -eq 0 -and -not (Has $r.Out 'RADIANCE_HOME is set')) "a RADIANCE_HOME inside this Brilliance is not warned about:`n$($r.Out)"
 
+  # Exercise the private Coder home without requesting a real card or a download.
+  $coderFile = Join-Path $tmp 'coder-test.rad'
+  [IO.File]::WriteAllBytes($coderFile, [byte[]]@(0))
+  $coderBase = @('flashnext-coder-gguf-1card', '-Exe', $estub, '-Model', $coderFile)
+  $coderArgs = $coderBase + @('-Bus', '3')
+  $r = Serve $coderArgs @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -ne 0 -and (HasW $r.Out 'q4g_kernels')) "Coder needs its private kernel home:`n$($r.Out)"
+  $coderHome = Join-Path $etree 'radiance_home_q4g'
+  [void][IO.Directory]::CreateDirectory((Join-Path $coderHome 'kernels'))
+  [void][IO.Directory]::CreateDirectory((Join-Path $shome 'architectures'))
+  foreach ($path in "$coderHome\kernels\q4g_kernels.dll", "$shome\architectures\qwen4exp_gguf.dll", "$shome\kernels\libgeneric.dll") {
+    [IO.File]::WriteAllBytes($path, [byte[]]@(0))
+  }
+  $r = Serve $coderArgs @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -eq 0 -and (Has $r.Out "home=$coderHome;$shome") -and
+         (HasW $r.Out 'Q4G_DRAFT_RERANK=1')) "Coder opts into its kernels and rerank:`n$($r.Out)"
+  $r = Serve ($coderBase + '-Cpu') @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -ne 0 -and (HasW $r.Out 'RDNA4')) "CPU cannot serve Coder:`n$($r.Out)"
+
   # Each NemoChonk opt-in resolves by short name. The two stock architectures
   # are distinct even though they share nano_r4d and the container arch tag.
   $nemoFile = Join-Path $tmp 'stand-in.rad'
   [IO.File]::WriteAllBytes($nemoFile, [byte[]]@(0))
   [void][IO.Directory]::CreateDirectory((Join-Path $shome 'architectures'))
-  foreach ($dll in 'nano_r4d', 'libgeneric') {
+  foreach ($dll in 'libr4d_nemochonk', 'nano_r4d', 'libgeneric') {
     [IO.File]::WriteAllBytes((Join-Path $shome "kernels\$dll.dll"), [byte[]]@(0))
   }
   foreach ($case in @(

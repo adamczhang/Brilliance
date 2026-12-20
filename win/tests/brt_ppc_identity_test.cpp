@@ -165,6 +165,38 @@ TEST(ppc_identity_ds1214_settings) {
     CHECK(!d::settings(fleet, env, other));
 }
 
+TEST(ppc_identity_bakon3_embedded_chat) {
+    d::Environment env;
+    REQUIRE(d::parse_environment(block({home, sections}), env));
+    rad::fleet::FleetConfig fleet;
+    auto& m = fleet.models.emplace_back();
+    m.args = {"--model", "fixture"};
+    auto& c = m.cfg;
+    c.model = "D:/fixture/deepseek-v4.1-flash-1214-uncensored.rad";
+    c.radiance_home = "C:/fixture";
+    c.tp = 4;
+    c.n_spec = 5;
+    c.draft_coupling = c.draft_verify_traversal = true;
+    c.kernel_hierarchy = {"libr4d", "spechub", "libref"};
+    Digest settings{}, first{}, second{};
+    REQUIRE(d::settings(fleet, env, settings));
+    d::Companions files;
+    files.draft = d::dspark_layout(c);
+    REQUIRE(files.embedded_chat());
+    CHECK(files.draft->bytes == 284954742784ull);
+    d::File exe, profile, model, chat;
+    CHECK(files.stable(chat));
+    model.role = Role::BakonModel;
+    REQUIRE(d::configuration(exe, profile, model, chat, settings, first, &files));
+    ++model.stamp.id[0];
+    REQUIRE(d::configuration(exe, profile, model, chat, settings, second, &files));
+    CHECK(first != second);
+    model.role = Role::Model;
+    CHECK(!d::configuration(exe, profile, model, chat, settings, second, &files));
+    c.override_chat_template = "D:/fixture/deepseek41-1214-minja.jinja";
+    CHECK(!d::settings(fleet, env, settings));
+}
+
 std::string expert_fixture() {
     std::string widths, rows;
     for (int i = 0; i < 43; ++i) {
@@ -330,6 +362,16 @@ TEST(ppc_identity_model_metadata_only) {
     --s.id[0];
     ++s.serial;
     CHECK(initial != stamp_digest());
+    CHECK(!d::acceptable(Role::BakonModel, s));
+    s.bytes = 284954742784ll;
+    CHECK(!d::acceptable(Role::Model, s));
+    f.role = Role::BakonModel;
+    REQUIRE(d::acceptable(f.role, s));
+    --s.bytes;
+    CHECK(!d::acceptable(f.role, s));
+    s.bytes += 2;
+    CHECK(!d::acceptable(f.role, s));
+    --s.bytes;
     s.deleting = true;
     CHECK(!d::acceptable(f.role, s));
 }

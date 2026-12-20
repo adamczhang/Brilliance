@@ -63,6 +63,10 @@ def regression(root, host, fixture):
         cwd = root / label
         cwd.mkdir()
         (cwd / "placeholder.rad").touch()  # attributes only
+        if "@bakon@" in config:
+            stub = cwd / "deepseek-v4.1-flash-1214-uncensored.rad"
+            stub.write_bytes(b"wrong size")
+            config = config.replace("@bakon@", stub.as_posix())
         if "@stub@" in config:
             stub = cwd / "deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad"
             template = cwd / "deepseek41-1214-minja.jinja"
@@ -146,6 +150,11 @@ def regression(root, host, fixture):
     ]:
         case("DS1214 workers " + label, 0, config=shaped, seen=children,
              changes=dict(controls, FIXTURE_OMP=expected))
+    bakon = shaped.replace('"@stub@"\n    override-chat-template: "@template@"', '"@bakon@"')
+    case("bakon3 default workers", 0, config=bakon, seen=children,
+         changes={"FIXTURE_OMP": f"{team}/PASSIVE//"})
+    case("bakon3 inherited workers", 0, config=bakon, seen=children,
+         changes={"OMP_NUM_THREADS": "3", "OMP_WAIT_POLICY": "ACTIVE", "FIXTURE_OMP": "3/ACTIVE//"})
     case("unbound DS1214 profile", 2, config=shaped + "    expert-profile: ds41-1214-live-expert-profile-43l.json\n",
          message="requires the bound supervisor")
     case("unbound DS1214 fp8", 2, config=shaped + "    kv-cache-dtype: fp8\n",
@@ -156,6 +165,11 @@ def regression(root, host, fixture):
          message="requires DS1214 with its template or a supported TP4 profile")
     coupled = coupled.replace("libr4d,libref", "libr4d,spechub,libref")
     case("unbound DS1214 coupled", 2, config=coupled, message="requires the bound supervisor")
+    bakon_coupled = coupled.replace('"@stub@"\n    override-chat-template: "@template@"', '"@bakon@"').replace(
+        "tp: 2", "tp: 4")
+    case("unbound bakon3 coupled", 2, config=bakon_coupled, message="requires the bound supervisor")
+    case("bound bakon3 coupled stub", 1, changes=bound, config=bakon_coupled,
+         message="input or image identity unavailable")
     case("bound DS1214 coupled stub", 1, changes=bound, config=coupled,
          message="input or image identity unavailable")
     case("bound wrong world", 2, changes=bound, config=shaped.replace("tp: 2", "tp: 3"),

@@ -1,9 +1,7 @@
-# Brilliance 2026.12.18-r2 for Windows
-
-Install [r2](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.18-r2) manually in a fresh folder. Existing hotfix installations stay on the stable channel.
+# Brilliance 2026.12.20 for Windows
 
 Brilliance is a Windows build of [Radiance](https://codeberg.org/StillDeadcode/radiance), an LLM
-server for **AMD Radeon AI PRO R9700** cards. Brilliance 2026.12.18-r2 uses Radiance 2.10.1
+server for **AMD Radeon AI PRO R9700** cards. Brilliance 2026.12.20 uses Radiance 2.11.0
 and AMD's ROCm 10.2.0. See the [recommended models](SUPPORT.md#recommended-quant-one-per-model-family)
 for measured speeds and test conditions.
 
@@ -33,8 +31,8 @@ RX 9060 preview support. RX 7900 changes require an experimental source build.
 - **Launcher.** `-Setup` saves your settings, and `-Update` verifies and installs a new version
   alongside the current one, with rollback.
 - **Plugins.** Use the bundled DLLs together. Rebuild older plugins with the matching Windows SDK
-  (Brilliance SDK ABI 2, Radiance ABI 51). RadianceQwen4 is optional.
-  Looper and HC-Cascade have separate RDNA4 presets. OpenCast remains disabled. [Plugins](SUPPORT.md#plugins)
+  (Brilliance SDK ABI 2, Radiance ABI 52). RadianceQwen4 is optional.
+  Looper and HC-Cascade have separate RDNA4 presets. OpenCast requires a custom GPU profile and a matching bundle. [Plugins](SUPPORT.md#plugins)
 - **Support reports.** Prepare a local bundle for review with `tools\support-report.ps1 -Prepare`.
   [Support report guide](SUPPORT-UPLOADS.md)
 
@@ -539,6 +537,10 @@ KV cache, which can hold fewer tokens than the two multiplied (see the notes bel
 | `qwen4-35b-iq8r-df2-2card` | Qwen4-35B-A3B IQ8R + DFlash2 (text, tools) | 2 | Preview | 200K x 8 | DFlash2 |
 | `qwen4-35b-iq4r-2card` | Qwen4-35B-A3B IQ4R-v4, rkcth's (text, tools) | 2 | Preview | 200K x 12 | MTP |
 | `muse-glimmer-30b-2card` | Muse Glimmer 30B IQ8R (text, pictures, video in) | 2 | Preview | 32K x 4 | DFlash |
+| `muse-glimmer-1.5-30b-ktq-1card` | Muse Glimmer 1.5 30B KTQ-v1 m500, keptn's (text, tools, pictures, video in) | 1 | Preview, **recommended** | 1M x 8 | DFlash2 |
+| `muse-glimmer-1.5-30b-ktq-2card` | Muse Glimmer 1.5 30B KTQ-v1 h650, keptn's (text, tools, pictures, video in) | 2 | Preview, **recommended** | 1M x 8 | DFlash2 |
+| `muse-glimmer-1.5-30b-2card` | Muse Glimmer 1.5 30B IQ8R (text, tools, pictures, video in) | 2 | Preview | 256K x 8 | DFlash2 |
+| `muse-glimmer-1.5-30b-u5-1card` | Muse Glimmer 1.5 30B U5 (text, tools, pictures in) | 1 | Preview | 256K x 16 | DFlash2, adaptive |
 | `hy4-4card-m410` | Hy4-flash EXL3-V3 m410 (text, tools) | 4 | Preview, **recommended** | 64K x 8 | DFly2 |
 | `hy4-2card-m300` | Hy4-flash EXL3-V3 m300 (text, tools) | 2 | Preview, **recommended** | 32K x 2 | DFly2 |
 | `hy4-4card-dfly-u4` | Hy4-flash IQR-V4 u4 (text, tools) | 4 | Preview | 64K x 8 | DFly2 |
@@ -552,12 +554,12 @@ KV cache, which can hold fewer tokens than the two multiplied (see the notes bel
 | `ernie55-4card-ppc` | ERNIE-5.5-Flash-Preview IQ8R trunk (text, tools), one process a card | 4 | Preview | 16K x 1 | off |
 | `ernie55-4card` | ERNIE-5.5-Flash-Preview IQ8R trunk (text, tools), one process | 4 | Preview | 16K x 1 | off |
 | `ernie55-2card-iqr` | ERNIE-5.5-Flash-Preview, eniga's IQR-V4 (text, tools) | 2 | Preview, **recommended**; start with about 95 GiB free RAM | 128K x 4 | DSpark |
-| `glm53-flash-4card-ppc-decode-mtp` | GLM-5.3-Flash IQR-V4 + native MTP (text, tools), one process a card | 4 | Preview, **recommended** (fastest decode) | 64K x 1 | MTP 2 |
+| `glm53-flash-4card-ppc-decode-mtp` | GLM-5.3-Flash IQR-V4 + native MTP (text, tools), one process a card | 4 | Preview, fastest decode (not in the recommended list) | 64K x 1 | MTP 2 |
 | `glm53-flash-4card-ppc-decode` | GLM-5.3-Flash IQR-V4 (text, tools), one process a card | 4 | Preview, faster prompts and smaller download | 64K x 1 | off |
 | `glm53-flash-4card-ppc` | the same, faster prompts | 4 | Preview | 64K x 1 | off |
 | `glm53-flash-4card` | GLM-5.3-Flash IQR-V4 (text, tools, pictures), one process | 4 | Preview | 64K x 1 | off |
 | `gpt-oss-120b-iq4r-v4-4card` | GPT-OSS 120B IQ4R-V4 (text, reasoning, Harmony tools) | 4 | Preview | 32K x 4 | off |
-| `mistral-medium-35-4card` | Mistral Medium 3.5 128B Q4_K_M + EAGLE drafter file (text, tools) | 4 | Preview, **recommended** | 32K x 2 | EAGLE |
+| `mistral-medium-35-4card` | Mistral Medium 3.5 128B Q4_K_M + EAGLE drafter file (text, tools) | 4 | Preview (not in the recommended list) | 32K x 2 | EAGLE |
 | `mistral-medium-35-4card-eagle` | the same, with EAGLE named explicitly | 4 | Preview | 32K x 2 | EAGLE |
 | `mistral-medium-35-4card-q4ks-eagle` | Mistral Medium 3.5 128B Q4_K_S, EAGLE in the same file | 4 | Preview | 32K x 2 | EAGLE |
 | `mistral-medium-35-4card-vision` | Mistral Medium 3.5 128B Q4_K_M with Pixtral and EAGLE | 4 | Preview | 32K x 1 | EAGLE |
@@ -749,6 +751,9 @@ refuses less than DeepSeek's model.
 | Inkling 2 Mini (`StillDeadcode/inkling-2-mini-iq4r-v4`) | Apache 2.0 | Thinking Machines' Model Acceptable Use Policy applies (https://thinkingmachines.ai/model-acceptable-use-policy/). |
 | EmbeddingGemma 2 (`google/embeddinggemma-2`) | Apache 2.0 | The Gemma Prohibited Use Policy. **Pass on.** |
 | Muse Glimmer 30B (`StillDeadcode/muse-glimmer-30b-iq8r-dflash`) | Apache 2.0 | Meta's Muse Glimmer Usage Policy: you must not use it, or let others use it, for the uses it lists. **Pass on.** |
+| Muse Glimmer 1.5 30B (`Danielkgr/Muse-Glimmer-1.5-30B-Radiance`) | Apache 2.0 | Meta's Muse Glimmer Usage Policy: you must not use it, or let others use it, for the uses it lists. **Pass on.** |
+| Muse Glimmer 1.5 30B KTQ-v1 (`keptn/muse-glimmer-1.5-30b-ktq`) | Apache 2.0 | Meta's Muse Glimmer Usage Policy: you must not use it, or let others use it, for the uses it lists. **Pass on.** |
+| Muse Glimmer 1.5 30B U5 (`Tangenius/Muse-Glimmer-1.5-30B-U5-DFlash2-Radiance`) | Apache 2.0 | Meta's Muse Glimmer Usage Policy: you must not use it, or let others use it, for the uses it lists. **Pass on.** |
 | SDXL 1.0 | CreativeML Open RAIL++-M | Hosting allowed. The use restrictions of paragraph 5 and Attachment A must be passed on as enforceable terms. **Pass on.** Its CLIP tokenizer is OpenAI's, MIT. |
 | LTX-2.5 distilled (`StillDeadcode/radiance-ltx-2.5-distilled-iq8r`) | LTX-2.x Community License (Lightricks) | **Gated.** Free under US$10M yearly revenue; above it, only non-commercial use without a paid licence (licensing@ltx.io). Use restrictions apply to the model and its videos. **Pass on.** Videos must say plainly they are machine-made; keep the AI-generated marking Brilliance writes into every MP4. |
 | FLUX.3 [klein] (`StillDeadcode/radiance-flux-3-klein-iq8r`) | FLUX Kommunity License (Black Forest Labs) | **Gated.** Non-commercial, except a Qualifying User under US$5M yearly revenue may use the pictures commercially, with content filtering or review and AI disclosure where the law requires. **Pass on.** |

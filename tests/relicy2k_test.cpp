@@ -1,6 +1,6 @@
 #define RAD_ARCH_NO_EXPORTS 1
 #include "arch_fakes.h"
-#include "../plugin/relicy2k/arch/relicy2k/relicy2k.cpp"
+#include "../arch/relicy2k/relicy2k.cpp"
 
 namespace {
 MetaKV relic_config() {
@@ -33,6 +33,21 @@ void iq8r(RadBuilder& b) {
     rad_enc_copy_str(trunk.transform, "fwht128");
     b.encs = {{"token_embd", rad_enc_plain(RAD_BF16)}, {"blk.", trunk}, {"output.weight", head}};
 }
+}
+
+TEST(relicy2k_bf16_declares_per_layer_windows_and_rotary_bases) {
+    auto cfg = relic_config();
+    RadBuilder b;
+    auto ctx = build_ctx();
+    REQUIRE_EQ(relicy2k::declare(&b, cfg.meta(), &ctx), RAD_OK);
+    REQUIRE_EQ(count_op(b, "attn_paged"), 50);
+    REQUIRE_EQ(count_op(b, "rope"), 100);
+    for (int i = 0; i < 50; ++i) {
+        const bool full = i % 5 == 4;
+        CHECK_EQ(pint(find_op(b, "attn_paged", i), "window"), full ? 0 : 1024);
+        for (int j : {2 * i, 2 * i + 1})
+            CHECK_EQ(pflt(find_op(b, "rope", j), "theta"), full ? 1000000.0 : 10000.0);
+    }
 }
 
 TEST(relicy2k_preserves_every_fifth_layer_across_the_local_window) {

@@ -13,16 +13,17 @@ listed with its reason in the project's `UPSTREAM.md`.
 
 | # | Project | Upstream | What Brilliance has | In the source |
 |---|---|---|---|---|
-| 1 | radiance-ktq (keptn42) | https://codeberg.org/keptn42/radiance-ktq | the `ktqi` kernels and the `qwen4_ktq` and `bailing_ktq` architecture plugins | `plugin/ktq` |
+| 1 | radiance-ktq (keptn42) | https://codeberg.org/keptn42/radiance-ktq | KTQI, the NemoChonk architecture and RDNA4 companion, and the `qwen4_ktq` and `bailing_ktq` architecture plugins | `plugin/ktq` |
 | 2 | RadianceErnie55 (Code000) | https://github.com/Code000-211/RadianceErnie55 | ERNIE-5.5's kernel library, `libr4d_ernie55`, in a plugin home of its own | `plugin/ernie55` |
 | 3 | Radiance-Looper (adamczhang) | https://github.com/adamczhang/Radiance-Looper | Preview on RDNA4 | `plugin/looper` |
 | 4 | PP2xTP2 (hugypufy) | https://codeberg.org/hugypufy/radiance, branch `pp2xtp2` | the experimental two-stage pipeline, in the engine at upstream's paths | `plugin/pp2xtp2` (the record) |
 | 5 | GPU-RAID0 (adamczhang) | https://github.com/adamczhang/GPU-RAID0 | nothing shipped: a record of the project | `plugin/gpu-raid0` (the record) |
 | 6 | RadianceQwen4 (Code000) | https://github.com/Code000-211/RadianceQwen4 | its Qwen4-35B-A3B hyper-connection and int8 GEMM units as the kernel library `libr4d_qwen4`, in a plugin home of its own | `plugin/qwen4` |
-| 7 | RadianceOpenCast (Code000) | https://github.com/Code000-211/RadianceOpenCast | OpenCast 6.5.0 source only, disabled on Windows | `plugin/opencast` |
+| 7 | RadianceOpenCast (Code000) | https://github.com/Code000-211/RadianceOpenCast | OpenCast 6.5.0, opt-in GPU steering | `plugin/opencast` |
 | 8 | NemoChonk Nano (hazyumps) | https://codeberg.org/hazyumps/radiance/src/branch/mistrallarge5 | `mistrallarge5` architecture and `nano_r4d` device rows for [experimental text inference](../docs/NEMOCHONK.md) | `plugin/nemochonk` |
 | 9 | RadianceDeepSeek41 (Pearcenator) | https://github.com/Pearcenator/RadianceDeepSeek41 | Experimental RDNA4 prefill for DeepSeek 1214 DSpark | [Port map](../plugin/pearcenator/UPSTREAM.md) |
 | 10 | DeepSeek Computer Use | https://api-docs.deepseek.com/guides/computer_use/ | Optional Desktop Agent extension using the user's DSH installation | [MCP contract](../plugin/deepseek-computer-use/UPSTREAM.md) |
+| 11 | gguf-on-radiance (zzpanic) | https://github.com/zzpanic/gguf-on-radiance | Experimental Flash-Next Coder importer, architecture and isolated GPU kernels | [Port map](../plugin/gguf-on-radiance/UPSTREAM.md) |
 
 Everything else Brilliance took from forks and pull requests (Hy4-Flash, DeepSeek-V4.1, GLM, SpecHub and
 upstream fixes) is part of the base engine and tracks upstream Radiance (section 3).
@@ -41,7 +42,7 @@ upstream fixes) is part of the base engine and tracks upstream Radiance (section
   libraries load in file-name order, and the first one with a row for an op serves it.
 - **Architecture choice.** An architecture plugin is chosen by its claim, `(arch_id, quant)`. A claim with
   `RAD_ARCH_CLAIM_NO_IMPORTS` serves only containers already written for it.
-- **ABI.** Radiance ABI 51 is the source baseline. Windows requires Brilliance SDK ABI 2 as well:
+- **ABI.** Radiance ABI 52 is the source baseline. Windows requires Brilliance SDK ABI 2 as well:
   `brl_plugin_sdk_v1` identifies the SDK and checks three extended record sizes before the full
   layout fingerprint and metadata. Even a change in padding can change the fingerprint without
   changing a record's size. `RAD_PLUGIN_ABI_LAYOUT_EXPORT` supplies both exports in C and C++.
@@ -72,14 +73,20 @@ directive, a profile kernel list or automatic matching, in that order. See
   `common/r4d_chain.h`; a root `CMakeLists.txt`; `radiance-target.json` (the Radiance version and ABI).
   Upstream's releases are Linux builds, so Brilliance builds from source.
 - **Brilliance's layout:** `plugin/ktq/` mirrors upstream's tree one to one: `plugins/ktqi/`,
-  `plugins/qwen4_ktq/`, `plugins/bailing_ktq/`, `common/ktqimport/`, `common/ktq_arch/` and
-  `common/tests/`. Brilliance's `plugin/ktq/CMakeLists.txt` stands in for upstream's root
-  `CMakeLists.txt`. The packaged names are upstream's: `share\radiance\kernels\ktqi.dll`,
-  `architectures\qwen4_ktq.dll` and `bailing_ktq.dll`.
-- **Taken and not taken.** `ktqi`, `qwen4_ktq` and `bailing_ktq` are taken. Upstream's other architecture
-  plugins, its quantiser and its delta kernel libraries are not taken; `plugin/ktq/UPSTREAM.md` records what
-  was left out and why. keptn's PP2xTP2 relay (`common/ktq_arch/rad_pipe_relay.h`, POSIX shared memory) is
-  built off on Windows (`KTQ_ENABLE_PP2XTP2=OFF`), so the KTQ plugins refuse `RADIANCE_PIPE_STAGE` there.
+  `plugins/qwen4_ktq/`, `plugins/bailing_ktq/`, `plugins/nemochonk_ktq/`, `plugins/libr4d_nemochonk/`,
+  `plugins/libr4d_bailing/`, `plugins/museglimmer_ktq/`, `plugins/libr4d_museglimmer/`, `common/ktqimport/`,
+  `common/ktq_arch/`, `common/tests/`, `common/r4d/` and `common/r4d_chain.h`. Brilliance's `plugin/ktq/CMakeLists.txt` stands in for
+  upstream's root `CMakeLists.txt`. The packaged names are upstream's: `share\radiance\kernels\ktqi.dll`,
+  `libr4d_nemochonk.dll`, `libr4d_bailing.dll` and `libr4d_museglimmer.dll`, `architectures\qwen4_ktq.dll`, `bailing_ktq.dll`,
+  `nemochonk_ktq.dll` and `museglimmer_ktq.dll`.
+- **Taken and not taken.** `ktqi`, `qwen4_ktq`, `bailing_ktq`, `nemochonk_ktq`, `libr4d_nemochonk`,
+  `libr4d_bailing`, `museglimmer_ktq` and `libr4d_museglimmer` are taken, every one from
+  `ktq-2.11.0-r0.7.0` (KTQ moves as one unit). Each taken delta library loads with its model
+  (`win/dashboard/model_plugins.py`, `KTQ_DELTAS`, and the profiles that list their kernels).
+  `libr4d_qwen4moe` and `libr4d_qwen4_prefill` are not taken: they serve only an experimental profile.
+  Upstream's other architecture plugins, its quantiser and its other delta kernel libraries are not
+  taken; `plugin/ktq/UPSTREAM.md` records what was left out and why. keptn's own PP2xTP2 relay left
+  upstream's main at r0.7.0, and is gone from `plugin/ktq` too.
 - **Shared code, with reasons:**
   - `arch/common/rad_block_moe_q.h` serves KTQ routed experts in Brilliance's own architectures. It
     includes `plugin/ktq/common/ktqimport/include/ktqi_moe_abi.h` and
@@ -146,8 +153,8 @@ profiles keep their usual plugin selection.
   shared file carries a `PP2XTP2` comment tag (`git grep -n PP2XTP2 -- core arch abi win/device`).
   `plugin/pp2xtp2/UPSTREAM.md` holds the base commit, the three-way merge list and the Windows changes.
   The launcher and proxy ship as `tools\serve-pipe.ps1` and `tools\pipe_proxy.py`.
-- keptn42's radiance-ktq also carries the pipeline in its architecture plugins
-  (`common/ktq_arch/rad_pipe_relay.h`); it still needs hugypufy's core for live serving.
+- keptn42's radiance-ktq carried a pipeline relay of its own until r0.7.0, which archived it to a branch;
+  `plugin/ktq` no longer has it.
 
 ### 2.5 GPU-RAID0 (adamczhang)
 
@@ -191,7 +198,36 @@ profiles keep their usual plugin selection.
 
 ### 2.7 RadianceOpenCast (Code000)
 
-Disabled on Windows. The 6.5.0 source is retained in `plugin/opencast/`. The package excludes the OpenCast DLL, Python tools and gateway.
+OpenCast 6.5.0 supplies opt-in CAST routing, steering, token-gate and PID kernels.
+No packaged profile needs it. Use a separate GPU server and a trusted, matching
+`.ocast` bundle for a model whose architecture schedules CAST, such as Qwen4-35B-A3B. A bundle
+is not a `.rad` model or a substitute for one. Brilliance does not supply trained bundles.
+
+1. From the unpacked package, set the bundle path, verify it and emit a shim (Python 3.10 or
+   newer, standard library only). The shim writer needs F32 for tensors copied to GGUF.
+
+   ```powershell
+   $env:OPENCAST_BUNDLE = 'C:\vectors\model.ocast'
+   $cli = '.\share\radiance-opencast\python\ocast_cli.py'
+   python $cli verify $env:OPENCAST_BUNDLE
+   python $cli emit-shim $env:OPENCAST_BUNDLE -o C:\vectors\model.shim.gguf
+   ```
+
+2. In a copy of the model's profile, put `opencast` first in `server.kernels`, keeping the
+   other libraries (for example `kernels: opencast,libr4d,libavx,libgeneric,libref,spechub`). Under
+   the model, set `control-vector: on` and `control-vector-file: C:/vectors/model.shim.gguf`.
+   Keep `model.shim.json` beside the GGUF. Recreate both from the same bundle after changes.
+3. Start that profile with `serve.ps1` from the same shell. It adds `share\radiance-opencast`
+   to the search path. The engine uses the shim to schedule the ops. The DLL reads the full
+   bundle. Check the log for `opencast: loaded bundle` and `opencast: uploaded .ocast to GPU`.
+   Loading the DLL alone does not prove the model selected its kernels.
+
+`OPENCAST_PROFILE` optionally names a profile in the bundle. Selection happens when the plugin
+opens. Restart to change profiles or bundles. Use one matching model per process.
+Keep this custom profile outside the Sandbox and omit model patch selectors.
+
+Windows includes the bundle tool and host and HIP kernels. The upstream TTC gateway
+and proxy depend on POSIX sockets and are excluded. See [port details](../plugin/opencast/UPSTREAM.md).
 
 ### 2.8 NemoChonk Nano (hazyumps)
 
@@ -212,6 +248,12 @@ lists the optimized operations and the shared fallback code.
 The [Desktop extension](../docs/DEEPSEEK-COMPUTER-USE.md) starts a user-installed
 DeepSeek Harness over stdio MCP for one interactive Agent chat. The model and
 kernel selection are independent. [Upstream contract](../plugin/deepseek-computer-use/UPSTREAM.md).
+
+### 2.11 Flash-Next Coder GGUF
+
+[Pack and serve IQ1_M](../docs/GGUF-CODER.md) with the experimental one-card
+profile. The q4g_kernels DLL has a separate home. The ggufimport quantizer
+and qwen4exp_gguf architecture have distinct names in the standard home.
 
 ## 3. Base engine, not plugins
 
@@ -260,7 +302,7 @@ plugin/
     UPSTREAM.md  merge_upstream.py  make_rows.py
     libr4d/          the five fork files that differ from libr4d (overrides)
     libr4d_qwen4/    CMakeLists.txt (the overlay build)  r4d_qwen4_rows.cpp (generated)
-  opencast/       RadianceOpenCast source and bundle tool (disabled)
+  opencast/       RadianceOpenCast kernels and bundle tool
     CMakeLists.txt  UPSTREAM.md  src/  python/  tests/
 ```
 
@@ -307,7 +349,7 @@ plugin/
 - **A plugin must match your Brilliance.** Use the DLLs shipped with your engine and device code for
   your card (gfx1201 or gfx1200). Do not mix packages: old engines with new DLLs are unsupported.
   A refusal names the DLL. `lacks brl_plugin_sdk_v1` means an older or non-Brilliance build, even
-  at Radiance ABI 51. Wrong epoch, record size or layout means incompatible headers or build settings.
+  at Radiance ABI 52. Wrong epoch, record size or layout means incompatible headers or build settings.
   Remove the named DLL or rebuild it; a bad earlier home shadows later copies, with no fallback.
   Restart the process after correcting the first such home in the `;`-separated search path.
 - **Rebuilding.** Install your engine build with `cmake --install build-win/hip --prefix C:/brl-sdk`
@@ -316,11 +358,12 @@ plugin/
   and install it into the intended home. For an existing upstream build pass `-Dradiance_DIR=`
   with the directory containing that prefix's `radiance-config.cmake`. Never reuse old objects.
 - **One set of plugins per server.** Every model a server process loads uses the same plugins. Two models
-  that need different builds of the same plugin need two servers. ERNIE-5.5 and RadianceQwen4 profiles run as separate servers and are left out of the Sandbox.
+  that need different builds of the same plugin need two servers. ERNIE-5.5, RadianceQwen4 and OpenCast
+  profiles run as separate servers and are left out of the Sandbox.
 - **Where Brilliance looks.** It searches the plugin homes in `RADIANCE_HOME`, separated by `;`, in order.
   The package's own home is `share\radiance`. When two homes have a plugin with the same file name, the
-  first one wins and the other is skipped (the log says which). ERNIE-5.5 and RadianceQwen4 select their respective extra homes;
-  `serve.ps1` does this for you.
+  first one wins and the other is skipped (the log says which). `serve.ps1` selects the extra homes
+  for ERNIE-5.5, RadianceQwen4 and OpenCast.
 - **Which kernel libraries are used.** A profile's `server.kernels:` line lists them in order (for example
   `kernels: libr4d,libref`). The launcher can override that list for a selected patch.
   Without an effective list the engine loads all available libraries in file-name order.
@@ -348,7 +391,7 @@ Each plugin project is updated from its own upstream, alongside an upstream Radi
 1. **Survey.** Fetch the upstream read-only. Note the new tag or head, its Radiance version and ABI
    (`radiance-target.json` for radiance-ktq), and diff it against `UPSTREAM.md`'s base commit, limited to
    the paths in the file map. List new and removed plugins.
-2. **ABI check.** Even at ABI 51, check the source contracts and rebuild with the Windows SDK.
+2. **ABI check.** Even at ABI 52, check the source contracts and rebuild with the Windows SDK.
    On another ABI, plan the additive adaptation first
    (section 5, rule 6).
 3. **Take the files.** For each file taken unchanged, copy the upstream's new bytes over ours. For each

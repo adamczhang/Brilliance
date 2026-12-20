@@ -64,7 +64,7 @@ int shape_dsa_token_score(const RadParam* p, int n_p, int operand, RadOpdDesc* o
         return RAD_E_UNSUPPORTED;
     const int64_t ctx = std::max(M, win + bs + 16);
     const int64_t blocks = (ctx + bs - 1) / bs, cols = blocks * bs, pages = S * blocks;
-    if (cols > INT32_MAX - 31 || pages > INT32_MAX) return RAD_E_UNSUPPORTED;
+    if (cols > INT32_MAX - 1024 || pages > INT32_MAX) return RAD_E_UNSUPPORTED;
     RadOpdDesc scales = opd(RAD_F32, M, H);
     scales.fill = RAD_FILL_SIGMOID;
     const RadOpdDesc l[] = {
@@ -75,7 +75,23 @@ int shape_dsa_token_score(const RadParam* p, int n_p, int operand, RadOpdDesc* o
     RAD_SHAPE_PICK(l);
 }
 
-/* Every row has a disjoint band within this plugin (libr4d's R4D_PRIO_ONLY). */
+int shape_dsa_token_select(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), topk = pi(p, n_p, "topk");
+    const int64_t bs = pi(p, n_p, "block_size"), S = pi(p, n_p, "seqs");
+    if (M < 1 || M > 65535 || topk != 2048 || pi(p, n_p, "window", -1) != 0 ||
+        bs < 1 || bs > INT32_MAX || S < 1 || S >= INT32_MAX)
+        return RAD_E_UNSUPPORTED;
+    const int64_t ctx = std::max(M, topk + bs);
+    const int64_t blocks = (ctx + bs - 1) / bs, cols = blocks * bs, pages = S * blocks;
+    if (cols > INT32_MAX - 8192 || pages > INT32_MAX) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(RAD_F32, M, cols), opd_idx(S, pages, -1, 0, blocks), opd_idx(M, cols),
+        opd_idx(S + 1, M, -1, RAD_OPD_F_IDX_CU), opd(RAD_I32, M, topk), opd(RAD_I32, M),
+    };
+    RAD_SHAPE_PICK(l);
+}
+
+/* Priority only breaks ties inside this DLL. Windows presets put nano_r4d first. */
 constexpr int kPriority = 50;
 
 static const RadConstraint cGdpUpdate[] = {
@@ -95,15 +111,23 @@ static const RadConstraint cWres[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
 };
 /* The original scorer owns 16, 32, 48 and 64 heads. C_IN represents the
- * remaining counts without an overlap or a dependence on plugin priority. */
+ * remaining counts except the dedicated four-head row. */
 static const RadConstraint cDsaTokenScore[] = {
     C_GE("M", 1), C_LE("M", 65535), C_EQ("n", 128),
-    C_IN("heads", "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 "
+    C_IN("heads", "1 2 3 5 6 7 8 9 10 11 12 13 14 15 "
                   "17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 "
                   "33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 "
                   "49 50 51 52 53 54 55 56 57 58 59 60 61 62 63"),
     C_GE("window", 0), C_GE("block_size", 1), C_GE("seqs", 1), C_IN("dtype", "fp8_e4m3"),
 };
+/* Nano packs four heads. Nano and Flash share the zero-window selector. */
+static const RadConstraint cDsaTokenScoreH4[] = { C_GE("M", 1), C_LE("M", 65535), C_EQ("n", 128),
+                                                  C_EQ("heads", 4), C_GE("window", 0),
+                                                  C_GE("block_size", 1), C_GE("seqs", 1),
+                                                  C_IN("dtype", "fp8_e4m3") };
+static const RadConstraint cDsaTokenSelectNemo[] = { C_GE("M", 1), C_LE("M", 65535),
+                                                     C_EQ("topk", 2048), C_EQ("window", 0),
+                                                     C_GE("block_size", 1), C_GE("seqs", 1) };
 static const RadConstraint cMqaSparseBf16[] = { C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1),
                                                 C_LE("heads", 64), C_EQ("head_dim", 256),
                                                 C_GE("block_size", 1), C_IN("dtype", "bf16"),
@@ -146,9 +170,19 @@ ROW_DEV_NOTUNE("wres_write_bf16", "wres_write", "norm",
     kPriority, cWres, nano_r4d_wres_write, nullptr, nullptr, nullptr, shape_wres_write),
 ROW_DEV_NOTUNE("dsa_token_score_fp8_padded", "dsa_token_score", "attn",
     "weighted FP8 token indexer scoring",
-    "heads 1..63 excluding multiples of 16 (padded with zero gates), n=128; causal remote range before window",
+    "heads 1..63 excluding 4 and multiples of 16 (padded with zero gates), n=128; causal remote range before window",
     "fp8_e4m3 q & paged u8 cache, f32 scales & gates, f32 score",
     kPriority, cDsaTokenScore, nano_r4d_dsa_token_score, nullptr, nullptr, nullptr, shape_dsa_token_score),
+ROW_DEV_NOTUNE("dsa_token_score_fp8_h4", "dsa_token_score", "attn",
+    "weighted FP8 token indexer scoring at 4 heads: four query rows x four heads per WMMA tile, key tiles shared by the tiles of a block",
+    "heads 4, n=128; causal remote range before window",
+    "fp8_e4m3 q & paged u8 cache, f32 scales & gates, f32 score",
+    kPriority + 1, cDsaTokenScoreH4, nano_r4d_dsa_token_score_h4, nullptr, nullptr, nullptr, shape_dsa_token_score),
+ROW_DEV_NOTUNE("dsa_token_select_nemo_i32", "dsa_token_select", "attn",
+    "deterministic top-2048 token selection, split radix or batched compaction (window 0)",
+    "topk 2048, window 0, block_size>=1; causal remote range",
+    "f32 scores, i32 tables & positions, i32 slots & length",
+    kPriority + 1, cDsaTokenSelectNemo, nano_r4d_dsa_token_select_nemo, nano_r4d_dsa_token_select_nemo_scratch, nullptr, nullptr, shape_dsa_token_select),
 ROW_DEV_NOTUNE("mqa_attn_sparse_h256_bf16", "mqa_attn_sparse", "attn",
     "sparse MQA over per-row token slots, distinct K and V, no positions: 16 heads a workgroup on WMMA over 16-key LDS tiles; slot lists can split through 64 rows, with finer splits through 16",
     "head_dim=256, one K/V head [K | V] (kv_store at n_head_kv 1), heads 1..64, block_size>=1",

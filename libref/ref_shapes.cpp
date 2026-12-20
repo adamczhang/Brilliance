@@ -945,6 +945,34 @@ SHAPE_FN(point_fourier) {
 DEF_UNARY(relu)
 DEF_UNARY(relu2_clamped)
 
+SHAPE_FN(relu2_clamped_quant_fp8) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), ng = scale_groups(n, G("group"));
+    return Opd().t(D, { M, n }).fp8({ M, n }).f32({ M, ng }).bf16({ M, n }).skip()
+        .finish("relu2_clamped_quant_fp8", operand, out);
+}
+
+SHAPE_FN(relu2_clamped_had_quant_i8g) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), ng = scale_groups(n, G("group"));
+    return Opd().t(D, { M, n }).i8({ M, n }).f32({ M, ng }).bf16({ M, n })
+        .finish("relu2_clamped_had_quant_i8g", operand, out);
+}
+
+SHAPE_FN(wres_read_had_quant_i8g) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), ns = G("streams"), ng = scale_groups(n, G("group"));
+    return Opd().t(D, { M, ns * n }).f32({ ns }).f32({ n }).i8({ M, n }).f32({ M, ng })
+        .bf16({ M, n }).finish("wres_read_had_quant_i8g", operand, out);
+}
+
+SHAPE_FN(gdp_gate_norm_had_quant_i8g) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), ng = scale_groups(n, G("group"));
+    return Opd().t(D, { M, n }).t(D, { M, n }).f32({ n }).i8({ M, n }).f32({ M, ng })
+        .bf16({ M, n }).finish("gdp_gate_norm_had_quant_i8g", operand, out);
+}
+
 SHAPE_FN(clamp) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n");
@@ -992,8 +1020,8 @@ SHAPE_FN(conv2d_unfold) {
 
 SHAPE_FN(conv1d_dw) {
     const uint32_t D = act_dt(p, n_p);
-    const int64_t M = G("M"), C = G("n"), K = G("k"), cdiv = GD("cu_div", 1);
-    if (M <= 0 || cdiv <= 0 || M % cdiv) return RAD_E_UNSUPPORTED;
+    const int64_t M = G("M"), C = G("n"), K = G("k"), cdiv = GD("cu_div", 1), dil = GD("dil", 1);
+    if (M <= 0 || cdiv <= 0 || dil <= 0 || M % cdiv) return RAD_E_UNSUPPORTED;
     Opd o;
     o.t(D, { M / cdiv, C }).t(D, { C, 1, K }).cu(1).t(D, { M / cdiv, C });
     return o.skip().finish("conv1d_dw", operand, out);
@@ -1078,7 +1106,7 @@ SHAPE_FN(dsa_index_store) {
     if (M < 1 || n < 4 || (n % 4) != 0 || bs < 1) return RAD_E_UNSUPPORTED;
     const int64_t pages = (M + bs - 1) / bs + 2;
     return Opd().fp8({ M, n }).f32({ M }).idx_u({ M }, pages * bs)
-        .u8({ pages, 1, bs, n + 4 }).finish("dsa_index_store", operand, out);
+        .u8({ pages, 1, bs, n + 4 }).skip(4).finish("dsa_index_store", operand, out);
 }
 SHAPE_FN(dsa_token_score) {
     const int64_t M = G("M"), n = G("n"), H = G("heads");
@@ -1155,7 +1183,7 @@ SHAPE_FN(mqa_attn_sparse) {
     const int64_t pages = std::max<int64_t>(2, (max_sel + bs - 1) / bs + 1);
     return Opd().t(DT, { M, h, D }).t(KV, { pages, 1, bs, 2 * D })
         .idx({ M, max_sel }, pages * bs).idx_c({ M }, max_sel).t(DT, { M, h, D })
-        .finish("mqa_attn_sparse", operand, out);
+        .skip(2).finish("mqa_attn_sparse", operand, out);
 }
 SHAPE_FN(dsa_query) {
     const int64_t M = G("M"), n = G("n");
@@ -2187,6 +2215,17 @@ SHAPE_FN(router_gemm_topk_scatter) {
         .finish("router_gemm_topk_scatter", operand, out);
 }
 
+SHAPE_FN(router_sigmoid_gemm_topk_scatter) {
+    const int64_t M  = G("M"), K  = G("K"), ne = G("n_expert"), k  = G("top_k");
+    const int64_t nl = GD("n_local", ne);
+    if (M <= 0 || K <= 0 || ne <= 0 || k <= 0 || k > ne || nl <= 0 || nl > ne)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, K }).t(D, { ne, K }).f32({ ne }).f32({ M, ne })
+        .i32({ M, k }).f32({ M, k }).i32({ M * k }).i32({ nl + 1 }).i32({ nl }).i32({ M * k })
+        .finish("router_sigmoid_gemm_topk_scatter", operand, out);
+}
+
 /* `a_order` decides the activation's row count: one per token, or one per (token, slot) already
  * in the scatter's order. A described case that got this wrong would build the operand at the
  * extent the WRONG reading wants, and the fault it names would go unseen. */
@@ -2384,6 +2423,44 @@ SHAPE_FN(moe_gemm_q_mod4) {
     return moe_gemm_q_classes(p, n_p, operand, "moe_gemm_q_mod4", 4, Nc, Kc, out);
 }
 
+SHAPE_FN(moe_gemm_q_relu2_fp8) {
+    const int64_t M = G("M"), ne = G("n_expert"), k = G("top_k");
+    const int64_t N0 = G("N"), K0 = G("K");
+    const int64_t N1 = GD("N_odd", N0), K1 = GD("K_odd", K0);
+    int64_t g = G("group");
+    if (M <= 0 || ne <= 0 || k <= 0 || N0 <= 0 || K0 <= 0 || N1 <= 0 || K1 <= 0)
+        return RAD_E_UNSUPPORTED;
+    const int64_t N = N0 > N1 ? N0 : N1;
+    const int64_t K = K0 > K1 ? K0 : K1;
+    if (g <= 0) g = K;
+    const int64_t og = GD("out_group", 32);
+    if (og <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t ng = scale_groups(N, og);
+    const MoeScaleGrid sg = moe_scale_grid(p, n_p, g);
+    if (sg.rows <= 0 || sg.k <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t AR = sorted_a_order(p, n_p) ? M * k : M;
+    const char* kind = gs(p, n_p, "dtype");
+    const bool mx = kind && !std::strcmp(kind, "mxfp4a8");
+    const uint32_t SD = (kind && !std::strcmp(kind, "fp8a8f32")) ? (uint32_t)RAD_F32 : D;
+    const MoeCodes cd = moe_codes(p, n_p);
+    const int64_t ag = GD("a_group", g) > 0 ? GD("a_group", g) : g;
+    const int64_t Nc[2] = { N0, N1 }, Kc[2] = { K0, K1 };
+    Opd o;
+    auto cls = [&](int q) {
+        const int64_t nq = (ne + 1 - q) / 2;
+        o.t(mx ? (uint32_t)RAD_FP4E2M1 : cd.w, { nq, Nc[q], Kc[q] });
+        if (mx) o.t_idx_dt(RAD_U8, { nq, Nc[q], (Kc[q] + 31) / 32 }, 0, 127, 0);
+        else    o.t(SD, { nq, (Nc[q] + sg.rows - 1) / sg.rows, (Kc[q] + sg.k - 1) / sg.k });
+    };
+    o.t(cd.a, { AR, K }).f32({ AR, (K + ag - 1) / ag });
+    cls(0);
+    o.idx_u({ M * k }, M * k).t_idx({ ne + 1 }, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX);
+    cls(1);
+    return o.fp8({ M * k, N }).f32({ M * k, ng }).skip()
+        .finish("moe_gemm_q_relu2_fp8", operand, out);
+}
+
 static int moe_gemm_w4_shape(const RadParam* p, int n_p, int operand, uint32_t a_dt,
                              RadOpdDesc* out) {
     const int64_t M = G("M"), N0 = G("N"), K0 = G("K"), N1 = GD("N_odd", N0), K1 = GD("K_odd", K0);
@@ -2519,6 +2596,40 @@ SHAPE_FN(gemm_nt_q_gated) {
     const int64_t ng = scale_groups(n, group);
     return Opd().fp8({ M, K }).f32({ M, kb }).fp8({ N, K }).bf16({ nb, kb })
         .fp8({ M, n }).f32({ M, ng }).bf16({ M, n }).finish("gemm_nt_q_gated", operand, out);
+}
+
+SHAPE_FN(gemm_nt_q_quant_fp8) {
+    const int64_t M = G("M"), N = G("N"), K = G("K"), group = G("group"),
+                  out_group = G("out_group");
+    const char* q = gs(p, n_p, "dtype");
+    const bool i8 = q && (std::strcmp(q, "i8a8") == 0 || std::strcmp(q, "i8a8h") == 0);
+    const bool a8 = q && std::strcmp(q, "fp8a8") == 0;
+    if ((!i8 && !a8) || N <= 0 || K <= 0 || group <= 0 || out_group <= 0)
+        return RAD_E_UNSUPPORTED;
+    const int64_t kb = (K + group - 1) / group;
+    const int64_t ng = scale_groups(N, out_group);
+    Opd o;
+    if (i8) {
+        o.i8({ M, K }).sig({ M, kb }).i8({ N, K }).bf16({ N, kb });
+    } else {
+        const int64_t nb = (N + group - 1) / group;
+        o.fp8({ M, K }).sig({ M, kb }).fp8({ N, K }).bf16({ nb, kb });
+    }
+    return o.fp8({ M, N }).f32({ M, ng }).bf16({ M, N })
+        .finish("gemm_nt_q_quant_fp8", operand, out);
+}
+
+SHAPE_FN(gemm_nt_q_relu2_had_i8g) {
+    const int64_t M = G("M"), N = G("N"), K = G("K"), group = G("group");
+    const char* q = gs(p, n_p, "dtype");
+    const bool i8 = q && (std::strcmp(q, "i8a8") == 0 || std::strcmp(q, "i8a8h") == 0);
+    if (!i8 || N <= 0 || K <= 0 || (group != 128 && group != 256) || (N % group) != 0)
+        return RAD_E_UNSUPPORTED;
+    const int64_t kb = (K + group - 1) / group;
+    const int64_t ng = N / group;
+    return Opd().i8({ M, K }).sig({ M, kb }).i8({ N, K }).bf16({ N, kb })
+        .i8({ M, N }).f32({ M, ng }).bf16({ M, N })
+        .finish("gemm_nt_q_relu2_had_i8g", operand, out);
 }
 
 /* DFlash2's candidate walk (`dflash_select`, `dflash_tree`). */
@@ -3143,17 +3254,18 @@ static int64_t cols_for(int64_t M, int64_t mult) {
 
 static bool nhwc_geom(const RadParam* p, int n_p, int64_t* cin, int64_t* k, int64_t* Ho,
                       int64_t* Wo, int64_t* Hi, int64_t* Wi) {
-    const int64_t M = G("M"), stride = GD("stride", 1), up = GD("up", 1);
+    const int64_t M = G("M"), stride = GD("stride", 1), up = GD("up", 1), dil = GD("dil", 1);
     *cin = G("cin"); *k = G("k");
     const char* pad = gs(p, n_p, "pad");
-    if (M <= 0 || *cin <= 0 || *k <= 0 || stride <= 0 || up <= 0) return false;
-    const int64_t pads = (pad && !std::strcmp(pad, "down")) ? 1 : 2 * (*k / 2);
+    if (M <= 0 || *cin <= 0 || *k <= 0 || stride <= 0 || up <= 0 || dil <= 0) return false;
+    const int64_t ke = dil * (*k - 1) + 1;
+    const int64_t pads = (pad && !std::strcmp(pad, "down")) ? 1 : 2 * dil * (*k / 2);
     *Wo = cols_for(M, 1);
     *Ho = *Wo ? M / *Wo : 0;
     if (!*Wo) return false;
-    const int64_t Hv = (*Ho - 1) * stride + *k - pads, Wv = (*Wo - 1) * stride + *k - pads;
+    const int64_t Hv = (*Ho - 1) * stride + ke - pads, Wv = (*Wo - 1) * stride + ke - pads;
     if (Hv <= 0 || Wv <= 0 || Hv % up || Wv % up ||
-        (Hv + pads - *k) / stride + 1 != *Ho || (Wv + pads - *k) / stride + 1 != *Wo)
+        (Hv + pads - ke) / stride + 1 != *Ho || (Wv + pads - ke) / stride + 1 != *Wo)
         return false;
     *Hi = Hv / up; *Wi = Wv / up;
     return true;
@@ -3176,6 +3288,17 @@ SHAPE_FN(im2col_nhwc) {
     const uint32_t D = act_dt(p, n_p);
     return Opd().t(D, { Hi, Wi * cin }).t(D, { Ho * Wo, cin * k * k })
         .finish("im2col_nhwc", operand, out);
+}
+
+/* M output pixels, eight a row where M allows, from the input whose ceil-mode windows give them. */
+SHAPE_FN(max_pool_nhwc) {
+    const int64_t M = G("M"), cin = G("cin"), k = G("k"), st = G("stride");
+    if (M <= 0 || cin <= 0 || k <= 0 || st <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t Wo = cols_for(M, 1), Ho = Wo ? M / Wo : 0;
+    if (!Wo) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { (Ho - 1) * st + k, ((Wo - 1) * st + k) * cin }).t(D, { M, cin })
+        .finish("max_pool_nhwc", operand, out);
 }
 
 SHAPE_FN(d2s_add) {
@@ -3443,6 +3566,23 @@ SHAPE_FN(group_norm) {
         .f32({ G * (2 + 3 * 1024) }).t(D, { M, n }).finish("group_norm", operand, out);
 }
 
+SHAPE_FN(seg_groupnorm) {
+    const int64_t M = G("M"), n = G("n");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t S = n_seq_of(p, n_p);
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, n }).t(D, { n }).t(D, { n }).cu(S).t(D, { M }).t(D, { M, n })
+        .finish("seg_groupnorm", operand, out);
+}
+
+SHAPE_FN(subframe_expand) {
+    const int64_t M = G("M"), n = G("n"), mult = G("mult");
+    if (M <= 0 || n <= 0 || mult <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, n }).t(D, { mult, n }).t(D, { M * mult, n })
+        .finish("subframe_expand", operand, out);
+}
+
 SHAPE_FN(tconv_dw) {
     const int64_t M = G("M"), n = G("n"), k = G("k"), c = cube_side(M);
     if (c <= 0 || n <= 0 || k <= 0 || !(k & 1)) return RAD_E_UNSUPPORTED;
@@ -3615,17 +3755,20 @@ static int64_t two_seqs(int64_t M) { return M >= 4 ? 2 : 1; }
 SHAPE_FN(conv1d) {
     const int64_t M = G("M"), cin = G("cin"), cout = G("cout"), k = G("k"), causal = G("causal");
     const int64_t st = GD("stride", 1), pp = GD("pad", -1), dil = GD("dil", 1);
-    const bool padded = pp >= 0 && st > 1;   /* the zero-padded strided form (explicit `pad`) */
+    const bool padded = pp >= 0;             /* the zero-padded form (explicit `pad`), any stride */
     if (M <= 0 || cin <= 0 || cout <= 0 || k <= 0 || (!causal && st <= 1 && (k & 1) == 0) ||
-        st < 1 || (pp >= 0 && (st <= 1 || causal)) ||
+        st < 1 || (pp >= 0 && causal) ||
         (st > 1 && pp < 0 && (!causal || dil * (k - 1) + 1 < st || M % st)) ||
         (!padded && GD("cu_div", 1) != 1))
         return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
     if (padded && D != (uint32_t)RAD_BF16) return RAD_E_UNSUPPORTED;
     /* A strided convolution is described over one sequence: two would each need a whole number
-     * of strides. Bounds in coarser units (cu_div) are not drawn; ref_test checks them. */
-    const int64_t S = st > 1 ? 1 : two_seqs(M);
+     * of strides. The padded form takes two segments at a stride of one -- which is what an audio
+     * processor cutting a clip into two does -- and one at any other stride, because there the
+     * segments' output rows do not tile. Bounds in coarser units (cu_div) are not drawn; ref_test
+     * checks them. */
+    const int64_t S = (padded && st == 1) ? two_seqs(M) : (st > 1 ? 1 : two_seqs(M));
     if (padded && M + 2 * pp < dil * (k - 1) + 1) return RAD_E_UNSUPPORTED;
     const int64_t O = padded ? (M + 2 * pp - dil * (k - 1) - 1) / st + 1 : M / st;
     if (O <= 0) return RAD_E_UNSUPPORTED;
@@ -4603,4 +4746,19 @@ int ref_swiglu_clamped_had_quant_i8g_shape(const RadParam* p, int n_p, int opera
     o.t((uint32_t)RAD_F32, { M, ng });      /* scale (amax / 127) */
     o.t((uint32_t)RAD_BF16, { M, n });      /* out_bf16 -- what the codes were taken over */
     return o.finish("swiglu_clamped_had_quant_i8g", operand, out);
+}
+
+SHAPE_FN(fsq_tanh_round) {
+    const int64_t M = G("M"), n = G("n");
+    if (M < 1 || n < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, n }).t(D, { M, n }).finish("fsq_tanh_round", operand, out);
+}
+
+SHAPE_FN(cfg_zero_euler) {
+    const int64_t M = G("M"), n = G("n");
+    if (M < 1 || n < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p), F = (uint32_t)RAD_F32;
+    return Opd().t(D, { M, n }).t(D, { 2 * M, n }).t(F, { M }).t(F, { 1 }).t(D, { M, n })
+        .finish("cfg_zero_euler", operand, out);
 }

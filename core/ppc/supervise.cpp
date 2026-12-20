@@ -45,6 +45,7 @@
 #include "brt/ppc_identity_win32.h"
 #include "brt/ppc_release.h"
 #include <windows.h>
+#include "os/child_handles.h"
 #include "os/os.h"
 #include "util/json.h"
 #endif
@@ -755,31 +756,44 @@ static bool bind_devices(launch::Descriptor& d, const MachineInfo& machine,
 
 /* Preserve the ordinary self-launch. The private host always supplies the absolute
  * application name separately, including for paths with spaces or non-ASCII text.
- * The PPC startup records use only std handles, flags and cb. */
+ * The PPC startup records use only std handles, flags and cb.
+ *
+ * A CHILD INHERITS ITS THREE STANDARD HANDLES AND NOTHING ELSE (os/child_handles.h): the ones in
+ * `si` when it says STARTF_USESTDHANDLES, this process's own otherwise. Inheriting everything gave
+ * each rank every inheritable handle the supervisor held at that instant -- the earlier followers'
+ * log files, the probe's pipe, whatever a library had open -- for as long as the rank lived. A rank
+ * needs none of them: it finds the job's objects by name. A list that cannot be built fails the
+ * launch (the error is left in GetLastError) rather than falling back to inheriting all. */
 static BOOL launch_child(const std::string& exe, bool staged, std::string& cmd, DWORD flags,
                          STARTUPINFOA& si, PROCESS_INFORMATION& pi, const wchar_t* env) {
-    if (!staged)
-        return CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+    os::ChildHandles hs;
+    if (!hs.prepare((si.dwFlags & STARTF_USESTDHANDLES) != 0, si.hStdInput, si.hStdOutput, si.hStdError))
+        return FALSE;
+    flags |= hs.creation_flags();
+    if (!staged) {
+        STARTUPINFOEXA ex{};
+        ex.StartupInfo = si;
+        hs.fill(ex);
+        return CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, hs.inherit(),
                               flags | (env ? CREATE_UNICODE_ENVIRONMENT : 0),
-                              const_cast<wchar_t*>(env), nullptr, &si, &pi);
-    STARTUPINFOW wide{};
-    wide.cb = sizeof wide;
-    wide.dwFlags = si.dwFlags;
-    wide.hStdInput = si.hStdInput;
-    wide.hStdOutput = si.hStdOutput;
-    wide.hStdError = si.hStdError;
+                              const_cast<wchar_t*>(env), nullptr, &ex.StartupInfo, &pi);
+    }
+    STARTUPINFOEXW wide{};
+    wide.StartupInfo.dwFlags = si.dwFlags;
+    hs.fill(wide);
     std::wstring line = os::widen(cmd);
-    return CreateProcessW(os::widen(exe).c_str(), line.data(), nullptr, nullptr, TRUE,
-                          flags | CREATE_UNICODE_ENVIRONMENT, const_cast<wchar_t*>(env), nullptr, &wide, &pi);
+    return CreateProcessW(os::widen(exe).c_str(), line.data(), nullptr, nullptr, hs.inherit(),
+                          flags | CREATE_UNICODE_ENVIRONMENT, const_cast<wchar_t*>(env), nullptr,
+                          &wide.StartupInfo, &pi);
 }
 
 /* Run `cmd` with stdout on a pipe; the whole exchange bounded by `ms`. A probe that does not answer
  * is NOT ended (it holds HIP on the cards): it is reported and left. */
 static int run_probe(const std::string& exe, bool staged, uint32_t ms, Probe* out, const wchar_t* env) {
-    SECURITY_ATTRIBUTES sa{ sizeof sa, nullptr, TRUE };
+    /* Neither end is inheritable: launch_child gives the probe a copy of the write end for that one
+     * launch, so no other child started meanwhile can hold the pipe open past the probe's exit. */
     HANDLE rd = nullptr, wr = nullptr;
-    if (!CreatePipe(&rd, &wr, &sa, 0)) return RAD_E_STATE;
-    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    if (!CreatePipe(&rd, &wr, nullptr, 0)) return RAD_E_STATE;
     std::string cmd = quote_arg(exe) + " " + kFlagProbe;
     STARTUPINFOA si{};
     si.cb = sizeof si;
@@ -845,6 +859,10 @@ JobResult watch_job(const std::vector<void*>& procs, Ctl* ctl, const Policy& p,
     JobResult r;
     const int n = (int)procs.size();
     r.codes.assign((size_t)n, 259u);
+    if (r.codes.empty()) {
+        r.end = JobEnd::LaunchFailed;
+        return r;
+    }
     std::vector<bool> gone((size_t)n, false);
     int left = n;
     enum { kServing, kStopping, kAborting } phase = kServing;
@@ -923,10 +941,11 @@ JobResult watch_job(const std::vector<void*>& procs, Ctl* ctl, const Policy& p,
 /* ------------------------------------------------------------------ the supervisor */
 
 namespace {
-Ctl* g_sup_ctl = nullptr;
-void on_service_stop(int) {
-    if (g_sup_ctl) g_sup_ctl->request_stop();
-}
+/* The job's Ctl for os::on_terminate's function, which Windows' control thread or the service's
+ * handler thread calls: held in a StopSlot, so the stop cannot reach a Ctl that supervise_impl is
+ * tearing down (it was a bare pointer, read with no lock while ~Ctl closed the stop event). */
+StopSlot<Ctl> g_sup_stop;
+void on_service_stop(int) { (void)g_sup_stop.request_stop(); }
 
 std::string self_exe() {
     char p[MAX_PATH * 2];
@@ -1009,8 +1028,10 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
     const auto& buses = pr.buses;
     ChildEnvironment inherited;
     namespace id = brl::brt::ppc_identity::detail;
+    const auto model_path = id::path(cfg.model, true);
+    const auto model_leaf = id::leaf(model_path);
     const bool ds_workers = !host && (world == 2 || world == 4) &&
-        id::equal(id::leaf(id::path(cfg.model, true)), id::kModel);
+        (id::equal(model_leaf, id::kModel) || id::equal(model_leaf, id::kBakonModel));
     const bool private_env = staged || ds_workers;
     if (private_env && !inherited.capture()) {
         RAD_ERR("process-per-card: could not freeze the launch environment");
@@ -1189,16 +1210,15 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
     }
     ctl.ledger_set_limit(pl.bytes);   /* -1: none; never 0 here (refused above) */
     ctl.ledger()->floor.store(floor);
-    g_sup_ctl = &ctl;
+    g_sup_stop.set(&ctl);
     struct Detach {
-        ~Detach() { g_sup_ctl = nullptr; }
+        ~Detach() { g_sup_stop.clear(); }   /* before ~Ctl: declared after it, so destroyed first */
     } detach;
 
     /* Ctrl-C and Ctrl-Break are the leader's (it drains, then stops the followers); a service stop
      * or the console's closing becomes the job's stop event. Order matters: Windows calls the
      * handler registered last first, so the shield (registered after os::on_terminate's handler)
-     * answers Ctrl-C and Ctrl-Break, and on_terminate's sees only a close, log-off or shut-down. A
-     * second Ctrl-Break therefore never reaches the default handler that would end the supervisor. */
+     * answers Ctrl-C and Ctrl-Break, and on_terminate's sees only a close, log-off or shut-down. */
     os::on_terminate(on_service_stop);
     shield_console_interrupt();
 
@@ -1208,7 +1228,7 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
     const std::string base = log_base(job);
     const std::string exe = staged ? sibling : self_exe();
     std::vector<void*> procs;
-    std::vector<HANDLE> threads, logs;
+    std::vector<HANDLE> threads;
     std::string said;
     std::vector<std::wstring> prepared;
     if (private_env) {
@@ -1233,20 +1253,17 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
     // Nothing can allocate between successful creation and owning both handles.
     procs.reserve(world);
     threads.reserve(world);
-    logs.reserve(world);
     struct Handles {
         std::vector<void*>& processes;
         std::vector<HANDLE>& threads;
-        std::vector<HANDLE>& logs;
         HANDLE job, stop;
         ~Handles() {
             for (auto h : processes) CloseHandle(h);
             for (auto h : threads) CloseHandle(h);
-            for (auto h : logs) CloseHandle(h);
             if (job) CloseHandle(job);
             if (stop) CloseHandle(stop);
         }
-    } handles{procs, threads, logs, nullptr, nullptr};
+    } handles{procs, threads, nullptr, nullptr};
     HANDLE jobh = handles.job = CreateJobObjectA(nullptr, nullptr);  // no kill-on-close
     if (binding) {
         handles.stop = OpenEventA(SYNCHRONIZE, FALSE, object_name(job, "stop").c_str());
@@ -1268,17 +1285,24 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
         STARTUPINFOA si{};
         si.cb = sizeof si;
         std::string lp;
+        /* A FOLLOWER'S LOG IS OPEN HERE ONLY UNTIL THE FOLLOWER HAS IT. The supervisor never writes
+         * to it, so its handle is closed as soon as the launch returns, and it is not inheritable:
+         * launch_child passes the rank a copy made for that one launch. Kept open for the life of
+         * the job, each log was also inherited by every rank started after it. The leader (rank 0)
+         * writes where the supervisor does and gets the supervisor's own standard handles. */
+        struct Log {
+            HANDLE h = INVALID_HANDLE_VALUE;
+            ~Log() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+        } log;
         if (r > 0) {
             lp = rank_log_path(base, r);
-            SECURITY_ATTRIBUTES sa{ sizeof sa, nullptr, TRUE };
-            HANDLE lf = CreateFileA(lp.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            HANDLE lf = log.h = CreateFileA(lp.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                            nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (lf == INVALID_HANDLE_VALUE) {
                 RAD_ERR("process-per-card: could not open rank %d's log %s (error %lu)", r, lp.c_str(), GetLastError());
                 failed_at = r;
                 break;
             }
-            logs.push_back(lf);
             si.dwFlags = STARTF_USESTDHANDLES;
             si.hStdOutput = lf;
             si.hStdError = lf;
@@ -1381,7 +1405,7 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
         /* The ranks already started leave by themselves on the abort; none is ended from here. */
         ctl.set_abort(-1, kAbortLaunch);
         // A missing first child leaves no leader exit code for watch_job to read.
-        if (staged && procs.empty()) jr.end = JobEnd::LaunchFailed;
+        if (procs.empty()) jr.end = JobEnd::LaunchFailed;
         else jr = watch_job(procs, &ctl, pol);
         (void)after_watch(&jr, lri);
         if (jr.end != JobEnd::Lingering) { jr.end = JobEnd::LaunchFailed; jr.exit_code = 1; }

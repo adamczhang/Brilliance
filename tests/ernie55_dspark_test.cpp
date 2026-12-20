@@ -1224,7 +1224,9 @@ TEST(ernie55_dspark_coupled_numerical_execution_libref_and_spechub) {
             std::vector<RadMtpCoupleState> u_st0;
             run_unfused(0, 1.0, &u_tok0, &u_st0, &u_cand0, &u_val0);
             CHECK(u_tok0 == greedy_toks);
-            for (const RadMtpCoupleState& st : u_st0) CHECK_EQ(st.status, 0);
+            /* Radiance 2.11.0's proposer marks a greedy row with a usable shortlist status 2 (the
+             * confidence law --draft-depth adaptive reads); the proposal itself stays greedy. */
+            for (const RadMtpCoupleState& st : u_st0) CHECK(st.status == 0 || st.status == 2);
 
             /* (b) mode = 1 (sampled) builds valid FP64 Q, propagates x as prev, matches fused ref_dspark_walk_topk. */
             std::vector<int32_t> u_tok1, u_cand1;

@@ -7,7 +7,7 @@
 server:
   host: 127.0.0.1
   port: 8000
-  kernels: nano_r4d,ktqi,libr4d,libgeneric,libavx,libref
+  kernels: libr4d_nemochonk,nano_r4d,ktqi,libr4d,libgeneric,libavx,libref
   process-per-card: false
 memory:
   gpu-headroom-mib: 1536

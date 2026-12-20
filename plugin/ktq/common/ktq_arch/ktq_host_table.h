@@ -1,5 +1,5 @@
-/* SPDX-License-Identifier: Apache-2.0 */
-/* Copyright 2026 keptn42 and the radiance contributors */
+/* SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42 */
 /* ktq_host_table.h -- shared host-table declaration and issue helper (Issue #326).
  *
  * Supports two unsharded model-level host-table encodings alongside stock BF16 / E4M3 tables:

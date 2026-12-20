@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode and the radiance contributors; KTQ/OOT adaptations Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* rad_block_attn_qsa_ktq.h -- gated GQA with KTQ or rotated int8 (i8a8h) dense projections,
  * HyperConn external input, and optional QSA sparse block selection for Qwen4-Exp / Qwen4-MoE.
  *

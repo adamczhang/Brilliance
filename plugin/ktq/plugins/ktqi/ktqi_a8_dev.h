@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42
  * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 /* ktqi_a8_dev.h -- what ktqi's host side (nt.c) hands the two-pass paths' device side: the A8 path (ktqi_a8_prep.hip,
  * ktqi_a8_gemm.hip; ktqi_a8.h): one plain argument block, passed by value (< 768 B), and their launches. No radiance
@@ -52,7 +54,7 @@ typedef struct KtqiAqArgs {
     const void*  g;          /* pre rmsnorm: the gain, f32 (g_f32) | bf16 [K] */
     void*        h;          /* optional: bf16 [M][h_pitch], the pre stage's value */
     int64_t      x_pitch, out_ld, x2_pitch, h_pitch;
-    float        eps, wadd, limit;
+    float        eps, wadd, limit, post_eps;
     int32_t      M, K, planes, x_bf16, pre, g_f32;
     int32_t      form;       /* KTQI_AQ_FORM_* (ktqi_abi.h): int8 planes, or xb (the mad GEMV's rows; version 4) */
     int32_t      chain;      /* ABI 48 kernel chaining (1: emit r4dchain forms at decode/verify heights) */
