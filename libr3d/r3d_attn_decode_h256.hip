@@ -20,6 +20,7 @@
 #include "r3dh_fwht.h"
 #include "r3dh_chain.h"
 #include "r3dh_attn_args.h"
+#include "r3d_qsa_union.h"
 #include "rad_kv_i4r.h"   // the rotated caches' ablation switch (rad_kv_i4r_rot_mask)
 #include "r3d_kv_i4r.h"  // the rotated int4 / int6 cache: the query's rotation, the output's un-rotation
 
@@ -327,6 +328,13 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
 
     uint4 vreg[VREGS];
 
+    // A masked score still multiplies V in WMMA, and 0 * NaN is NaN.
+    // Use the logical key before clamping: tile padding has zero mask words.
+    auto union_v = [&](int key, uint32_t bits) {
+        const uint32_t mask = a.umask[(size_t)seq * a.max_blocks + (key >> 2)];
+        return r3d_qsa_union::guard_v(mask, key & 3, bits);
+    };
+
     // ---- fp8_v4 / k6_v4: V's int4 codes into sV16 ([dim][key]) as libr4d stages them: a key pair's
     // 8 dims a thread, two code words and the pair's scale, widened with packed f16 into one dword a
     // dim, fetched in the tile: no prefetch.
@@ -373,6 +381,7 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                             sc[j] |= ((q & 0xFFu) | ((q >> 8) & 0xFF00u)) << 16;
                         }
                     }
+                    if constexpr (UNION) sc[j] = union_v(k0 + 2 * kp + j, sc[j]);
                 }
                 if constexpr (OLDV4) { v4s[r][0] = sc[0] | (sc[1] << 16); v4s[r][1] = 0; }
                 else                 { v4s[r][0] = sc[0]; v4s[r][1] = sc[1]; }
@@ -458,6 +467,7 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                     const size_t o = ((size_t)blk * a.kv_block_stride + (size_t)kvc * a.kv_head_stride
                                    + (size_t)(kk % BS) * ROWB + HEAD_DIM + dq * DPU) * (KVP ? 2 : 1);
                     w[i] = *(const uint32_t*)((const uint8_t*)a.kv + o);
+                    if constexpr (UNION) w[i] = union_v(k0 + 4 * kq + i, w[i]);
                 }
                 vreg[r] = make_uint4(w[0], w[1], w[2], w[3]);
             }
@@ -1370,7 +1380,7 @@ static inline long long decode_scratch_bytes(const HaloArgs* a) {
  * selection is one qsa_sel row; seven selected rows share one workgroup's "sequence" over the
  * union of their pages, and a word per union page holds four bits per row.  The union changes only
  * the order of the keys a row sums, so the set, scale and epilogue are unchanged. */
-constexpr int kR3dG8UnionR = 7;
+constexpr int kR3dG8UnionR = r3d_qsa_union::rows;
 constexpr int kR3dG8UnionMinRows = 64;
 constexpr int kR3dG8UnionMaxSp = 520;
 constexpr int kR3dG8UnionHash = 4096;
@@ -1470,7 +1480,7 @@ static __global__ __launch_bounds__(256) void r3d_g8_union_plan_kernel(
             if (pg < 0) continue;
             const int u = lookup(pg);
             const int tk = j == n - 1 ? min(c - 4 * j, 4) : 4;
-            atomicOr(&sm[u], (uint32_t)tk << (4 * r));
+            atomicOr(&sm[u], r3d_qsa_union::page_bits(r, tk));
         }
         if (tid == 0) fs[row] = c > 0 ? fsv : 0;
     }
