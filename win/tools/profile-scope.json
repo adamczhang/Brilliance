@@ -770,6 +770,13 @@
           ["1. The above copyright notice", "THE SOFTWARE AND ANY OUTPUT"]
         ]
       }
+    },
+    "ds-v4-pro-qwen35-9b-heretic-iq4r-l": {
+      "file": "murillojndem/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-rad/ds-v4-pro-qwen35-9b-heretic-iq4r-l-v4.rad",
+      "licence": "apache-2.0",
+      "gated": false,
+      "index_row": "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic",
+      "use_restrictions": []
     }
   },
   "experimental": {
@@ -796,6 +803,11 @@
     "nemochonk-flash-4card-mtp": {
       "models": {
         "nemochonk-flash": "nemochonk-flash"
+      }
+    },
+    "ds-v4-pro-qwen35-9b-heretic-1card": {
+      "models": {
+        "ds-v4-pro-qwen35-9b-heretic": "ds-v4-pro-qwen35-9b-heretic-iq4r-l"
       }
     }
   },
