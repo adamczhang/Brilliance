@@ -1920,10 +1920,12 @@ static const RadConstraint cAttnBf16Prefill[] = { C_IN("q_dtype", "bf16"), C_IN(
                                                   C_LE("gqa", 8) };
 static const RadConstraint cAttnFp8Decode[]   = { C_IN("q_dtype", "bf16"),
                                                   C_IN("kv_dtype", "fp8_e4m3"),
-                                                  C_EQ("head_dim", 128), C_LE("q_len", 16) };
+                                                  C_EQ("head_dim", 128), C_LE("q_len", 16),
+                                                  C_LE("gqa", 8) };
 static const RadConstraint cAttnFp8Prefill[]  = { C_IN("q_dtype", "bf16"),
                                                   C_IN("kv_dtype", "fp8_e4m3"),
-                                                  C_EQ("head_dim", 128), C_GE("q_len", 17) };
+                                                  C_EQ("head_dim", 128), C_GE("q_len", 17),
+                                                  C_LE("gqa", 8) };
 
 /* `row_topk` is banded on dtype, so it has two rows. The candidate stages are banded on `n_cand`,
  * capped at the kernel's ceiling: five f32 arrays of n_cand in LDS is 20 KiB of the 64 KiB, and the
