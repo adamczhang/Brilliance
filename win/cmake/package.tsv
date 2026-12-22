@@ -1,5 +1,5 @@
 project	type	when	build_home	install_home	kind	files
-radiance	dll	always	radiance_home	radiance	architectures	anima.dll bailing_hybrid.dll breeze.dll clef.dll cohereasrv2_bf16.dll d1set.dll dat.dll decider.dll deepseek41.dll embgemma2.dll ernie55.dll esrgan.dll fishomni.dll flashvsr.dll flint.dll flux2.dll flux3.dll gemma3.dll gemma4.dll gemma4_bf16.dll glm5next.dll gptoss.dll hunyuan3d2.dll hyv3.dll hyv4flash.dll ideogram46.dll inkling2.dll kandinsky6sr.dll kandinskyimagesr.dll krea2.dll laguna.dll laya.dll lfm2_bf16.dll lfm3_bf16.dll llama_fp8.dll ltx2.dll ming3tts.dll minimaxh3.dll minimaxmusic3.dll mistral3.dll modernbert.dll mossimage.dll museglimmer.dll nemotron35_embed.dll nemotronh.dll nomicbert.dll qwen35_bf16.dll qwen35_fp8.dll qwen3_embed.dll qwen3asr_bf16.dll qwen3vl.dll qwen4exp_fp8.dll qwenimage21.dll qwenimageeditplus.dll raon1mini.dll readout_bf16.dll readout_w8a8.dll realplksr.dll sdxl.dll seedvr2.dll spark25_bf16.dll u2net.dll unlimitedocr_bf16.dll voxcpm2.dll wan.dll zimage.dll
+radiance	dll	always	radiance_home	radiance	architectures	anima.dll bailing_hybrid.dll breeze.dll clef.dll cohereasrv2_bf16.dll d1set.dll dat.dll decider.dll deepseek41.dll embgemma2.dll ernie55.dll esrgan.dll fishomni.dll flashvsr.dll flint.dll flux2.dll flux3.dll gemma3.dll gemma4.dll gemma4_bf16.dll glm5next.dll gptoss.dll hunyuan3d2.dll hyv3.dll hyv4flash.dll ideogram46.dll inkling2.dll kandinsky6sr.dll kandinskyimagesr.dll krea2.dll laguna.dll laya.dll lfm2_bf16.dll lfm3_bf16.dll llama_fp8.dll ltx2.dll ming3tts.dll minicpm5moe.dll minimaxh3.dll minimaxmusic3.dll mistral3.dll modernbert.dll mossimage.dll museglimmer.dll nemotron35_embed.dll nemotronh.dll nomicbert.dll qwen35_bf16.dll qwen35_fp8.dll qwen3_embed.dll qwen3asr_bf16.dll qwen3vl.dll qwen4exp_fp8.dll qwenimage21.dll qwenimageeditplus.dll raon1mini.dll readout_bf16.dll readout_w8a8.dll realplksr.dll sdxl.dll seedvr2.dll spark25_bf16.dll u2net.dll unlimitedocr_bf16.dll voxcpm2.dll wan.dll zimage.dll
 radiance	dll	always	radiance_home	radiance	quantizers	libquant.dll
 radiance	dll	always	radiance_home	radiance	kernels	libref.dll
 radiance	dll	x86_64	radiance_home	radiance	kernels	libavx.dll
@@ -15,14 +15,18 @@ glm	dll	always	radiance_home	radiance	kernels	glm.dll
 ktq	dll	always	radiance_home	radiance	architectures	qwen4_ktq.dll bailing_ktq.dll nemochonk_ktq.dll museglimmer_ktq.dll
 ktq	dll	gfx12	radiance_home	radiance	kernels	ktqi.dll libr4d_nemochonk.dll libr4d_museglimmer.dll libr4d_bailing.dll
 relicy2k	dll	always	radiance_home	radiance	architectures	relicy2k.dll
+nemosand	dll	always	radiance_home	radiance	architectures	nemosand.dll
+nemosand	dll	gfx12	radiance_home	radiance	kernels	sand_mem.dll
 nemochonk	dll	always	radiance_home	radiance	architectures	mistrallarge5.dll
 nemochonk	dll	gfx12	radiance_home	radiance	kernels	nano_r4d.dll
+nemotronnano	dll	always	radiance_home	radiance	architectures	nemotronnano.dll
 gguf-on-radiance	dll	always	radiance_home	radiance	architectures	qwen4exp_gguf.dll
 gguf-on-radiance	dll	always	radiance_home	radiance	quantizers	ggufimport.dll
 gguf-on-radiance	dll	gfx12	radiance_home_q4g	radiance-q4g	kernels	q4g_kernels.dll
 pearcenator	dll	gfx12	radiance_home	radiance	kernels	pearce_r4d.dll
 looper	dll	always	radiance_home_looper	radiance-looper	kernels	loopk.dll
 looper	shadow-architecture	always	radiance_home_looper	radiance-looper	architectures	qwen4exp_fp8.dll
+tp4lab	shadow-architecture	always	radiance_home_tp4lab	radiance-tp4lab	architectures	mistrallarge5.dll
 opencast	dll	always	radiance_home_opencast	radiance-opencast	kernels	opencast.dll
 opencast	asset	always	-	radiance-opencast	python	ocast_cli.py
 ernie55	private-overlay	gfx12	radiance_home_ernie55	radiance-ernie55	kernels	libr4d_ernie55.dll

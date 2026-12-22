@@ -13,7 +13,7 @@ from unittest.mock import patch
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
 from gate_check_lib import run_checks
-from package_audit import (COMGR_LICENCE, HIP_DLLS, INDEX, MODELS, THIRD, Report, check_internal, check_licences,
+from package_audit import (COMGR_LICENCE, HIP_DLLS, INDEX, MODELS, TEXT_RE, THIRD, Report, check_internal, check_licences,
                            check_plugins, expected_plugins)
 
 SCOPE = "win/tools/profile-scope.json"
@@ -171,6 +171,13 @@ class LicenceChecksTest(unittest.TestCase):
                     del self.source[NOTICE]
                 results = self.checks()
                 self.assert_failure(results, "runtime-licences", NOTICE + ", which is missing or empty")
+
+    def test_every_shipped_licence_text_is_indexed(self):
+        # The package audit refuses a text the index does not name in backticks.
+        folder = TOOLS.parent / "licenses"
+        named = set(TEXT_RE.findall((folder / "THIRD-PARTY.md").read_text(encoding="utf-8")))
+        shipped = {path.name for path in folder.iterdir()} - {"THIRD-PARTY.md"}
+        self.assertEqual(sorted(shipped - named), [])
 
     def test_missing_sdk_install_rule(self):
         self.source[INSTALL] = self.source[INSTALL].replace(COMGR_LICENCE.encode(), b"other.LICENSE.txt")

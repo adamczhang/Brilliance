@@ -30,6 +30,7 @@
 
 #include "r4d_plugin.h"
 #include "r4d_log.h"   /* Brilliance */
+#include "r4d_attn_gqa3.h"
 #include "rad_op_schemas.h"
 #include "rad_abi_layout.h"
 #include "rad_row_macros.h"
@@ -594,6 +595,8 @@ static const RadConstraint cHcCastTgateAdd[] = {
 #undef R4D_DS41_SPECS
 
 static const RadConstraint cAttnUmt5[] = { C_IN("dtype", "bf16") };
+/* conv1d_bf16: bf16 only; its launcher takes every geometry libref does. */
+static const RadConstraint cConv1dBf16[] = { C_IN("dtype", "bf16") };
 
 /* ================================================================================ constraints
  *
@@ -713,11 +716,29 @@ static const RadConstraint cAttnPrefillH128Gqa2wBf16[] = {
  * is q_len <= 8 (q_len*gqa <= 64, the drafter's block), prefill takes the rest. */
 static const RadConstraint cAttnDecodeH128Gqa8wI8[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 static const RadConstraint cAttnDecodeH128Gqa8wBf16[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+/* Head_dim 128, 3 queries per kv head (NemoChonk DFlash2: 24 over 8, 4x sliding 4096 + 1x full).
+ * Decode covers q_len * 3 <= 64 (q_len <= 21); window >= 0 covers both sliding and full layers. */
+static const RadConstraint cAttnDecodeH128Gqa3I8[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 3), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 21), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeH128Gqa3Bf16[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 3), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 21), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnPrefillH128Gqa3I8[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 3), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH128Gqa3Bf16[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 3), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cAttnPrefillH128Gqa8wI8[] = {
     C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
@@ -1113,7 +1134,7 @@ static const RadConstraint cAttnPrefillH128G8Bf16[] = {
  * so a windowed geometry would silently attend to everything. */
 static const RadConstraint cAttnDecodeH128G8Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 /* The i8 cache on the same pair (MiniCPM5-2B's trunk and its DSpark drafter). */
 static const RadConstraint cAttnPrefillH128G8I8[] = {
@@ -1122,7 +1143,7 @@ static const RadConstraint cAttnPrefillH128G8I8[] = {
 };
 static const RadConstraint cAttnDecodeH128G8I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 
 /* Seven queries per kv head at head_dim 128 (Nanbeige4.3-33B: 56 query heads over 8), from
@@ -1218,11 +1239,16 @@ static const RadConstraint cAttnPrefillH128G16Bf16[] = {
 };
 static const RadConstraint cAttnDecodeH128G16I8[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnDecodeGqH128G16I8[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 static const RadConstraint cAttnDecodeH128G16Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 /* Brilliance: twelve queries per KV head at head_dim 128 (Mistral Medium 3.5): a decode workgroup's
  * 64 rows hold 5 query positions. */
@@ -1241,6 +1267,11 @@ static const RadConstraint cAttnDecodeH128G12I8[] = {
 static const RadConstraint cAttnDecodeH128G12Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 12), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cAttnDecodeGqH128G16Bf16[] = {
+    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 /* Key rename: libr4d writes C_IN("q_dtype","bf16") and C_IN("kv_dtype","bf16"); docs/OPS.md's
  * `attn_dense` has one `dtype`. The predicate is unchanged.
@@ -2298,6 +2329,26 @@ static const RadConstraint cArRmsNormHadQuantIq8r[] = {
 };
 /* hc_write's own bounds plus the all-reduce's: `n DIV 8` because `y` is pushed as 16B words, and
  * world_size 2 because the handshake is one peer flag per block. */
+/* Brilliance: the four-rank wide form and Radiance 2.12.0's post-norm forms write peers directly,
+ * outside the host-mailbox exchange Windows keeps; no rows on Windows. */
+#if !defined(_WIN32)
+/* The same at four ranks, exact one-shot wide transport (LDS-staged row, n <= 28672). */
+static const RadConstraint cArRmsNormHadQuantIq8r4[] = {
+    C_DIV("n", R4D_I8_GROUP_WIDE), C_EQ("group", R4D_I8_GROUP_WIDE), C_LE("n", 28672),
+    C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_EQ("wire", 0),
+    C_P2P,
+};
+static const RadConstraint cArRmsNormPostHadQuantIq8r2[] = {
+    C_DIV("n", R4D_I8_GROUP_WIDE), C_EQ("group", R4D_I8_GROUP_WIDE), C_LE("n", 28672),
+    C_IN("dtype", "bf16"), C_EQ("world_size", 2), C_EQ("wire", 0),
+    C_P2P,
+};
+static const RadConstraint cArRmsNormPostHadQuantIq8r4[] = {
+    C_DIV("n", R4D_I8_GROUP_WIDE), C_EQ("group", R4D_I8_GROUP_WIDE), C_LE("n", 28672),
+    C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_EQ("wire", 0),
+    C_P2P,
+};
+#endif
 static const RadConstraint cArHcWrite[] = {
     C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
     C_EQ("world_size", 2),
@@ -2380,6 +2431,11 @@ static const RadConstraint cArMhcPcn4[] = {
 static const RadConstraint cArMhcPcn3[] = {
     C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 3), C_P2P,
+    C_EQ("wire", 0),
+};
+static const RadConstraint cArMhcPcn6[] = {
+    C_GE("M", 1),  C_LE("M", 32), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 6), C_P2P,
     C_EQ("wire", 0),
 };
 static const RadConstraint cArMhcPcn4Ti8[] = {
@@ -2833,6 +2889,14 @@ static const RadConstraint cKvStoreStreamedI8[] = { C_GE("block_size", 1), C_DIV
                                                     C_IN("kv_dtype", "i8") };
 /* The same store into a bf16 cache: the mirror and the ring are the value itself, as kv_store_bf16
  * writes it. */
+/* The reference FP8 row stores both planes as opaque U8. Admit only its exact group format, not
+ * every U8 cache. */
+static const RadConstraint cKvStoreStreamedFp8ds[] = { C_GE("block_size", 1),
+                                                       C_IN("kv_dtype", "fp8_ds"),
+                                                       C_GE("head_dim", 128),
+                                                       C_LE("head_dim", 4096),
+                                                       C_DIV("head_dim", 128),
+                                                       C_EQ("n_head_kv", 1) };
 /* The rotated int4 cache, plain and streamed: two waves a (token, head), a head one wave's, so head_dim
  * 64, 128 or 256 (the kernel refuses 192). */
 /* The int8 latent row (design note X-07, RadianceHy4Flash): an int8 cache whose group carries its own
@@ -2920,7 +2984,7 @@ static const RadConstraint cPatchFold[] = { C_IN("dtype", "bf16 f32"), C_LE("C",
 /* The two lists are kernel arguments, 64 floats each at most (r4d_gen.hip). */
 /* No parity on `n`, which a curve table's need not have: the shim checks the sinusoid's. */
 /* The paged prefix at libr4d's block of 16, both caches bf16, up to eight query heads a KV head
- * (the shim takes 1, 2, 4 and 8). */
+ * (the shim takes 1..8). */
 static const RadConstraint cAttnPrefixSelf[] = {
     C_EQ("head_dim", 128), C_LE("gqa", 8), C_EQ("block_size", 16), C_IN("q_dtype", "bf16"),
     C_IN("kv_dtype", "bf16"),
@@ -3516,6 +3580,16 @@ static const RadKernelInfo kKernels[] = {
 
 
 
+/* The same store into the reference FP8 row. Both destinations are opaque U8; quantize once and
+ * write the host mirror always, then the ring slot when the residency map names one. */
+#ifndef BRL_NEMOCHONK_PLUGIN /* Brilliance: its kernel is in r4d_quant_pow2_e4m3, which the nano_r4d plugin replaces on Windows, as kv_store_fp8ds's row above */
+
+
+
+
+
+#endif /* BRL_NEMOCHONK_PLUGIN */
+
 /* The same store into a bf16 cache: the mirror and the ring hold the values themselves, as
  * kv_store_bf16 writes them. */
 
@@ -3608,6 +3682,44 @@ static const RadKernelInfo kKernels[] = {
 
 
 #undef R4D_TREE_H256G6_ROW
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -4871,6 +4983,18 @@ static const RadKernelInfo kKernels[] = {
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
 /* -------------------------------------------------------------------------- gated delta net */
 
 
@@ -6015,6 +6139,12 @@ ROW_DEV_NOTUNE("gemm_i8a8_rb32_tiled", "gemm_nt_q", "gemm",
 
 
 
+
+
+
+
+
+
 /* Unvalidated: the DPP row_xmask form of the fused all-reduce (the r4d_xor_lane exchanges in
  * r4d_ar_ln_had_quant_i8.hip) is compile-verified only, not measured or correctness-gated. */
 
@@ -6108,6 +6238,22 @@ ROW_DEV_NOTUNE("gemm_i8a8_rb32_tiled", "gemm_nt_q", "gemm",
  * ar_wres_write_read_had_quant_i8g / _iq8r rows are left out: they need 2.11's two-rank all-reduce
  * rewrite, and Windows keeps its own (host-mailbox exchange, kept at the v2.11.0 merge).
  * NemoChonk's blocks fall back to the unfused ops when these are undeclared. */
+
+/* Brilliance: Radiance 2.12.0's post-norm all-reduce forms push into peer scratch outside the
+ * host-mailbox exchange; museglimmer's block declares the unfused ops when these are absent. */
+#if !defined(_WIN32)
+
+
+
+
+
+
+
+
+
+
+
+#endif
 
 
 
@@ -6912,6 +7058,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* the split-KV decode and its merge (r4d_decode_launch_win); their prefill kernel stays
          * plain, and the backend chains only the kernels named r4dchain* */
         "attn_decode_h256_gqa2_i8", "attn_decode_h256_gqa2_bf16kv",
+        "attn_decode_h128_gqa3_i8", "attn_decode_h128_gqa3_bf16kv",
         "attn_qrow_decode_h256_gqa2_i8", "attn_qrow_decode_h256_gqa2_bf16kv",
         /* ...and their tree verify forms (O_TREE instances, the same launch) */
         "attn_qrow_tree_decode_h256_gqa2_i8", "attn_qrow_tree_decode_h256_gqa2_bf16kv",
@@ -6922,11 +7069,12 @@ extern "C" int rad_kernel_chain(int i) {
          * M = 5..32, ti8 where the wire is 6. */
         "ar_rmsnorm_quant_i8", "ar_rmsnorm_quant_i8g", "ar_rmsnorm_quant_i8_4rank",
         "ar_rmsnorm_had_quant_i8g", "ar_rmsnorm_had_quant_iq8r", "ar_rmsnorm_had_quant_iq8r_4rank",
+        "ar_rmsnorm_post_had_quant_iq8r", "ar_rmsnorm_post_had_quant_iq8r_4rank",
         /* ...and its bf16 form (no quantiser) for the bf16 blocks' fold, at the same width */
         "ar_rmsnorm_bf16",
         "ar_mhc_post_collapse_rmsnorm_4rank", "ar_mhc_post_collapse_rmsnorm_4rank_ti8",
         "ar_mhc_post_3rank", "ar_mhc_post_4rank", "ar_mhc_post_4rank_ti8",
-        "ar_mhc_post_collapse_rmsnorm_3rank",
+        "ar_mhc_post_collapse_rmsnorm_3rank", "ar_mhc_post_collapse_rmsnorm_6rank",
         /* the 31B's full layers: the windowed attention and its merge (r4d_attn_paged_window.hip,
          * at decode heights) and the int8 quantiser before o_proj; h512 at every TP's gqa */
         "attn_qrow_h512_gqa2_i8kv", "attn_qrow_h512_gqa2_bf16kv",
@@ -6966,6 +7114,7 @@ extern "C" int rad_kernel_chain(int i) {
          * gemm_bf16x12_nt_tiled, stays plain) */
         "gemm_bf16x12_nt_m16", "gemm_bf16x12_nt_m64",
         "ar_oneshot_3rank_exact", "ar_oneshot_4rank_exact", "ar_twoshot_4rank_exact",
+        "ar_oneshot_8rank_exact",
         /* the two-rank one-shot at a decode-sized message, and the rotated wire's row for the
          * messages under its size floor, which the exact kernel carries */
         "ar_oneshot_2rank_exact", "ar_oneshot_2rank_wht6",
@@ -7063,6 +7212,8 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_decode_h256_gqa8_bf16kv", "attn_decode_h256_gqa8_i8",
         "attn_decode_h128_gqa8_bf16kv", "attn_decode_h128_gqa8_i8",
         "attn_window_h128_gqa1_bf16kv", "attn_window_h128_gqa1_i8kv",
+        "attn_window_h128_gqa16_bf16kv", "attn_window_h128_gqa16_i8kv",
+        "attn_decode_h128_gqa16_bf16kv", "attn_decode_h128_gqa16_i8",
         "attn_qrow_h128_gqa1_bf16kv", "attn_qrow_h128_gqa1_i8kv",
         /* the routed experts' rows summed back to token order, where that is one launch. The gated
          * delta net's convolution and recurrent update as two ops (the plain-bf16 plugins) have
@@ -7094,6 +7245,7 @@ extern "C" int rad_kernel_chain(int i) {
         "ar_rmsnorm_ihc_junction", "ar_rmsnorm_ihc_junction_4rank",
 #endif
         "engram_gate_ihc_attn_bf16", "engram_ids_multi_i32", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "qsa_norm_work_pool_tail_fp8", "qsa_norm_work_pool_tail_i8", "had_quant_act_i8g",
+        "dspark_walk_step_f32",
 };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;
@@ -7273,27 +7425,16 @@ extern "C" void r4d_cfg_mxfp4_tiled(const RadArgs* a, R4dMxTileCfg* out) {
 extern "C" void r4d_cfg_split(const RadArgs* a, R4dSplitCfg* out) {
     out->splits = TUNE(a, tAttnSplit, "splits");
 }
-/* Four-rank collectives of at least kArFenceFromElems elements take drain 1, every thread's full
- * system fence before the flag, instead of the per-wave store wait. Without it a peer has been seen
- * to read stale scratch on 4x R9700 behind an EPYC root complex: a prefill all-reduce at the first
- * reuse of a double-buffered slot, on a freshly started server. The publisher's single writeback
- * and Relaxed Ordering off do not prevent it; the fence does, and the mechanism below it is not
- * known. The threshold, 24 rows of a 5376-wide trunk, lies above every decode and verify height
- * and below every prefill chunk, so decode pays nothing (the fence would cost it about 0.7%) and a
- * four-rank prefill about 0.5-0.8%. Two ranks have their own handshake and never take it. The
- * bytes are the same either way; only when the flag goes out moves. */
-static constexpr long long kArFenceFromElems = 131072;
-
+/* Four-rank collectives take drain 1 (every thread's full system fence before the flag) at every
+ * message size instead of the per-wave store wait, preventing stale scratch reads across PCIe on
+ * 4-rank systems for both decode and prefill. Two ranks have their own handshake and never take it. */
 extern "C" void r4d_cfg_ar(const RadArgs* a, R4dArCfg* out) {
     out->nblocks  = TUNE(a, tAr, "nblocks");
     out->nthreads = TUNE(a, tAr, "nthreads");
     out->drain    = TUNE(a, tAr, "drain");
     out->acq      = TUNE(a, tAr, "acq");
     out->pub      = 1;                 /* not an axis; see the note at tAr */
-    /* Operand 0 is the message on every collective that reads this (all_reduce's x, a junction's
-     * [M, n] input, all_gather's source). */
-    if (a && a->t && a->n_t > 0 && rad_tensor_numel(&a->t[0]) >= kArFenceFromElems &&
-        r4d_geti_or(a, "world_size", a->world_size) == 4)
+    if (r4d_geti_or(a, "world_size", a ? a->world_size : 0) == 4)
         out->drain = 1;
 }
 extern "C" int r4d_cfg_ar_tail(const RadArgs* a) {

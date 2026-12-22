@@ -251,6 +251,7 @@ struct Server::TranscriptionJob {
     std::vector<float>      samples;     /* the whole recording at the model's rate */
     std::vector<std::pair<int64_t, int64_t>> cuts;   /* each clip's [start, end) in samples */
     int32_t                 rate = 0;
+    mm::MediaLease          hold;        /* Brilliance: `samples` in mm::media_hold_budget() */
     std::string             context;     /* the request's `prompt`, plain text */
     std::string             language_text;
     std::string             forced;      /* the forced language's name, "" for none */
@@ -351,11 +352,21 @@ HttpResponse Server::handle_transcription(const HttpRequest& req) {
     const int32_t rate = job->rate;
     const int64_t max_clip = deps_.mm->audio_max_samples();
     {
+        /* Brilliance: a full queue is told before the recording is decoded, not after, and a client
+         * that left ends the decode. */
+        if (lim_.queue_full && lim_.queue_full())
+            return error_response(err_overloaded("the admission queue is full; retry shortly"),
+                                  req.peer);
+        mm::MediaCancelScope media_gone(&req.closed);
         std::string why;
         const std::vector<uint8_t> bytes(file->data.begin(), file->data.end());
         const int s = deps_.mm->decode_audio(bytes, kMaxSeconds * rate, &job->samples, &why);
-        if (s < 0) return error_response(err_bad("file", "the audio could not be used: " + why),
+        if (s < 0) return error_response(err_media(s, "file", "the audio could not be used: " + why),
                                          req.peer);
+        if (!mm::media_hold_budget().try_acquire((int64_t)(job->samples.size() * sizeof(float)),
+                                                 &job->hold))
+            return error_response(err_overloaded("the server is holding as many recordings as its "
+                                                 "memory budget allows; retry shortly"), req.peer);
     }
     if (job->samples.empty())
         return error_response(err_bad("file", "the recording holds no audio"), req.peer);

@@ -20,6 +20,9 @@ models:
     max-num-batched-tokens: 512
     kv-cache-dtype: i8
     num-speculative-tokens: 1
+    # For requests that name none. The template takes low, medium and xhigh (high = xhigh) and treats
+    # unset as xhigh; gguf-on-radiance's default config sets medium since v0.1.2.
+    reasoning-effort: medium
     draft-window: fixed
     draft-coupling: on
     vision-tower-placement: ram

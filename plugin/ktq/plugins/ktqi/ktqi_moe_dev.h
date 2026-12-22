@@ -28,6 +28,12 @@ static inline int64_t ktqi_moe_max_units(int64_t T, int64_t n_expert, int64_t rw
 static inline int64_t ktqi_moe_unit_bytes(int64_t T, int64_t n_expert, int64_t rw) {
     return ((KTQI_MOE_UNIT_HEAD + 4 * ktqi_moe_max_units(T, n_expert, rw)) * 4 + 255) / 256 * 256;
 }
+/* Ragged up_ragged prefill unit table plus worst-case compact (unit, cb_idx) tile worklist. */
+static inline int64_t ktqi_moe_rk_unit_bytes(int64_t T, int64_t n_expert, int64_t rw, int64_t ncb) {
+    const int64_t max_u = ktqi_moe_max_units(T, n_expert, rw);
+    if (max_u <= 0 || ncb <= 0) return ktqi_moe_unit_bytes(T, n_expert, rw);
+    return ((KTQI_MOE_UNIT_HEAD + 4 * max_u + max_u * ncb) * 4 + 255) / 256 * 256;
+}
 /* rows a unit: the decode form (one 16-row tile a workgroup, direct LDS run resolution without a units launch) up to
  * KTQI_MOE_DEC_TOK tokens a pass (or KTQI_MOE_DEC_TOK_SPARSE for high-expert-count MoEs with n_expert >=
  * KTQI_MOE_SPARSE_EXPERTS where average rows per expert stays low across verify batches), the prefill form past it.
@@ -70,6 +76,9 @@ static inline int ktqi_moe_rw_for_exp(int64_t T, int64_t top_k, int64_t n_expert
 #ifndef KTQI_MOE_I8_GU_MT
 #define KTQI_MOE_I8_GU_MT 4
 #endif
+#ifndef KTQI_MOE_I8_UP_MT6
+#define KTQI_MOE_I8_UP_MT6 6
+#endif
 #ifndef KTQI_MOE_I8_BM128_MT
 #define KTQI_MOE_I8_BM128_MT 8
 #endif
@@ -77,11 +86,13 @@ static inline int ktqi_moe_rw_for_exp(int64_t T, int64_t top_k, int64_t n_expert
 #define KTQI_MOE_BM128_MULT_DEFAULT 64
 #endif
 static inline int ktqi_moe_rw_i8(int gate_up) { return 16 * (gate_up ? KTQI_MOE_I8_GU_MT : KTQI_MOE_I8_MT); }
+static inline int ktqi_moe_rw_i8_up_mt6(void) { return 16 * KTQI_MOE_I8_UP_MT6; }
 static inline int ktqi_moe_rw_i8_bm128(void) { return 16 * KTQI_MOE_I8_BM128_MT; }
 /* LDS bytes of the int8 prefill tile at rw rows a unit:
  *   gate_up (mats == 2, rw == 64, !SSUH): single-buffered [2][64][136] B + [2][64] f32 = 17,920 B (17.5 KiB).
  *   down / up (mats == 1, rw == 64): double-buffered [2][1][64][136] B + [2][1][64] f32 = 17,920 B (17.5 KiB).
- *   down (mats == 1, rw == 128, NPW=1, MT=8): single-buffered [1][1][128][136] B + [1][1][128] f32 = 17,920 B (17.5 KiB). */
+ *   up (mats == 1, rw == 96, NPW=1, MT=6): double-buffered [2][1][96][136] B + [2][1][96] f32 = 26,880 B (26.25 KiB).
+ *   down / up (mats == 1, rw == 128, NPW=1, MT=8): single-buffered [1][1][128][136] B + [1][1][128] f32 = 17,920 B (17.5 KiB). */
 #define KTQI_MOE_I8_LDS(mats, rw) \
     ((size_t)(((mats) == 2 || (rw) >= 128) ? 1 : 2) * (size_t)((rw) >= 128 ? 1 : (mats)) * (size_t)(rw) * (136 + 4))
 
@@ -151,13 +162,13 @@ typedef struct KtqiMoe {
     uint8_t     gate_up;    /* 1 gate_up (two matrices a workgroup, h out), 0 otherwise */
     uint8_t     up;         /* 1 moe_ktq_up (one matrix, relu2, f16 h out), 0 otherwise */
     uint8_t     rot;        /* the op rotates its input (0: down with h_rot = 1, xr is h itself) */
-    uint8_t     chain;      /* ABI 48 kernel chaining (1: emit r4dchain forms at decode/verify heights) */
+    uint8_t     chain;      /* kernel chaining (1: emit r4dchain forms at decode/verify heights) */
     uint8_t     moe_mode;   /* KTQI_MOE_MODE_* (from KTQI_MOE_MODE env var) */
-    uint8_t     h_a8;       /* 1: down reads fused a8g128 (aq + sa + mad bs) directly from h and skips moe_prep */
+    uint8_t     h_a8;       /* 1: down reads fused compact a8g128 directly from h and skips moe_prep */
     uint8_t     acc_gather; /* 1: moe_ktq_down_gather deterministic int32 fixed-point gather mode */
-    uint8_t     ew_f32;     /* down_gather: 1=f32 ew, 0=bf16; gate_up/up prefill: 1=allow shared-suh fast path */
+    uint8_t     ew_f32;     /* down_gather: 1=f32 ew, 0=bf16; gate_up/up prefill (M > KTQI_CHAIN_MAX_M): 1=allow SSUH */
     const void* ew;         /* down_gather: routing weights [M, top_k]; gate_up/up prefill: ssuh_flag device slot */
-    int32_t     ew_pitch;   /* down_gather: row pitch of ew; gate_up/up prefill: ssuh_gen generation counter */
+    int32_t     ew_pitch;   /* down_gather: row pitch of ew; SSUH active: ssuh_gen, else 0 (replay stability) */
     int32_t     M_tok;      /* token count M for down_gather */
 } KtqiMoe;
 

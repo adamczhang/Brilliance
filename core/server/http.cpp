@@ -2,6 +2,7 @@
 #if defined(_WIN32) && defined(BRL_BRT_THREADED)
 #include "brt/thread_validation.h"
 #endif
+#include "transport_scope.h"
 #include "rad_internal.h"
 #include "text/tokenizer.h"
 
@@ -501,6 +502,7 @@ private:
 #if defined(_WIN32) && defined(BRL_BRT_THREADED)
             brl::brt::validation::Run::owns_connection = false;
 #endif
+            ds41vision::Connection socket_scope;
             fn();
             lk.lock();
             ++free_;
@@ -588,12 +590,57 @@ private:
     httplib::ws::WebSocket& ws_;
 };
 
-bool HttpRequest::is_cross_origin() const {
-    const std::string origin = header("Origin");
-    if (origin.empty()) return false;
+/* Whether `origin`, a non-empty Origin header, names another authority than `host` does. */
+static bool foreign_origin(const std::string& origin, const std::string& host) {
     const size_t at = origin.find("://");
     const std::string auth = at == std::string::npos ? origin : origin.substr(at + 3);
-    return ascii_lower(auth) != ascii_lower(header("Host"));
+    return ascii_lower(auth) != ascii_lower(host);
+}
+
+bool HttpRequest::is_cross_origin() const {
+    const std::string origin = header("Origin");
+    return !origin.empty() && foreign_origin(origin, header("Host"));
+}
+
+bool HttpRequest::is_relayed() const {
+    for (const char* h : {"Forwarded", "Via", "X-Forwarded-For", "X-Forwarded-Host",
+                          "X-Forwarded-Proto", "X-Forwarded-Server", "X-Real-IP"})
+        if (headers.count(h)) return true;
+    return false;
+}
+
+bool parse_cors_origin(const std::string& text, std::string* origin) {
+    static const char* const kAlpha = "abcdefghijklmnopqrstuvwxyz";
+    const std::string s = ascii_lower(text);
+    const size_t at = s.find("://");
+    if (at == std::string::npos || s.find_first_of(kAlpha) != 0 ||
+        s.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789+-.") != at)
+        return false;
+    const std::string scheme = s.substr(0, at);
+    std::string host = s.substr(at + 3), port;
+    if (host.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-._~:[]") != std::string::npos)
+        return false;
+    const size_t colon = host.rfind(':'), close = host.rfind(']');
+    if (colon != std::string::npos && (close == std::string::npos || colon > close)) {
+        port = host.substr(colon + 1);
+        host.erase(colon);
+        if (port.empty() || port.size() > 5 ||
+            port.find_first_not_of("0123456789") != std::string::npos || std::atoi(port.c_str()) > 65535)
+            return false;
+    }
+    /* An IPv6 address is in brackets, and brackets hold nothing else. */
+    if (!host.empty() && host.front() == '[') {
+        in6_addr v6{};
+        if (host.back() != ']' ||
+            inet_pton(AF_INET6, host.substr(1, host.size() - 2).c_str(), &v6) != 1)
+            return false;
+    } else if (host.empty() || host.find_first_of(":[]") != std::string::npos) {
+        return false;
+    }
+    /* A browser leaves the default port out, so a value that spells it would never match. */
+    if ((scheme == "http" && port == "80") || (scheme == "https" && port == "443")) port.clear();
+    *origin = scheme + "://" + host + (port.empty() ? "" : ":" + port);
+    return true;
 }
 
 std::string HttpRequest::host_authority() const {
@@ -631,11 +678,11 @@ bool HttpRequest::host_is_loopback() const {
  * form; the fleet's front calls this one directly (fleet.cpp).
  * With `keyless_remote_access` the socket and Host legs are skipped for read-only (GET/HEAD)
  * dashboard and status routes only (a trusted LAN, no key): mutating endpoints (POST/PUT/DELETE)
- * still require loopback or an API key, and the foreign-Origin refusal is kept on every route. */
-bool local_operator(const HttpRequest& req, const std::string& bind_host,
-                    const std::vector<std::string>& local_hosts, bool keyless_remote_access) {
-    if (req.is_cross_origin()) return false;
-    if (keyless_remote_access && (req.method == "GET" || req.method == "HEAD")) return true;
+ * still require an operator or API key, and the foreign-Origin refusal is kept on every route.
+ * Brilliance: names_this_machine is those legs alone, with the relay's own headers as one more. */
+static bool names_this_machine(const HttpRequest& req, const std::string& bind_host,
+                               const std::vector<std::string>& local_hosts) {
+    if (req.is_cross_origin() || req.is_relayed()) return false;
     if (!req.peer_is_loopback()) return false;
     if (req.host_is_loopback()) return true;
     const std::string host = req.host_authority();
@@ -653,6 +700,44 @@ bool local_operator(const HttpRequest& req, const std::string& bind_host,
     return false;
 }
 
+bool reads_only(const HttpRequest& req) { return req.method == "GET" || req.method == "HEAD"; }
+
+bool local_operator(const HttpRequest& req, const std::string& bind_host,
+                    const std::vector<std::string>& local_hosts, bool keyless_remote_access) {
+    if (req.operator_key == HttpRequest::OperatorKey::Valid) return true;
+    if (keyless_remote_access && reads_only(req) && !req.is_cross_origin()) return true;
+    // Even an unmarked loopback relay is a socket. Only in-process calls can omit credentials.
+    return req.raw_peer.empty() && names_this_machine(req, bind_host, local_hosts) &&
+           req.operator_key == HttpRequest::OperatorKey::Unset;
+}
+
+bool change_authorized(const HttpRequest& req) {
+    return reads_only(req) || req.raw_peer.empty() || req.authenticated ||
+           req.operator_key == HttpRequest::OperatorKey::Valid;
+}
+
+OperatorRefusal operator_refusal(const HttpRequest& req, const std::string& bind_host,
+                                 const std::vector<std::string>& local_hosts,
+                                 const std::string& what) {
+    OperatorRefusal r;
+    const bool here = names_this_machine(req, bind_host, local_hosts);
+    if (here && req.operator_key == HttpRequest::OperatorKey::Missing) {
+        r.status = 401;
+        r.type = "authentication_error";
+        r.message = what + " takes this server's operator key (server.operator-key-env), as "
+                    "Authorization: Bearer or X-Api-Key";
+    } else if (here && req.operator_key == HttpRequest::OperatorKey::Unset) {
+        r.message = what + " takes a credential, and this server has none: set "
+                    "server.operator-key-env and send that key, or start the server with an API "
+                    "key. A request from this machine is not enough, because every client of a "
+                    "proxy on it looks the same";
+    } else {
+        r.message = what + " requires credentials even on this machine. Send the operator key "
+                    "(server.operator-key-env) or the API key configured with --api-key";
+    }
+    return r;
+}
+
 void warn_keyless_remote_access(const std::string& host, int port) {
     const bool wide = host.empty() || host == "0.0.0.0" || host == "::" || host == "*";
     const char* const h = host.c_str();
@@ -668,7 +753,7 @@ void warn_keyless_remote_access(const std::string& host, int port) {
     RAD_WARN("server: WARNING What any client can read:");
     RAD_WARN("server: WARNING  - this host's diagnostics (kernel, boot parameters, PCI layout, memory limits);");
     RAD_WARN("server: WARNING  - fleet status, history, model filesystem paths, and control-vector state.");
-    RAD_WARN("server: WARNING Still restricted to loopback (or --api-key): mutating admin endpoints (POST/DELETE /admin/*,");
+    RAD_WARN("server: WARNING Still restricted to the operator key (or --api-key): mutating admin endpoints (POST/DELETE /admin/*,");
     RAD_WARN("server: WARNING  /reset_prefix_cache, LoRA load/unload, session delete) and any foreign Origin request.");
     RAD_WARN("server: WARNING Remove the option, or set server.api-key, to close this.");
     RAD_WARN("server: WARNING ==================================================================");
@@ -870,7 +955,8 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     });
 
     const std::string api_key = o.api_key;
-    const bool cors = o.cors;
+    const std::string operator_key = o.operator_key;
+    const std::vector<std::string> origins = o.cors ? o.cors_origins : std::vector<std::string>{};
     const std::vector<std::string> trusted = o.trusted_proxies;
     /* The two addresses every bridged request carries: the socket as the kernel saw it, and
      * the caller the vouched chain names. Only the first is ever read for authority. The
@@ -906,9 +992,44 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         "Content-Type, Authorization, X-Api-Key, anthropic-version, anthropic-beta";
     static const char* const kCorsMethods = "GET, POST, DELETE, OPTIONS";
 
-    /* Whether a request carries the API key: `Authorization: Bearer` (OpenAI; the scheme is
+    /* Brilliance: a browser page may use this server when it is the server's own (its Origin names
+     * the Host it asked) or its origin is one the operator listed. A browser sends Origin on every
+     * cross-origin request that can change something, a form's or a text/plain POST's that needs no
+     * preflight included, so an unlisted one is refused before the request runs rather than only
+     * kept from reading the answer. A client that is no browser sends no Origin. */
+    auto origin_listed = [origins](const httplib::Request& q) {
+        const std::string origin = ascii_lower(q.get_header_value("Origin"));
+        return !origin.empty() &&
+               std::find(origins.begin(), origins.end(), origin) != origins.end();
+    };
+    auto origin_refused = [origin_listed](const httplib::Request& q) {
+        const std::string origin = q.get_header_value("Origin");
+        return !origin.empty() && foreign_origin(origin, q.get_header_value("Host")) &&
+               !origin_listed(q);
+    };
+    /* The listed origin itself, never `*`; the answer differs by Origin, and a cache must know. */
+    auto cors_headers = [origins, origin_listed](const httplib::Request& q, httplib::Response& s) {
+        if (origins.empty()) return;
+        s.set_header("Vary", "Origin");
+        if (!origin_listed(q)) return;
+        s.set_header("Access-Control-Allow-Origin", q.get_header_value("Origin"));
+        s.set_header("Access-Control-Allow-Methods", kCorsMethods);
+    };
+    auto refuse_origin = [who](const httplib::Request& q, httplib::Response& s) {
+        RAD_INFO("req refused from %s -> 403 permission_error: a page on another origin",
+                 who(q).c_str());
+        s.status = 403;
+        /* The body was not read: end the connection with it, as the key gate does. */
+        s.set_header("Connection", "close");
+        s.set_content(error_body(q.path, 403, "permission_error",
+                                 "a page on another origin may not use this server; list its "
+                                 "origin in server.cors-origin (--cors-origin) to allow it"),
+                      "application/json");
+    };
+
+    /* Whether a request carries `key`: `Authorization: Bearer` (OpenAI; the scheme is
      * case-insensitive, RFC 9110) or `X-Api-Key` (Anthropic, also accepted by llama-server). */
-    auto key_ok = [api_key](const httplib::Request& hreq) -> bool {
+    auto carries = [](const httplib::Request& hreq, const std::string& key) -> bool {
         const std::string auth = hreq.get_header_value("Authorization");
         const size_t sp = auth.find(' ');
         const size_t cred = sp == std::string::npos ? sp : auth.find_first_not_of(' ', sp);
@@ -917,18 +1038,15 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
                                        [](char a, char b) {
                                            return std::tolower((unsigned char)a) == b;
                                        });
-        return (bearer && same_secret(auth.substr(cred), api_key)) ||
-               same_secret(hreq.get_header_value("X-Api-Key"), api_key);
+        return (bearer && same_secret(auth.substr(cred), key)) ||
+               same_secret(hreq.get_header_value("X-Api-Key"), key);
     };
+    auto key_ok = [api_key, carries](const httplib::Request& hreq) { return carries(hreq, api_key); };
 
     /* What a request must pass before its body is read, so a refused one never has it buffered. */
-    auto gate = [api_key, cors, key_ok, who](const httplib::Request& hreq,
-                                             httplib::Response& hres) -> bool {
-        if (cors) {
-            hres.set_header("Access-Control-Allow-Origin", "*");
-            hres.set_header("Access-Control-Allow-Headers", kCorsHeaders);
-            hres.set_header("Access-Control-Allow-Methods", kCorsMethods);
-        }
+    auto gate = [api_key, cors_headers, origin_refused, refuse_origin, key_ok, who](
+                    const httplib::Request& hreq, httplib::Response& hres) -> bool {
+        cors_headers(hreq, hres);
         /* The probe paths and the dashboard page are exempt. A load balancer cannot send a
          * bearer token, and a browser opening the page cannot send a header; the page holds no
          * data and sends the key on every data fetch. Everything else is guarded, including
@@ -959,10 +1077,17 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
                 return false;
             }
         }
+        /* Brilliance: past a key gate the key is the authorization, whatever page or client holds
+         * it; a keyless server has only the Origin to tell another site's page by. The probe and
+         * page reads stay open: they change nothing, and the browser withholds the answer. */
+        if (api_key.empty() && !exempt && origin_refused(hreq)) {
+            refuse_origin(hreq, hres);
+            return false;
+        }
         return true;
     };
 
-    auto bridge = [&router, fill_peers, api_key, key_ok, cors, drain_completions = o.drain_completions](const httplib::Request& hreq, std::string body,
+    auto bridge = [&router, fill_peers, api_key, operator_key, key_ok, carries, drain_completions = o.drain_completions](const httplib::Request& hreq, std::string body,
                             httplib::Response& hres, std::vector<FormPart> form = {}) {
         HttpRequest req;
         /* HEAD is GET without the body, which httplib leaves off the wire. */
@@ -975,6 +1100,9 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
          * so that route answers the liveness alone (HttpRequest::missing_key). */
         req.missing_key = !api_key.empty() && !key_ok(hreq);
         req.authenticated = !api_key.empty() && key_ok(hreq);
+        if (!operator_key.empty())
+            req.operator_key = carries(hreq, operator_key) ? HttpRequest::OperatorKey::Valid
+                                                           : HttpRequest::OperatorKey::Missing;
         req.t_received_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch()).count();
         for (auto& h : hreq.headers) req.headers[h.first] = h.second;
@@ -983,7 +1111,8 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
 
         HttpResponse res = router.dispatch(std::move(req));
         apply(res, hres);
-        if (cors && hres.has_header("X-Radiance-Ignored-Fields"))
+        if (hres.has_header("Access-Control-Allow-Origin") &&
+            hres.has_header("X-Radiance-Ignored-Fields"))
             hres.set_header("Access-Control-Expose-Headers", "X-Radiance-Ignored-Fields");
 
         if (!res.streaming()) {
@@ -1131,24 +1260,30 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
 
     /* The preflight allows whatever headers it is asked about. Browser clients send more than
      * the two this server reads (the OpenAI SDK adds x-stainless-*), and an unlisted one fails
-     * the request. `*` cannot stand for Authorization in CORS, so the requested list is echoed. */
-    auto preflight = [cors](const httplib::Request& req, httplib::Response& res) {
-        if (cors) {
+     * the request. `*` cannot stand for Authorization in CORS, so the requested list is echoed.
+     * Brilliance: a listed origin's only; an unlisted one is refused, with the key or without,
+     * since a preflight never carries it. */
+    auto preflight = [cors_headers, origin_listed, origin_refused, refuse_origin](
+                         const httplib::Request& req, httplib::Response& res) {
+        cors_headers(req, res);
+        if (origin_refused(req)) {
+            refuse_origin(req, res);
+            return;
+        }
+        if (origin_listed(req)) {
             const std::string asked = req.get_header_value("Access-Control-Request-Headers");
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_header("Access-Control-Allow-Headers", asked.empty() ? kCorsHeaders : asked);
-            res.set_header("Access-Control-Allow-Methods", kCorsMethods);
             res.set_header("Access-Control-Max-Age", "86400");
         }
         res.status = 204;
     };
 
     /* Socket routes. An upgrade is gated before httplib answers 101 by the same key, carried the
-     * ways a socket client can carry it, and, with CORS off, by its Origin: a browser lets any
-     * page open a socket to any host, and CORS is what would otherwise keep another site's page
-     * out. True when the upgrade may proceed; false with the refusal in `s`. */
-    auto socket_gate = [api_key, cors, key_ok, who](const httplib::Request& q,
-                                                    httplib::Response& s) -> bool {
+     * ways a socket client can carry it, and by its Origin: a browser lets any page open a socket
+     * to any host with no preflight, so the server itself keeps an unlisted origin's page out,
+     * with the key or without. True when the upgrade may proceed; false with the refusal in `s`. */
+    auto socket_gate = [api_key, origin_refused, refuse_origin, key_ok, who](
+                           const httplib::Request& q, httplib::Response& s) -> bool {
         auto refuse = [&](int status, const char* type, const std::string& why) {
             RAD_INFO("req refused from %s -> %d %s: %s", who(q).c_str(),
                      status, type, why.c_str());
@@ -1157,13 +1292,9 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
             s.set_content(error_body(q.path, status, type, why), "application/json");
             return false;
         };
-        if (!cors && q.has_header("Origin")) {
-            std::string origin = q.get_header_value("Origin");
-            const size_t at = origin.find("://");
-            if (at != std::string::npos) origin = origin.substr(at + 3);
-            if (ascii_lower(origin) != ascii_lower(q.get_header_value("Host")))
-                return refuse(403, "permission_error",
-                              "a page on another origin may not open this socket (--no-cors)");
+        if (origin_refused(q)) {
+            refuse_origin(q, s);
+            return false;
         }
         bool proto_key_ok = false;
         if (!api_key.empty() && !key_ok(q)) {
@@ -1302,9 +1433,10 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
      * path its route pattern does not spell) has no body. Give such errors an OpenAI error object
      * like every other refusal; a response that already has a body (the router's 404 and 405,
      * the gate's 401) is left as it is. */
-    svr.set_error_handler([cors](const httplib::Request& req, httplib::Response& res) {
+    svr.set_error_handler([cors_headers](const httplib::Request& req, httplib::Response& res) {
         if (!res.body.empty()) return httplib::Server::HandlerResponse::Unhandled;
-        if (cors) res.set_header("Access-Control-Allow-Origin", "*");
+        /* The gate set them already on a request that reached it; twice is an invalid answer. */
+        if (!res.has_header("Vary")) cors_headers(req, res);
         const std::string type = res.status == 404 ? "not_found_error"
                                : res.status >= 500 ? "internal_server_error"
                                                    : "invalid_request_error";

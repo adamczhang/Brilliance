@@ -82,7 +82,8 @@ PACKAGE_FILES = {
     "Brilliance Server.cmd": "win/app/Brilliance Server.cmd",
     "tools/gguf-coder/q4g_stub.dll": None,
     **{"tools/gguf-coder/" + name: "plugin/gguf-on-radiance/tools/" + name for name in
-       ("pack_windows.py", "gguflib.py", "skeleton.py", "tokenizer.py", "vision.py", "drafter.py")},
+       ("pack_windows.py", "gguflib.py", "skeleton.py", "tokenizer.py", "vision.py", "drafter.py",
+        "check_pack.py")},
     "tools/dashboard.ps1": "win/dashboard.ps1",
     **{pkg: source for source, pkg in RELEASE_DOCS if pkg},
     "MANIFEST.json": None,
@@ -99,6 +100,7 @@ PACKAGE_FILES = {
     "tools/goose/LICENSE.txt": None,
     "libexec/brilliance/support-v1.json": "win/support/contract/v1/policy.json",
     "libexec/brilliance/hfget.ps1": "win/libexec/hfget.ps1",
+    "libexec/brilliance/repo-aliases.json": "win/libexec/repo-aliases.json",
     "libexec/brilliance/update.ps1": "win/libexec/update.ps1",
     "libexec/brilliance/settings.ps1": "win/libexec/settings.ps1",
     "libexec/brilliance/recommended.json": None,
@@ -118,6 +120,8 @@ PACKAGE_FILES = {
     # RadianceQwen4's plugin home (plugin/qwen4): libr4d_qwen4, from the build.
     "share/radiance-qwen4": None,
     "share/radiance-opencast": None,
+    # RadianceTP4-Lab's plugin home (plugin/tp4lab): its mistrallarge5, from the build.
+    "share/radiance-tp4lab": None,
     "profiles": "win/profiles",
     "bin": None,
     "tools": None,
@@ -276,7 +280,8 @@ def check_tick(root, doc, n, tok, rep):
         return
     if t.startswith("share/radiance/") and not t.startswith("share/radiance/recipes"):
         return
-    if t.startswith(("share/radiance-q4g/", "share/radiance-looper/", "share/radiance-ernie55/", "share/radiance-qwen4/", "share/radiance-opencast/")):
+    if t.startswith(("share/radiance-q4g/", "share/radiance-looper/", "share/radiance-ernie55/", "share/radiance-qwen4/", "share/radiance-opencast/",
+                     "share/radiance-tp4lab/")):
         return
     if t.startswith("share/radiance/recipes/"):
         # The build installs data/recipes as share/radiance/recipes (win/cmake/RadWindows.cmake),

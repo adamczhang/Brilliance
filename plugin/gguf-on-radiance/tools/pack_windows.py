@@ -17,6 +17,9 @@ import drafter
 import gguflib
 import skeleton
 
+# gguf-on-radiance v0.1.3's all-zeros check, unchanged beside this script.
+CHECK = Path(__file__).resolve().with_name("check_pack.py")
+FORMATS = ("IQ1_M", "IQ3_S", "Q2_0", "IQ2_XS", "IQ3_XXS")
 FIRST = "IQ1_M-00001-of-00002.gguf"
 VISION = "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
 HEAD = ("mtp.", drafter.LAYER)
@@ -61,13 +64,13 @@ def regular(path):
 
 def inputs(directory):
     directory = local(directory)
-    # Keep the Hub's IQ1_M subdirectory or accept the original flat layout.
-    dirs = [directory]
-    if os.path.lexists(directory / "IQ1_M"):
-        dirs.append(local(directory / "IQ1_M"))
-    matches = [p for root in dirs for p in root.iterdir() if p.name.endswith(FIRST)]
+    # Refuse ambiguous directories rather than picking the first quant found.
+    dirs = [directory] + [local(directory / fmt) for fmt in FORMATS
+                          if os.path.lexists(directory / fmt)]
+    suffixes = tuple(fmt + "-00001-of-00002.gguf" for fmt in FORMATS)
+    matches = [p for root in dirs for p in root.iterdir() if p.name.endswith(suffixes)]
     if len(matches) != 1:
-        raise ValueError(f"expected exactly one *{FIRST} in {directory}")
+        raise ValueError(f"expected exactly one supported Flash-Next shard set in {directory}")
     first = matches[0]
     if "," in str(first):
         raise ValueError("commas cannot be represented in converter option lists")
@@ -144,6 +147,23 @@ def donor_entries(listing):
     return entries
 
 
+def gguf_donor(listing):
+    """A pack made from a GGUF already stores the head's norm gains with the +1 (gguf-on-radiance v0.1.2)."""
+    with open(listing, encoding="utf-8", errors="replace") as f:
+        return any(re.fullmatch(r"\s*source quant\s+gguf\s*", line) for line in f)
+
+
+def check_weights(work, rad):
+    """Refuse a pack with an all-zero weight, which loads and then writes gibberish (check_pack.py)."""
+    log = work / "check_pack.log"
+    with log.open("xb") as stream:
+        result = subprocess.run([sys.executable, "-I", "-B", str(CHECK), str(work / "pack.list"), str(rad)],
+                                cwd=work, stdin=subprocess.DEVNULL, stdout=stream,
+                                stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise ValueError(f"empty weights in the pack, see {log}")
+
+
 def check_plan(work, first, head):
     """Cover every I8 stub and prevent --reuse from substituting unrelated weights."""
     with (work / "skel/model.safetensors").open("rb") as f:
@@ -218,6 +238,9 @@ def pack(args):
     if out.suffix.lower() != ".rad":
         raise ValueError("output must end in .rad")
     first, mm = inputs(args.model_dir)
+    ple = None
+    if first.name.endswith("Q2_0-00001-of-00002.gguf"):
+        ple = regular(local(args.model_dir) / "ple_key-bf16.bin")
     donor = None if args.no_mtp else regular(args.donor)
     bindir = local(args.bin)
     convert, info = (regular(bindir / exe) for exe in ("rad-convert.exe", "rad-info.exe"))
@@ -229,6 +252,8 @@ def pack(args):
     skel, temp = work / "skel", work / "packed.rad"
     # Recipe values expand after tokenization. Even a space or # stays inside src.
     build = [str(first), str(skel), "--mmproj", str(mm), "--src-path", "$QPACK_SRC"]
+    if ple:
+        build.extend(["--ple-key", str(ple)])
     # rad-convert keeps the final two slash-separated checkpoint components
     # in created_by. Native Windows separators would leak the full path.
     command = [convert, skel.as_posix(), "--recipe", skel / "recipe.txt", "--cpu",
@@ -240,7 +265,8 @@ def pack(args):
         run([info, "-v", donor], env, listing)
         head = donor_entries(listing)
         build.extend(["--mtp-list", str(listing), "--mtp-donor", str(donor)])
-        if args.mtp_as_is:
+        if args.mtp_as_is or gguf_donor(listing):
+            print("Donor norm gains: copied as they are", flush=True)
             build.append("--mtp-as-is")
         command.extend(["--reuse", donor])
     skeleton.main(build)
@@ -259,6 +285,7 @@ def pack(args):
     run(command, env, work / "convert.log")
     run([info, "-v", regular(temp)], env, work / "pack.list")
     verify_pack(work, head)
+    check_weights(work, temp)
     with temp.open("rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
     with (work / "pack.sha256").open("x", encoding="ascii") as f:
@@ -280,7 +307,8 @@ def parse_args(argv=None):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--donor", help="local MTP donor .rad")
     mode.add_argument("--no-mtp", action="store_true")
-    parser.add_argument("--mtp-as-is", action="store_true", help="donor already has +1 norm gains")
+    parser.add_argument("--mtp-as-is", action="store_true",
+                        help="donor already has +1 norm gains (automatic for a pack made from a GGUF)")
     args = parser.parse_args(argv)
     if args.mtp_as_is and not args.donor:
         parser.error("--mtp-as-is needs --donor")

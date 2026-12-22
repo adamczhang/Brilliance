@@ -8,8 +8,11 @@ a model the server learns tomorrow works here without a node change.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
+import os
+import threading
 import time
 import wave
 from urllib.parse import quote, urlsplit
@@ -56,6 +59,155 @@ def proxy_target(kind, server_url, model=None) -> str:
             raise ValueError("listing adapters needs a model")
         url += "?model=" + quote(model, safe="")
     return url
+
+
+# ---------------------------------------------------------------- the list routes' fetch
+# A page asks ComfyUI for a server's lists, and ComfyUI fetches them from its own host. The page
+# only picks one of the servers configured on that host; it cannot send ComfyUI anywhere else.
+
+SERVERS_ENV = "RADIANCE_SERVERS"
+DEFAULT_SERVERS = "http://127.0.0.1:8000 http://localhost:8000"
+LIST_TIMEOUT = 8.0            # seconds, for the whole answer
+LIST_MAX_BYTES = 2 * 1024 * 1024
+LIST_FETCHES = 32             # at once: a workflow's nodes all ask when it opens
+
+
+class ListError(RuntimeError):
+    """A list ComfyUI does not hand on, with the HTTP status its route answers."""
+
+    def __init__(self, status, msg):
+        super().__init__(msg)
+        self.status = status
+
+
+def server_key(url) -> tuple:
+    """What makes two server addresses the same: scheme, host, port and path. ValueError for
+    anything but a plain http(s)://host[:port][/path], a user name or password included."""
+    base = str(url or "").strip().rstrip("/")
+    parts = urlsplit(base)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(f"server_url must be http://<host>:<port> or https://..., not {base!r}")
+    if "?" in base or "#" in base:
+        raise ValueError(f"server_url must not carry a query or fragment: {base!r}")
+    if "@" in parts.netloc or "\\" in base:
+        raise ValueError("server_url must name a host and port only, without a user or a backslash")
+    port = parts.port  # ValueError when it is not a port
+    if port is None:
+        port = 443 if parts.scheme == "https" else 80
+    return parts.scheme, parts.hostname, port, parts.path
+
+
+def configured_servers(text=None) -> dict:
+    """{server_key: address} of the servers the list routes may ask: `text`, by default the
+    environment's RADIANCE_SERVERS, addresses separated by spaces or commas; without it, the
+    nodes' default server. ValueError names an address that is not one."""
+    if text is None:
+        text = os.environ.get(SERVERS_ENV, "")
+    urls = text.replace(",", " ").split() or DEFAULT_SERVERS.split()
+    return {server_key(u): u.rstrip("/") for u in urls}
+
+
+def fetch_list(kind, server_url, model=None, servers=None, timeout=LIST_TIMEOUT,
+               max_bytes=LIST_MAX_BYTES):
+    """GET one of a configured server's lists: (status, body, whether it is JSON). ListError for a
+    request that is refused (400), a server that is not configured (403), and one that cannot be
+    reached, redirects or answers too much (502) or too slowly (504)."""
+    try:
+        known = configured_servers() if servers is None else servers
+    except ValueError as e:
+        raise ListError(500, f"{SERVERS_ENV} on the ComfyUI host: {e}") from e
+    try:
+        base = known.get(server_key(server_url))
+        # The configured address is what is asked, never the page's spelling of it.
+        url = proxy_target(kind, base or server_url, model)
+    except ValueError as e:
+        raise ListError(400, str(e)) from e
+    if base is None:
+        raise ListError(403, f"{str(server_url).strip()!r} is not one of the servers this ComfyUI "
+                             f"lists models from. Add it to {SERVERS_ENV} in the environment of "
+                             "the ComfyUI host and restart ComfyUI")
+    deadline = time.monotonic() + timeout
+    slow = f"the radiance server at {base} did not answer in {timeout:g} s"
+
+    def reject_redirect(response, **kwargs):
+        # Requests may consume a redirect body to prepare Response.next even
+        # with redirect following disabled. Stop before that processing.
+        if 300 <= response.status_code < 400:
+            response.close()
+            raise ListError(502, "the configured radiance server redirects")
+
+    try:
+        # identity: a compressed answer could grow past max_bytes inside one read.
+        with requests.get(url, timeout=timeout, allow_redirects=False, stream=True,
+                          headers={"Accept-Encoding": "identity"},
+                          hooks={"response": reject_redirect}) as r:
+            if r.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+                raise ListError(502, f"the radiance server at {base} compressed its answer")
+            body = bytearray()
+            for piece in r.iter_content(16384):
+                body += piece
+                if len(body) > max_bytes:
+                    raise ListError(502, f"the radiance server at {base} answered more than "
+                                         f"{max_bytes} bytes")
+                if time.monotonic() > deadline:
+                    raise ListError(504, slow)
+            mime = r.headers.get("Content-Type", "").split(";")[0].strip().lower()
+            is_json = mime == "application/json" or mime.endswith("+json")
+            return r.status_code, bytes(body), is_json
+    except requests.Timeout as e:
+        raise ListError(504, slow) from e
+    except requests.RequestException as e:
+        raise ListError(502, f"cannot reach the radiance server at {base}: {e}") from e
+
+
+class ListFetcher:
+    """fetch_list for ComfyUI's event loop: the caller has its answer or a ListError within the
+    timeout, however slowly the server sends. A fetch still stuck then keeps its thread and its
+    place until its connection ends, so stuck ones never add up past `fetches`. The threads are
+    this class's own and daemons: they neither use up ComfyUI's executor nor hold up its exit."""
+
+    def __init__(self, fetch=fetch_list, fetches=LIST_FETCHES, timeout=LIST_TIMEOUT):
+        self._fetch, self._timeout = fetch, timeout
+        self._places = threading.BoundedSemaphore(fetches)
+
+    async def get(self, kind, server_url, model=None):
+        loop = asyncio.get_running_loop()
+        done = loop.create_future()
+
+        def settle(result, error):
+            if done.done():  # the caller stopped waiting
+                return
+            if error is not None:
+                done.set_exception(error)
+            else:
+                done.set_result(result)
+
+        def run():
+            result = error = None
+            try:
+                result = self._fetch(kind, server_url, model, timeout=self._timeout)
+            except Exception as e:  # the caller's to see
+                error = e
+            finally:
+                self._places.release()
+            try:
+                loop.call_soon_threadsafe(settle, result, error)
+            except RuntimeError:  # the loop closed meanwhile
+                pass
+
+        busy = "ComfyUI is already waiting for as many model lists as it may; try again shortly"
+        if not self._places.acquire(blocking=False):
+            raise ListError(503, busy)
+        try:
+            threading.Thread(target=run, name="radiance-list", daemon=True).start()
+        except RuntimeError as e:  # no thread to be had
+            self._places.release()
+            raise ListError(503, busy) from e
+        try:
+            # A little over fetch_list's own limit, whose message names the server.
+            return await asyncio.wait_for(done, self._timeout + 0.5)
+        except asyncio.TimeoutError as e:
+            raise ListError(504, f"the radiance server did not answer in {self._timeout:g} s") from e
 
 
 def caps_of(cards, model) -> dict | None:

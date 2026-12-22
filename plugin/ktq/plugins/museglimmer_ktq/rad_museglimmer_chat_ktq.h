@@ -11,8 +11,7 @@
  * Muse Glimmer 1.5 adds the `to=commentary<|message|>...<|eom|>` user-visible channel before tool
  * calls and consecutive multi-message ATEM tool calls (`to=TOOL1<|message|><atem:function_calls>...`
  * followed by `<|eom|><|start|>assistant to=TOOL2<|message|><atem:function_calls>...`). When built
- * against a Radiance SDK whose RadChatFormat exposes `commentary_open`, that field is populated
- * automatically while remaining ABI-compatible with stock Radiance v2.10.1.
+ * against a Radiance SDK whose RadChatFormat exposes `commentary_open`, this helper sets that field.
  */
 #pragma once
 
@@ -42,10 +41,10 @@ inline const RadChatFormat* muse_chat_format() {
         x.arg_prefix = "<atem:parameter name=\"";
         x.arg_name_suffix = "\">";
         x.arg_value_suffix = "</atem:parameter>";
-        x.string_value = RAD_CHAT_VALUE_RAW;   /* string arguments are written raw */
-        x.other_value = RAD_CHAT_VALUE_JSON;   /* booleans, numbers, arrays, objects as JSON */
+        x.string_value = RAD_CHAT_VALUE_RAW;   /* Write string arguments raw. */
+        x.other_value = RAD_CHAT_VALUE_JSON;   /* Write booleans, numbers, arrays, and objects as JSON. */
         x.value_newlines = 1;
-        /* Populate commentary_open when compiled against a Radiance SDK that carries it. */
+        /* Set commentary_open when the Radiance SDK exposes it. */
         [](auto& r) {
             if constexpr (requires { r.commentary_open; })
                 r.commentary_open = "to=commentary<|message|>";

@@ -95,6 +95,7 @@ showWorkspace();
 
 export async function api(path, body, timeout = path.startsWith("/api/benchmarks") ? 30_000 : 12_000) {
   const headers = { "X-Brilliance-Dashboard": "1" };
+  if (path === "/api/status" && !$("log-section").open) headers["X-Brilliance-Log"] = "omit";
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const response = await fetch(path, {
     headers, signal: timeout === null ? undefined : AbortSignal.timeout(timeout),
@@ -167,6 +168,15 @@ function link(parent, label, url) {
   anchor.target = "_blank";
   anchor.rel = "noreferrer";
   return anchor;
+}
+
+// What the profile says about its model file (catalog.NOTE), with the model card it comes from.
+function showNote(node, note) {
+  node.hidden = !note;
+  node.replaceChildren();
+  if (!note) return;
+  append(node, "span", `${note.text} `);
+  link(node, "Model card ↗", note.url);
 }
 
 const gib = (bytes) => `${(bytes / (1024 ** 3)).toLocaleString(undefined, { maximumFractionDigits: 1 })} GiB`;
@@ -351,6 +361,7 @@ function updateSelection() {
     $("preset-picker").hidden && path ? displayTitle(item) : ""].filter(Boolean).join(" · ") :
     file ? "Choose a preset or use this file without one." : "Choose a model from the library or open a .rad file.";
   if (item?.profile_warning) append($("profile-summary"), "strong", " " + item.profile_warning);
+  showNote($("profile-note"), community ? null : item?.note);
   $("file-summary").textContent = manualNative && !manual ? "Browse or paste a path" :
     community ? "Hugging Face" : manual ? "Selected file" : detected ? "Detected" : "Not downloaded";
   $("discover-choice").hidden = !community;
@@ -560,7 +571,7 @@ function updateButtons() {
     needsPatch() ? "Choose a model patch or Off." : "";
   // A local model whose own files (a Looper adapter, drafter, weight sidecar or chat template) are not on
   // this PC reviews a download of those files alone; with drafting off a drafter is not needed.
-  const missing = (item?.missing_companions || []).filter((file) => $("drafting").value !== "off" || file.kind !== "draft");
+  const missing = missingCompanions(item);
   const unavailable = !community && !local && modelSource(item)?.unavailable;
   const review = community || Boolean(item?.downloads.length && !manual && !unavailable && (!local || missing.length));
   const title = !item ? "" : switchable && item.title === running.title && target ?
@@ -775,7 +786,8 @@ function renderCatalog() {
         localPresetPicker($("preset-options"), row, file, match);
       }
     }
-    if (!files.length) append(catalog, "p", search ? "No matching files." :
+    // Before the first catalog arrives, #catalog-status says so; nothing is known about this PC's files yet.
+    if (!files.length && state.catalog) append(catalog, "p", search ? "No matching files." :
       "No model files on this PC yet. Open a .rad file, scan folders or choose a recommended model.", "hint");
     updateSelection();
     return;
@@ -794,7 +806,8 @@ function renderCatalog() {
     return `${item.title} ${item.profile}`.toLowerCase().includes(search);
   });
   if (choices.some((item) => item.host_estimated)) {
-    append(catalog, "p", "Host memory estimated: machine report unavailable. Pin caps are unknown.", "hint");
+    append(catalog, "p", state.catalog.memory_reading === "reading" ? "Reading this PC’s memory for the estimates…" :
+      "Host memory estimated: machine report unavailable. Pin caps are unknown.", "hint");
   }
   if (state.filter === "recommended") {
     choices.sort((a, b) => (a.download_gib ?? Infinity) - (b.download_gib ?? Infinity));
@@ -828,7 +841,7 @@ function renderCatalog() {
     if (item.fit?.state === "short" && item.fit.reason) append(row, "small", item.fit.reason, "fit-reason");
     if (item.pipeline) append(row, "small", "Pipeline profile: starts with tools\\serve-pipe.ps1, not from Desktop", "fit-reason");
   }
-  if (!choices.length) {
+  if (!choices.length && state.catalog) {
     append(catalog, "p",
       hidden ? "No recommended model fits this PC's detected hardware. Turn on Show models that need more hardware." :
         "No profiles match.", "hint");
@@ -839,6 +852,17 @@ function renderCatalog() {
 }
 
 let catalogRequest;
+// Until the first catalog arrives the page keeps asking, one request at a time, waiting longer after each failure.
+let catalogRetry;
+let catalogFailures = 0;
+// When status first said the machine reading had finished (performance.now()).
+let memoryReadAt = -1;
+function showCatalogStatus(message, failed = false) {
+  const node = $("catalog-status");
+  node.textContent = message;
+  node.hidden = !message;
+  node.classList.toggle("error", failed);
+}
 export const preferences = json("/api/preferences").catch(() => null);
 const settings = $("settings");
 const theme = $("theme");
@@ -1060,8 +1084,14 @@ void preferences.then((saved) => {
 
 function loadCatalog() {
   if (catalogRequest) return catalogRequest;
-  catalogRequest = json("/api/catalog")
+  clearTimeout(catalogRetry);
+  if (!state.catalog && !catalogFailures) showCatalogStatus("Loading the model list…");
+  const asked = performance.now();
+  // A retry allows a slow first start longer than the usual limit.
+  catalogRequest = json("/api/catalog", undefined, catalogFailures ? 30_000 : undefined)
     .then(async (catalog) => {
+      catalogFailures = 0;
+      showCatalogStatus("");
       const first = !state.catalog;
       const choices = [...catalog.profiles].sort((a, b) => (a.download_gib ?? Infinity) - (b.download_gib ?? Infinity));
       const suggested = choices.find((item) => item.recommended && item.entries[0].detected)
@@ -1096,6 +1126,10 @@ function loadCatalog() {
       updateSelection();
       renderFirstRun();
       renderQuickLoad();
+      // The machine reading finished while this catalog was on its way: ask again for its memory figures.
+      if (memoryReadAt > asked && catalog.memory_reading !== "read") {
+        catalogRetry = setTimeout(() => void loadCatalog(), 0);
+      }
       document.dispatchEvent(new CustomEvent("brilliance:catalog", { detail: catalog }));
       if (savedProfile && typeof remembered.path === "string" && remembered.path && !localFile.value) {
         localFile.value = remembered.path;
@@ -1105,7 +1139,15 @@ function loadCatalog() {
         validateLocalFile();
       }
     })
-    .catch((error) => showError($("model-info"), errorText(error)))
+    .catch((error) => {
+      showError($("model-info"), errorText(error));
+      if (state.catalog) return;
+      catalogFailures++;
+      showCatalogStatus(error?.name === "TimeoutError" ?
+        "The model list is taking longer than usual. On a first start, Windows Security may still be checking the new files. Brilliance keeps trying." :
+        `The model list did not load: ${errorText(error).replace(/\.$/, "")}. Brilliance keeps trying.`, true);
+      catalogRetry = setTimeout(() => void loadCatalog(), Math.min(15_000, 2_000 * 2 ** (catalogFailures - 1)));
+    })
     .finally(() => {
       catalogRequest = undefined;
     });
@@ -2082,6 +2124,7 @@ async function reviewDownload(folder = null) {
     }
     const community = review.community;
     $("download-community").hidden = !community;
+    showNote($("download-note"), community ? null : item.note);
     $("download-title").textContent = community ? "Review download: community container" : `Review download for ${item.title}`;
     $("confirm-download").textContent = community ? `Download (untested) and load with ${item.title}` :
       review.files.length ? `Download and load ${item.title}` : `Load ${item.title} without downloading`;
@@ -2183,9 +2226,10 @@ async function completeSwitch(status) {
   if (!pending || status.generation < pending.generation ||
       (status.stage === "stopping" && status.generation === pending.generation)) return;
   queuedSwitch = undefined;
+  const canSwitch = status.generation === pending.generation && status.stage === "idle" && status.can_start;
   try {
-    if (status.generation !== pending.generation || status.stage !== "idle" || !status.can_start) {
-      throw new Error(`The current model did not finish stopping. Check Running now before switching to ${pending.title}.`);
+    if (!canSwitch) {
+      throw new Error(`The server state changed. Check ${$("running-title").textContent} before switching to ${pending.title}.`);
     }
     await json("/api/launch", { ...pending.options, expected_generation: pending.generation });
     rememberLoadSettings(pending.options);
@@ -2193,7 +2237,7 @@ async function completeSwitch(status) {
     runningNotice("");
     await refresh(true);
   } catch (error) {
-    const message = status.stage === "idle" && status.can_start ?
+    const message = canSwitch ?
       `${pending.title} could not start. No model is running. ${errorText(error)}` : errorText(error);
     runningNotice(message, true);
     recordAttempt(pending.title, message, false);
@@ -2257,7 +2301,7 @@ function displayDownload(download) {
   if (download.total > 0) {
     meter.max = download.total;
     meter.value = download.bytes;
-    details.push(`${download.bytes.toLocaleString()} / ${download.total.toLocaleString()} bytes`);
+    details.push(`${fileSize(download.bytes)} / ${fileSize(download.total)}`);
   } else {
     meter.removeAttribute("value");
   }
@@ -2379,8 +2423,17 @@ function displayStatus(status) {
   $("connected-version").textContent = status.engine_version ? `Connected engine ${status.engine_version}` : "";
   displayObservedResources(status);
   updateBusChoices();
-  $("log-section").hidden = !status.log;
-  if ($("log").textContent !== status.log) $("log").textContent = status.log;
+  $("log-section").hidden = !(status.has_log ?? status.log);
+  const logText = status.log || (status.has_log && $("log-section").open ? "Loading startup log…" : "");
+  if ($("log").textContent !== logText) $("log").textContent = logText;
+  // A machine reading that started, finished or failed changes the catalog's memory figures: ask for them again.
+  const reading = status.memory_reading;
+  if (reading === "read" && previous?.memory_reading !== "read") memoryReadAt = performance.now();
+  if (reading && reading !== previous?.memory_reading && state.catalog &&
+      (catalogRequest || reading !== state.catalog.memory_reading)) {
+    if (catalogRequest) void catalogRequest.then(loadCatalog);
+    else void loadCatalog();
+  }
   // Completion persists through intermediate stages and even downloads shorter than a poll.
   if (status.completed_download != null && status.completed_download !== refreshedDownload) {
     refreshedDownload = status.completed_download;
@@ -2449,7 +2502,7 @@ const modelCardBytes = () => (state.status?.adapters || [])
 function firstRunChoice() {
   const largest = modelCardBytes()[0] || 0;
   const find = (name) => state.catalog?.profiles.find((item) =>
-    item.profile === name && canDownload(item) && item.download_gib != null);
+    item.profile === name && item.fit?.state !== "short" && canDownload(item) && item.download_gib != null);
   const main = largest >= 28 * 1024 ** 3 ? find(FIRST_RUN.card32) : largest >= 15 * 1024 ** 3 ? find(FIRST_RUN.card16) : null;
   const starter = find(STARTER);
   return main ? { main, starter } : { main: starter, starter: null };
@@ -2474,9 +2527,10 @@ function renderFirstRun() {
     $("first-run-starter").dataset.profile = starter.profile;
   }
 }
-// Sandbox with nothing loaded but a model on this PC: one button loads it and opens the chat, without
-// a trip through Local Models. The profile is the one selected there (remembered across restarts), else the
-// smallest recommended model on this PC that fits.
+function missingCompanions(item) {
+  return (item?.missing_companions || []).filter((file) => $("drafting").value !== "off" || file.kind !== "draft");
+}
+// Prefer the saved selection, otherwise the smallest recommended local model that fits.
 function quickLoadChoice() {
   const status = state.status;
   const profiles = state.catalog?.profiles || [];
@@ -2489,7 +2543,7 @@ function quickLoadChoice() {
   return [...profiles].filter((item) => item.recommended && usable(item))
     .sort((a, b) => (a.download_gib ?? Infinity) - (b.download_gib ?? Infinity))[0] || null;
 }
-function renderQuickLoad() {
+export function renderQuickLoad() {
   const item = $("chat-open-models").hidden ? null : quickLoadChoice();
   const unfinished = !item && state.localChoice && !selected();
   $("chat-open-file").hidden = $("chat-open-models").hidden || $("native-file").hidden;
@@ -2500,7 +2554,8 @@ function renderQuickLoad() {
   const current = item === selected();
   const manual = current && localFile.value.trim();
   const path = manual || item.entries[0].detected;
-  const blocked = current && (fileError || item.fit?.state === "short" || needsPatch() || $("start").hidden || $("launch").querySelector(":invalid") ||
+  const blocked = current && (fileError || item.fit?.state === "short" || needsPatch() ||
+    (manual && manual !== verifiedFile) || missingCompanions(item).length || invalidBusOrder() || $("launch").querySelector(":invalid") ||
     (pickedBuses().length && pickedBuses().length !== gpusOf(item)));
   $("quick-load-title").textContent = displayTitle(item);
   $("quick-load-start").textContent = blocked ? "Finish setup" : "Load and chat";
@@ -2515,7 +2570,10 @@ function renderQuickLoad() {
 }
 async function startFirstRun(name, stay = false, then = null) {
   if (state.busy) return;
-  if (!stay) location.hash = "models";
+  if (!stay) {
+    location.hash = "models";
+    showWorkspace();
+  }
   const beforeRefresh = fileCheck;
   const signature = JSON.stringify(launchOptions());
   await loadCatalog();
@@ -2523,7 +2581,8 @@ async function startFirstRun(name, stay = false, then = null) {
   const item = profileByName(name);
   const preserve = stay && item && item === selected() && !state.discover;
   const manual = preserve && localFile.value.trim();
-  if (!item || (!stay && $("models").hidden) || (stay && !manual && !item.entries[0].detected)) return;
+  if (!item || (!stay && (location.hash !== "#models" || $("models").hidden)) ||
+      (stay && !manual && !item.entries[0].detected)) return;
   if (!preserve || !visibleSelection()) {
     $("model-search").value = "";
     setFilter(preserve && state.localChoice ? "local" : "all");
@@ -2571,7 +2630,7 @@ function displayEngineMessage(message, failed) {
   output.hidden = !message;
 }
 
-let pendingRefresh;
+let pendingRefresh, pollTimer;
 async function refresh(fresh = false) {
   if (fresh && pendingRefresh) await pendingRefresh;
   if (pendingRefresh) return pendingRefresh;
@@ -2596,6 +2655,7 @@ async function refresh(fresh = false) {
       updateButtons();
     } finally {
       pendingRefresh = null;
+      schedulePoll();
     }
   })();
   return pendingRefresh;
@@ -2855,9 +2915,11 @@ $("open-chat").addEventListener("click", async () => {
         workspace: saved.workspaces.selected, mode: $("chat-mode")?.value || "chat" });
     }
     location.hash = "chat";
+    displayEngineMessage("", false);
     $("chat").dispatchEvent(new Event("sandboxrefresh"));
   } catch (error) {
     runningNotice(errorText(error), true);
+    if (!$("chat").hidden) displayEngineMessage(errorText(error), true);
   } finally {
     state.busy = false;
     updateButtons();
@@ -2888,7 +2950,23 @@ $("copy-monitor-key").addEventListener("click", async () => {
 
 void loadCatalog();
 void refresh();
-setInterval(() => { if (!document.hidden || queuedSwitch) void refresh(); }, 2000);
+$("log-section").addEventListener("toggle", () => {
+  if ($("log-section").open) {
+    $("log").textContent = "Loading startup log…";
+    void refresh(true);
+  }
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) void refresh(true);
+});
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  const stable = ["idle", "ready", "failed"].includes(state.status?.stage);
+  pollTimer = setTimeout(() => {
+    if (!document.hidden || queuedSwitch) void refresh();
+    else schedulePoll();
+  }, stable && !queuedSwitch && !state.firstRun && !$("log-section").open ? 5000 : 2000);
+}
 
 
 // Feature scripts own the contents of named Dashboard mounts.

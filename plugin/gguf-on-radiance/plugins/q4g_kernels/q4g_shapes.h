@@ -23,8 +23,9 @@ inline const char* pstr(const RadParam* p, int n, const char* k) {
 inline int64_t block_of(const char* t) {
     if (!t) return 0;
     if (!std::strcmp(t, "q2_0")) return 64;
-    for (const char* s : { "q4_K", "iq4_xs", "iq2_s", "iq3_s" })
+    for (const char* s : { "q4_K", "iq4_xs", "iq2_s", "iq3_s", "iq2_xs", "iq1_m", "q3_K" })
         if (!std::strcmp(t, s)) return 256;
+    if (!std::strcmp(t, "q4_0") || !std::strcmp(t, "q5_0")) return 32;
     return 0;
 }
 inline RadOpdDesc opd(uint32_t dt, int64_t a, int64_t b = 0, int64_t c = 0) {
@@ -130,11 +131,19 @@ inline int shape_regroup(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     const RadOpdDesc l[] = { opd(RAD_BF16, M, K), opd(RAD_BF16, M, K) };
     return pick(out, operand, l);
 }
+inline int shape_logits(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = block_of(pstr(p, n_p, "type"));
+    const int64_t M = pint(p, n_p, "M"), V = pint(p, n_p, "n_vocab"), E = pint(p, n_p, "n_embd");
+    if (blk <= 0 || M <= 0 || V <= 0 || E <= 0 || E % blk) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = { opd(RAD_BF16, M, E), opd(RAD_F32, V, E), opd(RAD_F32, M, V) };
+    return pick(out, operand, l);
+}
 /* logit_rerank over GGUF blocks: x, the head (its float form), idx_in (ids drawn under
  * vocab_off + n_vocab), idx, val, pairs. */
 inline int shape_rerank(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const char* t = pstr(p, n_p, "type");
-    const int64_t blk = !t ? 0 : !std::strcmp(t, "q6_K") ? 256 : !std::strcmp(t, "q8_0") ? 32 : 0;
+    const int64_t blk = !t ? 0 : !std::strcmp(t, "q6_K") || !std::strcmp(t, "q5_K") || !std::strcmp(t, "iq4_xs") ? 256
+                      : !std::strcmp(t, "q8_0") ? 32 : 0;
     const int64_t M = pint(p, n_p, "M"), R = pint(p, n_p, "R"), V = pint(p, n_p, "n_vocab");
     const int64_t E = pint(p, n_p, "n_embd"), vo = pint(p, n_p, "vocab_off");
     if (blk <= 0 || M <= 0 || R <= 0 || V <= 0 || E <= 0 || vo < 0 || E % blk) return RAD_E_UNSUPPORTED;

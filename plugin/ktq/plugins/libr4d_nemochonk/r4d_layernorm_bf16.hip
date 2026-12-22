@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Modified for Brilliance on Windows (LLP64: `long` is int64_t).
-/* r4d_layernorm_bf16.hip -- Chained RDNA 4 LayerNorm (dtype=bf16, M <= 64) for NemoChonk SDSA
+/* r4d_layernorm_bf16.hip: Chained RDNA 4 LayerNorm (dtype=bf16, M <= 64) for NemoChonk SDSA
  * indexer norms (`q_input_norm`, `k_norm`, n=128) and general short-batch LayerNorm.
  *
- * Eliminates all 18+ unchained libgeneric layernorm_bf16 launches per decode/verify/MTP step.
- * Fast path for n == 128 uses 1 wave32 per row (4 elems/lane), zero LDS, zero barriers.
- * Exact stock ABI 51 `layernorm` schema (biased variance, optional bias `b`, f32 accumulation).
+ * Replaces unchained libgeneric layernorm_bf16 launches on decode, verify, and MTP steps.
+ * The n == 128 fast path uses one wave32 per row (4 elements/lane) with zero LDS and zero barriers.
+ * Matches the stock ABI 52 `layernorm` schema (biased variance, optional bias `b`, f32 accumulation).
  */
 
 #include <hip/hip_runtime.h>
@@ -52,7 +52,7 @@ void layernorm_n128_kernel(
     uint16_t*   __restrict__ y,
     float eps, uint32_t x_ld, uint32_t y_ld)
 {
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
     const uint32_t m = blockIdx.x;
     const uint32_t lane = threadIdx.x;
@@ -65,8 +65,16 @@ void layernorm_n128_kernel(
         for (int k = 0; k < 4; ++k) v[k] = xr[c0 + (uint32_t)k];
     } else {
         const uint16_t* xr = (const uint16_t*)x + (size_t)m * x_ld;
+        if ((((uintptr_t)xr) & 7u) == 0u) {
+            const uint2 u = *(const uint2*)(xr + c0);
+            v[0] = bf16_to_f32((uint16_t)(u.x & 0xffffu));
+            v[1] = bf16_to_f32((uint16_t)(u.x >> 16));
+            v[2] = bf16_to_f32((uint16_t)(u.y & 0xffffu));
+            v[3] = bf16_to_f32((uint16_t)(u.y >> 16));
+        } else {
 #pragma unroll
-        for (int k = 0; k < 4; ++k) v[k] = bf16_to_f32(xr[c0 + (uint32_t)k]);
+            for (int k = 0; k < 4; ++k) v[k] = bf16_to_f32(xr[c0 + (uint32_t)k]);
+        }
     }
 
     float s = v[0] + v[1] + v[2] + v[3];
@@ -82,12 +90,20 @@ void layernorm_n128_kernel(
     const float inv = rsqrtf(wave_sum_f(vv) * (1.0f / 128.0f) + eps);
 
     uint16_t* yr = y + (size_t)m * y_ld;
+    uint16_t ob[4];
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const uint32_t c = c0 + (uint32_t)k;
         float out = d[k] * inv * ldw_any<WF32>(w, c);
         if (b) out += ldw_any<WF32>(b, c);
-        yr[c] = (uint16_t)(bf16_hi_rne_nan(out) >> 16);
+        ob[k] = (uint16_t)(bf16_hi_rne_nan(out) >> 16);
+    }
+    if ((((uintptr_t)yr) & 7u) == 0u) {
+        *(uint2*)(yr + c0) = make_uint2((uint32_t)ob[0] | ((uint32_t)ob[1] << 16),
+                                        (uint32_t)ob[2] | ((uint32_t)ob[3] << 16));
+    } else {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) yr[c0 + (uint32_t)k] = ob[k];
     }
 
     if constexpr (CH::on) r4d_chain_done();
@@ -105,47 +121,112 @@ void layernorm_gen_kernel(
     uint16_t*   __restrict__ y,
     uint32_t n, float eps, uint32_t x_ld, uint32_t y_ld)
 {
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
-    __shared__ float lds[kLnThr / 32];
+    __shared__ float lds_s[kLnThr / 32];
+    __shared__ float lds_v[kLnThr / 32];
     const uint32_t m = blockIdx.x;
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
+    const uint32_t n4 = n & ~3u;
+    const uint16_t* const xr_bf = (!XF32) ? ((const uint16_t*)x + (size_t)m * x_ld) : nullptr;
+    uint16_t* const yr = y + (size_t)m * y_ld;
+    const bool vx = (!XF32) && ((((uintptr_t)xr_bf) & 7u) == 0u);
+    const bool vy = ((((uintptr_t)yr) & 7u) == 0u);
 
     auto read_x = [&](uint32_t i) -> float {
         if constexpr (XF32) return ldx_f32((const float*)x + (size_t)m * x_ld, i);
-        return ldx_bf16((const uint16_t*)x + (size_t)m * x_ld, i);
+        return ldx_bf16(xr_bf, i);
     };
 
     float s = 0.0f;
-    for (uint32_t i = tid; i < n; i += kLnThr) s += read_x(i);
+    if (!XF32 && vx) {
+        for (uint32_t i = tid * 4u; i < n4; i += kLnThr * 4u) {
+            const uint2 u = *(const uint2*)(xr_bf + i);
+            s += bf16_to_f32((uint16_t)(u.x & 0xffffu));
+            s += bf16_to_f32((uint16_t)(u.x >> 16));
+            s += bf16_to_f32((uint16_t)(u.y & 0xffffu));
+            s += bf16_to_f32((uint16_t)(u.y >> 16));
+        }
+        for (uint32_t i = n4 + tid; i < n; i += kLnThr) s += ldx_bf16(xr_bf, i);
+    } else {
+        for (uint32_t i = tid; i < n; i += kLnThr) s += read_x(i);
+    }
     s = wave_sum_f(s);
-    if (lane == 0) lds[wave] = s;
-    __syncthreads();
+    if (lane == 0) lds_s[wave] = s;
+    lds_barrier();
     float tot = 0.0f;
 #pragma unroll
-    for (uint32_t q = 0; q < kLnThr / 32; ++q) tot += lds[q];
+    for (uint32_t q = 0; q < kLnThr / 32; ++q) tot += lds_s[q];
     const float mean = tot / (float)n;
 
     float v = 0.0f;
-    for (uint32_t i = tid; i < n; i += kLnThr) {
-        const float d = read_x(i) - mean;
-        v = fmaf(d, d, v);
+    if (!XF32 && vx) {
+        for (uint32_t i = tid * 4u; i < n4; i += kLnThr * 4u) {
+            const uint2 u = *(const uint2*)(xr_bf + i);
+            const float d0 = bf16_to_f32((uint16_t)(u.x & 0xffffu)) - mean;
+            const float d1 = bf16_to_f32((uint16_t)(u.x >> 16)) - mean;
+            const float d2 = bf16_to_f32((uint16_t)(u.y & 0xffffu)) - mean;
+            const float d3 = bf16_to_f32((uint16_t)(u.y >> 16)) - mean;
+            v = fmaf(d0, d0, v);
+            v = fmaf(d1, d1, v);
+            v = fmaf(d2, d2, v);
+            v = fmaf(d3, d3, v);
+        }
+        for (uint32_t i = n4 + tid; i < n; i += kLnThr) {
+            const float d = ldx_bf16(xr_bf, i) - mean;
+            v = fmaf(d, d, v);
+        }
+    } else {
+        for (uint32_t i = tid; i < n; i += kLnThr) {
+            const float d = read_x(i) - mean;
+            v = fmaf(d, d, v);
+        }
     }
     v = wave_sum_f(v);
-    if (lane == 0) lds[wave] = v;
-    __syncthreads();
+    if (lane == 0) lds_v[wave] = v;
+    lds_barrier();
     float vtot = 0.0f;
 #pragma unroll
-    for (uint32_t q = 0; q < kLnThr / 32; ++q) vtot += lds[q];
+    for (uint32_t q = 0; q < kLnThr / 32; ++q) vtot += lds_v[q];
     const float inv = rsqrtf(vtot / (float)n + eps);
 
-    uint16_t* yr = y + (size_t)m * y_ld;
-    for (uint32_t i = tid; i < n; i += kLnThr) {
-        float out = (read_x(i) - mean) * inv * ldw_any<WF32>(w, i);
-        if (b) out += ldw_any<WF32>(b, i);
-        yr[i] = (uint16_t)(bf16_hi_rne_nan(out) >> 16);
+    if (!XF32 && vx && vy) {
+        for (uint32_t i = tid * 4u; i < n4; i += kLnThr * 4u) {
+            const uint2 u = *(const uint2*)(xr_bf + i);
+            const float x0 = bf16_to_f32((uint16_t)(u.x & 0xffffu));
+            const float x1 = bf16_to_f32((uint16_t)(u.x >> 16));
+            const float x2 = bf16_to_f32((uint16_t)(u.y & 0xffffu));
+            const float x3 = bf16_to_f32((uint16_t)(u.y >> 16));
+            float o0 = (x0 - mean) * inv * ldw_any<WF32>(w, i + 0u);
+            float o1 = (x1 - mean) * inv * ldw_any<WF32>(w, i + 1u);
+            float o2 = (x2 - mean) * inv * ldw_any<WF32>(w, i + 2u);
+            float o3 = (x3 - mean) * inv * ldw_any<WF32>(w, i + 3u);
+            if (b) {
+                o0 += ldw_any<WF32>(b, i + 0u);
+                o1 += ldw_any<WF32>(b, i + 1u);
+                o2 += ldw_any<WF32>(b, i + 2u);
+                o3 += ldw_any<WF32>(b, i + 3u);
+            }
+            const uint16_t h0 = (uint16_t)(bf16_hi_rne_nan(o0) >> 16);
+            const uint16_t h1 = (uint16_t)(bf16_hi_rne_nan(o1) >> 16);
+            const uint16_t h2 = (uint16_t)(bf16_hi_rne_nan(o2) >> 16);
+            const uint16_t h3 = (uint16_t)(bf16_hi_rne_nan(o3) >> 16);
+            *(uint2*)(yr + i) = make_uint2((uint32_t)h0 | ((uint32_t)h1 << 16),
+                                           (uint32_t)h2 | ((uint32_t)h3 << 16));
+        }
+        for (uint32_t i = n4 + tid; i < n; i += kLnThr) {
+            float out = (ldx_bf16(xr_bf, i) - mean) * inv * ldw_any<WF32>(w, i);
+            if (b) out += ldw_any<WF32>(b, i);
+            yr[i] = (uint16_t)(bf16_hi_rne_nan(out) >> 16);
+        }
+    } else {
+        for (uint32_t i = tid; i < n; i += kLnThr) {
+            float out = (read_x(i) - mean) * inv * ldw_any<WF32>(w, i);
+            if (b) out += ldw_any<WF32>(b, i);
+            yr[i] = (uint16_t)(bf16_hi_rne_nan(out) >> 16);
+        }
     }
 
     if constexpr (CH::on) r4d_chain_done();
@@ -167,34 +248,19 @@ extern "C" int r4d_rad_nemo_layernorm_bf16(const RadArgs* a, RadStream s) {
 
     const int64_t n = (int64_t)r4d_geti_or(a, "n", (tx->rank >= 1) ? (int64_t)tx->shape[tx->rank - 1] : 0);
     if (n <= 0) return R4D_NO(RAD_E_SHAPE);
-    int64_t M_x = 1, x_ld = n;
-    if (tx->rank == 1) {
-        if (tx->stride[0] != 1 || (int64_t)tx->shape[0] < n) return R4D_NO(RAD_E_SHAPE);
-    } else if (tx->rank == 2) {
-        if (tx->stride[1] != 1 || (int64_t)tx->shape[1] < n) return R4D_NO(RAD_E_SHAPE);
-        M_x = (int64_t)tx->shape[0];
-        x_ld = (int64_t)tx->stride[0];
-    } else {
+    long long M_x = 0, M_y = 0;
+    const long long x_ld = r4d_rows_pitch_ge(tx, n, &M_x);
+    const long long y_ld = r4d_rows_pitch_ge(ty, n, &M_y);
+    if (x_ld < n || y_ld < n || x_ld > 0xffffffffLL || y_ld > 0xffffffffLL || M_x < 1 || M_y < 1)
         return R4D_NO(RAD_E_SHAPE);
-    }
-    int64_t M_y = 1, y_ld = n;
-    if (ty->rank == 1) {
-        if (ty->stride[0] != 1 || (int64_t)ty->shape[0] < n) return R4D_NO(RAD_E_SHAPE);
-    } else if (ty->rank == 2) {
-        if (ty->stride[1] != 1 || (int64_t)ty->shape[1] < n) return R4D_NO(RAD_E_SHAPE);
-        M_y = (int64_t)ty->shape[0];
-        y_ld = (int64_t)ty->stride[0];
-    } else {
-        return R4D_NO(RAD_E_SHAPE);
-    }
-    const int64_t M = std::min<int64_t>(M_x, (int64_t)r4d_geti_or(a, "M", M_x));
-    if (M < 1 || M > 64 || M_y < M || r4d_numel(tw) < n || (bptr && r4d_numel(tb) < n))
+    const int64_t M = std::min<int64_t>((int64_t)M_x, (int64_t)r4d_geti_or(a, "M", M_x));
+    if (M < 1 || M > 65535 || M_y < M || r4d_numel(tw) < n || (bptr && r4d_numel(tb) < n))
         return R4D_NO(RAD_E_SHAPE);
 
     const float eps = (float)r4d_getf(a, "eps", 1e-5);
     const bool wf32 = (tw->dtype == RAD_F32);
     const bool xf32 = (tx->dtype == RAD_F32);
-    const bool ch   = r4d_geti_or(a, "chain", 0) != 0;
+    const bool ch   = (r4d_geti_or(a, "chain", 0) != 0) && (M <= 64);
     const hipStream_t st = (hipStream_t)s;
 
     if (n == 128) {

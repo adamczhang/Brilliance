@@ -57,7 +57,7 @@
     <div class="welcome-cards">
       <section>
         <h2><span class="brand-word">Brilliance<span aria-hidden="true">!</span></span> Desktop App</h2>
-        <p>Chat with an AI model that runs on your own Radeon card. Nothing leaves this PC.</p>
+        <p>Chat locally on your Radeon card. Goose powers Chat and Agent mode.</p>
         <button id="welcome-start" class="primary" type="button">Get started</button>
       </section>
       <details id="welcome-developer">
@@ -275,6 +275,7 @@
               <button type="button" class="secondary" id="scan-cancel" hidden>Cancel scan</button>
             </div>
           </div>
+          <p id="catalog-status" class="hint" role="status" hidden></p>
           <div class="catalog-list" id="model-list" aria-label="Models and profiles"></div>
           <button id="discover-link" type="button" class="quiet">Discover on Hugging Face</button>
           <a class="catalog-link" href="https://github.com/adamczhang/Brilliance#recommended-models" target="_blank" rel="noreferrer">Official model list ↗</a>
@@ -286,6 +287,7 @@
             <div class="detail-heading">
               <h2 id="profile-title" tabindex="-1">Select a model</h2>
               <p class="hint" id="profile-summary"></p>
+              <p class="hint" id="profile-note" hidden></p>
             </div>
             <p class="hint" id="launch-message" role="status"></p>
             <details class="configuration-row" id="preset-picker" hidden>
@@ -321,7 +323,7 @@
                   <summary>Context <span id="context-summary"></span></summary>
                   <label>Context tokens <span data-glossary="context"></span> <input id="context" type="number" min="1" max="1048576" placeholder="Profile default"></label>
                 </details>
-                <p id="context-hint" class="hint" hidden>Sandbox chat uses about 9K tokens before your first message. 16,384 or more leaves room to chat.</p>
+                <p id="context-hint" class="hint" hidden>Sandbox uses about 6K tokens in Chat or 9K in Agent mode before your first message. 16,384 or more leaves room to chat.</p>
                 <details id="file-picker">
                   <summary>Model file <span id="file-summary"></span></summary>
                   <p class="hint file-info" id="model-info" aria-live="polite"></p>
@@ -782,6 +784,7 @@
       <p id="download-community-risk"></p>
     </div>
     <ul id="download-files"></ul>
+    <p class="hint" id="download-note" hidden></p>
     <p class="hint" id="download-size"></p>
     <p class="hint" id="download-time" hidden></p>
     <p class="hint" id="download-fit" hidden></p>

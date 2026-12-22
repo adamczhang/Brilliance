@@ -29,6 +29,7 @@ int q4g_ggml_relayout(const RadParam*, int, int, const RadEncoding*, const int*,
                       int, void*, int64_t);
 int q4g_ggml_unrelayout(const RadParam*, int, int, const RadEncoding*, const int*, const void*,
                         int64_t, const RadTensor*, int);
+int q4g_logits_gemm_ggml(const RadArgs*, RadStream);
 int q4g_hc_read(const RadArgs*, RadStream);
 int q4g_hc_write_read(const RadArgs*, RadStream);
 int64_t q4g_hc_read_scratch(const RadArgs*);
@@ -39,6 +40,9 @@ namespace {
 
 #define T256 "q4_K iq4_xs iq2_s iq3_s"
 #define T64  "q2_0"
+/* The plain rows' 256-value types: the folded forms (G3, off by default) stay with T256's four. */
+#define T256P T256 " iq2_xs iq1_m q3_K"
+#define T32  "q4_0 q5_0"
 #define GEMM_C(types, blk, ...)                                                            \
     { RAD_CGE("M", 1), __VA_ARGS__ RAD_CGE("N", 1), RAD_CGE("K", blk), RAD_CDIV("K", blk), \
       RAD_CIN("type", types), RAD_CIN("dtype", "bf16") }
@@ -48,20 +52,28 @@ namespace {
       RAD_CIN("a_order", "token sorted"), RAD_CIN("type", types), RAD_CIN("dtype", "bf16") }
 #define BAND RAD_CLE("M", 16),
 
-const RadConstraint cGemv256[] = GEMM_C(T256, 256, BAND);
+const RadConstraint cGemv256[] = GEMM_C(T256P, 256, BAND);
 const RadConstraint cGemv64[] = GEMM_C(T64, 64, BAND);
-const RadConstraint cTiled256[] = GEMM_C(T256, 256, );
+const RadConstraint cTiled256[] = GEMM_C(T256P, 256, );
+const RadConstraint cGemv32[] = GEMM_C(T32, 32, BAND);
+const RadConstraint cTiled32[] = GEMM_C(T32, 32, );
 const RadConstraint cTiled64[] = GEMM_C(T64, 64, );
-const RadConstraint cMoeGemv256[] = MOE_C(T256, 256, BAND);
+const RadConstraint cMoeGemv256[] = MOE_C(T256P, 256, BAND);
 const RadConstraint cMoeGemv64[] = MOE_C(T64, 64, BAND);
-const RadConstraint cMoeTiled256[] = MOE_C(T256, 256, );
+const RadConstraint cMoeTiled256[] = MOE_C(T256P, 256, );
 const RadConstraint cMoeTiled64[] = MOE_C(T64, 64, );
 /* iq4_nl is a stock type: these rows take only its prompt side (matrix cores), above stock's tiled
  * rows (30) and below its decode rows (58). Same stored blocks and layout tag as stock. */
 const RadConstraint cTiledNl[] = GEMM_C("iq4_nl", 32, );
 const RadConstraint cMoeTiledNl[] = MOE_C("iq4_nl", 32, );
 const RadConstraint cEmbed[] = { RAD_CGE("M", 1), RAD_CGE("n_embd", 256), RAD_CDIV("n_embd", 256),
-                                 RAD_CIN("type", T256), RAD_CIN("dtype", "bf16") };
+                                 RAD_CIN("type", T256P), RAD_CIN("dtype", "bf16") };
+/* The output layer over the plugin's types (the IQ2_XS build's head is iq4_xs; q5_K, q6_K and q8_0 heads are stock's). */
+#define LOGITS_C(band)                                                                              \
+    { RAD_CGE("M", 1), band RAD_CGE("n_vocab", 1), RAD_CGE("n_embd", 256), RAD_CDIV("n_embd", 256), \
+      RAD_CIN("type", T256P), RAD_CIN("dtype", "bf16") }
+const RadConstraint cLogitsGemv[] = LOGITS_C(BAND);
+const RadConstraint cLogitsTiled[] = LOGITS_C();
 const RadConstraint cRegroup[] = { RAD_CGE("M", 1), RAD_CIN("dtype", "bf16") };
 /* G3's folded forms (q4g_schema.h): the decode band only, so a prompt keeps the unfolded chain. */
 #define RG_C(types, blk)                                                                                   \
@@ -142,6 +154,7 @@ PLAIN_EMBED(q4k, "q4_K")
 PLAIN_EMBED(iq4xs, "iq4_xs")
 PLAIN_EMBED(iq2s, "iq2_s")
 PLAIN_EMBED(iq3s, "iq3_s")
+PLAIN_EMBED(q3k, "q3_K")
 const RadConstraint cEmbedPlain[] = { RAD_CGE("M", 1), RAD_CGE("n_embd", 256), RAD_CDIV("n_embd", 256), RAD_CIN("dtype", "bf16") };
 #define PLAIN_ROW(ID, NAME)                                                                                              \
     { .name = NAME, .op = "embed_lookup", .family = "vocab", .computes = "the embedding gather over llama.cpp blocks",   \
@@ -151,7 +164,7 @@ const RadConstraint cEmbedPlain[] = { RAD_CGE("M", 1), RAD_CGE("n_embd", 256), R
       .unrelayout = plain_unrelayout_##ID }
 
 /* The stock `logit_rerank` op (rad_op_schemas.h) over a GGUF head: the MTP block's 2-bit draft head
- * proposes kDraftTopR candidates and this rescores them against the trunk's own q6_K / q8_0 head
+ * proposes kDraftTopR candidates and this rescores them against the trunk's own q6_K, q8_0, q5_K or iq4_xs head
  * (q4g_rerank.h). Like the plain embed rows, the op names no block type and the weight's encoding
  * does: one row per type, whose hooks add `type`, so the layout is the one logits_gemm_ggml reads
  * (tag ggml_<type>) and the head is stored once. */
@@ -172,6 +185,8 @@ const RadConstraint cEmbedPlain[] = { RAD_CGE("M", 1), RAD_CGE("n_embd", 256), R
         return q4g_logit_rerank_ggml(&b, s); }
 RERANK_HOOKS(q6k, "q6_K")
 RERANK_HOOKS(q80, "q8_0")
+RERANK_HOOKS(q5k, "q5_K")
+RERANK_HOOKS(iq4xs, "iq4_xs")
 const RadConstraint cRerank256[] = { RAD_CGE("M", 1), RAD_CGE("R", 1), RAD_CLE("R", 32), RAD_CGE("n_embd", 256),
                                      RAD_CDIV("n_embd", 256), RAD_CIN("dtype", "bf16") };
 const RadConstraint cRerank32[] = { RAD_CGE("M", 1), RAD_CGE("R", 1), RAD_CLE("R", 32), RAD_CGE("n_embd", 32),
@@ -188,6 +203,10 @@ const RadKernelInfo kStandard[] = {
     ROW("q4g_gemm64_gemv", "gemm_nt_ggml", "gemm", 58, cGemv64, q4g_gemm_nt_ggml, q4g::shape_gemm),
     ROW("q4g_gemm_tiled", "gemm_nt_ggml", "gemm", 30, cTiled256, q4g_gemm_nt_ggml, q4g::shape_gemm),
     ROW("q4g_gemm64_tiled", "gemm_nt_ggml", "gemm", 30, cTiled64, q4g_gemm_nt_ggml, q4g::shape_gemm),
+    ROW("q4g_gemm32_gemv", "gemm_nt_ggml", "gemm", 58, cGemv32, q4g_gemm_nt_ggml, q4g::shape_gemm),
+    ROW("q4g_gemm32_tiled", "gemm_nt_ggml", "gemm", 30, cTiled32, q4g_gemm_nt_ggml, q4g::shape_gemm),
+    ROW("q4g_logits_gemv", "logits_gemm_ggml", "vocab", 58, cLogitsGemv, q4g_logits_gemm_ggml, q4g::shape_logits),
+    ROW("q4g_logits_tiled", "logits_gemm_ggml", "vocab", 30, cLogitsTiled, q4g_logits_gemm_ggml, q4g::shape_logits),
     ROW("q4g_moe_gemv", "moe_gemm_ggml", "moe", 58, cMoeGemv256, q4g_moe_gemm_ggml, q4g::shape_moe),
     ROW("q4g_moe64_gemv", "moe_gemm_ggml", "moe", 58, cMoeGemv64, q4g_moe_gemm_ggml, q4g::shape_moe),
     ROW("q4g_moe_tiled", "moe_gemm_ggml", "moe", 30, cMoeTiled256, q4g_moe_gemm_ggml, q4g::shape_moe),
@@ -197,7 +216,9 @@ const RadKernelInfo kStandard[] = {
     ROW("q4g_embed", "embed_lookup_ggml", "vocab", 30, cEmbed, q4g_embed_lookup_ggml, q4g::shape_embed),
     PLAIN_ROW(q4k, "q4g_embed_plain_q4_K"), PLAIN_ROW(iq4xs, "q4g_embed_plain_iq4_xs"),
     PLAIN_ROW(iq2s, "q4g_embed_plain_iq2_s"), PLAIN_ROW(iq3s, "q4g_embed_plain_iq3_s"),
+    PLAIN_ROW(q3k, "q4g_embed_plain_q3_K"),
     RERANK_ROW(q6k, "q4g_logit_rerank_q6_K", cRerank256), RERANK_ROW(q80, "q4g_logit_rerank_q8_0", cRerank32),
+    RERANK_ROW(q5k, "q4g_logit_rerank_q5_K", cRerank256), RERANK_ROW(iq4xs, "q4g_logit_rerank_iq4_xs", cRerank256),
 };
 constexpr int kN = N_OF(kStandard);
 const RadKernelInfo kRegroup = {
@@ -260,7 +281,7 @@ constexpr int kNH = N_OF(kHc);
 #define Q4G_BUILD_TARGET "gfx1201 gfx1200"
 #endif
 const RadPluginInfo kInfo = { RAD_PLUGIN_KERNEL, "q4g_kernels", "0.1.1",
-                              "GGUF q4_K, iq4_xs, iq2_s, iq3_s and Q2_0 blocks", Q4G_BUILD_TARGET };
+                              "GGUF q4_K, iq4_xs, iq2_s, iq3_s, iq2_xs, iq1_m, q3_K, q4_0, q5_0 and Q2_0 blocks", Q4G_BUILD_TARGET };
 }  // namespace
 
 extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }

@@ -149,6 +149,14 @@ try {
   assert.equal(card16.main, "qwen4-35b-1card-16g", JSON.stringify(card16));
   assert.match(card16.facts, /needs about 40 GiB of system RAM/);
   assert.match(card16.starter, /^Quick 3\.04 GiB test first/);
+  // A matching GPU cannot compensate for insufficient host RAM.
+  await open({
+    "/api/status": adapters([rx16, igpu]),
+    "/api/catalog": `(c) => { const base = c.profiles.find((p) => p.profile === "qwen4-35b-1card-df2");
+      c.profiles.push({ ...base, profile: "qwen4-35b-1card-16g", fit: { state: "short" } });
+      return c; }`,
+  });
+  assert.equal((await firstRun()).main, "minicpm5-2b-1card");
   // ... and a small card: MiniCPM5-2B.
   await open({ "/api/status": adapters([rx8, igpu]) });
   const small = await wait(async () => { const card = await firstRun(); return card.shown && card; }, "small-card first-run card");
@@ -213,8 +221,9 @@ try {
   await press("#rescan");
   await press("#scan-cancel");
   await wait(async () => await calls("^/api/model-scan/cancel$") === 1, "cancel scan");
-  await open({ "/api/status": "s=>({...s,stage:'downloading',can_start:false,download:{phase:'transferring',can_cancel:true,bytes:4,total:8}})",
+  await open({ "/api/status": "s=>({...s,stage:'downloading',can_start:false,download:{phase:'transferring',can_cancel:true,bytes:1048576,total:2147483648}})",
     "/api/download-cancel": "fake:()=>({})" }, "#running-model");
+  assert.match(await text("#download-rate"), /1 MiB \/ 2 GiB/);
   await press("#cancel-download");
   await wait(async () => await calls("^/api/download-cancel$") === 1, "cancel download");
   pass("welcome-and-folders", "guides, copy, settings, folder review, scan and download cancellation");
@@ -222,7 +231,13 @@ try {
   // 3. The quick test opens the usual download review; cancelling downloads nothing and the card returns.
   await open();
   await wait(() => visible("#first-run-starter"), "quick test button");
-  await evalPage($("#first-run-starter") + ".click()");
+  const priorStatus = await calls("^/api/status$");
+  await evalPage("document.dispatchEvent(new Event('visibilitychange'))");
+  await wait(async () => await calls("^/api/status$") > priorStatus, "status on return", 1500);
+  assert(await evalPage(`(() => {
+    ${$("#first-run-starter")}.click();
+    return !${$("#models")}.hidden;
+  })()`), "Local Models must be visible before the queued hashchange");
   await wait(() => evalPage($("#download") + ".open"), "download review");
   assert.equal(await evalPage("location.hash"), "#models");
   const review = await evalPage(`({ title: ${$("#download-title")}.textContent, confirm: ${$("#confirm-download")}.textContent,
@@ -376,7 +391,7 @@ try {
   assert(!(await hint("32768")), "32,768 typed hides the hint");
   assert(await hint("16383"), "16,383 typed shows the hint");
   assert(!(await hint("16384")), "16,384 typed hides the hint");
-  assert.match(await text("#context-hint"), /about 9K tokens before your first message/);
+  assert.match(await text("#context-hint"), /about 6K tokens in Chat or 9K in Agent mode before your first message/);
   const withContext = (tokens) => `(c) => c && ({ ...c, local: true, model_context: ${tokens} })`;
   const notices = {};
   for (const tokens of [8192, 16384, 32768]) {
@@ -384,7 +399,7 @@ try {
     await delay(400);
     notices[tokens] = await visible("#context-size-note") ? await text("#context-size-note") : "";
   }
-  assert.match(notices[8192], /^This model is loaded with 8,192 tokens of context\. .*replies will fail/, notices[8192]);
+  assert.match(notices[8192], /^This model is loaded with 8,192 tokens of context\. .*Replies may fail/, notices[8192]);
   assert.match(notices[16384], /^This model is loaded with 16,384 tokens of context, enough for short chats only/, notices[16384]);
   assert.equal(notices[32768], "");
   await open({ "/api/chat": withContext(8192) }, "#chat");

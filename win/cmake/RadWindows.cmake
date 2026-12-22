@@ -66,11 +66,11 @@ add_link_options("LINKER:/PDBALTPATH:%_PDB%")
 
 # Brilliance's own release: what the package name carries. The project() version stays radiance's,
 # the release this tree was taken from.
-set(BRILLIANCE_VERSION "2026.12.20" CACHE INTERNAL "Brilliance's release")
+set(BRILLIANCE_VERSION "2026.12.22" CACHE INTERNAL "Brilliance's release")
 # The upstream revision the port is on, as `git describe --tags` names it, and its commit; an upstream
 # merge moves it. Since the merge of upstream's main at 855c1b07 (2026-11-28) it is past v2.3.0.
 # The upstream release and exact commit integrated by the Windows build.
-set(BRILLIANCE_UPSTREAM "v2.11.0 127f164786e107d2c93c7021d9711db1c06a4a43" CACHE INTERNAL
+set(BRILLIANCE_UPSTREAM "v2.12.0 45bdf760b6269c60f172a84ff5cad84107717569" CACHE INTERNAL
     "the upstream tag and commit Brilliance is pinned to")
 
 # An install goes to Program Files\Brilliance unless the configure named a prefix; CMake's own
@@ -496,6 +496,11 @@ function(brl_windows_finalize)
   configure_file("${CMAKE_SOURCE_DIR}/win/libexec/hfget.ps1"
                  "${CMAKE_BINARY_DIR}/libexec/brilliance/hfget.ps1" COPYONLY)
   install(FILES "${CMAKE_SOURCE_DIR}/win/libexec/hfget.ps1" DESTINATION libexec/brilliance)
+  # Its map of renamed repositories (one model under both names), read beside it by hfget.ps1, serve.ps1
+  # and the Desktop (win/libexec/repo-aliases.json says why).
+  configure_file("${CMAKE_SOURCE_DIR}/win/libexec/repo-aliases.json"
+                 "${CMAKE_BINARY_DIR}/libexec/brilliance/repo-aliases.json" COPYONLY)
+  install(FILES "${CMAKE_SOURCE_DIR}/win/libexec/repo-aliases.json" DESTINATION libexec/brilliance)
   # THE UPDATER: serve.ps1 -Update and the launch notice (win/libexec/update.ps1), beside the fetcher.
   configure_file("${CMAKE_SOURCE_DIR}/win/libexec/update.ps1"
                  "${CMAKE_BINARY_DIR}/libexec/brilliance/update.ps1" COPYONLY)

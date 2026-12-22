@@ -184,6 +184,7 @@ TEST(gguf_coder_kernels_are_isolated_from_default_discovery) {
     CHECK(!stock.plugin("q4g_kernels"));
     CHECK(!stock.plugin("q4g_ref"));
     CHECK(!stock.plugin("libr4d_nemochonk"));
+    CHECK(!stock.plugin("libr4d_museglimmer"));
     const auto dir = home() + "/../radiance_home_q4g/kernels";
     if (!std::filesystem::exists(dir + "/q4g_kernels.dll")) SKIP("no RDNA4 build");
     Registry coder;

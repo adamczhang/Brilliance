@@ -66,6 +66,9 @@ class UsageError(Exception):
 
 
 # ----------------------------------------------------------------- small helpers
+REHEARSAL_LINE = re.compile(r"^REHEARSAL\b", re.M)
+
+
 def now():
     return datetime.datetime.now().astimezone()
 
@@ -869,6 +872,14 @@ class Runner:
                 problems.append("no log at %s" % p)
                 continue
             texts.append(read_text(p))
+        if problems:
+            return self.result(gate, "fail", "; ".join(problems), evidence=entries)
+        # A release kit rehearsal (kit.py new --rehearsal, RELEASE-PROCESS section 10) runs step 4 on the previous
+        # release's ZIP to prove the kit. Its logs carry a REHEARSAL line and live in a "<ver>-rehearsal" run folder;
+        # they are never evidence for any candidate, whatever else they name.
+        for p, t in zip(paths, texts):
+            if REHEARSAL_LINE.search(t) or any(c.lower().endswith("-rehearsal") for c in re.split(r"[\\/]", p)):
+                problems.append("%s is from a release kit rehearsal, never evidence for a candidate" % p)
         if problems:
             return self.result(gate, "fail", "; ".join(problems), evidence=entries)
         text = "\n".join(texts)

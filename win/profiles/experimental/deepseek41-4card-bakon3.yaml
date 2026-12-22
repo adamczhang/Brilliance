@@ -29,6 +29,7 @@ models:
     draft-coupling: on
     draft-depth: fixed
     draft-verify: traversal
+    draft-hybrid: off    # Radiance 2.12.0 turns it on by default; these proofs ran without it
     checkpoint-draft-window: true
     ngram-placement: disk
     deterministic: true

@@ -130,6 +130,26 @@ def package(profiles):
 
 
 class CatalogTests(unittest.TestCase):
+    def test_catalog_passes_on_the_note_about_the_model_file(self):
+        name = "nemotron-cascade-3-30b-iq6r-1card"
+        shipped = (Path(__file__).resolve().parents[1] / f"profiles/{name}.yaml").read_text(encoding="utf-8")
+        with package({"qwen4-35b-1card-df2": FULL, name: shipped,
+                      "bad": FULL.replace("models:", "# brilliance-note: http://example.com/x Text\nmodels:", 1)}) as (root, win):
+            with patch.dict(os.environ, {"BRILLIANCE_HF_CACHE": str(root / "store")}):
+                items = {item["profile"]: item for item in Catalog(win, root / "user").list()["profiles"]}
+        self.assertEqual(items[name]["note"], {
+            "url": "https://huggingface.co/kr4ckhe4d/Nemotron-Labs-Cascade-3-30B-A3B-Radiance-IQ6R",
+            "text": "cascade3-iq6r.rad was calibrated on chats from HuggingFaceH4/no_robots (CC-BY-NC-4.0), "
+                    "as its model card says."})
+        self.assertEqual(items[name]["title"], "Nemotron Cascade 3 30B IQ6R")
+        self.assertIsNone(items["qwen4-35b-1card-df2"]["note"])
+        self.assertIsNone(items["bad"]["note"])  # only a Hugging Face link is shown
+        page = (Path(__file__).resolve().parents[1] / "dashboard/index.html").read_text(encoding="utf-8")
+        script = (Path(__file__).resolve().parents[1] / "dashboard/dashboard.js").read_text(encoding="utf-8")
+        for node in ("profile-note", "download-note"):
+            self.assertIn(f'id="{node}"', page)
+            self.assertIn(f'showNote($("{node}")', script)
+
     def test_catalog_reads_the_gpu_cap_and_pipeline_marker(self):
         with package({"qwen4-35b-1card-df2": FULL, "qwen4-35b-1card-16g": SMALL,
                       "experimental/qwen4-35b-pp2tp2": PIPE}) as (root, win):

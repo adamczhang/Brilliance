@@ -1419,6 +1419,7 @@ TEST(none_stays_the_thinking_switch_where_the_template_reads_it) {
         REQUIRE(!r.prompts.empty());
         CHECK_EQ(r.prompts[0].text,
                  std::string("[nothink][reasoning_effort=\"xhigh\"]<user>hi<assistant>"));
+        CHECK_EQ(r.sp.thinking_budget, -1);
     }
     const json j = json::parse(f.srv->router().call("GET", "/server_info").body);
     CHECK_EQ(j["capabilities"]["reasoning_efforts"].size(), 5u);
@@ -1451,6 +1452,220 @@ TEST(none_stays_the_thinking_switch_where_the_template_reads_it) {
     dflt.tmpl.reads_enable_thinking = false;
     dflt.srv->probe_reasoning_efforts();
     CHECK(dflt.srv->template_off_efforts().empty());
+
+    /* Each of those can turn thinking off one way or another, so none of them is said to always
+     * reason, and the switch-reading one keeps the note it always had. */
+    CHECK(!f.srv->template_always_reasons());
+    CHECK(!any.srv->template_always_reasons());
+    CHECK(!both.srv->template_always_reasons());
+    CHECK(!one.srv->template_always_reasons());
+    CHECK_EQ(off_efforts_note(f.srv->template_off_efforts(), f.srv->template_always_reasons(),
+                              f.srv->template_default_effort()),
+             std::string("'none' and 'minimal' turn thinking off"));
+}
+
+/* A template that cannot turn thinking off at all, shaped like Muse Glimmer 1.5's KTQ and U5
+ * templates: a low..xhigh ladder with xhigh as its default, neither "none" nor "minimal" on it,
+ * and enable_thinking never read. Its reply opens its own reasoning block. */
+static void always_reasons_template(FakeChatTemplate* t) {
+    t->efforts = { "\"low\"", "\"medium\"", "\"high\"", "\"xhigh\"" };
+    t->default_effort = "\"xhigh\"";
+    t->reads_enable_thinking = false;
+    t->think_open = "{";
+    t->think_close = "|";
+}
+
+/* Every spelling of "no thinking" a chat body can carry. */
+static const char* const kOffSpellings[] = {
+    R"("reasoning_effort":"none")", R"("reasoning_effort":"minimal")", R"("reasoning_effort":"off")",
+    R"("enable_thinking":false)", R"("chat_template_kwargs":{"enable_thinking":false})",
+    R"("chat_template_kwargs":{"reasoning_effort":"none"})",
+    R"("reasoning":{"effort":"none"})", R"("reasoning":{"enabled":false})",
+    R"("thinking":{"type":"disabled"})" };
+
+static const char* const kOneTool =
+    R"("tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}])";
+
+/* On that template the switch does nothing, and a render naming no effort is its highest level, so
+ * a request for no thinking gets the lowest level and a zero budget instead (issue #50). */
+TEST(a_template_that_cannot_turn_thinking_off_is_said_to_always_reason) {
+    Fixture f;
+    always_reasons_template(&f.tmpl);
+    const std::vector<std::string> set = f.srv->probe_reasoning_efforts();
+    CHECK_EQ(set.size(), 4u);
+    CHECK(f.srv->template_off_efforts().empty());
+    CHECK_EQ(f.srv->template_default_effort(), std::string("xhigh"));
+    CHECK(f.srv->template_always_reasons());
+
+    /* The startup clause names what the words get, and makes no thinking-off promise. */
+    const std::string note = off_efforts_note(f.srv->template_off_efforts(),
+                                              f.srv->template_always_reasons(), set.front());
+    CHECK_EQ(note, std::string("this model always reasons: its chat template does not read "
+                               "enable_thinking, so 'none', 'minimal' and enable_thinking false "
+                               "get the template's lowest level, 'low', and, without tools, a "
+                               "thinking budget of 0 unless the request sets its own"));
+    CHECK(!has(note, "turn thinking off"));
+    /* With no level given, none is named. */
+    CHECK(has(off_efforts_note({}, true), "get the template's lowest level and, without tools"));
+
+    OaiLimits lim = f.limits();
+    lim.reasoning_efforts = set;
+    lim.template_ignores_thinking = true;
+    const std::string low = "[reasoning_effort=\"low\"]";
+    /* The deployment's default, whatever it is, is never above what an off word renders. */
+    for (const char* dflt : { "", "low", "medium", "high", "xhigh", "none" }) {
+        lim.default_reasoning_effort = dflt;
+        for (const char* off : kOffSpellings) {
+            const OaiRequest r = chat_with(f, lim, off);
+            REQUIRE(!r.prompts.empty());
+            if (!has(r.prompts[0].text, low) || r.sp.thinking_budget != 0)
+                ::radtest::fail(__FILE__, __LINE__, std::string(off) + " over '" + dflt + "': " +
+                                r.prompts[0].text + ", budget " +
+                                std::to_string(r.sp.thinking_budget));
+            CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"),
+                     std::string("\"low\""));
+            CHECK_EQ(r.reasoning_effort, std::string("low"));
+        }
+    }
+
+    /* A request that says nothing gets the deployment's default and no budget; as a default,
+     * "none" is a request for no thinking like any other. */
+    lim.default_reasoning_effort = "high";
+    OaiRequest silent = chat_with(f, lim, "");
+    CHECK(has(silent.prompts[0].text, "[reasoning_effort=\"high\"]"));
+    CHECK_EQ(silent.sp.thinking_budget, -1);
+    lim.default_reasoning_effort = "none";
+    silent = chat_with(f, lim, "");
+    CHECK(has(silent.prompts[0].text, low));
+    CHECK_EQ(silent.sp.thinking_budget, 0);
+    /* and a caller asking for thinking is not answered with it. */
+    CHECK_EQ(chat_with(f, lim, R"("enable_thinking":true)").sp.thinking_budget, -1);
+    lim.default_reasoning_effort = "high";
+    /* A level alone is that level, reasoning as long as it likes. */
+    for (const char* w : { "low", "medium", "high", "xhigh" }) {
+        const OaiRequest r = chat_with(f, lim, std::string(R"("reasoning_effort":")") + w + "\"");
+        CHECK(has(r.prompts[0].text, std::string("[reasoning_effort=\"") + w + "\"]"));
+        CHECK_EQ(r.sp.thinking_budget, -1);
+    }
+    /* Off beside a level: off wins, as on a template that reads the switch. */
+    const OaiRequest both = chat_with(f, lim, R"("enable_thinking":false,"reasoning_effort":"high")");
+    CHECK(has(both.prompts[0].text, low));
+    CHECK_EQ(both.sp.thinking_budget, 0);
+
+    /* A budget of the request's own is kept, in any spelling, a negative one (no limit) and a
+     * minimum included. The deployment's bounds are for requests that reason. */
+    for (const char* off : kOffSpellings) {
+        if (std::string(off).starts_with("\"reasoning\"") || std::string(off).starts_with("\"thinking\""))
+            continue;   /* these two objects carry the budget below themselves */
+        const std::string s = std::string(off) + ",";
+        CHECK_EQ(chat_with(f, lim, s + R"("thinking_token_budget":7)").sp.thinking_budget, 7);
+        CHECK_EQ(chat_with(f, lim, s + R"("thinking_budget":-1)").sp.thinking_budget, -1);
+        CHECK_EQ(chat_with(f, lim, s + R"("reasoning":{"max_tokens":9})").sp.thinking_budget, 9);
+        CHECK_EQ(chat_with(f, lim, s + R"("reasoning":{"min_tokens":5})").sp.thinking_min_tokens, 5);
+        CHECK(has(f.tmpl.last_prompt, low));
+    }
+    CHECK_EQ(chat_with(f, lim, R"("reasoning":{"effort":"none","max_tokens":9})").sp.thinking_budget, 9);
+    CHECK_EQ(chat_with(f, lim, R"("thinking":{"type":"disabled","budget_tokens":9})").sp.thinking_budget, 9);
+    {
+        OaiLimits l = lim;
+        l.default_thinking_budget = 64;
+        l.reasoning_effort_budgets["low"] = { 16, 128 };
+        const OaiRequest r = chat_with(f, l, R"("reasoning_effort":"none")");
+        CHECK_EQ(r.sp.thinking_budget, 0);
+        CHECK_EQ(r.sp.thinking_min_tokens, 0);
+        /* With tools the request reasons, at the lowest level, so that level's bounds hold. */
+        const OaiRequest t = chat_with(f, l, std::string(R"("reasoning_effort":"none",)") + kOneTool);
+        CHECK_EQ(t.sp.thinking_budget, 128);
+        CHECK_EQ(t.sp.thinking_min_tokens, 16);
+    }
+
+    /* With tools: the lowest level and no zero budget, since closing the block would steer the
+     * reply away from a call. A budget of 0 can still be asked for by name, and tool_choice none
+     * leaves the request without tools. */
+    for (const char* off : kOffSpellings) {
+        const std::string s = std::string(off) + "," + kOneTool;
+        const OaiRequest r = chat_with(f, lim, s);
+        CHECK(r.tools_present);
+        CHECK(has(r.prompts[0].text, low));
+        CHECK_EQ(r.sp.thinking_budget, -1);
+        CHECK_EQ(chat_with(f, lim, s + R"(,"thinking_token_budget":0)").sp.thinking_budget, 0);
+        CHECK_EQ(chat_with(f, lim, s + R"(,"tool_choice":"none")").sp.thinking_budget, 0);
+    }
+
+    /* The map may name an off word, or give one a level of its own. */
+    lim.reasoning_effort_map = { { "medium", "none" }, { "minimal", "medium" } };
+    for (const char* extra : { R"("reasoning_effort":"medium")",
+                               R"("chat_template_kwargs":{"reasoning_effort":"medium"})" }) {
+        const OaiRequest r = chat_with(f, lim, extra);
+        CHECK(has(r.prompts[0].text, low));
+        CHECK_EQ(r.sp.thinking_budget, 0);
+    }
+    const OaiRequest mapped = chat_with(f, lim, R"("reasoning_effort":"minimal")");
+    CHECK(has(mapped.prompts[0].text, "[reasoning_effort=\"medium\"]"));
+    CHECK_EQ(mapped.sp.thinking_budget, -1);
+    lim.reasoning_effort_map.clear();
+
+    /* A block that cannot be counted takes the level alone; nothing is refused. */
+    f.tmpl.think_close.clear();
+    const OaiRequest uncounted = chat_with(f, lim, R"("reasoning_effort":"none")");
+    CHECK(has(uncounted.prompts[0].text, low));
+    CHECK_EQ(uncounted.sp.thinking_budget, -1);
+    f.tmpl.think_close = "|";
+
+    /* The other two APIs' own spellings, through the server, and /tokenize, which counts the
+     * prompt chat renders. */
+    CHECK_EQ(f.post("/v1/responses", R"({"input":"hi","reasoning":{"effort":"none"}})").status, 200);
+    f.sched.join_all();
+    CHECK(has(f.tmpl.last_prompt, low));
+    {
+        std::lock_guard<std::mutex> lk(f.sched.mu);
+        CHECK_EQ(f.sched.last_sp.thinking_budget, 0);
+    }
+    f.tmpl.last_prompt.clear();
+    CHECK_EQ(f.post("/v1/messages", R"({"max_tokens":8,"thinking":{"type":"disabled"},
+                                        "messages":[{"role":"user","content":"hi"}]})").status, 200);
+    f.sched.join_all();
+    CHECK(has(f.tmpl.last_prompt, low));
+    {
+        std::lock_guard<std::mutex> lk(f.sched.mu);
+        CHECK_EQ(f.sched.last_sp.thinking_budget, 0);
+    }
+    for (const char* off : kOffSpellings) {
+        f.tmpl.last_prompt.clear();
+        const std::string body =
+            std::string(R"({"messages":[{"role":"user","content":"hi"}],)") + off + "}";
+        CHECK_EQ(f.post("/tokenize", body).status, 200);
+        CHECK(has(f.tmpl.last_prompt, low));
+    }
+
+    /* The 400 for a word outside the set says the same, not "turn thinking off". */
+    OaiRequest r;
+    ApiError e;
+    CHECK(parse_chat_request(R"({"messages":[{"role":"user","content":"hi"}],
+                                 "reasoning_effort":"ultra"})", f.odeps(), lim, &r, &e) < 0);
+    CHECK_EQ(e.code, std::string("unsupported_value"));
+    CHECK(has(e.message, "always reasons"));
+    CHECK(has(e.message, "lowest level, 'low'"));
+    CHECK(!has(e.message, "turn thinking off"));
+
+    /* A template with a no_think level (Hy4-flash's) does not read the switch either, but every
+     * thinking-off spelling reaches it as no_think, so it is not said to always reason. */
+    Fixture hy;
+    hy.tmpl.efforts = { "\"high\"", "\"no_think\"" };
+    hy.tmpl.reads_enable_thinking = false;
+    hy.srv->probe_reasoning_efforts();
+    CHECK(!hy.srv->template_always_reasons());
+    ChatRenderOptions untouched;
+    untouched.enable_thinking = false;
+    CHECK(!apply_lowest_effort(hy.limits(), &untouched));
+    CHECK(untouched.template_kwargs.empty());
+
+    /* A template with no levels that ignores the switch may name no thinking at all (a model that
+     * never reasons, such as an embedding or plain chat model), so it is not said to reason. */
+    OaiLimits plain;
+    plain.template_ignores_thinking = true;
+    CHECK(plain.reasoning_efforts.empty());
+    CHECK(!template_always_reasons(plain));
 }
 
 /* --reasoning-effort-map: the deployment's word replaces the request's before the template sees
@@ -2275,6 +2490,45 @@ TEST(stop_strings_wait_for_the_reasoning_closer) {
                             R"({"messages":[{"role":"user","content":"hi"}],"stop":["END"]})");
     CHECK_EQ(j["choices"][0]["message"]["content"].get<std::string>(), std::string("aENDb|cd"));
     CHECK(!f.sched.saw_cancel());             /* ended by the reply itself, not cut */
+}
+
+/* Muse opens a channel after <|start|>assistant. A leading space merges with "to"
+ * in the generated header, but the reply parser supplies the trimmed marker. */
+TEST(thinking_budget_recognizes_a_space_merged_into_the_first_opener_token) {
+    struct Merging : FakeTokenizer {
+        std::vector<int32_t> encode(const std::string& s, bool add, bool special) const override {
+            if (s == "to=self<|message|>") return {661, 19669, 200023};
+            if (s == " to=self<|message|>") return {328, 19669, 200023};
+            if (s == "<|eom|><|start|>assistant to=user<|message|>")
+                return {200007, 200022, 140680, 328, 76976, 200023};
+            return FakeTokenizer::encode(s, add, special);
+        }
+    } tok;
+    Fixture f;
+    f.tmpl.think_open = "to=self<|message|>";
+    f.tmpl.think_close = "<|eom|><|start|>assistant to=user<|message|>";
+    OaiDeps d = f.odeps();
+    d.tok = &tok;
+    OaiRequest r;
+    ApiError err;
+    CHECK_OK(parse_chat_request(
+        R"({"messages":[{"role":"user","content":"hi"}],"thinking_token_budget":2})",
+        d, f.limits(), &r, &err));
+    const auto& span = r.sp.reasoning;
+    ReasoningCount c;
+    for (int first : {328, 661}) {
+        c.start(span);
+        for (int id : {first, 19669, 200023, 42, 43}) c.push(span, id);
+        CHECK(c.inside());
+        CHECK_EQ(c.body, r.sp.thinking_budget);
+        for (int id : {200007, 200022, 140680, 328, 76976, 200023}) c.push(span, id);
+        CHECK_EQ(c.tokens, 11);
+        CHECK(!c.inside());
+    }
+    c.start(span);
+    for (int id : {328, 76976, 200023}) c.push(span, id);  /* to=user */
+    CHECK_EQ(c.tokens, 0);
+    CHECK(!c.inside());
 }
 
 /* The budget reaches the engine in every spelling (vLLM's, Qwen's and llama.cpp's two) with the
@@ -3515,6 +3769,8 @@ TEST(the_models_root_path_follows_the_key) {
     local.peer = "127.0.0.1:50122";
     local.raw_peer = local.peer;
     local.headers["Host"] = "localhost:8000";
+    CHECK(!json::parse(f.srv->router().dispatch(local).body)["data"][0].contains("root"));
+    local.operator_key = HttpRequest::OperatorKey::Valid;
     CHECK_EQ(json::parse(f.srv->router().dispatch(local).body)["data"][0]
                  .value("root", std::string()),
              std::string("/models/m.rad"));
@@ -3532,7 +3788,7 @@ TEST(the_models_root_path_follows_the_key) {
 /* The predicate every keyless "loopback only" guard reads -- hoisted so the fleet's front applies
  * the very rule the engine's routes do (fleet.cpp: the admin/fleet guard). The three legs:
  * loopback socket, no foreign Origin, a Host that names this box. */
-TEST(local_operator_reads_all_three_legs) {
+TEST(a_loopback_address_and_a_pinned_host_cannot_grant_operator_access) {
     const std::vector<std::string> pinned = {"box.example"};
     auto ask = [&](const char* peer, const char* host, const char* origin,
                   const char* bind) {
@@ -3543,10 +3799,10 @@ TEST(local_operator_reads_all_three_legs) {
         return local_operator(q, bind, pinned, false);
     };
     /* The machine dialling itself: loopback socket, loopback Host. */
-    CHECK(ask("127.0.0.1:50122", "localhost:8000", nullptr, "0.0.0.0"));
+    CHECK(!ask("127.0.0.1:50122", "localhost:8000", nullptr, "0.0.0.0"));
     /* A pinned --allow-host name and a concrete --host bind answer for the box. */
-    CHECK(ask("127.0.0.1:50122", "box.example:8000", nullptr, "0.0.0.0"));
-    CHECK(ask("127.0.0.1:50122", "10.3.1.5", nullptr, "10.3.1.5"));
+    CHECK(!ask("127.0.0.1:50122", "box.example:8000", nullptr, "0.0.0.0"));
+    CHECK(!ask("127.0.0.1:50122", "10.3.1.5", nullptr, "10.3.1.5"));
     /* The rebinding page: same-origin with itself, so no Origin leg fires -- the Host leg is
      * what refuses it. */
     CHECK(!ask("127.0.0.1:50122", "evil.test:8000", "http://evil.test:8000", "0.0.0.0"));
@@ -3561,7 +3817,7 @@ TEST(local_operator_reads_all_three_legs) {
 
 /* The keyless remote switch (a trusted LAN, no key) drops the socket and Host legs for read-only
  * (GET/HEAD) dashboard and status routes only, keeps the Origin leg on every route, and keeps
- * mutating methods (POST/PUT/DELETE) restricted to loopback. */
+ * mutating methods (POST/PUT/DELETE) restricted to credential holders. */
 TEST(local_operator_with_keyless_remote_access_drops_socket_and_host_but_keeps_origin) {
     const std::vector<std::string> pinned = {};
     auto ask = [&](const char* peer, const char* host, const char* origin, bool remote_ok,
@@ -3576,7 +3832,7 @@ TEST(local_operator_with_keyless_remote_access_drops_socket_and_host_but_keeps_o
     /* Off: unchanged. A LAN client is no operator, whatever it sends. */
     CHECK(!ask("192.168.1.20:50122", "box.lan:8000", nullptr, false));
     CHECK(!ask("192.168.1.20:50122", "localhost:8000", nullptr, false));
-    CHECK(ask("127.0.0.1:50122", "localhost:8000", nullptr, false));
+    CHECK(!ask("127.0.0.1:50122", "localhost:8000", nullptr, false));
     CHECK(!ask("127.0.0.1:50122", "box.lan:8000", nullptr, false));
     /* On: a LAN client with no Origin (curl, a script) and one whose Origin is its own Host (the
      * dashboard served by this server) pass on GET/HEAD, under any Host. */
@@ -3585,20 +3841,104 @@ TEST(local_operator_with_keyless_remote_access_drops_socket_and_host_but_keeps_o
     CHECK(ask("192.168.1.20:50122", "192.168.1.5:8000", "http://192.168.1.5:8000", true, "GET"));
     CHECK(ask("127.0.0.1:50122", "public.example:8000", nullptr, true, "GET"));
     /* On: mutating methods from remote peers (or through a non-loopback Host) remain refused;
-     * loopback callers on localhost still pass. */
+     * loopback callers also need credentials. */
     CHECK(!ask("192.168.1.20:50122", "box.lan:8000", nullptr, true, "POST"));
     CHECK(!ask("192.168.1.20:50122", "box.lan:8000", nullptr, true, "DELETE"));
     CHECK(!ask("192.168.1.20:50122", "box.lan:8000", nullptr, true, "PUT"));
     CHECK(!ask("127.0.0.1:50122", "public.example:8000", nullptr, true, "POST"));
-    CHECK(ask("127.0.0.1:50122", "localhost:8000", nullptr, true, "POST"));
-    CHECK(ask("127.0.0.1:50122", "localhost:8000", nullptr, true, "DELETE"));
+    CHECK(!ask("127.0.0.1:50122", "localhost:8000", nullptr, true, "POST"));
+    CHECK(!ask("127.0.0.1:50122", "localhost:8000", nullptr, true, "DELETE"));
     /* On: a foreign Origin is still refused, from the LAN and from loopback alike. */
     CHECK(!ask("192.168.1.20:50122", "box.lan:8000", "http://evil.test", true, "GET"));
     CHECK(!ask("127.0.0.1:50122", "localhost:8000", "http://evil.test", true, "GET"));
 }
 
+/* Brilliance: a relay on this machine gives every client it carries a loopback socket and, when it
+ * rewrites Host, a loopback Host. One that marks its requests is caught by the mark; one that does
+ * not cannot be told from the operator, so a change takes a credential, never the address alone. */
+TEST(a_relayed_request_is_no_operators_and_a_change_takes_a_credential) {
+    auto req = [](const char* method, const char* peer = "127.0.0.1:50122") {
+        HttpRequest q;
+        q.method = method;
+        q.peer = q.raw_peer = peer;
+        q.headers["Host"] = "localhost:8000";
+        return q;
+    };
+    auto local = [](const HttpRequest& q) { return local_operator(q, "0.0.0.0", {}, false); };
+    CHECK(!local(req("GET")));
+    for (const char* h : { "Forwarded", "Via", "X-Forwarded-For", "X-Forwarded-Host",
+                           "X-Forwarded-Proto", "X-Forwarded-Server", "X-Real-IP", "x-forwarded-for" }) {
+        HttpRequest q = req("GET");
+        q.headers[h] = "127.0.0.1";                    /* what it says is not read */
+        CHECK(q.is_relayed());
+        CHECK(!local(q));
+        q.headers[h] = "";
+        CHECK(!local(q));
+        q.operator_key = HttpRequest::OperatorKey::Valid;
+        CHECK(local(q));                               /* the key is the operator's through a relay */
+    }
+    /* An operator key set and not sent: the address alone admits nothing, a read included. */
+    HttpRequest missing = req("GET");
+    missing.operator_key = HttpRequest::OperatorKey::Missing;
+    CHECK(!local(missing));
+    /* The trusted-LAN switch still opens the reads, and only those. */
+    CHECK(local_operator(missing, "0.0.0.0", {}, true));
+    missing.method = "POST";
+    CHECK(!local_operator(missing, "0.0.0.0", {}, true));
+
+    for (const char* m : { "GET", "HEAD" }) CHECK(change_authorized(req(m)));
+    for (const char* m : { "POST", "PUT", "PATCH", "DELETE" }) {
+        HttpRequest q = req(m);
+        CHECK(!change_authorized(q));
+        q.operator_key = HttpRequest::OperatorKey::Missing;
+        CHECK(!change_authorized(q));
+        q.operator_key = HttpRequest::OperatorKey::Valid;
+        CHECK(change_authorized(q));
+        q.operator_key = HttpRequest::OperatorKey::Unset;
+        q.authenticated = true;                        /* the API key */
+        CHECK(change_authorized(q));
+        CHECK(change_authorized(req(m, "")));          /* in process */
+    }
+
+    /* 401, which the dashboard answers by asking for a key, only where a key is what is missing. */
+    HttpRequest post = req("POST");
+    CHECK_EQ(operator_refusal(post, "0.0.0.0", {}, "x").status, 403);
+    CHECK(has(operator_refusal(post, "0.0.0.0", {}, "x").message, "operator-key-env"));
+    post.operator_key = HttpRequest::OperatorKey::Missing;
+    CHECK_EQ(operator_refusal(post, "0.0.0.0", {}, "x").status, 401);
+    post.headers["Via"] = "1.1 relay";
+    CHECK_EQ(operator_refusal(post, "0.0.0.0", {}, "x").status, 403);
+}
+
+TEST(a_cors_origin_is_one_origin_as_a_browser_writes_it) {
+    const std::pair<const char*, const char*> good[] = {
+        { "https://app.example", "https://app.example" },
+        { "HTTPS://App.Example", "https://app.example" },
+        { "http://127.0.0.1:3000", "http://127.0.0.1:3000" },
+        { "http://app.example:80", "http://app.example" },
+        { "https://app.example:443", "https://app.example" },
+        { "https://app.example:80", "https://app.example:80" },
+        { "http://[::1]:3000", "http://[::1]:3000" },
+        { "chrome-extension://abcdef", "chrome-extension://abcdef" } };
+    for (const auto& [text, want] : good) {
+        std::string got;
+        CHECK(parse_cors_origin(text, &got));
+        CHECK_EQ(got, std::string(want));
+    }
+    for (const char* bad : { "", "*", "null", "app.example", "https://", "://app.example",
+                             "https://app.example/", "https://app.example/path", "https://*.example",
+                             "https://a.example,https://b.example", "https://a.example https://b.example",
+                             "https://user@app.example", "https://app.example:", "https://app.example:x",
+                             "https://app.example:65536", "http://::1", "http://[::1", "http://[app]",
+                             "1http://app.example" }) {
+        std::string got = "kept";
+        CHECK(!parse_cors_origin(bad, &got));
+        CHECK_EQ(got, std::string("kept"));
+    }
+}
+
 /* The same switch through real routes: read-only dashboard/status routes open to the LAN, while
- * mutating admin routes stay restricted to loopback even when keyless_remote_access is on. */
+ * mutating admin routes stay the operator's even when keyless_remote_access is on. */
 TEST(diagnostics_opens_to_the_lan_only_with_keyless_remote_access) {
     FakeScheduler sched;
     FakeTokenizer tok;
@@ -3616,8 +3956,10 @@ TEST(diagnostics_opens_to_the_lan_only_with_keyless_remote_access) {
     o.lora_load = [](const std::string&, const std::string&, std::string*) { return RAD_OK; };
     o.lora_unload = [](const std::string&, std::string*, int*) { return RAD_OK; };
     auto call = [](Server& s, const char* method, const char* path, const char* peer,
-                   const char* host, const char* body = "", const char* origin = nullptr) {
+                   const char* host, const char* body = "", const char* origin = nullptr,
+                   bool operator_key = false) {
         HttpRequest q;
+        if (operator_key) q.operator_key = HttpRequest::OperatorKey::Valid;
         q.method = method;
         q.path = path;
         q.body = body;
@@ -3629,7 +3971,7 @@ TEST(diagnostics_opens_to_the_lan_only_with_keyless_remote_access) {
     };
     Server off(d, o);
     CHECK_EQ(call(off, "GET", "/diagnostics", "192.168.1.20:50122", "box.lan:8000"), 403);
-    CHECK_EQ(call(off, "GET", "/diagnostics", "127.0.0.1:50122", "localhost:8000"), 200);
+    CHECK_EQ(call(off, "GET", "/diagnostics", "127.0.0.1:50122", "localhost:8000"), 403);
     o.keyless_remote_access = true;
     Server on(d, o);
     CHECK_EQ(call(on, "GET", "/diagnostics", "192.168.1.20:50122", "box.lan:8000"), 200);
@@ -3648,11 +3990,16 @@ TEST(diagnostics_opens_to_the_lan_only_with_keyless_remote_access) {
     CHECK_EQ(call(on, "DELETE", "/sessions/s1", "192.168.1.20:50122", "box.lan:8000"), 403);
     CHECK_EQ(call(on, "POST", "/v1/load_lora_adapter", "192.168.1.20:50122", "box.lan:8000",
                   R"({"lora_name":"a","lora_path":"/tmp/a"})"), 403);
-    /* Loopback without an API key still reaches mutating admin routes. */
-    CHECK_EQ(call(on, "POST", "/admin/max-in-flight", "127.0.0.1:50122", "localhost:8000",
-                  R"({"max_in_flight":2})"), 200);
-    CHECK_EQ(call(on, "POST", "/admin/prefix-cache/save", "127.0.0.1:50122", "localhost:8000",
-                  "{}"), 200);
+    /* Brilliance: from loopback too, unless the request carries the operator key; with it, from
+     * anywhere. */
+    for (const char* peer : { "127.0.0.1:50122", "192.168.1.20:50122" })
+        for (const bool key : { false, true }) {
+            const int want = key ? 200 : 403;
+            CHECK_EQ(call(on, "POST", "/admin/max-in-flight", peer, "localhost:8000",
+                          R"({"max_in_flight":2})", nullptr, key), want);
+            CHECK_EQ(call(on, "POST", "/admin/prefix-cache/save", peer, "localhost:8000", "{}",
+                          nullptr, key), want);
+        }
 }
 
 /* The warning names the switch, the bind address and each concrete risk, and is logged at warn
@@ -3669,7 +4016,7 @@ TEST(the_keyless_remote_access_warning_names_the_risks_and_the_bind_address) {
     CHECK(has(wide, "listens on 0.0.0.0"));
     CHECK(has(wide, "NEVER face the public internet"));
     CHECK(has(wide, "kernel, boot parameters, PCI layout, memory limits"));
-    CHECK(has(wide, "restricted to loopback"));
+    CHECK(has(wide, "restricted to the operator key"));
     CHECK(has(wide, "foreign Origin"));
     CHECK(has(one, "listens on 192.168.1.5"));
 }
@@ -4061,10 +4408,10 @@ TEST(server_info_keeps_engine_paths_from_strangers) {
     CHECK(!has(lan.body, "D:/models"));
     CHECK(!has(lan.body, "xstats.jsonl"));
     CHECK(has(lan.body, "\"interval_s\":30"));
-    /* The operator on the box sees both paths. */
+    /* A loopback relay must see the same redaction as a LAN caller. */
     HttpResponse local = ask(srv, "127.0.0.1:8000");
-    CHECK(has(local.body, "\"container\":\"D:/models/hf/x/y/model-q8.rad\""));
-    CHECK(has(local.body, "xstats.jsonl"));
+    CHECK(!has(local.body, "D:/models"));
+    CHECK(!has(local.body, "xstats.jsonl"));
     /* With a key, the transport has admitted the caller: whole, from any Host. */
     ServerOptions k = o;
     k.api_key = "secret";
@@ -4079,11 +4426,8 @@ TEST(server_info_keeps_engine_paths_from_strangers) {
     sched.join_all();
 }
 
-/* /diagnostics describes the host, so without a key it answers this machine only — and the Host
- * must name it, since a rebinding victim's browser or a localhost proxy's every remote client
- * arrives with a loopback socket. With a key the transport's gate has already checked the
- * caller, and any address may ask. */
-TEST(diagnostics_without_a_key_answers_loopback_only) {
+/* Diagnostics require credentials over a socket, including loopback. */
+TEST(diagnostics_without_a_key_answers_in_process_only) {
     FakeScheduler sched;
     FakeTokenizer tok;
     Deps d;
@@ -4104,13 +4448,13 @@ TEST(diagnostics_without_a_key_answers_loopback_only) {
         if (origin) q.headers["Origin"] = origin;
         return s.router().dispatch(q).status;
     };
-    CHECK_EQ(from(srv, "127.0.0.1:50122", "localhost:8000"), 200);
-    CHECK_EQ(from(srv, "127.8.9.10:50122", "127.8.9.10:8000"), 200);
-    CHECK_EQ(from(srv, "::1:50122", "127.0.0.1:8000"), 200);
-    CHECK_EQ(from(srv, "[::1]:50122", "[::1]:8000"), 200);
-    CHECK_EQ(from(srv, "::ffff:127.0.0.1:50122", "127.0.0.1:8000"), 200);
-    CHECK_EQ(from(srv, "127.0.0.1:50122", "localhost:8000", "http://localhost:8000"), 200);
-    CHECK_EQ(from(srv, "127.0.0.1:50122", "BOX:8000"), 200);      /* --allow-host, any case */
+    CHECK_EQ(from(srv, "127.0.0.1:50122", "localhost:8000"), 403);
+    CHECK_EQ(from(srv, "127.8.9.10:50122", "127.8.9.10:8000"), 403);
+    CHECK_EQ(from(srv, "::1:50122", "127.0.0.1:8000"), 403);
+    CHECK_EQ(from(srv, "[::1]:50122", "[::1]:8000"), 403);
+    CHECK_EQ(from(srv, "::ffff:127.0.0.1:50122", "127.0.0.1:8000"), 403);
+    CHECK_EQ(from(srv, "127.0.0.1:50122", "localhost:8000", "http://localhost:8000"), 403);
+    CHECK_EQ(from(srv, "127.0.0.1:50122", "BOX:8000"), 403);      /* --allow-host, any case */
     CHECK_EQ(from(srv, ""), 200);                       /* in-process */
     /* Loopback socket, foreign Host: the rebinding page (Origin matching its Host, so the
      * cross-origin check stays silent) and the localhost proxy handing over the public name
@@ -4145,8 +4489,9 @@ TEST(state_changing_routes_without_a_key_answer_the_machine_only) {
     ServerOptions o;
     o.model_id = "test-model";
     Server srv(d, o);
-    auto del = [](Server& s, const char* peer, const char* host) {
+    auto del = [](Server& s, const char* peer, const char* host, bool key = false) {
         HttpRequest q;
+        if (key) q.operator_key = HttpRequest::OperatorKey::Valid;
         q.method = "DELETE";
         q.path = "/sessions";
         q.query["label"] = "conv-1";
@@ -4155,8 +4500,9 @@ TEST(state_changing_routes_without_a_key_answer_the_machine_only) {
         if (host) q.headers["Host"] = host;
         return s.router().dispatch(q).status;
     };
-    auto reset = [](Server& s, const char* peer, const char* host) {
+    auto reset = [](Server& s, const char* peer, const char* host, bool key = false) {
         HttpRequest q;
+        if (key) q.operator_key = HttpRequest::OperatorKey::Valid;
         q.method = "POST";
         q.path = "/reset_prefix_cache";
         q.peer = peer;
@@ -4165,12 +4511,14 @@ TEST(state_changing_routes_without_a_key_answer_the_machine_only) {
         return s.router().dispatch(q).status;
     };
     CHECK_EQ(del(srv, "", nullptr), 501);             /* no prefix cache: past the guard */
-    CHECK_EQ(del(srv, "127.0.0.1:50122", "localhost:8000"), 501);
+    CHECK_EQ(del(srv, "127.0.0.1:50122", "localhost:8000"), 403);        /* no credential */
+    CHECK_EQ(del(srv, "127.0.0.1:50122", "localhost:8000", true), 501);
     CHECK_EQ(del(srv, "127.0.0.1:50122", "evil.test:8000"), 403);        /* rebinding */
     CHECK_EQ(del(srv, "127.0.0.1:50122", "api.example.com"), 403);       /* proxy */
     CHECK_EQ(del(srv, "192.168.1.20:50122", "localhost:8000"), 403);     /* remote */
     CHECK_EQ(reset(srv, "", nullptr), 501);            /* no cache to reset: past the guard */
-    CHECK_EQ(reset(srv, "127.0.0.1:50122", "127.0.0.1:8000"), 501);
+    CHECK_EQ(reset(srv, "127.0.0.1:50122", "127.0.0.1:8000"), 403);
+    CHECK_EQ(reset(srv, "127.0.0.1:50122", "127.0.0.1:8000", true), 501);
     CHECK_EQ(reset(srv, "127.0.0.1:50122", "evil.test:8000"), 403);
     CHECK_EQ(reset(srv, "192.168.1.20:50122", "localhost:8000"), 403);
 
@@ -6366,12 +6714,13 @@ TEST(the_control_vector_field_overrides_the_default_or_is_refused) {
         CHECK_EQ(f.post("/admin/control-vector",
                         std::string(20000, '[') + std::string(20000, ']')).status, 400);
 
-        /* Without --api-key the vector is read and changed by the machine itself, and its Host
-         * must still name it: under DNS rebinding the victim's browser IS the loopback peer and
+        /* Without --api-key the vector is read by the machine itself and changed with the
+         * operator key as well, and the machine's Host must still name it: under DNS rebinding the victim's browser IS the loopback peer and
          * its Origin matches its Host — only the dialled name tells the two apart. */
         auto dispatch_admin = [&](const char* method, const char* req_body, const char* peer,
-                                  const char* host, const char* origin) {
+                                  const char* host, const char* origin, bool key = false) {
             HttpRequest q;
+            if (key) q.operator_key = HttpRequest::OperatorKey::Valid;
             if (method) q.method = method;
             q.path = "/admin/control-vector";
             if (req_body) q.body = req_body;
@@ -6382,17 +6731,23 @@ TEST(the_control_vector_field_overrides_the_default_or_is_refused) {
         };
         CHECK_EQ(dispatch_admin("POST", R"({"enabled":true})",  "192.168.1.20:50122", "127.0.0.1:8080", nullptr), 403);
         CHECK(!def);
-        CHECK_EQ(dispatch_admin("POST", R"({"enabled":true})",  "127.0.0.1:50122",    "localhost:8000", nullptr), 200);
+        CHECK_EQ(dispatch_admin("POST", R"({"enabled":true})",  "127.0.0.1:50122",    "localhost:8000", nullptr), 403);
+        CHECK(!def);
+        CHECK_EQ(dispatch_admin("POST", R"({"enabled":true})",  "127.0.0.1:50122",    "localhost:8000", nullptr, true), 200);
         CHECK(def);
         /* Rebinding page and cross-origin browser page vs same-origin browser traffic. */
         CHECK_EQ(dispatch_admin("POST", R"({"enabled":false})", "127.0.0.1:50122", "evil.test:8000", "http://evil.test:8000"), 403);
         CHECK(def);
         CHECK_EQ(dispatch_admin("POST", R"({"enabled":false})", "127.0.0.1:50122", "127.0.0.1:8080", "http://evil.test"), 403);
         CHECK(def);
-        CHECK_EQ(dispatch_admin("POST", R"({"enabled":false})", "127.0.0.1:50122", "127.0.0.1:8080", "http://127.0.0.1:8080"), 200);
+        CHECK_EQ(dispatch_admin("POST", R"({"enabled":false})", "127.0.0.1:50122", "127.0.0.1:8080", "http://127.0.0.1:8080"), 403);
+        CHECK(def);
+        CHECK_EQ(dispatch_admin("POST", R"({"enabled":false})", "127.0.0.1:50122", "127.0.0.1:8080", "http://127.0.0.1:8080", true), 200);
         CHECK(!def);
         /* Reading is guarded like the change; in-process passes. */
         CHECK_EQ(dispatch_admin(nullptr, nullptr, "192.168.1.20:50122", "box.example:8000", nullptr), 403);
+        CHECK_EQ(dispatch_admin(nullptr, nullptr, "127.0.0.1:50122", "localhost:8000", nullptr), 403);
+        CHECK_EQ(dispatch_admin(nullptr, nullptr, "127.0.0.1:50122", "localhost:8000", nullptr, true), 200);
         CHECK_EQ(dispatch_admin(nullptr, nullptr, nullptr, nullptr, nullptr), 200);
     }
 }
@@ -6808,11 +7163,8 @@ TEST(a_jpeg_xl_data_url_is_refused_by_name) {
 }
 #endif
 
-/* The media marker is the server's own placeholder, so text that spells it is refused in a
- * request carrying media, as the embeddings endpoint refuses it: otherwise it counts as a picture's
- * place, and with a template that drops a part the picture's tokens land where the user typed it.
- * Without media the marker is plain text and reaches the model as such. */
-TEST(text_spelling_the_media_marker_is_refused_beside_media) {
+// Quoted markers cannot consume a real image, even if the template drops one.
+TEST(text_spelling_the_media_marker_is_quoted_beside_media) {
     Fixture f;
     FakeMultimodal mm;
     OaiDeps d = f.odeps();
@@ -6827,11 +7179,12 @@ TEST(text_spelling_the_media_marker_is_refused_beside_media) {
     {
         OaiRequest r;
         ApiError e;
-        CHECK_EQ(parse(json::array({ json{ { "role", "user" }, { "content", json::array({
-                           json{ { "type", "text" }, { "text", typed } }, image }) } } }), &r, &e),
-                 RAD_E_INVAL);
-        CHECK(has(e.param, "messages"));
-        CHECK(has(e.message, RAD_MEDIA_MARKER));
+        CHECK_OK(parse(json::array({ json{ { "role", "user" }, { "content", json::array({
+                           json{ { "type", "text" }, { "text", typed } }, image }) } } }), &r, &e));
+        REQUIRE(r.prompts.size() == 1);
+        REQUIRE(r.prompts[0].media != nullptr);
+        CHECK(has(r.prompts[0].text, "look: < __media__> here"));
+        CHECK(has(r.prompts[0].text, RAD_MEDIA_MARKER));
     }
     {
         /* A template that drops the picture's message would leave one marker for one picture:
@@ -6843,7 +7196,7 @@ TEST(text_spelling_the_media_marker_is_refused_beside_media) {
                                      json{ { "role", "user" }, { "content", json::array({ image }) } } }),
                        &r, &e),
                  RAD_E_INVAL);
-        CHECK(has(e.message, RAD_MEDIA_MARKER));
+        CHECK(has(e.message, "dropped a media part"));
         f.tmpl.drop_after_first = false;
     }
     {
@@ -6854,6 +7207,77 @@ TEST(text_spelling_the_media_marker_is_refused_beside_media) {
         CHECK(r.prompts[0].media == nullptr);
         CHECK(has(r.prompts[0].text, RAD_MEDIA_MARKER));
     }
+}
+
+TEST(anthropic_image_tool_result_keeps_both_images_in_order_around_quoted_markers) {
+    Fixture f;
+    FakeMultimodal mm;
+    OaiDeps d = f.odeps();
+    d.mm = &mm;
+    OaiLimits lim = f.limits();
+    lim.allow_image = true;
+    const std::string body = R"({
+        "model":"test","max_tokens":32,
+        "messages":[
+            {"role":"user","content":"Log <__media__>"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"toolu_123",
+                                             "name":"read","input":{"log":"<__media__>"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_123",
+                "content":[
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"QQ=="}},
+                    {"type":"text","text":"<__media__><__media__>"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"Qg=="}}
+                ]}]}
+        ]})";
+    std::string chat;
+    ApiError e;
+    CHECK_OK(anthropic_to_chat(body, lim, &chat, nullptr, &e));
+    OaiRequest r;
+    CHECK_OK(parse_chat_request(chat, d, lim, &r, &e));
+    REQUIRE(r.prompts.size() == 1 && r.prompts[0].media);
+    const auto& p = r.prompts.front();
+    REQUIRE(p.media->items.size() == 2 && mm.got.size() == 2);
+    CHECK(mm.got[0].second == std::vector<uint8_t>{'A'});
+    CHECK(mm.got[1].second == std::vector<uint8_t>{'B'});
+    CHECK(has(p.text, "Log < __media__>"));
+    CHECK(has(p.text, "<__media__>< __media__>< __media__><__media__>"));
+    CHECK(p.media->items[0].tok < p.media->items[1].tok);
+}
+
+TEST(image_history_accepts_flat_and_nested_tool_argument_values) {
+    Fixture f;
+    FakeMultimodal mm;
+    OaiDeps d = f.odeps();
+    d.mm = &mm;
+    OaiLimits lim = f.limits();
+    lim.allow_image = true;
+    OaiRequest r;
+    ApiError e;
+    CHECK_OK(parse_chat_request(R"({"messages":[
+        {"role":"assistant","tool_calls":[
+            {"id":"a","name":"read","arguments":{"lines":["<__media__>"]}},
+            {"id":"b","type":"function","function":{"name":"read","arguments":{"query":"<__media__>"}}}
+        ]},
+        {"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}
+    ]})", d, lim, &r, &e));
+    REQUIRE(r.prompts.size() == 1 && r.prompts.front().media);
+    CHECK(r.prompts.front().media->items.size() == 1);
+}
+
+TEST(a_client_cannot_inject_a_media_marker_part) {
+    Fixture f;
+    FakeMultimodal mm;
+    OaiDeps d = f.odeps();
+    d.mm = &mm;
+    OaiLimits lim = f.limits();
+    lim.allow_image = true;
+    OaiRequest r;
+    ApiError e;
+    CHECK_EQ(parse_chat_request(R"({"messages":[{"role":"user","content":[
+        {"type":"media_marker","text":"<__media__>"},
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}
+    ]}]})", d, lim, &r, &e), RAD_E_INVAL);
+    CHECK(has(e.message, "unsupported content part"));
 }
 
 /* ================================================================== embeddings, end to end */
@@ -8426,11 +8850,13 @@ TEST(a_raw_upload_over_a_socket_takes_its_parameters_from_the_query_alone) {
     TransportOptions to;
     to.host = "127.0.0.1";
     to.port = 0;
+    to.operator_key = "op";
     std::thread serving([&] { transport.serve(f.srv->router(), to); });
     CHECK(eventually([&] { return transport.port() != 0; }));
     {
         httplib::Client client("127.0.0.1", transport.port());
         client.set_read_timeout(5, 0);
+        client.set_bearer_token_auth("op");
         const std::string body = "GGUF&first=2&last=2&name=evil&strength=9";
         auto r = client.Post("/admin/control-vectors?name=x&first=1&last=3", body,
                              "application/octet-stream");

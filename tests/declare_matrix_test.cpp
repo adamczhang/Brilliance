@@ -165,6 +165,10 @@ struct CompiledRecipe {
         setenv("CALIB", "/tmp", 0);
         setenv("EXPCALIB", "/tmp", 0);
         if (recipe.add_text(text, origin, why) < 0) return false;
+        /* Brilliance: a second file can move the recipe's rules in memory. A rule compiled before
+         * that points at freed memory, which a later rule may reuse and be mistaken for it, so
+         * every rule is compiled again from an empty list. */
+        rules.clear();
         for (const RecipeRule& r : recipe.rules()) {
             rules.emplace_back();
             if (rules.back().build(r, reg, why) < 0) return false;
@@ -751,7 +755,7 @@ TEST(declare_matrix_ernie55_and_nemochonk) {
         BackendEnv env;
         REQUIRE(env.init(kdir, lib));
         std::string why;
-        CompiledRecipe ernie_iq8r, ernie_iqr, chonk_native, chonk_iq8r, chonk_iq8r_head;
+        CompiledRecipe ernie_iq8r, ernie_iqr, chonk_native, chonk_iq8r, chonk_iq8r_head, chonk_iq8r_mtp;
         /* Brilliance: NemoChonk's registry, with nano_r4d ahead of libr4d where the Windows plugin is built
          * (brl_nemochonk_plugin); ERNIE keeps the plain one. */
         const bool brl_nemo = brl_nemochonk_plugin(kdir);
@@ -788,6 +792,23 @@ TEST(declare_matrix_ernie55_and_nemochonk) {
                 "blk.*.ffn_down_shexp.weight    cast dtype=bf16\n"
                 "mtp.*                          cast dtype=bf16\n",
                 "inline:chonk-head-windows-bf16", nenv.reg, &why));
+        /* Brilliance: the IQ8R trunk with six of the MTP head's linears IQ8R beside it, as stock
+         * conversions of Nano ship (the trunk's ffn_down_shexp stays BF16, the head's does not). */
+        REQUIRE(chonk_iq8r_mtp.load_file("nemochonk-nano-iq8r.recipe", nenv.reg, &why));
+        {
+            std::string text;
+            for (const char* n : { "attn_qkv", "attn_output", "attn_idx_wq_b", "ffn_latent_in",
+                                   "ffn_up_shexp", "ffn_down_shexp" })
+                text += std::string("mtp.blk.*.") + n +
+                        ".weight rtn codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* "
+                        "transform=fwht128 clamp=sym rule=search\n";
+            text += "blk.*.ffn_latent_out.weight     cast dtype=bf16\n"
+                    "blk.*.ffn_down_shexp.weight     cast dtype=bf16\n"
+                    "*blk.*.ffn_gate_up_exps.*.weight rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+                    "*blk.*.ffn_down_exps.*.weight    rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+                    "mtp.*                           cast dtype=bf16\n";
+            REQUIRE(chonk_iq8r_mtp.load_text(text, "inline:chonk-stock-mtp", nenv.reg, &why));
+        }
 
         check_declare_case(env, "ernie55-iq8r-mxfp4", "ernie55",
                            ernie55_meta(), ernie_iq8r, RAD_BF16, 1);
@@ -807,6 +828,9 @@ TEST(declare_matrix_ernie55_and_nemochonk) {
                 if (brl_nemo && tp > 2) continue;
                 check_declare_case(nenv, "nemochonk-nano-iq8r-head-mtp", "mistrallarge5",
                                    cm, chonk_iq8r_head, RAD_BF16, tp, /*max_spec=*/3);
+                if (tp <= 2)
+                    check_declare_case(nenv, "nemochonk-nano-iq8r-stock-mtp", "mistrallarge5",
+                                       cm, chonk_iq8r_mtp, RAD_BF16, tp, /*max_spec=*/7);
                 if (brl_nemo) continue;
                 check_declare_case(nenv, "nemochonk-nano-iq8r-head-mtp-fp8kv", "mistrallarge5",
                                    cm, chonk_iq8r_head, RAD_F8E4M3, tp, /*max_spec=*/3);

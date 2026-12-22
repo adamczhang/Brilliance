@@ -11,6 +11,7 @@
 #include "sample/host_ref.h"
 #include "server/oai.h"
 #include "server/http.h"
+#include "server/loras.h"
 #include "diag/diag.h"
 #include "fleet/config.h"
 #include "util/kernel_list.h"
@@ -536,6 +537,32 @@ bool parse_api_key_env(const char*, const char* v, Config* c, ParseCtx*) {
     return true;
 }
 
+/* Brilliance: the operator key travels by name only, so it is never on a command line, in a
+ * config file or in the config report. */
+bool parse_operator_key_env(const char*, const char* v, Config* c, ParseCtx*) {
+    if (!*v) { RAD_ERR("--operator-key-env takes the name of an environment variable"); return false; }
+    const char* k = std::getenv(v);
+    if (!k || !*k) {
+        RAD_ERR("--operator-key-env: %s is unset or empty; refusing to start without the key "
+                "the command line asks for", v);
+        return false;
+    }
+    c->operator_key = k; c->operator_key_env = v;
+    return true;
+}
+
+bool parse_cors_origin(const char*, const char* v, Config* c, ParseCtx*) {
+    std::string origin;
+    if (!server::parse_cors_origin(v, &origin)) {
+        RAD_ERR("--cors-origin takes one origin as a browser sends it, like "
+                "https://app.example or http://127.0.0.1:3000 (no path, no trailing slash; `*` "
+                "and `null` are not accepted), got '%s'", v);
+        return false;
+    }
+    c->cors_origins.push_back(origin);
+    return true;
+}
+
 bool parse_reasoning_effort_map(const char*, const char* v, Config* c, ParseCtx*) {
     const std::string all = v;
     for (size_t at = 0; at <= all.size(); ) {
@@ -727,7 +754,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 "decode-only steps after each prefill chunk while other\n"
                 "sequences decode, at most 64; auto fits them in a quarter\n"
                 "of the chunk step's time, auto:SHARE in SHARE of it (0-4];\n"
-                "0 lets every step carry a chunk; served default auto:1\n"
+                "0 lets every step carry a chunk; served default auto:0.25\n"
                 "(0 under --deterministic, KL mode, generators)",
                 parse_prefill_interleave,
                 [](const Config& c) {
@@ -789,21 +816,6 @@ const std::vector<ConfigOpt>& config_opts() {
                 "recompute gate before reclaiming cache blocks and\n"
                 "preempting the lowest-priority running request; 0\n"
                 "(default 5000) falls back on the next step", &Config::preempt_wait_ms, 0, INT64_MAX),
-        opt_custom("--sched-policy", "MODE",
-                "latency (default): waiting requests are admitted in arrival\n"
-                "order; throughput: the one with the least prefill left after\n"
-                "its prefix-cache hit first, so cached sessions keep decoding.\n"
-                "Request priority still comes first in both",
-                [](const char*, const char* v, Config* c, ParseCtx*) {
-                    if      (!std::strcmp(v, "latency"))    c->sched_policy = Config::SchedPolicy::Latency;
-                    else if (!std::strcmp(v, "throughput")) c->sched_policy = Config::SchedPolicy::Throughput;
-                    else { RAD_ERR("--sched-policy takes latency or throughput -- got '%s'", v); return false; }
-                    return true;
-                },
-                [](const Config& c) {
-                    return c.sched_policy == Config::SchedPolicy::Throughput ? std::string("throughput")
-                                                                            : std::string("latency");
-                }),
         opt_int("--sched-max-wait-ms", "N",
                 "throughput: a request waiting this long goes ahead of\n"
                 "every request of its priority (default 120000)",
@@ -995,6 +1007,14 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    or host memory (default 3600). 0 keeps it until the memory\n"
                 "                                    is wanted",
                 &Config::prefix_cache_ttl, 0, INT32_MAX, "0 (never)"),
+        opt_bool("--prefix-cache-ttl-stop", "BOOL",
+                "true: when the last cached conversation would expire under\n"
+                "                                    --prefix-cache-ttl, unload the idle model gracefully\n"
+                "                                    (drain and write --prefix-cache-save); older expired\n"
+                "                                    conversations still discard as usual. The next request\n"
+                "                                    loads it again. Needs --prefix-cache-save and a\n"
+                "                                    --prefix-cache-ttl above 0",
+                &Config::prefix_cache_ttl_stop, "true", "false"),
         opt_str("--prefix-cache-save", "FILE",
                 "keep the prefix cache across a graceful restart: on SIGTERM\n"
                 "                                    or an unload, write the host tier and the checkpoint slots\n"
@@ -1087,6 +1107,20 @@ const std::vector<ConfigOpt>& config_opts() {
                 [](const Config& c) {
                     return std::string(c.lora.merge == LoraConfig::kMergeOn ? "on" :
                                        c.lora.merge == LoraConfig::kMergeAuto ? "auto" : "off");
+                }),
+        opt_custom("--edit-lora", "ADAPTER",
+                "image generators: NAME or NAME:SCALE, an adapter from\n"
+                "                                    --lora or --lora-dir that every /v1/images/edits request\n"
+                "                                    runs with; an edit that names adapters of its own is\n"
+                "                                    refused. Generations are unchanged",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    if (server::split_lora(v, &c->lora.edit, &c->lora.edit_scale)) return true;
+                    RAD_ERR("--edit-lora wants NAME or NAME:SCALE, got '%s'", v);
+                    return false;
+                },
+                [](const Config& c) {
+                    return c.lora.edit.empty() ? std::string("none")
+                                               : c.lora.edit + ":" + fnum(c.lora.edit_scale);
                 }),
         opt_custom("--lora-target-modules", "LIST",
                 "comma-separated HF module leaf names adapters may\n"
@@ -1185,7 +1219,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    intervals, and the checkpoints inside a span are not\n"
                 "                                    written", &Config::prefill_span, 1, INT32_MAX),
         opt_bool("--prefill-span-pass", "MODE",
-                "piece (default) | step -- the routed (MoE) block's pass of a\n"
+                "step (default) | piece -- the routed (MoE) block's pass of a\n"
                 "                                    spanned step: a pass an interval, or one pass over the\n"
                 "                                    whole step where the model runs such a step serially\n"
                 "                                    (Flash-Next at one or two ranks). Each expert's weight is\n"
@@ -1202,8 +1236,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    runs to the prompt's end, one step fewer, and a next turn\n"
                 "                                    resumes up to an interval earlier",
                 &Config::prefill_tail_snapshot, "on", "off"),
+        opt_flag("--prefill-tail-64",
+                 "leave 64 to 79 trailing tokens after a linear checkpoint\n"
+                 "                                    on 16-token nearest-resume grids. May add one prefill\n"
+                 "                                    step. Off by default", &Config::prefill_tail_64),
         opt_bool("--prefill-span-first", "MODE",
-                "off (default) | on -- whether a lone prefill may span from\n"
+                "on (default) | off -- whether a lone prefill may span from\n"
                 "                                    its first token; on: the first interval rides the span (its\n"
                 "                                    rows read QSA's selection, the same keys as the dense pass\n"
                 "                                    below the exactness bound, summed in another order)",
@@ -1335,12 +1373,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 "doubles the probe interval, up to N doublings; a move starts it\n"
                 "over. 0 (default) keeps the interval, at most 8", &Config::draft_probe_backoff, 0, 8),
         opt_bool("--draft-hybrid", "MODE",
-                "off (default) | on -- beside a chain draft head (serial or\n"
+                "on (default) | off -- beside a chain draft head (serial or\n"
                 "block, not a tree), a sequence whose prompt lookup matches at\n"
                 "least --draft-hybrid-match tokens back verifies the lookup's\n"
                 "proposal instead of the head's, and its next step is planned\n"
                 "after the commit. The output is the same",
-                &Config::draft_hybrid, "on", "off", "off or on"),
+                &Config::draft_hybrid, "on", "off", "on or off"),
         opt_int("--draft-hybrid-match", "N",
                 "the lookup match --draft-hybrid needs, in tokens (default 8,\n1 to 256)",
                 &Config::draft_hybrid_match, 1, 256),
@@ -1381,7 +1419,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    block decides the whole chain at once (Block Verification, arXiv\n"
                 "                                    2403.10444; switches --draft-coupling on); traversal decides a\n"
                 "                                    root-to-leaf path bottom-up (Traversal Verification, arXiv\n"
-                "                                    2505.12398; needs --draft-coupling on). The same output law in\n"
+                "                                    2505.12398; switches --draft-coupling on). The same output law in\n"
                 "                                    every mode, more drafts accepted per step in block and traversal",
                 parse_draft_verify,
                 [](const Config& c) { return std::string(c.draft_verify_block ? "block" : c.draft_verify_traversal ? "traversal" : "token"); }),
@@ -1390,8 +1428,9 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    the step once the product of the head's probabilities along it falls\n"
                 "                                    below --draft-depth-stop, and the next verify carries only the drafts\n"
                 "                                    made (1 .. --draft-depth-max). Same output law (the rule reads the\n"
-                "                                    draft's own laws only); switches --draft-coupling on (an explicit\n"
-                "                                    off is refused) and needs --draft-window fixed (both choose the\n"
+                "                                    draft's own laws only); switches --draft-coupling and traversal\n"
+                "                                    verification on (an explicit coupling off is refused; an explicit\n"
+                "                                    --draft-verify token|block wins) and needs --draft-window fixed (both choose the\n"
                 "                                    depth, so they are not served together)",
                 &Config::draft_depth_adaptive, "adaptive", "fixed", "fixed or adaptive"),
         opt_int_z("--draft-depth-max", "N", "--draft-depth adaptive: the deepest chain (default 0 =\nnum-speculative-tokens)",
@@ -1498,6 +1537,14 @@ const std::vector<ConfigOpt>& config_opts() {
                     c->allow_hosts.emplace_back(v); return true;
                 },
                 [](const Config& c) { return joined_vec(c.allow_hosts, "the loopback names only"); }),
+        opt_custom("--operator-key-env", "NAME",
+                "with no --api-key, read the operator key from the named environment\n"
+                "                                    variable. Requests that change the server (load, park, unload, pin,\n"
+                "                                    reload, cache reset, LoRA, control vectors, sessions) must carry it,\n"
+                "                                    as `Authorization: Bearer KEY` or `X-Api-Key: KEY`; inference stays\n"
+                "                                    keyless. Without it or --api-key those requests are refused",
+                parse_operator_key_env, [](const Config& c) {
+                    return or_none(c.operator_key_env, "not used"); }),
         opt_custom("--terms-file", "PATH",
                 "the terms of use GET /terms serves, a UTF-8 file (.html or .htm as HTML, else plain\n"
                 "                                    text); an unreadable or empty file stops startup. Default: the built-in\n"
@@ -1513,7 +1560,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    (GET /diagnostics, /admin/fleet, /history, /admin/control-vector(s),\n"
                 "                                    model paths) to any client that can reach the port, a browser page on\n"
                 "                                    another origin excepted; mutating admin routes (POST/DELETE) still\n"
-                "                                    require loopback. DO NOT USE UNLESS YOU KNOW WHAT YOU ARE DOING;\n"
+                "                                    require the operator key. DO NOT USE UNLESS YOU KNOW WHAT YOU ARE DOING;\n"
                 "                                    refused together with --api-key; warns at every start",
                 &Config::keyless_remote_access, true,
                 [](const Config& c) {
@@ -1610,15 +1657,17 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    The value goes to the model's chat template verbatim, so the legal\n"
                 "                                    set is the template's: Qwen3.8 takes xhigh|medium|low and defaults\n"
                 "                                    to xhigh, which on a short task can spend the whole token budget\n"
-                "                                    inside <think> and answer nothing. \"none\" turns thinking off, or is\n"
-                "                                    passed as the level where the template has one by that name",
+                "                                    inside <think> and answer nothing. \"none\" turns thinking off, is passed as\n"
+                "                                    the template's own level, or, where the template always reasons, gets its lowest\n"
+                "                                    level and, without tools, a thinking budget of 0",
                 &Config::reasoning_effort, "the template's default"),
         opt_custom("--reasoning-effort-map", "MAP",
                 "FROM=TO[,FROM=TO...]: a `reasoning_effort` a request sends, replaced before\n"
                 "                                    the chat template sees it -- high=xhigh lets a client that always sends\n"
                 "                                    OpenAI's top level reach Qwen3.8's. TO is checked against the template at\n"
-                "                                    startup; none and minimal turn thinking off, or are passed where the\n"
-                "                                    template has levels by those names. Repeatable",
+                "                                    startup; none and minimal turn thinking off, are passed where the template has\n"
+                "                                    levels by those names, or, where it always reasons, get its lowest level\n"
+                "                                    and, without tools, a thinking budget of 0. Repeatable",
                 parse_reasoning_effort_map, [](const Config& c) { return joined(c.reasoning_effort_map, "="); }),
         opt_custom("--reasoning-effort-budgets", "JSON",
                 "per-effective-effort reasoning body bounds as a JSON object; each effort takes\n"
@@ -1743,9 +1792,17 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    (default 512)", &Config::http_max_body_mib, 1, (int64_t)1 << 20),
         opt_int_s("--retry-after", "S", "the Retry-After a 429 carries, in seconds (default 1)",
                 &Config::retry_after_s, 0, INT32_MAX),
-        opt_flag("--no-cors", "send no CORS headers, so a page on another origin cannot read the API",
+        opt_flag("--no-cors", "allow no page on another origin, which is the default; refused together\n"
+                "                                    with --cors-origin",
                 &Config::cors, false,
-                [](const Config& c) { return std::string(c.cors ? "not given: CORS headers sent" : "no CORS headers"); }),
+                [](const Config& c) { return std::string(c.cors ? "not given: --cors-origin decides"
+                                                                : "no other origin"); }),
+        opt_custom("--cors-origin", "ORIGIN",
+                "an origin whose pages may use this server from a browser, like\n"
+                "                                    http://127.0.0.1:3000; repeatable. Default: none but the server's own\n"
+                "                                    pages. Clients that are no browser need none",
+                parse_cors_origin, [](const Config& c) {
+                    return joined_vec(c.cors_origins, "the server's own pages only"); }),
         opt_flag("--process-per-card",
                 "Brilliance: serve the model with one process a card under a supervisor\n"
                 "                                    that never loads HIP, so each process may pin up to its one card's\n"
@@ -2022,6 +2079,16 @@ bool diagnose_removed_flag(const std::string& a) {
                 "(--prefix-cache-mib), and --prefix-cache-ttl says how long", a.c_str());
         return true;
     }
+    /* Brilliance: Radiance 2.12.0 also retired --mixed-step-target-ms,
+     * --long-prefill-token-threshold and --prefill-room-gate; Windows keeps them as options
+     * (GUIDE-BRILLIANCE.md, the mixed-step target and its stager floor), so only
+     * --sched-policy is refused here. */
+    if (a == "--sched-policy") {
+        RAD_ERR("%s was removed: the scheduler now serves the tuned defaults "
+                "(throughput admission, automatic busy-prefill chunking, auto:0.25 interleave); "
+                "no tuning flag is needed", a.c_str());
+        return true;
+    }
     return false;
 }
 
@@ -2123,6 +2190,16 @@ int config_parse(int argc, char** argv, Config* c) {
                 "give one");
         return RAD_E_INVAL;
     }
+    if (c->prefix_cache_ttl_stop && c->prefix_cache_ttl <= 0) {
+        RAD_ERR("--prefix-cache-ttl-stop needs a --prefix-cache-ttl above 0: with 0 the cache "
+                "never expires, so there is no last conversation to unload at");
+        return RAD_E_INVAL;
+    }
+    if (c->prefix_cache_ttl_stop && c->prefix_cache_save.empty()) {
+        RAD_ERR("--prefix-cache-ttl-stop needs --prefix-cache-save: without a file to save the "
+                "cache to, unloading would lose it as an expiry does");
+        return RAD_E_INVAL;
+    }
 
     /* The keyless remote switch exists for a server with no key; with one, the guards it relaxes
      * are not in play and the combination is a misunderstanding, so say so and stop. */
@@ -2130,6 +2207,16 @@ int config_parse(int argc, char** argv, Config* c) {
         RAD_ERR("%s and --api-key (server.api-key / server.api-key-env) are both set: the "
                 "first opens every keyless loopback-only route to remote clients and only makes "
                 "sense with no API key; remove one of them", g_keyless_remote_flag);
+        return RAD_E_INVAL;
+    }
+    if (!c->operator_key.empty() && !c->api_key.empty()) {
+        RAD_ERR("--operator-key-env and --api-key (server.api-key / server.api-key-env) are both "
+                "set: the API key already guards every route, the operator's included; remove one "
+                "of them");
+        return RAD_E_INVAL;
+    }
+    if (!c->cors && !c->cors_origins.empty()) {
+        RAD_ERR("--no-cors allows no other origin and --cors-origin names one; give one");
         return RAD_E_INVAL;
     }
 
@@ -2261,6 +2348,14 @@ int config_parse(int argc, char** argv, Config* c) {
                 return RAD_E_INVAL;
             }
         }
+        if (!L.edit.empty() && L.adapters.empty() && L.dir.empty()) {
+            RAD_ERR("--edit-lora names an adapter, and none is served: give --lora or --lora-dir");
+            return RAD_E_INVAL;
+        }
+        if (!L.edit.empty() && !L.adapters.empty() && L.dir.empty() && !names.count(L.edit)) {
+            RAD_ERR("--edit-lora '%s' is not one of the adapters --lora names", L.edit.c_str());
+            return RAD_E_INVAL;
+        }
         if (!c->kld_lora.empty() && !c->kld()) {
             RAD_ERR("--kld-lora scores through an adapter in KL mode; give --kld-record or "
                     "--kld-ref");
@@ -2307,7 +2402,7 @@ int config_parse(int argc, char** argv, Config* c) {
         RAD_ERR("--video-min-pixels is above --video-max-pixels"); return RAD_E_INVAL; }
     if (c->video_min_frames && c->video_max_frames && *c->video_min_frames > *c->video_max_frames) {
         RAD_ERR("--video-min-frames is above --video-max-frames"); return RAD_E_INVAL; }
-    if (c->prefill_span_step && c->prefill_span <= 1) {
+    if (c->prefill_span_step && c->prefill_span <= 1 && c->given.count("--prefill-span-pass")) {
         RAD_ERR("--prefill-span-pass step is the routed pass of a spanned step and needs "
                 "--prefill-span above 1");
         return RAD_E_INVAL;
@@ -2338,6 +2433,7 @@ int config_parse(int argc, char** argv, Config* c) {
             return RAD_E_INVAL;
         }
         c->draft_coupling = true;
+        if (!c->given.count("--draft-verify")) c->draft_verify_traversal = true;
     }
     if (c->draft_depth_load) {
         if (!c->draft_depth_adaptive) {
@@ -2358,11 +2454,15 @@ int config_parse(int argc, char** argv, Config* c) {
             return RAD_E_INVAL;
         }
         c->draft_coupling = true;
+        if (!c->given.count("--draft-verify")) c->draft_verify_traversal = true;
     }
-    if (c->draft_verify_traversal && !c->draft_coupling) {
-        RAD_ERR("--draft-verify traversal requires --draft-coupling on: the walk needs the draft's "
-                "law Q, which only a coupled draft carries");
-        return RAD_E_INVAL;
+    if (c->draft_verify_traversal) {
+        if (c->given.count("--draft-coupling") && !c->draft_coupling) {
+            RAD_ERR("--draft-verify traversal needs the coupled drafting (--draft-coupling on); "
+                    "--draft-coupling off contradicts it");
+            return RAD_E_INVAL;
+        }
+        c->draft_coupling = true;
     }
     if (c->tower_placement == TablePlacement::Disk) {
 #if defined(_WIN32)

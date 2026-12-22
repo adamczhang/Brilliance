@@ -2,6 +2,7 @@ function(brl_add_projects)
   # ktq: KTQ / EXL3-V3 trellis kernels (ktqi), vendored from keptn42's radiance-ktq; the routed experts
   # of keptn's Hy4-flash EXL3 containers under Brilliance's own hyv4flash (rad_block_moe_q.h, format 15).
   add_subdirectory(plugin/ktq)
+  add_subdirectory(plugin/nemosand)
   # A separate home shadows qwen4exp_fp8 only for profiles with Looper options.
   # loopk builds host reference rows everywhere and device code on gfx12.
   add_subdirectory(plugin/looper)
@@ -9,6 +10,11 @@ function(brl_add_projects)
     add_subdirectory(plugin/opencast)
   endif()
   add_subdirectory(plugin/nemochonk)
+  # Pearcenator's RadianceTP4-Lab NemoChonk Flash architecture in its own home, for the IQ3R-S
+  # container; chosen only by its profile directive (plugin/tp4lab/UPSTREAM.md).
+  add_subdirectory(plugin/tp4lab)
+  # freqmodn's Cascade 3 architecture, for the containers that name it (plugin/nemotronnano/UPSTREAM.md).
+  add_subdirectory(plugin/nemotronnano/arch/nemotronnano)
   add_subdirectory(plugin/gguf-on-radiance)
   add_subdirectory(plugin/pearcenator/libr4d)
   # libr4d_ernie55: ERNIE-5.5's kernel library from RadianceErnie55, kept apart from libr4d so the fork's

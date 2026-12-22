@@ -1048,9 +1048,13 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
             const std::string n = e->d_name;
 #if defined(_WIN32)
             if (!is_plugin_file(n)) continue;   /* Brilliance: *.dll */
-            // Keep the optional prefill override out of automatic discovery.
+            // Keep the optional prefill override out of automatic discovery. So too the KTQ delta
+            // libraries whose rows serve stock op schemas: libr4d_museglimmer (radiance-ktq,
+            // since ktq-2.11.0-r0.7.1) serves attn_paged and attn_paged_qrow_tree for any head-128 GQA
+            // 16/8/4 model above stock libr4d; model_plugins.py names it for Muse Glimmer.
             if (hierarchy.empty() && (_stricmp(n.c_str(), "pearce_r4d.dll") == 0 ||
                                       _stricmp(n.c_str(), "libr4d_nemochonk.dll") == 0 ||
+                                      _stricmp(n.c_str(), "libr4d_museglimmer.dll") == 0 ||
                                       _stricmp(n.c_str(), "q4g_kernels.dll") == 0)) continue;
 #else
             if (n.size() < 4 || n.compare(n.size() - 3, 3, ".so") != 0) continue;
@@ -1326,6 +1330,7 @@ void Registry::close() {
     tp_group_ = -1;
     ar_windowed_ = 0;
 #if defined(_WIN32)
+    sand_file_.clear();
     attempt_wgps_ = 0;
 #endif
     {

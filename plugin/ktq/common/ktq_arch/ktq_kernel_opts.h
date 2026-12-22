@@ -17,9 +17,9 @@
 //                rows on int8 rows (ktqi_abi.h INT8 VERIFY)  has a rule (int8_verify_max_bpw > 0), on when the
 //                                                            surveyed weights' mean rate is at most that
 //
-// Nothing is stored in the container: the survey reads the entries' own encodings (their rates). A
-// plugin that builds no options serves with the "*" row (int8_verify off). No environment variable
-// sets an option; per-model values from radiance's configuration (ABI 50 plugin-options:)
+// Nothing is stored in the container: the survey reads each entry's encoding rate. A
+// plugin that builds no options uses the "*" row (int8_verify off). No environment variable
+// sets an option; per-model values from Radiance plugin-options configuration
 // can layer on top of ktq_kernel_opts_from after the rules.
 #ifndef KTQ_KERNEL_OPTS_H
 #define KTQ_KERNEL_OPTS_H
@@ -65,12 +65,12 @@ struct KtqKoptDefaults {
 };
 inline const KtqKoptDefaults& ktq_kopt_defaults(const char* arch) {
     static const KtqKoptDefaults table[] = {
-        /* Qwen3.8-27B EXL3-V3 (jc228): the int8 rows cost <= +1 % KL to 4.00 bpw and ~1e-4 absolute at 5.00 for 6-15 %
-         * faster verify steps, +13-15 % relative at 6.00 */
+        /* Qwen3.8-27B KTQ-v1: int8 verify costs <= +1% KL up to 4.00 bpw and ~1e-4 absolute at 5.00 bpw
+         * for 6-15% faster verify steps, but +13-15% relative at 6.00 bpw. */
         { "qwen35_ktq", 0, 5.1 },
-        /* Gemma 4 dense/MoE KTQ: automatic int8_verify to 5.10 bpw (off at 6 bpw) */
+        /* Gemma 4 dense/MoE KTQ: automatic int8_verify up to 5.10 bpw (off at 6 bpw). */
         { "gemma4_ktq", 0, 5.1 },
-        /* the qwen4exp / qwen4moe / qwen4 builds: on (keptn's DFlash2 serving configuration for Qwen4-35B-A3B) */
+        /* Qwen4 (qwen4exp / qwen4moe / qwen4): enabled for DFlash2 verify steps. */
         { "qwen4_ktq", 1, 0.0 },
         /* Ripple-65B (RicursiveForCausalLM): automatic int8_verify on dense KTQ tiers up to 5.1 bpw */
         { "ricursive_ktq", 0, 5.1 },
@@ -83,6 +83,8 @@ inline const KtqKoptDefaults& ktq_kopt_defaults(const char* arch) {
         { "nemotron35_decision_ktq", 0, 5.1 },
         /* Muse Glimmer 1.0 / 1.5 dense KTQ: automatic int8_verify to 5.10 bpw (off at 6 bpw) */
         { "museglimmer_ktq", 0, 5.1 },
+        /* nemochonk_ktq (IQ8R trunk) and deepseek41_ktq (BF16/GGUF/IQ8R/MXFP4 trunk) do not
+         * declare ktqi_dense a8g128 trunk linears and intentionally stay on the "*" default. */
         { "*", 0, 0.0 },
     };
     const KtqKoptDefaults* any = nullptr;

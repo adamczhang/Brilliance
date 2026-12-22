@@ -49,7 +49,12 @@ function Start-Radiance([string]$exe, [string]$argLine) {
   [Environment]::SetEnvironmentVariable('SEE_MASK_NOZONECHECKS', '1', 'Process')
   try {
     $p = Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden -PassThru -Wait
-  } finally { [Environment]::SetEnvironmentVariable('SEE_MASK_NOZONECHECKS', $savedZone, 'Process') }
+  } finally {
+    # [NullString]::Value removes an unset one: PowerShell passes $null as '', which PowerShell 7.5
+    # (.NET 9) would keep as an empty variable (discussion #21; settings.ps1, Set-BrlProcessEnv).
+    if ($savedZone) { [Environment]::SetEnvironmentVariable('SEE_MASK_NOZONECHECKS', $savedZone, 'Process') }
+    else { [Environment]::SetEnvironmentVariable('SEE_MASK_NOZONECHECKS', [NullString]::Value, 'Process') }
+  }
   return $p.ExitCode
 }
 $candidates = New-Object System.Collections.Generic.List[string]

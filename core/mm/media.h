@@ -22,6 +22,9 @@
 namespace rad {
 namespace mm {
 
+class MediaLease;      /* Brilliance: mm/media_budget.h */
+struct VideoLimits;    /* Brilliance: mm/video_work.h */
+
 struct Frame {
     int32_t              w = 0, h = 0;
     std::vector<uint8_t> rgb;          /* [h, w, 3] */
@@ -58,12 +61,19 @@ bool is_jpeg_xl_type(const std::string& media_type);
  * part shows it there. */
 std::string decoder_version();
 
+/* Brilliance: every decode below first takes its share of the process's media budget
+ * (mm/media_budget.h), sized from what the media's header states, and may wait for it. RAD_E_FULL
+ * is a budget that stayed full and RAD_E_CANCELLED a client that left meanwhile; neither says
+ * anything about the media. The share goes back when the call returns, or, with `lease`, moves
+ * there on success, for a caller that goes on working on what was decoded. */
+
 /* The first frame of an image (or of anything with a video stream). Refuses a source over
  * `max_pixels`, which bounds what a request can make the server allocate before any resize. */
-int decode_image(const uint8_t* data, size_t n, int64_t max_pixels, Frame* out, std::string* why);
+int decode_image(const uint8_t* data, size_t n, int64_t max_pixels, Frame* out, std::string* why,
+                 MediaLease* lease = nullptr);
 /* As decode_image, keeping the alpha channel. */
 int decode_image_rgba(const uint8_t* data, size_t n, int64_t max_pixels, FrameRGBA* out,
-                      std::string* why);
+                      std::string* why, MediaLease* lease = nullptr);
 
 /* Encodes `px`, [h, w, ch] 8-bit with ch 1 (grey), 3 (RGB) or 4 (RGBA), as an image file;
  * `format` is png, jpeg or webp. `quality` 0..100 applies to jpeg and lossy webp (0 or above 100
@@ -94,8 +104,12 @@ struct Video {
     std::vector<Frame>   frames;
 };
 
+/* Brilliance: `limits` bounds the frames counted and decoded on the way to the last sampled one
+ * (mm/video_work.h); null takes its defaults. A video past them is refused before it is decoded
+ * when its header or packet count says so, and otherwise as soon as the work reaches the limit. */
 int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* user,
-                 int64_t max_pixels, Video* out, std::string* why);
+                 int64_t max_pixels, Video* out, std::string* why, MediaLease* lease = nullptr,
+                 const VideoLimits* limits = nullptr);
 
 struct AacTrack;
 /* Decode all CFR frames. If requested, retain the optional supported AAC track for remuxing. */

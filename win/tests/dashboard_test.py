@@ -28,6 +28,7 @@ from dashboard import (FIRST_START_FILE, WELCOME_DOCUMENTS, CompletionMetrics, D
                        record_first_start, user_dir, welcome_document, working_folder)
 from goose_chat import GooseChat, GooseError, Session
 from goose_models import LOCAL_PROVIDER
+from goose_scheduler_runtime import GooseSchedulerRuntime
 from history import History
 from updates import Updates
 from user_data import UserData, load_json, store_json
@@ -43,6 +44,158 @@ class ReadinessTests(unittest.TestCase):
             app.process = SimpleNamespace(running=lambda: True)
             app.stage = "starting"
         return app
+
+    def test_download_gate_starts_engine_clock_once(self):
+        app = self.dashboard(False)
+        app.process, app.stage, app.adapters = None, "downloading", []
+        with tempfile.TemporaryDirectory() as folder:
+            app.download = DownloadRun(Path(folder), {})
+            with patch("dashboard.time.monotonic", return_value=300):
+                self.assertIsNone(app.status()["load_elapsed"])
+                app.download.gate.touch()
+                self.assertEqual(app.status()["load_elapsed"], 0)
+                self.assertEqual(app.engine_log_changed, 300)
+            with patch("dashboard.time.monotonic", return_value=309):
+                self.assertEqual(app.status()["load_elapsed"], 9)
+
+    def test_status_log_cache_redaction_and_change(self):
+        app = self.dashboard(False)
+        app.process, app.stage, app.adapters, app.key = None, "failed", [], "fixture"
+        with tempfile.TemporaryDirectory() as folder, patch("dashboard.explain_failure") as explain:
+            log = Path(folder) / "launcher.log"
+            app.logs = (log,)
+            log.write_text("fixture failed", encoding="utf-8")
+            compact = app.status(include_log=False)
+            self.assertTrue(compact["has_log"])
+            self.assertEqual(compact["log"], "")
+            self.assertEqual(app.status()["log"], "[redacted] failed")
+            explain.assert_called_once()
+            log.write_text("another message", encoding="utf-8")
+            self.assertEqual(app.status()["log"], "another message")
+            self.assertEqual(explain.call_count, 2)
+
+    def test_cancelled_or_failed_download_does_not_refresh_catalog(self):
+        for code in (130, 1):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as folder:
+                app = self.dashboard(False)
+                app.process, app.stage, app.generation = None, "downloading", 7
+                app.serve_command = Mock(return_value=["launcher"])
+                app.download = DownloadRun(Path(folder), {"destination": folder})
+                if code == 130:
+                    app.download.cancel()
+                with patch("dashboard.subprocess.CREATE_NO_WINDOW", 0, create=True), \
+                        patch("dashboard.subprocess.run", return_value=SimpleNamespace(returncode=code)):
+                    app.launch([], Path(folder) / "launcher.log", app.download, generation=7)
+                self.assertEqual(app.stage, "idle" if code == 130 else "failed")
+                self.assertIsNone(app.completed_download)
+
+    def test_saved_schedules_start_once_and_pending_start_respects_close(self):
+        verify = Mock()
+        runtime = GooseSchedulerRuntime(verify, SimpleNamespace())
+        runtime._json = Mock(return_value=(Mock(), [{"id": "daily"}]))
+        with patch("goose_scheduler_runtime.threading.Thread") as worker:
+            runtime.prepare()
+            runtime.activate()
+            worker.assert_called_once()
+            worker.return_value.start.assert_called_once()
+            self.assertEqual(runtime.snapshot()["state"], "starting")
+            self.assertTrue(runtime.stop())
+            worker.call_args.kwargs["target"]()
+            verify.assert_not_called()
+            self.assertEqual(runtime.snapshot()["state"], "stopped")
+
+    def test_scheduler_empty_start_and_failed_drain(self):
+        app = self.dashboard(False)
+        app.process = None
+        runtime = GooseSchedulerRuntime("fixture", SimpleNamespace())
+        runtime._json = Mock(return_value=(Mock(), []))
+        with patch.object(runtime, "_start") as start:
+            app.register_goose_runtime(runtime, on_demand=True)
+            self.assertEqual(runtime.snapshot()["state"], "idle")
+            start.assert_not_called()
+        runtime._process = Mock()
+        runtime._process.poll.return_value = None
+        runtime._consents = {"daily": {}, "paused": {}}
+        journal = Mock()
+        runtime._json.return_value = journal, ["daily"]
+        runtime._jobs = Mock(side_effect=[OSError(), [{"id": "daily", "paused": True},
+                                                       {"id": "paused", "paused": True}]])
+        with patch.object(runtime, "_call") as request, patch.object(runtime, "_ensure_monitor"):
+            self.assertFalse(app.start_drain())
+            self.assertFalse(app.recipe_runs.closed)
+            app.resume_after_failed_update()
+            self.assertTrue(runtime.snapshot()["available"])
+            self.assertFalse(runtime._closing)
+            request.assert_called_once_with("schedules/unpause", {"scheduleId": "daily"})
+            journal.unlink.assert_called_once()
+
+    def test_old_start_cannot_consume_recovery_request(self):
+        runtime = GooseSchedulerRuntime(Mock(), SimpleNamespace())
+        runtime._json = Mock(return_value=(Mock(), [{"id": "daily"}]))
+        with patch("goose_scheduler_runtime.threading.Thread") as worker, \
+                patch.object(runtime, "_start", side_effect=lambda: runtime._status("disabled")) as start:
+            runtime.prepare()
+            old = worker.call_args.kwargs["target"]
+            self.assertTrue(runtime.drain())
+            runtime.resume_after_drain()
+            new = worker.call_args.kwargs["target"]
+            old()
+            start.assert_not_called()
+            new()
+            old()
+            start.assert_called_once_with()
+            self.assertEqual(runtime.snapshot()["state"], "disabled")
+
+    def test_failed_partial_resume_closes_relay_and_process_and_keeps_journal(self):
+        for failure in ("missing approval", "request", "invalid journal", "cleanup timeout"):
+            with self.subTest(failure=failure):
+                relay, journal, process, job = Mock(), Mock(), Mock(), Mock()
+                runtime = GooseSchedulerRuntime(Mock(), SimpleNamespace(), relay=relay)
+                runtime._closing = True
+                runtime._process, runtime._job = process, job
+                process.poll.return_value = None
+                job.attached = True
+                runtime._consents = {"daily": {}, "weekly": {}}
+                runtime._json = Mock(return_value=(journal, ["daily", "weekly"]))
+                runtime._jobs = Mock(return_value=[{"id": name, "paused": True} for name in runtime._consents])
+                runtime._call = Mock()
+                if failure == "missing approval":
+                    del runtime._consents["weekly"]
+                elif failure == "invalid journal":
+                    runtime._json.return_value = journal, {}
+                else:
+                    runtime._call.side_effect = [None, OSError()]
+                if failure == "cleanup timeout":
+                    process.wait.side_effect = subprocess.TimeoutExpired("scheduler", 5)
+                runtime.resume_after_drain()
+                relay.disable.assert_called_once()
+                job.close.assert_called_once()
+                process.wait.assert_called_once()
+                journal.unlink.assert_not_called()
+                self.assertEqual(runtime.snapshot()["state"], "disabled")
+                if failure == "cleanup timeout":
+                    self.assertIn("Retry Quit", runtime.snapshot()["message"])
+                else:
+                    self.assertIsNone(runtime._process)
+                if failure == "missing approval":
+                    runtime._call.assert_called_once_with("schedules/unpause", {"scheduleId": "daily"})
+
+    def test_recommendations_survive_disappearing_profile(self):
+        with tempfile.TemporaryDirectory() as folder:
+            win = Path(folder)
+            (win / "profiles").mkdir()
+            (win / "tools").mkdir()
+            (win / "tools/recommended_quants.py").write_text(
+                "def setup_list(root): return {'recommended': [{'profile': 'fixture'}]}, []\n", encoding="utf-8")
+            profile = win / "profiles" / "removed.yaml"
+            profile.touch()
+            catalog = Catalog(win, win)
+            self.assertIn("fixture", catalog.recommendations())
+            previous = catalog._checkout_recommendations
+            with patch.object(Path, "glob", return_value=[profile]):
+                profile.unlink()
+                self.assertIn("fixture", catalog.recommendations())
+            self.assertIsNot(catalog._checkout_recommendations, previous)
 
     def test_loading_and_other_non_serving_models_stay_out_of_chat(self):
         for observe in (False, True):
@@ -88,10 +241,9 @@ class ReadinessTests(unittest.TestCase):
                 self.assertTrue(app.updates.error)
                 if drained:
                     app.updates.install_package.assert_called_once_with("fixture")
-                    app.scheduler.start.assert_called_once_with()
                 else:
                     app.updates.install_package.assert_not_called()
-                    app.scheduler.start.assert_not_called()
+                app.scheduler.resume_after_drain.assert_called_once_with()
 
     def test_engine_probe_keeps_original_endpoint_across_switch(self):
         app = self.dashboard(False)
@@ -2864,6 +3016,78 @@ class CapturedPlanReportTests(unittest.TestCase):
         with self.assertRaises(ValueError) as plain:
             self.read("routed", plan, returncode=0)
         self.assertIs(type(plain.exception), ValueError)
+
+
+class FirstStartCatalogTests(unittest.TestCase):
+    """The first catalog on a new PC: it never waits on the engine's machine report, which runs outside the
+    request; status says when the reading finishes, and a failed reading is tried again only while Desktop is idle."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        (root / "profiles").mkdir()
+        (root / "profiles/tiny.yaml").write_text("models:\n  tiny:\n    model: tiny.rad\n    tp: 1\n",
+                                                  encoding="utf-8")
+        engine = root / "radiance.exe"
+        engine.write_bytes(b"")
+        for patcher in (patch("dashboard.WIN", root), patch("dashboard.windows_adapters", return_value=[]),
+                        patch("dashboard.host_memory", return_value=None)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.app = Dashboard(SimpleNamespace(desktop=True, user_dir=root / "user", state_dir=root / "runs",
+                                             observe=None, engine_port=8001, port=1, exe=engine, goose=None,
+                                             model_dir=[]))
+        self.addCleanup(self.app.chat.shutdown)
+        self.app.benchmarks = Mock()
+        self.app.benchmarks.active.return_value = False
+        self.budget = {"floor": 6 * GIB, "ppc_floor": 6 * GIB, "misc": 8 * GIB, "leader_misc": 8 * GIB,
+                       "follower_misc": 2 * GIB, "staging_reserve": 0, "caps": [],
+                       "rooms": {1: 3 * GIB}, "report": None}
+
+    def test_the_catalog_returns_while_the_machine_report_is_held(self):
+        gate, started = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+
+        def held(_exe):
+            started.set()
+            gate.wait(10)
+            return self.budget
+
+        with patch("catalog.machine_budget", side_effect=held) as reader:
+            began = time.monotonic()
+            view = self.app.catalog_view()
+            self.assertLess(time.monotonic() - began, 5)
+            self.assertTrue(started.wait(5))
+            self.assertEqual(view["memory_reading"], "reading")
+            self.assertEqual([item["profile"] for item in view["profiles"]], ["tiny"])
+            self.assertTrue(view["profiles"][0]["host_estimated"])
+            self.assertEqual(self.app.status()["memory_reading"], "reading")
+            gate.set()
+            self.assertEqual(self.app.catalog.read_budget(wait=5), (self.budget, "read"))
+            self.assertEqual(self.app.status()["memory_reading"], "read")
+            view = self.app.catalog_view()
+        reader.assert_called_once()
+        item, = view["profiles"]
+        self.assertEqual((view["memory_reading"], item["host_estimated"], item["pin_room"]), ("read", False, 3 * GIB))
+
+    def test_status_tries_a_failed_reading_again_only_while_idle(self):
+        with patch("catalog.machine_budget", side_effect=[None, self.budget]) as reader, \
+                patch("catalog.BUDGET_RETRY_S", (0,)):
+            self.assertEqual(self.app.catalog.read_budget(wait=5), (None, "unavailable"))
+            self.assertEqual(self.app.catalog_view()["memory_reading"], "unavailable")
+            # A request for the catalog never retries; nor does status while a model loads.
+            self.assertEqual(reader.call_count, 1)
+            self.app.stage = "launching"
+            self.assertEqual(self.app.status()["memory_reading"], "unavailable")
+            self.assertEqual(reader.call_count, 1)
+            self.app.stage = "idle"
+            self.app.status()
+            self.assertEqual(self.app.catalog.read_budget(wait=5), (self.budget, "read"))
+            self.assertEqual(self.app.status()["memory_reading"], "read")
+            view = self.app.catalog_view()
+        self.assertEqual(reader.call_count, 2)
+        self.assertFalse(view["profiles"][0]["host_estimated"])
 
 
 class MemorySnapshotTests(unittest.TestCase):

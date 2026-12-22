@@ -31,9 +31,9 @@ namespace ggufimp {
 static_assert(sizeof(size_t) == 8, "GGUF mappings require a 64-bit address space");
 
 enum : uint32_t {
-    T_F32 = 0, T_F16 = 1, T_Q4_0 = 2, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14,
-    T_IQ3_XXS = 18, T_IQ4_NL = 20, T_IQ3_S = 21, T_IQ2_S = 22, T_IQ4_XS = 23, T_BF16 = 30,
-    T_Q2_0 = 42,
+    T_F32 = 0, T_F16 = 1, T_Q4_0 = 2, T_Q5_0 = 6, T_Q8_0 = 8, T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14,
+    T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ3_XXS = 18, T_IQ4_NL = 20, T_IQ3_S = 21, T_IQ2_S = 22, T_IQ4_XS = 23, T_BF16 = 30,
+    T_IQ1_M = 29, T_Q2_0 = 42,
 };
 
 struct TypeInfo { uint32_t id; int64_t block; int64_t bytes; const char* name; };
@@ -46,6 +46,8 @@ inline const TypeInfo* type_info(uint32_t id) {
         { T_Q5_K, 256, 176, "q5_K" },    { T_Q6_K, 256, 210, "q6_K" },   { T_IQ3_XXS, 256, 98, "iq3_xxs" },
         { T_IQ4_NL, 32, 18, "iq4_nl" },  { T_IQ3_S, 256, 110, "iq3_s" }, { T_IQ2_S, 256, 82, "iq2_s" },
         { T_IQ4_XS, 256, 136, "iq4_xs" },{ T_Q2_0, 64, 18, "q2_0" },
+        { T_Q5_0, 32, 22, "q5_0" },      { T_Q3_K, 256, 110, "q3_K" },   { T_IQ2_XXS, 256, 66, "iq2_xxs" },
+        { T_IQ2_XS, 256, 74, "iq2_xs" }, { T_IQ1_M, 256, 56, "iq1_m" },
     };
     for (const TypeInfo& t : k)
         if (t.id == id) return &t;

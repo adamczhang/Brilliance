@@ -186,6 +186,9 @@ struct WeightInfo {
     /* rad_weight_row_order: declared row i is the entry's row row_order[i]; empty is stored
      * order. */
     std::vector<int32_t> row_order;
+    /* A whole single-plane view declared with fewer rows than its source's plane: a row selection
+     * to come (rad_weight_row_order), and the plane's rows it chooses among. 0: none. */
+    int64_t        select_of = 0;
     /* rad_weight_alias: logical zero-copy slice of `alias_of` at `alias_row_off` along dim 0.
      * finish_layouts() verifies layout compatibility and sets `alias_byte_off`. */
     rad_weight     alias_of = 0;
@@ -686,8 +689,8 @@ enum class ReqState { Waiting, Running, Preempted, Finished, Failed, Cancelled }
 
 /* A chat reply's reasoning block by token id, so the engine can count and close it without
  * detokenising; the reply parser reads the same block as text (core/text/chatparse.h). It exists
- * only when both markers are single tokens (`<think>`/`</think>` are on every served model).
- * `close < 0` means no countable block: the reasoning is still split out as text, but is not
+ * when the parser's markers fit the token sequences below.
+ * Without a known close the reasoning is still split out as text, but is not
  * counted and cannot carry a budget.
  *
  * The block starts the reply: open from the first token when the generation prompt opened it
@@ -1358,19 +1361,20 @@ struct Config {
      * the chunk at N tokens on such a step. See Scheduler::step, docs/GUIDE.md. */
     int64_t busy_prefill_chunk = -1;
     double  prefill_interleave_share = 0.25;   /* --prefill-interleave auto[:SHARE] */
-    /* Whether --prefill-interleave was given. Not given, engine bring-up serves auto:1 (decode-only
-     * steps for as long as a chunk step took) except under --deterministic, in KL mode and for a
-     * generator; the Config default 0 is what a Scheduler built directly (tests) gets. */
+    /* Whether --prefill-interleave was given. Not given, engine bring-up serves auto:0.25
+     * (decode-only steps for a quarter of a chunk step's time) except under --deterministic,
+     * in KL mode and for a generator; the Config default 0 is what a Scheduler built directly
+     * (tests) gets. */
     bool    prefill_interleave_set = false;
-    /* --long-prefill-token-threshold: cap a long prefill's chunk at N tokens while other
-     * requests exist. The effective cap is max(N, token budget / eligible requests), so a lone
-     * prefill still gets the whole budget. 0 (default) is off; this is the vLLM-style throttle
-     * that stops one long prompt from taking every token in a mixed step. */
+    /* Optional cap on a long prefill's chunk at N tokens while other requests exist. The
+     * effective cap is max(N, token budget / eligible requests), so a lone prefill still gets
+     * the whole budget. 0 is off; internal tuning only. */
     int64_t long_prefill_token_threshold = 0;
-    int64_t prefill_interleave = 0;    /* --prefill-interleave: decode-only steps between chunks;
+    int64_t prefill_interleave = 0;    /* decode-only steps between chunks;
                                         * -1 auto (Scheduler::interleave_steps) */
-    /* --mixed-step-target-ms: soft duration target for a mixed prefill/decode step. The scheduler
-     * learns an aggregate prefill-row cap from completed mixed steps; 0 keeps the fixed policy. */
+    /* Optional soft duration target for a mixed prefill/decode step. The scheduler learns an
+     * aggregate prefill-row cap from completed mixed steps; 0 keeps the fixed policy. Internal
+     * tuning only. */
     int64_t mixed_step_target_ms = 0;
     /* --chunk-slices: plan one prefill chunk as m layer-sliced sub-steps (S-02). 0 = off, the
      * default; -1 = auto, m from chunk_slice_target_ms and chunk_slice_cost_pct; N > 0 = m itself,
@@ -1400,14 +1404,13 @@ struct Config {
      * before the scheduler evicts cache blocks and preempts a lower-priority running request to
      * make room for it. 0 = fall back on the next step; default 5000 ms. */
     int64_t preempt_wait_ms = 5000;
-    /* --sched-policy: the order admission takes waiting requests in, within one request
-     * priority. Latency (the default) is arrival order. Throughput takes the request with the
-     * least prefill to do first (its prompt less what the prefix cache holds, a host-tier restore
-     * counted at a fraction of a prefill), so sessions whose context is cached go back to decoding
-     * before cold ones evict it. --sched-max-wait-ms bounds the wait: a request waiting that long
-     * goes ahead of every request of its priority. The wait restarts when it is preempted. */
+    /* Admission order within one request priority. Serving defaults to Throughput, which takes
+     * the request with the least prefill to do first (its prompt less what the prefix cache
+     * holds, a host-tier restore counted at a fraction of a prefill), so cached sessions keep
+     * decoding before cold ones evict them. Latency is arrival order (kept for Scheduler unit
+     * tests). --sched-max-wait-ms bounds every request's wait; the wait restarts on preemption. */
     enum class SchedPolicy : uint8_t { Latency, Throughput };
-    SchedPolicy sched_policy = SchedPolicy::Latency;
+    SchedPolicy sched_policy = SchedPolicy::Throughput;
     int64_t     sched_max_wait_ms = 120000;
     int64_t max_seqs = 256;
     int64_t max_ctx = 0;               /* 0 = the model's training context */
@@ -1594,7 +1597,7 @@ struct Config {
      * planes are then a step tall (on Qwen3.8-Flash-Next at a 4096 budget 165 MiB more arena a
      * rank), and the output differs from piece passes at tie level, as a spanned step's at one or
      * two ranks already does. Off (piece): a routed pass a piece. */
-    bool    prefill_span_step = false;
+    bool    prefill_span_step = true;
     /* --prefill-span-min auto|N: the shortest prompt, in tokens, a lone prefill spans for
      * (Scheduler::set_span_min). -1 is auto, which Engine::serve resolves: eight intervals where
      * routed experts are staged from host memory (a spanned step runs at the full plan, which lends
@@ -1612,12 +1615,14 @@ struct Config {
      * the tail snapshot at its own boundary. Output of a cold prompt differs only as another
      * chunking does. */
     bool    prefill_tail_snapshot = true;
-    /* --prefill-span-first on|off: whether a span may start at a prompt's first token (off, the
-     * default: from its second interval on, Scheduler::plan_chunk). On, the first interval is no
+    /* --prefill-tail-64: checkpoint linear state just before a short editable suffix. */
+    bool    prefill_tail_64 = false;
+    /* --prefill-span-first on|off: whether a span may start at a prompt's first token (on, the
+     * default: from its first token; off starts at its second interval, Scheduler::plan_chunk). On, the first interval is no
      * step of its own: its rows read the indexer's selection where the dense pass served them,
      * the same keys below QSA's exactness bound summed in another order, and on routed models the
      * first interval's experts are read once with the span's rows. */
-    bool    prefill_span_first = false;
+    bool    prefill_span_first = true;
     /* Cap on linear-state (or sliding-window) snapshots held at once, for the whole server. The
      * slots are pinned host memory, all allocated at startup and never on the card (spec §7.3).
      * A slot is a sizeable fraction of a gigabyte on a linear-attention model, so raising the cap
@@ -1685,6 +1690,11 @@ struct Config {
     /* Seconds an unused conversation is kept in any tier (VRAM, host memory, its snapshots). 0
      * keeps everything until the memory is needed. */
     int64_t prefix_cache_ttl = 3600;
+    /* Older expired conversations are discarded as usual; when the last cached conversation would
+     * be discarded by the prefix-cache TTL, the idle model is unloaded gracefully instead (draining
+     * it and saving with --prefix-cache-save), so the next request loads the cache back. Off by
+     * default. Needs --prefix-cache-save and a --prefix-cache-ttl above 0. */
+    bool    prefix_cache_ttl_stop = false;
     /* A file the host tier and the snapshot store are written to at a graceful stop and read back
      * from (then unlinked) at the next start, so a restart keeps the cache. Empty is off. Nothing
      * touches it while the server runs (PrefixCache::save). */
@@ -1760,10 +1770,10 @@ struct Config {
     bool    draft_depth0 = false;
     int     draft_probe = 16;
     int     draft_probe_backoff = 0;
-    /* --draft-hybrid: beside a chain draft head, a sequence whose prompt lookup matches at least
-     * --draft-hybrid-match tokens back verifies the lookup's proposal instead of the head's (the
-     * scheduler's hybrid_). Off by default. */
-    bool    draft_hybrid = false;
+    /* Beside a chain draft head, a sequence whose prompt lookup matches at least
+     * draft_hybrid_match tokens back verifies the lookup's proposal instead of the head's (the
+     * scheduler's hybrid_). On by default; a deployment without a chain head turns it off. */
+    bool    draft_hybrid = true;
     int     draft_hybrid_match = 8;
     /* Brilliance, --draft-hybrid-max N (draft-042b): the hybrid's lookup proposes up to N drafts,
      * and the verify window widens to N when that is past the head's depth (the head keeps its
@@ -1942,6 +1952,10 @@ struct Config {
     /* --allow-host, repeatable: Host names the keyless loopback-only routes accept beside the
      * loopback names themselves, for operators who reach the box by another name. */
     std::vector<std::string> allow_hosts;
+    /* Brilliance: --operator-key-env, for a server with no API key: the key a request must carry
+     * to change the server, and the environment variable it was read from. Refused together with
+     * an API key, which already guards every route. */
+    std::string operator_key, operator_key_env;
     /* The DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey
      * switch: the keyless "loopback only" guards stop asking for a loopback socket and a loopback
      * Host (the foreign-Origin refusal stays). Refused together with an API key. */
@@ -2038,6 +2052,9 @@ struct Config {
     int64_t http_max_body_mib = 512;
     int     retry_after_s = 1;
     bool    cors = true;
+    /* Brilliance: --cors-origin, repeatable: the origins whose pages may use this server from a
+     * browser, as server::parse_cors_origin writes them. None: its own pages only. */
+    std::vector<std::string> cors_origins;
     /* --strict-api: refuse unrecognized request JSON keys with HTTP 400 instead of ignoring them
      * and reporting them in X-Radiance-Ignored-Fields. Default false for cross-client compatibility. */
     bool    strict_api = false;

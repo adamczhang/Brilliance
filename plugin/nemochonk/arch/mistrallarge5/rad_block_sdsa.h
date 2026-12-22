@@ -58,6 +58,7 @@
 
 #include <arch/rad_arch.h>
 #include <arch/rad_linear.h>
+#include "rad_ml5_linear.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -242,8 +243,8 @@ struct Sdsa {
 
         /* 1. q | k | v. A rank owns its query heads and the whole K and V head: a span per row part
          * (AttnQ's replicated-KV form). */
-        RAD_ARCH_TRY(qkv.declare(b, nm, g, nm.f("blk.%d.attn_qkv", l), local_q + 2 * kHeadDim,
-                                 embd, RAD_SHARD_ROW, wg,
+        RAD_ARCH_TRY(qkv.declare(b, nm, g, ml5_linear_base(b, nm, l, "attn_qkv"),
+                                 local_q + 2 * kHeadDim, embd, RAD_SHARD_ROW, wg,
                                  { nm.ckpt("%s.wq.weight", ckpt), nm.ckpt("%s.wk.weight", ckpt),
                                    nm.ckpt("%s.wv.weight", ckpt) },
                                  w.in, w.qkv, 0, { local_q, kHeadDim, kHeadDim }));
@@ -303,7 +304,7 @@ struct Sdsa {
                       { w.in.x }, { w.qin.x });
         if (!op_qnorm) return RAD_E_INVAL;
         if (w.qin.cq()) RAD_ARCH_TRY(qin_quant.declare(b, g, w.qin, embd));
-        RAD_ARCH_TRY(idx_wq_b.declare(b, nm, g, nm.f("blk.%d.attn_idx_wq_b", l),
+        RAD_ARCH_TRY(idx_wq_b.declare(b, nm, g, ml5_linear_base(b, nm, l, "attn_idx_wq_b"),
                                       idx_heads * kIdxDim, embd, RAD_SHARD_NONE, wg,
                                       { nm.ckpt("%s.indexer.wq_b.weight", ckpt) }, w.qin, w.iq));
         op_iqq = rw(b, RAD_OP(b, "dsa_quant",
@@ -317,8 +318,8 @@ struct Sdsa {
          * in the checkpoint; §2), k_norm, FP8 per token, into the index cache. */
         Geom bg = g;
         bg.w_bf16 = true;
-        RAD_ARCH_TRY(idx_wkw.declare(b, nm, bg, nm.f("blk.%d.attn_idx_wkw", l), idx_kw, embd,
-                                     RAD_SHARD_NONE, wg,
+        RAD_ARCH_TRY(idx_wkw.declare(b, nm, bg, ml5_linear_base(b, nm, l, "attn_idx_wkw"),
+                                     idx_kw, embd, RAD_SHARD_NONE, wg,
                                      { nm.ckpt("%s.indexer.wk.weight", ckpt),
                                        nm.ckpt("%s.indexer.weights_proj.weight", ckpt) },
                                      w.in, w.kw, 0, { kIdxDim, idx_heads }));
@@ -418,9 +419,9 @@ struct Sdsa {
         RAD_ARCH_TRY(rad_op_reads(b, op_attn, RAD_BUFS(w.iqq, w.iqs, w.gate)));
         if (multi_chunk) RAD_ARCH_TRY(rad_op_reads(b, op_attn, RAD_BUFS(w.cu_step, w.cu_part)));
         if (w.attn.cq()) RAD_ARCH_TRY(attn_quant.declare(b, g, w.attn, local_q));
-        RAD_ARCH_TRY(wo.declare(b, nm, g, nm.f("blk.%d.attn_output", l), embd, local_q,
-                                RAD_SHARD_COL, wg, { nm.ckpt("%s.wo.weight", ckpt) }, w.attn,
-                                w.out));
+        RAD_ARCH_TRY(wo.declare(b, nm, g, ml5_linear_base(b, nm, l, "attn_output"), embd,
+                                local_q, RAD_SHARD_COL, wg, { nm.ckpt("%s.wo.weight", ckpt) },
+                                w.attn, w.out));
         if (g.world > 1 && cfg.reduce_out) {
             op_ar = decl_all_reduce(b, g, w.out);
             if (!op_ar) return RAD_E_INVAL;

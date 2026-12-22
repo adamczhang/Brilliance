@@ -29,6 +29,52 @@ cases load `nano_r4d` ahead of `libr4d`, model what `nemochonk-nano-iq8r-head.re
 run the head-MTP cases on one and two cards, and leave out the FP8-KV cases, which this
 architecture refuses.
 
+## Radiance 2.12.0, 2026-12-21
+
+Stock 2.12.0 stores the streamed FP8-DS KV through `ref_kv_store_fp8ds`, with K and V as one
+`[M, 1, head_dim]` row a token. `libref/ref_sdsa.cpp` here takes stock's `rows_of_n` case for that
+shape, so the reference store serves it; `ref_test`'s streamed FP8-DS case checks it. The rest of
+this folder is unchanged and is rebuilt against ABI 52.
+
+## Draft head linears as stock stores them, 2026-12-20
+
+Stock containers refused to draft here ([issue 48](https://github.com/adamczhang/Brilliance/issues/48)).
+This plugin looked up eight of the MTP head's linears as `mtp.mtp.blk.N.*` (`attn_qkv`,
+`attn_output`, `attn_idx_wq_b`, `attn_idx_wkw`, `ffn_latent_in`, `ffn_latent_out`, `ffn_up_shexp`,
+`ffn_down_shexp`). Stock 2.11.0 stores `mtp.blk.N.*`.
+
+* `arch/mistrallarge5/rad_ml5_linear.h` is Brilliance's own, after the KTQ plugin's helper of the
+  same name. It takes stock's name first and the doubled one where the container holds only that,
+  as the shipped Nano container does. Windows conversions now write stock's names. Earlier
+  Brilliance releases cannot draft from such a file.
+* Stock stores the head's router as `mtp.mtp.blk.N.glm_router.*`, as this plugin does. Leave it.
+* No block was taken from stock for an int8 draft head. On an int8 trunk `ActQ::declare_qs`
+  already gives the shared expert's product its int8 pair, and the down projection quantises its
+  own input, so `ffn_down_shexp` may be IQ8R or BF16, in the head and in the trunk. Stock's
+  `declare_pair` differs only in letting the producer write the codes.
+* `tests/mistrallarge5_test.cpp` covers both spellings and a head with six IQ8R linears
+  (`attn_idx_wkw` and `ffn_latent_out` BF16) on one and two ranks. `tests/declare_matrix_test.cpp`
+  checks that layout's kernel rows. The stock-converted container from the issue (six IQ8R
+  head linears) loaded on one card on 2026-12-20 with 7 draft tokens: drafts were accepted, and
+  chat, a 9.3K-token prompt and a tool call answered correctly.
+* Stock's own `nemochonk-nano-iq8r-head.recipe` also stores an int8 `ffn_latent_out` and
+  `mtp.eh_proj`, and a two-bit `mtp.draft_head`. The Windows plugin reads the int8
+  projections through LinearQ, using the projection's own group for the concatenated
+  input. It scores drafts with the shared output weight. It does not use the optional
+  two-bit reranker. The 1337Hero Nano at a917529abc exercised this path on two cards.
+  Keep the BF16 projection path for earlier containers.
+
+## One trunk scale group, refused by name, 2026-12-20
+
+* `mistrallarge5.cpp` probes the first `gdp_out` after the trunk (`check_trunk_group`) and refuses a
+  container whose int8 `gdp_out` keeps another scale group than the trunk. `GdpQ::declare` skips
+  its own probe when `out.mapped` is set. The KV refusal names BF16 as the cache this plugin serves.
+* This covers the Flash IQ3R-S recipe of Pearcenator/RadianceTP4-Lab: `gdp_out` and
+  `ffn_latent_out` at 128 columns beside the 256-column trunk, and trellis-coded experts. That
+  fork probes a group per linear (`gdp_o_g8`, `ln_g8`, `sff_g8`) and serves the experts with
+  `moe_gemm_iqr`. None of that is taken here. Drop the refusal when it is.
+* `tests/mistrallarge5_test.cpp` checks the refusal on one rank and on four.
+
 ## Nano indexer and optional int8 head, 2026-12-18
 
 Windows port of the supplied [hazyumps/radiance update](https://codeberg.org/hazyumps/radiance/commit/8883f39bbb5f961594788899ed03bab6a591af1f)

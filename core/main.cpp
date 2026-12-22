@@ -259,6 +259,9 @@ static int radiance_main(int argc, char** argv, rad::ppc::RankLink& rank_link) {
         if (!bad.empty()) RAD_WARN("%s", bad.c_str());
         const bool rank_process = std::getenv(rad::ppc::kEnvRank) != nullptr;
 #if defined(_WIN32)
+        if (ppc && !rank_process && fleet.models.size() == 1 &&
+            brl::brt::ppc_identity::detail::default_hybrid_off(fleet.models.front().cfg))
+            RAD_INFO("%s", brl::brt::ppc_identity::detail::kHybridOff);
         if (ppc_rank >= 0 && ppc && !check && !rank_process) {
             RAD_ERR("process-per-card: refusing supervisor dispatch for an incomplete rank invocation");
             return 2;

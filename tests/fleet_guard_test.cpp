@@ -64,6 +64,8 @@ struct FleetConfigCheckTestAccess {
                  "server: and cards: changes need a restart");
         CHECK_EQ(fleet.check("server:\n  trusted-proxy: [127.0.0.1/32]\n" + original, path, &nf),
                  "server: and cards: changes need a restart");
+        CHECK_EQ(fleet.check("server:\n  cors-origin: https://app.example\n" + original, path, &nf),
+                 "server: and cards: changes need a restart");
         CHECK_EQ(fleet.check("scheduler:\n  keepalive: 5s\n" + original, path, &nf),
                  "server: and cards: changes need a restart");
         CHECK(!fleet.check("memory:\n  host-mib: 4096\n" + original, path, &nf).empty());

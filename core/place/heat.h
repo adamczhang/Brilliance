@@ -90,6 +90,19 @@ struct HeatParams {
      * MTP-d3, well above an occasional expert's credit of one or two. Eviction is free (the
      * container is ground truth), so the cost of an admission mistake is one future re-read. */
     float admit_heat = 8.0f;
+
+    /* Whether a pure prefill pass leaves heat untouched (observe(..., prefill=true) updates only
+     * the routing telemetry), so a long prompt does not wash out the decode hot set. This is
+     * Radiance's behaviour and the default here; from 2.12.0 it holds only for a plan with
+     * file-tier units (observe), and a plan whose off-device experts all sit in host memory credits
+     * a prefill pass either way.
+     *
+     * Brilliance's engine load sets it false, which is 2.10.1's behaviour: a prefill pass decays
+     * and credits like any other (still under credit_cap), so the mover follows a long prompt's
+     * routing. Radiance issue #1491: with experts partly in host memory and no P2P (Flash-Next
+     * IQR-V4 TP2 on 2x R9700), a frozen hot set leaves the prompt's experts in host memory and
+     * streams them every pass, about 4x the PCIe bytes and 2x the prefill time at ~113K tokens. */
+    bool freeze_on_prefill = true;
 };
 
 /* A promotion and its matching demotion. The mover issues two transfers, but they are decided
@@ -219,8 +232,10 @@ public:
      * Ctx::last_histogram_reports): 1 for a non-speculative step, n_spec for a draft head. It
      * scales the credit, not the decay, because every layer still decays exactly once a step.
      *
-     * When `prefill` is true (a pure prefill pass), only routing telemetry is updated: heat is
-     * neither decayed nor credited so long prompts do not wash out the decode hot set. */
+     * When `prefill` is true (a pure prefill pass) and the plan holds SSD/file-tier units, only
+     * routing telemetry is updated so bulk NVMe prefills do not wash out the decode hot set. When
+     * off-device experts live in host RAM, prefill credits heat normally so long prompts promote
+     * their active experts into VRAM. */
     void observe(int32_t layer, const int32_t* counts, int32_t n_expert, float weight = 1.0f,
                  bool prefill = false);
     /* The same, sparse: distinct expert ids and their counts. `counts` may be null for one each. */
@@ -313,6 +328,7 @@ public:
 private:
     HeatParams params_;
     bool       enabled_ = false;
+    bool       has_ssd_ = false;
     int32_t    n_layer_ = 0;
     HeatCounters stats_;
     std::vector<Relaxed<uint64_t>> layer_routed_, layer_missed_;

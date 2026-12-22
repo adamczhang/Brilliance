@@ -163,8 +163,24 @@ def config_from(g):
     return cfg
 
 
-def tensors_from(g, stub="I8"):
-    """Yields (name, dtype, shape, nbytes, data or None for a stub)."""
+def ple_key(g, path):
+    """{name: bf16 bytes} of the n-gram key projection, which the Q2_0 build's GGUF holds quantised."""
+    names = [n for n, t in g.tensors.items() if n.endswith(".ple_key.weight") and t.type not in gguflib.FLOAT_TYPES]
+    if not names:
+        return {}
+    if not path:
+        raise SystemExit(f"{names[0]} is quantised in this GGUF: supply the original BF16 projection with --ple-key FILE")
+    if len(names) != 1:
+        raise ValueError("expected a single quantised PLE key")
+    with open(path, "rb") as f:
+        data = f.read(2 * g.tensors[names[0]].count + 1)
+    if len(data) != 2 * g.tensors[names[0]].count:
+        raise SystemExit(f"{path}: {len(data)} bytes, not {names[0]}'s {g.tensors[names[0]].shape} in bf16")
+    return {names[0]: data}
+
+
+def tensors_from(g, stub="I8", plain=None):
+    """Yields (name, dtype, shape, nbytes, data or None for a stub). plain: {name: bf16 bytes} to store in place of blocks."""
     a = "qwen4exp"
     hk = int(g.get(f"{a}.ssm.group_count", 0))
     hv = int(g.get(f"{a}.ssm.time_step_rank", 0))
@@ -176,6 +192,9 @@ def tensors_from(g, stub="I8"):
     for name, t in g.tensors.items():
         if t.type not in gguflib.TYPES:
             raise ValueError(f"{name}: GGUF type {t.type} is not handled")
+        if plain and name in plain:
+            yield name, "BF16", t.shape, len(plain[name]), plain[name]
+            continue
         if t.type not in gguflib.FLOAT_TYPES:
             yield name, stub, t.shape, t.count * {"I8": 1, "BF16": 2}[stub], None
             continue
@@ -270,6 +289,8 @@ def main(argv=None):
     ap.add_argument("--stub-dtype", choices=("I8", "BF16"), default="I8",
                     help="BF16 stubs let the stock bf16 arch plan the skeleton, which checks the "
                          "names, shapes and metadata (rad-convert --plan-only)")
+    ap.add_argument("--ple-key", help="the n-gram key projection as raw bf16, used only when the "
+                                      "GGUF holds it quantised")
     ap.add_argument("--mtp-list", help="`rad-info -v` of a container with the MTP draft head")
     ap.add_argument("--mtp-donor", help="that container, for the head's plain tensors")
     ap.add_argument("--mtp-as-is", action="store_true",
@@ -282,6 +303,7 @@ def main(argv=None):
         ap.error("--mtp-as-is needs --mtp-list and --mtp-donor")
 
     g = gguflib.GGUF(args.gguf)
+    plain = ple_key(g, args.ple_key)
     os.makedirs(args.out, exist_ok=True)
     if os.listdir(args.out):
         sys.exit(f"{args.out} is not empty")
@@ -295,7 +317,7 @@ def main(argv=None):
         if args.mtp_list:
             cfg.update(drafter.config(args.mtp_list))
         json.dump(cfg, f, indent=1)
-    parts = tensors_from(g, args.stub_dtype)
+    parts = tensors_from(g, args.stub_dtype, plain)
     if mm:
         parts = itertools.chain(parts, vision.tensors(mm))
         vision.write(mm, args.out)

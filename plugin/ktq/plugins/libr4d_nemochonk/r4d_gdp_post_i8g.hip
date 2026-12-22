@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Modified for Brilliance on Windows (LLP64: `long` is int64_t).
-/* r4d_gdp_post_i8g.hip -- Fused 4-in-1 GDP post-update kernel for NemoChonk (gfx1201):
- *   1. act_mul (silu(z) * core)
- *   2. per-head RMSNorm (head_v = 64, unit weight, eps)
- *   3. mul_weight (per-channel f32 gain)
- *   4. 128-wide FWHT + symmetric int8 quantization (group = 128 or 256)
+/* r4d_gdp_post_i8g.hip: Fused 4-in-1 GDP post-update kernel for NemoChonk (gfx1201).
+ *   1. act_mul: silu(z) * core
+ *   2. Per-head RMSNorm (head_v = 64, unit weight, eps)
+ *   3. mul_weight: per-channel f32 gain
+ *   4. 128-wide FWHT and symmetric int8 quantization (group = 128 or 256)
  *
- * Replaces 4 separate launches (128 -> 32 launches/step across 32 GDP layers) with 1 chained
- * wave32-register kernel (8 bytes LDS for group=256 scale exchange, 0 spills, bit-exact to
- * the unfused chain).
+ * Replaces four separate launches with one chained wave32 kernel (8 B LDS for group=256).
  */
 
 #include <hip/hip_runtime.h>
@@ -33,7 +31,11 @@ __device__ __forceinline__ float bf_f32(uint16_t h) {
     return bf16_to_f32(h);
 }
 __device__ __forceinline__ float silu_f32(float x) {
+#if __has_builtin(__builtin_amdgcn_exp2f) && __has_builtin(__builtin_amdgcn_rcpf)
+    return x * __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-x * 1.4426950408889634074f));
+#else
     return x / (1.0f + expf(-x));
+#endif
 }
 
 template <int GROUP, class CH>
@@ -49,7 +51,7 @@ void gdp_post_had_quant_i8g_kernel(
     int64_t z_ld, int64_t c_ld, int64_t q_ld, int64_t s_ld, int64_t x_ld,
     float eps)
 {
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
     constexpr int kWaves = (GROUP == 256) ? 2 : 1;
     __shared__ float s_wmax[kWaves];
@@ -173,8 +175,10 @@ extern "C" int r4d_rad_nemo_gdp_post_had_quant_i8g(const RadArgs* a, RadStream s
     }
 
     const int n_groups = (int)(n / grp);
-    const dim3 grid((unsigned)M, (unsigned)n_groups, 1u);
     const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+    const uint32_t w_per_wg = (grp == 256) ? 2u : 1u;
+    const dim3 grid(ch ? (uint32_t)M : r4d_cliff_rows((uint32_t)M, (uint32_t)n_groups, w_per_wg),
+                    (unsigned)n_groups, 1u);
     const hipStream_t st = (hipStream_t)s;
 
     if (grp == 256) {

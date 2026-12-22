@@ -22,6 +22,7 @@
 #include "format/imatrix.h"
 #include "format/quantise.h"
 #include "format/recipe.h"
+#include "build/rad_build.h"
 #include "place/xstats.h"
 #include "plugin/registry.h"
 #include "text/tokenizer.h"
@@ -244,6 +245,11 @@ struct Logical {
     /* the report */
     double  err = -1, err_imp = -1;
 };
+
+/* The `cast` quantiser: it changes a weight's dtype and none of its values. */
+bool is_cast_rule(const CompiledRule* r) {
+    return r && r->q && std::strcmp(r->q->name, "cast") == 0;
+}
 
 RadQuantWeight quant_weight(const Logical& L, const float* importance) {
     RadQuantWeight qw{};
@@ -858,6 +864,9 @@ int main(int argc, char** argv) {
                           file_exists(in + "/rl_agent_config.json") &&
                           file_exists(in + "/encoder/config.json");
     if (laya_dir) ck.set_meta_dir(in + "/encoder");
+    /* The metadata keys the plugin reads, for the report of a GGUF's unread keys below. */
+    static std::set<std::string> meta_reads;
+    meta_record_reads(&meta_reads);
     if (ck.open(in) < 0) return 1;
     if (laya_dir) ck.meta().arch = "laya";
     for (const std::string& f : add_files) {
@@ -1348,10 +1357,24 @@ int main(int argc, char** argv) {
     }
 
     {
-        int64_t n_q = 0, n_kept = 0, n_imp = 0;
-        for (const Logical* L : plan) (L->rule ? n_q : L->src.imported ? n_imp : n_kept)++;
-        RAD_INFO("plan     %zu weight(s): %lld quantised by the recipe, %lld kept as the "
-                 "checkpoint holds them%s", plan.size(), (long long)n_q, (long long)n_kept,
+        /* A `cast` rule re-types a weight and changes none of its values; counting it with the
+         * quantisers' made every recipe that casts a router or a bias report it as quantised. */
+        int64_t n_q = 0, n_cast = 0, n_kept = 0, n_imp = 0;
+        std::set<std::string> cast_to;
+        for (const Logical* L : plan) {
+            if (!L->rule) { (L->src.imported ? n_imp : n_kept)++; continue; }
+            if (!is_cast_rule(L->rule)) { ++n_q; continue; }
+            ++n_cast;
+            for (size_t i = 0; i < L->rule->keys.size() && i < L->rule->vals.size(); ++i)
+                if (L->rule->keys[i] == "dtype") cast_to.insert(L->rule->vals[i]);
+        }
+        std::string casts;
+        for (const std::string& d : cast_to) casts += (casts.empty() ? "" : ", ") + d;
+        RAD_INFO("plan     %zu weight(s): %lld quantised by the recipe, %s%lld kept as the "
+                 "checkpoint holds them%s", plan.size(), (long long)n_q,
+                 n_cast ? fmt("%lld cast by the recipe (to %s), ", (long long)n_cast,
+                              casts.c_str()).c_str() : "",
+                 (long long)n_kept,
                  n_imp ? fmt(", %lld imported from its packed codes", (long long)n_imp).c_str()
                        : "");
         for (const auto& c : compiled) {
@@ -1728,9 +1751,7 @@ int main(int argc, char** argv) {
     auto same_bytes = [](const Logical& a, const Logical& b) {
         const CkptWeight &x = a.src, &y = b.src;
         if (a.expert >= 0 || b.expert >= 0 || x.pieces.empty()) return false;
-        const auto cast = [](const CompiledRule* r) {
-            return r && r->q && std::strcmp(r->q->name, "cast") == 0;
-        };
+        const auto cast = [](const CompiledRule* r) { return is_cast_rule(r); };
         const bool kept = !a.rule && !b.rule;
         const bool cast_alike = cast(a.rule) && cast(b.rule) && a.rule->keys == b.rule->keys &&
                                 a.rule->vals == b.rule->vals;
@@ -1961,6 +1982,17 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    /* Every key of a GGUF is read by the reader, read by the plugin from the copy the reader
+     * passes on, or named here, so a key the conversion has no use for is seen rather than
+     * dropped unnoticed. (A key outside tokenizer.* is still kept in the container as stored.) */
+    meta_record_reads(nullptr);
+    if (ck.is_gguf()) {
+        size_t n = 0;
+        const std::string unread = ck.gguf().unread_summary(meta_reads, &n);
+        if (n)
+            RAD_INFO("%s: %zu metadata key(s) read by neither the reader nor the plugin: %s",
+                     in.c_str(), n, log_sanitize(unread).c_str());
+    }
 
     /* ---------------------------------------------------------------- expert profile */
     if (im.entries().size()) {
@@ -2040,6 +2072,9 @@ int main(int argc, char** argv) {
     }
 
     std::atomic<int64_t> written{0}, reused{reused_inplace}, n_reused{n_inplace};
+#if defined(_WIN32)
+    std::atomic<int64_t> released{0};   /* Brilliance: mapped bytes ckpt_release_pages covered */
+#endif
 
     /* Read `n` rows from `r0` of a checkpoint weight as f32, the rows split across threads. */
     auto rows_f32 = [](const CkptWeight& src, int64_t r0, int64_t n, float* out,
@@ -2050,7 +2085,7 @@ int main(int argc, char** argv) {
     };
 
     /* One weight, start to finish. Its own buffers, so any thread may run it. */
-    auto run_job = [&](const Job& j) -> int {
+    auto convert_job = [&](const Job& j) -> int {
         if (skeleton) { written += j.bytes; return RAD_OK; }
         Logical& L = *j.L;
         const std::string& name = L.src.name;
@@ -2205,6 +2240,15 @@ int main(int argc, char** argv) {
                       humanb(j.bytes).c_str(), c.q->name, L.err);
         return RAD_OK;
     };
+    auto run_job = [&](const Job& j) -> int {
+        const int st = convert_job(j);
+#if defined(_WIN32)
+        /* Brilliance: Windows keeps the pages this weight read in the working set until the
+         * checkpoint closes, so they are released here. A skeleton or reused weight read none. */
+        if (!skeleton && !j.re) released += ckpt_release_pages(j.L->src);
+#endif
+        return st;
+    };
 
     std::vector<size_t> small, large;
     for (size_t i = 0; i < jobs.size(); ++i) {
@@ -2320,6 +2364,9 @@ int main(int argc, char** argv) {
     RAD_INFO("weights  %zu written in %.0f s: %zu a thread each, %zu across every thread",
              jobs.size(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
                               .count(), small.size(), large.size());
+#if defined(_WIN32)
+    RAD_DEBUG("released %lld bytes of mapped checkpoint pages", (long long)released.load());
+#endif
     /* A weight that shares another's planes has the error they were written with. */
     for (auto& [sharer, of] : sharers) {
         sharer->err = of->err;

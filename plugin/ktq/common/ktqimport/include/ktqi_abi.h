@@ -62,8 +62,9 @@
  * ranks: the spans' rows are interleaved runs of the vocabulary, rec_rows / 8 / spans long). Rows past 16 (the f16
  * path's T2 form, the A8 path, INT8 VERIFY) are refused with a span.
  * Version 10: ktqi_actq sandwich norm (pre = "rmsnorm", res = 1): optional post = 1 (weight w_post [K], bf16|f32:
- * post-norm of branch `res` before adding to `x`) and scale = 1 (weight scalar [1], bf16|f32: layer scalar applied to
- * the residual sum before storing `xo` and computing the second rmsnorm). */
+ * post-norm of branch `res` before adding to `x`), optional post_eps (f64: override epsilon for w_post when it
+ * differs from `eps`), and scale = 1 (weight scalar [1], bf16|f32: layer scalar applied to the residual sum before
+ * storing `xo` and computing the second rmsnorm). */
 #ifndef KTQI_ABI_H
 #define KTQI_ABI_H
 
@@ -89,7 +90,7 @@ extern "C" {
 /* operand positions; a launch from before version 3 carries the first KTQI_N_OPD_MIN */
 enum { KTQI_OPD_A = 0, KTQI_OPD_RECORD = 1, KTQI_OPD_SUH = 2, KTQI_OPD_SVH = 3, KTQI_OPD_SUH1 = 4,
        KTQI_OPD_Y = 5, KTQI_OPD_AQ = 6, KTQI_N_OPD = 7, KTQI_N_OPD_MIN = 6 };
-/* ktqi_actq's operands (version 6: up to 6 consumer planes s0..s5; version 9: w_post, scalar) */
+/* ktqi_actq operands (version 6: up to 6 consumer planes s0..s5; version 10: w_post, scalar) */
 enum { KTQI_AQ_X = 0, KTQI_AQ_S0 = 1, KTQI_AQ_OUT = 7, KTQI_AQ_X2 = 8, KTQI_AQ_G = 9, KTQI_AQ_H = 10,
        KTQI_AQ_RES = 11, KTQI_AQ_XO = 12,   /* version 5: the residual add (param res = 1) */
        KTQI_AQ_WPOST = 13, KTQI_AQ_SCALAR = 14,   /* version 10: sandwich post-norm gain and layer scalar */
@@ -215,12 +216,12 @@ static inline int ktqi_aq_res(const RadParam* p, int n_p) {
     const int64_t r = rad_param_geti(p, n_p, "res", 0);
     return r == 0 || r == 1 ? (int)r : -1;
 }
-/* ktqi_actq's sandwich post-norm (version 9): 1 with w_post on branch `res`, 0 without, -1 invalid */
+/* ktqi_actq sandwich post-norm (version 10): 1 with w_post on branch `res`, 0 without, -1 invalid */
 static inline int ktqi_aq_post(const RadParam* p, int n_p) {
     const int64_t r = rad_param_geti(p, n_p, "post", 0);
     return r == 0 || r == 1 ? (int)r : -1;
 }
-/* ktqi_actq's sandwich layer scalar (version 9): 1 with scalar [1] on sum, 0 without, -1 invalid */
+/* ktqi_actq sandwich layer scalar (version 10): 1 with scalar [1] on sum, 0 without, -1 invalid */
 static inline int ktqi_aq_scale(const RadParam* p, int n_p) {
     const int64_t r = rad_param_geti(p, n_p, "scale", 0);
     return r == 0 || r == 1 ? (int)r : -1;
@@ -252,7 +253,9 @@ static inline int ktqi_aq_parse(const RadParam* p, int n_p, int64_t* M, int64_t*
 static inline int ktqi_span_parse(const RadParam* p, int n_p, int64_t N, int64_t* row0, int64_t* rec_rows) {
     *row0 = rad_param_geti(p, n_p, "row0", 0);
     *rec_rows = rad_param_geti(p, n_p, "rec_rows", N);
-    if (*row0 < 0 || *row0 % 128 || *rec_rows % 128 || *row0 + N > *rec_rows) return RAD_E_SHAPE;
+    if (N <= 0 || *rec_rows <= 0 || *row0 < 0 || *row0 % 128 || *rec_rows % 128 ||
+        N > *rec_rows || *row0 > *rec_rows - N)
+        return RAD_E_SHAPE;
     return RAD_OK;
 }
 

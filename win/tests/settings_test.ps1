@@ -17,6 +17,9 @@
   start. Writes under RAD_TEST_TMPDIR (else the system temp folder). Exit 0 when every check holds.
 #>
 $ErrorActionPreference = 'Stop'
+if ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  throw 'Run the settings fixture without elevation so its local update feed applies'
+}
 $win = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $script:failed = 0
 $script:checks = 0

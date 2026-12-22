@@ -2,10 +2,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 C_Tamas
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_upstream_tamas.hip -- Upstream decode/verify kernel ports from StillDeadcode/radiance:
- *   - PR #1455 (C_Tamas): verify_had_rows (wave-local Hadamard-128 INT8 quant, extended to g=256)
+/* r4d_upstream_tamas.hip: Upstream decode/verify kernel ports from StillDeadcode/radiance.
+ *   - PR #1455 (C_Tamas): verify_had_rows (wave-local Hadamard-128 INT8 quant, extended to g=256).
  *   - PR #1456 (C_Tamas): dsp8_merge (1-wave M=1 R=8 row_topk_merge) and proposal_wave
- *                         (parallelized M=1 mtp_couple_propose)
+ *     (parallelized M=1 mtp_couple_propose).
  */
 
 #include <hip/hip_runtime.h>
@@ -359,26 +359,22 @@ extern "C" int r4d_rad_nemo_verify_had_quant_i8g(const RadArgs* a, RadStream str
 
     const long long grp = r4d_geti_or(a, "group", 128);
     if (grp != 128 && grp != 256) return R4D_NO(RAD_E_SHAPE);
-    long long M = 0, K = 0;
-    if (r4d_rows_of(x, &M, &K) != RAD_OK) return R4D_NO(RAD_E_SHAPE);
-    const long long n_param = r4d_geti_or(a, "n", K);
-    if (n_param != K || K < grp || (K % grp) != 0) return R4D_NO(RAD_E_SHAPE);
-    M = std::min<long long>(M, r4d_geti_or(a, "M", M));
-    if (M < 1 || M > 64) return R4D_NO(RAD_E_SHAPE);
-
-    long long qM = 0, qK = 0, sM = 0, sK = 0;
-    if (r4d_rows_of(q, &qM, &qK) != RAD_OK || r4d_rows_of(sc, &sM, &sK) != RAD_OK)
-        return R4D_NO(RAD_E_SHAPE);
+    const long long K = r4d_geti_or(a, "n", x->rank >= 1 ? (long long)x->shape[x->rank - 1] : 0);
+    if (K < grp || (K % grp) != 0) return R4D_NO(RAD_E_SHAPE);
     const long long nkb = K / grp;
-    if (qM < M || qK != K || sM < M || sK != nkb) return R4D_NO(RAD_E_SHAPE);
 
     long long xr = 0, qr = 0, sr = 0;
-    const long long xp = r4d_rows_pitch(x, K, &xr);
-    const long long qp = r4d_rows_pitch(q, K, &qr);
-    const long long sp = r4d_rows_pitch(sc, nkb, &sr);
-    if (xp < K || qp < K || sp < nkb || xp > 65536 || qp > 65536 || sp > 65536 ||
-        xr < M || qr < M || sr < M)
+    const long long xp = r4d_rows_pitch_ge(x, K, &xr);
+    const long long qp = r4d_rows_pitch_ge(q, K, &qr);
+    const long long sp = r4d_rows_pitch_ge(sc, nkb, &sr);
+    if (xp < K || qp < K || sp < nkb || xp > 0xffffffffLL || qp > 0xffffffffLL ||
+        sp > 0xffffffffLL || xr < 1 || qr < 1 || sr < 1)
         return R4D_NO(RAD_E_STRIDE);
+
+    const long long M = std::min<long long>(xr, r4d_geti_or(a, "M", xr));
+    const long long waves = (M <= 8) ? 1 : 2;
+    if (M < 1 || M > 64 || qr < M || sr < M || ((nkb + waves - 1) / waves) > 65535)
+        return R4D_NO(RAD_E_SHAPE);
     if ((xp & 3) || (qp & 3) || !r4d_aligned(x->data, 8) || !r4d_aligned(q->data, 4) ||
         !r4d_aligned(sc->data, 4))
         return R4D_NO(RAD_E_ALIGN);

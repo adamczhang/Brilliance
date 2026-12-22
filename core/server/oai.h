@@ -15,6 +15,7 @@
 #include "sink.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -49,6 +50,10 @@ ApiError err_forbidden(const std::string& why);
 ApiError err_not_implemented(const std::string& what);
 ApiError err_overloaded(const std::string& why);
 ApiError err_internal(const std::string& why);
+/* Brilliance: the refusal for media a decode or its preparation answered `status` for. A full media
+ * budget (RAD_E_FULL, mm/media_budget.h) is the server's state, a 429 to retry, and a client that
+ * left (RAD_E_CANCELLED) a 499; anything else is `param`'s fault, a 400 saying `why`. */
+ApiError err_media(int status, const std::string& param, const std::string& why);
 /* The refusal for a failed gen_lora_acquire: a bad request, 404 for an unknown adapter, 503 for
  * any other failure. */
 ApiError err_lora_acquire(int status, const std::string& why);
@@ -236,6 +241,10 @@ struct OaiLimits {
      * (400), while text is served: a process-per-card job does not carry encoder rows to its
      * followers yet (core/ppc/job.h). */
     std::string media_refusal;
+    /* Brilliance: true while the admission queue is full. Asked before a media or file part is
+     * decoded, so a request that would be refused after the parse is refused before the work.
+     * Empty: never full (a parse that queues nothing, a test). */
+    std::function<bool()> queue_full;
     bool        supports_logprobs = false;
     /* --control-vector-slots: `control_vector` may also be a slot's name. */
     bool        control_vector_names = false;
@@ -261,6 +270,13 @@ struct OaiLimits {
      * template as the effort and leaves enable_thinking alone. Empty for every template that
      * reads enable_thinking, which renders as it always has. */
     std::vector<std::string> template_off_efforts;
+
+    /* The same probe found that a render with enable_thinking = false is the render with it true:
+     * the template never reads the switch. With levels of its own and no word for off, such a
+     * template always reasons (template_always_reasons), and a request for no thinking gets its
+     * lowest level (apply_lowest_effort). False when the probe did not run or the template could
+     * not render. */
+    bool template_ignores_thinking = false;
 
     /* --reasoning-effort-map: a request's effort word replaced by the deployment's before the
      * template sees it, e.g. OpenAI's "high" to a template's "xhigh". */
@@ -338,14 +354,21 @@ void map_reasoning_effort(const OaiLimits& lim, ChatRenderOptions* opt);
  * different render is a level on its own ladder. Anything else (the switch changes the render,
  * the word is refused, or it changes nothing) leaves the word to enable_thinking, so a template
  * that reads the switch is never probed into another behaviour. No model is named: the template
- * answers. */
-std::vector<std::string> probe_off_efforts(const IChatTemplate& chat);
+ * answers. `ignores_switch`, when given, is set true when the two renders with enable_thinking
+ * true and false are the same, false otherwise (OaiLimits::template_ignores_thinking). */
+std::vector<std::string> probe_off_efforts(const IChatTemplate& chat,
+                                           bool* ignores_switch = nullptr);
 
 /* True for the effort words that mean "no thinking": "none", "minimal", and the client alias
  * "off" (sent by llama.cpp and OpenAI-compatible harnesses as an alias of "none"). */
 inline bool is_off_effort(const std::string& word) {
     return word == "none" || word == "minimal" || word == "off";
 }
+
+/* The levels a template is probed for, lowest first (Server::probe_reasoning_efforts), so the first
+ * one it takes is its lowest. `no_think` is Hy4-flash's word for off. */
+inline constexpr const char* kEffortLevels[] = { "low", "medium", "high", "xhigh", "max",
+                                                 "no_think" };
 
 /* An off word ("none", "minimal", or "off") onto a render: the template's own level when it takes
  * the word ("off" follows "none"), enable_thinking = false otherwise. A `reasoning_effort` already
@@ -354,9 +377,35 @@ inline bool is_off_effort(const std::string& word) {
 void apply_off_effort(const std::vector<std::string>& template_off, const std::string& word,
                       bool replace, ChatRenderOptions* opt);
 
+/* True when nothing a request can send turns this template's thinking off: it has reasoning
+ * levels of its own (OaiLimits::reasoning_efforts), never reads enable_thinking, takes neither
+ * "none" nor "minimal" as a level, and has no `no_think` level (apply_no_think_effort). Muse
+ * Glimmer 1.5's KTQ and U5 templates are the two known. False for a template with no levels: one
+ * that ignores the switch and takes any word may belong to a model that never reasons. */
+bool template_always_reasons(const OaiLimits& lim);
+
+/* Brilliance (issue #50): thinking asked off, in any spelling, on a template that always reasons.
+ * Left to the template, the ignored switch renders its default level, which can be its highest
+ * (Muse Glimmer 1.5: xhigh), so asking for none got the most. The render gets the template's
+ * lowest level instead, over any level named beside the off word, and the return is true: the
+ * caller then gives a request without tools that names no thinking budget one of 0. An off word
+ * in the `reasoning_effort` kwarg counts too. False, with `opt` untouched, for every other
+ * template and for a request that does not ask for thinking off. */
+bool apply_lowest_effort(const OaiLimits& lim, ChatRenderOptions* opt);
+
+/* Everything a chat body and the deployment say about thinking, onto `opt`. `effective_effort` is
+ * the level the render is given ("" for none); `lowest` is apply_lowest_effort's answer. The chat
+ * endpoint's reading, shared with /tokenize where the template always reasons. */
+int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions* opt,
+                   std::string* effective_effort, bool* lowest, ApiError* err);
+
 /* What "none" and "minimal" do on this deployment, as a clause for the startup log and for the
- * 400 that lists the levels: they turn thinking off, or are the template's own levels. */
-std::string off_efforts_note(const std::vector<std::string>& template_off);
+ * 400 that lists the levels: they turn thinking off, are the template's own levels, or, where
+ * `always_reasons` (template_always_reasons), get the template's lowest level, named when
+ * `lowest_effort` is known, and without tools a zero thinking budget (apply_lowest_effort). */
+std::string off_efforts_note(const std::vector<std::string>& template_off,
+                             bool always_reasons = false,
+                             const std::string& lowest_effort = std::string());
 
 /* The 400 for a template that refused a render. An effort outside OaiLimits::reasoning_efforts is
  * reported against `reasoning_effort` with the set in `supported`, as OpenAI reports an

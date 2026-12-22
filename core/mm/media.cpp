@@ -1,6 +1,8 @@
 /* media.cpp -- image, video and audio decoding and image encoding through libavformat,
  * libavcodec, libswscale and libswresample. */
 #include "mm/media.h"
+#include "mm/media_budget.h"
+#include "mm/video_work.h"
 
 #include "rad_internal.h"
 
@@ -114,7 +116,7 @@ struct ComScope {
 };
 
 int wic_decode(const uint8_t* data, size_t n, int64_t max_pixels, int32_t* w, int32_t* h,
-               std::vector<uint8_t>* rgba, std::string* why) {
+               std::vector<uint8_t>* rgba, std::string* why, MediaLease* held) {
     if (!data || n == 0) { *why = "empty"; return RAD_E_INVAL; }
     if (n > 0x7fffffffu) { *why = "the image file is larger than 2 GiB"; return RAD_E_INVAL; }
     if (is_jpeg_xl(data, n)) { *why = kJpegXlRefusal; return RAD_E_UNSUPPORTED; }
@@ -150,6 +152,9 @@ int wic_decode(const uint8_t* data, size_t n, int64_t max_pixels, int32_t* w, in
                std::to_string(max_pixels) + "-pixel limit for a source";
         return RAD_E_INVAL;
     }
+    /* Brilliance: the codec has read the header alone so far; its pixels wait for their share of
+     * the media budget (media_budget.h). */
+    RAD_TRY(media_budget().acquire(media_image_cost(W, H), kImageSlots, held, why));
     Com<IWICFormatConverter> cv;
     if (FAILED(fac->CreateFormatConverter(&cv.p)) ||
         FAILED(cv->Initialize(frame.p, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr,
@@ -173,30 +178,36 @@ int wic_decode(const uint8_t* data, size_t n, int64_t max_pixels, int32_t* w, in
 
 bool image_decoder_available() { return true; }
 
-int decode_image(const uint8_t* data, size_t n, int64_t max_pixels, Frame* out, std::string* why) {
+int decode_image(const uint8_t* data, size_t n, int64_t max_pixels, Frame* out, std::string* why,
+                 MediaLease* lease) {
     std::string w;
     if (!why) why = &w;
+    MediaLease held;
     std::vector<uint8_t> rgba;
-    RAD_TRY(wic_decode(data, n, max_pixels, &out->w, &out->h, &rgba, why));
+    RAD_TRY(wic_decode(data, n, max_pixels, &out->w, &out->h, &rgba, why, &held));
     out->rgb.resize(rgba.size() / 4 * 3);
     for (size_t i = 0, o = 0; i < rgba.size(); i += 4, o += 3) {
         out->rgb[o] = rgba[i];
         out->rgb[o + 1] = rgba[i + 1];
         out->rgb[o + 2] = rgba[i + 2];
     }
+    if (lease) *lease = std::move(held);
     return RAD_OK;
 }
 int decode_image_rgba(const uint8_t* data, size_t n, int64_t max_pixels, FrameRGBA* out,
-                      std::string* why) {
+                      std::string* why, MediaLease* lease) {
     std::string w;
     if (!why) why = &w;
-    return wic_decode(data, n, max_pixels, &out->w, &out->h, &out->rgba, why);
+    MediaLease held;
+    RAD_TRY(wic_decode(data, n, max_pixels, &out->w, &out->h, &out->rgba, why, &held));
+    if (lease) *lease = std::move(held);
+    return RAD_OK;
 }
 #else
-int decode_image(const uint8_t*, size_t, int64_t, Frame*, std::string* why) {
+int decode_image(const uint8_t*, size_t, int64_t, Frame*, std::string* why, MediaLease*) {
     return no_decoder(why);
 }
-int decode_image_rgba(const uint8_t*, size_t, int64_t, FrameRGBA*, std::string* why) {
+int decode_image_rgba(const uint8_t*, size_t, int64_t, FrameRGBA*, std::string* why, MediaLease*) {
     return no_decoder(why);
 }
 #endif  /* _WIN32 */
@@ -205,7 +216,7 @@ int encode_image(const uint8_t*, int32_t, int32_t, int32_t, const std::string&, 
     return no_decoder(why);
 }
 int decode_video(const uint8_t*, size_t, SampleFn, const void*, int64_t, Video*,
-                 std::string* why) {
+                 std::string* why, MediaLease*, const VideoLimits*) {
     return no_decoder(why);
 }
 int decode_restoration_clip(const uint8_t*, size_t, int, int, int64_t, std::vector<Frame>*,
@@ -241,6 +252,34 @@ constexpr const char* kFormats =
     "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,flv,ogg,gif,apng,image2pipe,png_pipe,"
     "jpeg_pipe,jpegls_pipe,jpegxl_pipe,webp_pipe,bmp_pipe,tiff_pipe,qoi_pipe,pgm_pipe,ppm_pipe,"
     "pbm_pipe,pam_pipe,gif_pipe,avif,heif";
+
+/* Image-only subset (no mpegts, avi, flv, ogg, matroska, webm): keeps valid JPEGs with
+ * incidental 0x47 bytes at 188-byte intervals from being misprobed as MPEG-TS. */
+constexpr const char* kImageFormats =
+    "mov,mp4,m4a,3gp,3g2,mj2,gif,apng,image2pipe,png_pipe,jpeg_pipe,jpegls_pipe,jpegxl_pipe,"
+    "webp_pipe,bmp_pipe,tiff_pipe,qoi_pipe,pgm_pipe,ppm_pipe,pbm_pipe,pam_pipe,gif_pipe,avif,heif";
+
+/* Explicit demuxer hint for JPEG / JPEG-LS streams starting with SOI (FF D8) so DQT-first JPEGs
+ * bypass container probing; walks markers to distinguish SOF55 (FF F7, JPEG-LS) from JPEG. */
+const AVInputFormat* jpeg_format_hint(const uint8_t* p, size_t n) {
+    if (n < 4 || p[0] != 0xff || p[1] != 0xd8) return nullptr;
+    size_t at = 2;
+    while (at + 2 <= n) {
+        if (p[at] != 0xff) break;
+        const uint8_t m = p[at + 1];
+        if (m == 0xff) { ++at; continue; }
+        if (m == 0x01 || (m >= 0xd0 && m <= 0xd7)) { at += 2; continue; }
+        if (m == 0xf7) return av_find_input_format("jpegls_pipe");
+        if (m == 0xd9 || m == 0xda) break;
+        if (m >= 0xc0 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc)
+            return av_find_input_format("jpeg_pipe");
+        if (at + 4 > n) break;
+        const uint32_t len = ((uint32_t)p[at + 2] << 8) | p[at + 3];
+        if (len < 2 || at + 2 + len > n) break;
+        at += 2 + len;
+    }
+    return av_find_input_format("jpeg_pipe");
+}
 
 /* The size a PNG or JPEG states in its header, read from the bytes: such a picture needs no
  * stream probe. avformat_find_stream_info decodes the whole picture once to learn its size and the
@@ -352,9 +391,11 @@ struct Input {
         }
     }
 
-    /* `max_pixels` > 0 makes the decoder refuse a larger picture itself. */
+    /* `max_pixels` > 0 makes the decoder refuse a larger picture itself. Brilliance: `held` is the
+     * caller's share of the media budget, raised here for the stream probe, which may decode a
+     * frame before its size is known. */
     int open(const uint8_t* data, size_t n, bool want_decoder, std::string* why,
-             int64_t max_pixels = 0) {
+             int64_t max_pixels, MediaLease* held, bool image_only = false) {
 #if defined(_WIN32)
         /* Brilliance: no JPEG XL decoder in this FFmpeg (media.h). */
         if (is_jpeg_xl(data, n)) { *why = kJpegXlRefusal; return RAD_E_UNSUPPORTED; }
@@ -370,9 +411,10 @@ struct Input {
         fmt->pb = avio;
         fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
         AVDictionary* opts = nullptr;
-        av_dict_set(&opts, "format_whitelist", kFormats, 0);
+        av_dict_set(&opts, "format_whitelist", image_only ? kImageFormats : kFormats, 0);
         av_dict_set(&opts, "protocol_whitelist", "", 0);
-        int e = avformat_open_input(&fmt, nullptr, nullptr, &opts);
+        const AVInputFormat* hint = image_only ? jpeg_format_hint(data, n) : nullptr;
+        int e = avformat_open_input(&fmt, nullptr, hint, &opts);
         av_dict_free(&opts);
         if (e < 0) {
             fmt = nullptr;   /* freed by a failed open */
@@ -381,6 +423,8 @@ struct Input {
         }
         still = want_decoder && still_size(fmt->iformat, data, n, &still_w, &still_h);
         if (!still) {
+            const int64_t probe_cost = media_probe_cost(max_pixels);
+            if (held->bytes() < probe_cost) RAD_TRY(media_budget().resize(held, probe_cost, why));
             /* Bound the internal decoder avformat_find_stream_info opens so decompression bombs
              * in non-PNG/JPEG formats (APNG, GIF, WebP, TIFF, MP4, WebM) cannot allocate GiBs
              * before max_pixels is enforced, and keep probing single-threaded (avoiding
@@ -524,9 +568,13 @@ int keep_aac_packet(AacTrack& track, AVPacket* pkt, std::string* why) {
  *
  * An empty packet repeats the previous frame (Ogg Theora stores an unchanged frame this way).
  * The decoder would read it as end of stream, so it is passed to `keep` as another copy of the
- * last frame instead, keeping indices and length consistent with the stated frame count. */
+ * last frame instead, keeping indices and length consistent with the stated frame count.
+ *
+ * Brilliance: every packet read is counted in `work`, which ends the loop past its limit or once
+ * the client has left. */
 template <class Keep>
-int decode_frames(Input& in, Keep&& keep, std::string* why, AacTrack* audio = nullptr) {
+int decode_frames(Input& in, Keep&& keep, std::string* why, VideoWork* work,
+                  AacTrack* audio = nullptr) {
     AVPacket* pkt = av_packet_alloc();
     AVFrame*  frm = av_frame_alloc();
     AVFrame*  last = av_frame_alloc();
@@ -545,6 +593,7 @@ int decode_frames(Input& in, Keep&& keep, std::string* why, AacTrack* audio = nu
         if (!flushing) {
             int r = 0;
             if (!pending_pkt) r = av_read_frame(in.fmt, pkt);
+            if (!pending_pkt && r >= 0 && (st = work->packet(why)) < 0) break;
             if (!pending_pkt && r == AVERROR_EOF) {
                 const int s = avcodec_send_packet(in.dec, nullptr);
                 if (s != AVERROR(EAGAIN)) {
@@ -615,14 +664,20 @@ int decode_frames(Input& in, Keep&& keep, std::string* why, AacTrack* audio = nu
 
 constexpr int kMaxSourceSide = 32768;
 
+/* Brilliance: what opening a container is charged before anything of its size is known: the
+ * demuxer's own buffers. */
+constexpr int64_t kOpenCost = (int64_t)4 << 20;
+
 template <class Out, class ConvertFn>
 int decode_image_impl(const uint8_t* data, size_t n, int64_t max_pixels, Out* out,
-                      std::string* why, ConvertFn&& convert) {
+                      std::string* why, MediaLease* lease, ConvertFn&& convert) {
     std::string w;
     if (!why) why = &w;
     if (!data || n == 0) { *why = "empty"; return RAD_E_INVAL; }
+    MediaLease held;   /* Brilliance: released last, after every decoder object below */
+    RAD_TRY(media_budget().acquire(kOpenCost, kImageSlots, &held, why));
     Input in;
-    RAD_TRY(in.open(data, n, true, why, max_pixels));
+    RAD_TRY(in.open(data, n, true, why, max_pixels, &held, /*image_only=*/true));
     const AVCodecParameters* cp = in.fmt->streams[in.stream]->codecpar;
     const int hw = in.still ? in.still_w : cp->width, hh = in.still ? in.still_h : cp->height;
     if (hw <= 0 || hh <= 0) { *why = "the image has no size"; return RAD_E_INVAL; }
@@ -636,6 +691,9 @@ int decode_image_impl(const uint8_t* data, size_t n, int64_t max_pixels, Out* ou
                ", over the server's " + std::to_string(max_pixels) + "-pixel limit for a source";
         return RAD_E_INVAL;
     }
+    int64_t charged = media_image_cost(hw, hh);
+    RAD_TRY(media_budget().resize(&held, charged, why));
+    VideoWork work;
     SwsContext* sws = nullptr;
     bool got = false;
     const int s = decode_frames(in, [&](int64_t, const AVFrame* f) -> int {
@@ -646,26 +704,29 @@ int decode_image_impl(const uint8_t* data, size_t n, int64_t max_pixels, Out* ou
             *why = "the decoded image is larger than the server's pixel limit";
             return RAD_E_INVAL;
         }
+        RAD_TRY(media_cover(&held, &charged, media_image_cost(f->width, f->height), why));
         const int c = convert(f, &sws, out, why);
         if (c < 0) return c;
         got = true;
         return 1;
-    }, why);
+    }, why, &work);
     sws_freeContext(sws);
     if (s < 0) return s;
     if (!got) { *why = "the image decoded to no frame"; return RAD_E_INVAL; }
+    if (lease) *lease = std::move(held);
     return RAD_OK;
 }
 
 }  /* namespace */
 
-int decode_image(const uint8_t* data, size_t n, int64_t max_pixels, Frame* out, std::string* why) {
-    return decode_image_impl(data, n, max_pixels, out, why, to_rgb);
+int decode_image(const uint8_t* data, size_t n, int64_t max_pixels, Frame* out, std::string* why,
+                 MediaLease* lease) {
+    return decode_image_impl(data, n, max_pixels, out, why, lease, to_rgb);
 }
 
 int decode_image_rgba(const uint8_t* data, size_t n, int64_t max_pixels, FrameRGBA* out,
-                      std::string* why) {
-    return decode_image_impl(data, n, max_pixels, out, why, to_rgba);
+                      std::string* why, MediaLease* lease) {
+    return decode_image_impl(data, n, max_pixels, out, why, lease, to_rgba);
 }
 
 /* One picture through one encoder: convert to the encoder's pixel format (swscale; full-range
@@ -781,10 +842,16 @@ int encode_image(const uint8_t* px, int32_t w, int32_t h, int32_t ch, const std:
 }
 
 int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* user,
-                 int64_t max_pixels, Video* out, std::string* why) {
+                 int64_t max_pixels, Video* out, std::string* why, MediaLease* lease,
+                 const VideoLimits* limits) {
     std::string w;
     if (!why) why = &w;
     if (!data || n == 0) { *why = "empty"; return RAD_E_INVAL; }
+    /* Brilliance: the share of the media budget this decode holds (media_budget.h) and the work it
+     * may do (video_work.h), across both passes below. */
+    MediaLease held;
+    RAD_TRY(media_budget().acquire(kOpenCost, kVideoSlots, &held, why));
+    VideoWork work(limits ? *limits : VideoLimits{});
 
     /* Frame count first, since the sample choice depends on it. A container that does not state
      * it is demuxed once without decoding to count packets (one per frame for the codecs requests
@@ -792,7 +859,7 @@ int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* use
     VideoInfo info;
     {
         Input probe;
-        RAD_TRY(probe.open(data, n, false, why, max_pixels));
+        RAD_TRY(probe.open(data, n, false, why, max_pixels, &held));
         const AVStream* st = probe.fmt->streams[probe.stream];
         info.w = st->codecpar->width;
         info.h = st->codecpar->height;
@@ -804,11 +871,14 @@ int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* use
             AVPacket* pkt = av_packet_alloc();
             if (!pkt) { *why = "out of memory"; return RAD_E_NOMEM; }
             int64_t c = 0;
-            while (av_read_frame(probe.fmt, pkt) >= 0) {
-                if (pkt->stream_index == probe.stream) ++c;
+            int s = RAD_OK;
+            while (s >= 0 && av_read_frame(probe.fmt, pkt) >= 0) {
+                s = work.packet(why);
+                if (s >= 0 && pkt->stream_index == probe.stream) s = work.counted(++c, why);
                 av_packet_unref(pkt);
             }
             av_packet_free(&pkt);
+            if (s < 0) return s;
             info.n_frames = c;
         }
     }
@@ -830,72 +900,54 @@ int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* use
     if (out->index.empty()) { *why = "no frames were sampled"; return RAD_E_INVAL; }
     /* Bound cumulative decoded RGB24 memory across all sampled frames so a high-resolution video
      * (or a short stream with a forged nb_frames header) cannot amplify into tens of GiB. */
-    constexpr int64_t kMaxVideoTotalBytes = 2LL << 30;
+    const int64_t rgb_limit = work.limits().rgb_bytes;
     const int64_t est_frame_bytes = (int64_t)info.w * info.h * 3;
-    if (est_frame_bytes > 0 && (int64_t)out->index.size() > kMaxVideoTotalBytes / est_frame_bytes) {
+    if (est_frame_bytes > 0 && (int64_t)out->index.size() > rgb_limit / est_frame_bytes) {
         *why = "the video's " + std::to_string(out->index.size()) + " sampled " +
                std::to_string(info.w) + "x" + std::to_string(info.h) +
-               " frames exceed the server's 2 GiB decoded video memory limit";
+               " frames exceed the server's " + std::to_string(rgb_limit >> 20) +
+               " MiB decoded video memory limit";
         return RAD_E_INVAL;
     }
-    out->frames.assign(out->index.size(), Frame{});
+    /* Brilliance: a video whose last sampled frame lies past the decode limit is refused before
+     * the decode, and one within it waits for the room its kept frames take. Opening it again
+     * probes one frame more, so the share covers that too. */
+    RAD_TRY(work.plan(out->index.back(), info.w, info.h, why));
+    const int64_t n_kept = (int64_t)out->index.size();
+    int64_t charged = std::max<int64_t>(media_video_cost(n_kept, info.w, info.h),
+                                        media_probe_cost(max_pixels));
+    RAD_TRY(media_budget().resize(&held, charged, why));
+    FrameSampler kept(out, rgb_limit);
 
     Input in;
-    RAD_TRY(in.open(data, n, true, why, max_pixels));
+    RAD_TRY(in.open(data, n, true, why, max_pixels, &held));
     SwsContext* sws = nullptr;
-    size_t next = 0;
-    int64_t last_kept = -1;
-    int64_t total_rgb_bytes = 0;
     const int s = decode_frames(in, [&](int64_t i, const AVFrame* f) -> int {
         if (f->width <= 0 || f->height <= 0 || f->width > kMaxSourceSide ||
             f->height > kMaxSourceSide || (int64_t)f->width * f->height > max_pixels) {
             *why = "a frame is larger than the server's pixel limit";
             return RAD_E_INVAL;
         }
-        /* A frame may be sampled twice when the stream is shorter than its header says; each
-         * slot naming this index takes a copy. */
-        bool converted = false;
-        const int64_t fbytes = (int64_t)f->width * f->height * 3;
-        while (next < out->index.size() && out->index[next] == i) {
-            if (total_rgb_bytes + fbytes > kMaxVideoTotalBytes) {
-                *why = "decoded video frames exceed the server's 2 GiB memory limit";
-                return RAD_E_INVAL;
-            }
-            if (!converted) {
-                const int c = to_rgb(f, &sws, &out->frames[next], why);
-                if (c < 0) return c;
-                converted = true;
-            } else {
-                out->frames[next] = out->frames[next - 1];
-            }
-            total_rgb_bytes += fbytes;
-            last_kept = (int64_t)next;
-            ++next;
-        }
-        return next >= out->index.size() ? 1 : 0;
-    }, why);
+        RAD_TRY(work.frame(f->width, f->height, why));
+        RAD_TRY(media_cover(&held, &charged, media_video_cost(n_kept, f->width, f->height), why));
+        return kept.take(i, f->width, f->height,
+                         [&](Frame* to, std::string* y) { return to_rgb(f, &sws, to, y); }, why);
+    }, why, &work);
     sws_freeContext(sws);
     if (s < 0) return s;
-    if (last_kept < 0) { *why = "the video decoded to no frame"; return RAD_E_INVAL; }
-    /* A stream shorter than its header leaves the last sampled indices unreached. They take the
-     * last decoded frame, as a reader that clamps an index past the end would. */
-    const int64_t tail_fbytes = (int64_t)out->frames[(size_t)last_kept].rgb.size();
-    for (size_t k = next; k < out->index.size(); ++k) {
-        if (total_rgb_bytes + tail_fbytes > kMaxVideoTotalBytes) {
-            *why = "decoded video frames exceed the server's 2 GiB memory limit";
-            return RAD_E_INVAL;
-        }
-        out->frames[k] = out->frames[(size_t)last_kept];
-        total_rgb_bytes += tail_fbytes;
-    }
+    RAD_TRY(kept.finish(why));
+    if (lease) *lease = std::move(held);
     return RAD_OK;
 }
 
 int decode_restoration_clip(const uint8_t* data, size_t n, int max_frames, int max_side,
                             int64_t decoder_pixel_limit, std::vector<Frame>* frames,
                             int* fps_num, int* fps_den, std::string* why, std::shared_ptr<AacTrack>* audio) {
+    MediaLease held;   /* Brilliance: media_budget.h */
+    RAD_TRY(media_budget().acquire(kOpenCost, kVideoSlots, &held, why));
+    VideoWork work;
     Input in;
-    RAD_TRY(in.open(data, n, true, why, decoder_pixel_limit));
+    RAD_TRY(in.open(data, n, true, why, decoder_pixel_limit, &held));
     std::shared_ptr<AacTrack> track;
     if (in.fmt->nb_streams > 1) {
         if (!audio || in.fmt->nb_streams != 2) {
@@ -932,6 +984,8 @@ int decode_restoration_clip(const uint8_t* data, size_t n, int max_frames, int m
         *why = "source dimensions or frame count exceed the restoration model limit";
         return RAD_E_SHAPE;
     }
+    int64_t charged = media_video_cost(st->nb_frames > 0 ? st->nb_frames : max_frames, w, h);
+    RAD_TRY(media_budget().resize(&held, charged, why));
     const auto rate = st->avg_frame_rate, tb = st->time_base;
     if (rate.num <= 0 || rate.den <= 0 || tb.num <= 0 || tb.den <= 0) {
         *why = "video upscaling requires a known constant frame rate";
@@ -966,6 +1020,7 @@ int decode_restoration_clip(const uint8_t* data, size_t n, int max_frames, int m
             *why = "video exceeds the frame limit or changes dimensions";
             return RAD_E_SHAPE;
         }
+        RAD_TRY(media_cover(&held, &charged, media_video_cost(i + 1, w, h), why));
         const int64_t next = av_rescale_q(i + 1, period, tb);
 #if LIBAVUTIL_VERSION_MAJOR >= 58
         const auto duration = f->duration;
@@ -991,7 +1046,7 @@ int decode_restoration_clip(const uint8_t* data, size_t n, int max_frames, int m
         end = next;
         last_duration_known = duration > 0;
         return to_rgb(f, &sws, &decoded.emplace_back(), why);
-    }, why, track.get());
+    }, why, &work, track.get());
     sws_freeContext(sws);
     if (status < 0) return status;
     if (decoded.empty() || (st->nb_frames > 0 && size_t(st->nb_frames) != decoded.size()) ||
@@ -1099,6 +1154,9 @@ int decode_audio(const uint8_t* data, size_t n, int32_t rate, int64_t max_sample
     if (!why) why = &w;
     out->clear();
     if (rate <= 0 || max_samples <= 0) { *why = "no sample rate or length to decode to"; return RAD_E_INVAL; }
+    MediaLease held;   /* Brilliance: media_budget.h */
+    RAD_TRY(media_budget().acquire(kOpenCost, kAudioSlots, &held, why));
+    VideoWork work;
     AudioIn in;
     RAD_TRY(in.open(data, n, why));
     AVCodecContext* dec = in.dec;
@@ -1113,6 +1171,15 @@ int decode_audio(const uint8_t* data, size_t n, int32_t rate, int64_t max_sample
                std::to_string(dec->sample_rate) + " Hz)";
         return RAD_E_INVAL;
     }
+    /* Brilliance: charged for the length the container states, or the longest this call returns
+     * when it states none, and for what the samples really take past that as they come. */
+    const int64_t frame_cost = (int64_t)sizeof(float) * (1 + (out_channels > 1 ? out_channels : 1));
+    int64_t charged = max_samples;
+    if (in.fmt->duration > 0) {
+        const double stated = ((double)in.fmt->duration / AV_TIME_BASE + 1.0) * rate;
+        if (stated < (double)max_samples) charged = (int64_t)stated;
+    }
+    RAD_TRY(media_budget().resize(&held, media_bytes(charged, frame_cost), why));
     /* Kept channels are gathered interleaved and laid channel-major at the end. */
     const bool keep = out_channels > 1 && channels == out_channels;
     std::vector<float> il;
@@ -1148,6 +1215,13 @@ int decode_audio(const uint8_t* data, size_t n, int32_t rate, int64_t max_sample
             cur_src = nullptr;
             cur_in = 0;
             if (got == 0) break;
+            if (frames() + got > charged) {
+                /* A minute more at a time. */
+                int64_t bytes = media_bytes(charged, frame_cost);
+                const int64_t more = charged + (int64_t)rate * 60 + got;
+                RAD_TRY(media_cover(&held, &bytes, media_bytes(more, frame_cost), why));
+                charged = more;
+            }
             for (int i = 0; i < got && frames() < max_samples; ++i) {
                 if (keep) {
                     il.insert(il.end(), buf.begin() + (size_t)i * channels,
@@ -1179,6 +1253,8 @@ int decode_audio(const uint8_t* data, size_t n, int32_t rate, int64_t max_sample
             if (e < 0) {
                 avcodec_send_packet(dec, nullptr);   /* drain */
                 done = true;
+            } else if ((st = work.packet(why)) < 0) {
+                break;
             }
         }
         if (!done) {

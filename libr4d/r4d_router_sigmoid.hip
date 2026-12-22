@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <mutex>
 
@@ -550,7 +551,7 @@ template <int OWN>
 __device__ __forceinline__ int r4d_router_sigmoid_row_bias_s32(
     const float* logits, const float (&b)[OWN], int* __restrict__ ids,
     float* __restrict__ weights, long long lp, long long ip, long long wp, int r, int ne, int k, int norm,
-    float factor, int lane) {
+    float factor, int lane, int bias_on_logits) {
     const float* row_lg = logits + (long long)r * lp;
     float p[OWN];
     uint32_t rk[OWN];
@@ -562,8 +563,9 @@ __device__ __forceinline__ int r4d_router_sigmoid_row_bias_s32(
 #pragma unroll
     for (int i = 0; i < OWN; ++i) {
         const int e = lane + 32 * i;
-        p[i] = r4d_fast_sigmoid(p[i]);
-        rk[i] = (e < ne) ? router_rank_u32(p[i] + b[i]) : 0u;
+        const float logit = p[i];
+        p[i] = r4d_fast_sigmoid(logit);
+        rk[i] = (e < ne) ? router_rank_u32((bias_on_logits ? logit : p[i]) + b[i]) : 0u;
     }
     return r4d_router_select_tree_store<OWN, true>(rk, p, ids, weights, ip, wp, r, k, norm, factor,
                                                    lane);
@@ -706,7 +708,7 @@ template <int OWN, class CH = R4dUnchained>
 __global__ void __launch_bounds__(128) router_sigmoid_wave_kernel(
     const float* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ ids,
     float* __restrict__ weights, long long lp, long long bp, long long ip, long long wp, int m, int ne, int k,
-    int norm, float factor) {
+    int norm, float factor, int bias_on_logits) {
     const int lane = (int)(threadIdx.x & 31u);
     const int r = (int)(blockIdx.x * 4u + (threadIdx.x >> 5));
     float b[OWN];
@@ -714,7 +716,7 @@ __global__ void __launch_bounds__(128) router_sigmoid_wave_kernel(
     if (CH::on) r4d_chain_wait_vec();
     if (r < m)
         (void)r4d_router_sigmoid_row_bias_s32<OWN>(logits, b, ids, weights, lp, ip, wp, r, ne, k,
-                                                   norm, factor, lane);
+                                                   norm, factor, lane, bias_on_logits);
     if (CH::on) r4d_chain_done();
 }
 
@@ -1913,6 +1915,15 @@ struct RsgInst {
 std::mutex g_rsg_mu;
 std::map<int, RsgCtrBlock> g_rsg_blocks;
 
+/* Brilliance: router_sigmoid_topk's `bias_space` (as libgeneric's gen_router.hip reads it). "score",
+ * the default, selects on sigmoid(logit) + bias; "logit" (NemoChonk Flash) on logit + bias. The
+ * weights are the unbiased sigmoid scores either way. */
+int r4d_router_bias_space(const RadArgs* a, int* on_logits) {
+    const char* s = r4d_gets(a, "bias_space");
+    *on_logits = s && !std::strcmp(s, "logit") ? 1 : 0;
+    return !s || !*s || *on_logits || !std::strcmp(s, "score") ? RAD_OK : RAD_E_UNSUPPORTED;
+}
+
 }  // namespace
 
 extern "C" int r4d_rad_router_sigmoid_topk(const RadArgs* a, RadStream stream) {
@@ -1931,6 +1942,9 @@ extern "C" int r4d_rad_router_sigmoid_topk(const RadArgs* a, RadStream stream) {
         bias.stride[0] < 1)
         return R4D_NO(RAD_E_SHAPE);
     const int norm = (int)(r4d_geti_or(a, "norm", 0) != 0);
+    int bias_on_logits = 0;
+    const int brc = r4d_router_bias_space(a, &bias_on_logits);
+    if (brc != RAD_OK) return R4D_NO(brc);
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     const long long m = lg.shape[0];
     const uint32_t blocks = r4d_cliff_rows((uint32_t)((m + 3) / 4), 1u, 4u);
@@ -1941,13 +1955,14 @@ extern "C" int r4d_rad_router_sigmoid_topk(const RadArgs* a, RadStream stream) {
                                : router_sigmoid_wave_kernel<9, R4dUnchained>),
                         grid, dim3(128), 0, (const float*)lg.data, (const float*)bias.data,
                         (int*)ids.data, (float*)w.data, lg.stride[0], bias.stride[0],
-                        ids.stride[0], w.stride[0], (int)m, (int)ne, (int)k, norm, factor);
+                        ids.stride[0], w.stride[0], (int)m, (int)ne, (int)k, norm, factor,
+                        bias_on_logits);
     return R4D_EMIT(stream,
                     (chain ? router_sigmoid_wave_kernel<16, r4dchain>
                            : router_sigmoid_wave_kernel<16, R4dUnchained>),
                     grid, dim3(128), 0, (const float*)lg.data, (const float*)bias.data,
                     (int*)ids.data, (float*)w.data, lg.stride[0], bias.stride[0], ids.stride[0],
-                    w.stride[0], (int)m, (int)ne, (int)k, norm, factor);
+                    w.stride[0], (int)m, (int)ne, (int)k, norm, factor, bias_on_logits);
 }
 
 extern "C" int r4d_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream stream) {

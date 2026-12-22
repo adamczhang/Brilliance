@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# plugins/museglimmer_ktq/CMakeLists.txt -- Meta Muse Glimmer 1.0 / 1.5 dense KTQ architecture plugin (ABI 51).
+# plugins/museglimmer_ktq/CMakeLists.txt -- Meta Muse Glimmer 1.0 / 1.5 dense KTQ architecture plugin (ABI 52).
 
 rad_add_plugin(museglimmer_ktq architectures
   SOURCES museglimmer_ktq.cpp

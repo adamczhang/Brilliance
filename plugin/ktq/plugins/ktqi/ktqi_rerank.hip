@@ -18,6 +18,7 @@
 //
 // The arithmetic and order are ktqi_rerank.h's; rerank_ref.c computes the same bits on the host. The one codebook (mad):
 // q = bytesum((state A + B) & 0x3F3F3F3F) - 126, the grid index, x the grid step after the sum.
+#include <cstring>
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include <math.h>
@@ -252,7 +253,8 @@ __global__ __launch_bounds__(256) void rr_sort(KtqiRerankCall c) {
 
 extern "C" int ktqi_rerank_rotate_rows(const KtqiRerankCall* c, uint16_t* out, void* stream) {
   if (!c || !out || c->M < 1 || c->K % 128) return RAD_E_SHAPE;
-  KtqiRerankCall arg = *c;
+  KtqiRerankCall arg;
+  std::memcpy(&arg, c, sizeof arg);
   uint16_t* dst = out;
   void* kargs[] = {&arg, &dst};
   return hipLaunchKernel((const void*)rr_rotate_only, dim3((unsigned)c->M), dim3(256), kargs, 0,
@@ -270,7 +272,8 @@ extern "C" int ktqi_launch_rerank(const KtqiRerankCall* c, void* stream) {
   if (lds > 65536) return RAD_E_SHAPE;
   const dim3 grid((unsigned)c->R, (unsigned)c->M);
   const bool use_chain = c->chain != 0 && c->M <= KTQI_CHAIN_MAX_M;
-  KtqiRerankCall arg = *c;
+  KtqiRerankCall arg;
+  std::memcpy(&arg, c, sizeof arg);
   void* kargs[] = {&arg};
   const void* score_fn = nullptr;
   switch (c->cb) {

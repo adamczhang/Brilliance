@@ -38,7 +38,8 @@ refused with 503, naming the hold, instead of moving it; `/admin/fleet` and `/v1
 SIGHUP re-reads the file: changed models reload,
 removed ones leave, added ones register, and a `server:` or `cards:` change needs a restart.
 Changing `memory.card-headroom-mib` also needs a restart because the loaded pools keep their split.
-Without an api key these answer loopback callers only. Every model on one card runs its own queues
+Without an API key these take the operator key (`server.operator-key-env`), including
+`/admin/fleet` on loopback. Every model on one card runs its own queues
 beside the others (MULTIMODEL.md §9 has the measurement against taking turns).
 
 ### The default listen address (guide §4.1)
@@ -218,9 +219,9 @@ the clear and the restore moved to issue time, one more run of the same lane was
 ranges (`c1` 71.6 tok/s, `c8` 305.5, arrival TTFT 2.076 s beside one decoder and 2.367 s beside
 four), so the two duties cost nothing where they are now done.
 
-Served default: `prefill-interleave: auto:1` (below), so decoding sessions keep about half their
-rate while prompts prefill; `deterministic: true`, KL mode and generators keep 0, and an explicit `N`
-or `auto[:SHARE]` is kept as given. Measured on Qwen3.8-Flash-Next (fp8, TP2, MTP 3, 8 sessions
+Served default: `prefill-interleave: auto:0.25` (below), so decode-only steps between chunks take about
+a quarter of a chunk step's time; `deterministic: true`, KL mode and generators keep 0, and an explicit `N`
+or `auto[:SHARE]` is kept as given. `auto:1`, the default before Radiance 2.12, measured on Qwen3.8-Flash-Next (fp8, TP2, MTP 3, 8 sessions
 decoding beside 64K prompts): 12.3 -> 40.9 decode tokens/s a session, aggregate prefill 3.7K ->
 1.8K tokens/s, time to first token 17 -> 36 s. `prefill-interleave: 0` restores the old schedule.
 
@@ -372,7 +373,14 @@ takes are logged and published on `/server_info` as `capabilities.reasoning_effo
 server's own `none` and `minimal`; `null` when the template takes any word). `none` and `minimal` set
 `enable_thinking` false, which is how most templates turn thinking off. A template that does not read
 `enable_thinking` and has the two words on its own ladder (found by rendering it at startup, and said
-in the log) gets the word as its `reasoning_effort` instead. A request outside the set
+in the log) gets the word as its `reasoning_effort` instead. A template with neither, no `enable_thinking`
+and neither word on its ladder (Muse Glimmer 1.5's KTQ and U5 templates), always reasons, and the
+startup log says so ("this model always reasons ..."). Every way of asking such a model for no thinking
+(`none`, `minimal`, `enable_thinking: false`, Responses `reasoning.effort: none`, Messages
+`thinking.type: disabled`) gets the template's lowest level and a thinking budget of 0, unless the
+request names a budget of its own. A request with tools gets the lowest level only: closing the
+reasoning at once writes the template's closer, which opens the user's channel, and the reply is then
+text instead of a tool call (three of three on h650). A request outside the set
 gets a 400 with `param: "reasoning_effort"`, `code: "unsupported_value"` and the set in
 `error.supported`.
 
@@ -476,7 +484,7 @@ block or a message frame, the constraint applies to the answer, after the reason
 format it is the whole reply.
 
 **Fields the server does not know** are ignored, as before, and now named in the response header
-`X-Radiance-Ignored-Fields` (also readable by a page on another origin when CORS is on).
+`X-Radiance-Ignored-Fields` (also readable by a page whose origin `server.cors-origin` lists).
 `server.strict-api: true` (`--strict-api`) refuses them with a 400 naming the field instead.
 
 ### Reasoning bounds per effort (guide §4.9)
@@ -710,7 +718,31 @@ Stop) and `POST /admin/reload`. So do the paths of this machine in otherwise ope
 `/server_info`, which a stranger gets as the file name alone. A stranger's request to a guarded route
 for a model that is not open answers 409 and does not load the model just to refuse it.
 
-**One key, every role.** The key is a single shared secret, not an identity. Whoever holds it is the
+**Operator access with keyless inference.** Set `server.operator-key-env: NAME` to read the
+operator key from an environment variable. Send it as `Authorization: Bearer KEY` or
+`X-Api-Key: KEY`. Inference and ordinary telemetry remain open. Guarded reads and changes
+require credentials even on loopback. Without either key, admin requests receive HTTP 403
+and public responses omit private paths. The explicit trusted-LAN dashboard setting can
+open read-only status routes. It never permits changes. An operator key alongside an API
+key is a startup error because the API key already opens every route.
+
+**Pages on another origin.** A browser lets any website send requests to this machine. A keyless server
+answers its own pages, and refuses a request whose `Origin` is another site's with a 403 before reading
+its body, a plain form or `text/plain` POST included. To let a web application use the server from the
+browser, list its origin exactly as the browser sends it:
+
+```yaml
+server:
+  cors-origin: [http://127.0.0.1:3000, https://app.example]
+```
+
+Those origins get CORS headers naming them, never `*`. A listed origin may infer and read the open
+telemetry; it is not the operator. With an API key the key decides, and only listed origins get the
+headers a browser needs to show a page the answer. A WebSocket from an unlisted origin is refused with a
+key or without. Programs that are no browser send no `Origin` and need no setting. `null`, which a
+sandboxed frame or a `file://` page sends, cannot be listed.
+
+**One key, every role.** The API key is a single shared secret, not an identity. Whoever holds it is the
 operator, from any address and with any `Host`: it opens inference and every route the paragraphs above
 keep for the machine itself, the fleet's admin and the file paths included. There is no lower-privileged
 inference key. Give it only to clients you would let unload your models and read the host report; a
@@ -738,13 +770,10 @@ can open the port gets:
 The firewall is then the access control: open the port to the networks whose every host may do all of
 that, and to no public network.
 
-**Behind a proxy.** A reverse proxy on the same machine connects from loopback, so the socket leg
-admits all of its clients and only the `Host` still tells them from the box itself. Without a key, the
-proxy must forward each client's own `Host` unchanged and must not drop `Origin`; a proxy that rewrites
-`Host` to the backend's address (nginx's default `$proxy_host` does; set `proxy_set_header Host $host;`)
-makes every client that sends no foreign `Origin` the local operator. Do not list the proxy's public
-name in `server.allow-host`, and set `server.trusted-proxy` only for the log. The simplest supported
-setup behind a proxy is a key, with TLS at the proxy.
+**Behind a proxy.** Use TLS and forward the original Host and Origin. Set
+`server.cors-origin` for allowed cross-origin browser clients. A loopback hop grants no
+operator privileges, even when the proxy removes forwarding headers. Configure
+`server.trusted-proxy` only for log attribution.
 
 Behind a reverse proxy every socket arrives as the proxy, and every log line names it instead of
 the caller. `server.trusted-proxy: 127.0.0.0/8` (a list for several; a numeric network with a prefix, like

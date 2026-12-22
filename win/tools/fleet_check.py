@@ -20,9 +20,13 @@ Steps, each printed PASS or FAIL:
   reload       --next is copied over --live and POST /admin/reload applied: small changed (drained,
                unloaded, cold, its new max_model_len), broken removed (404), big untouched, extra
                added (cold), and the changed model answers again
+
+The admin and reload steps change the server, so it must have an operator key
+(server.operator-key-env), in both files, and this check the same key in BRILLIANCE_OPERATOR_KEY.
 """
 import argparse
 import json
+import os
 import shutil
 import sys
 import time
@@ -35,8 +39,10 @@ RESULTS = []
 
 def call(method, path, body=None, timeout=600):
     data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(ARGS.url + path, method=method, data=data,
-                                 headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if os.environ.get("BRILLIANCE_OPERATOR_KEY"):
+        headers["Authorization"] = "Bearer " + os.environ["BRILLIANCE_OPERATOR_KEY"]
+    req = urllib.request.Request(ARGS.url + path, method=method, data=data, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             text = r.read().decode("utf-8", "replace")

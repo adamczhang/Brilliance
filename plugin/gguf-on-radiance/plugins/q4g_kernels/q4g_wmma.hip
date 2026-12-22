@@ -474,6 +474,237 @@ template <> struct Wq<GG_IQ4_XS> : WqBase {
     __device__ static __forceinline__ void table(uint8_t*) {}
 };
 
+/* The seven sign bits `sx` of a group of eight and their parity (iq2_xxs, iq2_xs), spread so that sq << (15 - 2 p) has the
+ * sign of value 2 p at bit 15 and of 2 p + 1 at bit 31 (Radiance's form: no sign table, one LDS read a fragment fewer). */
+__device__ __forceinline__ uint32_t gg_wm_sq(uint32_t sx) {
+    const uint32_t sg = sx | ((uint32_t)__builtin_popcount(sx) << 7);
+    return sg | (sg << 15);
+}
+
+/* IQ2_XS. Slab s is half s & 1 of block s >> 1; K step J is sub-block J >> 1, group 2 (J & 1) + h. The scale nibble changes
+ * every 16 values, so every K step, as IQ2_S'. Table: the 512 grid entries as byte selectors into IQ2_S' pools. */
+template <> struct Wq<GG_IQ2_XS> : WqBase {
+    static constexpr int RAW = 10, SPG = 1, TB = 512 * 8;
+    __device__ static __forceinline__ int xoff(int J, int h) { return 16 * J + 8 * h; }
+    __device__ static __forceinline__ void load(const uint8_t* row, int s, int, uint32_t* r) {
+        const uint8_t* b = row + (long long)(s >> 1) * 74;
+        const int u0 = 4 * (s & 1);
+        r[0] = gg_u16(b);
+        r[1] = *(gg_gu32a2)(const void*)(b + 66 + u0);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const gg_u32x2 q = *(gg_gu64a2)(const void*)(b + 2 + 8 * (u0 + i));
+            r[2 + 2 * i] = q.x;
+            r[3 + 2 * i] = q.y;
+        }
+    }
+    __device__ static __forceinline__ float scale(const uint32_t* r, int q, int) {
+        return gg_wm_fin(gg_h2f(r[0])) * (0.5f + (float)((r[1] >> (4 * q)) & 15u)) * 0.25f;
+    }
+    struct Pf { gg_u32x2 g; uint32_t sq; };
+    template <int J>
+    __device__ static __forceinline__ void pre(const uint32_t* r, int h, const uint8_t* tab, Pf& f) {
+        const uint32_t q = (r[2 + J] >> (16 * h)) & 0xffffu;
+        f.g = *(const gg_u32x2*)(const void*)(tab + 8 * (q & 511u));
+        f.sq = gg_wm_sq(q >> 9);
+    }
+    template <int J>
+    __device__ static __forceinline__ r4d_u32x4 bfrag(const uint32_t*, int, const Pf& f, int) {
+        constexpr uint32_t M = 0x80008000u, LO = Wq<GG_IQ2_S>::LO, HI = Wq<GG_IQ2_S>::HI;
+        r4d_u32x4 b;
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const uint32_t gw = w ? f.g.y : f.g.x;
+            const uint32_t lo = __builtin_amdgcn_perm(LO, LO, gw), hi = __builtin_amdgcn_perm(HI, HI, gw);
+            b[2 * w] = __builtin_amdgcn_perm(hi, lo, 0x05010400u) | (M & (f.sq << (15 - 4 * w)));
+            b[2 * w + 1] = __builtin_amdgcn_perm(hi, lo, 0x07030602u) | (M & (f.sq << (13 - 4 * w)));
+        }
+        return b;
+    }
+    __device__ static __forceinline__ void table(uint8_t* lds) {
+        for (int i = (int)threadIdx.x; i < 512; i += (int)blockDim.x) {
+            const uint64_t g = kQgIq2xsGrid[i];
+            uint32_t w[2] = { 0u, 0u };
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const uint32_t by = (uint32_t)(g >> (8 * p)) & 0xffu;
+                w[p / 4] |= (by == 8u ? 0u : by == 25u ? 1u : 2u) << (8 * (p % 4));
+            }
+            gg_u32x2 v;
+            v.x = w[0];
+            v.y = w[1];
+            ((gg_u32x2*)(void*)lds)[i] = v;
+        }
+    }
+};
+
+/* Eight bf16 levels LV(0..7) picked by four selector bytes, as two bf16 pairs. */
+template <int (*LV)(int)>
+__device__ __forceinline__ void gg_wm_oct(uint32_t sel, uint32_t* out) {
+    constexpr uint32_t L0 = gg_wm_pool_of<LV>(0, 0), L1 = gg_wm_pool_of<LV>(4, 0);
+    constexpr uint32_t H0 = gg_wm_pool_of<LV>(0, 8), H1 = gg_wm_pool_of<LV>(4, 8);
+    const uint32_t lo = __builtin_amdgcn_perm(L1, L0, sel), hi = __builtin_amdgcn_perm(H1, H0, sel);
+    out[0] = __builtin_amdgcn_perm(hi, lo, 0x05010400u);
+    out[1] = __builtin_amdgcn_perm(hi, lo, 0x07030602u);
+}
+constexpr int gg_wm_m4(int i) { return i - 4; }
+constexpr int gg_wm_m8(int i) { return i - 8; }
+constexpr int gg_wm_m16(int i) { return i - 16; }
+/* iq1_m's values times eight, 8 g +- 1 for the grid byte b = g + 1: levels 0..2 with delta +1/8, 4..6 with -1/8. */
+constexpr int gg_wm_i1(int i) { return (i & 3) == 3 ? 0 : 8 * ((i & 3) - 1) + (i < 4 ? 1 : -1); }
+
+/* IQ1_M. Slab s is sub-blocks 4 (s & 1) .. + 3 of block s >> 1; K step J is sub-block J >> 1, group 2 (J & 1) + h. The value
+ * 8 (g + delta) is exact in bf16 and the eighth joins the scale, which changes every 16 values. Table: the 2048 grid
+ * entries plus one, a byte a value. */
+template <> struct Wq<GG_IQ1_M> : WqBase {
+    static constexpr int RAW = 8, SPG = 1, TB = 2048 * 8;
+    __device__ static __forceinline__ int xoff(int J, int h) { return 16 * J + 8 * h; }
+    __device__ static __forceinline__ void load(const uint8_t* row, int s, int, uint32_t* r) {
+        const uint8_t* b = row + (long long)(s >> 1) * 56;
+        const int c = s & 1;
+        const gg_u32x2 sc = *(gg_gu64a2)(const void*)(b + 48), qh = *(gg_gu64a2)(const void*)(b + 32 + 8 * c);
+        const gg_u32x2 q0 = *(gg_gu64a2)(const void*)(b + 16 * c), q1 = *(gg_gu64a2)(const void*)(b + 16 * c + 8);
+        r[0] = sc.x;
+        r[1] = sc.y;
+        r[2] = q0.x;
+        r[3] = q0.y;
+        r[4] = q1.x;
+        r[5] = q1.y;
+        r[6] = qh.x;
+        r[7] = qh.y;
+    }
+    __device__ static __forceinline__ float scale(const uint32_t* r, int q, int s) {
+        const uint32_t a = r[0], b = r[1];
+        const uint32_t d = ((a >> 12) & 0xFu) | ((a >> 24) & 0xF0u) | ((b >> 4) & 0xF00u) | ((b >> 16) & 0xF000u);
+        const uint32_t n = ((s & 1 ? b : a) >> (16 * (q >> 2) + 3 * (q & 3))) & 7u;
+        return gg_wm_fin(gg_h2f(d)) * (float)(int)(2u * n + 1u) * 0.125f;
+    }
+    struct Pf { gg_u32x2 g; uint32_t dl; };
+    template <int J>
+    __device__ static __forceinline__ void pre(const uint32_t* r, int h, const uint8_t* tab, Pf& f) {
+        constexpr int SB = J >> 1;
+        const int G = 2 * (J & 1) + h;
+        const uint32_t n = (r[6 + (SB >> 1)] >> (16 * (SB & 1) + 4 * G)) & 15u;
+        f.g = *(const gg_u32x2*)(const void*)(tab + 8 * (gg_byte(r[2 + SB], G) | ((n & 7u) << 8)));
+        f.dl = (n & 8u) ? 0x04040404u : 0u;
+    }
+    template <int J>
+    __device__ static __forceinline__ r4d_u32x4 bfrag(const uint32_t*, int, const Pf& f, int) {
+        r4d_u32x4 b;
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            uint32_t p[2];
+            gg_wm_oct<gg_wm_i1>((w ? f.g.y : f.g.x) | f.dl, p);
+            b[2 * w] = p[0];
+            b[2 * w + 1] = p[1];
+        }
+        return b;
+    }
+    __device__ static __forceinline__ void table(uint8_t* lds) {
+        for (int i = (int)threadIdx.x; i < 2048; i += (int)blockDim.x) ((uint64_t*)(void*)lds)[i] = kQgIq1GridP1[i];
+    }
+};
+
+/* Q3_K. Slab s is half j = s & 1 of block s >> 1; K step J is run J >> 1, l-half J & 1, one six-bit scale each. Values
+ * q - 4 from the two low bits and the high bit of hmask. */
+template <> struct Wq<GG_Q3_K> : WqBase {
+    static constexpr int RAW = 12, SPG = 1, TB = 0;
+    __device__ static __forceinline__ int xoff(int J, int h) { return 16 * J + 8 * h; }
+    __device__ static __forceinline__ void load(const uint8_t* row, int s, int h, uint32_t* r) {
+        const uint8_t* b = row + (long long)(s >> 1) * 110;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {                        /* l-half i */
+            const gg_u32x2 m = *(gg_gu64a2)(const void*)(b + 16 * i + 8 * h);
+            const gg_u32x2 q = *(gg_gu64a2)(const void*)(b + 32 + 32 * (s & 1) + 16 * i + 8 * h);
+            r[4 * i] = q.x;
+            r[4 * i + 1] = q.y;
+            r[4 * i + 2] = m.x;
+            r[4 * i + 3] = m.y;
+        }
+        r[8] = *(gg_gu32a2)(const void*)(b + 96);
+        r[9] = *(gg_gu32a2)(const void*)(b + 100);
+        r[10] = *(gg_gu32a2)(const void*)(b + 104);
+        r[11] = gg_u16(b + 108);
+    }
+    __device__ static __forceinline__ float scale(const uint32_t* r, int k, int s) {
+        const int j = s & 1;
+        const uint32_t lo = (gg_byte(r[8 + (k >> 2)], k & 3) >> (4 * j)) & 15u;
+        const uint32_t hi = (gg_byte(r[10], k & 3) >> (4 * j + 2 * (k >> 2))) & 3u;
+        return gg_wm_fin(gg_h2f(r[11])) * (float)((int)(lo | (hi << 4)) - 32);
+    }
+    template <int J>
+    __device__ static __forceinline__ r4d_u32x4 bfrag(const uint32_t* r, int, const Pf&, int s) {
+        constexpr int R = J >> 1, Q = 4 * (J & 1);
+        r4d_u32x4 b;
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            uint32_t p[2];
+            const uint32_t lo = (r[Q + w] >> (2 * R)) & 0x03030303u;
+            const uint32_t hi = (r[Q + 2 + w] >> (4 * (s & 1) + R)) & 0x01010101u;
+            gg_wm_oct<gg_wm_m4>(lo | (hi << 2), p);
+            b[2 * w] = p[0];
+            b[2 * w + 1] = p[1];
+        }
+        return b;
+    }
+    __device__ static __forceinline__ void table(uint8_t*) {}
+};
+
+/* Q4_0: IQ4_NL's blocks and K steps with the levels q - 8. */
+template <> struct Wq<GG_Q4_0> : Wq<GG_IQ4_NL> {
+    template <int J>
+    __device__ static __forceinline__ r4d_u32x4 bfrag(const uint32_t* r, int, const Pf&, int) {
+        r4d_u32x4 b;
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            uint32_t p[2];
+            gg_wm_nib<gg_wm_m8>((r[3 * (J >> 1) + 1 + w] >> (4 * (J & 1))) & 0x0F0F0F0Fu, p);
+            b[2 * w] = p[0];
+            b[2 * w + 1] = p[1];
+        }
+        return b;
+    }
+};
+
+/* Q5_0: Q4_0's with a fifth bit a value (bit k of qh), the levels q - 16: the nibble's level in each half of the range, then
+ * the half the bit names. */
+template <> struct Wq<GG_Q5_0> : WqBase {
+    static constexpr int RAW = 16, SPG = 2, TB = 0;
+    __device__ static __forceinline__ int xoff(int J, int h) { return 32 * (J >> 1) + 16 * (J & 1) + 8 * h; }
+    __device__ static __forceinline__ void load(const uint8_t* row, int s, int h, uint32_t* r) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint8_t* b = row + (long long)(4 * s + i) * 22;
+            const gg_u32x2 q = *(gg_gu64a2)(const void*)(b + 6 + 8 * h);
+            r[4 * i] = gg_u16(b);
+            r[4 * i + 1] = q.x;
+            r[4 * i + 2] = q.y;
+            r[4 * i + 3] = *(gg_gu32a2)(const void*)(b + 2);
+        }
+    }
+    __device__ static __forceinline__ float scale(const uint32_t* r, int q, int) { return gg_wm_fin(gg_h2f(r[4 * q])); }
+    template <int J>
+    __device__ static __forceinline__ r4d_u32x4 bfrag(const uint32_t* r, int h, const Pf&, int) {
+        const uint32_t hb = r[4 * (J >> 1) + 3] >> (16 * (J & 1) + 8 * h);
+        r4d_u32x4 b;
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            uint32_t a[2], c[2];
+            const uint32_t nib = (r[4 * (J >> 1) + 1 + w] >> (4 * (J & 1))) & 0x0F0F0F0Fu;
+            gg_wm_nib<gg_wm_m16>(nib, a);
+            gg_wm_nib<gg_wm_q4>(nib, c);
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const uint32_t k = hb >> (4 * w + 2 * p);
+                const uint32_t m = ((k & 1u) ? 0xffffu : 0u) | ((k & 2u) ? 0xffff0000u : 0u);
+                b[2 * w + p] = (c[p] & m) | (a[p] & ~m);
+            }
+        }
+        return b;
+    }
+    __device__ static __forceinline__ void table(uint8_t*) {}
+};
+
 /* gg_wm_sgb_kernel, SGB (Q4G_WMMA_SGB, plan 0m item 8; 0 is the kernel as it was): each step's schedule, set with
  * __builtin_amdgcn_sched_group_barrier inside the step's region (the step still ends at its sched_barrier, so no step's
  * reads move into another). Form 1: the step's LDS A-fragment reads, each followed by that row tile's two WMMAs, so a
@@ -530,7 +761,9 @@ static bool wm_off(int ty) {
     static const char* const e = std::getenv("Q4G_NO_WMMA");
     if (!e || !*e || !std::strcmp(e, "0")) return false;
     const char* name = ty == GG_IQ2_S ? "iq2_s" : ty == GG_IQ3_S ? "iq3_s" : ty == GG_Q2_0 ? "q2_0"
-                     : ty == GG_Q4_K ? "q4_K" : ty == GG_IQ4_XS ? "iq4_xs" : "iq4_nl";
+                     : ty == GG_Q4_K ? "q4_K" : ty == GG_IQ4_XS ? "iq4_xs" : ty == GG_IQ2_XS ? "iq2_xs"
+                     : ty == GG_IQ1_M ? "iq1_m" : ty == GG_Q3_K ? "q3_K" : ty == GG_Q4_0 ? "q4_0"
+                     : ty == GG_Q5_0 ? "q5_0" : "iq4_nl";
     return !std::strcmp(e, "1") || std::strstr(e, name) != nullptr;
 }
 
@@ -541,6 +774,11 @@ bool q4g_wm_ok(int ty, int K) {
     case GG_IQ4_NL: return true;
     case GG_IQ3_S: return K % 256 == 0;
     case GG_Q2_0: return true;
+    case GG_Q4_0:
+    case GG_Q5_0: return true;
+    case GG_IQ2_XS:
+    case GG_IQ1_M:
+    case GG_Q3_K:
     case GG_Q4_K:
     case GG_IQ4_XS: return K % 256 == 0;
     default: return false;
@@ -560,6 +798,11 @@ int q4g_launch_wm(RadStream s, int ty, bool moe, bool f32out, const GgTiledArgs&
     case GG_Q2_0: return gg_launch_wm_t<GG_Q2_0>(s, moe, f32out, A, grid);
     case GG_Q4_K: return gg_launch_wm_t<GG_Q4_K>(s, moe, f32out, A, grid);
     case GG_IQ4_XS: return gg_launch_wm_t<GG_IQ4_XS>(s, moe, f32out, A, grid);
+    case GG_IQ2_XS: return gg_launch_wm_t<GG_IQ2_XS>(s, moe, f32out, A, grid);
+    case GG_IQ1_M: return gg_launch_wm_t<GG_IQ1_M>(s, moe, f32out, A, grid);
+    case GG_Q3_K: return gg_launch_wm_t<GG_Q3_K>(s, moe, f32out, A, grid);
+    case GG_Q4_0: return gg_launch_wm_t<GG_Q4_0>(s, moe, f32out, A, grid);
+    case GG_Q5_0: return gg_launch_wm_t<GG_Q5_0>(s, moe, f32out, A, grid);
     default: return R4D_NO(RAD_E_DTYPE);
     }
 }

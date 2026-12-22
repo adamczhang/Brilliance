@@ -2,7 +2,7 @@
 
 [Code000-211/RadianceOpenCast](https://github.com/Code000-211/RadianceOpenCast),
 tag `v6.5.0`, commit `4e0b5bf08c81cb739bd2f2f41e8be98f5fac87e9`. The Windows build
-uses Brilliance SDK epoch 2 and Radiance ABI 51. Rebuild against that SDK.
+uses Brilliance SDK epoch 2 and Radiance ABI 52. Rebuild against that SDK.
 The Apache-2.0 licence is in `win/licenses/RadianceOpenCast.LICENSE` and the
 attribution is in `NOTICE`. Upstream has no separate notice.
 
@@ -18,9 +18,9 @@ Upstream paths are relative to `plugin/opencast/`.
 | `src/opencast_plugin.h`, `src/opencast_kernels.h`, `src/opencast_host.cpp` | Upstream runtime declarations, kernel declarations and host reference math. |
 | `src/opencast_hip.hip` | Upstream uses 64-bit `long long` and `int64_t` for sizes and offsets. Check all six row counts and the PID sequence grid against 65,535 before launch. Bound the stream dimension to eight. The think-exit bias kernel uses one block. |
 | `src/opencast_plugin.cpp` | Reject unreadable bundles, unknown explicit profiles, inconsistent policy or tensor shapes, incompatible graph dimensions and failed GPU uploads. Omit the gateway options, startup and shutdown. |
-| `src/ocast_telemetry.h`, `src/ocast_ttc_gateway.h`, `src/ocast_ttc_gateway.cpp` | Keep shared telemetry and portable helpers. Exclude the POSIX networking implementation on Windows. |
+| `src/ocast_telemetry.h`, `src/ocast_ttc_gateway.h`, `src/ocast_ttc_gateway.cpp` | Keep shared telemetry and portable helpers. Exclude the POSIX networking implementation on Windows. The gateway relays inference, the model list and health probes only (`ttc_gateway_route_allowed`), marks what it relays with `Via` and `X-Forwarded-For`, passes `Origin` on and refuses a request head with a stray CR, LF or NUL. |
 | `python/ocast_cli.py`, `tests/test_ocast_cli.py` | Upstream CLI and standard-library tests for bundle and shim operations. |
-| `tests/ocast_plugin_test.cpp` | Check DLL exports, profile and bundle refusals, six operations and the two available plugin options. Keep portable TTC helper tests and exclude the socket fixture. |
+| `tests/ocast_plugin_test.cpp` | Check DLL exports, profile and bundle refusals, six operations and the two available plugin options. Keep portable TTC helper tests, the relayed-route list included, and exclude the socket fixture. |
 
 The embedded TTC listener and `ocast-ttc-proxy` depend on POSIX socket headers,
 file descriptors and `poll`. Neither is built or installed on Windows. No

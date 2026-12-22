@@ -24,6 +24,7 @@
 #include "rad_types.h"
 #include "ktqr4d_dev.h"
 #include "ktqi_a8.h"
+#include "ktqi_ragged_abi.h"
 
 // The class count this translation unit is built for: 2 (one weight, two class records in the argument block; the dense
 // op uses class 0). The four-class form, with its own kernel files, is not part of this tree.
@@ -322,11 +323,14 @@ static __device__ __forceinline__ void load_h8(const _Float16* p, float (&v)[8])
 
 /* Force a wave-uniform pointer into SGPRs so a preceding agent-scope acquire / s_dcache_inv cannot
  * leave pointer-table loads in VGPRs and trigger AMDGPU waterfall loops around buffer loads. */
-static __device__ __forceinline__ const void* ktqi_uniform_ptr(const void* p) {
-  const uintptr_t u = (uintptr_t)p;
+static __device__ __forceinline__ uint64_t ktqi_uniform_u64(uint64_t u) {
   const uint32_t lo = (uint32_t)__builtin_amdgcn_readfirstlane((int)(uint32_t)u);
   const uint32_t hi = (uint32_t)__builtin_amdgcn_readfirstlane((int)(uint32_t)(u >> 32));
-  return (const void*)(((uintptr_t)hi << 32) | lo);
+  return ((uint64_t)hi << 32) | lo;
+}
+
+static __device__ __forceinline__ const void* ktqi_uniform_ptr(const void* p) {
+  return (const void*)(uintptr_t)ktqi_uniform_u64((uint64_t)(uintptr_t)p);
 }
 
 static __device__ __forceinline__ const unsigned char* entry_at(const void* tab, long long s0, int j) {
@@ -345,11 +349,18 @@ struct Planes {
 #define KTQR4D_KARG_PREFETCH() ((void)0)
 
 typedef const __attribute__((address_space(4))) Ktqr4dCls KargKtqr4dCls;
+typedef const __attribute__((address_space(4))) Ktqr4dRk  KargKtqr4dRk;
 template <class G>
 static __device__ __forceinline__ const KargKtqr4dCls& ktqi_karg_cls(int c) {
   static_assert(offsetof(G, cls) == 0, "cls must sit at byte offset 0 of the kernarg block");
   typedef const __attribute__((address_space(4))) char KargByte;
   return ((const KargKtqr4dCls*)((KargByte*)__builtin_amdgcn_kernarg_segment_ptr() + offsetof(G, cls)))[c];
+}
+template <class G>
+static __device__ __forceinline__ const KargKtqr4dRk& ktqi_karg_rk() {
+  static_assert(offsetof(G, rk) == 0, "rk must sit at byte offset 0 of the kernarg block");
+  typedef const __attribute__((address_space(4))) char KargByte;
+  return *(const KargKtqr4dRk*)((KargByte*)__builtin_amdgcn_kernarg_segment_ptr() + offsetof(G, rk));
 }
 
 template <class G>
@@ -357,7 +368,7 @@ static __device__ __forceinline__ Planes planes_of(const G& p, int e) {
   // Read class record straight from the constant kernarg segment (address_space(4)) at a uniform index so LLVM
   // never folds a 4-way select into a dynamic address on the by-value argument block (which would spill the entire
   // 496-B KtqiMoe struct into per-lane private scratch memory). Every kernel calling planes_of takes Ktqr4dDenseGemm,
-  // Ktqr4dGemm, KtqiGemm, or KtqiMoe as its first parameter, with cls[] at byte offset 0 of the kernarg segment.
+  // Ktqr4dGemm, KtqiGemm, or KtqiMoe as its first parameter, with cls[]/rk at byte offset 0 of the kernarg segment.
   Planes q;
   constexpr int kMaxCls = (int)(sizeof(p.cls) / sizeof(p.cls[0]));
   if constexpr (kMaxCls == 1) {
@@ -372,6 +383,54 @@ static __device__ __forceinline__ Planes planes_of(const G& p, int e) {
     return q;
   } else {
     const int nc = p.n_class;
+    if (__builtin_expect(nc < 0, 0)) {
+      const KargKtqr4dRk& R = ktqi_karg_rk<G>();
+      const int ce = __builtin_amdgcn_readfirstlane(R.chunk_exp);
+      const int e0 = __builtin_amdgcn_readfirstlane(e);
+      const int ci = __builtin_amdgcn_readfirstlane((ce == 64) ? (e0 >> 6) : (e0 / ce));
+      const int el = __builtin_amdgcn_readfirstlane(e0 - ci * ce);
+      const unsigned char* const up_b = (const unsigned char*)ktqi_uniform_ptr(R.up_blob[ci]);
+      const unsigned char* const dn_b = (const unsigned char*)ktqi_uniform_ptr(R.dn_blob[ci]);
+      const unsigned char* const base = (nc == -1) ? up_b : dn_b;
+      typedef const __attribute__((address_space(1))) KtqiRkHeader* GRkHdr;
+      typedef const __attribute__((address_space(1))) KtqiRkExp*    GRkExp;
+      const GRkHdr hdr = (GRkHdr)ktqi_uniform_ptr(base);
+      const uint64_t meta_off = ktqi_uniform_u64(hdr->meta_off);
+      const uint64_t suh_off  = ktqi_uniform_u64(hdr->suh_off);
+      const uint64_t svh_off  = ktqi_uniform_u64(hdr->svh_off);
+      const uint64_t rec_off  = ktqi_uniform_u64(hdr->rec_off);
+      const int fixed_dim = __builtin_amdgcn_readfirstlane((int)hdr->fixed_dim);
+      const GRkExp ex = (GRkExp)ktqi_uniform_ptr(base + meta_off) + el;
+      const int W_e = __builtin_amdgcn_readfirstlane((int)ex->W);
+      const uint32_t w_el_off = (uint32_t)__builtin_amdgcn_readfirstlane((int)ex->w_elem_off);
+      const uint64_t rec_el_off = ktqi_uniform_u64(ex->rec_byte_off);
+      q.codes = (const unsigned*)ktqi_uniform_ptr(base + rec_off + rec_el_off);
+      if (nc == -1) {
+        q.suh  = (const _Float16*)ktqi_uniform_ptr(base + suh_off + (size_t)el * (size_t)fixed_dim * 2u);
+        q.suh1 = q.suh;
+        q.svh  = (const _Float16*)ktqi_uniform_ptr(base + svh_off + (size_t)w_el_off * 2u);
+        if (p.h_rot && dn_b) {
+          const GRkHdr dhdr = (GRkHdr)ktqi_uniform_ptr(dn_b);
+          const uint64_t dmeta_off = ktqi_uniform_u64(dhdr->meta_off);
+          const uint64_t dsuh_off  = ktqi_uniform_u64(dhdr->suh_off);
+          const GRkExp dex = (GRkExp)ktqi_uniform_ptr(dn_b + dmeta_off) + el;
+          const uint32_t dw_el_off = (uint32_t)__builtin_amdgcn_readfirstlane((int)dex->w_elem_off);
+          q.dn_suh = (const _Float16*)ktqi_uniform_ptr(dn_b + dsuh_off + (size_t)dw_el_off * 2u);
+        } else {
+          q.dn_suh = nullptr;
+        }
+        q.rows = W_e;
+        q.cols = fixed_dim;
+      } else {
+        q.suh    = (const _Float16*)ktqi_uniform_ptr(base + suh_off + (size_t)w_el_off * 2u);
+        q.suh1   = q.suh;
+        q.svh    = (const _Float16*)ktqi_uniform_ptr(base + svh_off + (size_t)el * (size_t)fixed_dim * 2u);
+        q.dn_suh = nullptr;
+        q.rows   = fixed_dim;
+        q.cols   = W_e;
+      }
+      return q;
+    }
     const int c = (nc == 4) ? (e & 3) : (nc == 2 ? (e & 1) : 0);
     const int j = __builtin_amdgcn_readfirstlane((nc == 4) ? (e >> 2) : (nc == 2 ? (e >> 1) : e));
     const KargKtqr4dCls& C = ktqi_karg_cls<G>(__builtin_amdgcn_readfirstlane(c));
@@ -625,20 +684,25 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
         }
         if constexpr (RELU2) {
           v8h out_hv;
-          const float lim = p.limit;
-          const float inv_lim = lim > 0.f ? (1.f / lim) : 0.f;
+          if (!live) {
 #pragma unroll
-          for (int e = 0; e < 8; e++) {
-            const float v0 = (r[e] * RS) * sv[e];
-            float rv = v0 > 0.f ? v0 : 0.f;
-            if (lim > 0.f) {
-              const float em2z = exp2f(-2.8853900817779268f * (rv * inv_lim));
-              const float tv = lim * ((1.f - em2z) / (1.f + em2z));
-              const uint32_t bits = __builtin_bit_cast(uint32_t, tv);
-              const uint32_t rbits = (bits + 0x7FFFu + ((bits >> 16) & 1u)) & 0xFFFF0000u;
-              rv = __builtin_bit_cast(float, rbits);
+            for (int e = 0; e < 8; e++) out_hv[e] = (_Float16)0.f;
+          } else {
+            const float lim = p.limit;
+            const float inv_lim = lim > 0.f ? (1.f / lim) : 0.f;
+#pragma unroll
+            for (int e = 0; e < 8; e++) {
+              const float v0 = (r[e] * RS) * sv[e];
+              float rv = v0 > 0.f ? v0 : 0.f;
+              if (lim > 0.f && rv > 0.f) {
+                const float em2z = exp2f(-2.8853900817779268f * (rv * inv_lim));
+                const float tv = lim * ((1.f - em2z) / (1.f + em2z));
+                const uint32_t bits = __builtin_bit_cast(uint32_t, tv);
+                const uint32_t rbits = (bits + 0x7FFFu + ((bits >> 16) & 1u)) & 0xFFFF0000u;
+                rv = __builtin_bit_cast(float, rbits);
+              }
+              out_hv[e] = (_Float16)(rv * rv);
             }
-            out_hv[e] = live ? (_Float16)(rv * rv) : (_Float16)0.f;
           }
           const v4u out_u = __builtin_bit_cast(v4u, out_hv);
           if (p.h_rot)

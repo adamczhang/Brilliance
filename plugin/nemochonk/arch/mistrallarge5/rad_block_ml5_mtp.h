@@ -67,8 +67,10 @@ struct Ml5Mtp {
     bool    shortcut = true;
     int64_t E = 3072;
     rad_buf hidden = 0, embedding = 0, concat = 0, x0 = 0, r1 = 0, tmp = 0, out = 0;
-    rad_weight en = 0, hn = 0, eh = 0, an = 0, fn = 0, sn = 0, norm = 0;
-    rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh = 0;
+    rad_weight en = 0, hn = 0, an = 0, fn = 0, sn = 0, norm = 0;
+    rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0;
+    LinearQ eh{};
+    ActQ eh_input{};
     rad_op op_resid = 0, op_sel_x = 0, op_back_x = 0, op_sel_r = 0, op_back_r = 0;
     rad_op op_final = 0, op_norm = 0, op_copy = 0, op_head = 0;
     NormQuantPair attn_nq{}, ffn_nq{}, route_nq{};
@@ -126,9 +128,7 @@ struct Ml5Mtp {
             sn = gain(bare, nm.ckpt("%s.shortcut_moe_pre_norm.weight", kPre));
         }
         RAD_ARCH_TRY(map_eh(b));
-        eh = decl_w(b, nm.f("eh_proj.weight"), RAD_BF16, { E, 2 * E }, RAD_ACCESS_PER_TOKEN,
-                    RAD_SHARD_NONE, grp);
-        if (!en || !hn || !norm || !an || !fn || (shortcut && !sn) || !eh) return RAD_E_INVAL;
+        if (!en || !hn || !norm || !an || !fn || (shortcut && !sn)) return RAD_E_INVAL;
 
         op_prev = rw(b, RAD_OP(b, "gather_rows",
                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
@@ -154,12 +154,20 @@ struct Ml5Mtp {
         }
         op_en = rmsnorm(b, en, embedding, concat);
         op_hn = rmsnorm(b, hn, hidden, concat);
-        op_eh = rw(b, RAD_OP(b, "gemm_nt",
-                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("N", E), RAD_INT("K", 2 * E),
-                                        RAD_STR("dtype", "bf16")),
-                             RAD_WEIGHTS(eh)),
-                   { concat }, { x0 });
-        if (!op_prev || !op_embed || !op_en || !op_hn || !op_eh) return RAD_E_INVAL;
+        if (!op_prev || !op_embed || !op_en || !op_hn) return RAD_E_INVAL;
+        // The rebuilt Nano stores mtp_linear in rotated int8. Legacy heads keep
+        // BF16 even with a quantised trunk, so probe the projection itself.
+        eh_input.x = concat;
+        RadEncoding enc{};
+        if (weight_enc(b, nm.f("eh_proj.weight"), &enc) &&
+            (linear_is_w8h(enc) || linear_is_w8(enc))) {
+            const int64_t group = linear_w8h_group(enc);
+            if (g.w_bf16 || (2 * E) % group) return RAD_E_UNSUPPORTED;
+            RAD_ARCH_TRY(eh_input.declare_qs(b, nm, g, "eh_input", 2 * E, 0, true, false, group));
+        }
+        eh.mapped = eh_mapped;
+        RAD_ARCH_TRY(eh.declare(b, nm, g, "eh_proj", E, 2 * E, RAD_SHARD_NONE, grp,
+                                { nm.ckpt("mtp_linear.weight") }, eh_input, x0));
         return attn_nq.declare(b, g, an, x0, w.act, E);
     }
 
@@ -219,7 +227,7 @@ struct Ml5Mtp {
         if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * E, brows(embedding, T), RAD_NONE);
         RAD_ISSUE_N(c, op_en, T, brows(embedding, T), RAD_W(en), bcol(concat, 0, E, T));
         RAD_ISSUE_N(c, op_hn, T, brows(hidden, T), RAD_W(hn), bcol(concat, E, E, T));
-        RAD_ISSUE_N(c, op_eh, T, brows(concat, T), RAD_W(eh), brows(x0, T));
+        eh.step(c, eh_input, x0, T);
         attn_nq.step(c, T, an, x0, w.act);
     }
     void step_join(RadCtx* c, const RadBatch* batch) const {

@@ -83,10 +83,156 @@ try {
   Check (Has $o 'the service will listen on 0.0.0.0 port 18365 (host from environment (BRILLIANCE_SERVER_HOST), port from environment (BRILLIANCE_SERVER_PORT)), API key from BRL_SVC_TEST_KEY') "radiance's reader says what the service will listen on:`n$o"
   Check (Has $o "--config $yaml --check") 'the YAML checked by radiance'
   # the steps come in the order they must run
-  $order = @("WriteAllText('$yaml'", "WriteAllText('$keyFile'", '--check', "$sc create", '--failure-actions ', 'Set-ItemProperty', "$sc qfailure")
+  $order = @("WriteAllText('$yaml'", "WriteAllText('$keyFile'", '--check', 'Assert-ServiceCode ', "$sc create", '--failure-actions ', 'Set-ItemProperty', "$sc qfailure")
   $at = -1; $inOrder = $true
   foreach ($x in $order) { $i = $o.IndexOf($x); if ($i -le $at) { $inOrder = $false }; $at = $i }
   Check $inOrder 'the steps are in order'
+
+  # ---- the program's permissions: a copy in this user's temp folder is one a real -Install refuses
+  $loose = Join-Path $tmp 'loose\bin\radiance.exe'
+  New-Item -ItemType Directory (Split-Path $loose) | Out-Null
+  [IO.File]::WriteAllText($loose, 'never run')
+  # serve.ps1's own functions, without running it.
+  $ast = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path $serve).Path, [ref]$null, [ref]$null)
+  $names = 'Get-Attributes', 'Get-PathSecurity', 'Get-PathEntries', 'Get-SidName', 'Get-SecurityIssue', 'Add-PathIssue', 'Resolve-ServicePath',
+           'Get-ServicePathIssues', 'Get-ServiceCode', 'Format-ServiceIssues', 'Assert-ServiceCode', 'Get-InstalledServiceIssues',
+           'Add-Native', 'Add-Ps', 'Invoke-Steps', 'Quote-Arg'
+  $defs = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $names }, $false))
+  Check ($defs.Count -eq $names.Count) "serve.ps1 has the $($names.Count) functions under test (found $($defs.Count))"
+  . ([scriptblock]::Create((($defs | ForEach-Object { $_.Extent.Text }) -join "`n")))
+  # The real reader, on real files: nothing is written.
+  $code = Get-ServiceCode $loose @()
+  $found = @(Get-ServicePathIssues $code.Trees $code.Folders)
+  Check ($found.Count -gt 0) "a program in the user's temp folder is unsafe"
+  Check (-not (Get-SecurityIssue (Get-PathSecurity $sc) $true)) 'Windows'' own sc.exe is safe'
+  Check (-not (Get-SecurityIssue (Get-PathSecurity $env:ProgramFiles) $true)) 'Program Files is safe'
+
+  # The rest with a made-up disk in place of the reader: no ACL is read or changed.
+  $SYS = 'S-1-5-18'; $ADM = 'S-1-5-32-544'; $USR = 'S-1-5-32-545'; $AUTH = 'S-1-5-11'; $ME = 'S-1-5-21-1-2-3-1001'
+  $TI = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+  function Ace([string]$sid, [int]$rights, [switch]$InheritOnly, [switch]$Deny) {
+    return [pscustomobject]@{ Sid = $sid; Allow = -not $Deny; Rights = $rights; InheritOnly = [bool]$InheritOnly }
+  }
+  $FULL = 0x1F01FF; $RX = 0x1200A9; $MODIFY = 0x1301BF
+  function Node([object[]]$extra = @(), [string]$owner = $ADM, [switch]$File, [string]$Link = '', [switch]$IsLink) {
+    return [pscustomobject]@{ IsDir = -not $File; IsLink = ([bool]$Link -or [bool]$IsLink); Target = $Link; Owner = $owner
+                              Rules = @((Ace $SYS $FULL), (Ace $ADM $FULL), (Ace $USR $RX)) + $extra }
+  }
+  # An administrator's install as Windows makes one: C:\ lets any user add folders, and Program Files
+  # carries inherit-only entries.
+  function New-Disk {
+    $d = @{}
+    $d['C:\'] = Node @((Ace $AUTH 4), (Ace $AUTH 0x10000 -InheritOnly)) -owner $TI
+    $d['C:\PF'] = Node @((Ace 'S-1-3-0' 0x10000000 -InheritOnly)) -owner $TI
+    $d['C:\PF\B'] = Node
+    $d['C:\PF\B\bin'] = Node
+    $d['C:\PF\B\bin\radiance.exe'] = Node -File
+    $d['C:\PF\B\bin\engine.dll'] = Node -File
+    $d['C:\PF\B\share'] = Node
+    $d['C:\PF\B\share\radiance'] = Node
+    $d['C:\PF\B\share\radiance\k.dll'] = Node -File
+    return $d
+  }
+  function Get-PathSecurity([string]$path) {
+    $n = $disk[$path]
+    if ($null -eq $n) { throw 'it is not there' }
+    if ($n -is [string]) { throw $n }
+    return $n
+  }
+  function Get-PathEntries([string]$dir) { return @($disk.Keys | Where-Object { $_ -ne $dir -and [IO.Path]::GetDirectoryName($_) -eq $dir }) }
+  $trees = 'C:\PF\B\bin', 'C:\PF\B\share'; $folders = 'C:\PF\B'
+  function Issues { return @(Get-ServicePathIssues $trees $folders) }
+
+  $disk = New-Disk
+  Check ((Issues).Count -eq 0) "an administrator's install passes: $(Issues)"
+  $disk['C:\PF\B\bin'] = Node @((Ace $USR 2 -Deny), (Ace 'S-1-3-0' $FULL), (Ace 'S-1-3-4' $FULL))
+  Check ((Issues).Count -eq 0) "a Deny, CREATOR OWNER and OWNER RIGHTS are no one else's access: $(Issues)"
+  foreach ($case in @(
+      @('the program', 'C:\PF\B\bin\radiance.exe', (Node @((Ace $USR $MODIFY)) -File)),
+      @('a DLL beside it', 'C:\PF\B\bin\engine.dll', (Node @((Ace $ME 2)) -File)),
+      @('a plugin', 'C:\PF\B\share\radiance\k.dll', (Node @((Ace $AUTH 0x40000)) -File)),
+      @('a folder files can be added to', 'C:\PF\B\bin', (Node @((Ace $USR 2)))),
+      @('the package folder', 'C:\PF\B', (Node @((Ace $USR 4)))),
+      @('generic write', 'C:\PF\B\bin', (Node @((Ace $USR 0x40000000)))),
+      @('generic all', 'C:\PF\B\bin', (Node @((Ace $USR 0x10000000)))),
+      @('another owner', 'C:\PF\B\bin\engine.dll', (Node -File -owner $ME)),
+      @('a folder above that can be renamed', 'C:\PF', (Node @((Ace $AUTH 0x10000)))),
+      @('a folder above whose children can be deleted', 'C:\PF', (Node @((Ace $AUTH 0x40)))),
+      @('another owner above', 'C:\PF', (Node -owner $ME)),
+      @('permissions that cannot be read', 'C:\PF\B\bin\engine.dll', 'Access is denied'),
+      @('a link inside', 'C:\PF\B\share\radiance\k.dll', (Node -File -Link 'C:\PF\B\bin\engine.dll')))) {
+    $disk = New-Disk
+    $disk[$case[1]] = $case[2]
+    $i = Issues
+    Check ($i.Count -gt 0 -and (($i -join "`n").Contains($case[1]))) "unsafe: $($case[0]) is named: $($i -join '; ')"
+  }
+  $disk = New-Disk
+  $i = @(Get-ServicePathIssues @('\\server\share\bin') @())
+  Check ($i.Count -eq 1 -and (Has $i[0] 'local drive')) "a network path is refused: $i"
+  $i = @(Get-ServicePathIssues @('C:\PF\B\missing') @())
+  Check ($i.Count -eq 1 -and (Has $i[0] 'cannot be checked')) "a missing folder is refused: $i"
+  $i = @(Get-ServicePathIssues @('C:\') @())
+  Check ($i.Count -gt 0) 'a whole drive is refused'
+
+  # An install -Update manages: R\current is a junction, checked itself and then where it leads.
+  function New-Managed([object]$link, [object]$real = (Node)) {
+    $d = New-Disk
+    $d['C:\PF\R'] = Node; $d['C:\PF\R\current'] = $link; $d['C:\PF\R\versions'] = Node; $d['C:\PF\R\versions\1'] = $real
+    $d['C:\PF\R\versions\1\bin'] = Node; $d['C:\PF\R\versions\1\bin\radiance.exe'] = Node -File
+    return $d
+  }
+  $trees = @('C:\PF\R\current\bin'); $folders = @('C:\PF\R\current')
+  $disk = New-Managed (Node -Link 'C:\PF\R\versions\1')
+  Check ((Issues).Count -eq 0) "through a safe junction: $(Issues)"
+  $disk = New-Managed (Node -Link 'versions\1')
+  Check ((Issues).Count -eq 0) "through a safe relative link: $(Issues)"
+  $disk = New-Managed (Node @((Ace $USR 0x100)) -Link 'C:\PF\R\versions\1')
+  Check ((Has "$(Issues)" 'C:\PF\R\current can be changed')) "a junction a user can turn elsewhere: $(Issues)"
+  $disk = New-Managed (Node -Link 'C:\PF\R\versions\1') (Node @((Ace $USR $MODIFY)))
+  Check ((Has "$(Issues)" 'C:\PF\R\versions\1 can be changed')) "an unsafe target behind a safe junction: $(Issues)"
+  $disk = New-Managed (Node -IsLink)
+  Check ((Has "$(Issues)" 'target cannot be read')) "a link that cannot be followed: $(Issues)"
+  $disk = New-Managed (Node -Link 'C:\PF\R\current')
+  Check ((Has "$(Issues)" 'too many links')) "a link to itself ends: $(Issues)"
+  $disk = New-Managed (Node -Link '\\?\Volume{0}\x')
+  Check ((Has "$(Issues)" 'local drive')) "a link off the lettered drives: $(Issues)"
+
+  # On a refusal no step after the check runs: sc.exe is never called.
+  $trees = 'C:\PF\B\bin', 'C:\PF\B\share'; $folders = 'C:\PF\B'
+  $ran = New-Object System.Collections.Generic.List[string]
+  function Invoke-Native([string]$exe, [string]$argLine, [int[]]$ok) { $ran.Add("$exe $argLine") }
+  foreach ($safe in $true, $false) {
+    $disk = New-Disk
+    if (-not $safe) { $disk['C:\PF\B\bin'] = Node @((Ace $USR $MODIFY)) }
+    $ran.Clear(); $said = ''
+    $steps = New-Object System.Collections.Generic.List[object]
+    Add-Ps 'Assert-ServiceCode' { param($d) Assert-ServiceCode $d.Code } @{ Code = [pscustomobject]@{ Trees = $trees; Folders = $folders } }
+    Add-Native 'sc.exe' 'create Brl-SvcTest'
+    try { Invoke-Steps 6>$null } catch { $said = "$($_.Exception.Message)" }
+    if ($safe) { Check ($ran.Count -eq 1 -and -not $said) "a safe program reaches sc create: $said" }
+    else { Check ($ran.Count -eq 0 -and (Has $said 'refusing to register the service') -and (Has $said 'does not change them')) "an unsafe one never does: $said" }
+  }
+
+  # A service that is registered already, by what the SCM has for it (a made-up registry value).
+  $image = '"C:\PF\B\bin\radiance.exe" --service X --config C:\PD\X\X.yaml'; $svcEnvironment = @('RADIANCE_HOME=C:\PF\B\share\radiance;C:\Loose')
+  function Get-ItemProperty([string]$LiteralPath) { return [pscustomobject]@{ ImagePath = $image; Environment = $svcEnvironment } }
+  $disk = New-Disk; $disk['C:\PD'] = Node; $disk['C:\PD\X'] = Node; $disk['C:\Loose'] = Node -owner $ME
+  $i = @(Get-InstalledServiceIssues 'HKLM:\made-up' 'C:\PD\X')
+  Check ($i.Count -eq 1 -and (Has $i[0] 'C:\Loose is owned by')) "an installed service's plugin home is checked: $($i -join '; ')"
+  $image = 'C:\PF\B\bin\radiance.exe --service X'; $svcEnvironment = $null
+  Check (@(Get-InstalledServiceIssues 'HKLM:\made-up' 'C:\PD\X').Count -eq 0) 'an unquoted program path is read'
+  $disk['C:\PD\X'] = Node @((Ace $USR 2))
+  Check ((Has "$(Get-InstalledServiceIssues 'HKLM:\made-up' 'C:\PD\X')" 'C:\PD\X can be changed')) 'its configuration folder is checked'
+  $image = ''
+  Check ((Has "$(Get-InstalledServiceIssues 'HKLM:\made-up' 'C:\PD\X')" 'cannot be read')) 'a service with no program path is reported'
+  Remove-Item Function:\Get-ItemProperty
+
+  # -WhatIf says so and still prints the steps.
+  $r = Serve @($profile, '-Install', '-WhatIf', '-Exe', $Exe, '-Device', '2')
+  $here = Get-ServiceCode $Exe @()
+  . ([scriptblock]::Create((($defs | Where-Object { $_.Name -in 'Get-PathSecurity', 'Get-PathEntries' } | ForEach-Object { $_.Extent.Text }) -join "`n")))
+  $loosely = @(Get-ServicePathIssues $here.Trees $here.Folders).Count -gt 0
+  Check ($r.Rc -eq 0 -and (Has $r.Out '-Install would refuse this') -eq $loosely -and (Has $r.Out 'Nothing was changed')) "-WhatIf reports the program folder's permissions:`n$($r.Out)"
 
   # ---- defaults: the profile's name, no key, manual start, no restart, a longer stop timeout
   # (one card and no integrated GPU: no mask to set)

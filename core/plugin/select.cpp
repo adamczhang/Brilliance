@@ -542,6 +542,7 @@ int Registry::init_instance(Resolved& r, int rank, int world_size) {
         if (tp_group_ >= 0) x.set_i("tp_group", tp_group_);
         if (ar_windowed_)   x.set_i("ar_windowed", 1);
 #if defined(_WIN32)
+        if (!sand_file_.empty() && r.row->plugin == "sand_mem") x.set_s("sand_file", sand_file_);
         if (attempt_wgps_ > 0 && k->name && !std::strcmp(k->name, "router_gemm_topk_scatter_bf16")) {
             if (rank != 0 || world_size != 1) return RAD_E_DEVICE;
             x.set_i("brt_attempt_monitor", 1);

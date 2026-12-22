@@ -14,10 +14,16 @@
   The packages are fixtures (a stub bin\radiance.exe that never runs, the checkout's serve.ps1 and
   update.ps1, a MANIFEST.json), zipped with Windows' tar.exe; the release list is a JSON file named
   by BRILLIANCE_UPDATE_API (a file: URI), and BRILLIANCE_UPDATE_TEST_PROCS stands in for the running
-  processes. Writes under RAD_TEST_TMPDIR (else the system temp folder). Exit 0 when every check
-  holds, 1 otherwise.
+  processes. An elevated update.ps1 ignores both and would ask GitHub, so this refuses to run in an
+  elevated shell; the elevated case runs here with the elevation test and the download replaced.
+  Writes under RAD_TEST_TMPDIR (else the system temp folder). Exit 0 when every check holds, 1
+  otherwise.
 #>
 $ErrorActionPreference = 'Stop'
+if ((New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  Write-Host 'update_test: run it from a shell that is not elevated (an elevated update takes releases from GitHub only)'
+  exit 1
+}
 $win = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $script:failed = 0
 $script:checks = 0
@@ -434,6 +440,86 @@ try {
   Add-Release '2027.01.06' -ClaimVer '2027.01.07'
   $r = Run "$D\serve.ps1" @('-Update')
   Check ($r.Rc -eq 1 -and (Has $r.Out "MANIFEST.json says version '2027.01.07'") -and (ReadJson "$D\current\MANIFEST.json").brilliance -eq '2026.12.13') "a date package whose MANIFEST names another date is refused:`n$($r.Out)"
+
+  # ============================================================== elevated, with an inherited feed
+  # update.ps1's own functions in a process of their own, with Test-UpdElevated answering yes and the
+  # download served from files by its address, after the script's own check of that address. Nothing
+  # is elevated and nothing reaches the network. The inherited variables name a feed of this user's
+  # with a higher version, and a server that would refuse the update.
+  $driver = Join-Path $tmp 'elevated.ps1'
+  WriteText $driver @'
+param([string]$Script, [string]$Package, [string]$Map, [string]$Asked)
+$ErrorActionPreference = 'Stop'
+$ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)
+$keep = @($ast.EndBlock.Statements | Where-Object {
+  $_ -is [Management.Automation.Language.FunctionDefinitionAst] -or $_ -is [Management.Automation.Language.AssignmentStatementAst] })
+. ([scriptblock]::Create((($keep | ForEach-Object { $_.Extent.Text }) -join "`n")))
+function Test-UpdElevated { return $true }
+function Get-CimInstance { }
+$served = ConvertFrom-Json ([IO.File]::ReadAllText($Map))
+function Invoke-UpdGet([string]$uri, [string]$outFile, [int]$timeoutS) {
+  [IO.File]::AppendAllText($Asked, "$uri`n")
+  Assert-UpdSource $uri
+  $file = $served.$uri
+  if (-not $file) { throw "not served: $uri" }
+  if (-not $outFile) { return [IO.File]::ReadAllText($file) }
+  [IO.File]::Copy($file, $outFile, $true)
+}
+try { Invoke-UpdUpdate (Get-UpdLayout $Package) } catch { Write-Host "update: $($_.Exception.Message)"; exit 1 }
+'@
+  $official = 'https://api.github.com/repos/adamczhang/Brilliance/releases?per_page=30'
+  # GitHub's list, as this test serves it: the releases made so far with their addresses on GitHub.
+  # -AssetsAt puts the assets somewhere else.
+  function Save-Official([string]$AssetsAt = 'https://github.com/adamczhang/Brilliance/releases/download', [switch]$NoDigest) {
+    $map = [ordered]@{}
+    $list = @(foreach ($r in $script:releases) {
+      $assets = @(foreach ($a in $r.assets) {
+        $url = "$AssetsAt/$($r.tag_name)/$($a.name)"
+        $map[$url] = ([Uri]$a.browser_download_url).LocalPath
+        $asset = [ordered]@{ name = $a.name; size = $a.size; browser_download_url = $url }
+        if (-not $NoDigest) { $asset.digest = "sha256:$((Get-FileHash -LiteralPath $map[$url] -Algorithm SHA256).Hash)" }
+        $asset
+      })
+      [ordered]@{ tag_name = $r.tag_name; draft = $false; prerelease = $r.prerelease; html_url = $r.html_url; assets = $assets }
+    })
+    $file = Join-Path $tmp 'official.json'
+    WriteText $file (ConvertTo-Json $list -Depth 6)
+    $map[$official] = $file
+    WriteText (Join-Path $tmp 'map.json') (ConvertTo-Json $map)
+  }
+  $asked = Join-Path $tmp 'asked.txt'
+  function RunElevated([string]$pkg) {
+    [IO.File]::WriteAllText($asked, '')
+    return (Run $driver @('-Script', (Join-Path $win 'libexec\update.ps1'), '-Package', $pkg, '-Map', (Join-Path $tmp 'map.json'), '-Asked', $asked))
+  }
+  $E = Join-Path $tmp 'elevated pkg'
+  New-Package $E '0.4.6'
+  $before = Snapshot $E
+  $script:releases = @(); Add-Release '0.4.7' -BadSha; Save-Official
+  # The user's feed: 0.9.9, which must never be asked for.
+  $script:releases = @(); Add-Release '0.9.9'
+  $env:BRILLIANCE_UPDATE_TEST_PROCS = "4242|$E\bin\radiance.exe"
+  $r = Run "$E\serve.ps1" @('-Update', '-WhatIf')
+  Check ($r.Rc -eq 0 -and (Has $r.Out '0.4.6 -> 0.9.9')) "without elevation the test feed counts:`n$($r.Out)"
+  $r = RunElevated $E
+  Check ($r.Rc -eq 1 -and (Has $r.Out "the release's .sha256 says") -and (Snapshot $E) -eq $before -and -not (Test-Path "$E\versions")) "elevated: an invalid package is refused before anything is installed:`n$($r.Out)"
+  Check ((Has $r.Out 'ignored here') -and -not (Has $r.Out '0.9.9')) "elevated: the inherited feed is named as ignored and has no effect:`n$($r.Out)"
+  $script:releases = @(); Add-Release '0.4.7'; Save-Official 'https://example.invalid/adamczhang'
+  $r = RunElevated $E
+  Check ($r.Rc -eq 1 -and (Has $r.Out 'is not an https address on GitHub') -and -not (Test-Path "$E\versions")) "elevated: an asset from another host is refused:`n$($r.Out)"
+  Save-Official 'http://github.com/adamczhang/Brilliance/releases/download'
+  $r = RunElevated $E
+  Check ($r.Rc -eq 1 -and (Has $r.Out 'is not an https address on GitHub') -and -not (Test-Path "$E\versions")) "elevated: an asset without https is refused:`n$($r.Out)"
+  Save-Official -NoDigest
+  $r = RunElevated $E
+  Check ($r.Rc -eq 1 -and (Has $r.Out 'require GitHub') -and -not (Test-Path "$E\versions")) "elevated: no asset digest refused:`n$($r.Out)"
+  Save-Official
+  $script:releases = @(); Add-Release '0.9.9'
+  $r = RunElevated $E
+  Check ($r.Rc -eq 0 -and (ReadJson "$E\current\MANIFEST.json").brilliance -eq '0.4.7') "elevated: GitHub's package is installed, whatever the inherited variables say:`n$($r.Out)"
+  $urls = @([IO.File]::ReadAllLines($asked) | Where-Object { $_ })
+  Check ($urls.Count -eq 3 -and $urls[0] -eq $official -and -not @($urls | Where-Object { $_ -notlike 'https://*github.com/*' }).Count) "elevated: only GitHub is asked: $($urls -join ', ')"
+  $env:BRILLIANCE_UPDATE_TEST_PROCS = 'none'
 } finally {
   foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
   # Junctions are unlinked before the folder goes, so nothing is deleted through one.

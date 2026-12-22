@@ -4,17 +4,17 @@
 // Derived from StillDeadcode/radiance arch/museglimmer (v2.10.1), modified for KTQ.
 /* rad_block_museglimmer_vision_ktq.h -- Muse Glimmer 1.0 / 1.5 BF16 vision tower for museglimmer_ktq.
  *
- * Preserves the complete BF16 InternViT-shaped vision tower (50 layers, patch stem, bilinear
+ * Implements the full BF16 InternViT-shaped vision tower (50 layers, patch stem, bilinear
  * zero-padded ij position table, window_order, 2D axial RoPE, pixel shuffle merge, 2-layer GELU
  * adapter, vision projection, and weightless perception RMSNorm).
  *
- * Muse Glimmer 1.5 changes handled here:
- *   1. `vision_config.use_ij_pos_encoding=true` matches Radiance's existing `grid_embed_pad` kernel
+ * Handles two Muse Glimmer 1.5 features:
+ *   1. `vision_config.use_ij_pos_encoding=true` matches Radiance's `grid_embed_pad` kernel
  *      bit-for-bit (row over H, col over W, half-pixel centers, out-of-range taps weighted zero).
  *   2. `vision_config.video_compression_ratio=4` (2x2 spatial average pooling in f32 after ln_post
- *      and before pixel shuffle on RAD_MM_VIDEO passes) uses stock ABI 51 ops (`pixtral_merge` ->
- *      `pool_cols(k=4)` -> staged pooled coordinates `v.vcrd` -> `pixtral_merge`), matching
- *      upstream PR #1433 with zero new kernel ops on both stock v2.10.1 and v2.11.0.
+ *      and before pixel shuffle on RAD_MM_VIDEO passes) uses stock ABI 52 ops (`pixtral_merge` ->
+ *      `pool_cols(k=4)` -> staged pooled coordinates `v.vcrd` -> `pixtral_merge`), requiring zero
+ *      extra kernel ops.
  */
 #ifndef RAD_BLOCK_MUSEGLIMMER_VISION_KTQ_H
 #define RAD_BLOCK_MUSEGLIMMER_VISION_KTQ_H
@@ -33,9 +33,11 @@ namespace museglimmer_ktq {
 using namespace rad::arch;
 
 inline int64_t muse_vcr_pool_factor(int64_t vcr) {
-    if (vcr <= 0) return 0;
-    const int64_t p = (int64_t)std::llround(std::sqrt((double)vcr));
-    return p > 0 && p * p == vcr ? p : 0;
+    if (vcr < 1) return 0;
+    int64_t vp = (int64_t)std::sqrt((double)vcr);
+    while (vp > 0 && vp > vcr / vp) --vp;
+    while (vp + 1 <= vcr / (vp + 1)) ++vp;
+    return (vp >= 1 && vcr % vp == 0 && vcr / vp == vp) ? vp : 0;
 }
 
 struct MuseVisionActKTQ {
@@ -215,9 +217,9 @@ struct MuseTowerKTQ {
     }
 
     static int64_t compression_ratio(const RadModelMeta* m) {
-        const int64_t v = rad_meta_geti(m, "vision_config.video_compression_ratio", 0);
-        if (v != 0) return v;
-        return rad_meta_geti(m, "processor.video_processor.video_compression_ratio", 1);
+        return rad_meta_geti(m, "vision_config.video_compression_ratio",
+                             rad_meta_geti(m, "processor.video_processor.video_compression_ratio",
+                                           1));
     }
 
     int declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ctx, Names& nm,
@@ -577,10 +579,10 @@ inline int MuseTowerKTQ::declare(RadBuilder* b, const RadModelMeta* m, const Rad
 inline void MuseTowerKTQ::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t Pn = batch->enc_n_patch, S = batch->enc_n_seg;
     const int64_t mm = merge * merge;
-    /* Radiance v2.10.1 passes encoder.modalities (RAD_MM_IMAGE | RAD_MM_VIDEO) on every vision
-     * pass, whereas v2.11.0+ (PR #1433) passes the exact per-pass mask (RAD_MM_IMAGE for images,
-     * RAD_MM_VIDEO for compressed video). Treat pure RAD_MM_VIDEO passes as compressed video and
-     * use the standard 2x2 image merge otherwise so images work on both v2.10.1 and v2.11.0+. */
+    /* Radiance v2.11.0 still sets encoder.modalities = RAD_MM_IMAGE | RAD_MM_VIDEO and passes
+     * that combined mask on image passes; upstream PR #1433 splits per-pass modalities in the next
+     * release. Keep compressed video pooling restricted to batch->enc == RAD_MM_VIDEO on v2.11.0
+     * so Muse 1.5 still images continue using the 2x2 merge path. */
     const bool vpool = video_pool > 1 && batch->enc == RAD_MM_VIDEO;
     const int64_t row_div = vpool ? (mm * video_compression_ratio) : mm;
     if (!on || Pn <= 0 || Pn > P || Pn % row_div || S <= 0 || !batch->enc_coord || !batch->enc_cu ||

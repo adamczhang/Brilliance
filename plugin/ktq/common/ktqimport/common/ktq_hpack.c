@@ -6,6 +6,9 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#endif
 
 static const uint8_t kMagic[8] = { 'K', 'T', 'Q', 'H', 'P', 'K', '1', '\0' };
 
@@ -522,6 +525,7 @@ int64_t ktq_hpack_encode_row_bf16(const uint16_t* row, int64_t cols, const KtqHp
                                   const KtqHpackEncTable* t1, uint32_t flags,
                                   uint8_t* dst, size_t dst_cap, int* is_raw) {
     if (!row || !t0 || !t1 || !dst || !is_raw || cols <= 0) return RAD_E_INVAL;
+    if ((uint64_t)cols > (uint64_t)(SIZE_MAX / 2)) return RAD_E_NOMEM;
     const size_t raw_bytes = (size_t)cols * 2;
     if (dst_cap < raw_bytes) return RAD_E_NOMEM;
     const size_t pack_budget = raw_bytes > 0 ? raw_bytes - 1 : 0;
@@ -652,6 +656,7 @@ int ktq_hpack_decode_row_u8(const KtqHpackDecLut* dec, const uint8_t* src, size_
         if (cols4 + 0 < cols) dst[cols4 + 0] = br_sym(&r0, lut);
         if (cols4 + 1 < cols) dst[cols4 + 1] = br_sym(&r1, lut);
         if (cols4 + 2 < cols) dst[cols4 + 2] = br_sym(&r2, lut);
+        if (r0.nbits < 0 || r1.nbits < 0 || r2.nbits < 0 || r3.nbits < 0) return RAD_E_FORMAT;
         return RAD_OK;
     }
     BitReader r;
@@ -660,7 +665,7 @@ int ktq_hpack_decode_row_u8(const KtqHpackDecLut* dec, const uint8_t* src, size_
     for (int64_t i = 0; i < cols; ++i) {
         dst[i] = br_sym(&r, lut);
     }
-    return RAD_OK;
+    return r.nbits < 0 ? RAD_E_FORMAT : RAD_OK;
 }
 
 int ktq_hpack_decode_row_bf16_raw(const KtqHpackDecLut* dec, const uint8_t* src, size_t src_len,
@@ -704,6 +709,7 @@ int ktq_hpack_decode_row_bf16_raw(const KtqHpackDecLut* dec, const uint8_t* src,
             const uint8_t sm = br_sym(rem_r[k], l1t);
             dst[cols4 + k] = (uint16_t)(((uint16_t)(sm & 0x80u) << 8) | ((uint16_t)ex << 7) | (sm & 0x7Fu));
         }
+        if (r0.nbits < 0 || r1.nbits < 0 || r2.nbits < 0 || r3.nbits < 0) return RAD_E_FORMAT;
         return RAD_OK;
     }
     BitReader r;
@@ -713,18 +719,35 @@ int ktq_hpack_decode_row_bf16_raw(const KtqHpackDecLut* dec, const uint8_t* src,
         const uint8_t sm = br_sym(&r, l1t);
         dst[i] = (uint16_t)(((uint16_t)(sm & 0x80u) << 8) | ((uint16_t)ex << 7) | (sm & 0x7Fu));
     }
-    return RAD_OK;
+    return r.nbits < 0 ? RAD_E_FORMAT : RAD_OK;
 }
 
-static const float* e4m3_f32_table(void) {
-    static float tab[256];
-    static int inited = 0;
-    if (!inited) {
-        for (int i = 0; i < 256; ++i) tab[i] = ktq_hpack_e4m3_to_f32((uint8_t)i);
-        inited = 1;
-    }
-    return tab;
+static float g_e4m3_f32_tab[256];
+
+static void ktq_hpack_init_e4m3_tab(void) {
+    for (int i = 0; i < 256; ++i) g_e4m3_f32_tab[i] = ktq_hpack_e4m3_to_f32((uint8_t)i);
 }
+
+#if defined(__unix__) || defined(__APPLE__)
+static pthread_once_t g_e4m3_once = PTHREAD_ONCE_INIT;
+static const float* e4m3_f32_table(void) {
+    (void)pthread_once(&g_e4m3_once, ktq_hpack_init_e4m3_tab);
+    return g_e4m3_f32_tab;
+}
+#else
+static volatile int g_e4m3_ready = 0;
+static volatile unsigned char g_e4m3_lock = 0;
+static const float* e4m3_f32_table(void) {
+    if (__atomic_load_n(&g_e4m3_ready, __ATOMIC_ACQUIRE)) return g_e4m3_f32_tab;
+    while (__atomic_test_and_set(&g_e4m3_lock, __ATOMIC_ACQUIRE)) {}
+    if (!__atomic_load_n(&g_e4m3_ready, __ATOMIC_RELAXED)) {
+        ktq_hpack_init_e4m3_tab();
+        __atomic_store_n(&g_e4m3_ready, 1, __ATOMIC_RELEASE);
+    }
+    __atomic_clear(&g_e4m3_lock, __ATOMIC_RELEASE);
+    return g_e4m3_f32_tab;
+}
+#endif
 
 int ktq_hpack_decode_row_to_bf16(const KtqHpackDecLut* dec, const uint8_t* src, size_t src_len,
                                  int is_raw, const void* row_scale, uint32_t scale_dtype,
@@ -939,6 +962,7 @@ int ktq_hpack_pack_f32(const float* src, int64_t rows, int64_t cols, uint32_t pa
                     if (payload == KTQ_HPACK_I8) {
                         for (int64_t c = 0; c < grp; ++c) {
                             float q = nearbyintf(sr[c0 + c] * inv);
+                            if (isnan(q)) q = 0.0f;
                             if (q > 127.0f) q = 127.0f;
                             if (q < -127.0f) q = -127.0f;
                             const uint8_t b = (uint8_t)(int8_t)q;

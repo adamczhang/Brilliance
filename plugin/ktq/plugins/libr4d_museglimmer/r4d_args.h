@@ -83,6 +83,15 @@ static inline int r4d_trace_on(void) {
     return on;
 }
 
+static inline bool r4d_chain_unbounded(void) {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+        return !(e && *e && (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 ||
+                             std::strcmp(e, "false") == 0));
+    }();
+    return on;
+}
+
 static inline int r4d_refused(int code, const char* file, int line) {
     if (r4d_trace_on())
         std::fprintf(stderr, "[r4d_museglimmer] %s:%d refused -> %d\n", file, line, code);

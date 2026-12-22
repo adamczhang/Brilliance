@@ -69,7 +69,7 @@ __global__ __launch_bounds__(128) void embed_tq_kernel(EmbedTqCall c) {
 
 extern "C" int embed_tq_device_launch(const RadArgs* a, RadStream stream) {
     EmbedTqCall c;
-    memset(&c, 0, sizeof c);   /* no stack garbage in the padding: a recorded launch replays byte for byte */
+    std::memset(&c, 0, sizeof c);   /* clear struct padding so recorded launches replay byte-for-byte */
     const int rc = embed_tq_args(a, &c);
     if (rc != RAD_OK) return rc;
     if (c.M <= 0) return RAD_OK;

@@ -72,7 +72,8 @@
  * pass's last layers as if the passes were one, and publishes them at once. The next trunk pass
  * adopts them when armed; an unarmed trunk pass publishes their host addresses again in
  * begin_pass, which the run phase calls before updating the weight tables. A draft pass in
- * between reads none of the trunk's layers and leaves them.
+ * between reads none of the trunk's layers and leaves them. They are the only thing the stager
+ * keeps in the ring between steps: whoever discards that memory calls forget_ring first.
  *
  * ---- trunk only --------------------------------------------------------------------------------
  *
@@ -165,6 +166,12 @@ public:
         next_prefill_ = more;
         arm_first_ = more ? first_layer : 0;
     }
+
+    /* Between steps, before the ring's memory is given up (Engine::park discards the arena above
+     * its fixed region): the layers staged early go home, so the next pass stages them again
+     * instead of reading what the memory came back with. The caller drains the copies still on
+     * their way. */
+    void forget_ring();
 
     bool    enabled() const { return !layers_.empty(); }
     int64_t ring_bytes() const { return ring_; }

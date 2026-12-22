@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // SPDX-FileCopyrightText: Copyright 2026 eddie168
-/* qwen4_ktq_claim_test.cpp -- verify ABI 48 multi-claim exports for qwen4_ktq.so via dlopen. */
+/* qwen4_ktq_claim_test.cpp -- verify ABI 52 multi-claim exports for qwen4_ktq.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>
 #include <cstdio>
@@ -99,7 +99,7 @@ int main(int argc, char** argv) {
     check(dlsym(h, "rad_arch_step") != nullptr, "rad_arch_step");
     check(dlsym(h, "rad_arch_pass_key") != nullptr, "rad_arch_pass_key");
     check(claims_fn != nullptr, "rad_arch_claims");
-    check(opt_cnt_fn != nullptr && opt_at_fn != nullptr, "ABI 50 plugin-options exports present");
+    check(opt_cnt_fn != nullptr && opt_at_fn != nullptr, "ABI 52 plugin-options exports present");
     if (opt_cnt_fn && opt_at_fn) {
         check(opt_cnt_fn() == 3, "rad_plugin_option_count == 3");
         const RadOptionSpec* o0 = opt_at_fn(0);

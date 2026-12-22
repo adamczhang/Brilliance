@@ -220,6 +220,35 @@ TEST(a_concatenated_string_equals_its_text) {
     CHECK(p.prompt.find("eq eq 1 in") != std::string::npos);
 }
 
+/* Jinja2 tests may take an unparenthesized single argument (`d is not sameas false`, `x is eq 3`),
+ * and `sameas` follows Python `is` identity (booleans and None match by singleton identity, never
+ * equal-valued integers such as `0 is sameas false`). */
+TEST(sameas_and_unparenthesized_tests_follow_jinja2_semantics) {
+    ChatTemplate t;
+    REQUIRE(t.load(
+        "{% set f = false %}{% set t0 = true %}{% set z = 0 %}{% set n = none %}{% set o = {'defer_loading': false} %}"
+        "{{ '1' if f is sameas false else '0' }}"
+        "{{ '1' if f is not sameas false else '0' }}"
+        "{{ '1' if z is sameas false else '0' }}"
+        "{{ '1' if z is not sameas false else '0' }}"
+        "{{ '1' if n is sameas false else '0' }}"
+        "{{ '1' if n is sameas none else '0' }}"
+        "{{ '1' if t0 is sameas true else '0' }}"
+        "{{ '1' if undef_var is sameas false else '0' }}"
+        "{{ '1' if o.defer_loading is sameas false else '0' }}"
+        "{{ '1' if o.missing is sameas false else '0' }}"
+        "{{ '1' if 3 is eq 3 and 2 is not eq 3 else '0' }}"
+        "{{ '1' if f is defined and n is none else '0' }}"
+        "{{ '1' if f is sameas(false) and f is not sameas(true) else '0' }}"
+        "{{ '1' if f is sameas o.defer_loading and 2 is in [1, 2] and (0 - 1) is eq(0 - 1) else '0' }}"
+        "{% for m in messages %}{% endfor %}",
+        "", "") >= 0);
+    ChatPrompt p;
+    json msgs = json::array({ { { "role", "user" }, { "content", "hi" } } });
+    CHECK(t.apply(msgs, json(), ChatOptions(), &p) >= 0);
+    CHECK_EQ(p.prompt, std::string("10010110101111"));
+}
+
 /* Inkling 2's template writes a block per content part, and a picture has its own; the chat layer
  * joins a message's parts around the media marker, so the marker lands inside a text block. The
  * render cuts it out into a block of its own, the text on each side keeping one (llama.cpp's
@@ -883,6 +912,42 @@ TEST(no_shipped_template_takes_none_as_a_level) {
             ::radtest::fail(__FILE__, __LINE__, std::string(rel) + " takes '" + off[0] +
                                                     "' as a level");
     }
+}
+
+/* Whether the template reads enable_thinking at all, on real Jinja. Meta's Muse Glimmer 1.5
+ * template never does and has only low..xhigh (default xhigh), so nothing turns its thinking off:
+ * the probe says the switch is ignored and the startup note says the model always reasons.
+ * Qwen3.8's reads the switch, and its note stays "turn thinking off". */
+TEST(the_probe_tells_a_template_that_ignores_the_thinking_switch) {
+    struct Case { const char* rel; const char* eos; bool ignores; };
+    for (const Case& c : { Case{ "museglimmer15/chat_template.jinja", "<|eot|>", true },
+                           Case{ "museglimmer15/muse15.jinja", "<|eot|>", true },
+                           Case{ "qwen3.8/chat_template.jinja", "", false } }) {
+        const std::string src = read_file(std::string(RAD_CHAT_FIXTURES) + "/" + c.rel);
+        if (src.empty()) {
+            ::radtest::artifact_missing(__FILE__, __LINE__, std::string("the chat template ") + c.rel);
+            continue;
+        }
+        ChatTemplate t;
+        if (t.load(src, "", c.eos) < 0) {
+            ::radtest::fail(__FILE__, __LINE__, std::string(c.rel) + " does not load");
+            continue;
+        }
+        bool ignores = !c.ignores;
+        const std::vector<std::string> off = server::probe_off_efforts(ProbedTemplate(&t), &ignores);
+        CHECK(off.empty());
+        if (ignores != c.ignores)
+            ::radtest::fail(__FILE__, __LINE__, std::string(c.rel) +
+                                                    (c.ignores ? " was probed to read"
+                                                               : " was probed not to read") +
+                                                    " enable_thinking");
+    }
+    /* The Inkling-shaped ladder ignores the switch too, but takes the words as levels. */
+    ChatTemplate ladder;
+    REQUIRE(ladder.load(kLadderJinja, "", "") >= 0);
+    bool ignores = false;
+    CHECK_EQ(server::probe_off_efforts(ProbedTemplate(&ladder), &ignores).size(), 2u);
+    CHECK(ignores);
 }
 
 /* ================================================================== MiniCPM5: the tagged format
@@ -1734,6 +1799,30 @@ TEST(a_schema_nested_past_the_limit_is_refused_before_it_is_rendered) {
                      {"function", {{"name", "f"}, {"parameters", json::parse(deep_tool)}}}});
     ChatPrompt q;
     CHECK_EQ(t.apply(msgs, tools, ChatOptions{}, &q), RAD_E_INVAL);
+}
+
+TEST(deepseek_image_diagnostic_is_quoted_only_for_the_rejecting_template) {
+    const std::string literal = "<｜deepseek_image｜>";
+    const std::string escaped = R"(\u003c｜deepseek_image｜>)";
+    const std::string guard =
+        "{% if '<｜deepseek_image｜>' in m.content %}"
+        "{{ raise_exception('Message content contains image special token') }}{% endif %}";
+    auto render = [&](const std::string& check, const json& content) {
+        ChatTemplate t;
+        CHECK_OK(t.load("{% for m in messages %}" + check + "{{ m.content }}{% endfor %}", "", ""));
+        const auto msgs = json::array({ { { "role", "user" }, { "content", content } } });
+        ChatPrompt p;
+        CHECK_OK(t.apply(msgs, json(), ChatOptions{}, &p));
+        return p.prompt;
+    };
+    CHECK_EQ(render("", literal), literal);
+    CHECK_EQ(render(guard, "A" + literal + literal + "B"), "A" + escaped + escaped + "B");
+    const auto mixed = json::array({
+        { { "type", "text" }, { "text", literal } },
+        { { "type", "media_marker" }, { "text", "<__media__>" } },
+        { { "type", "text" }, { "text", "done" } }
+    });
+    CHECK_EQ(render(guard, mixed), escaped + "<__media__>done");
 }
 
 /* DeepSeek-V4.1's chat template builds each message as dict(message, key=value); without the

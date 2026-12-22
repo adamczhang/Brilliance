@@ -152,6 +152,11 @@ public:
     void fini();
     ~BatchBuilder();
 
+    /* Whether the program declares a `conv_state_index` derivation. Ahead planning cannot guess
+     * its next cursor before the commit advances it, so the scheduler keeps ahead off for such
+     * programs. */
+    bool derives_conv_state_index() const { return derives_conv_state_index_; }
+
     /* Bytes init() allocates on each rank's card (the step slab and, with an encoder, the media
      * regions), computed without allocating, for the VRAM budget. -1 if init() would refuse. */
     // Separate device calls for the step slab, rows, pixels, coordinates and segment offsets.
@@ -462,6 +467,7 @@ private:
 
     int64_t               derived_bytes_ = 0;
     std::vector<Derived>  derived_;
+    bool                  derives_conv_state_index_ = false;
 
     /* Media staging, allocated only when the program declares an encoder (mm_on_).
      *

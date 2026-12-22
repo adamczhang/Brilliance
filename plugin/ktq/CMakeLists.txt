@@ -4,9 +4,9 @@
 # with exllamav3's MIT decode; LICENSE, NOTICE and LICENSES/ beside this file) at the tag recorded in
 # UPSTREAM.md, in his own layout: plugins/<name>/ and common/ map one to one to his tree. Only what
 # serves KTQ / EXL3-V3 routed experts under Brilliance's own architectures is taken: the kernel plugin
-# (plugins/ktqi/, keptn's files and build rules unchanged), the shared wire format and C99 reference
-# decoder (common/ktqimport/), and the routed-expert bank arch/common/rad_block_moe_q.h declares
-# through (common/ktq_arch/ktqi_moe_bank.h). Since 0.4.2 also his Qwen4 architecture plugin
+# (plugins/ktqi/, keptn's files and build rules, with the build id kept to rows.c), the shared wire
+# format and C99 reference decoder (common/ktqimport/), and the routed-expert bank
+# arch/common/rad_block_moe_q.h declares through (common/ktq_arch/ktqi_moe_bank.h). Since 0.4.2 also his Qwen4 architecture plugin
 # (plugins/qwen4_ktq/) and Bailing architecture plugin (plugins/bailing_ktq/), using common/ktq_arch/
 # and common/tests/. Brilliance's own hyv4flash serves the Hy4-flash EXL3 containers.
 #

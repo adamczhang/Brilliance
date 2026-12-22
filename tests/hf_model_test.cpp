@@ -750,6 +750,96 @@ TEST(win_every_page_of_the_listing_is_fetched) {
     CHECK(fs::exists(root.path + "/a.bin"));
     CHECK(fs::exists(root.path + "/b.bin"));
 }
+
+/* Brilliance: a repository its owner renamed is one model under both names (win/libexec/repo-aliases.json;
+ * here a map of a fake rename, through BRILLIANCE_REPO_ALIASES_TEST). --model by either name serves a copy
+ * already in the old name's folder where it is, after its sha256, and transfers nothing; with no copy, the
+ * download goes to the current name's folder, asked of the hub by the current name. */
+namespace {
+const char* kOldRepo = "radiance-test-owner/old-model";
+const char* kNewRepo = "radiance-test-owner/radiance-test-model";
+/* sha256("hello"), the bytes the hub sends. */
+const char* kHelloSha = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+struct RenamedRepo {
+    TempDir root;
+    std::string map;
+    RenamedRepo() {
+        map = root.path + "/aliases.json";
+        if (FILE* f = std::fopen(map.c_str(), "w")) {
+            std::fprintf(f, R"({"schema":"brilliance-repo-aliases/1","renamed":[{"from":"%s","to":"%s","verified":[]}]})",
+                         kOldRepo, kNewRepo);
+            std::fclose(f);
+        }
+        _putenv_s("BRILLIANCE_REPO_ALIASES_TEST", map.c_str());
+    }
+    ~RenamedRepo() { _putenv_s("BRILLIANCE_REPO_ALIASES_TEST", ""); }
+    std::string dir(const char* repo) const { return root.path + "/" + repo; }
+    void put(const char* repo, const char* bytes) const {
+        fs::create_directories(dir(repo));
+        if (FILE* f = std::fopen((dir(repo) + "/m.rad").c_str(), "wb")) {
+            std::fputs(bytes, f);
+            std::fclose(f);
+        }
+    }
+    bool resolve(const char* repo, std::string* model, std::string* log) const {
+        Config c;
+        c.model = repo;
+        c.download_dir = root.path;
+        bool ok = false;
+        *log = stderr_of([&] { ok = resolve_hf_model(c); });
+        *model = c.model;
+        return ok;
+    }
+};
+
+std::string norm(const std::string& p) { return fs::path(p).lexically_normal().string(); }
+
+Handler listing_hello() {
+    return listing(std::string(R"([{"type":"file","path":"m.rad","size":5,"lfs":{"oid":")") + kHelloSha +
+                   R"(","size":5}}])");
+}
+}  /* namespace */
+
+TEST(win_renamed_repo_old_folder_is_served_in_place_by_either_name) {
+    NEED_HFGET_PS1();
+    RenamedRepo t;
+    REQUIRE(!t.root.path.empty());
+    t.put(kOldRepo, "hello");
+    int sent = 0;
+    StandInHub hub(listing_hello(), [&sent](const httplib::Request&, httplib::Response& r) {
+        ++sent;
+        r.set_content("hello", "application/octet-stream");
+    });
+    for (const char* asked : { kOldRepo, kNewRepo }) {
+        std::string model, log;
+        CHECK(t.resolve(asked, &model, &log));
+        CHECK_EQ(norm(model), norm(t.dir(kOldRepo) + "/m.rad"));
+    }
+    CHECK_EQ(sent, 0);                                       /* nothing transferred */
+    CHECK(!fs::exists(t.dir(kNewRepo)));                     /* nothing moved, renamed or created */
+}
+
+TEST(win_renamed_repo_current_folder_wins_and_a_new_download_goes_there) {
+    NEED_HFGET_PS1();
+    RenamedRepo t;
+    REQUIRE(!t.root.path.empty());
+    std::string paths;
+    StandInHub hub(listing_hello(), [&paths](const httplib::Request& q, httplib::Response& r) {
+        paths += q.path + "\n";
+        r.set_content("hello", "application/octet-stream");
+    });
+    std::string model, log;
+    CHECK(t.resolve(kOldRepo, &model, &log));                /* neither: downloaded under the new name */
+    CHECK_EQ(norm(model), norm(t.dir(kNewRepo) + "/m.rad"));
+    CHECK(has(paths, std::string("/") + kNewRepo + "/resolve/"));
+    CHECK(!fs::exists(t.dir(kOldRepo)));
+    t.put(kOldRepo, "hello");                                /* both: the current name's copy */
+    paths.clear();
+    CHECK(t.resolve(kOldRepo, &model, &log));
+    CHECK_EQ(norm(model), norm(t.dir(kNewRepo) + "/m.rad"));
+    CHECK(paths.empty());
+}
 #endif
 
 RAD_TEST_MAIN()

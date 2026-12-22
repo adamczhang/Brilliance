@@ -295,6 +295,7 @@ class GooseSchedulerRuntime:
         self._provider_opt_ins = {}
         self._restarts = 0
         self._monitor = None
+        self._pending_start = None
 
     def _status(self, state, detail=""):
         with self._lock:
@@ -390,7 +391,9 @@ class GooseSchedulerRuntime:
         return jobs
 
     def _start(self):
-        if self.disabled or not self.executable or os.name != "nt":
+        # Resolve and verify the packaged binary only when a daemon is needed.
+        executable = self.executable() if callable(self.executable) else self.executable
+        if self.disabled or not executable or os.name != "nt":
             self._status("disabled", self.disabled or "The pinned Goose scheduler is missing or unavailable.")
             return
         self._status("starting")
@@ -417,7 +420,7 @@ class GooseSchedulerRuntime:
             secret = env["GOOSE_SERVER__SECRET_KEY"] = secrets.token_hex(32)
             port = _free_port()
             process = self._process = subprocess.Popen(
-                [self.executable, "serve", "--platform", "desktop", "--enable-scheduler",
+                [executable, "serve", "--platform", "desktop", "--enable-scheduler",
                  "--host", LOOPBACK, "--port", str(port)],
                 cwd=workspace, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
@@ -449,26 +452,64 @@ class GooseSchedulerRuntime:
                 message = "Brilliance could not close the failed Goose scheduler. Retry Quit."
             self._status("disabled", message)
 
+    def prepare(self):
+        """Restore saved jobs off the UI startup path. Empty installs wait for Recipes."""
+        if self.disabled or not self.executable:
+            self.start()
+            return
+        try:
+            _, jobs = self._json("data", "schedule.json", fallback=[])
+        except (OSError, ValueError, SchedulerError):
+            jobs = None  # Let normal startup validate and report the error.
+        self._status("idle")
+        if jobs != []:
+            self.activate()
+
+    def activate(self):
+        with self._lock:
+            if self._closing or self._state != "idle":
+                return
+            self._state = "starting"
+            ticket = self._pending_start = object()
+        threading.Thread(target=lambda: self._start_pending(ticket), daemon=True).start()
+
+    def _start_pending(self, ticket):
+        with self._lifecycle:
+            # Recovery can put a new request in "starting" before the old worker runs.
+            with self._lock:
+                if self._pending_start is not ticket or self._closing or self._state != "starting":
+                    return
+                self._pending_start = None
+            self.start()
+
     def start(self):
         with self._lifecycle:
             if self._process is not None or self._closing and self._state != "stopped":
                 return
             self._closing = self._drained = False
             self._start()
-            if self._process is not None and (self._monitor is None or not self._monitor.is_alive()):
-                self._monitor = threading.Thread(target=self._watch, daemon=True)
-                self._monitor.start()
+            self._ensure_monitor()
+
+    def _ensure_monitor(self):
+        if self._process is not None and (self._monitor is None or not self._monitor.is_alive()):
+            self._monitor = threading.Thread(target=self._watch, daemon=True)
+            self._monitor.start()
 
     def _watch(self):
         failures = 0
+        next_probe = 0
         while True:
             time.sleep(4)
             with self._lifecycle:
                 if self._closing or self._process is None:
+                    self._monitor = None
                     return
                 if self._process.poll() is None:
+                    if time.monotonic() < next_probe:
+                        continue
                     try:
-                        self._jobs()
+                        jobs = self._jobs()
+                        next_probe = 0 if jobs else time.monotonic() + 30
                         failures = 0
                         self._status("ready")
                     except SchedulerError:
@@ -482,6 +523,7 @@ class GooseSchedulerRuntime:
                         self._status("disabled", "The Goose scheduler exited again. Reopen Brilliance to retry.")
                         return
                     self._restarts += 1
+                    next_probe = failures = 0
                     self._start()
 
     def health(self):
@@ -679,6 +721,7 @@ class GooseSchedulerRuntime:
         with self._lifecycle, self._mutations:
             with self._lock:
                 self._closing = True
+                self._pending_start = None
             if self._process is None or self._process.poll() is not None:
                 self._drained = True
                 return True
@@ -745,6 +788,51 @@ class GooseSchedulerRuntime:
                 return False
             self._status("stopped")
             return True
+
+    def resume_after_drain(self):
+        """Recover even if closing failed before the recipe runner shut down."""
+        with self._lifecycle:
+            if not self._closing:
+                return
+            if self._process is None:
+                self._closing = self._drained = False
+                self.prepare()
+                return
+            if self._drained or self._process.poll() is not None:
+                # A failed dispose may have already disabled the relay.
+                if not self.restart():
+                    self._status("disabled", "Scheduler recovery failed. Reopen Brilliance to retry.")
+                return
+            # A partial drain may still have active jobs. Restore only jobs that
+            # were running or enabled before this drain, respecting opt-outs.
+            with self._mutations:
+                try:
+                    journal, resume = self._json("brilliance-resume.json", fallback=[])
+                    if not isinstance(resume, list) or not all(isinstance(item, str) for item in resume):
+                        raise SchedulerError("The private scheduler state is invalid.")
+                    for job in self._jobs():
+                        ident = job["id"]
+                        if not job.get("paused") or ident not in resume:
+                            continue
+                        consent = self._consents.get(ident)
+                        if not isinstance(consent, dict):
+                            raise SchedulerError("The saved schedule approval is missing.")
+                        if self._provider_enabled(consent):
+                            self._call("schedules/unpause", {"scheduleId": ident})
+                    journal.unlink(missing_ok=True)
+                except (KeyError, OSError, ValueError, SchedulerError):
+                    # Some jobs may already have resumed. Disconnect the relay and
+                    # close the owned scheduler, preserving the journal for next start.
+                    try:
+                        self._dispose()
+                    except (OSError, subprocess.TimeoutExpired):
+                        self._status("disabled", "Could not close the failed scheduler. Retry Quit.")
+                    else:
+                        self._status("disabled", "Could not restore schedules. Reopen Brilliance to retry.")
+                    return
+                self._closing = False
+                self._status("ready")
+            self._ensure_monitor()
 
     def restart(self):
         with self._lifecycle:

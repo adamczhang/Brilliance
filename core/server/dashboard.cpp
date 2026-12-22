@@ -85,15 +85,11 @@ HttpResponse Server::handle_control_vector(const HttpRequest& req) {
     /* Keyless, the vector and its switch belong to the machine: a rebinding page, a page on
      * any origin a localhost proxy fronts, or a plain remote client reads neither the state
      * nor the 404-that-means-no-vector. With --api-key both verbs are behind the key anyway. */
-    if (opt_.api_key.empty() && !local_operator(req)) {
-        ApiError e;
-        e.status  = 403;
-        e.type    = "permission_error";
-        e.message = "without --api-key, the control vector is read and its default changed only "
-                    "from a loopback client naming this machine; start the server with --api-key "
-                    "to reach it from elsewhere";
-        return error_response(e, req.peer);
-    }
+    if (!operator_may(req))
+        return error_response(operator_error(req, reads_only(req)
+                                                      ? "reading the control vector"
+                                                      : "changing the control vector's default"),
+                              req.peer);
     const bool have = deps_.control_vector.available && deps_.control_vector.available();
     if (!have) {
         /* 404, like a model the server does not serve: the route exists, this deployment has nothing
@@ -237,11 +233,10 @@ HttpResponse Server::handle_control_vectors(const HttpRequest& req) {
     const auto bad = [&](const std::string& why) {
         return fail(400, "invalid_request_error", why);
     };
-    if (opt_.api_key.empty() && !local_operator(req))
-        return fail(403, "permission_error",
-                    "without --api-key, control vectors are read and changed only from a "
-                    "loopback client naming this machine; start the server with --api-key to "
-                    "reach them from elsewhere");
+    if (!operator_may(req))
+        return error_response(operator_error(req, reads_only(req) ? "reading control vectors"
+                                                                  : "changing control vectors"),
+                              req.peer);
     const Deps::ControlVectorSwitch& cv = deps_.control_vector;
     if (!cv.list)
         return fail(404, "not_found_error",
@@ -433,12 +428,8 @@ HttpResponse Server::handle_session_release(const HttpRequest& req) {
 
     /* Releasing a session destroys another client's cached conversation: keyless, that is an
      * operator act, not something any page or client that reaches the port may do. */
-    if (opt_.api_key.empty() && !local_operator(req))
-        return error_response(
-            err_forbidden("without --api-key, sessions are released only from a loopback client "
-                          "naming this machine; start the server with --api-key to do it from "
-                          "elsewhere"),
-            req.peer);
+    if (!operator_may(req))
+        return error_response(operator_error(req, "releasing a session"), req.peer);
 
     const std::string label = req.param("label");
     uint64_t id = 0;

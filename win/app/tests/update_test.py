@@ -1,5 +1,6 @@
 """Windows updater checks against local, GitHub-shaped release metadata."""
 
+import ctypes
 import hashlib
 import json
 import os
@@ -111,6 +112,8 @@ class ServerLauncherTests(unittest.TestCase):
 
 class UpdateCheckTests(unittest.TestCase):
     def setUp(self):
+        # An elevated updater ignores the fixture feed and would ask GitHub.
+        self.assertFalse(ctypes.windll.shell32.IsUserAnAdmin(), "run this test from a shell that is not elevated")
         scratch = tempfile.TemporaryDirectory(prefix="update é ")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)

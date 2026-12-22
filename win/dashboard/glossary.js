@@ -10,7 +10,7 @@ export const GLOSSARY = {
   kv: ["KV cache", "GPU memory that holds the conversation the model has read so far. Longer context needs more of it."],
   quant: ["IQ4R, IQ8R and other quant names", "How tightly the model's weights are compressed, like Q4 and Q8 elsewhere. A lower number is smaller and faster; a higher one keeps more quality."],
   held: ["Held by model", "GPU memory the model reserved when it loaded: its weights plus room for the conversation (context) and several requests at once, set aside up front."],
-  sandbox: ["Context in the Sandbox", "Goose's instructions and tools take about 8K tokens before you type. When this fills up, use Compact or start a New chat."],
+  sandbox: ["Context in the Sandbox", "Goose uses about 6K tokens in Chat or 9K in Agent mode before you type. When this fills up, use Compact or start a New chat."],
 };
 
 let serial = 0;

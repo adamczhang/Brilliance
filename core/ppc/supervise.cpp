@@ -987,7 +987,8 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
     }
     if (!binding && (cfg.draft_coupling || cfg.draft_verify_traversal ||
                      brl::brt::ppc_identity::detail::requires_binding(cfg))) {
-        RAD_ERR("process-per-card: DS1214 expert profile, drafting or FP8 requires the bound supervisor");
+        RAD_ERR("process-per-card: DS1214 expert profile, drafting or FP8 requires the bound supervisor%s",
+                cfg.n_spec > 0 && cfg.draft_hybrid ? "; it takes a drafting profile only with draft-hybrid: off" : "");
         return 2;
     }
     const char* dev = std::getenv("BRILLIANCE_DEVICE");

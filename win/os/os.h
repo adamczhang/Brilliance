@@ -123,6 +123,13 @@ private:
 
 /* Prefetch a range of a mapping into memory (PrefetchVirtualMemory): madvise(MADV_WILLNEED). */
 void prefetch(const void* addr, int64_t len);
+/* Take the pages of a mapped file that [addr, addr + len) touches out of this process's working
+ * set. The mapping stays valid: a later read faults the same bytes back in, from the standby list
+ * or the file, so releasing a page another thread still reads costs that thread a fault. Memory
+ * that is not a mapped view (a heap buffer) is left alone, and the range is cut at the view's end.
+ * Never call it on a range that is locked (mlock, VirtualLock): it would unlock it. Returns the
+ * bytes of the view it covered, resident or not; 0 for anything else. */
+int64_t release_mapped(const void* addr, int64_t len);
 
 /* ----------------------------------------------------------------------------- memory */
 /* Aligned heap memory. The pointer must be released with aligned_free, never free(). */
@@ -200,13 +207,15 @@ std::string full_path(const std::string& p);
 bool        is_dir(const std::string& p);
 bool        is_file(const std::string& p);
 /* open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600) as a CRT descriptor: a new
- * file created with the owner-only DACL File::Private gives (owner and SYSTEM), synchronous, binary,
- * not inherited; a link at `path` is not followed. The descriptor, or -1 with errno (EEXIST when the
- * name exists). */
+ * file created with the owner-only DACL File::Private gives (owner and SYSTEM), owned by this
+ * process's user (TokenUser) even when elevated, synchronous, binary, not inherited; a link at `path`
+ * is not followed. The descriptor, or -1 with errno (EEXIST when the name exists). */
 int         create_private_fd(const std::string& path);
 /* stat's `st_uid == geteuid() && !(st_mode & (S_IWGRP | S_IWOTH))` for CRT descriptor `fd`: owned by
- * this process's user, and no ACE lets anyone but that user, the owner and SYSTEM write it. False
- * with errno when the security information cannot be read. */
+ * this process's user, and no ACE lets anyone but that user, the owner and SYSTEM write it. An
+ * elevated process also takes BUILTIN\Administrators as owner when that group is its token's default
+ * owner (files from releases before issue #46's fix). False with errno when the security information
+ * cannot be read. */
 bool        owner_only_file(int fd);
 /* futex(2)'s FUTEX_WAIT_PRIVATE / FUTEX_WAKE_PRIVATE (WaitOnAddress, WakeByAddressAll): sleep while
  * *addr == v, up to `ms`, and wake every waiter on `addr`. */

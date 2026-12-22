@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 Hero422
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
+// Modified for Brilliance on Windows (the ragged-blob buffers use _aligned_malloc).
 // ktqi_moe_host_test.cpp -- the routed-expert ops' host reference (moe_ref.c) against an independent computation and
 // its own invariants. No device.
 //   A  the reference vs the weight decoded whole by the oracle (ktqi_decode_rows: diag(svh) H What H diag(suh)) applied
@@ -22,6 +23,8 @@
 //      (the 1/64 bound).
 //   G  glu: explicit "silu" is bit-identical to absent `glu`; "gelu_tanh" moves h and y and preserves the h_rot pair.
 #include "moe_fixture.h"
+#include "ktqi_ragged_abi.h"
+#include <cstdlib>
 
 using namespace moefx;
 
@@ -628,6 +631,286 @@ static void test_cohorts() {
                 c1.rt.off[0], eh, mh, ey, my);
 }
 
+static void rk_rows_to_tiles_test(const uint32_t* rows_rec, int64_t rows, int64_t cols, int m, uint32_t* out) {
+    const int64_t nt = rows / 16, kt = cols / 16, tw = m / 2;
+    for (int64_t t = 0; t < nt; ++t)
+        for (int64_t k = 0; k < kt; ++k)
+            std::memcpy(out + (k * nt + t) * tw, rows_rec + (t * kt + k) * tw, (size_t)tw * 4);
+}
+
+// Brilliance: the UCRT has no posix_memalign, and its aligned blocks go back through _aligned_free.
+#if defined(_WIN32)
+#include <malloc.h>
+static void* rk_aligned_alloc(size_t align, size_t n) { return _aligned_malloc(n, align); }
+static void rk_aligned_free(void* p) { _aligned_free(p); }
+#else
+static void* rk_aligned_alloc(size_t align, size_t n) { void* p = nullptr; return posix_memalign(&p, align, n) == 0 ? p : nullptr; }
+static void rk_aligned_free(void* p) { std::free(p); }
+#endif
+
+struct RkBlobBuf {
+    uint8_t* ptr = nullptr;
+    int64_t  shape[3] = { 0, 0, 0 };
+    uint64_t bytes = 0;
+    ~RkBlobBuf() { rk_aligned_free(ptr); }
+    RkBlobBuf() = default;
+    RkBlobBuf(const RkBlobBuf&) = delete;
+    RkBlobBuf& operator=(const RkBlobBuf&) = delete;
+    RkBlobBuf(RkBlobBuf&& o) noexcept : ptr(o.ptr), bytes(o.bytes) {
+        std::memcpy(shape, o.shape, sizeof shape);
+        o.ptr = nullptr;
+    }
+};
+
+static RkBlobBuf pack_rk_chunk_test(int is_up, int64_t fixed_dim, int m,
+                                    const std::vector<int32_t>& W_list,
+                                    const std::vector<const Expert*>& exps) {
+    const uint32_t n_exp = (uint32_t)W_list.size();
+    uint32_t max_W = 0;
+    uint64_t sum_W = 0;
+    for (uint32_t e = 0; e < n_exp; ++e) {
+        if ((uint32_t)W_list[e] > max_W) max_W = (uint32_t)W_list[e];
+        sum_W += (uint64_t)W_list[e];
+    }
+    const uint64_t meta_off = sizeof(KtqiRkHeader);
+    const uint64_t suh_off  = ktqi_rk_align_up(meta_off + (uint64_t)n_exp * sizeof(KtqiRkExp), KTQI_RK_ALIGN);
+    const uint64_t suh_b    = is_up ? ((uint64_t)n_exp * (uint64_t)fixed_dim * 2u) : (sum_W * 2u);
+    const uint64_t svh_off  = ktqi_rk_align_up(suh_off + suh_b, KTQI_RK_ALIGN);
+    const uint64_t svh_b    = is_up ? (sum_W * 2u) : ((uint64_t)n_exp * (uint64_t)fixed_dim * 2u);
+    const uint64_t rec_off  = ktqi_rk_align_up(svh_off + svh_b, KTQI_RK_ALIGN);
+
+    std::vector<KtqiRkExp> meta(n_exp);
+    uint64_t w_el = 0, rec_cur = 0;
+    for (uint32_t e = 0; e < n_exp; ++e) {
+        meta[e].W = (uint32_t)W_list[e];
+        meta[e].w_elem_off = (uint32_t)w_el;
+        meta[e].rec_byte_off = rec_cur;
+        w_el += (uint64_t)W_list[e];
+        rec_cur = ktqi_rk_align_up(rec_cur + ktqi_rk_rec_bytes(W_list[e], fixed_dim, m), KTQI_RK_ALIGN);
+    }
+    int64_t slice = 0;
+    /* RAD_U32 elements (4 bytes each): pass m * 4 so slice is exact U32 word extent. */
+    const uint64_t total_b = ktqi_rk_padded_bytes(rec_off + rec_cur, m * 4, (int)max_W, &slice);
+
+    RkBlobBuf out;
+    out.bytes = total_b;
+    out.shape[0] = m;
+    out.shape[1] = (int64_t)(max_W / 128u);
+    out.shape[2] = (int64_t)slice;
+    void* mem = nullptr;
+    if (!(mem = rk_aligned_alloc(KTQI_RK_ALIGN, (size_t)total_b))) std::abort();
+    std::memset(mem, 0, (size_t)total_b);
+    out.ptr = (uint8_t*)mem;
+
+    KtqiRkHeader hdr{};
+    hdr.magic = KTQI_RK_MAGIC;
+    hdr.version = KTQI_RK_VERSION;
+    hdr.n_exp = n_exp;
+    hdr.fixed_dim = (uint32_t)fixed_dim;
+    hdr.m = (uint32_t)m;
+    hdr.cb = KTQI_CB_MAD;
+    hdr.is_up = (uint32_t)is_up;
+    hdr.max_W = max_W;
+    hdr.sum_W = sum_W;
+    hdr.meta_off = meta_off;
+    hdr.suh_off = suh_off;
+    hdr.svh_off = svh_off;
+    hdr.rec_off = rec_off;
+    hdr.total_bytes = total_b;
+    std::memcpy(out.ptr, &hdr, sizeof hdr);
+    std::memcpy(out.ptr + meta_off, meta.data(), (size_t)n_exp * sizeof(KtqiRkExp));
+    for (uint32_t e = 0; e < n_exp; ++e) {
+        const Expert* ex = exps[e];
+        const int64_t W_e = W_list[e];
+        if (is_up) {
+            std::memcpy(out.ptr + suh_off + (size_t)e * (size_t)fixed_dim * 2u, ex->suh.data(), (size_t)fixed_dim * 2u);
+            std::memcpy(out.ptr + svh_off + (size_t)meta[e].w_elem_off * 2u, ex->svh.data(), (size_t)W_e * 2u);
+            rk_rows_to_tiles_test(ex->rec.data(), W_e, fixed_dim, m,
+                                  (uint32_t*)(out.ptr + rec_off + meta[e].rec_byte_off));
+        } else {
+            std::memcpy(out.ptr + suh_off + (size_t)meta[e].w_elem_off * 2u, ex->suh.data(), (size_t)W_e * 2u);
+            std::memcpy(out.ptr + svh_off + (size_t)e * (size_t)fixed_dim * 2u, ex->svh.data(), (size_t)fixed_dim * 2u);
+            rk_rows_to_tiles_test(ex->rec.data(), fixed_dim, W_e, m,
+                                  (uint32_t*)(out.ptr + rec_off + meta[e].rec_byte_off));
+        }
+    }
+    return out;
+}
+
+static void test_ragged() {
+    /* K: Ragged-KTQ-v1 (moe_ktq_up_ragged -> moe_ktq_down_ragged) bit-exact parity with standard
+     * moe_ktq_up -> moe_ktq_down on mixed-width dead-neuron experts, mixed rates (m_up=32 K2.000,
+     * m_dn=40 K2.500), 2 chunks (chunk_exp=3), clamped relu2 (limit=16.0), h_rot=0 and h_rot=1,
+     * pitched h buffer (512 > max_W=384), dropped slots, and empty experts. */
+    const int64_t D = 256, ne = 6, chunk_exp = 3, k = 2, ntok = 5;
+    const int m_up = 32, m_dn = 40;
+    const double lim = 16.0;
+    const std::vector<int32_t> W_exp = { 128, 256, 384, 128, 384, 256 };
+    const int64_t max_W = 384;
+    const int64_t h_pitch = 512;  /* wider than max_W to verify shared-scratch pitch reuse */
+
+    RNG = 0x9A66ED01ull;
+    Case base = make_case(m_up, max_W, D, ne, k, ntok, 0, 1, 1, 20, 2, true, true);
+    const int64_t T = base.rt.T;
+    std::vector<Expert> ups(ne), dns(ne);
+    for (int64_t e = 0; e < ne; ++e) {
+        const int64_t W_e = W_exp[(size_t)e];
+        Case cu = make_case(m_up, W_e, D, 1, 1, 1, 0, 1, 0, 0, 0, true, true);
+        Case cd = make_case(m_dn, W_e, D, 1, 1, 1, 0, 1, 0, 0, 0, true, true);
+        ups[(size_t)e] = std::move(cu.gu[0]);
+        dns[(size_t)e] = std::move(cd.dn[0]);
+    }
+
+    std::vector<RkBlobBuf> up_chunks, dn_chunks;
+    for (int ci = 0; ci < 2; ++ci) {
+        std::vector<int32_t> wc;
+        std::vector<const Expert*> eu, ed;
+        for (int el = 0; el < chunk_exp; ++el) {
+            const int e = ci * (int)chunk_exp + el;
+            wc.push_back(W_exp[(size_t)e]);
+            eu.push_back(&ups[(size_t)e]);
+            ed.push_back(&dns[(size_t)e]);
+        }
+        up_chunks.push_back(pack_rk_chunk_test(1, D, m_up, wc, eu));
+        dn_chunks.push_back(pack_rk_chunk_test(0, D, m_dn, wc, ed));
+    }
+
+    auto mk_blob_t = [](const RkBlobBuf& b) {
+        RadTensor t{};
+        t.data = b.ptr;
+        t.dtype = RAD_U32;
+        t.rank = 3;
+        t.shape[0] = b.shape[0]; t.shape[1] = b.shape[1]; t.shape[2] = b.shape[2];
+        t.stride[2] = 1; t.stride[1] = b.shape[2]; t.stride[0] = b.shape[1] * b.shape[2];
+        return t;
+    };
+    auto T1 = [](void* p, uint32_t dt, int64_t n) {
+        RadTensor t{};
+        t.data = p; t.dtype = dt; t.rank = 1; t.shape[0] = n; t.stride[0] = 1;
+        return t;
+    };
+    auto T2 = [](void* p, uint32_t dt, int64_t r, int64_t c) {
+        RadTensor t{};
+        t.data = p; t.dtype = dt; t.rank = 2;
+        t.shape[0] = r; t.shape[1] = c; t.stride[0] = c; t.stride[1] = 1;
+        return t;
+    };
+    auto Tptr = [](const void* const* pp, uint32_t dt, int64_t n, int64_t d1, int64_t d2 = 0) {
+        RadTensor t{};
+        t.data = (void*)pp; t.dtype = dt; t.stride[0] = 0; t.shape[0] = n;
+        if (d2 > 0) {
+            t.rank = 3; t.shape[1] = d1; t.shape[2] = d2; t.stride[1] = d2; t.stride[2] = 1;
+        } else {
+            t.rank = 2; t.shape[1] = d1; t.stride[1] = 1;
+        }
+        return t;
+    };
+
+    char dt_up[16], dt_dn[16];
+    ktqi_rate_str(m_up, dt_up);
+    ktqi_rate_str(m_dn, dt_dn);
+
+    /* Ground truth: run standard ktqi_moe_ref_up + ktqi_moe_ref_down per individual expert at its W_e. */
+    std::vector<uint16_t> y_std((size_t)(T * D), 0);
+    for (int64_t e = 0; e < ne; ++e) {
+        const int64_t r0 = base.rt.off[(size_t)e], r1 = base.rt.off[(size_t)(e + 1)];
+        if (r1 == r0) continue;
+        const int64_t W_e = W_exp[(size_t)e];
+        std::vector<int32_t> off1 = { (int32_t)r0, (int32_t)r1 };
+        std::vector<uint16_t> h1((size_t)(T * W_e), 0), y1((size_t)(T * D), 0);
+        const void* u_rec[1] = { ups[(size_t)e].rec.data() };
+        const void* u_suh[1] = { ups[(size_t)e].suh.data() };
+        const void* u_svh[1] = { ups[(size_t)e].svh.data() };
+        const void* d_rec[1] = { dns[(size_t)e].rec.data() };
+        const void* d_suh[1] = { dns[(size_t)e].suh.data() };
+        const void* d_svh[1] = { dns[(size_t)e].svh.data() };
+        RadTensor ta = T2(base.a.data(), RAD_BF16, ntok, D);
+        RadTensor ts = T1(base.rt.sorted.data(), RAD_I32, T);
+        RadTensor to = T1(off1.data(), RAD_I32, 2);
+        RadTensor th = T2(h1.data(), RAD_F16, T, W_e);
+        RadTensor ty = T2(y1.data(), RAD_BF16, T, D);
+        RadTensor tu_r = Tptr(u_rec, RAD_U32, 1, W_e / 16, ktqi_row_words(D, m_up));
+        RadTensor tu_s = Tptr(u_suh, RAD_F16, 1, D);
+        RadTensor tu_v = Tptr(u_svh, RAD_F16, 1, W_e);
+        RadTensor td_r = Tptr(d_rec, RAD_U32, 1, D / 16, ktqi_row_words(W_e, m_dn));
+        RadTensor td_s = Tptr(d_suh, RAD_F16, 1, W_e);
+        RadTensor td_v = Tptr(d_svh, RAD_F16, 1, D);
+        RadParam pu[] = {
+            RAD_INT("M", ntok), RAD_INT("N", W_e), RAD_INT("K", D), RAD_INT("n_expert", 1),
+            RAD_INT("top_k", k), RAD_STR("dtype", dt_up), RAD_STR("codebook", "mad"),
+            RAD_INT("h_rot", 1), RAD_STR("act", "relu2"), RAD_F64("limit", lim)
+        };
+        RadTensor ops_u[KTQI_UP_N_OPD] = {};
+        ops_u[KTQI_UP_A] = ta; ops_u[KTQI_UP_RECORD] = tu_r; ops_u[KTQI_UP_SUH] = tu_s;
+        ops_u[KTQI_UP_SVH] = tu_v; ops_u[KTQI_UP_DN_SUH] = td_s; ops_u[KTQI_UP_SORTED] = ts;
+        ops_u[KTQI_UP_OFFSET] = to; ops_u[KTQI_UP_H] = th;
+        RadArgs au{}; au.p = pu; au.n_p = 10; au.t = ops_u; au.n_t = KTQI_UP_N_OPD;
+        if (ktqi_moe_ref_up(&au, nullptr) != RAD_OK) { fail("K: std up failed"); return; }
+
+        RadParam pd[] = {
+            RAD_INT("M", ntok), RAD_INT("N", D), RAD_INT("K", W_e), RAD_INT("n_expert", 1),
+            RAD_INT("top_k", k), RAD_STR("dtype", dt_dn), RAD_STR("codebook", "mad"),
+            RAD_INT("h_rot", 1)
+        };
+        RadTensor ops_d[KTQI_DN_N_OPD] = {};
+        ops_d[KTQI_DN_H] = th; ops_d[KTQI_DN_RECORD] = td_r; ops_d[KTQI_DN_SUH] = td_s;
+        ops_d[KTQI_DN_SVH] = td_v; ops_d[KTQI_DN_SORTED] = ts; ops_d[KTQI_DN_OFFSET] = to;
+        ops_d[KTQI_DN_Y] = ty;
+        RadArgs ad{}; ad.p = pd; ad.n_p = 8; ad.t = ops_d; ad.n_t = KTQI_DN_N_OPD;
+        if (ktqi_moe_ref_down(&ad, nullptr) != RAD_OK) { fail("K: std down failed"); return; }
+        for (int64_t i = r0; i < r1; ++i)
+            std::memcpy(&y_std[(size_t)(i * D)], &y1[(size_t)(i * D)], (size_t)D * 2);
+    }
+
+    for (int h_rot : { 0, 1 }) {
+        std::vector<uint16_t> h_rk((size_t)(T * h_pitch), 0x7E00);
+        std::vector<uint16_t> y_rk((size_t)(T * D), 0x7FC0);
+        RadTensor ta = T2(base.a.data(), RAD_BF16, ntok, D);
+        RadTensor ts = T1(base.rt.sorted.data(), RAD_I32, T);
+        RadTensor to = T1(base.rt.off.data(), RAD_I32, ne + 1);
+        RadTensor th = T2(h_rk.data(), RAD_F16, T, h_pitch);
+        RadTensor ty = T2(y_rk.data(), RAD_BF16, T, D);
+        RadTensor u0 = mk_blob_t(up_chunks[0]), u1 = mk_blob_t(up_chunks[1]);
+        RadTensor d0 = mk_blob_t(dn_chunks[0]), d1 = mk_blob_t(dn_chunks[1]);
+
+        RadParam pu[] = {
+            RAD_INT("M", ntok), RAD_INT("N", max_W), RAD_INT("K", D), RAD_INT("n_expert", ne),
+            RAD_INT("top_k", k), RAD_INT("chunk_exp", chunk_exp),
+            RAD_STR("dtype", dt_up), RAD_STR("codebook", "mad"),
+            RAD_INT("h_rot", h_rot), RAD_STR("act", "relu2"), RAD_F64("limit", lim)
+        };
+        RadTensor ops_u[KTQI_UPRK_N_OPD] = {};
+        ops_u[KTQI_UPRK_A] = ta; ops_u[KTQI_UPRK_SORTED] = ts; ops_u[KTQI_UPRK_OFFSET] = to;
+        ops_u[KTQI_UPRK_UP(0)] = u0; ops_u[KTQI_UPRK_UP(1)] = u1;
+        if (h_rot) { ops_u[KTQI_UPRK_DN(0)] = d0; ops_u[KTQI_UPRK_DN(1)] = d1; }
+        ops_u[KTQI_UPRK_H] = th;
+        RadArgs au{}; au.p = pu; au.n_p = 11; au.t = ops_u; au.n_t = KTQI_UPRK_N_OPD;
+        if (ktqi_moe_ref_up_rk(&au, nullptr) != RAD_OK) { fail("K: ragged up failed"); return; }
+
+        RadParam pd[] = {
+            RAD_INT("M", ntok), RAD_INT("N", D), RAD_INT("K", max_W), RAD_INT("n_expert", ne),
+            RAD_INT("top_k", k), RAD_INT("chunk_exp", chunk_exp),
+            RAD_STR("dtype", dt_dn), RAD_STR("codebook", "mad"), RAD_INT("h_rot", h_rot)
+        };
+        RadTensor ops_d[KTQI_DNRK_N_OPD] = {};
+        ops_d[KTQI_DNRK_H] = th; ops_d[KTQI_DNRK_SORTED] = ts; ops_d[KTQI_DNRK_OFFSET] = to;
+        ops_d[KTQI_DNRK_DN0] = d0; ops_d[KTQI_DNRK_DN1] = d1; ops_d[KTQI_DNRK_Y] = ty;
+        RadArgs ad{}; ad.p = pd; ad.n_p = 9; ad.t = ops_d; ad.n_t = KTQI_DNRK_N_OPD;
+        if (ktqi_moe_ref_dn_rk(&ad, nullptr) != RAD_OK) { fail("K: ragged down failed"); return; }
+
+        long bad = 0;
+        for (int64_t i = base.rt.off[0]; i < T; ++i)
+            for (int64_t n = 0; n < D; ++n)
+                if (y_rk[(size_t)(i * D + n)] != y_std[(size_t)(i * D + n)]) ++bad;
+        if (bad) {
+            char msg[128];
+            std::snprintf(msg, sizeof msg, "K ragged h_rot=%d: %ld mismatched bf16 outputs vs standard ref", h_rot, bad);
+            fail(msg);
+        }
+    }
+    std::printf("K ragged: 2 chunks x 3 experts (W_e in {128,256,384}, m_up=32/m_dn=40, limit=16, h_rot=0/1, pitched h=512) == std bit-for-bit\n");
+}
+
 int main() {
     double worst[2] = {0, 0};
     const int rates[] = {32, 48, 64, 80, 96, 40, 66, 8, 122};   /* K 2, 3, 4, 5, 6, 2.5, 4.125, 0.5, 7.625 */
@@ -662,6 +945,7 @@ int main() {
     std::printf("H moe_ktq_up: %d cases + 3 Nemotron-H family shapes, max |err| / max |ref|: h %.3g, y %.3g (bound 1/64)\n",
                 nu, up_worst[0], up_worst[1]);
     test_cohorts();
+    test_ragged();
     std::printf(FAILS ? "FAIL (%d)\n" : "PASS\n", FAILS);
     return FAILS ? 1 : 0;
 }

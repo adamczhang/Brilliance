@@ -110,6 +110,10 @@
   50 GB limit) is fetched as its parts, each checked against SHA256SUMS, joined in order into
   <file>.rad, whose SHA-256 is checked too, and served; the parts are then deleted, or kept with
   -KeepParts. The brilliance-fetch line names <file>.rad, or nothing when the repo holds one set.
+  A repository its owner renamed (libexec\brilliance\repo-aliases.json) is one model under both
+  names: a copy in either name's folder is used where it is (one line says which; nothing is moved),
+  a new download goes to the current name's folder, and a profile's model: path under one name that
+  is not there is served from the other name's folder when the file checks out.
 
   THE DRAFTER (-NoPrompt): a model whose profile names a separate drafter (draft-model:, a file of its
   own, such as an EAGLE head rad-drafter wrote) that is not on disk is warned about before radiance
@@ -604,6 +608,141 @@ function Add-ReplaceFile([string]$path, [string]$text, [string]$shownText, [stri
   Add-Ps "[IO.File]::WriteAllText($(Quote-Ps $path), $shownText)" { param($d) [IO.File]::WriteAllText($d.Path, $d.Text) } @{ Path = $path; Text = $text } $body
 }
 
+# WHAT A LOCALSYSTEM SERVICE RUNS IS CHECKED BEFORE IT IS REGISTERED. An account that can change
+# radiance.exe, a DLL or plugin beside it, or swap a folder above them, runs code as SYSTEM. So every
+# file in bin\, libexec\, share\ and the plugin homes, the package folder, and each folder up to the
+# drive must be owned by SYSTEM, Administrators or TrustedInstaller and changeable by no one else. A
+# link on the way is checked itself, then where it leads (an install -Update manages runs through
+# current\). What cannot be read is refused. The permissions are never changed here: that is the
+# administrator's decision.
+function Get-PathSecurity([string]$path) {
+  if ($path -eq [IO.Path]::GetPathRoot($path)) {
+    $type = (New-Object IO.DriveInfo $path).DriveType
+    if ($type -ne 'Fixed') { throw "its drive is $type, not a fixed local drive" }
+  }
+  $at = Get-Attributes $path
+  if ($null -eq $at) { throw 'it is not there' }
+  $link = [bool]($at -band [IO.FileAttributes]::ReparsePoint)
+  $sidType = [Security.Principal.SecurityIdentifier]
+  $acl = Get-Acl -LiteralPath $path   # a link's own, not its target's
+  $sd = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+  if ($null -eq $sd.DiscretionaryAcl) { throw 'no discretionary access control list' }
+  return [pscustomobject]@{
+    IsDir = [bool]($at -band [IO.FileAttributes]::Directory)
+    IsLink = $link
+    Target = $(if ($link) { "$(@((Get-Item -LiteralPath $path -Force).Target)[0])" } else { '' })
+    Owner = $acl.GetOwner($sidType).Value
+    Rules = @($acl.GetAccessRules($true, $true, $sidType) | ForEach-Object {
+      [pscustomobject]@{ Sid = $_.IdentityReference.Value; Allow = ($_.AccessControlType -eq 'Allow'); Rights = [int]$_.FileSystemRights
+                         InheritOnly = [bool]($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) } })
+  }
+}
+function Get-PathEntries([string]$dir) { return [IO.Directory]::GetFileSystemEntries($dir) }
+function Get-SidName([string]$sid) {
+  try { return (New-Object Security.Principal.SecurityIdentifier $sid).Translate([Security.Principal.NTAccount]).Value } catch { return $sid }
+}
+# Why this file or folder is unsafe, or nothing. $content: someone who can add to it or change it
+# counts. Otherwise it is a folder above, where only replacing what is below counts (any user may
+# add a folder to C:\). A Deny entry is not weighed: an Allow it may cancel is still refused.
+function Get-SecurityIssue($s, [bool]$content) {
+  $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+  if ($s.Owner -notin $trusted) { return "is owned by $(Get-SidName $s.Owner)" }
+  $mask = 0x100D0040                                  # delete, delete a child, permissions, owner, generic all
+  if ($content) { $mask = $mask -bor 0x40000116 }     # write, append, attributes, generic write
+  foreach ($r in $s.Rules) {
+    # CREATOR OWNER and OWNER RIGHTS name the owner, who is trusted by now.
+    if (-not $r.Allow -or $r.InheritOnly -or $r.Sid -in $trusted -or $r.Sid -in 'S-1-3-0', 'S-1-3-4') { continue }
+    if ($r.Rights -band $mask) { return "can be changed by $(Get-SidName $r.Sid)" }
+  }
+}
+function Add-PathIssue([string]$path, [bool]$content, $issues) {
+  try {
+    $s = Get-PathSecurity $path
+    $why = Get-SecurityIssue $s ($content -or $s.IsLink)
+  } catch { $s = $null; $why = "cannot be checked: $($_.Exception.Message)" }
+  if ($why -and -not $issues.Contains("$path $why")) { $issues.Add("$path $why") }
+  return $s
+}
+# Every folder from the drive down to $path, through any link; the path with its links resolved, or
+# nothing when that cannot be told (and $issues says why).
+function Resolve-ServicePath([string]$path, $issues) {
+  for ($round = 0; $round -lt 32; $round++) {
+    if ($path -notmatch '^[A-Za-z]:[\\/]') { $issues.Add("$path cannot be checked: it is not a full path on a local drive"); return }
+    $parts = [IO.Path]::GetFullPath($path).TrimEnd('\').Split('\')
+    $at = $parts[0] + '\'
+    $next = ''
+    for ($i = 0; $i -lt $parts.Count; $i++) {
+      if ($i) { $at = [IO.Path]::Combine($at, $parts[$i]) }
+      $s = Add-PathIssue $at $false $issues
+      if (-not $s) { return }
+      if (-not $s.IsLink) { continue }
+      $t = "$($s.Target)"
+      if ($t.StartsWith('\??\')) { $t = $t.Substring(4) }
+      if (-not $t) { $issues.Add("$at cannot be checked: it is a link whose target cannot be read"); return }
+      if (-not [IO.Path]::IsPathRooted($t)) { $t = [IO.Path]::Combine([IO.Path]::GetDirectoryName($at), $t) }
+      $next = [IO.Path]::Combine($t, [string]::Join('\', $parts, $i + 1, $parts.Count - $i - 1))
+      break
+    }
+    if (-not $next) { return $at }
+    $path = $next
+  }
+  $issues.Add("$path cannot be checked: too many links")
+}
+# $trees with all they hold, and $folders themselves. The first few problems are enough to refuse.
+function Get-ServicePathIssues([string[]]$trees, [string[]]$folders) {
+  $issues = New-Object System.Collections.Generic.List[string]
+  foreach ($f in $folders) {
+    $real = Resolve-ServicePath $f $issues
+    if ($real) { [void](Add-PathIssue $real $true $issues) }
+  }
+  $seen = @{}
+  foreach ($t in $trees) {
+    $real = Resolve-ServicePath $t $issues
+    if (-not $real) { continue }
+    if ($real -eq [IO.Path]::GetPathRoot($real)) { $issues.Add("$real is a whole drive, not a program folder"); continue }
+    $todo = New-Object System.Collections.Generic.Stack[string]
+    $todo.Push($real)
+    while ($todo.Count -and $issues.Count -lt 5) {
+      $p = $todo.Pop()
+      if ($seen[$p]) { continue }
+      $seen[$p] = $true
+      $s = Add-PathIssue $p $true $issues
+      if (-not $s) { continue }
+      if ($s.IsLink) { $issues.Add("$p is a link inside the program's folders"); continue }
+      if (-not $s.IsDir) { continue }
+      try { foreach ($e in @(Get-PathEntries $p)) { $todo.Push($e) } }
+      catch { $issues.Add("$p cannot be checked: $($_.Exception.Message)") }
+    }
+  }
+  return $issues.ToArray()
+}
+# What the service at $exe loads code from: its own folder, libexec\ and share\ beside that, and the
+# plugin homes. The package folder itself too, where a missing one of these could be added.
+function Get-ServiceCode([string]$exe, [string[]]$homes) {
+  $dir = [IO.Path]::GetDirectoryName($exe)
+  $top = [IO.Path]::GetFullPath([IO.Path]::Combine($dir, '..'))
+  $beside = @('libexec', 'share' | ForEach-Object { [IO.Path]::Combine($top, $_) } | Where-Object { Test-Path -LiteralPath $_ })
+  $trees = @($dir) + $beside + @($homes | Where-Object { $_ })
+  return [pscustomobject]@{ Trees = [string[]]$trees; Folders = [string[]]@($top) }
+}
+function Format-ServiceIssues([string[]]$issues) {
+  return "the service would run as LocalSystem from files another account can change, or that cannot be checked:`n    $($issues -join "`n    ")`n" +
+         "  Install from a package an administrator unpacked under $env:ProgramFiles, or correct the permissions yourself (serve.ps1 does not change them)."
+}
+function Assert-ServiceCode($code) {
+  $issues = @(Get-ServicePathIssues $code.Trees $code.Folders)
+  if ($issues.Count) { throw "refusing to register the service: $(Format-ServiceIssues $issues)" }
+}
+# A service that is registered already: the same check, on what the SCM has for it.
+function Get-InstalledServiceIssues([string]$key, [string]$configDir) {
+  $reg = Get-ItemProperty -LiteralPath $key
+  if ("$($reg.ImagePath)" -notmatch '^\s*(?:"([^"]+)"|(.+?\.exe)(?=\s|$))') { return "its program path cannot be read from $key" }
+  $exe = "$($Matches[1])$($Matches[2])"
+  $homes = @($reg.Environment | Where-Object { $_ -like 'RADIANCE_HOME=*' } | ForEach-Object { $_.Substring(14) -split ';' })
+  $code = Get-ServiceCode $exe $homes
+  return Get-ServicePathIssues (@($code.Trees) + @($configDir)) $code.Folders
+}
+
 # The SCM settings sc.exe cannot make -- failure actions with an explicit "none" (sc.exe's own
 # parser drops an empty action, and the SCM repeats the LAST action for every later failure, so a
 # list ending in restart restarts forever), the flag that counts a non-zero exit as a failure, and
@@ -904,7 +1043,7 @@ if (($lines -match '^\s+deepseek-v4\.1-flash:\s*$') -and ($lines -match '^\s+tp:
 
 # This routing profile ships with the YAML. Check it before any model transfer.
 # Desktop writes the absolute path in a tuned copy. Fleet resolves the original beside its YAML.
-$dsExpertLine = $null
+$dsExpertLine = $null; $expertPath = ''
 foreach ($line in $lines) {
   if ($line -match '^\s+expert-profile:\s*"?((?:\.\.?/|[A-Za-z]:/.*/)ds41-1214-live-expert-profile-43l\.json)"?\s*$') {
     $expertPath = $Matches[1]
@@ -1056,11 +1195,11 @@ function Get-HipDevices([switch]$Whole) {
   $savedZone = [Environment]::GetEnvironmentVariable('SEE_MASK_NOZONECHECKS', 'Process')
   $p = $null
   try {
-    if ($Whole) { [Environment]::SetEnvironmentVariable('HIP_VISIBLE_DEVICES', $null, 'Process') }
+    if ($Whole) { Set-BrlProcessEnv 'HIP_VISIBLE_DEVICES' $null }
     [Environment]::SetEnvironmentVariable('SEE_MASK_NOZONECHECKS', '1', 'Process')
     try {
       $p = Start-Process -FilePath $probeExe -ArgumentList "--list-cards --out `"$outFile`" --for-pid $PID" -WindowStyle Hidden -PassThru
-    } finally { [Environment]::SetEnvironmentVariable('SEE_MASK_NOZONECHECKS', $savedZone, 'Process') }
+    } finally { Set-BrlProcessEnv 'SEE_MASK_NOZONECHECKS' $savedZone }
     # Its handle now, so the exit code can still be read after the probe has gone.
     try { $null = $p.Handle } catch { }
     if (-not $p.WaitForExit($limitS * 1000)) {
@@ -1083,7 +1222,7 @@ function Get-HipDevices([switch]$Whole) {
     $o = @()
     if (Test-Path -LiteralPath $outFile) { $o = @([IO.File]::ReadAllLines($outFile) | Where-Object { $_ -ne '' }) }
   } finally {
-    [Environment]::SetEnvironmentVariable('HIP_VISIBLE_DEVICES', $savedMask, 'Process')
+    Set-BrlProcessEnv 'HIP_VISIBLE_DEVICES' $savedMask
     # A probe left running writes nothing once this process has gone (above).
     if (-not $script:hipProbeFatal) {
       Remove-Item -LiteralPath $outFile, "$outFile.part" -Force -ErrorAction SilentlyContinue
@@ -1376,13 +1515,87 @@ function Get-FetchStore {
   if (-not $store) { throw '-Fetch: no store to fetch into: give -ModelDir' }
   return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($store)
 }
+# RENAMED REPOSITORIES (libexec\brilliance\repo-aliases.json, which says why): a repository its owner
+# renamed is one model under both names. hfget.ps1 decides where a fetch goes and says which name it
+# found (-ResolvedTo); here, a complete copy under either name counts, and a profile's model: path under
+# one name that is not there is looked for under the other (win\tests\repo_alias_test.ps1).
+$script:repoAliases = $null
+function Get-RepoAliases {
+  if ($null -ne $script:repoAliases) { return $script:repoAliases }
+  $script:repoAliases = @()
+  $map = $(if ($env:BRILLIANCE_REPO_ALIASES_TEST) { $env:BRILLIANCE_REPO_ALIASES_TEST } else {
+    @((Join-Path $PSScriptRoot 'libexec\brilliance\repo-aliases.json'), (Join-Path $PSScriptRoot 'libexec\repo-aliases.json')) |
+      Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1 })
+  if ($map -and (Test-Path -LiteralPath $map -PathType Leaf)) {
+    try { $script:repoAliases = @((ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($map))).renamed | Where-Object { $_ -and $_.from -and $_.to }) }
+    catch { Write-Host "serve: note: $map could not be read ($($_.Exception.Message)); renamed repositories are not recognized" }
+  }
+  return $script:repoAliases
+}
+# The current name and the old names of a repository id (the id itself first when it has no entry).
+function Get-RepoNames([string]$repo) {
+  $to = $repo
+  foreach ($a in (Get-RepoAliases)) { if ([string]$a.from -ieq $repo) { $to = [string]$a.to; break } }
+  return @(@($to) + @((Get-RepoAliases) | Where-Object { [string]$_.to -ieq $to } | ForEach-Object { [string]$_.from }))
+}
+# The download record of one file in a repository folder: its key from hfget's manifest, or ''.
+function Get-FetchRecord([string]$dir, [string]$file) {
+  foreach ($m in @((Join-Path $dir ('.hfget-manifest-' + ($file -replace '[\\/]', '_'))), (Join-Path $dir '.hfget-manifest'))) {
+    if (-not (Test-Path -LiteralPath $m -PathType Leaf)) { continue }
+    foreach ($line in [IO.File]::ReadAllLines($m)) { $t = $line.Split("`t", 2); if ($t.Count -eq 2 -and $t[1] -ceq $file) { return $t[0] } }
+  }
+  return ''
+}
+# A file under one name of a renamed repository that is not there, found under another name: $null, or
+# its path, the name it was found under and how it was checked. A file the map verified must have that
+# size, and a download record, when there is one, that SHA-256; any other file needs hfget's record.
+function Find-RenamedCopy([string]$path) {
+  $norm = $path -replace '/', '\'
+  foreach ($a in (Get-RepoAliases)) {
+    foreach ($pair in @(@([string]$a.from, [string]$a.to), @([string]$a.to, [string]$a.from))) {
+      $seg = '\' + ($pair[0] -replace '/', '\') + '\'
+      $i = $norm.IndexOf($seg, [StringComparison]::OrdinalIgnoreCase)
+      if ($i -lt 0) { continue }
+      $repoDir = $norm.Substring(0, $i) + '\' + ($pair[1] -replace '/', '\')
+      $rel = $norm.Substring($i + $seg.Length)
+      $other = Join-Path $repoDir $rel
+      if (-not (Test-Path -LiteralPath $other -PathType Leaf)) { continue }
+      $file = $rel -replace '\\', '/'
+      $rec = Get-FetchRecord $repoDir $file
+      $v = @($a.verified | Where-Object { $_ -and [string]$_.file -ieq $file }) | Select-Object -First 1
+      if ($v) {
+        $size = (Get-Item -LiteralPath $other).Length
+        if ($size -ne [int64]$v.bytes) { Write-Host "serve: note: $other is $size bytes, not the $($v.bytes) of $($pair[1])'s $file; not used"; continue }
+        if ($rec -and ($rec -replace '^sha256:', '') -ine [string]$v.sha256) { Write-Host "serve: note: $other's download record is not the SHA-256 of $($pair[1])'s $file; not used"; continue }
+        $how = $(if ($rec) { 'its size and download record match' } else { 'its size matches; it has no download record, so -Fetch would check its SHA-256' })
+      } elseif ($rec) { $how = 'a complete download recorded it' }
+      else { continue }
+      $kind = $(if ($pair[1] -ieq [string]$a.from) { 'old' } else { 'current' })
+      return [pscustomobject]@{ Path = $other; Name = $pair[1]; Kind = $kind; How = $how }
+    }
+  }
+  return $null
+}
 # Where a spec lands in the store, and the manifest hfget writes only once every file arrived whole
 # and matched its SHA-256 (.hfget-manifest-<file> for one file, .hfget-manifest for a whole repo).
+# A renamed repository's spec lands under its current name; a complete copy under an old name, or the
+# folder hfget said it used (-ResolvedTo, kept in $fetchResolved), is where it is found.
+$fetchResolved = @{}
 function Get-FetchDest($spec) {
-  $dest = Join-Path (Get-FetchStore) ($spec.Repo -replace '/', '\')
+  $names = @(Get-RepoNames $spec.Repo)
+  $mark = $(if ($spec.File) { '.hfget-manifest-' + ($spec.File -replace '[\\/]', '_') } else { '.hfget-manifest' })
+  $store = Get-FetchStore
+  $dest = Join-Path $store ($names[0] -replace '/', '\')
+  $said = $fetchResolved["$($names[0])|$($spec.File)"]
+  if ($said) { $dest = $said }
+  elseif ($names.Count -gt 1 -and -not (Test-Path -LiteralPath (Join-Path $dest $mark) -PathType Leaf)) {
+    foreach ($n in @($names | Select-Object -Skip 1)) {
+      $d = Join-Path $store ($n -replace '/', '\')
+      if (Test-Path -LiteralPath (Join-Path $d $mark) -PathType Leaf) { $dest = $d; break }
+    }
+  }
   $path = $(if ($spec.File) { Join-Path $dest ($spec.File -replace '/', '\') } else { $dest })
-  $manifest = Join-Path $dest $(if ($spec.File) { '.hfget-manifest-' + ($spec.File -replace '[\\/]', '_') } else { '.hfget-manifest' })
-  return [pscustomobject]@{ Dest = $dest; Path = $path; Manifest = $manifest }
+  return [pscustomobject]@{ Dest = $dest; Path = $path; Manifest = (Join-Path $dest $mark) }
 }
 # Desktop supplies a per-process capability. No variable means the ordinary CLI,
 # including its interactive plans and downloads. Never pass it on to children.
@@ -1429,11 +1642,19 @@ function Invoke-HfGet($spec, [switch]$Plan, [switch]$Capture, [string]$Kind) {
   if ($spec.File) { $fargs += $spec.File }
   if ($Plan) { $fargs += '-Plan' }
   if ($KeepParts) { $fargs += '-KeepParts' }
+  # The folder hfget used: a renamed repository's copy may be under its old name (RENAMED REPOSITORIES).
+  $resolved = Join-Path ([IO.Path]::GetTempPath()) ('brl-hfget-' + [Guid]::NewGuid().ToString('N') + '.txt')
+  $fargs += @('-ResolvedTo', $resolved)
   $seen = New-Object System.Collections.Generic.List[string]
   $ErrorActionPreference = 'Continue'
   & $self @fargs 2>&1 | ForEach-Object { $t = "$_"; if ($Capture) { $seen.Add($t) }; Write-Host "  $t" }
   $rc = $LASTEXITCODE
   $ErrorActionPreference = 'Stop'
+  if (Test-Path -LiteralPath $resolved -PathType Leaf) {
+    $dir = ([IO.File]::ReadAllText($resolved)).Trim()
+    Remove-Item -LiteralPath $resolved -Force -ErrorAction SilentlyContinue
+    if ($dir) { $fetchResolved["$(@(Get-RepoNames $spec.Repo)[0])|$($spec.File)"] = $dir }
+  }
   if ($env:BRILLIANCE_FETCH_GATE -and $rc -eq 130) {
     Write-Host 'serve: download cancelled before Radiance started'
     exit 130
@@ -1893,9 +2114,15 @@ function Get-AdapterRoots($c) {
 }
 function Find-Adapter($c) {
   if (-not $c.Source) { return $null }
+  $names = @(Get-RepoNames $c.Source.Repo)
   foreach ($root in (Get-AdapterRoots $c)) {
-    $f = Join-Path (Join-Path $root ($c.Source.Repo -replace '/', '\')) ($c.Source.File -replace '/', '\')
+    $f = Join-Path (Join-Path $root ($names[0] -replace '/', '\')) ($c.Source.File -replace '/', '\')
     if ((Test-Path -LiteralPath $f -PathType Leaf) -and (Test-Path -LiteralPath (Get-AdapterJson $f) -PathType Leaf)) { return $f }
+    # A renamed repository (RENAMED REPOSITORIES): the same file under an old name's folder.
+    if ($names.Count -gt 1) {
+      $hit = Find-RenamedCopy $f
+      if ($hit -and (Test-Path -LiteralPath (Get-AdapterJson $hit.Path) -PathType Leaf)) { return $hit.Path }
+    }
   }
   return $null
 }
@@ -1962,6 +2189,24 @@ $adapters = @(Get-Adapters $lines)
 # -Fetch: the profile's model, fetched (or found whole) and verified, then served as -Model would.
 if ($Fetch -and -not $Model) { Invoke-Fetch }
 elseif ($Fetch) { Write-Host "serve: -Fetch with -Model: the model is $($serverEnv['BRILLIANCE_MODEL_PATH']); only the files the profile declares beside it are fetched" }
+# A profile's model: under one name of a renamed repository that is not there, found under the other
+# (RENAMED REPOSITORIES above): served in place for a profile of one model, named for one of several.
+if (-not $serverEnv['BRILLIANCE_MODEL_PATH']) {
+  $profileModels = @(Get-ProfileModels $lines)
+  foreach ($pmEntry in $profileModels) {
+    $v = $pmEntry.Model.Trim().Trim('"', "'")
+    if (-not $v -or $v -match '^[A-Za-z0-9][\w.-]*/[\w.-]+$' -or (Test-Path -LiteralPath $v)) { continue }
+    $hit = Find-RenamedCopy ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($v))
+    if (-not $hit) { continue }
+    if ($profileModels.Count -eq 1) {
+      $serverEnv['BRILLIANCE_MODEL_PATH'] = $hit.Path
+      $serverFrom['BRILLIANCE_MODEL_PATH'] = 'the renamed-repository check'
+      Write-Host "serve: the profile's model: $v is not there; using $($hit.Path), the same file under the repository's $($hit.Kind) name $($hit.Name) ($($hit.How); repo-aliases.json)"
+    } else {
+      Write-Host "serve: note: model $($pmEntry.Name)'s model: $v is not there; the same file is $($hit.Path), under the repository's $($hit.Kind) name $($hit.Name) ($($hit.How)). Serve it with -Model `"$($hit.Path)`" -ModelName $($pmEntry.Name)"
+    }
+  }
+}
 # The drafters (THE DRAFTER above). -Cpu turns drafting off for every model, the drafter files too.
 if (-not $Cpu -and ($companions.Count -or $Draft)) { Resolve-Companions }
 # The weight sidecars (THE SIDECAR above), for -Cpu too.
@@ -2063,6 +2308,22 @@ if (-not $openCast -and -not $service -and -not $Cpu -and $served.Count -eq 1 -a
 }
 if ($pluginHome) {
   $pluginFolder = Join-Path $PSScriptRoot "share\radiance-$pluginHome"
+  # A bundled shadow home (plugin/tp4lab) also runs from a source build, where
+  # its home is the catalog row's build folder beside bin\'s parent.
+  $bundled = @($catalog | Where-Object { $_.type -eq 'shadow-architecture' -and $_.install_home -eq "radiance-$pluginHome" })
+  if ($bundled.Count -eq 1 -and -not (Test-Path -LiteralPath $pluginFolder -PathType Container)) {
+    foreach ($candidate in @((Join-Path $bin "..\share\radiance-$pluginHome"), (Join-Path $bin "..\$($bundled[0].build_home)"))) {
+      if (Test-Path -LiteralPath (Join-Path $candidate "$($bundled[0].kind)\$($bundled[0].files)") -PathType Leaf) {
+        $pluginFolder = (Resolve-Path -LiteralPath $candidate).Path
+        break
+      }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $pluginFolder "$($bundled[0].kind)\$($bundled[0].files)") -PathType Leaf)) {
+      $why = "the model plugin $pluginHome needs share\radiance-$pluginHome\$($bundled[0].kind)\$($bundled[0].files). Extract the whole Brilliance ZIP again into a new folder"
+      if (-not ($WhatIf -or $Check)) { throw $why }
+      Write-Warning "$why; a start would stop here"
+    }
+  }
   # Use only the selected developer home for a private kernel with the same
   # stem as a bundled override. Stock remains last for all other operators.
   $selection.Prepend = @()
@@ -2109,7 +2370,8 @@ foreach ($n in $serverEnv.Keys) { if ($serverEnv[$n]) { Write-Host "serve: envir
 
 # Set for radiance, and this shell's own values put back after it (a value like
 # BRILLIANCE_MAILBOX_MEM would otherwise carry over to every later start from this console). The
-# cards and the server overrides too; an unset one ($null) is removed for radiance.
+# cards and the server overrides too; an unset one ($null) is removed for radiance (Set-BrlProcessEnv:
+# under PowerShell 7.5 a plain SetEnvironmentVariable would leave it set to '', discussion #21).
 $envSaved = @{}
 function Set-RunEnv([hashtable]$extra = @{}) {
   # Every radiance start below comes through here: the runtime selector as first read, or nothing starts.
@@ -2122,7 +2384,7 @@ function Set-RunEnv([hashtable]$extra = @{}) {
   foreach ($n in $extra.Keys) { $all[$n] = $extra[$n] }
   foreach ($n in $all.Keys) {
     if (-not $envSaved.ContainsKey($n)) { $envSaved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process') }
-    [Environment]::SetEnvironmentVariable($n, $all[$n], 'Process')
+    Set-BrlProcessEnv $n $all[$n]
   }
 }
 
@@ -2147,7 +2409,7 @@ function Get-ServerView([hashtable]$extra = @{}) {
   return $v
 }
 function Restore-RunEnv {
-  foreach ($n in @($envSaved.Keys)) { [Environment]::SetEnvironmentVariable($n, $envSaved[$n], 'Process') }
+  foreach ($n in @($envSaved.Keys)) { Set-BrlProcessEnv $n $envSaved[$n] }
   $envSaved.Clear()
 }
 
@@ -2155,8 +2417,22 @@ function Restore-RunEnv {
 if ($Install) {
   if (-not $WhatIf) { Assert-Admin '-Install' }
   if (Get-Service -Name $Name -ErrorAction SilentlyContinue) {
+    $unsafe = @(try { Get-InstalledServiceIssues $regKey $svcDir } catch { "it cannot be checked: $($_.Exception.Message)" })
+    if ($unsafe.Count) {
+      Write-Host "serve: WARNING: the installed service $Name runs as LocalSystem from files another account can change, or that cannot be checked:`n    $($unsafe -join "`n    ")`n  Remove it with -Uninstall, then install from a package an administrator unpacked under $env:ProgramFiles."
+    }
     throw "a service $Name is installed already: remove it first (.\serve.ps1 $Profile -Uninstall$(if ($PSBoundParameters.ContainsKey('Name')) { " -Name $Name" }))"
   }
+  # The plugin homes the service will have: set for it, else the machine's, else the package's own.
+  $svcHomes = @($serverEnv['RADIANCE_HOME'], $envSet['RADIANCE_HOME'], [Environment]::GetEnvironmentVariable('RADIANCE_HOME', 'Machine')) |
+    Where-Object { $_ } | Select-Object -First 1
+  $svcHomes = @(if ($svcHomes) { $svcHomes -split ';' } elseif (-not $env:RADIANCE_HOME) { $activation.Homes })
+  $svcCode = Get-ServiceCode $exePath $svcHomes
+  if ($expertPath) { $svcCode.Trees += $expertPath }
+  if ($WhatIf) {
+    $unsafe = @(Get-ServicePathIssues $svcCode.Trees $svcCode.Folders)
+    if ($unsafe.Count) { Write-Host "serve: WARNING: -Install would refuse this: $(Format-ServiceIssues $unsafe)" }
+  } else { Assert-ServiceCode $svcCode }
   $keyVar = ''
   $keyValue = ''
   if ($ApiKey -like 'env:*') {
@@ -2204,10 +2480,6 @@ if ($Install) {
   if ($keyVar) { $cmd += " --env-from-file $(Quote-Arg "$keyVar=$keyFile")" }
   if ($StopTimeoutS -ne 180) { $cmd += " --stop-timeout $StopTimeoutS" }
   if ($cmd -match '%') { Write-Host "serve: note: the service's command line has a %; the SCM expands %NAME% in it when it starts the service" }
-  $pf = $env:ProgramFiles
-  if (-not $exePath.StartsWith("$pf\", [StringComparison]::OrdinalIgnoreCase)) {
-    Write-Host "serve: note: the service runs as LocalSystem from $bin; any account that can write to that folder can run code as SYSTEM. On a machine others use, install from a package unpacked under $pf."
-  }
 
   Add-Note "the folders: $dataDir and $svcDir (SYSTEM and Administrators full control, local users read)"
   Add-ProtectDir $dataDir $true
@@ -2229,6 +2501,8 @@ if ($Install) {
   }
   Add-Note "radiance reads the YAML the way the service will, with its BRILLIANCE_SERVER_* values (no card is used)"
   Add-Native $exePath "--config $(Quote-Arg $svcYaml) --check"
+  Add-Note "checked again just before the service exists: only administrators can change what it runs"
+  Add-Ps "Assert-ServiceCode $(($svcCode.Trees | ForEach-Object { Quote-Ps $_ }) -join ', ')" { param($d) Assert-ServiceCode $d.Code } @{ Code = $svcCode }
   Add-Note "the service: LocalSystem, its own process, $(if ($Manual) { 'started on demand' } else { 'a delayed automatic start at boot' })"
   $startType = if ($Manual) { 'demand' } else { 'delayed-auto' }
   Add-Native $scExe "create $Name binPath= $(Quote-Arg $cmd) start= $startType DisplayName= $(Quote-Arg "Brilliance ($stem)")"

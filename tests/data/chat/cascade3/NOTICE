@@ -1,0 +1,5 @@
+chat_template.jinja is the chat template embedded, unchanged, in cascade3-iq6r.rad of
+kr4ckhe4d/Nemotron-Labs-Cascade-3-30B-A3B-Radiance-IQ6R (revision 7e0ab045480837be892988ef5bc6808ded0737e3),
+which is NVIDIA's template for Nemotron-Labs-Cascade-3-30B-A3B
+(https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B). It is distributed under the OpenMDW License
+Agreement 1.1 in LICENSE next to it, separately from the engine's Apache-2.0 code.

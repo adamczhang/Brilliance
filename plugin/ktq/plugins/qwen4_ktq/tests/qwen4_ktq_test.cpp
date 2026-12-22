@@ -3096,7 +3096,7 @@ TEST(qwen4exp_bf16_hc_junction_tp1_tp2_ple_cvec_and_toggle) {
         CHECK_EQ(count_issued(c_dec, fb, "gather_hc_write"), 1);
         CHECK_EQ(count_issued(c_dec, fb, "gather_hc_write_read"), 3);
         CHECK_EQ(count_issued(c_dec, fb, "moe_ktq_down_gather"), 0);
-        /* Verify hc_write_read issues exact 12-operand v2.6.0 kRadSo_295 layout. */
+        /* Verify hc_write_read issues the exact 12-operand layout. */
         for (const auto& rec : c_dec.issues) {
             if (rec.op >= 1 && rec.op <= fb.ops.size() && fb.ops[rec.op - 1].op == "hc_write_read")
                 CHECK_EQ((int)rec.opd.size(), 12);
@@ -4578,7 +4578,7 @@ TEST(qwen4_f32_router_option_env_mtp_and_refusals) {
         CHECK(!has_op(fb, "router_gemm_topk_scatter_f32"));
     }
 
-    /* 2. ABI 50 plugin-options: f32-router=on enables F32 moe_logits + OOT router_*_f32 ops
+    /* 2. ABI 52 plugin-options: f32-router=on enables F32 moe_logits + OOT router_*_f32 ops
      *    on both trunk MoE layers and native MTP MoE layer, and passes step linting. */
     {
         EnvGuard eg(nullptr);

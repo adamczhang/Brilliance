@@ -1,8 +1,26 @@
 {
   "schema": "brilliance-profile-scope/1",
   "models": {
+    "nemosand": {
+      "file": "dad-vibes/NemoSand-Nano-KTQ_H385-Q8_0-Radiance/NemoSand-Nano-KTQ_H385-Q8_0-Radiance.rad",
+      "licence": "nemosand",
+      "gated": false,
+      "index_row": "NemoSand Nano H385 Q8_0",
+      "use_restrictions": [
+        "Keep the component notices and MITNC-1.0 Section 2 exclusion with derivatives.",
+        "Mistral 5 Ecosystem commercial licence requirements apply."
+      ],
+      "terms": {
+        "heading": "NemoSand Nano H385 Q8_0",
+        "required_text": [
+          "MITNC-1.0",
+          "Mistral 5 Ecosystem",
+          "DeepSeek"
+        ]
+      }
+    },
     "relic-y2k-20b-iq8r-v4": {
-      "file": "dad-vibes/Relic-Y2K-20B-Chat-IQ8R-V4-rad/relic-y2k-20b-chat-iq8r-v4.rad",
+      "file": "dad-vibes/ChatY2K-IQ8R-V4-Radiance/relic-y2k-20b-chat-iq8r-v4.rad",
       "licence": "apache-2.0",
       "gated": false,
       "index_row": "Relic-Y2K-20B-Chat",
@@ -31,7 +49,7 @@
       }
     },
     "nemochonk-nano-ktq": {
-      "file": "keptn/nemochonk-nano-95B-a7b-preview-ktq/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad",
+      "file": "keptn/nemochonk-nano-95B-a7b-preview-ktq/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad",
       "licence": "mistral-5-ecosystem",
       "gated": false,
       "index_row": "NemoChonk Nano 95B-A7B Preview",
@@ -115,7 +133,7 @@
         }
       },
       "muse-glimmer-1.5-30b": {
-        "file": "Danielkgr/Muse-Glimmer-1.5-30B-Radiance/Muse-Glimmer-1.5-30B-IQ8R.rad",
+        "file": "Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance/Muse-Glimmer-1.5-30B-IQ8R.rad",
         "licence": "apache-2.0",
         "notices": [
           "muse-glimmer-usage-policy"
@@ -173,6 +191,25 @@
       },
       "muse-glimmer-1.5-30b-ktq-h650": {
         "file": "keptn/muse-glimmer-1.5-30b-ktq/muse-glimmer-1.5-30b-ktq-v1-h650-tp2.rad",
+        "licence": "apache-2.0",
+        "notices": [
+          "muse-glimmer-usage-policy"
+        ],
+        "gated": false,
+        "index_row": "Muse Glimmer 1.5 30B",
+        "use_restrictions": [
+          "Follow Meta's Muse Glimmer Usage Policy, and do not allow others to use the model for its prohibited uses."
+        ],
+        "terms": {
+          "heading": "Muse Glimmer 30B and 1.5 30B",
+          "required_text": [
+            "By using Muse Glimmer here you agree to follow the Muse Glimmer Usage Policy",
+            "/terms/licenses/muse-glimmer-usage-policy"
+          ]
+        }
+      },
+      "muse-glimmer-1.5-30b-ktq-h700": {
+        "file": "keptn/muse-glimmer-1.5-30b-ktq/muse-glimmer-1.5-30b-ktq-v1-h700-tp2.rad",
         "licence": "apache-2.0",
         "notices": [
           "muse-glimmer-usage-policy"
@@ -612,6 +649,20 @@
       "index_row": "Nemotron 3.5 Bolt E4B",
       "use_restrictions": []
     },
+    "nemotron-cascade-3-30b-iq6r": {
+      "file": "kr4ckhe4d/Nemotron-Labs-Cascade-3-30B-A3B-Radiance-IQ6R/cascade3-iq6r.rad",
+      "licence": "openmdw-1.1",
+      "gated": false,
+      "index_row": "Nemotron Cascade 3 30B",
+      "use_restrictions": []
+    },
+    "nemotron-cascade-3-30b-iq4r": {
+      "file": "freqmodn/Cascade-3-30B-A3B-rad-iq4r-v4/nmcasc-iq4r-v4.rad",
+      "licence": "openmdw-1.1",
+      "gated": false,
+      "index_row": "Nemotron Cascade 3 30B",
+      "use_restrictions": []
+    },
     "nemotron-3.5-bolt-74b-a9b-w4a8": {
       "file": "keptn/nemotron-3.5-bolt-74b-a9b-w4a8/nemotron-3.5-bolt-74b-a9b-w4a8.rad",
       "licence": "openmdw-1.1",
@@ -749,6 +800,18 @@
     }
   },
   "profiles": {
+    "nemosand-nano-2card": {
+      "support": "Preview",
+      "models": {
+        "nemosand": "nemosand"
+      }
+    },
+    "nemosand-nano-2card-no-draft": {
+      "support": "Preview",
+      "models": {
+        "nemosand": "nemosand"
+      }
+    },
     "relic-y2k-20b-iq8r-v4-1card": {
       "support": "Preview",
       "models": {
@@ -813,6 +876,12 @@
       "support": "Preview",
       "models": {
         "muse-glimmer-1.5": "muse-glimmer-1.5-30b-ktq-h650"
+      }
+    },
+    "muse-glimmer-1.5-30b-ktq-2card-h700": {
+      "support": "Preview",
+      "models": {
+        "muse-glimmer-1.5": "muse-glimmer-1.5-30b-ktq-h700"
       }
     },
     "flux3-klein-1card": {
@@ -1205,6 +1274,18 @@
         "nemotron-3.5-bolt-e4b-a4": "nemotron-3.5-bolt-e4b-a4"
       }
     },
+    "nemotron-cascade-3-30b-iq6r-1card": {
+      "support": "Preview",
+      "models": {
+        "nemotron-cascade-3-30b-a3b": "nemotron-cascade-3-30b-iq6r"
+      }
+    },
+    "nemotron-cascade-3-30b-iq4r-1card": {
+      "support": "Preview",
+      "models": {
+        "nemotron-cascade-3-30b-a3b-iq4r": "nemotron-cascade-3-30b-iq4r"
+      }
+    },
     "nemotron-bolt-74b-2card": {
       "support": "Preview",
       "models": {
@@ -1308,7 +1389,11 @@
         "nemotron-bolt-e4b-i8g-1card-fixed": "nemotron-3.5-bolt-e4b-i8g",
         "nemotron-bolt-e4b-i8g-1card-16g": "nemotron-3.5-bolt-e4b-i8g",
         "nemotron-bolt-e4b-a4-1card": "nemotron-3.5-bolt-e4b-a4",
+        "nemosand-nano-2card": "nemosand",
+        "nemosand-nano-2card-no-draft": "nemosand",
         "nemotron-bolt-74b-2card": "nemotron-3.5-bolt-74b-a9b-w4a8",
+        "nemotron-cascade-3-30b-iq6r-1card": "nemotron-cascade-3-30b-iq6r",
+        "nemotron-cascade-3-30b-iq4r-1card": "nemotron-cascade-3-30b-iq4r",
         "nemotron-bolt-74b-2card-fixed": "nemotron-3.5-bolt-74b-a9b-w4a8",
         "ornith-1.5-9b-1card": "ornith-1.5-9b",
         "ornith-1.5-9b-1card-16g": "ornith-1.5-9b",
@@ -1323,6 +1408,7 @@
         "muse-glimmer-1.5-30b-u5-1card": "muse-glimmer-1.5-30b-u5",
         "muse-glimmer-1.5-30b-ktq-1card": "muse-glimmer-1.5-30b-ktq-m500",
         "muse-glimmer-1.5-30b-ktq-2card": "muse-glimmer-1.5-30b-ktq-h650",
+        "muse-glimmer-1.5-30b-ktq-2card-h700": "muse-glimmer-1.5-30b-ktq-h700",
         "mistral-medium-35-4card": "mistral-medium-3.5-q4km",
         "mistral-medium-35-4card-eagle": "mistral-medium-3.5-q4km",
         "mistral-medium-35-4card-vision": "mistral-medium-3.5-q4km",

@@ -14,6 +14,7 @@
 
 #include "rad_internal.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -87,15 +88,37 @@ std::string hfget_path() {
 }
 
 /* The script's exit status, or -1 when it could not be run; started in a job that dies with this
- * process (os::spawn_and_wait), so a server stopped mid-fetch leaves no curl writing the cache. */
+ * process (os::spawn_and_wait), so a server stopped mid-fetch leaves no curl writing the cache.
+ * `resolved`, when given, receives the folder hfget.ps1 used (its -ResolvedTo): a repository its owner
+ * renamed is one model under both names (win/libexec/repo-aliases.json), and a copy already held under
+ * the old name's folder is served there rather than fetched again into the one `dest` names. */
 int run_hfget(const std::string& script, const std::string& repo, const std::string& dest,
-              const std::string& rev) {
+              const std::string& rev, std::string* resolved = nullptr) {
     const std::string ps = os::system_dir() + "\\WindowsPowerShell\\v1.0\\powershell.exe";
     std::string cmd = "\"" + ps + "\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" +
                       script + "\" \"" + repo + "\" \"" + dest + "\"";
     if (!rev.empty()) cmd += " \"" + rev + "\"";
+    std::string note;
+    if (resolved) {
+        static std::atomic<int> seq{0};
+        note = os::temp_dir() + "\\brl-hfget-" + std::to_string((long long)getpid()) + "-" +
+               std::to_string(++seq) + ".txt";
+        cmd += " -ResolvedTo \"" + note + "\"";
+    }
     const long long rc = os::spawn_and_wait(cmd);
     if (rc < 0) RAD_ERR("hfget: could not start %s: %s", ps.c_str(), std::strerror(errno));
+    if (resolved) {
+        resolved->clear();
+        if (FILE* f = std::fopen(note.c_str(), "rb")) {
+            char buf[4096];
+            size_t n;
+            while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) resolved->append(buf, n);
+            std::fclose(f);
+        }
+        std::remove(note.c_str());
+        while (!resolved->empty() && (resolved->back() == '\r' || resolved->back() == '\n' || resolved->back() == ' '))
+            resolved->pop_back();
+    }
     return rc < 0 || rc > 255 ? -1 : (int)rc;
 }
 #endif  /* !_WIN32 */
@@ -173,9 +196,9 @@ bool resolve_hf_model(Config& c) {
                 "name one with --download-dir", repo.c_str());
         return false;
     }
-    const std::string dest = root + "/" + repo;
+    std::string dest = root + "/" + repo;
     std::error_code ec;
-    const bool cached = fs::is_regular_file(dest + "/.hfget-manifest", ec);
+    bool cached = fs::is_regular_file(dest + "/.hfget-manifest", ec);
 
     const std::string script = hfget_path();
     if (script.empty()) {
@@ -191,7 +214,19 @@ bool resolve_hf_model(Config& c) {
     }
     RAD_INFO("model: %s is not a path here; fetching it as a Hugging Face repo into %s",
              repo.c_str(), dest.c_str());
+#if defined(_WIN32)
+    /* Brilliance: hfget.ps1 says which folder it used (a renamed repository, run_hfget); that folder
+     * is served, and its own manifest says whether a copy there is complete. */
+    std::string used;
+    const int rc = run_hfget(script, repo, dest, c.model_revision, &used);
+    if (!used.empty() && fs::path(used).lexically_normal() != fs::path(dest).lexically_normal()) {
+        std::error_code uec;
+        cached = fs::is_regular_file(used + "/.hfget-manifest", uec);
+        dest = used;
+    }
+#else
     const int rc = run_hfget(script, repo, dest, c.model_revision);
+#endif
     if (rc != 0) {
         if (rc == 3 && cached) {
             RAD_WARN("model: %s could not be checked for changes (hfget.sh, above); serving the "

@@ -2,7 +2,7 @@
  * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
  * SPDX-FileCopyrightText: Copyright 2026 keptn42
  * Derived from StillDeadcode/radiance kernels/libr4d/r4d_chain.h, adapted for ktqi. */
-/* ktqi_chain.hip.h -- ABI 48 kernel chaining wait and completion for ktqi (RadKernelChainFn,
+/* ktqi_chain.hip.h -- Kernel chaining wait and completion helpers for ktqi (RadKernelChainFn,
  * rad_abi.h).
  *
  * A chained launch drops the AQL barrier bit. The engine writes a 32-byte record at
@@ -128,13 +128,15 @@ __device__ __forceinline__ void r4d_chain_wait_vec() { r4d_chain_wait_impl<true>
 __device__ __forceinline__ void r4d_chain_wait_vec() { r4d_chain_wait_impl<false>(); }
 #endif
 
-/* After the block's last write: agent-scope release, block barrier, then one add per block. */
+/* After the block's last write: agent-scope release, block barrier, then one add per block.
+ * Cache r->ctr before __syncthreads() so LLVM emits no redundant s_load_b64 (upstream #1414). */
 __device__ __forceinline__ void r4d_chain_done() {
     const R4dChainRec* r = r4d_chain_rec();
     if (!r) return;
+    unsigned long long* const ctr = r->ctr;
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (threadIdx.x == 0)
-        __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_fetch_add(ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
 #endif /* __HIP__ */

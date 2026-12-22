@@ -41,10 +41,6 @@ static inline double r4d_getf(const RadArgs* a, const char* k, double dflt) {
     return dflt;
 }
 
-static inline const char* r4d_pgets(const RadParam* p, int n_p, const char* k) {
-    return rad_param_gets(p, n_p, k, nullptr);
-}
-
 /* Optional operand access. */
 static inline const RadTensor* r4d_opt(const RadArgs* a, int i) { return rad_arg_in(a, i); }
 
@@ -59,6 +55,20 @@ static inline long long r4d_numel(const RadTensor* t) {
         n *= t->shape[d];
     }
     return n;
+}
+
+/* [rows..., K] flattened to (M, K). */
+static inline int r4d_rows_of(const RadTensor* t, long long* M, long long* K) {
+    if (!t || t->rank < 1) return RAD_E_SHAPE;
+    *K = t->shape[t->rank - 1];
+    *M = 1;
+    for (uint32_t i = 0; i + 1 < t->rank; ++i) *M *= t->shape[i];
+    return (*M >= 1 && *K >= 1) ? RAD_OK : RAD_E_SHAPE;
+}
+
+/* Pointer alignment check for 16-byte vector loads. */
+static inline int r4d_aligned(const void* p, unsigned bytes) {
+    return p ? (((uintptr_t)p & (uintptr_t)(bytes - 1u)) == 0u) : 1;
 }
 
 /* Row pitch for a 1-D or 2-D tensor with logical row width `cols`; returns < 0 on bad stride. */

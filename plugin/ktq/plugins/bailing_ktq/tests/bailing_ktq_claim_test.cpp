@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* bailing_ktq_claim_test.cpp -- verify ABI 48 claim exports and probe() for bailing_ktq.so via dlopen. */
+/* bailing_ktq_claim_test.cpp -- verify ABI 52 claim exports and probe() for bailing_ktq.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>
 #include <cstdio>
@@ -39,7 +39,7 @@ void check_probe(void* h) {
     RadArchProbe p_text{};
     check(probe_fn(&base, &p_text) == RAD_OK && p_text.shape_probe_ok == 1 &&
           p_text.control_vector_ok == 1 && p_text.chain_pays == RAD_CHAIN_ALWAYS &&
-          p_text.ckpt_snap_ok == 1 &&
+          p_text.ckpt_snap_ok == 1 && p_text.state_f16_ok == 1 &&
           p_text.kv_stream_ok == 0 && p_text.draft_depth == 0 && p_text.draft_depth_fixed == 0 &&
           p_text.enc_merge == 0,
           "rad_arch_probe text-only fields");

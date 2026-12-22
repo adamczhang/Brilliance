@@ -1,13 +1,24 @@
-# Brilliance 2026.12.20 for Windows
+# Brilliance 2026.12.22 for Windows
 
 Brilliance is a Windows build of [Radiance](https://codeberg.org/StillDeadcode/radiance), an LLM
-server for **AMD Radeon AI PRO R9700** cards. Brilliance 2026.12.20 uses Radiance 2.11.0
+server for **AMD Radeon AI PRO R9700** cards. Brilliance 2026.12.22 uses Radiance 2.12.0
 and AMD's ROCm 10.2.0. See the [recommended models](SUPPORT.md#recommended-quant-one-per-model-family)
 for measured speeds and test conditions.
 
-**New in this build** — Try NemoChonk Nano IQ8R on two 32 GB cards or
-Relic-Y2K-20B-Chat on one. Both previews support text. The ZIP includes
-RX 9060 preview support. RX 7900 changes require an experimental source build.
+**Radiance 2.12.0 + NemoSand + Security Update.** Radiance 2.12.0 changes how waiting requests are
+admitted and turns prompt copies on beside a draft head. If you have a custom profile or plugin,
+read [what changes for them](SUPPORT.md#radiance-v2120-on-windows) first.
+
+For [NemoSand Nano](SUPPORT.md#nemosand-nano-h385-q8_0),
+join the 25 model parts before opening the file. The two-card profile enables MTP3.
+Read the [model and component terms](#model-licences).
+
+Try Nemotron Cascade 3 IQ6R on one
+32 GB card or the rebuilt 55.15 GiB NemoChonk Nano IQ8R file on two. Both support
+text and tools. For longer prompts, compare [time to first token and generation speed](SUPPORT.md#one--and-two-card-prompt-lengths).
+Review [access and upgrade notes](SUPPORT.md#access-and-upgrade-notes) before
+switching an existing server. RX 9060 support is in preview. RX 7900 changes
+require an experimental source build.
 
 **RX 9070 XT** — Avoid loading Qwen4 with `qwen4-35b-1card-16g` while the
 [Windows startup crash](https://github.com/adamczhang/Brilliance/issues/39) remains unresolved.
@@ -65,8 +76,8 @@ known limits and speed.
 | Your hardware | What this package does |
 |---|---|
 | AMD Radeon AI PRO R9700 (gfx1201, 32 GB) | The card it is built for and tested on. |
-| AMD Radeon RX 9070 family (gfx1201, 16 GB) | **Preview:** shares the gfx1201 target with the R9700; not run by the maintainers on a 9070; community reports wanted. Start with `minicpm5-2b-1card`, then `qwen4-35b-1card-16g`; the README's "16 GB cards" table lists what fits. `docs\VALIDATE-RDNA4.md` is a ten-minute check you can report as an issue. |
-| AMD Radeon RX 9060 family (gfx1200) | **Preview, in this package** (it carries gfx1200 code beside gfx1201). Community-tested on an RX 9060 XT: the released 0.4.5 package passed the validation kit ([#20](https://github.com/adamczhang/Brilliance/issues/20)). Not run by the maintainers. These cards have 16 GB or less: start with `minicpm5-2b-1card`, then on a 16 GB card `qwen4-35b-1card-16g`; the README's "16 GB cards" table lists what fits. `docs\VALIDATE-RDNA4.md` is a ten-minute check you can report as an issue. |
+| AMD Radeon RX 9070 family (gfx1201, 16 GB) | **Preview:** shares the gfx1201 target with the R9700; not run by the maintainers on a 9070; community reports wanted. An RX 9070 XT passed the validation kit with the released 2026.12.20 package and `minicpm5-2b-1card` ([#51](https://github.com/adamczhang/Brilliance/issues/51)). Start with that profile. Avoid `qwen4-35b-1card-16g` on an RX 9070 XT while [#39](https://github.com/adamczhang/Brilliance/issues/39) is open. The README's "16 GB cards" table lists what fits. `docs\VALIDATE-RDNA4.md` is a ten-minute check you can report as an issue. |
+| AMD Radeon RX 9060 family (gfx1200) | **Preview, in this package** (it carries gfx1200 code beside gfx1201). Community-tested on an RX 9060 XT: the released 0.4.5 package passed the validation kit ([#20](https://github.com/adamczhang/Brilliance/issues/20)), and so did 2026.12.18-r2 with `qwen4-35b-1card-16g` included ([#47](https://github.com/adamczhang/Brilliance/issues/47)). Not run by the maintainers. These cards have 16 GB or less: start with `minicpm5-2b-1card`, then on a 16 GB card `qwen4-35b-1card-16g`; the README's "16 GB cards" table lists what fits. `docs\VALIDATE-RDNA4.md` is a ten-minute check you can report as an issue. |
 | Other AMD GPUs (RDNA3, Strix Halo), NVIDIA, Intel | **Not supported**: the package carries GPU code for gfx1201 and gfx1200 only. Upstream Radiance serves some of these AMD cards on Linux. |
 | No usable GPU | `-Cpu` serves on the CPU, much slower. MiniCPM5-2B IQ8R is a **Preview** there, with drafting off. |
 
@@ -452,26 +463,35 @@ with no key. Without `-ApiKey`, the profile's own setting stands (`host:` and th
 |---|---|---|
 | Anyone who can reach the port | Health probes, the dashboard page, the terms pages | Also: inference on every model in the profile (a request loads a model), telemetry (`/metrics`, `/stats`, `/sessions`, `/server_info`, `/props`, `/history`), model pages and Sandbox chat |
 | A key holder, from any address | Everything, including the admin routes | Not applicable |
-| A browser or client on the server's own machine | Everything | Everything, including the admin routes |
+| A browser or client on the server's own machine | Everything | Also: the admin routes that only read (`/diagnostics`, `/admin/fleet`), and model file paths, while no operator key is set |
+| An operator key holder (`operator-key-env:`), from any address | Not applicable | Everything, including the admin routes that change the server |
 
 - **One key for every role.** The key also opens the admin routes: loading, unloading and holding
   models, `/admin/reload`, `/diagnostics`, the fleet view, cache resets and model file paths. There
   is no inference-only key.
+- **With keyless inference, set an operator key for administration.** Diagnostics, fleet status,
+  model paths, loading, unloading, reloading, cache resets, LoRA and
+  control vectors are refused, on the server's own machine too, until `server:` names the variable
+  that holds the key: `operator-key-env: MY_OPERATOR_KEY`. Requests send it like an API key, and the
+  dashboard asks for it once.
+- **Web pages on another site are refused without a key.** To use the server from a web application
+  in the browser, list its origin under `server:`: `cors-origin: [http://127.0.0.1:3000]`.
 - **Without a key, the firewall decides who gets in.** Allow the port from the private network
   only; adding that rule is the administrator's job. A keyless server beyond loopback logs a
   warning at startup.
 - `/health` and `/ping` answer keyless callers with `{"status": ...}` only, and never load a model.
   `?model=NAME` reports that model's state.
 - **Behind a reverse proxy on the same machine,** set a key, or make the proxy pass the client's
-  `Host` header unchanged (nginx: `proxy_set_header Host $host;`). Otherwise remote clients look
-  local. Put TLS at the proxy: the key itself is not encrypted.
+  `Host` header unchanged (nginx: `proxy_set_header Host $host;`). Otherwise remote clients can look
+  local and read the admin routes that only read. Put TLS at the proxy: the key itself is not encrypted.
 
 ### As a Windows service (preview)
 
 `SERVICE.md` has the full steps. In short:
 
-- The service runs as LocalSystem. Unpack into a folder only administrators can change, such as
-  `C:\Program Files\Brilliance`, and use full model paths.
+- The service runs as LocalSystem. From an elevated shell, unpack into a folder only administrators
+  can change, such as `C:\Program Files\Brilliance`, and use full model paths. `-Install` refuses a
+  program another account could change.
 - Review `.\serve.ps1 <profile> -Install -WhatIf` first; it needs no elevation. Install with
   `.\serve.ps1 <profile> -Install` in an elevated PowerShell. Then check the log, `/health` and a
   test request.
@@ -539,6 +559,7 @@ KV cache, which can hold fewer tokens than the two multiplied (see the notes bel
 | `muse-glimmer-30b-2card` | Muse Glimmer 30B IQ8R (text, pictures, video in) | 2 | Preview | 32K x 4 | DFlash |
 | `muse-glimmer-1.5-30b-ktq-1card` | Muse Glimmer 1.5 30B KTQ-v1 m500, keptn's (text, tools, pictures, video in) | 1 | Preview, **recommended** | 1M x 8 | DFlash2 |
 | `muse-glimmer-1.5-30b-ktq-2card` | Muse Glimmer 1.5 30B KTQ-v1 h650, keptn's (text, tools, pictures, video in) | 2 | Preview, **recommended** | 1M x 8 | DFlash2 |
+| `muse-glimmer-1.5-30b-ktq-2card-h700` | Muse Glimmer 1.5 30B KTQ-v1 h700, keptn's (text, tools, pictures, video in) | 2 | Preview | 1M x 8 | DFlash2 |
 | `muse-glimmer-1.5-30b-2card` | Muse Glimmer 1.5 30B IQ8R (text, tools, pictures, video in) | 2 | Preview | 256K x 8 | DFlash2 |
 | `muse-glimmer-1.5-30b-u5-1card` | Muse Glimmer 1.5 30B U5 (text, tools, pictures in) | 1 | Preview | 256K x 16 | DFlash2, adaptive |
 | `hy4-4card-m410` | Hy4-flash EXL3-V3 m410 (text, tools) | 4 | Preview, **recommended** | 64K x 8 | DFly2 |
@@ -576,6 +597,8 @@ KV cache, which can hold fewer tokens than the two multiplied (see the notes bel
 | `nemotron-bolt-e4b-i8g-1card` | Nemotron 3.5 Bolt E4B I8G (text, tools, pictures, video, audio) | 1 | Preview | 65,536 tokens × 8 | Fixed DFlash, depth 7 |
 | `nemotron-bolt-e4b-a4-1card` | Nemotron 3.5 Bolt E4B A4 (text, tools, pictures, video, audio) | 1 | Preview | 65,536 tokens × 4 | Fixed DFlash, depth 7 |
 | `nemotron-bolt-74b-2card` | Nemotron 3.5 Bolt 74B-A9B W4A8 (text, tools, pictures, video) | 2 | Preview | 40,960 tokens × 4 | Fixed LiLiCorr, depth 7 |
+| `nemotron-cascade-3-30b-iq6r-1card` | Nemotron Cascade 3 30B IQ6R, kr4ckhe4d's (text, tools) | 1 | Preview, **recommended** | 256K x 4 | off |
+| `nemotron-cascade-3-30b-iq4r-1card` | Nemotron Cascade 3 30B IQ4R-V4, freqmodn's (text, tools) | 1 | Preview | 256K x 4 | off |
 | `ling-sante-w4a8-2card` | Ling 3.0 Flash Sante W4A8 | 2 | Preview | 65,536 tokens × 1 | Fixed native MTP, depth 3 |
 | `ling-sante-w4a8-4card` | Ling 3.0 Flash Sante W4A8 | 4 | Preview | 65,536 tokens × 8 | Fixed native MTP, depth 3 |
 | `ling-sante-exl3-m300-2card` | Ling 3.0 Flash Sante EXL3-V3 m300 | 2 | Preview | 98,304 tokens × 4 | Fixed native MTP, depth 3 |
@@ -709,6 +732,11 @@ basis for AMD's Windows HIP runtime DLL is still open ([known issues](SUPPORT.md
 
 ### Model licences
 
+**NemoSand Nano** uses Mistral 5 Ecosystem, DeepSeek MIT and RNA4219 MITNC-1.0
+terms. Review `/terms/licenses/nemosand` before serving. The component notice and
+Section 2 exclusion ship in `share/doc/radiance/third_party/NemoSand.LICENSE`.
+Keep that notice with copies and derivatives.
+
 The models are not in the package. Each model's own licence governs; this is not legal advice. The
 server shows each licence's full text at `/terms/licenses`, and the same files are in
 `share\doc\radiance\model-licenses`. "Pass on" means `TERMS-OF-USE.md` carries use restrictions you
@@ -729,8 +757,10 @@ must pass to the people you serve.
 | Qwen4-35B-A3B IQ6R + MTP (historical `gostar77/qwen4-35b-a3b-iq6r-radiance` download) | Apache 2.0 applies to existing copies |
 | Nemotron 3.5 Rerank 8B (`nvidia/Nemotron-3.5-Rerank-8B-BF16`) | OpenMDW 1.1: a copy you pass on keeps the licence and notices |
 | Nemotron 3.5 Bolt E4B I8G and A4, and 74B-A9B W4A8 | OpenMDW 1.1. E4B's Gemma 4 base is Apache 2.0. Keep the applicable licences and notices when passing on a copy |
+| Nemotron Cascade 3 30B (`kr4ckhe4d/Nemotron-Labs-Cascade-3-30B-A3B-Radiance-IQ6R`, `freqmodn/Cascade-3-30B-A3B-rad-iq4r-v4`) | OpenMDW 1.1: a copy you pass on keeps the licence and notices. kr4ckhe4d's file was calibrated on chats from HuggingFaceH4/no_robots (CC-BY-NC-4.0), as [its model card](https://huggingface.co/kr4ckhe4d/Nemotron-Labs-Cascade-3-30B-A3B-Radiance-IQ6R) says |
 | GLM-5.3-Flash IQR-V4 (`animusnull/glm-5.3-flash-iqr-v4` and `AustinM731/glm-5.3-flash-iqr-v4-mtp`) | MIT, Copyright (c) 2026 Z.AI Co., Ltd: a copy keeps the notice and licence |
 | GPT-OSS 120B IQ4R-V4 (`AustinM731/gpt-oss-120b-iq4r-v4`) | Apache 2.0 |
+| Relic-Y2K-20B-Chat (`dad-vibes/ChatY2K-IQ8R-V4-Radiance`) | Apache 2.0 |
 | Ornith 1.5 (`keptn/ornith-1.5-9b-iq8r`, `keptn/ornith-1.5-35b-a3b-w4a8`, `keptn/ornith-1.5-122b-w4a8-dflash2`) | MIT, Copyright (c) 2026 deepreinforce.ai. The 122B DFlash2 drafter is Apache 2.0 |
 | Ling 3.0 Flash Sante (`keptn/ling-3.0-flash-sante-w4a8`, `keptn/ling-3.0-flash-sante-exl3`) | MIT, Copyright (c) inclusionAI |
 | DeepSeek-V4.1-Flash-1214 (`Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD`) | MIT, Copyright (c) 2023 DeepSeek: a copy keeps the notice and licence |
@@ -748,10 +778,11 @@ refuses less than DeepSeek's model.
 | Qwen3.8-Flash-Next (`StillDeadcode/qwen3.8-next-flash-iqr-v4`) | Qwen Community License 1.0 | A business selling model inference or fine-tuning to others, or an AI work-assistant business, needs a licence from Qwen before commercial use (model-business@notice.qwencloud.com). Internal use needs none. A product over 100 million monthly users or US$20 million monthly revenue must show the model's name. Nothing to pass on. |
 | Hy4-flash (`keptn/hy4-flash-exl3`, `keptn/hy4-flash-iqr`) | Tencent Hy License 1.0 | A business giving others general model access needs a licence from Tencent once its revenue exceeds US$50 million in 12 months, or above 100 million monthly users (hy_partners@tencent.com). Internal use is excepted. A copy keeps the licence and `NOTICE` attributions. Nothing to pass on. |
 | Mistral Medium 3.5 (`dad-vibes/Mistral-Medium-3.5-128B-*-rad`: Q4_K_M, Q4_K_S-EAGLE, EAGLE, vision) | Mistral AI Modified MIT | No rights for a company, or the user's employer, whose monthly revenue exceeded US$20 million the month before: it needs a commercial licence (sales@mistral.ai). A copy keeps the notices. **Pass on.** |
+| NemoChonk Nano and Flash (`1337Hero/nemochonk-nano-native-radiance`, `keptn/nemochonk-nano-95B-a7b-preview-ktq`, `EuLocal-Ai/NemoChonk-Flash-422B-A24B-IQ8R-Radiance`, `Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD`) | Mistral 5 Ecosystem Open-Weight License | A Model as a Service business, or a group with over US$1 billion revenue in 12 months, needs a commercial licence from Mistral before use (https://mistral.ai/contact/). Section 3 excepts temporary internal tests. A copy keeps the notices. |
 | Inkling 2 Mini (`StillDeadcode/inkling-2-mini-iq4r-v4`) | Apache 2.0 | Thinking Machines' Model Acceptable Use Policy applies (https://thinkingmachines.ai/model-acceptable-use-policy/). |
 | EmbeddingGemma 2 (`google/embeddinggemma-2`) | Apache 2.0 | The Gemma Prohibited Use Policy. **Pass on.** |
 | Muse Glimmer 30B (`StillDeadcode/muse-glimmer-30b-iq8r-dflash`) | Apache 2.0 | Meta's Muse Glimmer Usage Policy: you must not use it, or let others use it, for the uses it lists. **Pass on.** |
-| Muse Glimmer 1.5 30B (`Danielkgr/Muse-Glimmer-1.5-30B-Radiance`) | Apache 2.0 | Meta's Muse Glimmer Usage Policy: you must not use it, or let others use it, for the uses it lists. **Pass on.** |
+| Muse Glimmer 1.5 30B (`Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance`) | Apache 2.0 | Meta's Muse Glimmer Usage Policy: you must not use it, or let others use it, for the uses it lists. **Pass on.** |
 | Muse Glimmer 1.5 30B KTQ-v1 (`keptn/muse-glimmer-1.5-30b-ktq`) | Apache 2.0 | Meta's Muse Glimmer Usage Policy: you must not use it, or let others use it, for the uses it lists. **Pass on.** |
 | Muse Glimmer 1.5 30B U5 (`Tangenius/Muse-Glimmer-1.5-30B-U5-DFlash2-Radiance`) | Apache 2.0 | Meta's Muse Glimmer Usage Policy: you must not use it, or let others use it, for the uses it lists. **Pass on.** |
 | SDXL 1.0 | CreativeML Open RAIL++-M | Hosting allowed. The use restrictions of paragraph 5 and Attachment A must be passed on as enforceable terms. **Pass on.** Its CLIP tokenizer is OpenAI's, MIT. |

@@ -36,7 +36,7 @@ CAUSES = (
     ("port", re.compile(r"port is already in use|cannot bind [^\s:]+:\d+|only one usage of each socket address|"
                         r"address already in use|WSAEADDRINUSE", re.I),
      "Another program is already using the engine port.",
-     "Stop the other server, or choose another Engine port under Advanced load settings."),
+     "Stop the other server, or choose another Engine port under Advanced."),
     # serve-bg.ps1 refuses a bin, profile or log path with '!' or '%' (cmd /v:on would expand it).
     ("path", re.compile(r"can't start from a folder whose path contains ! or %", re.I),
      "Brilliance can't start from a folder whose path contains ! or %.",
@@ -44,7 +44,7 @@ CAUSES = (
     ("key", re.compile(r"invalid api key|API mode needs a user-managed key|-ApiKey takes|The API key must be|"
                        r"API key file could not be read|is not set in this shell, so there is no key", re.I),
      "The local API key couldn't be used.",
-     "Check the API key reference under Advanced load settings, or turn the local API off."),
+     "Check the API key reference under Advanced, or turn the local API off."),
     # A plugin the profile needs is not in this Brilliance: serve.ps1's checks before the start (a kernels:
     # name with no DLL, the ERNIE-5.5 or Looper plugin home, the Looper adapter), the engine's warning for a
     # kernels: name that matches no library, and its refusal of a plugin built for another ABI.
@@ -64,7 +64,7 @@ CAUSES = (
                                 r"\bis not there\b|stopped: .* is missing|cannot open as safetensors|"
                                 r"no such file", re.I),
      "A model file is missing or can't be opened.",
-     "Download the model again from its review, or choose the file under Choose a different model file."),
+     "Download the model again or open Local Models, expand Model file and select Replace…"),
     ("host-pool", POOL_FULL,
      "The model weights exceed the GPU and host pool capacity. Disk offload is disabled.",
      "Choose a smaller model or a profile that allows disk offload."),

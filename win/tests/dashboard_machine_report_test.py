@@ -11,8 +11,11 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -446,6 +449,130 @@ class MachineSnapshotTests(unittest.TestCase):
                       1765676345123, None, b"2026-12-14T01:39:05Z"):
             with self.subTest(stamp=stamp):
                 self.assertIsNone(catalog.utc_stamp(stamp))
+
+
+class SessionReadingTests(unittest.TestCase):
+    """The session's machine reading (Catalog.read_budget): the catalog never waits on it, one reader runs at a
+    time, and a failed reading is tried again on a bounded schedule, a later success replacing the estimates."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        win = Path(scratch.name)
+        (win / "profiles").mkdir()
+        (win / "profiles/sample.yaml").write_text(SOURCE, encoding="utf-8")
+        self.store = catalog.Catalog(win, win / "user", exe=Path(sys.executable))
+        self.budget = read(current())
+        self.assertIsNotNone(self.budget)
+        self.gate, self.started = threading.Event(), threading.Event()
+        self.addCleanup(self.gate.set)
+        self.running = self.most = 0
+        self.count = threading.Lock()
+
+    def held(self, _exe):
+        """machine_budget held until the test releases it, counting readers that run at once."""
+        with self.count:
+            self.running += 1
+            self.most = max(self.most, self.running)
+        self.started.set()
+        self.gate.wait(10)
+        with self.count:
+            self.running -= 1
+        return self.budget
+
+    def figures(self, view):
+        item, = view["profiles"]
+        return item["host_estimated"], item["pin_room"]
+
+    def test_the_catalog_returns_while_the_reading_is_held(self):
+        with patch("catalog.machine_budget", side_effect=self.held) as reader:
+            began = time.monotonic()
+            view = self.store.list()
+            self.assertLess(time.monotonic() - began, 5)
+            self.assertTrue(self.started.wait(5))
+            # Host estimates until the reading finishes, and the catalog says the reading is under way.
+            self.assertEqual(view["memory_reading"], "reading")
+            self.assertEqual(self.figures(view), (True, None))
+            self.assertEqual(self.store.list()["memory_reading"], "reading")
+            self.assertEqual(self.store.budget_state(), "reading")
+            self.gate.set()
+            self.assertEqual(self.store.read_budget(wait=5), (self.budget, "read"))
+            view = self.store.list()
+        self.assertEqual(reader.call_count, 1)
+        self.assertEqual(view["memory_reading"], "read")
+        self.assertEqual(self.figures(view), (False, 4 * GIB))
+
+    def test_one_reader_at_a_time(self):
+        with patch("catalog.machine_budget", side_effect=self.held) as reader:
+            results = []
+            askers = [threading.Thread(target=lambda: results.append(self.store.read_budget(retry=True)))
+                      for _ in range(4)]
+            askers += [threading.Thread(target=lambda: results.append(self.store.list()["memory_reading"]))
+                       for _ in range(2)]
+            # A launch waits for the reading in flight rather than starting its own.
+            askers += [threading.Thread(target=lambda: results.append(self.store.budget)) for _ in range(2)]
+            for asker in askers:
+                asker.start()
+            self.assertTrue(self.started.wait(5))
+            time.sleep(0.2)
+            self.gate.set()
+            for asker in askers:
+                asker.join(10)
+        self.assertEqual(reader.call_count, 1)
+        self.assertEqual(self.most, 1)
+        self.assertEqual(len(results), 8)
+        self.assertEqual(results.count(self.budget), 2)
+        self.assertEqual(self.store.read_budget(), (self.budget, "read"))
+
+    def test_a_failed_reading_is_tried_again_and_a_later_success_replaces_the_estimates(self):
+        now = [1000.0]
+        clock = SimpleNamespace(monotonic=lambda: now[0])
+        with patch("catalog.machine_budget", side_effect=[None, self.budget]) as reader, \
+                patch("catalog.time", clock), patch("catalog.BUDGET_RETRY_S", (60,)):
+            self.assertEqual(self.store.read_budget(wait=5), (None, "unavailable"))
+            view = self.store.list()
+            self.assertEqual(view["memory_reading"], "unavailable")
+            self.assertEqual(self.figures(view), (True, None))
+            # Before its wait has passed nothing starts another engine run: not the catalog, a launch or a retry.
+            self.assertFalse(self.store.budget_retry_due())
+            self.assertIsNone(self.store.budget)
+            self.assertEqual(self.store.read_budget(retry=True), (None, "unavailable"))
+            self.assertEqual(reader.call_count, 1)
+            now[0] += 60
+            self.assertTrue(self.store.budget_retry_due())
+            # Only a retry starts it: the catalog and a launch still use what is known.
+            self.store.list()
+            self.assertIsNone(self.store.budget)
+            self.assertEqual(reader.call_count, 1)
+            self.assertEqual(self.store.read_budget(retry=True, wait=5), (self.budget, "read"))
+            view = self.store.list()
+        self.assertEqual(reader.call_count, 2)
+        self.assertEqual(view["memory_reading"], "read")
+        self.assertEqual(self.figures(view), (False, 4 * GIB))
+        self.assertFalse(self.store.budget_retry_due())
+
+    def test_retries_stop_after_the_last_wait(self):
+        now = [1000.0]
+        clock = SimpleNamespace(monotonic=lambda: now[0])
+        with patch("catalog.machine_budget", return_value=None) as reader, \
+                patch("catalog.time", clock), patch("catalog.BUDGET_RETRY_S", (10, 20)):
+            self.store.read_budget(wait=5)
+            for wait in (10, 20):
+                now[0] += wait
+                self.assertTrue(self.store.budget_retry_due())
+                self.assertEqual(self.store.read_budget(retry=True, wait=5), (None, "unavailable"))
+            now[0] += 10_000
+            self.assertFalse(self.store.budget_retry_due())
+            self.store.read_budget(retry=True, wait=5)
+        self.assertEqual(reader.call_count, 3)
+
+    def test_no_engine_is_unavailable_without_a_reader(self):
+        self.store.exe = self.store.win / "missing.exe"
+        with patch("catalog.machine_budget") as reader:
+            self.assertEqual(self.store.list()["memory_reading"], "unavailable")
+            self.assertIsNone(self.store.budget)
+            self.assertFalse(self.store.budget_retry_due())
+        reader.assert_not_called()
 
 
 if __name__ == "__main__":

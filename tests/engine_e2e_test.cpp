@@ -109,7 +109,7 @@ std::vector<std::string> engine_env(const std::vector<std::string>& more = {}) {
 
 /* The shape the preemption cases run in: four sequences of at most 512 tokens, 256 a step. Their
  * small KV pool comes from a small device, whose size small_device() finds. --prefill-interleave 0
- * pins the schedule these cases are sized for: the bring-up default auto:1 follows measured step
+ * pins the schedule these cases are sized for: the bring-up default auto:0.25 follows measured step
  * times, so on a loaded host the four sequences may never overlap enough to preempt. The room
  * gate is off: it admits a prompt only when the whole of it fits, which is what keeps a serving
  * pool from preempting, and these cases exercise the preemption. */
@@ -480,9 +480,16 @@ struct Server : decision_e2e::Server {
     Server() { host_vram_mib = 512; }
 };
 
+/* Brilliance: a change over a socket takes the operator key. The tests that make one start their
+ * server with kOperatorEnv and `operator-key-env: RAD_E2E_OPERATOR_KEY`; to the others it is a
+ * header a keyless server ignores. */
+const char* const kOperatorAuth = "Authorization: Bearer e2e-operator\r\n";
+const char* const kOperatorEnv = "RAD_E2E_OPERATOR_KEY=e2e-operator";
+
 json post(int port, const std::string& path, const json& body, int* status = nullptr,
           std::string* why = nullptr) {
     Call c;
+    c.headers = kOperatorAuth;
     std::string out;
     const int st = c.send(port, "POST", path, body.dump()) ? c.read(&out) : -1;
     if (status) *status = st;
@@ -990,6 +997,43 @@ TEST(an_attention_row_split_no_plugin_serves_is_refused_at_startup) {
     CHECK(named);
 }
 
+/* Issue #48: a refused fp8 cache names only the caches the loaded plugin serves. NemoChonk holds
+ * bf16 and refuses i8 at declare, so i8 must not be offered to it; Qwen3.5 serves both. */
+TEST(a_refused_fp8_cache_names_only_the_caches_the_plugin_serves) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("e2e_kvhint");
+    REQUIRE(d.ok());
+    const std::string nemo = d / "nemochonk";
+    REQUIRE_EQ(mkdir(nemo.c_str(), 0755), 0);
+    REQUIRE(tiny::write_nemochonk(nemo, {}));
+    const std::string tail_of = "plugin does not serve an E4M3 cache for this model";
+    const struct { std::string model, use; } cases[] = {
+        { nemo, "; use bf16" },
+        { w.qwen35, "; use bf16 or i8 (the 8-bit cache: int8 K and V, a scale each per token and "
+                    "head)" },
+    };
+    for (const auto& c : cases) {
+        const Ran r = radiance(c.model, { "--host", "127.0.0.1", "--port", "0", "--plan-only",
+                                          "--kv-cache-dtype", "fp8" }, {}, 120);
+        CHECK(r.status != 0);
+        CHECK(r.status != 124);
+        const size_t at = r.log.find(tail_of);
+        if (at == std::string::npos)
+            fprintf(stderr, "    exited %d:\n%s\n", r.status, tail(r.log, 20).c_str());
+        REQUIRE(at != std::string::npos);
+        /* The hint's own line and the one above it, as an operator reads them. */
+        const size_t line = r.log.rfind('\n', at);
+        const size_t prev = line == std::string::npos || line == 0 ? 0 : r.log.rfind('\n', line - 1) + 1;
+        const size_t from = at + tail_of.size();
+        const size_t end = r.log.find('\n', from);
+        fprintf(stderr, "%s\n", r.log.substr(prev, end - prev).c_str());
+        std::string hint = r.log.substr(from, end - from);
+        while (!hint.empty() && hint.back() == '\r') hint.pop_back();
+        CHECK_EQ(hint, c.use);
+    }
+}
+
 /* B-03: the bring-up logs one line per phase with its own duration and the seconds since the
  * engine's start. A KL record is the cheapest mode that starts the engine all the way through
  * the settle and the ready line. */
@@ -1325,14 +1369,14 @@ void collective_init_out_of_memory_in_one_process(int rank) {
     const std::string model = json(world().qwen35).dump();
     const std::string yaml =
         "server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: libref,\n"
-        "         debug-accept-reference-kernels: true}\n"
+        "         debug-accept-reference-kernels: true, operator-key-env: RAD_E2E_OPERATOR_KEY}\n"
         "scheduler: {warm-up: false}\n"
         "models:\n"
         "  big: {model: " + model + ", tp: 2, max-num-seqs: 1, num-speculative-tokens: 0}\n"
         "  small: {model: " + model + ", max-num-seqs: 1, num-speculative-tokens: 0}\n";
     const std::string r = std::to_string(rank);
     Server s;
-    REQUIRE(s.start_yaml(yaml, { "RADIANCE_HOST_DEVICES=2", "BRILLIANCE_DEVICE=host",
+    REQUIRE(s.start_yaml(yaml, { kOperatorEnv, "RADIANCE_HOST_DEVICES=2", "BRILLIANCE_DEVICE=host",
                                  "HIP_VISIBLE_DEVICES=-1", "BRILLIANCE_TEST_COLL_INIT_NOMEM=" + r }));
     auto named = [](const char* m) {
         json q = completion(prompt_ids(78, 20), 4);
@@ -3632,6 +3676,7 @@ TEST(lfm3_resumed_from_the_prefix_cache_returns_what_a_cold_run_does) {
 /* The row a running server's /diagnostics reports for `option`, or null. */
 json config_row(int port, const std::string& option) {
     Call c;
+    c.headers = kOperatorAuth;
     std::string out;
     if (!c.send(port, "GET", "/diagnostics", "") || c.read(&out) != 200) return json();
     const json d = json::parse(out, nullptr, false);
@@ -3718,12 +3763,13 @@ TEST(a_held_model_stays_until_its_unload) {
     const json req = completion({ 1, 2, 3, 4, 5 }, 6);
     const std::string yaml =
         "server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: libref,\n"
-        "         debug-accept-reference-kernels: true}\n"
+        "         debug-accept-reference-kernels: true, operator-key-env: RAD_E2E_OPERATOR_KEY}\n"
         "scheduler: {warm-up: false}\n"
         "defaults: {max-num-seqs: 4, gpu-memory-mib: 400}\n"
         "models:\n  a: {model: " + world().qwen35 + "}\n  b: {model: " + world().qwen35 + "}\n";
     auto fleet_model = [](int port, const std::string& id) -> json {
         Call c;
+        c.headers = kOperatorAuth;
         std::string out;
         if (!c.send(port, "GET", "/admin/fleet", "") || c.read(&out) != 200) return json();
         const json f = json::parse(out, nullptr, false);
@@ -3734,8 +3780,16 @@ TEST(a_held_model_stays_until_its_unload) {
     };
     auto named = [&](const char* m) { json r = req; r["model"] = m; return r; };
     Server s;
-    REQUIRE(s.start_yaml(yaml));
+    REQUIRE(s.start_yaml(yaml, { kOperatorEnv }));
     int st = 0;
+
+    /* Without the key a request from this very machine changes nothing. */
+    {
+        Call c;
+        std::string out;
+        CHECK(c.send(s.port, "POST", "/admin/models/a/load", "{}") && c.read(&out) == 401);
+        CHECK(fleet_model(s.port, "a").value("state", "") != "resident");
+    }
 
     /* The control: a loaded without a hold leaves the card for b's request. */
     post(s.port, "/admin/models/a/load", json::object(), &st);
@@ -3782,7 +3836,7 @@ TEST(a_warm_reload_retunes_the_loaded_engine_and_keeps_its_weights) {
     const json req = completion({ 1, 2, 3, 4, 5 }, 8);
     auto yaml = [](int seqs, const std::string& extra) {
         return "server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: libref,\n"
-               "         debug-accept-reference-kernels: true}\n"
+               "         debug-accept-reference-kernels: true, operator-key-env: RAD_E2E_OPERATOR_KEY}\n"
                "scheduler: {warm-up: false}\n"
                "defaults: {gpu-memory-mib: 200}\n"
                "models:\n  q:\n    model: " + world().qwen35 + "\n    max-num-seqs: " +
@@ -3790,6 +3844,7 @@ TEST(a_warm_reload_retunes_the_loaded_engine_and_keeps_its_weights) {
     };
     auto fleet_model = [](int port) -> json {
         Call c;
+        c.headers = kOperatorAuth;
         std::string out;
         if (!c.send(port, "GET", "/admin/fleet", "") || c.read(&out) != 200) return json();
         const json f = json::parse(out, nullptr, false);
@@ -3807,7 +3862,7 @@ TEST(a_warm_reload_retunes_the_loaded_engine_and_keeps_its_weights) {
     json cold2;
     {
         Server s;
-        REQUIRE(s.start_yaml(yaml(2, "")));
+        REQUIRE(s.start_yaml(yaml(2, ""), { kOperatorEnv }));
         int st = 0;
         cold2 = post(s.port, "/completion", req, &st).value("tokens", json::array());
         CHECK_EQ(st, 200);
@@ -3816,7 +3871,7 @@ TEST(a_warm_reload_retunes_the_loaded_engine_and_keeps_its_weights) {
     CHECK(!cold2.empty());
 
     Server s;
-    REQUIRE(s.start_yaml(yaml(4, "")));
+    REQUIRE(s.start_yaml(yaml(4, ""), { kOperatorEnv }));
     int st = 0;
     const json before = post(s.port, "/completion", req, &st).value("tokens", json::array());
     CHECK_EQ(st, 200);
@@ -3868,6 +3923,62 @@ TEST(a_warm_reload_retunes_the_loaded_engine_and_keeps_its_weights) {
     CHECK_EQ(fm.value("loads", -1), 2);
     if (fm.value("loads", -1) != 2)
         fprintf(stderr, "    /admin/fleet q: %s\n    server log:\n%s\n", fm.dump().c_str(), s.output().c_str());
+    CHECK_EQ(s.stop(), 0);
+}
+
+
+/* A client checks a prompt's fit before sending it. A fleet counts it for a model not loaded from
+ * the model's tokenizer and chat template alone (Engine::prompt_server), the same count the loaded
+ * model gives, and the model stays unloaded; a request that count cannot answer exactly (an image
+ * part) loads the model as before. */
+TEST(a_fleet_counts_a_prompt_for_a_model_not_loaded_as_the_loaded_model_does) {
+    REQUIRE(world().ok);
+    tiny::TempDir dir("e2e_count");
+    const std::string chat = dir / "chat";
+    std::filesystem::copy(world().qwen35, chat);
+    REQUIRE(tiny::write_text(chat + "/chat_template.jinja",
+                             "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}"
+                             "<|im_end|>\n{% endfor %}"
+                             "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"));
+    Server s;
+    REQUIRE(s.start_yaml("server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: libref,\n"
+                         "         debug-accept-reference-kernels: true}\n"
+                         "defaults: {max-num-seqs: 4, gpu-memory-mib: 200}\n"
+                         "models:\n  chat: {model: " + chat + ", capabilities: {chat: true}}\n"
+                         "  other: {model: " + world().llama + "}\n"));
+    auto open = [&] {
+        Call c;
+        std::string body;
+        return c.send(s.port, "GET", "/health?model=chat", "") && c.read(&body) == 200;
+    };
+    auto count = [&](const char* path, const json& content, int* st) {
+        const json req = { { "model", "chat" },
+                           { "messages", { { { "role", "user" }, { "content", content } } } } };
+        return post(s.port, path, req, st).value("input_tokens", (int64_t)-1);
+    };
+    const char* const paths[] = { "/v1/chat/completions/input_tokens",
+                                  "/v1/messages/count_tokens" };
+    const json text = "How many tokens is this?";
+    int64_t cold[2] = { -1, -1 };
+    for (int i = 0; i < 2; ++i) {
+        int st = 0;
+        cold[i] = count(paths[i], text, &st);
+        CHECK_EQ(st, 200);
+    }
+    CHECK(cold[0] > 0);
+    CHECK(!open());
+
+    int st = 0;
+    count(paths[0],
+          json::array({ { { "type", "image_url" },
+                          { "image_url", { { "url", "data:image/png;base64,AAAA" } } } } }),
+          &st);
+    CHECK(st != 200);
+    CHECK(open());
+    for (int i = 0; i < 2; ++i) {
+        CHECK_EQ(count(paths[i], text, &st), cold[i]);
+        CHECK_EQ(st, 200);
+    }
     CHECK_EQ(s.stop(), 0);
 }
 
@@ -4077,7 +4188,9 @@ TEST(the_snapshot_store_is_sized_by_auto_unless_a_count_is_given) {
     };
     for (const Case& k : kCases) {
         Server s;
-        REQUIRE(s.start(world().*k.model, k.args));
+        auto options = k.args;
+        options.insert(options.end(), { "--operator-key-env", "RAD_E2E_OPERATOR_KEY" });
+        REQUIRE(s.start(world().*k.model, options, { kOperatorEnv }));
         const json row = config_row(s.port, "--checkpoint-slots");
         const std::string log = s.output();
         std::string args;
@@ -4202,9 +4315,10 @@ TEST(a_prompt_resumed_from_a_narrowed_snapshot_stays_with_a_cold_run) {
             const bool f32 = !std::strcmp(dt, "f32");
             Server s;
             REQUIRE(s.start(m.model, { "--num-speculative-tokens", "0", "--checkpoint-interval",
-                                       "64", "--checkpoint-dtype", dt, "--max-num-seqs", "4" },
-                            f32 ? std::vector<std::string>{ "RADIANCE_DEBUG_CKPT_HASH=1" }
-                                : std::vector<std::string>{}));
+                                       "64", "--checkpoint-dtype", dt, "--max-num-seqs", "4",
+                                       "--operator-key-env", "RAD_E2E_OPERATOR_KEY" },
+                            f32 ? std::vector<std::string>{ kOperatorEnv, "RADIANCE_DEBUG_CKPT_HASH=1" }
+                                : std::vector<std::string>{ kOperatorEnv }));
             ResumeDiff sum;
             double worst_margin = 0.0, mean_first = 0.0;
             bool resumed = true, exact = true;

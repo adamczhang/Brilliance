@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* nemochonk_ktq_claim_test.cpp -- verify ABI 51 claim exports, probe, and chat format for nemochonk_ktq.so via dlopen. */
+/* nemochonk_ktq_claim_test.cpp: Verify ABI 52 exports, probe, and chat format via dlopen. */
 #include <rad_abi.h>
+#include <rad_abi_layout.h>
 #include <rad_builder.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
 #include <string>
 
@@ -55,11 +57,13 @@ void verify_so(const std::string& so) {
         std::exit(2);
     }
     const auto ver_fn = reinterpret_cast<uint32_t (*)()>(dlsym(h, "rad_plugin_abi_version"));
+    const auto lay_fn = reinterpret_cast<uint64_t (*)()>(dlsym(h, "rad_plugin_abi_layout"));
     const auto info_fn = reinterpret_cast<const RadPluginInfo* (*)()>(dlsym(h, "rad_plugin_info"));
     const auto claims_fn = reinterpret_cast<const RadArchClaim* (*)(int*)>(dlsym(h, "rad_arch_claims"));
     const auto chat_fn = reinterpret_cast<const RadChatFormat* (*)()>(dlsym(h, "rad_arch_chat_format"));
 
     check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == RAD_ABI_VERSION");
+    check(lay_fn != nullptr && lay_fn() == rad_abi_layout(), "rad_plugin_abi_layout matches");
     check(info_fn != nullptr, "rad_plugin_info");
     if (info_fn) {
         const RadPluginInfo* info = info_fn();
@@ -83,7 +87,11 @@ void verify_so(const std::string& so) {
                   "claim[1] == (mistrallarge5, exl3, NO_IMPORTS)");
         }
     }
-    check(chat_fn != nullptr && chat_fn() != nullptr, "rad_arch_chat_format");
+    const RadChatFormat* cf = chat_fn ? chat_fn() : nullptr;
+    check(cf != nullptr && cf->name && std::strcmp(cf->name, "plugin:mistrallarge5") == 0 &&
+          cf->reasoning_open && std::strcmp(cf->reasoning_open, "[THINK]") == 0 &&
+          cf->name_prefix && std::strcmp(cf->name_prefix, "[TOOL_CALLS]") == 0,
+          "rad_arch_chat_format matches Tekken v15 grammar");
     const auto multi_fn = reinterpret_cast<int (*)()>(dlsym(h, "rad_arch_multi_instance"));
     check(multi_fn != nullptr && multi_fn() == 1, "rad_arch_multi_instance == 1");
     check(dlsym(h, "rad_arch_declare") != nullptr, "rad_arch_declare");

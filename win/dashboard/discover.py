@@ -33,9 +33,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import repo_aliases
 from catalog import profile_gpus
 from user_data import store_json
 
@@ -103,12 +103,14 @@ FAMILIES = (
     ("ernie55", "ERNIE-5.5", r"ernie", ("ernie55",)),
     ("gptoss", "GPT-OSS", r"gpt[-_. ]?oss", ("gptoss",)),
     ("ling", "Ling 3.0", r"(?<![a-z])ling[-_. ]?3|bailing", ("bailing_hybrid", "bailing_ktq")),
+    ("nemosand-nano", "NemoSand Nano", r"nemo[-_. ]?sand", ("nemosand",)),
     ("nemochonk-flash", "NemoChonk Flash", r"nemo[-_. ]?chonk[-_. ]?flash", ("mistrallarge5",)),
     ("nemochonk-nano-ktq", "NemoChonk Nano KTQ", r"nemo[-_. ]?chonk[-_. ]?nano\S*[-_. ](?:ktq|exl3)",
      ("nemochonk_ktq",)),
     ("nemochonk-nano", "NemoChonk Nano", r"nemo[-_. ]?chonk[-_. ]?nano|mistral[-_. ]?large[-_. ]?5",
      ("mistrallarge5",)),
     ("nemotron-embed", "Nemotron Embed", r"nemotron[-_. \w]*(?:embed|rerank)", ("nemotron35_embed",)),
+    ("nemotron-cascade", "Nemotron Cascade 3", r"(?<!hc[-_. ])cascade[-_. ]?3(?![\d.])|nmcasc", ("nemotronh", "nemotronnano")),
     ("nemotron", "Nemotron 3.5 Bolt", r"nemotron", ("nemotronh",)),
     ("flint", "Flint", r"(?<![a-z])flint", ("flint",)),
     ("inkling2", "Inkling 2", r"inkling", ("inkling2",)),
@@ -427,7 +429,8 @@ def profile_facts(entry):
             "recommended": bool(entry.get("recommended")), "tp": tp, "capability": entry["entries"][0]["capability"],
             "detected": bool(entry["entries"][0]["detected"]),
             "unavailable": model.get("unavailable") if model else None,
-            "repo": model["repo"].casefold() if model else None, "file": model["file"] if model else None,
+            # A renamed repository's profile matches the Hub's listing under either name (repo_aliases).
+            "repo": repo_aliases.canonical(model["repo"]).casefold() if model else None, "file": model["file"] if model else None,
             "family": found["key"] if found else None, "scale": scale(text),
             "companions": {(d["repo"].casefold(), d["file"]) for d in entry.get("downloads", [])
                            if d["kind"] in ("draft", "sidecar")}}
@@ -457,7 +460,7 @@ def describe(repo, profiles, plugins, adapters, host_total=None, *, _index=None)
     facts = index["facts"]
     by_name = index["by_name"]
     cards = index["cards"]
-    exact = [p for p in facts if p["repo"] == repo["id"].casefold()
+    exact = [p for p in facts if p["repo"] == repo_aliases.canonical(repo["id"]).casefold()
              and (p["file"] is None or any(c["file"] == p["file"] for c in repo["containers"]))]
     companions = index["companions"]
     models = [c for c in repo["containers"] if not COMPANION.search(c["file"])
@@ -566,29 +569,42 @@ class Discovery:
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
+    def fetch_wave(self, urls):
+        # Read-only requests may outlive a closing window. ThreadPoolExecutor joins
+        # even daemon workers on interpreter exit. Only the caller writes the cache.
+        results = [None] * len(urls)
+
+        def fetch(index, url):
+            results[index] = self.safe_fetch(url)
+
+        threads = [threading.Thread(target=fetch, args=(index, url), daemon=True)
+                   for index, url in enumerate(urls)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        return results
+
     def gather(self):
         """Ask the Hub once: QUERIES, then sizes for the listed repos. Returns the cache record."""
-        calls = 0
         # One wave of listings and two of size requests: at worst about three timeouts in all.
-        with ThreadPoolExecutor(len(QUERIES)) as pool:
-            answers = list(pool.map(self.safe_fetch, map(listing_url, QUERIES)))
-            calls += len(QUERIES)
-            found = {}
-            failures = sum(isinstance(answer, HubError) for answer in answers)
-            if failures == len(QUERIES):
-                raise answers[0]
-            for answer in answers:
-                if isinstance(answer, list):
-                    for item in answer[:LIMIT]:
-                        repo = normalize(item)
-                        if repo and repo["id"] not in found:
-                            found[repo["id"]] = repo
-            repos = list(found.values())
-            lists = {key: rank(repos, key) for key in ("downloads", "likes")}
+        answers = self.fetch_wave([listing_url(query) for query in QUERIES])
+        found = {}
+        failures = sum(isinstance(answer, HubError) for answer in answers)
+        if failures == len(QUERIES):
+            raise answers[0]
+        for answer in answers:
+            if isinstance(answer, list):
+                for item in answer[:LIMIT]:
+                    repo = normalize(item)
+                    if repo and repo["id"] not in found:
+                        found[repo["id"]] = repo
+        repos = list(found.values())
+        lists = {key: rank(repos, key) for key in ("downloads", "likes")}
         listed = list(dict.fromkeys(lists["downloads"] + lists["likes"]))[:MAX_DETAILS]
-        with ThreadPoolExecutor(TOP) as pool:
-            details = list(pool.map(self.safe_fetch, map(detail_url, listed)))
-            calls += len(listed)
+        details = []
+        for offset in range(0, len(listed), TOP):
+            details.extend(self.fetch_wave([detail_url(repo) for repo in listed[offset:offset + TOP]]))
         kept = []
         for repo_id, detail in zip(listed, details):
             repo = found[repo_id]

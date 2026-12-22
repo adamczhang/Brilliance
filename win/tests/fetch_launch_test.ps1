@@ -708,7 +708,7 @@ try {
   }
   # Relic uses the published conversion, not the BF16 source checkpoint.
   Stop-Hub
-  $relicRepo = 'dad-vibes\Relic-Y2K-20B-Chat-IQ8R-V4-rad'
+  $relicRepo = 'dad-vibes\ChatY2K-IQ8R-V4-Radiance'
   $relicFile = 'relic-y2k-20b-chat-iq8r-v4.rad'
   $relicHub = Join-Path $tmp "hub\$relicRepo"
   [void][IO.Directory]::CreateDirectory($relicHub)
@@ -731,7 +731,7 @@ try {
   [void][IO.Directory]::CreateDirectory($nanoHub)
   Copy-Item -LiteralPath $src (Join-Path $nanoHub $nanoFile)
   Copy-Item -LiteralPath $src (Join-Path $nanoHub 'nemochonk-nano-native.rad')
-  Start-Hub -commit '438fad5e92cefd912a5bb40d7d92f74036739767'
+  Start-Hub -commit 'a917529abc0e5ae385d600b3dcab8bd0980ad584'
   $nanoStore = Join-Path $tmp 'nano store'
   $nanoModel = Join-Path $nanoStore "$nanoRepo\$nanoFile"
   $nanoProfile = Join-Path $tmp 'nemochonk-nano-2card.yaml'
@@ -745,7 +745,7 @@ try {
   # must not turn the launch into a repository-wide download.
   foreach ($nemo in @(
     @{ Route = 'nemochonk-nano-ktq'; Cards = 2; Repo = 'keptn\nemochonk-nano-95B-a7b-preview-ktq'
-       Revision = '640356d15c98956f79b83c9803dcb6bfc53be5c5'; File = 'nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad'
+       Revision = '65e6540f35e0cd196385f21a917ae71ea6d92256'; File = 'nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad'
        Kernels = 'libr4d_nemochonk,nano_r4d,ktqi,libr4d,libgeneric,libavx,libref' }
     @{ Route = 'nemochonk-flash'; Cards = 4; Repo = 'EuLocal-Ai\NemoChonk-Flash-422B-A24B-IQ8R-Radiance'
        Revision = '68675b76221ad90de109982d763fd0b489ea6e60'; File = 'nemochonk-flash-422b-a24b-preview-iq8r.rad'

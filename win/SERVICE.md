@@ -17,8 +17,8 @@ Brilliance 0.4.1: the parts below that need an elevated install have not been ru
 
 **For a first trial:**
 
-1. Unpack the package into a folder only administrators can change, such as
-   `C:\Program Files\Brilliance`, and use full model paths.
+1. From an elevated shell, unpack the package into a folder only administrators can change, such as
+   `C:\Program Files\Brilliance`, and use full model paths. `-Install` refuses any other folder.
 2. Review `.\serve.ps1 <profile> -Install -WhatIf`. It needs no elevation.
 3. Install from an elevated PowerShell. Add `-Manual -NoRestart` to control every start yourself.
 4. Before relying on it, check the log, `/health` and a test request, and with a key, the key
@@ -148,8 +148,18 @@ settings and ACLs on any service you install.
   then does it delete the service and its key file. A service that is still stopping is reported and
   left alone: it is not deleted and not killed. The YAML and the logs stay.
 - A service runs `radiance.exe` from where it was installed, as LocalSystem. Any account that can
-  write to that folder can run code as SYSTEM. On a machine others use, install from a package
-  unpacked under `C:\Program Files`; `-Install` says so when it is not.
+  write to that folder can run code as SYSTEM. So `-Install` checks the permissions before it
+  registers anything and again just before `sc.exe create`. Every file in the bin, libexec,
+  share and plugin directories, the package folder and each folder up to the drive must belong to
+  SYSTEM, Administrators or TrustedInstaller and be changeable by no other account, your own
+  included. A junction is checked itself and then where it leads. A network or removable drive, or
+  permissions that cannot be read, are refused too. The refusal names the first few paths.
+  `serve.ps1` does not change these permissions; unpacking under `C:\Program Files` from an elevated
+  shell gives the right ones. `-WhatIf` prints a warning and the steps.
+- For a name that is registered already, `-Install` (or `-Install -WhatIf`) still refuses, and first
+  warns when that service's own program or configuration folder fails the same check. `-Uninstall`
+  makes no such check, so an unsafe service can always be removed. Model files and a `-Log` folder
+  are not checked: keep both where only administrators can write.
 
 ## Moving a service to a new release
 
@@ -222,10 +232,12 @@ the Windows restart have not been run on a release.
 
 The service in these steps is `Brilliance-qwen27-preview`, the preview profile on the card on
 PCI bus 3, loopback, no key. Adjust `-Bus`, `-Listen` and `-ApiKey` to the machine's policy; a
-port opened to the network needs a firewall rule, which is the administrator's to add. Use the HIP
-build (`build-win\hip\bin`) or a package. Note the GPU tuning in force when you record results.
+port opened to the network needs a firewall rule, which is the administrator's to add. Use a package
+unpacked under `C:\Program Files`: `-Install` refuses a build in a source tree you can write to. Note
+the GPU tuning in force when you record results.
 
-0. **Open an elevated PowerShell** (Run as administrator) in the source tree.
+0. **Open an elevated PowerShell** (Run as administrator) in the package's folder, where the script is
+   `.\serve.ps1` rather than `.\win\serve.ps1`.
 
        $svc = 'Brilliance-qwen27-preview'
        $dir = "$env:ProgramData\Brilliance\$svc"

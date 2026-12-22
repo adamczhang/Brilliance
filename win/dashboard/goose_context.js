@@ -162,7 +162,7 @@ export function smallContextNotice(chat) {
   const tokens = chat?.local ? chat.model_context : null;
   if (!Number.isSafeInteger(tokens) || tokens <= 0 || tokens >= CONTEXT_SHORT_CHAT) return "";
   return tokens < CONTEXT_CANT_CHAT ?
-    `This model is loaded with ${tokens.toLocaleString()} tokens of context. Sandbox chat needs about 9K before your first message, so replies will fail. Raise Context tokens and load again.` :
+    `This model is loaded with ${tokens.toLocaleString()} tokens of context. Sandbox uses about 6K tokens in Chat or 9K in Agent mode before your first message. Replies may fail. Raise Context tokens and load again.` :
     `This model is loaded with ${tokens.toLocaleString()} tokens of context, enough for short chats only. Raise Context tokens for longer ones.`;
 }
 

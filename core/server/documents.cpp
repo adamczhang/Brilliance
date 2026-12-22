@@ -2,6 +2,7 @@
 #include "oai_priv.h"
 #include "rad_internal.h"
 #include "mm/media.h"
+#include "mm/media_budget.h"
 
 #if !defined(_WIN32)
 #include <fcntl.h>
@@ -244,8 +245,16 @@ int DocReader::read(const std::vector<uint8_t>& pdf, int64_t page_pixels, int64_
         ++runs_;
     }
     auto pages = std::make_shared<DocPages>();
-    const int rc = run(pdf, page_pixels, max_pages, pages.get(), e, n_pages, why);
-    if (rc != RAD_OK) return rc;
+    {
+        /* Brilliance: a reader process takes its share of the media budget, the memory it is
+         * allowed, before it starts (mm/media_budget.h). A read the cache answered took none. */
+        mm::MediaLease held;
+        const int s = mm::media_budget().acquire(mm::media_bytes(o_.reader_mem_mib, 1 << 20),
+                                                 mm::kImageSlots, &held, why);
+        if (s < 0) { *e = DocError::Busy; return s; }
+        const int rc = run(pdf, page_pixels, max_pages, pages.get(), e, n_pages, why);
+        if (rc != RAD_OK) return rc;
+    }
     *out = pages;
 
     size_t bytes = pdf.size() + sizeof(Entry);
@@ -575,6 +584,7 @@ int expand_document(const json& part, const std::string& type, const std::string
             break;
         }
         case DocError::Internal: *err = err_internal(why); break;
+        case DocError::Busy: *err = err_media(rc, at + ".file_data", why); break;
         default: *err = err_bad(at + ".file_data", why); break;
         }
         return rc;

@@ -45,8 +45,8 @@ function resolveSize(resolution, aspect, customText) {
   return a >= b ? `${long}x${short}` : `${short}x${long}`;
 }
 
-// The adapter lists are the server's (GET <server_url>/v1/loras, which needs the server's CORS
-// headers), so the schema ships only "none". They are fetched when the node is created or
+// The adapter lists are the server's (GET <server_url>/v1/loras, which needs this page's origin in
+// the server's cors-origin), so the schema ships only "none". They are fetched when the node is created or
 // loaded, when server_url changes, and by the "refresh lora list" button. A fetch replaces the
 // options; a selection the server no longer offers goes back to "none".
 function loraDropdown(node) {
@@ -79,7 +79,7 @@ function loraDropdown(node) {
         console.warn(`[RadianceMiniMax] cannot list LoRAs from ${base}:`, e);
         if (announce) {
           alert(`cannot list LoRAs from ${base}: ${e}\n` +
-                "(the server must be reachable from this browser, and not configured with no-cors)");
+                `(the server must be reachable from this browser and list ${location.origin} in server.cors-origin)`);
         }
       });
   };

@@ -1,4 +1,5 @@
 rule	class	subsystem	reason	test	review_with
+comfyui	product	ComfyUI list routes	Keep list fetches within host-configured servers, response limits and concurrency bounds.	python -m unittest discover -s integrations/comfyui/ComfyUI-Radiance/tests	server
 sweep	exact sweep	Windows toolchain	Reproduce LLP64 substitutions byte for byte; no other edits.	upstream_inventory_test, abi_layout_test	abi cpu gpu
 sdk	native seam	Windows SDK	Bind the Windows descriptor and layout checks to the host before consuming plugin metadata.	abi_layout_test, plugin_test, shipped_plugins_test	abi build package
 abi	portable carry	Runtime ABI	Retain compatible host declarations and operation shapes without widening the public layout.	abi_layout_test, kernel_schema_sync	sdk container gpu
@@ -10,7 +11,7 @@ copy	native seam	Windows device	Pair RadCopyRange, host stream tasks and hipnati
 ar	native seam	RDNA4 collectives	Preserve acknowledged mailbox exchange and transport selection alongside the shared collective implementation.	r4d_ar_links_test, ar_bytes_test, r4d_ar_rv_test	device ppc
 ppc	native seam	Rank supervisor	Coordinate Windows rank processes, job objects, shared mailboxes and orderly shutdown.	ppc_lifecycle_test, ppc_wire_test, r4d_mbsec_test	budget pipe client-stop
 budget	native seam	Windows memory	Reconcile host admission, per-process pin limits and VRAM already held by other programs.	host_budget_oracle_test, engine_memory_guard_test	placement fleet ppc
-placement	portable carry	Placement	Keep model placement, expert loading and table warmup consistent with admission. If RAM falls short after loading, only the automatic busy-card store may fall back to disk.	ngram_auto_test, ngram_warm_test, engine_memory_guard_test, vram_others_test	budget runtime
+placement	portable carry	Placement	Keep model placement, expert loading and table warmup consistent with admission. If RAM falls short after loading, only the automatic busy-card store may fall back to disk. Prefill passes credit expert heat as on Radiance 2.10.1, so host-tier experts follow a long prompt (Radiance #1491; HeatParams::freeze_on_prefill, BRILLIANCE_HEAT_PREFILL_FREEZE).	ngram_auto_test, ngram_warm_test, engine_memory_guard_test, vram_others_test, place_test	budget runtime
 memory	portable carry	Cache manager	Maintain checkpoint and prefix accounting across cache reuse and engine teardown. Preserve ring mappings until KV staging can overwrite them.	mem_test, ckpt_store_test, runtime_test	runtime scheduler
 container	portable carry	Container IO	Read supported containers with consistent offsets, table bounds and mappings.	format_test, convert_test	quant arch tools
 runtime	portable carry	Engine	Preserve model bring-up, lifecycle and execution policy at the upstream call sites.	engine_e2e_test, runtime_test	scheduler placement client-stop
@@ -38,6 +39,7 @@ ktq	project adaptation	KTQ	Keep imported quantization, kernels and architecture 
 ernie	project adaptation	ERNIE	Retain declared in-place architecture and reference changes; isolate private kernels from stock libr4d.	ernie55_test, ernie55_attn_test, upstream_inventory_test	gpu arch package
 qwen	project adaptation	Qwen4	Maintain private launch overrides and the declared selftest delta without substituting stock collectives.	upstream_inventory_test, shipped_plugins_test	gpu rows package
 nano	project adaptation	NemoChonk Nano	Keep native MXFP4 and BF16 text conversion, architecture and RDNA4 rows isolated.	mistrallarge5_test, engine_e2e_test, gdp_device_test, sdsa_device_test	arch cpu gpu launch package
+tp4lab	project adaptation	NemoChonk Flash (RadianceTP4-Lab)	Keep plugin/nemochonk's graph plus the Flash IQ3R-S parts in its own shadow home, chosen only by its profile directive, on the shared schemas and nano_r4d rows; no shared-code or ABI change.	tp4lab_mistrallarge5_test, dashboard_model_plugins_test, mistrallarge5_test	arch nano launch package
 loop	project adaptation	Looper	Keep the shadow architecture opt-in and preserve stock graph identity through hook and adapter changes.	loop_stock_source, loop_graph_test	arch launch package
 pipe	project adaptation	PP2xTP2	Keep static pipeline relay, scheduling and stage hand-off coordinated across shared files. Preserve the first closed call offset through the server bridge.	pipe_link_test, sched_test, server_test	link scheduler ppc server
 link	native seam	PP2xTP2 transport	Map Windows named sections for stage rows and bounded signaling instead of the Linux link.	pipe_link_test	pipe device

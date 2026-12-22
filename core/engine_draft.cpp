@@ -85,6 +85,12 @@ int Engine::step_state_init() {
                     drafter_.name ? drafter_.name : "(none)", drafter_.kind, drafter_.depth);
             return RAD_E_UNSUPPORTED;
         }
+        if (drafter_.depth > RAD_MTP_COUPLE_MAX_ROUNDS) {
+            RAD_ERR("--draft-coupling: drafter '%s' declares depth %d, above the coupled plane's "
+                    "%d rounds", drafter_.name ? drafter_.name : "(none)", drafter_.depth,
+                    (int)RAD_MTP_COUPLE_MAX_ROUNDS);
+            return RAD_E_INVAL;
+        }
         const Program& prog = ranks_[0]->program;
         /* By name in each rank's own program: handles index the program that declared them
          * (advance_all), and the draws are staged on every rank. */
@@ -156,8 +162,12 @@ int Engine::step_state_init() {
     depth_slots_ = n_slot;
     RAD_TRY(depth_rule_setup(cfg_, n_slot, /*alloc=*/true));
 
-    RAD_TRY(rad_event_create_as(&step_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
-    RAD_TRY(rad_event_create_as(&tok_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+    /* The host reads device-written pinned buffers (slots_host_, so.rb, couple_readback_,
+     * stream_ctl_p_, pooled_host_, score_host) on the strength of step_end_ and tok_end_.
+     * Release at system scope (not RAD_EVENT_LOCAL; see device.h) so completion waits for
+     * in-flight PCIe writes to host memory even under concurrent link traffic (Radiance 2.12.0). */
+    RAD_TRY(rad_event_create(&step_end_));
+    RAD_TRY(rad_event_create(&tok_end_));
     return RAD_OK;
 }
 
@@ -283,8 +293,10 @@ int Engine::depth_rule_setup(const Config& c, int64_t n_slot, bool alloc) {
             (int64_t)RAD_MTP_COUPLE_MAX_ROUNDS * couple_rows_ * (int64_t)sizeof(RadMtpCoupleState),
             RAD_MEM_HOST_PINNED));
         if (!depth_rb_) return RAD_E_NOMEM;
+        /* Host reads depth_rb_ / couple_readback_ on the strength of depth_ev_, so it must release
+         * at system scope (not RAD_EVENT_LOCAL; see device.h). */
         for (RadEvent& e : depth_ev_)
-            RAD_TRY(rad_event_create_as(&e, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+            RAD_TRY(rad_event_create(&e));
     }
     depth_row_.assign((size_t)n_slot, DraftDepthRow{});
     depth_of_.assign((size_t)n_slot, 0);
@@ -866,8 +878,23 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
             if (!any) break;
         }
         const auto tA = std::chrono::steady_clock::now();
-        const RadBatch* db = sched_.serial_batch(rd, step);
+        BatchBuilder::BuildFault df;
+        const RadBatch* db = sched_.serial_batch(rd, step, &df);
         if (!db) {
+            if (df.status < 0) {
+                if (df.seq != 0) {
+                    RAD_WARN("drafter '%s': serial pass %d for sequence %llu: %s; failing that "
+                             "sequence", drafter_.name, rd, (unsigned long long)df.seq,
+                             df.why ? df.why : rad_strerror(df.status));
+                    (void)sched_.fail_request(df.seq, df.status, df.why);
+                    sched_.serial_cancel();
+                    serial_rounds_ = serial_rows_ = serial_done_ = 0;
+                    return RAD_OK;
+                }
+                RAD_ERR("drafter '%s': serial pass %d: %s", drafter_.name, rd,
+                        df.why ? df.why : rad_strerror(df.status));
+                return df.status;
+            }
             if (history_only) {
                 RAD_ERR("'%s' calibration: missing history batch for step %d", drafter_.name, step);
                 return RAD_E_STATE;
@@ -1343,9 +1370,27 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                                      block_row_.data(), (int)block_row_.size(), /*on_card=*/true);
 
     /* The context pass runs even when nothing drafts: a mid-prompt sequence has hidden states the
-     * drafter will need, and skipping would leave a permanent hole in its cache. A tree verify's
-     * context rows store only the accepted path, at its committed positions (ADV_CTXTREE). */
-    const RadBatch* const cb = sched_.block_context(step);
+     * drafter will need, and skipping would leave a permanent hole in its cache. The one exception is
+     * a step --draft-max-lanes gated off whole, all of it decode rows and the drafter's reads
+     * windowed: block_context() answers null there on purpose, block_end() invalidates the range at
+     * the committed end, and the reach guard holds proposals back until the window has slid past it
+     * (Scheduler::block_begin). A tree verify's context rows store only the accepted path, at its
+     * committed positions (ADV_CTXTREE). */
+    BatchBuilder::BuildFault cf;
+    const RadBatch* const cb = sched_.block_context(step, &cf);
+    if (!cb && cf.status < 0) {
+        if (cf.seq != 0) {
+            RAD_WARN("drafter '%s': block context pass %d for sequence %llu: %s; failing that "
+                     "sequence", drafter_.name, step, (unsigned long long)cf.seq,
+                     cf.why ? cf.why : rad_strerror(cf.status));
+            (void)sched_.fail_request(cf.seq, cf.status, cf.why);
+            sched_.block_cancel();
+            return RAD_OK;
+        }
+        RAD_ERR("drafter '%s': block context pass %d: %s", drafter_.name, step,
+                cf.why ? cf.why : rad_strerror(cf.status));
+        return cf.status;
+    }
     /* PPC-1: the followers' copy of the build, recorded before anything that runs against it. */
     if (cb && seam_) RAD_TRY(seam_upload());
     if (cb) {
@@ -1355,31 +1400,51 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     /* A snapshot carrying the drafter's window is saved now, with the step's context rows stored
      * and before the query pass and the step issued ahead (save_checkpoints). */
     if (drafter_snap_) {
-        /* This skip applies only under --checkpoint-draft-window. No context pass behind a step
-         * that saves a snapshot (every row reaped or cancelled, say) would leave the drafter's
-         * window in the slot as the previous tenant's pages. Such a checkpoint is not committed
+        /* No context pass behind a step that saves a snapshot (every row reaped or cancelled, a
+         * step --draft-max-lanes gated off whole, say) would leave the drafter's window in the
+         * slot as the previous tenant's pages. Such a checkpoint is not committed
          * (Scheduler::skip_ckpt_commit), so no hit resumes from it, and is counted; warned once. */
-        if (cfg_.checkpoint_draft_window && !cb) {
+        if (!cb) {
             for (const StepEntry& e : sched_.plan().e)
                 if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0) {
                     sched_.skip_ckpt_commit(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
                     if (!ckpt_stale_warned_) {
                         ckpt_stale_warned_ = true;
                         RAD_WARN("step %d saves a checkpoint (slot %d) with no drafter context pass "
-                                 "behind it, so the drafter's window in that slot would be stale: "
-                                 "not committed (radiance:draft_window_stale_ckpt_total; "
-                                 "--checkpoint-draft-window; warned once)", step, (int)e.ckpt_slot);
+                                 "behind it (%s), so the drafter's window in that slot would be "
+                                 "stale: not committed (radiance:draft_window_stale_ckpt_total; "
+                                 "warned once)", step, (int)e.ckpt_slot,
+                                 sched_.block_context_skipped()
+                                     ? "this step was --draft-max-lanes gated off whole"
+                                     : "no live row had one");
                     }
                 }
         }
-        ckpt_save_skip_ = cfg_.checkpoint_draft_window && !cb;
+        ckpt_save_skip_ = !cb;
         const int ss = save_checkpoints();
         ckpt_save_skip_ = false;
         RAD_TRY(ss);
     }
     if (n <= 0) return RAD_OK;
-    const RadBatch* qb = sched_.block_query(step);
-    if (!qb) return RAD_OK;
+    BatchBuilder::BuildFault qf;
+    const RadBatch* qb = sched_.block_query(step, &qf);
+    if (!qb) {
+        if (qf.status < 0) {
+            if (qf.seq != 0) {
+                RAD_WARN("drafter '%s': block query pass %d for sequence %llu: %s; failing that "
+                         "sequence", drafter_.name, step, (unsigned long long)qf.seq,
+                         qf.why ? qf.why : rad_strerror(qf.status));
+                (void)sched_.fail_request(qf.seq, qf.status, qf.why);
+                sched_.block_cancel();
+                block_rows_ = 0;
+                return RAD_OK;
+            }
+            RAD_ERR("drafter '%s': block query pass %d: %s", drafter_.name, step,
+                    qf.why ? qf.why : rad_strerror(qf.status));
+            return qf.status;
+        }
+        return RAD_OK;
+    }
     /* --draft-coupling: stage draws only once a query batch will actually run. */
     if (mtp_couple_) RAD_TRY(stage_couple_draws(block_row_.data(), n));
     if (seam_) RAD_TRY(seam_upload());

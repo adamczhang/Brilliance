@@ -24,6 +24,7 @@ operator has replaced them).
 | Nemotron 3.5 Rerank 8B (rerank) | OpenMDW 1.1 | `/terms/licenses/openmdw-1.1`; NVIDIA's notice: `/terms/licenses/nemotron-3.5-rerank-notice` |
 | Nemotron 3.5 Bolt E4B | OpenMDW 1.1. Its Google Gemma 4 base is Apache 2.0 | `/terms/licenses/openmdw-1.1`, `/terms/licenses/apache-2.0`, `/terms/licenses/nemotron-bolt-e4b-i8g-notice`, `/terms/licenses/nemotron-bolt-e4b-a4-notice` |
 | Nemotron 3.5 Bolt 74B-A9B | OpenMDW 1.1 for the NVIDIA model and LiLiCorr drafter | `/terms/licenses/openmdw-1.1` |
+| Nemotron Cascade 3 30B | OpenMDW 1.1 | `/terms/licenses/openmdw-1.1` |
 | Gemma 4 31B and 12B | Apache 2.0 | `/terms/licenses/apache-2.0`; Google's licence page for Gemma: https://ai.google.dev/gemma/docs/gemma_4_license |
 | Qwen3.6-35B-A3B | Apache 2.0 | `/terms/licenses/apache-2.0` |
 | Ornith 1.5 | MIT License, Copyright (c) 2026 deepreinforce.ai. The 122B DFlash2 drafter is Apache 2.0 | `/terms/licenses/ornith-mit`; `/terms/licenses/apache-2.0` (122B drafter) |
@@ -34,6 +35,7 @@ operator has replaced them).
 | Krea 2 Turbo (pictures) | Krea 2 Community License Agreement, Krea.ai, Inc. (commercial use under US$1M a year in revenue), with Krea's Acceptable Use Policy; its text encoder Qwen3-VL-4B under Apache 2.0. The text here is transcribed from the repository's LICENSE.pdf | `/terms/licenses/krea-2-community-license`; the container's notice: `/terms/licenses/krea-2-turbo-iq8r-notice`; the Acceptable Use Policy: https://www.krea.ai/krea-2-use-policy; `/terms/licenses/apache-2.0` |
 | Qwen4-35B-A3B | Apache 2.0 (Qwen's release; the community containers state Apache 2.0, as the base model. RadixArk's DFlash2 drafter, merged into two of them, states no licence of its own) | `/terms/licenses/apache-2.0` |
 | DeepSeek-V4.1-Flash-1214 (IQR-V4 u2fast) | MIT License, Copyright (c) 2023 DeepSeek; the container's repository states MIT and carries DeepSeek's `LICENSE` | `/terms/licenses/deepseek-mit` (from `Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD`; the same text as the container repository's `LICENSE`) |
+| NemoSand Nano H385 Q8_0 | Mistral 5 Ecosystem, DeepSeek MIT, RNA4219 MITNC-1.0 | `/terms/licenses/nemosand` |
 | NemoChonk Nano 95B-A7B Preview | Mistral 5 Ecosystem Open-Weight License (2026 - Mistral) | `/terms/licenses/mistral-5-ecosystem` |
 | NemoChonk Flash 422B-A24B Preview | Mistral 5 Ecosystem Open-Weight License (2026 - Mistral) | `/terms/licenses/mistral-5-ecosystem` |
 | Mistral Medium 3.5 | Modified MIT License, Mistral AI (no rights for a company whose monthly revenue exceeds US$20 million) | `/terms/licenses/mistral-modified-mit` (from `mistralai/Mistral-Medium-3.5-128B-EAGLE`, Mistral's release of the draft head; Mistral states the same licence for the model) |

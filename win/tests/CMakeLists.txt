@@ -57,6 +57,21 @@ add_test(NAME serve_bg_path_test
 set_tests_properties(serve_bg_path_test PROPERTIES LABELS unit TIMEOUT 120
   ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")
 
+# Discussion #21: clearing a variable for radiance (HIP_VISIBLE_DEVICES above all) removes it under
+# Windows PowerShell 5.1 and PowerShell 7 alike (settings.ps1, Set-BrlProcessEnv), and the launch
+# scripts set this process's environment through it. No card, no radiance.
+add_test(NAME process_env_test
+         COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+                 -File "${CMAKE_CURRENT_SOURCE_DIR}/process_env_test.ps1")
+set_tests_properties(process_env_test PROPERTIES LABELS unit TIMEOUT 60)
+find_program(RAD_PWSH_ENV NAMES pwsh HINTS "$ENV{ProgramFiles}/PowerShell/7")
+if(RAD_PWSH_ENV)
+  add_test(NAME process_env_pwsh_test
+           COMMAND "${RAD_PWSH_ENV}" -NoProfile -NonInteractive -ExecutionPolicy Bypass
+                   -File "${CMAKE_CURRENT_SOURCE_DIR}/process_env_test.ps1")
+  set_tests_properties(process_env_pwsh_test PROPERTIES LABELS unit TIMEOUT 60)
+endif()
+
 # win\serve.ps1's card probe with its time limit: a stand-in probe (BRILLIANCE_SERVE_TEST_HIP_PROBE)
 # that answers, and one that stalls past BRILLIANCE_SERVE_HIP_TIMEOUT_S, which stops the launch with
 # the probe left running; a radiance.cmd stub in radiance's place. The HIP runtime is never loaded.
@@ -182,6 +197,15 @@ add_test(NAME fetch_launch_test
          COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
                  -File "${CMAKE_CURRENT_SOURCE_DIR}/fetch_launch_test.ps1" -Exe "$<TARGET_FILE:radiance>")
 set_tests_properties(fetch_launch_test PROPERTIES LABELS unit TIMEOUT 900 SKIP_RETURN_CODE 77)
+# A renamed Hugging Face repository is one model under both names (win\libexec\repo-aliases.json): hfget.ps1
+# and serve.ps1 against the same stand-in hub with a map of a fake rename -- a copy under the old name only, the
+# current name only, both, neither; either name asked; an old copy checked before use and left alone when it does
+# not match; no hub; -Fetch -WhatIf and -Check; a profile's model: path found under the other name. Fixture bytes
+# only; radiance runs as --check.
+add_test(NAME repo_alias_test
+         COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+                 -File "${CMAKE_CURRENT_SOURCE_DIR}/repo_alias_test.ps1" -Exe "$<TARGET_FILE:radiance>")
+set_tests_properties(repo_alias_test PROPERTIES LABELS unit TIMEOUT 600 SKIP_RETURN_CODE 77)
 
 # win\tools\build-identity.ps1 on fixture headers: the "build identity:" line win\build.ps1 prints
 # after a build, by which the release's G1.build gate binds a build log to its candidate. No build.
@@ -345,8 +369,10 @@ if(RAD_PYTHON3)
   # file, pipeline profiles, the GPU count, remembered load settings, Goose's default model.
   # BetterBench: held scheduler admission, the direct path, results, and benchmark_cli's summary.json
   # (stream updates and optional legacy client hardware) against a fake package.
+  # Renamed repositories in Local files, the download plan, companions and Discover (dashboard_repo_alias_test).
   foreach(test dashboard_package_files_test dashboard_discover_test dashboard_qol_test
-               dashboard_profile_settings_test dashboard_benchmarks_test dashboard_model_plugins_test)
+               dashboard_profile_settings_test dashboard_benchmarks_test dashboard_model_plugins_test
+               dashboard_repo_alias_test)
     add_test(NAME ${test} COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/${test}.py)
     set_tests_properties(${test} PROPERTIES LABELS unit TIMEOUT 120
       ENVIRONMENT "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp")

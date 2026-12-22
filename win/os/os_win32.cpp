@@ -62,15 +62,44 @@ HANDLE io_event() {
     return ev.h;
 }
 
+// This process's user (TokenUser) as an SDDL SID string, "S-1-5-21-...", read once; empty when
+// the token cannot be read.
+const std::wstring& process_user_sid_string() {
+    static const std::wstring sid = [] {
+        std::wstring out;
+        HANDLE tok = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return out;
+        alignas(8) unsigned char buf[512];
+        DWORD got = 0;
+        const BOOL ok = GetTokenInformation(tok, TokenUser, buf, sizeof buf, &got);
+        CloseHandle(tok);
+        wchar_t* s = nullptr;
+        if (ok && ConvertSidToStringSidW(((TOKEN_USER*)buf)->User.Sid, &s)) {
+            out = s;
+            LocalFree(s);
+        }
+        return out;
+    }();
+    return sid;
+}
+
 // An owner-only security descriptor: radiance's 0600/0700. The prefix-cache tier holds other
 // clients' prompts, so "private" is a security property here, not a nicety.
+//
+// The owner is named: this process's user, as open(2) makes st_uid the euid (issue #46). Left to
+// the token, an elevated Administrator's files are owned by BUILTIN\Administrators (its
+// TokenOwner), which owner_only_file then refuses as not this user's, and which, with only OWNER
+// RIGHTS in the DACL, no unelevated run of the same user can open. Any token may name its own
+// user as owner. When the SID cannot be read the token's default owner stands, as before.
 struct OwnerOnlySd {
     PSECURITY_DESCRIPTOR sd = nullptr;
     SECURITY_ATTRIBUTES  sa{};
     explicit OwnerOnlySd(bool inherit) {
-        const wchar_t* sddl = inherit ? L"D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)"
-                                      : L"D:P(A;;FA;;;OW)(A;;FA;;;SY)";
-        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) {
+        const std::wstring& user = process_user_sid_string();
+        std::wstring sddl = user.empty() ? std::wstring() : L"O:" + user;
+        sddl += inherit ? L"D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)" : L"D:P(A;;FA;;;OW)(A;;FA;;;SY)";
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd,
+                                                                 nullptr)) {
             sa.nLength = sizeof sa;
             sa.lpSecurityDescriptor = sd;
             sa.bInheritHandle = FALSE;
@@ -428,6 +457,18 @@ void prefetch(const void* addr, int64_t len) {
     (void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0);
 }
 
+int64_t release_mapped(const void* addr, int64_t len) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!addr || len <= 0 || !VirtualQuery(addr, &mbi, sizeof mbi)) return 0;
+    if (mbi.Type != MEM_MAPPED || mbi.State != MEM_COMMIT) return 0;
+    const int64_t left = (int64_t)((const char*)mbi.BaseAddress + mbi.RegionSize - (const char*)addr);
+    if (len > left) len = left;
+    // Documented: on pages that are not locked, VirtualUnlock removes them from the working set and
+    // returns FALSE with ERROR_NOT_LOCKED. That is the expected answer here, not a failure.
+    (void)VirtualUnlock(const_cast<void*>(addr), (SIZE_T)len);
+    return len;
+}
+
 // ------------------------------------------------------------------------------- memory
 void* aligned_alloc(size_t align, size_t bytes) {
     void* p = _aligned_malloc(bytes ? bytes : 1, align < sizeof(void*) ? sizeof(void*) : align);
@@ -744,14 +785,34 @@ bool owner_only_file(int fd) {
     }
     alignas(8) unsigned char buf[512];
     DWORD got = 0;
-    const BOOL ok = GetTokenInformation(tok, TokenUser, buf, sizeof buf, &got);
-    CloseHandle(tok);
-    if (!ok) {
-        fail(GetLastError());
+    if (!GetTokenInformation(tok, TokenUser, buf, sizeof buf, &got)) {
+        const DWORD e2 = GetLastError();
+        CloseHandle(tok);
+        fail(e2);
         return false;
     }
     const PSID me = ((TOKEN_USER*)buf)->User.Sid;
-    if (!owner || !EqualSid(owner, me)) return false;
+    /* Brilliance (issue #46): an elevated Administrator's default owner (TokenOwner) is
+     * BUILTIN\Administrators, which a file written by an earlier release carries. Taken as this
+     * user only when the token is elevated and that group is its own default owner: only a token
+     * holding the enabled Administrators group (or the restore privilege, which can name any owner,
+     * this user included) can give a file that owner, and either can already change this server's
+     * files and process. An unelevated run never takes it, and the DACL test below still applies. */
+    bool owner_ok = owner && EqualSid(owner, me);
+    if (owner && !owner_ok) {
+        TOKEN_ELEVATION elev{};
+        alignas(8) unsigned char own_buf[512];
+        unsigned char adm_buf[SECURITY_MAX_SID_SIZE];
+        DWORD n = sizeof adm_buf;
+        owner_ok = GetTokenInformation(tok, TokenElevation, &elev, sizeof elev, &got) &&
+                   elev.TokenIsElevated &&
+                   GetTokenInformation(tok, TokenOwner, own_buf, sizeof own_buf, &got) &&
+                   CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, adm_buf, &n) &&
+                   EqualSid(((TOKEN_OWNER*)own_buf)->Owner, (PSID)adm_buf) &&
+                   EqualSid(owner, (PSID)adm_buf);
+    }
+    CloseHandle(tok);
+    if (!owner_ok) return false;
     if (!dacl) return false;   /* a null DACL grants everyone everything */
     unsigned char sys_buf[SECURITY_MAX_SID_SIZE], ow_buf[SECURITY_MAX_SID_SIZE],
                   co_buf[SECURITY_MAX_SID_SIZE];

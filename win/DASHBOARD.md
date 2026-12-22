@@ -53,7 +53,8 @@ ACP 1.62.0. Both launchers accept `-NoBrowser` and `-Engine`.
 
 ## Start with a first model
 
-When no model is on this PC yet, the Sandbox shows a suggestion that matches your largest graphics card:
+When no model is on this PC yet, Sandbox checks your largest graphics card and system RAM.
+It skips suggestions with a known hardware shortage. If neither model fits, open Local Models to review alternatives.
 
 - **A 32 GB card** (such as the Radeon AI PRO R9700): the one-card Qwen4-35B-A3B, with **Quick 3 GiB test
   first: MiniCPM5-2B** beside it.
@@ -76,6 +77,8 @@ section on Welcome contains the optional developer instructions.
 
 1. Open **Local Models**. **My models** combines detected files and scan results. Each path
    appears once. Files with the same name show their paths so you can tell them apart.
+   A model whose Hugging Face repository was renamed is detected in either name's folder and loads
+   from where it is; a new download goes to the new name's folder.
    **Recommended** lists suggested profiles. **All** groups variants under each model,
    including profiles for smaller cards. **Official model list ↗** opens the README.
    Profile rows show GPU count, size, availability and a hardware estimate such as
@@ -104,7 +107,8 @@ section on Welcome contains the optional developer instructions.
 3. Check the filename above the settings. If more than one patch matches and the profile
    has no preference, choose a specific **Patch** or **Off**. Some models require a patch.
    **Model file** has the path, **Copy path**, **Replace…** and a field for overriding the path.
-   **Details** shows the profile ID and source link. If the profile marks the source
+   **Details** shows the profile ID and source link. Where the model card states something about the file's
+   calibration data, a line under the title and in the download review says so and links the card. If the profile marks the source
    as archived, Local Models and Discover show a local-copy notice instead of offering a download.
    **Load** still works with a detected file or one you choose. For other missing models, **Review download…** lists files, revisions, known sizes,
    the destination and available space. When the model is here but a file of its own is not (its chat template,
@@ -261,7 +265,7 @@ page, select the model status at the bottom of the sidebar (top right at narrow 
   elsewhere. A lower number is smaller and faster; a higher one keeps more quality.
 - **Held by model:** GPU memory the model reserved when it loaded: its weights plus room for the
   conversation and several requests at once, set aside up front. It is larger than the file.
-- **Context in the Sandbox:** Goose's instructions and tools take about 8K tokens before you type. When
+- **Context in the Sandbox:** Goose uses about 6K tokens in Chat or 9K in Agent mode before you type. When
   the meter fills up, use **Compact** or start a **New chat**.
 
 ### Coming from LM Studio or llama.cpp
@@ -313,13 +317,13 @@ chat** always starts in Chat; with no chat open, the choice sets the mode of the
 and chat** in Sandbox. Recipes and schedules keep their own extension settings, and a recipe chat can't
 be switched.
 
-Goose spends about 9K tokens on its instructions and tools before your first message, so the model's
+Goose uses about 6K tokens in Chat or 9K in Agent mode before your first message, so the model's
 context decides how long a Sandbox chat can run. Below 12,288 context tokens a notice above the composer
-says replies will fail. Below 20,480 it says the context is enough for short chats only. Its **Open Local
+warns that replies may fail. Below 20,480 it says the context is enough for short chats only. Its **Open Local
 Models** button opens **Context** for the loaded profile. A turn that doesn't fit says how much context
 the model has and what to change. Below 16,384 that means setting **Context tokens** to 16,384 or more and
 loading again. At 16,384 or more it means starting a new chat or raising **Context tokens**. Local Models
-shows the same 9K hint under **Context tokens** when the value, typed or the profile's, is below 16,384.
+shows the same guidance under **Context tokens** when the value, typed or the profile's, is below 16,384.
 
 Use **Attach files** or drop files on the composer. You can also paste an image into
 the message. The file picker lists the inputs the loaded chat model supports.
@@ -470,6 +474,8 @@ remains unverified.
 You can create your first recipe from **New schedule**. Pause a schedule to prevent
 future starts. The bundled scheduler cannot stop a single occurrence by its run ID,
 so Desktop disables individual cancellation there. Pausing leaves a running task alone.
+
+Desktop restores saved schedules in the background at startup. With no saved schedules, it starts the scheduler when you open **Recipes**.
 
 Turn on **Keep running** to let schedules continue after closing the window to the notification
 area. **Quit Brilliance Desktop** stops scheduling and asks active jobs to cancel. Reopening restores

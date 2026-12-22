@@ -93,8 +93,10 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `log` | `info` | `info`, `debug` or `trace` |
 | `max-body-mib` | `512` | Max HTTP request body (base64 images/video) |
 | `allow-host`, `trusted-proxy` | — | Loopback Host allowlist and proxy CIDR list for `X-Forwarded-For` |
-| `no-cors` | `false` | Disable CORS headers |
-| `DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey` | `false` | **Trusted LAN only.** With no API key, opens read-only dashboard and status routes (`GET` `/diagnostics`, `/admin/fleet`, `/history`, `/admin/control-vector(s)`, model paths) to any client that can reach the port; mutating admin routes (`POST`/`DELETE` `/admin/*`, `/reset_prefix_cache`, LoRA load/unload, session deletes) still require loopback, and foreign-`Origin` requests are refused. A startup error together with `api-key`/`api-key-env`; every start logs a `WARNING` block |
+| `operator-key-env` | none | Without an API key: the variable holding the key that requests changing the server must carry; inference stays keyless |
+| `cors-origin` | none | Origins (a list) whose pages may use the server from a browser; others are refused on a keyless server |
+| `no-cors` | `false` | Allow no other origin (the default); refused together with `cors-origin` |
+| `DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey` | `false` | **Trusted LAN only.** With no API key, opens read-only dashboard and status routes (`GET` `/diagnostics`, `/admin/fleet`, `/history`, `/admin/control-vector(s)`, model paths) to any client that can reach the port; mutating admin routes (`POST`/`DELETE` `/admin/*`, `/reset_prefix_cache`, LoRA load/unload, session deletes) still require the operator key, and foreign-`Origin` requests are refused. A startup error together with `api-key`/`api-key-env`; every start logs a `WARNING` block |
 | `live` | `false` | Live terminal status view |
 
 #### Top level
@@ -112,7 +114,8 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `host-floor-mib` | `8192` | Host RAM a fleet of more than one model keeps free beside what it pins (`2048` or more; lowering it risks a host that stops responding while models swap) |
 | `disk-tier` | none | Directory for prefix-cache disk tier and parked models |
 | `queue-reserve` | `8` | Hardware queues reserved per card (`1..24`, ~41 MiB each) |
-| `pinned-numa-node` | nearest card | NUMA node preference for pinned host pools |
+| `pinned-numa-node` | nearest card | NUMA node preference (or binding) for pinned host pools |
+| `pinned-numa-policy` | `prefer` | `prefer` (`MPOL_PREFERRED`) or `bind` (`MPOL_BIND` to reclaim clean local page cache instead of spilling to a remote NUMA node) |
 
 #### `scheduler:` (fleet & concurrency)
 | Key | Default | Purpose |
@@ -143,13 +146,20 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `num-speculative-tokens` | `auto` | Draft depth (`0` disables drafter; `auto` uses container's drafter) |
 | `draft-window` | `fixed` | `fixed` (deterministic) or `adaptive` speculative window (nondeterministic even at temperature 0 because verify width varies across steps) |
 | `checkpoint-draft-window` | `false` | Include a block drafter's sliding-window KV in linear-state checkpoints so prefix hits restore it instead of re-prefilling it |
-| `draft-coupling` | `false` | Enable `plugin/spechub` maximal-coupling verification |
+| `draft-coupling` | off / implied | Maximal-coupling verification; `draft-depth: adaptive` and `draft-verify: traversal|block` switch it on automatically |
+| `draft-verify` | token | `token`, `block`, or `traversal`; `draft-depth: adaptive` defaults to traversal unless token/block is explicit |
+| `draft-hybrid` | `on` | Prompt-lookup hybrid beside a chain drafter; same output law, lookup proposal at long matches |
+| `draft-depth` | fixed | `fixed` or `adaptive`; adaptive switches coupling+traversal on and cuts the chain at `draft-depth-stop` |
 | `draft-depth-lawless` | `0` (off) | Cap per-row verify depth on a coupled block drafter with no draft tree (`1..16`) |
 | `spec-ngram` / `spec-ngram-max` | `0` | Prompt-lookup n-gram drafting |
 | `prefix-cache-mib` | auto | Host RAM budget for evicted prefix-cache blocks & checkpoints |
+| `prefix-cache-ttl` | `3600` | Seconds a cached conversation no request uses is kept, in VRAM or host memory (`0` keeps it until the memory is wanted) |
 | `prefix-cache-save` | off | File the host tier and checkpoints are written to on a graceful stop and loaded from (then deleted) at the next start; raise the stop timeout to cover the write |
+| `prefix-cache-ttl-stop` | off | With `prefix-cache-save`: unload an idle model gracefully at `prefix-cache-ttl` (drain, then save the cache) instead of expiring its cached conversations; the next request loads it again. A one-model process exits after the unload; a pinned or held model is not unloaded |
 | `checkpoint-interval` | `2048` | Token interval between linear-attention state checkpoints |
-| `sched-policy` / `sched-max-wait-ms` | `latency` / `120000` | Request admission order (`latency` FIFO or `throughput` least-remaining-prefill first) and max wait before aging |
+| `checkpoint-dir` / `checkpoint-io` | off / `direct` | Back linear-attention checkpoints on a sparse file in `checkpoint-dir` (`direct` or `buffered` I/O) instead of pinned host RAM |
+| `checkpoint-staging-slots` | `2` | Pinned staging ring depth (`2..32`) for `checkpoint-dir`; raise to prevent dropped checkpoints under fast prefill or concurrent requests |
+| `sched-max-wait-ms` | `120000` | Maximum wait before aging ahead of its priority; admission is throughput-first (least remaining prefill after the prefix-cache hit) |
 | `kv-resident` / `kv-host-tokens` | off | Host-authoritative KV streaming bounds ([`docs/KV-STREAMING.md`](KV-STREAMING.md)) |
 | `prefill-model` | none | Offload prompt prefill to another model of the same container on disjoint cards ([`docs/DISAGG.md`](DISAGG.md)) |
 | `handoff-pool-mib` | `0` (off) | Pinned host memory (MiB) on the prefill model for KV parcels in flight ([`docs/DISAGG.md`](DISAGG.md)) |
@@ -170,6 +180,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `document-page-tokens` | `1568` | Image tokens a page's picture may cost at `detail: auto` (`low` 512, `high` twice this) |
 | `document-timeout` / `document-cache-mib` | `60` / `512` | Seconds to read one PDF; host RAM keeping read files for the next turn (`0` off) |
 | `lora` / `max-loras` / `max-lora-rank` | off | Runtime PEFT LoRA adapter slots ([`docs/LORA-ROTATED.md`](LORA-ROTATED.md)) |
+| `edit-lora` | none | An image model's edit adapter, `NAME` or `NAME:SCALE` from its `lora` or `lora-dir`: every `/v1/images/edits` request runs with it alone, and one naming adapters of its own is refused. Set it on the model, not under `defaults:` |
 | `control-vector` | disabled | Load a control vector and choose the request default (`off` or `on`). Modes and slots depend on the model. |
 | `control-vector-file` | discovery | Exact path to this model's control-vector GGUF, bypassing discovery (sidecar, model dir, `$RADIANCE_HOME/vectors`); implies `control-vector: off`, and a file that does not load refuses startup |
 | `weight-sidecar` | none | Sidecar `.rad` overriding selected weights (`rad-sidecar`) |
@@ -222,7 +233,7 @@ option reads no plugin.
 - **KV Cache Compression:** `kv-cache-dtype: i8` halves KV VRAM with negligible quality loss; `i6r` and `i4r` (rotated 6-bit/4-bit) compress further for very long contexts. On hybrid models (Qwen3.5/3.8, GLM, Nemotron), lowering `max-num-seqs` (e.g., `8` instead of `32`) frees substantial VRAM held by per-sequence recurrent state.
 - **Large MoE Models (`placement: expert_tiered`):** Routed experts spill into `host-pool-mib` (pinned RAM) and hot experts migrate into VRAM dynamically. Note that the `amdgpu` driver limits total pinned memory to roughly `RAM - RAM/64 - 1.5 GiB`. Use `expert-profile` + `expert-pin-top` to keep decode-hot experts resident.
 - **Long Context & Prefix Caching:** Full-attention blocks are content-hashed for prefix reuse; linear-attention states are checkpointed every `checkpoint-interval` tokens. The auto `checkpoint-slots` count pins host memory for those states; if it is large (e.g. 320 slots, 19.8 GiB on Qwen4-35B-A3B at tp 2) KFD can keep evicting the process's GPU queues and decode steps stall for tens of seconds, so cap it there. A small count such as `checkpoint-slots: 32` (1.97 GiB on Qwen4-35B-A3B at tp 1) is the better default: at `0` the linear-attention layers have nothing to resume from, so a repeated prefix is prefilled in full (a 29K-token prefix took 3.4 s to first token at 0 versus 0.07 s at 32 on one R9700). Use `0` only if pinned memory itself causes stalls. For contexts exceeding VRAM KV capacity, configure `kv-resident` / `kv-host-tokens` ([`docs/KV-STREAMING.md`](KV-STREAMING.md)).
-- **Many Long Sessions (`sched-policy: throughput`):** By default waiting requests are admitted in arrival order, so under KV pressure a cold session can evict one whose context is still cached, and sessions take turns re-prefilling. `sched-policy: throughput` (a model key; set it under `defaults:` for the fleet) admits first, within a request priority, the request with the least prefill left after the prefix cache. `sched-max-wait-ms` (default `120000`) bounds any request's wait; keep it below client timeouts. Pair it with `prefill-room-gate: on` when the sessions together exceed the KV pool, and with `scheduler.swap-hold` on a fleet that switches models.
+- **Many Long Sessions:** Admission is throughput-first by default: within a request priority it takes the request with the least prefill left after its prefix-cache hit, so cached sessions keep decoding instead of being evicted by cold ones. `sched-max-wait-ms` (default `120000`) bounds any request's wait; keep it below client timeouts. Pair it with `scheduler.swap-hold` on a fleet that switches models.
 - **Prefill chunking.** The default `max-num-batched-tokens` is 2048. A checkpoint interval of 2048 needs a budget of 8192 to fit four full intervals in one step. With a budget at or below one interval, `prefill-span` cannot combine intervals. Check the startup `chunk geometry` line for the effective limit. A larger batch uses more scratch memory and can leave less VRAM for expert staging, so it can slow prefill on a 16 GB card.
 - **Disaggregated Prefill:** With spare cards, run two engines of the same container inside one fleet — one computing prompts (`handoff-pool-mib`) and one decoding (`prefill-model`), both with `prefix-cache-mib` set — to isolate decode latency from concurrent long-prompt prefills. Set `flex: {kv: {min-tokens: N}}` on both models to pre-back KV capacity and avoid on-demand growth during handoff ([`docs/DISAGG.md`](DISAGG.md)).
 - **Speculative Decoding:** Containers with bundled DFlash2, MTP, DSpark or LiliCorr drafters activate automatically (`num-speculative-tokens: auto`). Set `num-speculative-tokens: 0` to disable, or `draft-window: adaptive` for workloads with variable acceptance rates.
@@ -481,12 +492,12 @@ model whose entry names no aligner (a music model, or a single-model server: ali
 `/v1/audio/align` instead) and with `stream_format: "audio"`, whose bytes cannot carry the words.
 The aligner must fit on the cards beside the speech model, or wait for room as any request does.
 
-**Live concurrency tuning:**
+**Live concurrency tuning** (`$KEY` is the API key, or the operator key of a keyless server):
 ```sh
 # Global cap (0 = unlimited)
-curl -s -X POST localhost:8000/admin/max-in-flight -H 'Content-Type: application/json' -d '{"max_in_flight": 4}'
+curl -s -X POST localhost:8000/admin/max-in-flight -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d '{"max_in_flight": 4}'
 # Per-model fleet cap
-curl -s -X POST localhost:8000/admin/models/qwen3.8-27b/max-in-flight -H 'Content-Type: application/json' -d '{"max_in_flight": 2}'
+curl -s -X POST localhost:8000/admin/models/qwen3.8-27b/max-in-flight -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d '{"max_in_flight": 2}'
 ```
 
 ---
@@ -494,14 +505,19 @@ curl -s -X POST localhost:8000/admin/models/qwen3.8-27b/max-in-flight -H 'Conten
 ## 5. Operations, Security & Troubleshooting
 
 - **Dashboard & Monitoring:** Open `http://localhost:8000/` for live VRAM, throughput, draft acceptance, queue depth and fleet state. Scrape `/metrics` with Prometheus (a Grafana dashboard is in `deploy/grafana/`).
-- **Security:** Set `server.api-key-env` before exposing the server beyond localhost. Admin routes (`/diagnostics`, `/admin/*`, LoRA load/unload, session delete) require loopback or an authenticated API key. `server.DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey: true` lifts the loopback requirement for read-only dashboard and status routes (`GET`/`HEAD`) on a trusted LAN only — mutating admin routes (`POST`/`DELETE`) still require loopback or an API key, and foreign-`Origin` requests are refused; it must never face the internet.
+- **Security:** Set `server.api-key-env` before exposing the server beyond localhost. Admin routes that read (`/diagnostics`, `/admin/fleet`) require the operator key or API key even on loopback; those that change the server (`POST`/`DELETE` `/admin/*`, `/reset_prefix_cache`, LoRA load/unload, session delete) require the API key or, on a keyless server, the key `server.operator-key-env` names, from loopback too. Pages on another origin need `server.cors-origin`. `server.DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey: true` lifts the credential requirement for read-only dashboard and status routes (`GET`/`HEAD`) on a trusted LAN only — mutating admin routes (`POST`/`DELETE`) still require the operator key, and foreign-`Origin` requests are refused; it must never face the internet.
 - **Environment Variables:**
   - `RADIANCE_HOME`: colon-separated plugin search directories.
   - `RADIANCE_KERNELS`: comma/colon-separated kernel library precedence (overridden by `server.kernels`).
   - `RADIANCE_API_KEY` (or whatever `server.api-key-env` names): server auth token.
   - `RADIANCE_REL_COMPACT_MIN`: minimum sequence length for Inkling 2 relative-attention compaction.
   - `R4D_ATTN_GQ_CHAIN`: `1` enables chained launches for gated decode attention at Flash-Next's four-rank geometry (`attn_decode_gq_`/`ghq_h256_gqa6_bs4_*`) and for its two-rank sparse int8 form (`attn_decode_ghq_h256_gqa12_i8`, at decode heights); byte-identical to plain launches (read once per process; unset uses plain launches).
+  - `RADIANCE_DS41_VISION_MIB` limits the RAM used for DeepSeek V4.1 image reuse per loaded engine. The default is 256 MiB when CMake finds OpenSSL Crypto. Set 0 to disable it or 1–1024 to select a budget in MiB. Without Crypto the server encodes images normally. This feature works independently of tensor parallelism.
+    - The server retains transformed image patches and encoder results in process memory. It checks the complete patch data and layout before a hit. Up to 128 images can be retained. Entries expire after 30 minutes without use and are removed on lookup or engine teardown. No image cache is written to disk.
+    - Reuse is scoped to the HTTP client and model. For reuse across reconnects, send a stable session ID (for example, `X-Session-Id`) or retain a matching tool call and result with a long call ID. Otherwise reuse is confined to one connection. Adapters, control vectors and encoder dumps bypass this cache.
+    - In a chat carrying media, a literal `<__media__>` in message text is shown to the model as `< __media__>`. Real image blocks keep their original positions. Text-only chats keep the literal. For DeepSeek templates that reject a quoted `<｜deepseek_image｜>`, the server writes its opening bracket as the literal characters `\u003c`. Use an image content block to send an actual picture.
   - `RADIANCE_DS41_CHAIN`: DeepSeek V4.1's decode rows that only it issues (the GGML-coded embedding, a layer's elementwise and mHC rows, the sparse attention and the indexer's candidates) and the three-rank one-shot all-reduce always run as chained launches; `1` chains the rows it shares with other plugins too (the GGML-coded linears, lm_head, routed experts up to 4 tokens, small-form `moe_scatter`, `swiglu_clamped`, `mhc_contract`, the scored router, the indexer's score and top-k); byte-identical to plain launches (read once per process).
+  - `RADIANCE_DS41_PF_SMALL`: DeepSeek V4.1 prefill runs `mhc_mix`, the f32 `gemm_nt` and `rope_rows_roundtrip` as tiled kernels at 64 or more rows (byte-identical to the old kernels); on by default, `0` keeps the old kernels (read on every launch).
   - `RADIANCE_R4D_CHAIN_SKIP`: comma-separated libr4d row names kept plain for one run, to measure a row's chained form against its plain one without a rebuild.
   - `RADIANCE_DS41_STEP_TRIM`: bit mask of DeepSeek V4.1 step trims, none of which changes an output byte: `1` runs the shared expert's gate_up under the router's projection at decode, `2` has each layer's router write its own row of the routing table (not with the drafter), `4` fills the shared arm's ones plane once a step instead of once a layer. Unset or `0` keeps the stock op program.
   - `RADIANCE_DS41_AR_PCN3`: `1` fuses the all-reduce into `mhc_post_collapse_rmsnorm` at three ranks too (exact wire only; four ranks always fuse); byte-identical to the separate all-reduce.
@@ -511,7 +527,7 @@ curl -s -X POST localhost:8000/admin/models/qwen3.8-27b/max-in-flight -H 'Conten
   - `RADIANCE_AQL_CHAIN_FENCE=1`: keep the packet processor's acquire fence on every chained launch (for isolating unfenced launch races).
   - `RADIANCE_AQL_HOST_KARGS=1`: keep kernel arguments in pinned host memory even with a large BAR, to reproduce a small-BAR card.
   - `RADIANCE_AQL_HOST_CHAIN=1`: let chained launches run where kernel arguments are in host memory (they are off by default there; the chain counter lives in that memory).
-  - `RADIANCE_CPU_TAIL=1`: under `expert_tiered`, decode computes the int8 rotated experts that sit in the host pool on the CPU (AVX-512 VNNI) instead of reading them over the link. Off by default; see `docs/CPU-TAIL.md`.
+  - `RADIANCE_CPU_TAIL=1`: under `expert_tiered`, decode computes the int8 rotated experts that sit in the host pool on the CPU (AVX-512 VNNI, AVX-VNNI or plain AVX2) instead of reading them over the link. Off by default; see `docs/CPU-TAIL.md`.
   - `RADIANCE_HC_QUANT_E4M3=1`: opt-in load-time BF16-to-E4M3 quantisation for hyper-connection `hc_read` weights.
   - `RADIANCE_HC_WRITE_READ=0`: disable the fused `hc_write_read` hyper-connection op in `qwen4exp_fp8` (enabled by default).
   - `HF_TOKEN`: Hugging Face token used by `scripts/hfget.sh` for gated repos.

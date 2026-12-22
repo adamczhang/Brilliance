@@ -42,6 +42,7 @@ TEST(ppc_bound_ds1214) {
         c.kv_cache_dtype = "fp8";
         REQUIRE(rank::eligible(c));
         c.n_spec = 5;
+        c.draft_hybrid = false;  /* on by default from Radiance 2.12.0; the profiles turn it off */
         c.draft_coupling = c.draft_verify_traversal = true;
         REQUIRE(rad::ppc::config_refusals(c).empty());
         CHECK(!rank::eligible(c));  // no spechub in the hierarchy
@@ -62,6 +63,7 @@ TEST(ppc_bound_ds1214) {
         reject([](auto& v) { v.draft_depth_adaptive = true; }, false);
         reject([](auto& v) { v.draft_window = rad::DraftWindow::Adaptive; }, false);
         reject([](auto& v) { v.draft_verify_block = true; }, false);
+        reject([](auto& v) { v.draft_hybrid = true; }, false);
         reject([](auto& v) { v.expert_profile = "C:/fixture/other.json"; }, false);
         reject([](auto& v) { v.model = "C:/fixture/other.rad"; }, false);
         reject([](auto& v) { v.override_chat_template.clear(); }, false);
@@ -79,6 +81,41 @@ TEST(ppc_bound_ds1214) {
     }
 }
 
+// Radiance 2.12.0 turned --draft-hybrid on by default. Through the real parser: not set and off
+// are bound with it off, an explicit on is refused.
+TEST(ppc_bound_ds1214_hybrid_default) {
+    namespace id = brl::brt::ppc_identity::detail;
+    const std::string base =
+        "server:\n  kernels: libr4d,spechub,libref\n  process-per-card: true\n"
+        "models:\n  ds:\n"
+        "    model: C:/fixture/deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad\n"
+        "    override-chat-template: C:/fixture/deepseek41-1214-minja.jinja\n"
+        "    tp: 2\n    tp-wire: exact\n    p2p: off\n    deterministic: true\n"
+        "    ngram-placement: disk\n    draft-window: fixed\n    draft-coupling: on\n"
+        "    draft-verify: traversal\n";
+    struct Case { const char* hybrid; bool changed, on, bound; };
+    for (const Case& t : {Case{"", true, false, true},
+                          Case{"    draft-hybrid: off\n", false, false, true},
+                          Case{"    draft-hybrid: on\n", false, true, false}}) {
+        rad::fleet::FleetConfig fc;
+        REQUIRE(rad::fleet::parse(base + "    num-speculative-tokens: 5\n" + t.hybrid,
+                                  "C:/fixture/profile.yaml", &fc) == RAD_OK);
+        REQUIRE(fc.models.size() == 1);
+        auto& c = fc.models.front().cfg;
+        CHECK(id::default_hybrid_off(c) == t.changed);
+        CHECK(c.draft_hybrid == t.on);
+        CHECK(id::requires_binding(c));
+        CHECK(rank::eligible(c) == t.bound);
+        CHECK(!id::default_hybrid_off(c));
+    }
+    // Another model keeps upstream's default.
+    rad::Config other;
+    other.model = "C:/fixture/other.rad";
+    other.n_spec = 5;
+    CHECK(!id::default_hybrid_off(other));
+    CHECK(other.draft_hybrid);
+}
+
 TEST(ppc_bound_bakon3_dspark) {
     namespace id = brl::brt::ppc_identity::detail;
     rad::Config c;
@@ -91,6 +128,7 @@ TEST(ppc_bound_bakon3_dspark) {
     c.ngram_placement = rad::TablePlacement::Disk;
     c.kernel_hierarchy = {"libr4d", "spechub", "libref"};
     c.n_spec = 5;
+    c.draft_hybrid = false;
     c.draft_coupling = c.draft_verify_traversal = true;
     for (const auto* kv : {"bf16", "fp8"}) {
         c.kv_cache_dtype = kv;
@@ -112,6 +150,7 @@ TEST(ppc_bound_bakon3_dspark) {
     reject([](auto& v) { v.kernel_hierarchy.insert(v.kernel_hierarchy.begin(), "pearce_r4d"); });
     reject([](auto& v) { v.draft_verify_traversal = false; });
     reject([](auto& v) { v.draft_coupling = false; });
+    reject([](auto& v) { v.draft_hybrid = true; });
     c.n_spec = 0;
     c.draft_coupling = c.draft_verify_traversal = false;
     c.kernel_hierarchy = {"libr4d", "libref"};

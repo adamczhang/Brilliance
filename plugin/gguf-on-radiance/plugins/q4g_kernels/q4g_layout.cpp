@@ -70,7 +70,9 @@ const char* gg_tag(const lq::ggml::PlaneKind* k) {
         { "q4_K", "ggml_q4_K" },   { "iq4_xs", "ggml_iq4_xs" }, { "iq2_s", "ggml_iq2_s" },
         { "iq3_s", "ggml_iq3_s" }, { "q2_0", "ggml_q2_0" },
         { "iq4_nl", "ggml_iq4_nl" }, { "q5_K", "ggml_q5_K" }, { "q6_K", "ggml_q6_K" },
-        { "q8_0", "ggml_q8_0" },
+        { "q8_0", "ggml_q8_0" }, { "q4_0", "ggml_q4_0" }, { "q5_0", "ggml_q5_0" },
+        { "q3_K", "ggml_q3_K" }, { "iq2_xs", "ggml_iq2_xs" }, { "iq1_m", "ggml_iq1_m" },
+        { "iq2_xxs", "ggml_iq2_xxs" }, { "iq3_xxs", "ggml_iq3_xxs" },
     };
     for (const auto& t : kTags)
         if (!std::strcmp(t[0], k->name)) return t[1];

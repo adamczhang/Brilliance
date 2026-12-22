@@ -3,15 +3,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // SPDX-FileCopyrightText: Copyright 2026 Hero422
 // SPDX-FileCopyrightText: Copyright 2026 eddie168
-/* qwen4_ktq.cpp -- Qwen4-Exp / Qwen4-MoE / Qwen4 dense KTQ architecture plugin (ABI 48).
+/* qwen4_ktq.cpp -- Qwen4-Exp / Qwen4-MoE / Qwen 4 dense KTQ architecture plugin (ABI 52).
  *
- * One source builds three architecture plugins (mirroring plugins/qwen35_ktq/):
- *   - qwen4exp_ktq.so  ("qwen4exp", "ktq")  model_type: "qwen4_exp"
- *                       (Qwen3.8-Flash-Next, Qwen4-35B-A3B-1118 from sgl-amd-mono#227)
- *   - qwen4moe_ktq.so  ("qwen4moe", "ktq")  model_type: "qwen4_moe"
- *                       (Qwen/Qwen4 MoE from huggingface/transformers#51678)
- *   - qwen4_ktq.so     ("qwen4",    "ktq")  model_type: "qwen4" (QWEN4_KTQ_DENSE=1)
- *                       (Qwen/Qwen4 dense from huggingface/transformers#51678, e.g. Qwen4-27B)
+ * One source builds three architecture claims compiled into qwen4_ktq.so:
+ *   - ("qwen4exp", "ktq"): model_type "qwen4_exp" (Qwen3.8-Flash-Next, Qwen4-35B-A3B-1118)
+ *   - ("qwen4moe", "ktq"): model_type "qwen4_moe" (Qwen/Qwen4-35B-A3B)
+ *   - ("qwen4",    "ktq"): model_type "qwen4" (QWEN4_KTQ_DENSE=1, Qwen 4 dense)
  *
  * Architecture summary:
  * - Hybrid decoder: Gated DeltaNet (`linear_attention`, configurable `output_gate_type` in
@@ -753,7 +750,7 @@ static rad_op decl_hc_write_read(RadBuilder* b, const Geom& g, const HyperConn& 
     if (use_ar) {
         if (g.world != 2 || !prev.op_ar_write) return 0;
     } else {
-        /* Stock v2.6.0 hc_write_read (kRadSo_295) shares x INOUT and h INOUT across prev/next. */
+        /* Stock hc_write_read shares x INOUT and h INOUT across prev/next. */
         if (g.world != 1 || prev.w.x.x != next.w.x.x || prev.w.h != next.w.h) return 0;
     }
     const char* op_name = use_ar ? "ar_hc_write_read" : "hc_write_read";
@@ -906,7 +903,7 @@ static void issue_hc_write_read(RadCtx* c_, rad_op op, int64_t rows, bool use_ar
                         : RAD_NONE);
         return;
     }
-    /* Stock v2.6.0 hc_write_read (kRadSo_295, 12 operands):
+    /* Stock hc_write_read (12 operands):
      * h, w, mix_down, mix_up, inject_w?, x (INOUT), inj?, q?, scale?, rq?, rscale?, inj_prev. */
     RAD_ISSUE_N(c_, op, rows,
                 brow_slice(prev.w.h,   0, rows, prev.hn()),
@@ -1030,7 +1027,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     g.wadd    = 1.0f;
     g.wadd_qk = 1.0f;
 
-    /* ---- Opt-in f32 router option (ABI 50 plugin-options: f32-router, env fallback
+    /* ---- Opt-in f32 router option (ABI 52 plugin-options: f32-router, env fallback
      * RADIANCE_Q4_F32_ROUTER; default off). Validated for all variants; applied on MoE builds. */
     const char* f32_router_src = "default";
     const int f32_router_opt = parse_f32_router_opt(meta, &f32_router_src);

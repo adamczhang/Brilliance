@@ -76,6 +76,18 @@
   and no [file] chose one, nothing changed; anything else, a transfer failed and a file may be
   partial -- re-run to resume.
 
+  A RENAMED REPOSITORY IS ONE MODEL UNDER BOTH NAMES (Brilliance, 2026-12-20). repo-aliases.json beside
+  this script lists repositories their owners renamed (old name, current name). Either name fetches the
+  current one. When [dest-dir] is the usual <store>\<owner>\<repo> of either name, the folders of both
+  names are looked at after the listing: a copy held under the current name, or a download already
+  started there, stays there; else a copy under an old name (every LFS file at its listed size, its
+  record, if any, at the listed key, and a file with no record checked against its sha256 before a real
+  run uses it) is used in place, nothing moved or renamed; else the download goes to the current name's
+  folder. One line says which. -ResolvedTo FILE writes the folder used (serve.ps1 and
+  core\hf_model.cpp read it); before the listing, it names the folder holding a complete copy, so a hub
+  that cannot be asked (exit 3) still finds one under the old name. BRILLIANCE_REPO_ALIASES_TEST
+  (win\tests only) names another map.
+
   HFGET_JOBS concurrent transfers, default 4, 1 to 16. HF_ENDPOINT replaces https://huggingface.co
   (a mirror, or a local stand-in for tests).
 
@@ -88,7 +100,8 @@ param(
   [Parameter(Position = 3)][string]$Only = '',
   [switch]$Plan,
   [switch]$PlanJson,
-  [switch]$KeepParts
+  [switch]$KeepParts,
+  [string]$ResolvedTo = ''
 )
 
 $ErrorActionPreference = 'Continue'
@@ -161,6 +174,22 @@ if ($downloadState) { Publish-DownloadState 'preparing' }
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 if (-not $Repo) { [Console]::Error.WriteLine('usage: hfget.ps1 <repo-id> [dest-dir] [revision] [file] [-Plan]'); exit 2 }
+# RENAMED REPOSITORIES (repo-aliases.json, above): an old name is fetched as the current one, and the old
+# names' folders in the same store are where an earlier copy may be.
+$aliasMap = if ($env:BRILLIANCE_REPO_ALIASES_TEST) { $env:BRILLIANCE_REPO_ALIASES_TEST } else { Join-Path $PSScriptRoot 'repo-aliases.json' }
+$aliasEntries = @()
+if (Test-Path -LiteralPath $aliasMap -PathType Leaf) {
+  try { $aliasEntries = @((ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($aliasMap))).renamed | Where-Object { $_ -and $_.from -and $_.to }) }
+  catch { [Console]::Error.WriteLine("hfget: $aliasMap could not be read ($($_.Exception.Message)); renamed repositories are not recognized"); $aliasEntries = @() }
+}
+foreach ($a in $aliasEntries) {
+  if ([string]$a.from -ieq $Repo) {
+    Write-Output "hfget: $Repo was renamed $($a.to) on the hub ($([IO.Path]::GetFileName($aliasMap))); fetching it as $($a.to)"
+    $Repo = [string]$a.to
+    break
+  }
+}
+$aliasFrom = @($aliasEntries | Where-Object { [string]$_.to -ieq $Repo } | ForEach-Object { [string]$_.from })
 if (-not $Dest) {
   # radiance's own store for a repo id (core\hf_model.cpp, hf_default_download_dir), so a file
   # fetched here and a profile naming the repo find the same copy.
@@ -170,6 +199,34 @@ if (-not $Dest) {
   if (-not $store) { [Console]::Error.WriteLine('hfget: no destination given, and neither BRILLIANCE_HF_CACHE nor LOCALAPPDATA names a store'); exit 2 }
   $Dest = Join-Path $store ($Repo -replace '/', '\')
 }
+# A destination that is <store>\<owner>\<repo> of either name becomes the current name's folder, and the
+# old names' folders beside it are candidates (decided after the listing). Any other destination is the
+# caller's own choice and is used as given.
+$aliasDirs = @()
+$recMark = if ($Only) { '-' + ($Only -replace '[\\/]', '_') } else { '' }
+if ($aliasFrom.Count) {
+  $full = ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dest) -replace '/', '\').TrimEnd('\')
+  foreach ($n in @(@($Repo) + $aliasFrom)) {
+    $tail = '\' + ($n -replace '/', '\')
+    if ($full.EndsWith($tail, [StringComparison]::OrdinalIgnoreCase)) {
+      $storeRoot = $full.Substring(0, $full.Length - $tail.Length)
+      $Dest = Join-Path $storeRoot ($Repo -replace '/', '\')
+      $aliasDirs = @($aliasFrom | ForEach-Object { Join-Path $storeRoot ($_ -replace '/', '\') })
+      break
+    }
+  }
+}
+function Write-Resolved([string]$dir) {
+  if (-not $ResolvedTo) { return }
+  $dir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($dir)
+  try { [IO.File]::WriteAllText($ResolvedTo, $dir, (New-Object Text.UTF8Encoding($false))) } catch { }
+}
+# Until the listing decides: the folder holding a complete copy (hfget's manifest), the current name's first.
+$held = $null
+if ($aliasDirs.Count -and -not (Test-Path -LiteralPath (Join-Path $Dest ".hfget-manifest$recMark") -PathType Leaf)) {
+  $held = @($aliasDirs | Where-Object { Test-Path -LiteralPath (Join-Path $_ ".hfget-manifest$recMark") -PathType Leaf }) | Select-Object -First 1
+}
+Write-Resolved $(if ($held) { $held } else { $Dest })
 # 0 would never start a transfer; past a few streams the link is saturated and the disk only seeks.
 $jobs = 4
 if ($env:HFGET_JOBS -match '^\d+$') { $jobs = [int][Math]::Max(1, [Math]::Min(16, [double]$env:HFGET_JOBS)) }
@@ -357,6 +414,97 @@ if ($PlanJson) {
   exit 0
 }
 
+# A 1 MiB read and CNG's SHA-256 rather than Get-FileHash, which takes about twice as long, and a
+# shard is tens of GB. $null when the file cannot be read, which no key matches.
+function Get-Sha256([string]$p) {
+  $alg = $null
+  try { $alg = New-Object System.Security.Cryptography.SHA256Cng } catch { $alg = [System.Security.Cryptography.SHA256]::Create() }
+  try {
+    $s = [System.IO.FileStream]::new($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read, 1MB, [System.IO.FileOptions]::SequentialScan)
+    try {
+      if ($downloadGate) {
+        $buffer = New-Object byte[] (1MB)
+        while (($count = $s.Read($buffer, 0, $buffer.Length)) -gt 0) {
+          Assert-DownloadContinues
+          [void]$alg.TransformBlock($buffer, 0, $count, $null, 0)
+        }
+        [void]$alg.TransformFinalBlock($buffer, 0, 0)
+        $h = $alg.Hash
+      } else {
+        $h = $alg.ComputeHash($s)
+      }
+    } finally { $s.Dispose() }
+    return [BitConverter]::ToString($h).Replace('-', '').ToLowerInvariant()
+  } catch {
+    return $null
+  } finally { $alg.Dispose() }
+}
+
+# RENAMED REPOSITORIES, decided from the listing (repo-aliases.json, above). A folder holds a copy when
+# every LFS file (every file when none is in LFS) is there at its listed size and any record of it (the
+# manifest, or the ledger's last line) carries the listed key; a split container's verified join stands for
+# its parts. The current name's folder wins when it holds a copy or a download has started there.
+$aliasHashed = @()
+if ($aliasDirs.Count) {
+  $weights = @($entries | Where-Object { $_.Sha })
+  if (-not $weights.Count) { $weights = $entries }
+  function Get-HeldCopy([string]$dir) {
+    # $null when $dir holds no copy; else the files nothing there vouches for (to hash before use).
+    $ver = @{}; $whole = @{}
+    $m = Join-Path $dir ".hfget-manifest$recMark"
+    if (Test-Path -LiteralPath $m -PathType Leaf) {
+      foreach ($line in [IO.File]::ReadAllLines($m)) { $t = $line.Split("`t", 2); if ($t.Count -eq 2) { $ver[$t[1]] = $t[0]; $whole[$t[1]] = $true } }
+    }
+    $l = Join-Path $dir ".hfget-partial$recMark"
+    if (Test-Path -LiteralPath $l -PathType Leaf) {
+      foreach ($line in [IO.File]::ReadAllLines($l)) { $t = $line.Split("`t", 3); if ($t.Count -eq 3) { $ver[$t[2]] = $t[1]; $whole[$t[2]] = $t[0] -eq 'done' } }
+    }
+    $unchecked = New-Object System.Collections.Generic.List[object]
+    foreach ($e in $weights) {
+      $base = @($joins | Where-Object { @($splits[$_] | Where-Object { [string]$_.path -eq $e.Path }).Count }) | Select-Object -First 1
+      if ($base -and (Test-Path -LiteralPath (Join-Path $dir ('.hfget-joined-' + ($base -replace '[\\/]', '_'))) -PathType Leaf) -and
+          (Test-Path -LiteralPath (Join-Path $dir ($base -replace '/', '\')) -PathType Leaf)) { continue }
+      $p = Join-Path $dir ($e.Path -replace '/', '\')
+      if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p).Length -ne $e.Size) { return $null }
+      if ($ver.ContainsKey($e.Path) -and $ver[$e.Path] -ne $e.Key) { return $null }
+      if (-not $whole[$e.Path] -and $e.Sha) { $unchecked.Add($e) }
+    }
+    return ,$unchecked.ToArray()
+  }
+  $what = if ($Only) { $Only } else { "the files of $Repo" }
+  $current = Get-HeldCopy $Dest
+  $started = (Test-Path -LiteralPath (Join-Path $Dest ".hfget-partial$recMark")) -or
+             @($weights | Where-Object { Test-Path -LiteralPath (Join-Path $Dest ($_.Path -replace '/', '\')) }).Count -gt 0
+  if ($null -ne $current -or $started) {
+    Write-Output "hfget: ${what}: under the current name, $Repo, in $Dest$(if ($null -eq $current) { ' (a download started there)' })"
+  } else {
+    $chosen = $null
+    for ($i = 0; $i -lt $aliasDirs.Count -and -not $chosen; $i++) {
+      $unchecked = Get-HeldCopy $aliasDirs[$i]
+      if ($null -eq $unchecked) { continue }
+      $ok = $true
+      if (-not $Plan) {
+        foreach ($e in $unchecked) {
+          Write-Output "hfget: checking $($e.Path) under the old name $($aliasFrom[$i]) against its sha256 (no record of it)"
+          if ((Get-Sha256 (Join-Path $aliasDirs[$i] ($e.Path -replace '/', '\'))) -ne $e.Sha) {
+            Write-Output "hfget: $($e.Path) under the old name does not match its sha256; that copy is left as it is and not used"
+            $ok = $false
+            break
+          }
+        }
+      }
+      if ($ok) { $chosen = $i; $aliasHashed = $(if ($Plan) { @() } else { @($unchecked) }) }
+    }
+    if ($null -ne $chosen) {
+      Write-Output "hfget: ${what}: found under the old name $($aliasFrom[$chosen]), in $($aliasDirs[$chosen]); used there (nothing is moved or renamed)"
+      $Dest = $aliasDirs[$chosen]
+    } else {
+      Write-Output "hfget: ${what}: not under $Repo or its old name ($($aliasFrom -join ', ')); a download goes to the current name's folder, $Dest"
+    }
+  }
+  Write-Resolved $Dest
+}
+
 # An absolute provider path: curl and the .NET calls below resolve a relative one against the
 # process directory, which is not PowerShell's, and Resolve-Path's .Path gives a UNC one back as
 # FileSystem::\\server\share.
@@ -389,32 +537,8 @@ function Add-Progress([string]$state, $e) {
   Add-Content -LiteralPath $ledger -Value ("{0}`t{1}`t{2}" -f $state, $e.Key, $e.Path) -Encoding ASCII -ErrorAction Stop
   $script:progress[$e.Path] = @($state, $e.Key, $e.Path)
 }
-
-# A 1 MiB read and CNG's SHA-256 rather than Get-FileHash, which takes about twice as long, and a
-# shard is tens of GB. $null when the file cannot be read, which no key matches.
-function Get-Sha256([string]$p) {
-  $alg = $null
-  try { $alg = New-Object System.Security.Cryptography.SHA256Cng } catch { $alg = [System.Security.Cryptography.SHA256]::Create() }
-  try {
-    $s = [System.IO.FileStream]::new($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read, 1MB, [System.IO.FileOptions]::SequentialScan)
-    try {
-      if ($downloadGate) {
-        $buffer = New-Object byte[] (1MB)
-        while (($count = $s.Read($buffer, 0, $buffer.Length)) -gt 0) {
-          Assert-DownloadContinues
-          [void]$alg.TransformBlock($buffer, 0, $count, $null, 0)
-        }
-        [void]$alg.TransformFinalBlock($buffer, 0, 0)
-        $h = $alg.Hash
-      } else {
-        $h = $alg.ComputeHash($s)
-      }
-    } finally { $s.Dispose() }
-    return [BitConverter]::ToString($h).Replace('-', '').ToLowerInvariant()
-  } catch {
-    return $null
-  } finally { $alg.Dispose() }
-}
+# A copy under an old name checked against its sha256 above is recorded there, so it is not hashed again.
+foreach ($e in $aliasHashed) { Add-Progress 'done' $e }
 
 # THE FREE SPACE OF THE VOLUME THE BYTES LAND ON, which is not always the one the path names: a
 # store's <owner>\<repo> is often a junction to another drive (D:\models\hf\... to C:\models\hf\...),

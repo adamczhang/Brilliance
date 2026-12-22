@@ -31,7 +31,7 @@
                       puts it ahead of share\radiance for a profile whose kernels: list names libr4d_qwen4
     share\doc\radiance\  LICENSE, NOTICE and the third-party licenses NOTICE names
     profiles\         the qualified YAML profiles (win\profiles)
-    libexec\brilliance\  hfget.ps1, the Hugging Face fetcher a repo-id --model runs,
+    libexec\brilliance\  hfget.ps1, the Hugging Face fetcher a repo-id --model runs (with repo-aliases.json, renamed repositories),
                       resolve-stacks.py, which names brl-stacks' frames from radiance.map, and
                       update.ps1, serve.ps1 -Update and the launch notice, and settings.ps1,
                       user\settings.json and serve.ps1 -Setup
@@ -289,7 +289,7 @@ if ((Get-Item $map).LastWriteTimeUtc -lt (Get-Item (Join-Path $BuildDir 'bin\rad
   throw 'bin\radiance.map is older than bin\radiance.exe: they are not from the same link'
 }
 Copy-Item $map $bin
-foreach ($need in 'bin\brl-stacks.exe', 'libexec\brilliance\resolve-stacks.py', 'libexec\brilliance\hfget.ps1',
+foreach ($need in 'bin\brl-stacks.exe', 'libexec\brilliance\resolve-stacks.py', 'libexec\brilliance\hfget.ps1', 'libexec\brilliance\repo-aliases.json',
                   'libexec\brilliance\update.ps1', 'libexec\brilliance\settings.ps1', 'bin\rad-export', 'bin\rad-export.cmd',
                   'bin\tekken-to-hf.cmd', 'libexec\brilliance\tekken_to_hf.py', 'share\radiance\recipes') {
   if (-not (Test-Path (Join-Path $stage $need))) { throw "the install did not produce $need" }
@@ -334,7 +334,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'app\Brilliance Server.cmd') -De
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'dashboard.ps1') -Destination (Join-Path $stage 'tools')
 $dashboardDir = Join-Path $stage 'dashboard'
 New-Item -ItemType Directory -Force $dashboardDir | Out-Null
-foreach ($file in 'dashboard.py', 'model_plugins.py', 'catalog.py', 'model_scan.py', 'goose_chat.py', 'goose_settings.py', 'goose_keyring.py', 'attachments.py',
+foreach ($file in 'dashboard.py', 'model_plugins.py', 'catalog.py', 'repo_aliases.py', 'model_scan.py', 'goose_chat.py', 'goose_settings.py', 'goose_keyring.py', 'attachments.py',
                   'goose_extensions.py', 'goose_computer_use.py', 'goose_providers_settings.py', 'goose_settings_forms.js', 'goose_settings_forms.css',
                   'history.py', 'goose_acp.py', 'goose_events.py', 'goose_sessions_store.py',
                   'goose_scheduler_runtime.py', 'goose_scheduler_relay.py',

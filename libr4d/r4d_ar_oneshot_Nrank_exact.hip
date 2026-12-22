@@ -622,11 +622,11 @@ void r4d_ar_oneshot_4rank_exact(long long peer_scratch0, long long peer_scratch1
                                 long long my_scratch, long long my_flags, long long seq_ctrs, long long slot_stride16,
                                 long long inp, long long out, long long n_elem, long long dtype, long long rank,
                                 long long stream, long long nblocks, long long nthreads, long long drain, long long acq,
-                                long long pub, long long gate, long long gate_ctr) {
+                                long long pub, long long gate, long long gate_ctr, long long chain) {
   const long long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
   const long long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
   ar_wide_launch<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
-                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub, gate, gate_ctr);
+                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub, gate, gate_ctr, chain);
 }
 
 void r4d_ar_oneshot_8rank_exact(long long peer_scratch0, long long peer_scratch1, long long peer_scratch2,
@@ -636,14 +636,15 @@ void r4d_ar_oneshot_8rank_exact(long long peer_scratch0, long long peer_scratch1
                                 long long peer_flags5, long long peer_flags6, long long my_scratch,
                                 long long my_flags, long long seq_ctrs, long long slot_stride16, long long inp,
                                 long long out, long long n_elem, long long dtype, long long rank, long long stream,
-                                long long nblocks, long long nthreads, long long drain, long long acq, long long pub) {
+                                long long nblocks, long long nthreads, long long drain, long long acq, long long pub,
+                                long long chain) {
   const long long ps[7] = {peer_scratch0, peer_scratch1, peer_scratch2, peer_scratch3,
                       peer_scratch4, peer_scratch5, peer_scratch6};
   const long long pf[7] = {peer_flags0, peer_flags1, peer_flags2, peer_flags3,
                       peer_flags4, peer_flags5, peer_flags6};
   /* No link gate at eight ranks: the row answers 1, the engine releases by barrier. */
   ar_wide_launch<8>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
-                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub, 0LL, 0LL);
+                    dtype, rank, stream, nblocks, nthreads, drain, acq, pub, 0LL, 0LL, chain);
 }
 
 // r4d_ar4_form_pin: the form of the four-rank fused writes at a message of one word a thread. -1

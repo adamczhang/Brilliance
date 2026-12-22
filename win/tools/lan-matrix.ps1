@@ -17,9 +17,12 @@
   not made; the guard refuses such a socket before it reads the Host at all, so the simulated cell
   is the weaker of the two remote cases. The callers:
     local    Host 127.0.0.1:<port>                      the operator on the box
-    xff      Host 127.0.0.1, X-Forwarded-For 203.0.113.50   attribution is not authority
+    xff      Host 127.0.0.1, X-Forwarded-For 203.0.113.50   a marked relay's client: never the operator
     lan      Host 203.0.113.50:<port>                    a LAN client's request (simulated)
     xorigin  Host 127.0.0.1, Origin http://evil.example  a foreign page in the operator's browser
+  The keyless run has no operator key (server.operator-key-env), so no caller changes the server: an
+  unmarked relay that rewrites Host sends exactly what `local` sends. The operator key itself is
+  covered over a socket by tests/transport_test.cpp.
   With a key, each of none / wrong / Bearer / X-Api-Key is crossed with local and lan.
 
   Each cell records the request, the expected status (and, where it matters, what the body may or
@@ -232,47 +235,44 @@ function Run-KeyOff {
   Cell $mode 'cold' 'lan' 'POST' '/v1/chat/completions' -Body $chatBody -Expect 200 -Policy 'keyless LAN inference may demand (load) a cold model'
   foreach ($c in @('lan', 'local')) { foreach ($p in $public) { Cell $mode 'public' $c $p[0] $p[1] -Expect 200 -Policy 'public page or probe' } }
   Cell $mode 'public' 'lan' 'GET' '/ping' -Expect 200 -MustHave '"models"' -Policy 'bare /ping on a fleet of several models: the process liveness, as /health (F4, fixed)'
-  foreach ($c in @('lan', 'xorigin', 'local')) { foreach ($p in $inference) { Cell $mode 'inference' $c $p[0] $p[1] -Body $p[2] -Expect 200 -Policy 'keyless: inference open to anyone who reaches the port' } }
+  foreach ($c in @('lan', 'xff', 'local')) { foreach ($p in $inference) { Cell $mode 'inference' $c $p[0] $p[1] -Body $p[2] -Expect 200 -Policy 'keyless: inference open to anyone who reaches the port' } }
+  foreach ($p in $inference) { Cell $mode 'inference' 'xorigin' $p[0] $p[1] -Body $p[2] -Expect 403 -MustHave 'cors-origin' -Policy 'keyless: a page on an origin not in server.cors-origin is refused' }
   foreach ($c in @('lan', 'local')) { foreach ($p in $telemetry) { Cell $mode 'telemetry' $c 'GET' $p -Expect 200 -Policy 'keyless: operational telemetry open to anyone who reaches the port' } }
   # What strangers see of this machine's paths.
   Cell $mode 'exposure' 'lan' 'GET' '/v1/models' -Expect 200 -MustNotHave '"root":"[A-Za-z]:' -Policy 'model card root (a path) is the operator''s only'
-  Cell $mode 'exposure' 'local' 'GET' '/v1/models' -Expect 200 -MustHave '"root":"[A-Za-z]:' -Policy 'the operator sees the model path'
+  Cell $mode 'exposure' 'local' 'GET' '/v1/models' -Expect 200 -MustNotHave '"root":"[A-Za-z]:' -Policy 'model card root (a path) is the operator''s only'
   Cell $mode 'exposure' 'lan' 'GET' "/server_info?model=$M" -Expect 200 -MustHave '"container":"[^"/:]+"' -MustNotHave '"container":"[A-Za-z]:' -Policy 'engine.container cut to its file name for strangers, no path (finding F1)'
-  Cell $mode 'exposure' 'local' 'GET' "/server_info?model=$M" -Expect 200 -MustHave '"container":"[A-Za-z]:/' -Policy 'the operator sees the container path'
+  Cell $mode 'exposure' 'local' 'GET' "/server_info?model=$M" -Expect 200 -MustHave '"container":"[^"/:]+"' -MustNotHave '"container":"[A-Za-z]:' -Policy 'engine.container cut to its file name for strangers, no path (finding F1)'
   Cell $mode 'exposure' 'lan' 'GET' "/props?model=$M" -Expect 200 -MustHave '"model_path":""' -Policy '/props model_path empty for strangers'
-  Cell $mode 'exposure' 'local' 'GET' "/props?model=$M" -Expect 200 -MustHave '"model_path":"[A-Za-z]:/' -Policy 'the operator sees model_path'
+  Cell $mode 'exposure' 'local' 'GET' "/props?model=$M" -Expect 200 -MustHave '"model_path":""' -Policy '/props model_path empty for strangers'
   Cell $mode 'exposure' 'lan' 'GET' "/stats?model=$M" -Expect 200 -Policy 'live request and engine figures open (operational telemetry)'
   Cell $mode 'exposure' 'lan' 'GET' '/metrics' -Expect 200 -MustHave 'radiance_' -Policy 'Prometheus metrics open'
-  # Engine admin: operator and XFF admitted, LAN and foreign Origin refused.
+  # This fixture has no operator credential, including on loopback.
   foreach ($c in @('lan', 'xorigin', 'local', 'xff')) {
     foreach ($p in $engineAdmin) {
-      $exp = if ($c -in 'lan', 'xorigin') { @(403) } else { $p[3] }
-      Cell $mode 'engine-admin' $c $p[0] $p[1] -Body $p[2] -Expect $exp -Policy 'keyless: local operator only (loopback socket, no foreign Origin, loopback Host)'
+      $exp = @(403)
+      Cell $mode 'engine-admin' $c $p[0] $p[1] -Body $p[2] -Expect $exp -Policy 'guarded reads and changes require credentials even on loopback'
     }
   }
   # Fleet admin and fleet history.
   foreach ($c in @('lan', 'xorigin', 'local', 'xff')) {
     foreach ($p in $fleetRead) {
-      $exp = if ($c -in 'lan', 'xorigin') { @(403) } else { $p[2] }
-      Cell $mode 'fleet-admin' $c $p[0] $p[1] -Expect $exp -Policy 'keyless: fleet overview and fleet history local operator only'
+      $exp = @(403)
+      Cell $mode 'fleet-admin' $c $p[0] $p[1] -Expect $exp -Policy 'guarded reads and changes require credentials even on loopback'
     }
   }
-  foreach ($c in @('lan', 'xorigin')) {
-    Cell $mode 'sandbox' $c 'POST' "/admin/models/$M/load?wait=0&hold=1" -Expect 403 -Policy 'Sandbox Start refused off the box'
-    Cell $mode 'sandbox' $c 'POST' "/admin/models/$M/unload" -Expect 403 -Policy 'Sandbox Stop refused off the box'
-    Cell $mode 'fleet-admin' $c 'POST' '/admin/reload' -Expect 403 -Policy 'reload refused off the box'
+  foreach ($c in @('lan', 'xorigin', 'local', 'xff')) {
+    Cell $mode 'sandbox' $c 'POST' "/admin/models/$M/load?wait=0&hold=1" -Expect 403 -Policy 'Sandbox Start takes the operator key'
+    Cell $mode 'sandbox' $c 'POST' "/admin/models/$M/unload" -Expect 403 -Policy 'Sandbox Stop takes the operator key'
+    Cell $mode 'fleet-admin' $c 'POST' '/admin/reload' -Expect 403 -Policy 'reload takes the operator key'
   }
-  Cell $mode 'sandbox' 'local' 'POST' "/admin/models/$M/unload" -Expect 200 -Policy 'Sandbox Stop from the box'
-  Cell $mode 'sandbox' 'local' 'POST' "/admin/models/$M/load?wait=0&hold=1" -Expect 200, 202 -Policy 'Sandbox Start from the box (hold)'
-  Cell $mode 'sandbox' 'local' 'POST' "/admin/models/$M/load" -Expect 200 -TimeoutS 300 -Policy 'load waits for the model'
-  Cell $mode 'sandbox' 'xff' 'POST' "/admin/models/$M/unload" -Expect 200 -Policy 'X-Forwarded-For does not change the socket verdict'
-  Cell $mode 'fleet-admin' 'local' 'POST' '/admin/reload' -Expect 200 -Policy 'reload from the box (unchanged file)'
+  Cell $mode 'sandbox' 'local' 'POST' "/admin/models/$M/unload" -Expect 403 -MustHave 'operator-key-env' -Policy 'the refusal on the box names the setting that allows it'
   # A model whose load failed: the reason names a path; strangers should learn only that it failed.
-  Cell $mode 'failed-model' 'local' 'POST' '/v1/chat/completions' -Body $brokenBody -Expect 503 -MustHave 'could not be loaded: ' -Policy 'the operator is told why the load failed'
+  Cell $mode 'failed-model' 'local' 'POST' '/v1/chat/completions' -Body $brokenBody -Expect 503 -MustNotHave 'io error' -Policy 'a stranger learns the model failed, never why (front.cpp lease)'
   Cell $mode 'failed-model' 'lan' 'POST' '/v1/chat/completions' -Body $brokenBody -Expect 503 -MustNotHave 'io error' -Policy 'a stranger learns the model failed, never why (front.cpp lease)'
   Cell $mode 'failed-model' 'lan' 'GET' '/health?model=broken-entry' -Expect 503 -MustHave '"status":"failed"' -MustNotHave 'io error|"error"' -Policy 'the per-model health probe tells a stranger the state, never why (F3, fixed)'
   Cell $mode 'failed-model' 'lan' 'GET' '/v1/models' -Expect 200 -MustHave 'broken-entry' -MustNotHave '"error":' -Policy 'nor does the public model list (F3, fixed)'
-  Cell $mode 'failed-model' 'local' 'GET' '/health?model=broken-entry' -Expect 503 -MustHave 'io error' -Policy 'the operator reads the reason on the probe'
+  Cell $mode 'failed-model' 'local' 'GET' '/health?model=broken-entry' -Expect 503 -MustHave '"status":"failed"' -MustNotHave 'io error|"error"' -Policy 'the per-model health probe tells a stranger the state, never why (F3, fixed)'
   # The model history keeps working for strangers after all that (it repeats /stats).
   Cell $mode 'history' 'lan' 'GET' "/history?model=$M" -Expect 200 -MustHave '"live"' -Policy 'model history open as /stats'
   Cell $mode 'history' 'lan' 'GET' '/history' -Expect 403 -Policy 'fleet history guarded as /admin/fleet'

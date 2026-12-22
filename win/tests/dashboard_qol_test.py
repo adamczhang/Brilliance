@@ -112,6 +112,8 @@ class FailureCauseTests(unittest.TestCase):
                 self.assertEqual(found["cause"], cause)
                 self.assertTrue(found["summary"] and found["next"])
                 self.assertEqual(found["line"], line)
+                if cause == "missing-file":
+                    self.assertIn("Model file and select Replace…", found["next"])
 
     def test_host_and_placement_failures_precede_generic_vram_advice(self):
         hint = "\nE out of VRAM with other processes holding some of it: try a smaller cache"

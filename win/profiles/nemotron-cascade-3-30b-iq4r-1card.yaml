@@ -1,0 +1,36 @@
+# Brilliance profile: Nemotron Cascade 3 30B IQ4R on ONE Radeon AI PRO R9700: NVIDIA's
+# Nemotron-Labs-Cascade-3-30B-A3B at 4 bits (IQ4R-V4), 262,144 tokens of context, four requests at once,
+# int8 KV and a 4 GiB host prefix cache. Text and tools. The model has no drafter.
+# Format: 4-bit trellis experts (u4) with everything else in bf16. The nemotronnano architecture
+# (freqmodn's, plugin/nemotronnano) serves it, on one card only.
+#
+# Checked on Windows (2026-12-20, one R9700): Chat Completions, Responses and Messages, whole and
+# streamed; thinking on; a typed tool call and a round trip; four requests at once.
+# Speed card (2026-12-20): 109.1 tok/s for one request, 305.0 total at four streams.
+#
+# Thinking is off by default. A request turns it on with "chat_template_kwargs": {"enable_thinking": true},
+# and its token budget then includes the reasoning. The template has no reasoning levels.
+#
+#   .\serve.ps1 nemotron-cascade-3-30b-iq4r-1card -Bus 3
+#
+# The model file: freqmodn/Cascade-3-30B-A3B-rad-iq4r-v4 on Hugging Face (revision c855816b5f), a
+# community conversion of NVIDIA's Nemotron-Labs-Cascade-3-30B-A3B, nmcasc-iq4r-v4.rad, 18.68 GiB
+# (20,053,101,372 bytes), SHA-256 ff16d0f3c4a161f3d0c7f2ba3876ddc9f6c2c67126f9697e6da656c8dc5897da.
+# OpenMDW License Agreement 1.1. Its model card lists the calibration data (Apache-2.0 and MIT sources).
+#
+# The card: name ONE with serve.ps1's -Bus (PCI bus) or -Device (HIP index).
+# brilliance-fetch: freqmodn/Cascade-3-30B-A3B-rad-iq4r-v4 c855816b5f35db4e4b1f42df4000122fa40307c3 nmcasc-iq4r-v4.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+models:
+  nemotron-cascade-3-30b-a3b-iq4r:
+    model: D:/models/hf/freqmodn/Cascade-3-30B-A3B-rad-iq4r-v4/nmcasc-iq4r-v4.rad
+    tp: 1
+    max-model-len: 262144
+    max-num-seqs: 4
+    kv-cache-dtype: i8
+    prefix-cache-mib: 4096
+    temp: 1.0
+    top-p: 0.95
+    chat-template-kwargs: {"enable_thinking": false}

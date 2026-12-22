@@ -88,6 +88,69 @@ const std::set<std::string>& libref_vocab() {
     return v;
 }
 
+/* The MTP head's eight LinearQ linears, and those a stock Radiance 2.11.0 conversion of Nano keeps
+ * int8 in it (issue #48's container); attn_idx_wkw and ffn_latent_out stay bf16 there. */
+struct HeadLinear { const char* leaf; bool int8; };
+const HeadLinear kHeadLinears[] = {
+    { "attn_qkv", true },       { "attn_output", true },   { "attn_idx_wq_b", true },
+    { "attn_idx_wkw", false },  { "ffn_latent_in", true }, { "ffn_latent_out", false },
+    { "ffn_up_shexp", true },   { "ffn_down_shexp", true },
+};
+
+/* A Nano IQ8R container by exact weight name, with nothing answering for a name it lacks: the nine
+ * trunk rules int8 and the rest of the trunk bf16 (`i8_trunk` off: all bf16), the head's linears
+ * under `head_prefix` ("mtp.blk.9." or the older "mtp.mtp.blk.9."), int8 as kHeadLinears says or all
+ * bf16. Both converters store the router under the doubled scope. */
+void exact_encs(RadBuilder& b, const std::string& head_prefix, bool i8_head, bool i8_trunk = true) {
+    const RadEncoding exps = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    const RadEncoding iq8r = rad_enc_iq8r(), plain = rad_enc_plain(RAD_BF16);
+    b.encs = { { "ffn_gate_up_exps", exps }, { "ffn_down_exps", exps },
+               { "=token_embd.weight", plain }, { "=output.weight", plain },
+               { "=mtp.eh_proj.weight", plain } };
+    for (int l = 0; l < 9; ++l) {
+        const std::string pre = "=blk." + std::to_string(l) + ".";
+        for (const char* n : { "gdp_in", "gdp_out", "attn_qkv", "attn_output", "attn_idx_wq_b",
+                               "ffn_up", "ffn_down", "ffn_latent_in", "ffn_up_shexp" })
+            b.encs.emplace_back(pre + n + ".weight", i8_trunk ? iq8r : plain);
+        for (const char* n : { "attn_idx_wkw", "ffn_latent_out", "ffn_down_shexp", "glm_router" })
+            b.encs.emplace_back(pre + n + ".weight", plain);
+    }
+    for (const HeadLinear& h : kHeadLinears)
+        b.encs.emplace_back("=" + head_prefix + h.leaf + ".weight",
+                            i8_head && h.int8 ? iq8r : plain);
+    b.encs.emplace_back("=mtp.mtp.blk.9.glm_router.weight", plain);
+}
+
+/* The head's linears are declared under `prefix` and only there, at their stored dtype; the names
+ * beside them (router, norms, experts) and the trunk's are the same whatever `prefix` is. */
+void check_head_names(const RadBuilder& b, const std::string& prefix, bool i8_head) {
+    const std::string other = prefix == "mtp.blk.9." ? "mtp.mtp.blk.9." : "mtp.blk.9.";
+    for (const HeadLinear& h : kHeadLinears) {
+        const RecWeight* w = find_w(b, prefix + h.leaf + ".weight");
+        if (!w) fprintf(stderr, "    no weight '%s%s.weight'\n", prefix.c_str(), h.leaf);
+        REQUIRE(w);
+        CHECK_EQ(w->d.dtype, (uint32_t)(i8_head && h.int8 ? RAD_I8 : RAD_BF16));
+        CHECK(!find_w(b, other + h.leaf + ".weight"));
+    }
+    for (const char* n : { "mtp.mtp.blk.9.glm_router.weight", "mtp.mtp.blk.9.glm_router.correction",
+                           "mtp.blk.9.attn_norm.weight", "mtp.blk.9.ffn_norm.weight",
+                           "mtp.blk.9.route_norm.weight", "mtp.blk.9.attn_idx_qnorm.weight",
+                           "mtp.blk.9.attn_idx_knorm.weight", "mtp.blk.9.ffn_latent_norm.weight",
+                           "mtp.eh_proj.weight", "blk.0.gdp_in.weight",
+                           "blk.1.ffn_up.weight", "blk.1.ffn_down.weight",
+                           "blk.3.attn_qkv.weight", "blk.3.attn_idx_wq_b.weight" }) {
+        if (!find_w(b, n)) fprintf(stderr, "    no weight '%s'\n", n);
+        CHECK(find_w(b, n));
+    }
+    /* A rank holds its own share of the experts, so ask for any of them. */
+    int experts = 0;
+    for (const RecWeight& w : b.weights) {
+        CHECK(w.name.rfind("mtp.mtp.blk.9.ffn_gate_up_exps.", 0) != 0);
+        experts += w.name.rfind("mtp.blk.9.ffn_gate_up_exps.", 0) == 0;
+    }
+    CHECK(experts > 0);
+}
+
 }  // namespace
 
 /* The release's pattern is 40 blocks: 32 GDP, 8 SDSA, 4 dense FFNs, 28 shortcut MoEs, with
@@ -411,8 +474,14 @@ TEST(mistrallarge5_refuses_unsupported_variants) {
         if (bad_field == 0) f.kv.m.head_dim = 128;
         if (bad_field == 1) f.kv.m.n_head_kv = 2;
         if (bad_field == 2) ctx.kv_dtype = RAD_I8;
-        CHECK_EQ(stderr_of_rc([&] { return mistrallarge5::declare(&b, f.meta(), &ctx); }),
-                 (int)RAD_E_UNSUPPORTED);
+        int rc = RAD_OK;
+        const std::string err =
+            stderr_of([&] { rc = mistrallarge5::declare(&b, f.meta(), &ctx); });
+        CHECK_EQ(rc, (int)RAD_E_UNSUPPORTED);
+        /* The cache refusal names the one this plugin serves. */
+        if (bad_field == 2) {
+            CHECK(err.find("set --kv-cache-dtype bf16") != std::string::npos);
+        }
     }
     /* The factor block must have room for every verified row. */
     {
@@ -640,6 +709,31 @@ TEST(mistrallarge5_serves_flash_iq8r_trunk_all_linears) {
     CHECK_PASSES(b, w);
 }
 
+/* A container converted with a scale group per linear (gdp_out at 128 of K beside the 256-group
+ * IQ8R trunk, as the Flash IQ3R-S recipe stores it so that four cards split it) is refused once
+ * and by name, on one rank and on four, before a block is declared. */
+TEST(mistrallarge5_refuses_a_gdp_out_scale_group_the_trunk_does_not_share) {
+    RadEncoding g128 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(g128.transform, "fwht128");
+    for (int world : { 1, 4 }) {
+        Chonk f;
+        f.flash();
+        RadBuilder b;
+        flash_iq8r_encs(b);
+        b.encs.insert(b.encs.begin(), { "gdp_out.", g128 });
+        RadBuildCtx ctx = build_ctx(0, world);
+        ctx.kv_dtype = RAD_BF16;
+        int rc = RAD_OK;
+        const std::string err =
+            stderr_of([&] { rc = mistrallarge5::declare(&b, f.meta(), &ctx); });
+        CHECK_EQ(rc, (int)RAD_E_UNSUPPORTED);
+        CHECK(err.find("gdp_out.weight' keeps an int8 scale per 128 columns and the trunk one "
+                       "per 256") != std::string::npos);
+        CHECK(err.find("has a scale per") == std::string::npos);
+        CHECK(b.ops.empty());
+    }
+}
+
 /* The head's part of the graph is the same at a sizing declare's smaller max_tok: the ops it
  * adds, by kind and parameter (ranges aside), at 4096 and at 256 rows. */
 TEST(mistrallarge5_mtp_head_is_the_same_at_sizing_declares) {
@@ -729,6 +823,129 @@ TEST(mistrallarge5_speculates_at_mtp_depth_three_lint_clean) {
     auto one = kit(b, std::vector<int>(3, 1), {});
     auto w = run_passes(b, mistrallarge5::step, { one.get() }, 0, 1);
     CHECK_PASSES(b, w);
+}
+
+/* The head's linears under the spelling the container holds: stock 2.11.0's `mtp.blk.N.*`, or the
+ * `mtp.mtp.blk.N.*` this plugin used to write (the shipped Nano container), bf16 in an int8 and in a
+ * bf16 trunk. Each serves and drafts. */
+TEST(mistrallarge5_reads_either_spelling_of_the_mtp_linears) {
+    Chonk f;
+    for (const std::string prefix : { "mtp.blk.9.", "mtp.mtp.blk.9." })
+    for (bool i8_trunk : { true, false })
+    for (int world : { 1, 2 })
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            exact_encs(b, prefix, false, i8_trunk);
+            RadBuildCtx ctx = build_ctx(rank, world);
+            ctx.max_spec = 3;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            CHECK_EQ(mistrallarge5::models[rank]->trunk_i8, i8_trunk);
+            check_head_names(b, prefix, false);
+            auto ver = kit(b, {}, std::vector<int>(2, 4), 40);
+            auto his = history_pass(b, *ver);
+            auto r2 = round_pass(b, 2, 2);
+            auto v = run_passes(b, mistrallarge5::step, { ver.get(), his.get(), r2.get() }, rank,
+                                world);
+            CHECK_PASSES(b, v);
+        }
+}
+
+/* Where both spellings answer, and where neither does (a conversion names its output before any map
+ * exists), the linears take stock's name. */
+TEST(mistrallarge5_names_new_mtp_linears_as_stock_does) {
+    Chonk f;
+    for (bool known : { true, false }) {
+        RadBuilder b;
+        if (known) native_encs(b);
+        else {
+            exact_encs(b, "mtp.blk.9.", false, false);
+            b.encs.erase(std::remove_if(b.encs.begin(), b.encs.end(), [](const auto& e) {
+                return e.first.rfind("=mtp.blk.9.", 0) == 0;
+            }), b.encs.end());
+        }
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 3;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        check_head_names(b, "mtp.blk.9.", false);
+    }
+}
+
+/* Issue #48: a container stock Radiance 2.11.0 converted with six of the head's linears IQ8R, over
+ * the IQ8R trunk whose own ffn_down_shexp is bf16. Each linear reads rotated int8 codes at one and
+ * two ranks, and the trunk step, the history pass and the draft rounds are lint-clean. */
+TEST(mistrallarge5_serves_a_stock_iq8r_mtp_head) {
+    Chonk f;
+    for (int world : { 1, 2 })
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            exact_encs(b, "mtp.blk.9.", true);
+            RadBuildCtx ctx = build_ctx(rank, world);
+            ctx.max_spec = 7;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            const mistrallarge5::Model& m = *mistrallarge5::models[rank];
+            CHECK(m.have_mtp);
+            CHECK_EQ(b.drafter.depth, 7);
+            check_head_names(b, "mtp.blk.9.", true);
+            for (const rad::arch::LinearQ* q : { &m.mtp_sdsa.qkv, &m.mtp_sdsa.wo, &m.mtp_sdsa.idx_wq_b,
+                                      &m.mtp_moe.fc1, &m.mtp_moe.shared.up,
+                                      &m.mtp_moe.shared.down }) {
+                CHECK(q->i8 && q->i8_rot);
+                CHECK_EQ(q->w_group, 256);
+                CHECK_EQ(std::string(q->qdt_name), std::string("i8a8h"));
+            }
+            CHECK(m.mtp_sdsa.idx_wkw.bf16);
+            CHECK(m.mtp_moe.fc2.bf16);
+            for (const auto& lay : m.layers)
+                if (lay.bl.ffn == 'E') CHECK(lay.moe.shared.down.bf16);
+            auto ver = kit(b, {}, std::vector<int>(2, 4), 40);
+            auto his = history_pass(b, *ver);
+            auto r2 = round_pass(b, 2, 2);
+            auto r3 = round_pass(b, 2, 3);
+            auto v = run_passes(b, mistrallarge5::step,
+                                { ver.get(), his.get(), r2.get(), r3.get() }, rank, world);
+            CHECK_PASSES(b, v);
+            REQUIRE(v.size() == 4);
+            /* The head's six int8 GEMMs, in the history pass and in each round. */
+            for (size_t p = 1; p < 4; ++p)
+                CHECK_EQ(count_issued(issued_ops(b, *v[p]), "gemm_nt_q"), 6);
+            auto dec = kit(b, std::vector<int>(2, 8), {});
+            auto w = run_passes(b, mistrallarge5::step, { dec.get() }, rank, world);
+            CHECK_PASSES(b, w);
+        }
+}
+
+// 1337Hero a917529abc uses 128-column rotated int8 throughout the trunk
+// and MTP projections, plus a plain int8 output shared by both passes.
+TEST(mistrallarge5_nano_int8_mtp_projection_and_latent_output) {
+    Chonk f;
+    RadEncoding rotated = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(rotated.transform, "fwht128");
+    for (int rank : { 0, 1 }) {
+        RadBuilder b;
+        exact_encs(b, "mtp.blk.9.", true);
+        for (auto& [name, enc] : b.encs) {
+            if (name == "=output.weight") enc = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+            else if (rad::arch::linear_is_iq8r(enc) || name == "=mtp.eh_proj.weight" ||
+                     name.ends_with(".ffn_latent_out.weight") ||
+                     name.ends_with(".ffn_down_shexp.weight")) enc = rotated;
+        }
+        RadBuildCtx ctx = build_ctx(rank, 2);
+        ctx.max_spec = 2;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        const auto& m = *mistrallarge5::models[rank];
+        REQUIRE(m.have_mtp);
+        CHECK(m.mtp.eh.i8_rot && m.mtp_moe.fc2.i8_rot);
+        CHECK_EQ(m.mtp.eh.w_group, 128);
+        CHECK_EQ(b.weights[m.head - 1].d.dtype, (uint32_t)RAD_I8);
+        auto ver = kit(b, {}, std::vector<int>(2, 4), 40);
+        auto his = history_pass(b, *ver);
+        auto r2 = round_pass(b, 2, 2);
+        auto v = run_passes(b, mistrallarge5::step, { ver.get(), his.get(), r2.get() }, rank, 2);
+        CHECK_PASSES(b, v);
+        REQUIRE(v.size() == 3);
+        for (size_t p = 1; p < 3; ++p)
+            CHECK_EQ(count_issued(issued_ops(b, *v[p]), "gemm_nt_q"), 8);
+    }
 }
 
 RAD_TEST_MAIN()

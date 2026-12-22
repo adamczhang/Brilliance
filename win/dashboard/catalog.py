@@ -5,11 +5,14 @@ import json
 import os
 import re
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
-from functools import cached_property
 from pathlib import Path
 from urllib.parse import quote
+
+import repo_aliases
 
 
 MODEL_ENTRY = re.compile(r"^ {2}([^\s#][^:]*):\s*(?:#.*)?$")
@@ -18,6 +21,9 @@ FETCH = re.compile(
     r"^[ \t]*#[ \t]*brilliance-fetch(?P<kind>-draft|-template|-sidecar|-adapter)?[ \t]*:"
     r"[ \t]*([\w.-]+/[\w.-]+)[ \t]+([\w./-]+)(?:[ \t]+([\w./-]+))?(?:[ \t]+(\[archived\]))?[ \t]*$", re.M
 )
+# A fact about the model file that Desktop shows with the profile and in its download review, with a link to
+# the model card it comes from: "# brilliance-note: <Hugging Face URL> <text>".
+NOTE = re.compile(r"^# brilliance-note: (https://huggingface\.co/[\w./-]+) (\S.{0,299})$", re.M)
 DOCUMENTED_MODEL = re.compile(
     r"^# The model file: ([\w.-]+/[\w.-]+) on Hugging Face"
     r"(?: \(revision ([0-9a-f]{7,40})\))?", re.M
@@ -43,6 +49,14 @@ REPORT_MAJOR = 1
 UTC_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z")
 # Byte counts the Desktop passes on are integers in [0, 2^53): exact in JavaScript. Anything else is unknown.
 SAFE_INTEGER = 2**53
+# The session's machine reading (Catalog.read_budget) runs outside any request, one reader at a time. A failed
+# reading is tried again after each of these waits in turn (seconds), then not again this session. A caller that
+# needs the reading (a launch) waits at most BUDGET_WAIT_S for one in flight, well inside the page's 12 s request
+# limit, then uses the host estimates; the engine's own admission still decides at launch.
+BUDGET_RETRY_S = (15, 30, 60, 120, 300)
+BUDGET_WAIT_S = 5
+# Catalog.profiles' default: wait for the machine reading (Catalog.budget) instead of using what is known now.
+WAIT_FOR_BUDGET = object()
 
 
 def utc_stamp(value):
@@ -139,7 +153,7 @@ def report_facts(report):
 
 
 def machine_budget(exe):
-    """Read the engine's byte counts once per Desktop session, without loading HIP."""
+    """Read the engine's byte counts without loading HIP (Catalog.read_budget runs it; None on any failure)."""
     try:
         if not exe or not exe.is_file():
             return None
@@ -322,7 +336,7 @@ def family_and_variant(entries, recommendations):
 # These opt-in downloads have no setup recommendation from which to get a
 # size hint. Only apply the hint to the pinned revision and file.
 EXPERIMENTAL_BYTES = {
-    ("640356d15c98956f79b83c9803dcb6bfc53be5c5", "nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad"): 54682120192,
+    ("65e6540f35e0cd196385f21a917ae71ea6d92256", "nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad"): 54690541568,
     ("68675b76221ad90de109982d763fd0b489ea6e60", "nemochonk-flash-422b-a24b-preview-iq8r.rad"): 246696266440,
 }
 
@@ -503,9 +517,14 @@ def companion_plan(text, downloads, folder, store, win, drafting="default"):
                 roots.append(Path(hf[0] + "/hf"))
             if folder and len(folder.parents) >= 2:
                 roots.append(folder.parents[1])
+            names = repo_aliases.names(source["repo"])
             for root in roots:
                 if root:
-                    found = existing(Path(root) / source["repo"] / source["file"], True)
+                    found = existing(Path(root) / names[0] / source["file"], True)
+                    # A renamed repository (repo_aliases): the same file under an old name's folder.
+                    for old in names[1:]:
+                        if not found and repo_aliases.checked(Path(root) / old, old, source["file"]):
+                            found = existing(Path(root) / old / source["file"], True)
                     if found:
                         break
         if not found and not adapter:
@@ -513,9 +532,9 @@ def companion_plan(text, downloads, folder, store, win, drafting="default"):
             if beside and kind == "template":
                 found = existing(beside)
             if not found and store and source and source["file"]:
-                dest = Path(store) / source["repo"]
-                manifest = ".hfget-manifest-" + re.sub(r"[\\/]", "_", source["file"])
-                if existing(dest / manifest):
+                # A complete fetch under any name of a renamed repository, the current name first.
+                dest = repo_aliases.held_folder(store, source["repo"], source["file"])
+                if dest:
                     found = existing(dest / source["file"])
             if not found and beside and kind == "sidecar":
                 found = existing(beside)
@@ -577,12 +596,22 @@ class Profile:
                 except (OSError, ValueError):
                     pass
                 if selected is None:
+                    # A renamed repository (repo_aliases): the configured path's file under its other name.
+                    renamed = repo_aliases.copy_under_other_name(target)
+                    try:
+                        selected = local_path(renamed) if renamed else None
+                    except (OSError, ValueError):
+                        selected = None
+                if selected is None:
                     candidates = []
                     # The repository layout is more specific than a same-named root file.
                     repo_file = target.replace("\\", "/").split("/hf/", 1)
                     for root in roots:
                         if primary:
-                            candidates.append(root / primary["repo"] / (primary["file"] or filename))
+                            names = repo_aliases.names(primary["repo"])
+                            candidates.append(root / names[0] / (primary["file"] or filename))
+                            candidates.extend(root / old / (primary["file"] or filename) for old in names[1:]
+                                              if repo_aliases.checked(root / old, old, primary["file"] or filename))
                         if len(repo_file) == 2:
                             candidates.append(root / repo_file[1])
                         candidates.append(root / filename)
@@ -626,7 +655,9 @@ class Profile:
         ppc = bool(PROCESS_PER_CARD.search(text))
         visible = 1 if ppc else ranks
         room = self.budget["rooms"].get(visible) if self.budget else None
-        return {"title": self.title, "source": self.source, "entries": entries, "host_bytes": host_bytes,
+        note = NOTE.search(text)
+        return {"title": self.title, "source": self.source, "entries": entries,
+                "note": {"url": note[1], "text": note[2]} if note else None, "host_bytes": host_bytes,
                 "host_estimated": self.budget is None, "host_pool_mib": pool,
                 "pin_room": room, "pin_ranks": ranks if ppc else 1,
                 "download_gib": download_gib,
@@ -687,6 +718,7 @@ def index_models(models):
 class Catalog:
     def __init__(self, win, user, configured_dirs=(), desktop=False, exe=None):
         self.win = win
+        self._checkout_recommendations = None
         self.exe = exe
         self.model_scan = None
         settings = {}
@@ -708,6 +740,14 @@ class Catalog:
                                 str(user / "models"), str(win / "models"))
         self.user = user
         self.stores = {}
+        # The machine reading: "unread", "reading", "read", "failed" (retry_at says when, None for never) or
+        # "none" (no engine to ask). Only the reader thread and the setter change the budget.
+        self._budget = None
+        self._budget_state = "unread"
+        self._budget_lock = threading.Lock()
+        self._budget_reader = None
+        self._budget_failures = 0
+        self._budget_retry_at = None
 
     def store_for(self, name):
         # A reviewed destination belongs to one profile. Changing the configured
@@ -722,9 +762,69 @@ class Catalog:
                     pass
         return self.download_root
 
-    @cached_property
+    @property
     def budget(self):
-        return machine_budget(self.exe)
+        """The engine's byte counts, or None (host estimates). Waits up to BUDGET_WAIT_S for a reading in flight,
+        starting the session's first one; it never starts a retry, so a failed reading costs a launch nothing."""
+        return self.read_budget(wait=BUDGET_WAIT_S)[0]
+
+    @budget.setter
+    def budget(self, value):
+        with self._budget_lock:
+            self._budget, self._budget_state = value, "read"
+
+    def read_budget(self, *, wait=0, retry=False):
+        """(budget, state) without holding up the caller beyond `wait` seconds. Starts the session's first
+        machine reading, and with `retry` a failed one whose wait (BUDGET_RETRY_S) has passed, in a background
+        thread; never two at once. state is what the Desktop shows: "reading", "read" or "unavailable"."""
+        with self._budget_lock:
+            reader = self._budget_reader
+            if reader is None and (self._budget_state == "unread" or retry and self._retry_due()):
+                if not self.exe or not self.exe.is_file():
+                    self._budget_state = "none"
+                else:
+                    reader = self._budget_reader = threading.Thread(
+                        target=self._read_budget, name="machine-budget", daemon=True)
+                    self._budget_state = "reading"
+                    reader.start()
+        if wait and reader is not None:
+            reader.join(wait)
+        with self._budget_lock:
+            return self._budget, self._public_state()
+
+    def budget_state(self):
+        """read_budget's state, starting nothing."""
+        with self._budget_lock:
+            return self._public_state()
+
+    def budget_retry_due(self):
+        """Whether read_budget(retry=True) would start a reading now."""
+        with self._budget_lock:
+            return self._budget_reader is None and self._retry_due()
+
+    def _retry_due(self):
+        return (self._budget_state == "failed" and self._budget_retry_at is not None
+                and time.monotonic() >= self._budget_retry_at)
+
+    def _public_state(self):
+        return {"unread": "reading", "reading": "reading", "read": "read"}.get(self._budget_state, "unavailable")
+
+    def _read_budget(self):
+        budget = None
+        try:
+            budget = machine_budget(self.exe)
+        finally:
+            with self._budget_lock:
+                self._budget_reader = None
+                if budget is not None:
+                    # A later success replaces the host estimates.
+                    self._budget, self._budget_state = budget, "read"
+                elif self._budget_state != "read":
+                    self._budget_failures += 1
+                    waits = BUDGET_RETRY_S
+                    self._budget_retry_at = (time.monotonic() + waits[self._budget_failures - 1]
+                                             if self._budget_failures <= len(waits) else None)
+                    self._budget_state = "failed"
 
     def roots(self):
         found = []
@@ -740,6 +840,7 @@ class Catalog:
         return found
 
     def recommendations(self):
+        stamp = None
         path = self.win / "libexec/brilliance/recommended.json"
         if path.is_file():
             try:
@@ -748,8 +849,21 @@ class Catalog:
                 return {}
         elif (self.win / "tools/recommended_quants.py").is_file():
             # The checkout uses the same generator that creates the ZIP's recommended.json.
-            spec = importlib.util.spec_from_file_location(
-                "recommended_quants", self.win / "tools/recommended_quants.py")
+            generator_path = self.win / "tools/recommended_quants.py"
+            inputs = [generator_path, self.win.parent / "README.md", self.win / "tools/profile-scope.json",
+                      self.win / "libexec/repo-aliases.json", *sorted((self.win / "profiles").glob("*.yaml"))]
+            stamps = []
+            for source in inputs:
+                try:
+                    stamps.append((source, source.stat().st_mtime_ns))
+                except OSError:
+                    # An optional file may be missing or a checkout may be changing.
+                    continue
+            stamp = tuple(stamps)
+            cached = self._checkout_recommendations
+            if cached and cached[0] == stamp:
+                return cached[1].copy()
+            spec = importlib.util.spec_from_file_location("recommended_quants", generator_path)
             generator = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(generator)
             data, _ = generator.setup_list(self.win.parent)
@@ -759,11 +873,16 @@ class Catalog:
         first = data.get("first_test")
         if isinstance(first, dict) and isinstance(first.get("profile"), str):
             entries.setdefault(first["profile"], first)
+        if stamp is not None:
+            self._checkout_recommendations = stamp, entries.copy()
         return entries
 
-    def profiles(self, recommendations=None, *, sources_out=None):
+    def profiles(self, recommendations=None, *, sources_out=None, budget=WAIT_FOR_BUDGET):
+        """Every profile, with `budget` for its memory figures: by default the machine reading (Catalog.budget)."""
         if recommendations is None:
             recommendations = self.recommendations()
+        if budget is WAIT_FOR_BUDGET:
+            budget = self.budget
         items = {}
         sources = (
             (self.win / "profiles", "", "Built-in"),
@@ -784,7 +903,7 @@ class Catalog:
                         title = profile_title(text, path.stem)
                     except (OSError, UnicodeError):
                         title = path.stem
-                items[name] = Profile(path, title, source, recommendation.get("download_gib"), self.budget)
+                items[name] = Profile(path, title, source, recommendation.get("download_gib"), budget)
         titles = {name: profile.title for name, profile in items.items()}
         for name, profile in items.items():
             if profile.title == profile.path.stem and name != "sandbox":
@@ -821,14 +940,19 @@ class Catalog:
                 source, info["downloads"], Path(detected).parent if detected else None, store, self.win)
         return info
 
-    def list(self):
+    def list(self, budget=None, reading=None):
+        """The catalog, never waiting on the machine reading: by default it uses what is known now, and
+        "memory_reading" says whether the memory figures come from it ("read"), may still ("reading") or not
+        ("unavailable": host estimates)."""
+        if reading is None:
+            budget, reading = self.read_budget()
         roots = self.roots()
         models = self.model_scan.catalog() if self.model_scan else []
         models_by_name = index_models(models)
         recommendations = self.recommendations()
         texts = {}
         entries = []
-        for name, profile in self.profiles(recommendations, sources_out=texts).items():
+        for name, profile in self.profiles(recommendations, sources_out=texts, budget=budget).items():
             if name == "sandbox":
                 continue
             try:
@@ -848,7 +972,7 @@ class Catalog:
         custom = f"custom/{self.default_profile}"
         default = custom if custom in names else self.default_profile
         return {"profiles": entries, "local_models": models, "roots": [str(r) for r in roots], "drives": drives,
-                "default_profile": default, "download_root": self.download_root}
+                "default_profile": default, "download_root": self.download_root, "memory_reading": reading}
 
 
 def browse(raw):

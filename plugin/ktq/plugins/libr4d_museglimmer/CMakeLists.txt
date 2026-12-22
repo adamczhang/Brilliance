@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# Modified for Brilliance on Windows: the GPU test has no timeout.
+# Modified for Brilliance on Windows: the schema probe module is not built on Windows; the GPU test has no timeout.
 # libr4d_museglimmer -- RDNA4 (gfx12xx) OOT delta kernel library for Meta Muse Glimmer 1.0 / 1.5 (ABI 52).
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
@@ -10,6 +10,10 @@ if(NOT COMMAND rad_add_plugin)
   project(libr4d_museglimmer LANGUAGES CXX)
   find_package(radiance 52 REQUIRED)
   rad_plugin_defaults()
+  option(KTQ_BUILD_TESTS "Build host and device unit tests" ON)
+  if(KTQ_BUILD_TESTS)
+    enable_testing()
+  endif()
   option(KTQ_BUILD_HIP "Build HIP device kernels when ROCm gfx12 is available" ON)
   if(KTQ_BUILD_HIP AND RAD_HIP_FOUND AND NOT (DEFINED RAD_WITH_HIP AND RAD_WITH_HIP STREQUAL "OFF"))
     rad_plugin_gpu_targets(R4D_GPU_TARGETS "^gfx12")
@@ -34,10 +38,42 @@ endif()
 
 find_library(R4D_MUSE_LIBM m)
 
+# Brilliance: the schema probe module is not built on Windows, as in libr4d_bailing.
+if(KTQ_BUILD_TESTS AND NOT WIN32)
+  add_library(libr4d_museglimmer_schema_probe MODULE
+    tests/libr4d_museglimmer_schema_probe.cpp
+    r4d_rows.cpp
+    r4d_shapes.cpp
+  )
+  set_target_properties(libr4d_museglimmer_schema_probe PROPERTIES PREFIX "")
+  target_include_directories(libr4d_museglimmer_schema_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(libr4d_museglimmer_schema_probe PRIVATE radiance::abi)
+  if(R4D_MUSE_LIBM)
+    target_link_libraries(libr4d_museglimmer_schema_probe PRIVATE ${R4D_MUSE_LIBM})
+  endif()
+
+  if(NOT R4D_BUILD_HIP)
+    add_executable(libr4d_museglimmer_claim_test tests/libr4d_museglimmer_claim_test.cpp)
+    target_include_directories(libr4d_museglimmer_claim_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    if(TARGET ktq_test_headers)
+      target_link_libraries(libr4d_museglimmer_claim_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
+    else()
+      target_include_directories(libr4d_museglimmer_claim_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../common/tests)
+      target_link_libraries(libr4d_museglimmer_claim_test PRIVATE radiance::abi ${CMAKE_DL_LIBS})
+    endif()
+    add_test(NAME libr4d_museglimmer_claim_test
+      COMMAND libr4d_museglimmer_claim_test $<TARGET_FILE:libr4d_museglimmer_schema_probe>)
+    set_tests_properties(libr4d_museglimmer_claim_test PROPERTIES LABELS "host;unit;fast")
+  endif()
+endif()
+
 if(R4D_BUILD_HIP)
   set(R4D_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_muse_qk_norm_rope_kv.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_muse_elem.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_muse_attn_gate.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_muse_tail.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_muse_ar_sandwich.hip
   )
   set_source_files_properties(${R4D_SRC} PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")

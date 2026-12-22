@@ -59,7 +59,7 @@ __device__ __forceinline__ void r4d_chain_flush_scalar() {
 
 // The record, or null where it is not the engine's. Read from the argument segment (scalar loads)
 // at both ends of the kernel, so nothing is held across the body: a register-heavy body (the
-// split-KV decode attention) would otherwise pay for the pointer.
+// split-KV decode attention or group router) would otherwise spill SGPRs for the pointer.
 __device__ __forceinline__ const R4dChainRec* r4d_chain_rec() {
     const R4dChainRec* r = (const R4dChainRec*)((const char*)__builtin_amdgcn_kernarg_segment_ptr() +
                                                 RAD_CHAIN_KARG_OFF);
@@ -162,13 +162,16 @@ __device__ __forceinline__ void r4d_chain_wait_vec() { r4d_chain_wait_impl<true>
 __device__ __forceinline__ void r4d_chain_wait_vec() { r4d_chain_wait_impl<false>(); }
 #endif
 
-// After the block's last write: release, then one add a block.
+// After the block's last write: release, then one add a block. Cache r->ctr before
+// __syncthreads() so LLVM does not emit a redundant s_load_b64 behind the barrier (upstream #1414)
+// while keeping r4d_chain_rec() pointer-returning to prevent cross-body SGPR CSE spills.
 __device__ __forceinline__ void r4d_chain_done() {
     const R4dChainRec* r = r4d_chain_rec();
     if (!r) return;
+    unsigned long long* const ctr = r->ctr;
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
-        __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_fetch_add(ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
 #endif  /* __HIP__ */

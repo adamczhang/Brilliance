@@ -1,6 +1,8 @@
 role	path	reason
 base	libr4d/r4d.h	Transitive header
 base	libr4d/r4d_args.h	Transitive header
+base	libr4d/r4d_attn_args.h	Transitive header
+base	libr4d/r4d_attn_gqa3.h	Transitive header
 base	libr4d/r4d_ds41_elem.h	Transitive header
 base	libr4d/r4d_ds41_elem.inc	Included declarations or shapes
 base	libr4d/r4d_ds41_elem_shapes.inc	Included declarations or shapes

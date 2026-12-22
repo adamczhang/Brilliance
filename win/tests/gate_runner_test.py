@@ -195,6 +195,17 @@ def main():
           and "new_device_test" in gate(rec, "suite")["reason"])
     p, rec = run(tmp, "fail-for", plan, {"evidence": {"suite": {"log": good_log, "for": OLD_COMMIT}}}, zpath)
     check("a log the inputs give for another candidate fails", rec and gate(rec, "suite")["verdict"] == "fail")
+    # A release kit rehearsal's logs (step 4 on the previous release's ZIP) are never evidence for a candidate:
+    # refused by their REHEARSAL line, and by a "<ver>-rehearsal" run folder in the path.
+    marked_log = write(os.path.join(logs, "suite-rehearsal-marked.log"), "REHEARSAL step 4 on the previous release's ZIP\n"
+                       + SUITE_LOG)
+    p, rec = run(tmp, "fail-rehearsal-line", plan, {"evidence": {"suite": {"log": marked_log}}}, zpath)
+    check("a log with a REHEARSAL line fails, named", rec and gate(rec, "suite")["verdict"] == "fail"
+          and "rehearsal" in gate(rec, "suite")["reason"], rec and gate(rec, "suite")["reason"])
+    folder_log = write(os.path.join(logs, "9.9.9-test-rehearsal", "suite.log"), SUITE_LOG)
+    p, rec = run(tmp, "fail-rehearsal-folder", plan, {"evidence": {"suite": {"log": folder_log}}}, zpath)
+    check("a log from a rehearsal run folder fails", rec and gate(rec, "suite")["verdict"] == "fail"
+          and "rehearsal" in gate(rec, "suite")["reason"], rec and gate(rec, "suite")["reason"])
     tz, tpkg, _ = make_candidate(os.path.join(tmp, "tampered"), tamper=True)
     p, rec = run(tmp, "fail-manifest", base_plan([]), None, tz, tpkg)
     check("a changed file fails the manifest gate", rec and gate(rec, "manifest")["verdict"] == "fail"

@@ -7,15 +7,12 @@ The model runs in the server process; the nodes hold no model and no VRAM.
 """
 from __future__ import annotations
 
-import asyncio
-import functools
 import json
 import logging
 import os
 import time
 
 import folder_paths
-import requests
 import torch
 from comfy_api.latest import Types, io, ui
 from comfy_api.input_impl import VideoFromFile
@@ -26,10 +23,10 @@ try:
 except ImportError:  # outside ComfyUI
     PromptServer = None
 
-from .radiance_client import (LOG, MAX_SEED, Client, Pace, RadianceError, audio_from_wav,
-                              caps_of, chat_request, chat_text, image_request,
-                              image_tensor_from_png, leading, mask_png, png_from_image_tensor,
-                              progress_line, proxy_target, rgba_png, shape_request,
+from .radiance_client import (LOG, MAX_SEED, Client, ListError, ListFetcher, Pace,
+                              RadianceError, audio_from_wav, caps_of, chat_request, chat_text,
+                              image_request, image_tensor_from_png, leading, mask_png,
+                              png_from_image_tensor, progress_line, rgba_png, shape_request,
                               speech_request, video_request)
 
 KEEPALIVE_SECONDS = 30.0
@@ -544,34 +541,22 @@ NODE_DISPLAY_NAME_MAPPINGS = {
 
 # ---------------------------------------------------------------- list routes
 # The model and adapter lists reach the browser through ComfyUI itself, so server_url is the
-# address as seen from the ComfyUI host, and the radiance server needs no CORS setting.
+# address as seen from the ComfyUI host, and the radiance server needs no CORS setting. They ask
+# only the servers in the ComfyUI host's RADIANCE_SERVERS (radiance_client.configured_servers).
 
-PROXY_TIMEOUT = 8.0
-
-
-def _proxy_error(status, message):
-    return web.json_response({"error": {"message": message}}, status=status)
+_lists = ListFetcher()
 
 
 async def _proxy(kind, request):
-    """GET <server_url>/v1/models or /v1/loras?model=ID and hand back its status and body as
-    they are; 400 for a request proxy_target refuses, 502 when the server cannot be reached."""
+    """Hand back a configured server's /v1/models or /v1/loras?model=ID, status and body as they
+    are, or the reason there is none (ListError's status) in the server's own error shape."""
     query = request.rel_url.query
-    server_url = query.get("server_url")
     try:
-        url = proxy_target(kind, server_url, query.get("model"))
-    except ValueError as e:
-        return _proxy_error(400, str(e))
-    get = functools.partial(requests.get, url, timeout=PROXY_TIMEOUT, allow_redirects=False)
-    try:
-        r = await asyncio.get_running_loop().run_in_executor(None, get)
-    except requests.RequestException as e:
-        base = str(server_url).strip().rstrip("/")
-        logging.warning(f"[{LOG}] cannot reach {url}: {e}")
-        return _proxy_error(502, f"cannot reach the radiance server at {base}: {e}")
-    mime = r.headers.get("Content-Type", "").split(";")[0].strip().lower()
-    is_json = mime == "application/json" or mime.endswith("+json")
-    return web.Response(body=r.content, status=r.status_code,
+        status, body, is_json = await _lists.get(kind, query.get("server_url"), query.get("model"))
+    except ListError as e:
+        logging.warning(f"[{LOG}] {kind} list: {e}")
+        return web.json_response({"error": {"message": str(e)}}, status=e.status)
+    return web.Response(body=body, status=status,
                         content_type="application/json" if is_json else "text/plain")
 
 

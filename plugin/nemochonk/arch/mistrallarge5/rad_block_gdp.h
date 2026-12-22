@@ -301,7 +301,8 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         return RAD_E_INVAL;
 
     const char* on = nm.f("blk.%d.gdp_out", l);
-    RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
+    /* Brilliance: the model may have probed it already (mistrallarge5.cpp, check_trunk_group). */
+    if (!out.mapped) RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
     if (!out.reads_x) RAD_ARCH_TRY(q_o.declare(b, g, w.o, zd));
     RAD_ARCH_TRY(out.declare(b, nm, g, on, g.n_embd, zd, RAD_SHARD_COL, grp, { s.wo }, w.o,
                              w.out));

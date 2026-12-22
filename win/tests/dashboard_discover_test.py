@@ -285,7 +285,10 @@ class BadgeTests(unittest.TestCase):
                  "swift1.5-qwen3.8-next-flash-fp8": "flashnext", "qwen3.8-27b-iq2r-v4": "qwen27",
                  "gemma4-31b-a4": "gemma4", "deepseek-v4.1-flash": "deepseek41", "hy4-flash-exl3": "hy4",
                  "ling-3.0-flash-sante-w4a8": "ling", "inkling-2-mini": "inkling2", "embeddinggemma-2": "embeddinggemma",
-                 "nemotron-3.5-bolt-74b": "nemotron", "cyber-frost-35b-iq8r": None}
+                 "nemotron-3.5-bolt-74b": "nemotron",
+                 "nemotron-labs-cascade-3-30b-a3b-radiance-iq6r": "nemotron-cascade", "nmcasc-iq4r-v4.rad": "nemotron-cascade",
+                 "cascade-3-30b-a3b-rad-iq4r-v4": "nemotron-cascade", "hc-cascade-v4.0-qwen4-35b-a3b": "qwen4-35b",
+                 "cyber-frost-35b-iq8r": None}
         for text, key in cases.items():
             with self.subTest(text=text):
                 found = family(text)
@@ -457,7 +460,7 @@ class DashboardDiscoverTests(DashboardFixture):
         (package / "share/radiance/architectures/relicy2k.dll").touch()
         profiles = self.app.catalog_view()["profiles"]
         item = next(p for p in profiles if p["profile"] == name)
-        repo = "dad-vibes/Relic-Y2K-20B-Chat-IQ8R-V4-rad"
+        repo = "dad-vibes/ChatY2K-IQ8R-V4-Radiance"
         file = "relic-y2k-20b-chat-iq8r-v4.rad"
         revision = "bfd2e2d36329f412dee3700325c81f053902ef8d"
         self.assertEqual((item["gpus"], item["entries"][0]["id"]), (1, "relicy2k"))
@@ -491,7 +494,7 @@ class DashboardDiscoverTests(DashboardFixture):
         name = "nemochonk-nano-2card"
         repo = "1337Hero/nemochonk-nano-native-radiance"
         file = "nemochonk-nano-iq8r.rad"
-        revision = "438fad5e92cefd912a5bb40d7d92f74036739767"
+        revision = "a917529abc0e5ae385d600b3dcab8bd0980ad584"
         win = Path(__file__).resolve().parents[1]
         source = (win / f"profiles/{name}.yaml").read_text(encoding="utf-8")
         package = self.root / "package"
@@ -525,9 +528,9 @@ class DashboardDiscoverTests(DashboardFixture):
     def test_nemochonk_experiments_only_offer_the_pinned_text_profiles(self):
         cases = (
             ("nemochonk-nano-ktq", 2, "NemoChonk Nano KTQ", "nemochonk_ktq",
-             "keptn/nemochonk-nano-95B-a7b-preview-ktq", "640356d15c98956f79b83c9803dcb6bfc53be5c5",
-             "nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad", 54682120192,
-             "8de4de44371e683b5d982efcbd48c0d64bd3b167410e77bef17eb16a6125ab4f"),
+             "keptn/nemochonk-nano-95B-a7b-preview-ktq", "65e6540f35e0cd196385f21a917ae71ea6d92256",
+             "nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad", 54690541568,
+             "5ba3772fe486b935efce5634945a98013bbcac7b2f8b65cf9a4af8a81f9c8412"),
             ("nemochonk-flash", 4, "NemoChonk Flash", "mistrallarge5",
              "EuLocal-Ai/NemoChonk-Flash-422B-A24B-IQ8R-Radiance", "68675b76221ad90de109982d763fd0b489ea6e60",
              "nemochonk-flash-422b-a24b-preview-iq8r.rad", 246696266440,

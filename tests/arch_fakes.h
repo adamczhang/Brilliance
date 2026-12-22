@@ -161,6 +161,9 @@ struct RadBuilder {
     /* The image generator's declaration (rad_declare_generator), if any. */
     RadGeneratorDecl generator{};
     std::string      generator_name;
+    /* The image filter's declaration (rad_declare_image_filter), if any. */
+    RadImageFilterDecl filter{};
+    std::string        filter_name;
     /* rad_gen_recommend's steps and guidance; steps 0 when not called. */
     int64_t rec_steps[2] = { 0, 0 };
     double  rec_cfg[2] = { -1.0, -1.0 };
@@ -173,9 +176,13 @@ struct RadBuilder {
     struct LoraAliasRec { std::string native, from, to; int64_t from_lo, from_hi, to_lo; };
     std::vector<LoraAliasRec> lora_aliases;
 
-    /* What rad_weight_encoding answers: the first entry whose key the source name contains. Empty
-     * means no model, so every weight is plain in its declared dtype. */
+    /* What rad_weight_encoding answers: the first entry whose key the source name contains, or
+     * equals where the key starts with '=' (a container's exact name: `mtp.blk.9.x` is also a
+     * substring of `mtp.mtp.blk.9.x`). Empty means no model, so every weight is plain in its
+     * declared dtype. */
     std::vector<std::pair<std::string, RadEncoding>> encs;
+    /* As rad-convert: rad_weight_encoding answers RAD_E_NOTFOUND for a name with no map yet. */
+    bool encs_after_map = false;
     std::map<std::string, std::vector<int64_t>> shapes;  /* optional unsharded shapes by exact name */
     /* rad_weight_pad_cols: weight name -> the stored column count it may be padded from. */
     std::map<std::string, int64_t> pad_cols;
@@ -233,8 +240,16 @@ extern "C" rad_weight rad_decl_weight(RadBuilder* b, const char* name, const Rad
 
 extern "C" int rad_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape,
                                    uint32_t* rank) {
+    if (b->encs_after_map && source) {
+        bool mapped = false;
+        for (const RecMap& mp : b->maps) mapped = mapped || mp.declared == source;
+        if (!mapped) return RAD_E_NOTFOUND;
+    }
     for (const auto& [key, e] : b->encs) {
-        if (!source || !std::strstr(source, key.c_str())) continue;
+        if (!source) continue;
+        if (key[0] == '=' ? key.compare(1, std::string::npos, source) != 0
+                          : !std::strstr(source, key.c_str()))
+            continue;
         *out = e;
         if (shape || rank) {
             const auto it = b->shapes.find(source);
@@ -447,6 +462,14 @@ extern "C" int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d) {
     if (!b || !d || !d->image_out || b->logits || b->pooled) return RAD_E_INVAL;
     b->generator = *d;
     b->generator_name = d->name ? d->name : "";
+    return RAD_OK;
+}
+
+/* An image filter's declaration, recorded whole; it too excludes logits. */
+extern "C" int rad_declare_image_filter(RadBuilder* b, const RadImageFilterDecl* d) {
+    if (!b || !d || !d->image_out || b->logits || b->pooled) return RAD_E_INVAL;
+    b->filter = *d;
+    b->filter_name = d->name ? d->name : "";
     return RAD_OK;
 }
 

@@ -1,0 +1,41 @@
+# Brilliance profile: NemoChonk Flash 422B IQ3R-S (Pearcenator)
+# EXPERIMENTAL. 4 x 32 GiB RDNA4, one text session, drafting disabled.
+# Experts beyond VRAM, 12 GiB pinned and 16 GiB ordinary RAM load from the local SSD.
+# Served by the RadianceTP4-Lab plugin (plugin/tp4lab), chosen only by the directive below.
+# Checked 2026-12-20 on four R9700s with one load: a chat, a streamed chat, a sampled chat, a tool call and
+# a 580-token prompt all answered correctly. Peak VRAM 29.59 GiB a card (28.10 on one card run with 3 GiB
+# reserved instead of 1.5), lowest available RAM 66.65 GiB of 100 GiB free at the start, ready in 26 s.
+# Longer contexts, more sessions, drafting and speed are untested. See plugin/tp4lab/STATUS.md.
+# Mistral 5 Ecosystem Open-Weight License. See docs/NEMOCHONK.md.
+# SHA-256 f501b567b596517bed9800bd04776d04fcb2ac37c88e020aa5042aab4c95f1a6
+# brilliance-fetch: Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD ded7cfb2b05b68c09e4198e7480dbb937a2c9e5c nemochonk-flash-422b-iq3r-s.rad
+# brilliance-plugin: tp4lab
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: nano_r4d,libr4d,libgeneric,libavx,libref
+  process-per-card: false
+memory:
+  gpu-headroom-mib: 1536
+scheduler:
+  load-timeout: 1200s
+models:
+  nemochonk-flash-iq3r:
+    model: D:/models/hf/Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD/nemochonk-flash-422b-iq3r-s.rad
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 12288
+    expert-ram-mib: 16384
+    weights-disk-tier: true
+    max-model-len: 16384
+    max-num-seqs: 1
+    max-num-batched-tokens: 256
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 0
+    mm-max-patches: 0
+    temp: 0.7
+    top-p: 0.95
+    reasoning-effort: low
+    reasoning-effort-budgets: {"low":{"max-tokens":128}}

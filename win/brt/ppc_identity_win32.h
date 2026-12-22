@@ -440,6 +440,18 @@ inline bool requires_binding(const rad::Config& c) {
           c.draft_verify_traversal || c.kv_cache_dtype == "fp8"));
 }
 
+// Radiance 2.12.0 turned --draft-hybrid on by default. A drafting launch that only the bound path
+// can serve was proved with it off, so a profile that does not name it keeps it off. An explicit
+// on stays, and ds1214() refuses it. Call after every parse, before the binding checks.
+inline bool default_hybrid_off(rad::Config& c) {
+    if (c.n_spec <= 0 || !c.draft_hybrid || c.given.count("--draft-hybrid") || !requires_binding(c))
+        return false;
+    c.draft_hybrid = false;
+    return true;
+}
+inline constexpr char kHybridOff[] =
+    "process-per-card: the profile does not set draft-hybrid; DS1214 drafting runs with it off";
+
 inline const Layout* dspark_layout(const rad::Config& c) {
     static const Layout coupled{kModel, L"deepseek41.dll", kModelBytes,
         {L"libr4d.dll", L"libgeneric.dll", L"spechub.dll", L"libref.dll"}};
@@ -466,7 +478,9 @@ inline bool ds1214(const rad::Config& c) {
     if (!c.plugin_options.empty() || !c.weight_sidecar.empty() || !c.prefill_model.empty() ||
         !c.draft_model.empty() || (c.kv_cache_dtype != "bf16" && c.kv_cache_dtype != "fp8") ||
         c.draft_verify_block || c.draft_depth_adaptive || c.draft_window != rad::DraftWindow::Fixed ||
-        c.draft_suffix || c.draft_hybrid || c.draft_hybrid_max || c.draft_depth0 ||
+        /* Radiance 2.12.0 turns --draft-hybrid on by default. With no draft head (n_spec 0) the
+         * scheduler turns it off, so only a drafting run must have it off, as its proofs ran. */
+        c.draft_suffix || (c.draft_hybrid && c.n_spec > 0) || c.draft_hybrid_max || c.draft_depth0 ||
         c.draft_max_lanes || c.draft_min_accept != 0 || c.draft_short_from > 0 ||
         c.spec_ngram || c.dspark_walk || c.pipe_remote_drafter || !c.debug_draft_oracle.empty()) return false;
     if (c.n_spec == 0)

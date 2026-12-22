@@ -260,10 +260,29 @@ ADLX is not used; its SDK licence does not allow an open-source engine to carry 
 ## gguf-on-radiance
 
 The Flash-Next Coder importer, architecture and opt-in GPU plugin come from
-[zzpanic/gguf-on-radiance v0.1.1](https://github.com/zzpanic/gguf-on-radiance/tree/621c09f1c4c5efcd3fb9c84874faab1214d135af).
+[zzpanic/gguf-on-radiance v0.1.4](https://github.com/zzpanic/gguf-on-radiance/tree/5c1c150f6d1cac50ea624f7ad30ebc045aac07ab).
 See `gguf-on-radiance.LICENSE` (Apache-2.0), `gguf-on-radiance.NOTICE`,
 `gguf-on-radiance.radiance.NOTICE`, `gguf-on-radiance.ggml.LICENSE` (MIT)
 and `gguf-on-radiance.THIRD_PARTY.md` for copied and adapted code.
+
+## RadianceTP4-Lab
+
+`share\radiance-tp4lab\architectures\mistrallarge5.dll`, the experimental architecture plugin for the
+NemoChonk Flash 422B IQ3R-S container, adapts Pearcenator's RadianceTP4-Lab
+(https://github.com/Pearcenator/RadianceTP4-Lab, `main` at
+`871d5a108c57b4567c498235166fddc50e244142`), Apache-2.0, on hazyumps's NemoChonk plugin. The fork is based
+on Radiance v2.11.0: its `LICENSE` is the same text as the `LICENSE` one directory up, and its `NOTICE` is
+Radiance v2.11.0's, byte for byte, with no notice of its own. `NOTICE`, one directory up, credits it.
+The source tree also keeps the fork's `data/recipes/nemochonk-flash-iq3r-s.recipe` unchanged, under
+`plugin/tp4lab`. The recipe is not in the package.
+
+## NemoSand
+
+The NemoSand component adapts RNA4219's M4-Sparse design from
+https://github.com/RNA4219/NemoSand (v0.1.0). Its MITNC-1.0 notice and exclusion are in
+`NemoSand.LICENSE`. Keep that notice and Section 2 with downstream copies and derivatives.
+The generated architecture also uses the KTQ sources credited below. Weights are separate.
+The combined model terms are available at /terms/licenses/nemosand.
 
 ## radiance-exl3, radiance-ktq and exllamav3
 
@@ -274,7 +293,7 @@ https://github.com/turboderp-org/exllamav3).
 
 Since 0.4.1 the package ships `ktqi` (`share\radiance\kernels\ktqi.dll`), the KTQ / EXL3-V3 trellis
 kernels that serve keptn's Hy4-flash EXL3 files, built from keptn42's radiance-ktq
-(https://codeberg.org/keptn42/radiance-ktq, mapped sources at tag `ktq-2.11.0-r0.7.0`, `a7f42cac01122ecdc39cef61fc2a0ba794b57cc0`), Apache-2.0: `radiance-ktq.LICENSE`
+(https://codeberg.org/keptn42/radiance-ktq, mapped sources at tag `ktq-2.12.0-r0.7.4`, `e5c733622c9eb50baf719bba44bae3d60b66697d`), Apache-2.0: `radiance-ktq.LICENSE`
 and its notice `radiance-ktq.NOTICE` (Copyright 2026 keptn42 and the radiance contributors; its
 routed-expert rows derive from radiance-exl3, Copyright 2026 Dylan Johnston; its decode is a
 clean-room transcription of exllamav3's EXL3 format), with exllamav3's MIT text as

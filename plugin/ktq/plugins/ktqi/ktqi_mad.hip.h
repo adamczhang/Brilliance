@@ -29,6 +29,7 @@
 // are moved into. The int sums are the A8 tile's integers; the f32 fold is a lane half at a time, so y is the A8
 // path's within f32 rounding, not its bytes.
 #pragma once
+#include <cstring>
 #include "ktqi_nt.hip.h"
 #include "ktqi_a8q.hip.h"
 
@@ -292,7 +293,8 @@ __global__ void __launch_bounds__(256) ktqi_mad_rows_kernel(KtqiGemm q) {
 }
 
 extern "C" int ktqi_mad_rows_go(const KtqiGemm* q, unsigned blocks, void* stream) {
-  KtqiGemm arg = *q;
+  KtqiGemm arg;
+  std::memcpy(&arg, q, sizeof arg);
   void* pargs[] = {&arg};
   const void* fn = q->chain ? (const void*)ktqi_mad_rows_kernel<r4dchain>
                             : (const void*)ktqi_mad_rows_kernel<R4dUnchained>;
@@ -322,7 +324,8 @@ static int ktqi_mad_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   const int T = a->T;
   if (T < 1 || T > 8) return RAD_E_SHAPE;
   if (a->cls[0].cols % 128 || a->y_cols % 128 || (!qa->xq && !a->xr)) return RAD_E_SHAPE;
-  KtqiGemm q = *qa;
+  KtqiGemm q;
+  std::memcpy(&q, qa, sizeof q);
   bool ks = qa->ksn > 1 && qa->part && a->y_cols / 128 <= KTQI_KCTR_N;
   if (ks && !(q.kctr = ktqi_kctr_for(stream, a->y))) ks = false;
   if (!ks) q.ksn = 1;

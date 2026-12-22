@@ -25,8 +25,9 @@ description (the **?** in its header) documents every input.
 
 `host: 0.0.0.0` makes the server reachable from other machines. The node sends no API key, so
 it drives a server without `api-key`, which takes any request: keep that server on a trusted
-network. The node fetches the adapter lists from the browser, which needs the server's CORS
-headers (on unless `no-cors: true`).
+network. The node fetches the adapter lists from the browser, so the server must allow the ComfyUI
+page's origin: add the address you open ComfyUI at under `server:`, for example
+`cors-origin: [http://127.0.0.1:8188]`. Without it the lists stay at "none" and generation still works.
 
 `lora-dir` lets a request name any `NAME.safetensors` under the directory; the node's two
 adapter lists show them (`GET /v1/loras`). Pointing it at ComfyUI's `models/loras` serves the

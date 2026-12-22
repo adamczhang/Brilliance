@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# plugins/ktqi/CMakeLists.txt -- gfx12 kernel library and host tests for KTQ (ABI 50).
+# plugins/ktqi/CMakeLists.txt -- gfx12 kernel library and host tests for KTQ (ABI 52).
 
 find_library(KTQI_LIBM m)
 find_library(KTQI_DL dl)
@@ -140,6 +140,17 @@ if(KTQ_BUILD_TESTS)
     endif()
     add_test(NAME ktqi_moe_cohort_arch_test COMMAND ktqi_moe_cohort_arch_test)
     set_tests_properties(ktqi_moe_cohort_arch_test PROPERTIES LABELS "host;unit;fast")
+
+    add_executable(ktqi_nt_prep_arch_test
+      tests/ktqi_nt_prep_arch_test.cpp
+      $<TARGET_OBJECTS:ktq_import_c>
+    )
+    target_link_libraries(ktqi_nt_prep_arch_test PRIVATE ktq_arch_common ktq_test_headers)
+    if(KTQI_LIBM)
+      target_link_libraries(ktqi_nt_prep_arch_test PRIVATE ${KTQI_LIBM})
+    endif()
+    add_test(NAME ktqi_nt_prep_arch_test COMMAND ktqi_nt_prep_arch_test)
+    set_tests_properties(ktqi_nt_prep_arch_test PROPERTIES LABELS "host;unit;fast")
   endif()
 
   add_library(ktqi_schema_probe MODULE
@@ -193,10 +204,12 @@ if(KTQ_OOT_HIP)
   if(NOT _ktqi_id)
     set(_ktqi_id "nogit")
   endif()
-  target_compile_definitions(ktqi PRIVATE
-    "KTQI_BUILD_TARGET=\"${_ktqi_bt}\""
-    "KTQI_BUILD_ID=\"${_ktqi_id}\""
-  )
+  target_compile_definitions(ktqi PRIVATE "KTQI_BUILD_TARGET=\"${_ktqi_bt}\"")
+  # Brilliance: the id changes with every commit, so only ktqi's rows.c, the file that reports it, sees
+  # it. On the whole target it recompiled every kernel file. ktqi_twopass_host_test also compiles
+  # rows.c and never had the id. See plugin/ktq/UPSTREAM.md.
+  set_property(SOURCE rows.c APPEND PROPERTY COMPILE_DEFINITIONS
+    "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,ktqi>:KTQI_BUILD_ID=\"${_ktqi_id}\">")
   if(KTQI_LIBM)
     target_link_libraries(ktqi PRIVATE ${KTQI_LIBM})
   endif()

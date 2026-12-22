@@ -58,6 +58,11 @@ struct HttpRequest {
     /* True when --api-key is configured and the request presented a valid bearer token (also set
      * on gate-exempt routes such as /health so handlers can distinguish authenticated callers). */
     bool        authenticated = false;
+    /* Brilliance: the operator key of a server with no API key (--operator-key-env). Unset: the
+     * server has none, or the request never crossed a socket. Missing: it has one and this request
+     * does not carry it. Valid: it does, in either header the API key travels in. */
+    enum class OperatorKey { Unset, Missing, Valid };
+    OperatorKey operator_key = OperatorKey::Unset;
 
     /* True once the peer is gone; absent in-process. A dropped connection is a cancellation
      * (spec §14), so every path that waits polls this. */
@@ -86,7 +91,16 @@ struct HttpRequest {
      * peer — only the Host still says what page asked for it. An absent Host reads as local for
      * an in-process dispatch and as remote for a socket, which always carries one. */
     bool        host_is_loopback() const;
+    /* Brilliance: true when a header says another program carried this request here (Forwarded,
+     * Via, X-Forwarded-*, X-Real-IP). Such a request's loopback socket is the relay's, not the
+     * caller's. The headers are read only to refuse: nothing they say admits anyone. */
+    bool        is_relayed() const;
 };
+
+/* Brilliance: one --cors-origin value as a browser writes it in Origin: "scheme://host[:port]" with
+ * no path, lowercased, the scheme's default port dropped. False for anything else, "*" and "null"
+ * included: "null" is what a sandboxed frame on any site sends. */
+bool parse_cors_origin(const std::string& text, std::string* origin);
 
 /* Whether `cidr` is in the one form --trusted-proxy takes: numeric "addr/prefix", prefix within
  * its family. Config refuses anything else at startup, so a typo cannot silently unvouch a
@@ -105,9 +119,34 @@ bool ip_in_cidr(const std::string& addr, const std::string& cidr);
  * switch, never together with an API key) drops the loopback socket and loopback Host legs for
  * read-only (GET/HEAD) dashboard and status routes only. Mutating routes (POST/PUT/DELETE) still
  * require loopback (or an API key), and the foreign-Origin leg stays on every route so a hostile
- * page in a LAN user's browser cannot read or drive these routes. */
+ * page in a LAN user's browser cannot read or drive these routes.
+ * Brilliance: a request a relay marked (HttpRequest::is_relayed) is no operator's, a valid operator
+ * key is the operator's from anywhere, and where the server has an operator key these legs alone no
+ * longer admit a socket's request. Who the caller is, not what it may change: a guarded route also
+ * asks change_authorized. */
 bool local_operator(const HttpRequest& req, const std::string& bind_host,
                     const std::vector<std::string>& local_hosts, bool keyless_remote_access);
+
+/* Brilliance: whether a request may change the server, given that local_operator (or the API key)
+ * admits it. A relay on this machine that rewrites Host and adds no header hands every client it
+ * carries the same loopback identity, and no address or header tells them from the operator. So a
+ * change over a socket takes a credential: the API key or the operator key. Reads (GET, HEAD) and
+ * in-process requests pass. */
+bool change_authorized(const HttpRequest& req);
+/* A request that only reads: GET or HEAD. */
+bool reads_only(const HttpRequest& req);
+
+/* Brilliance: the answer to a request a guarded route turned away. 401 when a request from this
+ * machine only lacks the operator key, which is what makes the dashboard ask for it; 403 otherwise.
+ * `what` starts the message ("resetting the prefix cache"). */
+struct OperatorRefusal {
+    int         status = 403;
+    const char* type = "permission_error";
+    std::string message;
+};
+OperatorRefusal operator_refusal(const HttpRequest& req, const std::string& bind_host,
+                                 const std::vector<std::string>& local_hosts,
+                                 const std::string& what);
 
 /* The warning block logged whenever the keyless remote switch is on: what is open, to whom, and
  * the concrete risks. `host` is the bind address, `port` the one actually bound. */
@@ -281,7 +320,13 @@ struct TransportOptions {
      * per-request cap. */
     size_t      max_inflight_body_bytes = 0;
     std::string api_key;                  /* "" disables the check */
+    /* Brilliance: --operator-key-env, for a server with no API key. "" when there is none. */
+    std::string operator_key;
+    /* Brilliance: the origins whose pages may use this server from a browser (--cors-origin), as
+     * parse_cors_origin writes them. Empty: this server's own pages only. `cors` false
+     * (--no-cors) empties it. */
     bool        cors = true;
+    std::vector<std::string> cors_origins;
     /* Config::keyless_remote_access: serve() logs the warning block while it is on. */
     bool        keyless_remote_access = false;
     /* --trusted-proxy, repeatable: CIDRs whose sockets may vouch for their caller through

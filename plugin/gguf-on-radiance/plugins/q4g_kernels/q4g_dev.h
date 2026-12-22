@@ -333,13 +333,16 @@ __constant__ __attribute__((aligned(16))) uint32_t kGgIq3sGrid[512] = {
 __constant__ __attribute__((aligned(16))) float kGgIq4nlValues[16] = { -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f, 1.0f, 13.0f, 25.0f, 38.0f, 53.0f, 69.0f, 89.0f, 113.0f };
 
 
+#include "q4g_grids.h"
+
 /* ================================================================== loads and conversions */
 
 /* The block types and the float logical form. Every block is read as dwords at 2-byte alignment. */
 /* GG_IQ2_S2: iq2_s experts in q4g_sb2.h's two-block super-blocks (Q4G_IQ2S_SB2=1); the same values as GG_IQ2_S. */
 /* Keep the upstream ids, skipping the int8-only type at 6. */
 enum : int { GG_Q4_K = 0, GG_IQ4_XS, GG_IQ2_S, GG_IQ3_S, GG_Q2_0, GG_IQ4_NL,
-             GG_F32 = 7, GG_IQ2_S2, GG_Q5_K, GG_Q6_K };
+             GG_F32 = 7, GG_IQ2_S2, GG_Q5_K, GG_Q6_K,
+             GG_IQ2_XXS, GG_IQ2_XS, GG_IQ1_M, GG_Q3_K, GG_Q4_0, GG_Q5_0, GG_Q2_0U, GG_NTYPES };
 
 typedef __attribute__((address_space(1))) const uint32_t* gg_gu32;
 typedef __attribute__((address_space(1))) const r4d_u32x4* gg_gu128;

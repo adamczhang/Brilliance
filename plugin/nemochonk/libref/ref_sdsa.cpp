@@ -87,6 +87,16 @@ struct RowsOf {
 };
 RowsOf rows_of_n(const RadTensor& t, int64_t n) {
     RowsOf r;
+    /* Radiance 2.12.0: one [M, 1, n] row a token, as stock's streamed FP8-DS store passes K and V
+     * (libref/ref_attn.cpp, kv_store_streamed); taken into this copy (UPSTREAM.md). */
+    if (t.rank == 3 && t.shape[0] >= 1 && t.shape[1] == 1 && t.shape[2] == n &&
+        t.stride[2] == 1 && t.stride[0] >= n) {
+        r.per = 1;
+        r.rows = t.shape[0];
+        r.rs = t.stride[0];
+        r.piece = n;
+        return r;
+    }
     if (t.rank != 2 || t.shape[0] < 1 || t.shape[1] < n || t.shape[1] % n || t.stride[1] != 1 ||
         t.stride[0] < t.shape[1])
         return r;

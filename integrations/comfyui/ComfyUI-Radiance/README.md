@@ -49,6 +49,21 @@ The model and adapter lists come through ComfyUI: the page asks ComfyUI's own ro
 `/radiance/models` and `/radiance/loras`, and ComfyUI asks the server (`GET /v1/models`,
 `GET /v1/loras?model=ID`). So `server_url` is the server's address as seen from the ComfyUI
 host, the same one the nodes use when they run, and the server needs no CORS setting.
+
+ComfyUI fetches lists only from the servers configured on its own host, so a page cannot make it
+ask other addresses. Without a setting that is the nodes' default, port 8000 on `127.0.0.1` or
+`localhost`. For a server on another machine or port, set `RADIANCE_SERVERS` in ComfyUI's
+environment to every address you use, separated by spaces or commas, and restart ComfyUI:
+
+    RADIANCE_SERVERS="http://127.0.0.1:8000 http://192.0.2.20:8000"
+
+It replaces the default, so name the local server too if you use it. An address is a scheme,
+host, port and optional path, and must match the node's `server_url` in all four: `localhost` and
+`127.0.0.1` are two addresses. The setting covers only the lists and the buttons that show them. A
+node still runs against any `server_url`, and one whose server is not configured keeps the model
+it has. A list must arrive within 8 seconds, hold at most 2 MiB and come without a redirect or
+compression; otherwise the button shows what was wrong.
+
 Reading the model list does not load a cold model. When the ComfyUI host cannot reach the
 server, the list keeps what it had, and a workflow queued through ComfyUI's API with any model id
 still runs: the nodes accept every model name and let the server judge it.
@@ -109,7 +124,8 @@ Every node takes:
 
 Buttons, which are not saved with the workflow:
 
-- **refresh model list**: fetches the list again.
+- **refresh model list**: fetches the list again, from a server in `RADIANCE_SERVERS` (see
+  [The server](#the-server)).
 - **model info**: shows the selected model's capabilities as the server reports them, or says
   that they are not known until the model loads.
 - **list adapters** (image and video only): asks `GET /v1/loras?model=<model>` and shows the

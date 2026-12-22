@@ -160,7 +160,8 @@ def regression(root, host, fixture):
     case("unbound DS1214 fp8", 2, config=shaped + "    kv-cache-dtype: fp8\n",
          message="requires the bound supervisor")
     coupled = (shaped.replace("num-speculative-tokens: 0", "num-speculative-tokens: 5") +
-               "    draft-coupling: on\n    draft-window: fixed\n    draft-verify: traversal\n")
+               "    draft-coupling: on\n    draft-window: fixed\n    draft-verify: traversal\n"
+               "    draft-hybrid: off\n")
     case("bound DS1214 missing spechub", 2, changes=bound, config=coupled,
          message="requires DS1214 with its template or a supported TP4 profile")
     coupled = coupled.replace("libr4d,libref", "libr4d,spechub,libref")
@@ -172,6 +173,17 @@ def regression(root, host, fixture):
          message="input or image identity unavailable")
     case("bound DS1214 coupled stub", 1, changes=bound, config=coupled,
          message="input or image identity unavailable")
+    # Radiance 2.12.0 turns hybrid drafting on by default; the bound DSpark proofs ran without it.
+    # Not set: bound with it off, and one line says so. Explicitly off (above): bound. On: refused.
+    unset = coupled.replace("    draft-hybrid: off\n", "")
+    hybrid = coupled.replace("draft-hybrid: off", "draft-hybrid: on")
+    case("bound DS1214 coupled, hybrid unset", 1, changes=bound, config=unset,
+         message="input or image identity unavailable")
+    case("bound DS1214 coupled, hybrid unset, said", 1, changes=bound, config=unset,
+         message="the profile does not set draft-hybrid; DS1214 drafting runs with it off")
+    case("bound DS1214 coupled, hybrid on", 2, changes=bound, config=hybrid,
+         message="requires DS1214 with its template or a supported TP4 profile")
+    case("unbound DS1214 coupled, hybrid on", 2, config=hybrid, message="only with draft-hybrid: off")
     case("bound wrong world", 2, changes=bound, config=shaped.replace("tp: 2", "tp: 3"),
          message="requires DS1214 with its template or a supported TP4 profile")
     for key, value in (("BRL_BRT_PPC_GENERATION", "1"), ("BRILLIANCE_PIN_LIMIT_GIB", "1.5"),

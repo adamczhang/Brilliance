@@ -3,8 +3,9 @@
 ## Recommended Nano 95B-A7B Preview
 
 For text chat on two 32 GiB RDNA4 cards, choose `nemochonk-nano-2card` in Models.
-The profile fetches `nemochonk-nano-iq8r.rad` (56.11 GiB)
-from [`1337Hero/nemochonk-nano-native-radiance`](https://huggingface.co/1337Hero/nemochonk-nano-native-radiance/tree/438fad5e92cefd912a5bb40d7d92f74036739767). The container includes the draft head and Tekken v15 tokenizer.
+The profile fetches `nemochonk-nano-iq8r.rad` (55.15 GiB)
+from [`1337Hero/nemochonk-nano-native-radiance`](https://huggingface.co/1337Hero/nemochonk-nano-native-radiance/tree/a917529abc0e5ae385d600b3dcab8bd0980ad584). This revision includes int8 MTP projections, an int8 output head and the Tekken v15 tokenizer.
+The Windows plugin scores drafts with the shared output head and skips the optional two-bit reranker. The earlier 56.11 GiB file has the same name and different weights.
 
 The repository also offers a larger BF16 version. Select `nemochonk-nano-iq8r.rad`
 if you download manually. Existing BF16 files can still be selected locally.
@@ -45,8 +46,8 @@ keep the prompt and sampling settings fixed. Generated text can differ.
 
 Use `nemochonk-nano-ktq-2card` on two 32 GiB RDNA4 cards.
 The profile selects only
-[`nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad`](https://huggingface.co/keptn/nemochonk-nano-95B-a7b-preview-ktq/tree/640356d15c98956f79b83c9803dcb6bfc53be5c5)
-(50.93 GiB). It uses a 32,768-token context and an 8 GiB host pool. The
+[`nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad`](https://huggingface.co/keptn/nemochonk-nano-95B-a7b-preview-ktq/tree/65e6540f35e0cd196385f21a917ae71ea6d92256)
+(50.93 GiB, G128 with a two-bit MTP head). It uses a 32,768-token context and an 8 GiB host pool. The
 `nemochonk_ktq` architecture loads `ktqi` for the 12 compressed expert layers.
 The other 16 routed layers keep native MXFP4 weights. The trunk and output
 head use integer weights. The experimental KTQ profiles put `libr4d_nemochonk` before
@@ -75,6 +76,24 @@ of ordinary RAM for experts. Leave extra RAM for the runtime and Windows.
 Many experts remain on disk, so requests can be slow even after startup.
 Check the startup log for each rank's placement. The much larger upstream
 Linux host pool and rotated KV cache settings do not apply to this preset.
+
+Other Flash conversions may not load. The plugin reads one int8 scale group
+across the trunk and MXFP4 routed experts. IQ3R-S Flash files store `gdp_out`
+and `ffn_latent_out` with their own 128-column groups and the experts as
+trellis codes, so this plugin refuses them and names `gdp_out`.
+Keep `kv-cache-dtype: bf16`. This plugin serves no other cache.
+
+One IQ3R-S file has its own experimental profile and plugin:
+[`nemochonk-flash-422b-iq3r-s.rad`](https://huggingface.co/Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD/tree/ded7cfb2b05b68c09e4198e7480dbb937a2c9e5c)
+(176.27 GiB) on four cards. It passed a short functional check with one
+session, 16,384 tokens and drafting off. Nothing else was tested, and there
+is no drafting profile for it.
+
+```powershell
+.\serve.ps1 experimental/nemochonk-flash-iq3r-4card -Fetch -Bus 3,6,9,32
+```
+
+To run the IQ8R file with drafting:
 
 ```powershell
 .\serve.ps1 experimental/nemochonk-flash-4card-mtp -Fetch -Bus 3,6,9,32
@@ -109,7 +128,7 @@ Windows plugin serves text only.
 
 ## Model licence
 
-Read the [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/1337Hero/nemochonk-nano-native-radiance/blob/438fad5e92cefd912a5bb40d7d92f74036739767/LICENSE).
+Read the [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/1337Hero/nemochonk-nano-native-radiance/blob/a917529abc0e5ae385d600b3dcab8bd0980ad584/LICENSE).
 It requires attribution with copies and includes commercial terms for Model as a
 Service businesses and groups above the revenue threshold in section 2. Section 3
 describes exceptions. The licence is also available from the running server at

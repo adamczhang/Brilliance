@@ -14,6 +14,7 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 
 #include "ktqr4d_common.hip.h"
@@ -90,7 +91,8 @@ extern "C" int ktqi_a8_actq(const KtqiA8Args* a, void* stream) {
     case 8: fn = (const void*)ktqi_a8_actq_kernel<8>; break;
     default: fn = (const void*)ktqi_a8_actq_kernel<0>; break;
   }
-  KtqiA8Args q = *a;
+  KtqiA8Args q;
+  std::memcpy(&q, a, sizeof q);
   void* args[] = {&q};
   const unsigned gx = ktqi_cliff_rows((unsigned)((tasks + 7) / 8), 1u, 8u);
   return hipLaunchKernel(fn, dim3(gx), dim3(256), args, 0, (hipStream_t)stream) == hipSuccess
@@ -480,7 +482,8 @@ extern "C" int ktqi_aq_actq(const KtqiAqArgs* a, void* stream) {
     return RAD_E_SHAPE;
   const long long tasks = (long long)a->M * (a->K / 128);
   if ((tasks + 7) / 8 > 0x7FFFFFFFLL) return RAD_E_SHAPE;
-  KtqiAqArgs q = *a;
+  KtqiAqArgs q;
+  std::memcpy(&q, a, sizeof q);
   if (q.post_eps == 0.0f) q.post_eps = q.eps;
   q.rctr = nullptr;
   q.psplit = 0;
@@ -593,7 +596,8 @@ __global__ void __launch_bounds__(256) ktqi_a8_wdec8_kernel(KtqiA8Args a) {
 template <class R>
 static int wdec8_go(const KtqiA8Args* a, void* stream) {
   const size_t st = (size_t)(a->nc / 16) * (a->K / 64);
-  KtqiA8Args q = *a;
+  KtqiA8Args q;
+  std::memcpy(&q, a, sizeof q);
   void* args[] = {&q};
   return hipLaunchKernel((const void*)ktqi_a8_wdec8_kernel<R>, dim3((unsigned)((st + 7) / 8)), dim3(256), args, 0,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
@@ -722,6 +726,7 @@ template <class R>
 static int gemmd_go(const KtqiA8Args* a, unsigned* ctl, void* stream) {
   using namespace ktqi_8a8;
   Tile p;   // as ktqi_a8_gemm (ktqi_a8_gemm.hip) fills it; mad's step
+  std::memset(&p, 0, sizeof p);
   p.A = (const uint8_t*)a->aq;
   p.Sa = a->sa;
   p.W = (const uint8_t*)a->wq;
@@ -743,7 +748,8 @@ static int gemmd_go(const KtqiA8Args* a, unsigned* ctl, void* stream) {
   const unsigned gm128 = (unsigned)((a->M + kPBM - 1) / kPBM);
   const unsigned gn = (unsigned)(a->nc / kPBN);
   if (gn > 65535u) return RAD_E_SHAPE;
-  KtqiA8Args q = *a;
+  KtqiA8Args q;
+  std::memcpy(&q, a, sizeof q);
   void* args[] = {&p, &q, &ctl};
   if (gm128 * gn < 64u) {
     const dim3 grid64((unsigned)((a->M + 63) / 64), gn);

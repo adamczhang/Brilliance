@@ -86,6 +86,9 @@ struct ReplyCall {
     size_t      at = 0;
     size_t      content_at = 0;
     std::string content_held;
+    /* The undeclared name the reply spelled, when `name` is the declared tool it was read as
+     * (`read.read` for `read`); empty for a call read as written. */
+    std::string written_name;
 };
 
 /* A reply, taken apart. After finish() it is the whole reply; before, what has been emitted. */

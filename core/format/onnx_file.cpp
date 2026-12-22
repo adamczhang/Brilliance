@@ -174,7 +174,7 @@ void OnnxFile::close() {
     bytes_ = 0;
 }
 
-int OnnxFile::open(const std::string& path, std::string* why) {
+int OnnxFile::open(const std::string& path, std::string* why, OnnxBudget& budget) {
     close();
 #if defined(_WIN32)
     if (!mapping_.map_readonly(path)) {
@@ -211,12 +211,21 @@ int OnnxFile::open(const std::string& path, std::string* why) {
     map_ = (uint8_t*)m;
     base_ = map_;
 #endif
-    const int s = parse(why);
+    OnnxBudget pending = budget;
+    int s;
+    try {
+        s = parse(why, pending);
+    } catch (const std::bad_alloc&) {
+        close();
+        *why = "out of memory reading ONNX initializers";
+        return RAD_E_NOMEM;
+    }
     if (s < 0) close();
+    else budget = pending;
     return s;
 }
 
-int OnnxFile::parse(std::string* why) {
+int OnnxFile::parse(std::string* why, OnnxBudget& budget) {
     /* ModelProto: the graph is field 7. */
     Pb m{base_, base_ + bytes_}, graph{nullptr, nullptr};
     uint32_t f = 0, w = 0;
@@ -294,6 +303,13 @@ int OnnxFile::parse(std::string* why) {
         }
         o.shape = t.dims;
         o.bytes = n * size;
+        /* Check the expanded size before copying or unpacking any values. */
+        if (o.bytes > budget.per_tensor || o.bytes > budget.remaining) {
+            *why = what + " exceeds the ONNX initializer memory budget (" +
+                   std::to_string(o.bytes) + " decoded bytes)";
+            return RAD_E_NOMEM;
+        }
+        budget.remaining -= o.bytes;
         if (t.raw.p) {
             if ((uint64_t)(t.raw.e - t.raw.p) != o.bytes) {
                 *why = what + "'s raw_data does not fill its shape";

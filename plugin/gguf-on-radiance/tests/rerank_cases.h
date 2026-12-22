@@ -82,9 +82,11 @@ struct Case {
 template<int T>
 Case make_case(int k, int v, int r, int m, int offset = 0, std::vector<int32_t> ids = {}) {
     constexpr bool q6 = T == Q6_K;
-    constexpr int qk = q6 ? 256 : 32, bytes = q6 ? 210 : 34;
+    constexpr int qk = Blk<T>::QK, bytes = Blk<T>::BB;
     const int rb = k / qk * bytes;
-    Case c{k, v, r, m, offset, rb, q6 ? "q4g_logit_rerank_q6_K" : "q4g_logit_rerank_q8_0",
+    Case c{k, v, r, m, offset, rb, q6 ? "q4g_logit_rerank_q6_K" :
+           T == Q5_K ? "q4g_logit_rerank_q5_K" : T == IQ4_XS ? "q4g_logit_rerank_iq4_xs" :
+           "q4g_logit_rerank_q8_0",
            {}, {}, {}, {}, {}};
     std::mt19937 rng(7 + k + 17 * r + m);
     std::vector<float> x(m * k), w(v * k);
@@ -101,6 +103,44 @@ Case make_case(int k, int v, int r, int m, int offset = 0, std::vector<int32_t> 
         const uint16_t half = uint16_t((q6 ? 0x1000 : 0x1400) + mantissa);
         const float scale = (1.f + mantissa / 1024.f) / (q6 ? 2048.f : 1024.f);
         std::memcpy(b + (q6 ? 208 : 0), &half, 2);
+        // Use exact binary scales so the independently generated reference
+        // does not depend on rounding of a long float reduction.
+        if constexpr (T == Q5_K || T == IQ4_XS) {
+            const uint16_t d = 0x1400; // 1/1024
+            std::memcpy(b, &d, 2);
+            if constexpr (T == Q5_K) std::memcpy(b + 2, &d, 2);
+            for (int g = 0; g < 8; ++g) {
+                const int sc = int(rng() % 64), mn = int(rng() % 64);
+                if constexpr (T == Q5_K) {
+                    if (g < 4) {
+                        b[4 + g] = uint8_t(sc);
+                        b[8 + g] = uint8_t(mn);
+                    } else {
+                        b[g] |= uint8_t((sc >> 4) << 6);
+                        b[g + 4] |= uint8_t((mn >> 4) << 6);
+                        b[8 + g] = uint8_t((sc & 15) | ((mn & 15) << 4));
+                    }
+                } else {
+                    b[2 + g / 4] |= uint8_t((sc >> 4) << (2 * (g % 4)));
+                    b[4 + g / 2] |= uint8_t((sc & 15) << (4 * (g % 2)));
+                }
+                for (int j = 0; j < 32; ++j) {
+                    const int code = int(rng() % (T == Q5_K ? 32 : 16));
+                    int value;
+                    if constexpr (T == Q5_K) {
+                        b[48 + 32 * (g / 2) + j] |= uint8_t((code & 15) << (4 * (g % 2)));
+                        b[16 + j] |= uint8_t((code >> 4) << g);
+                        value = sc * code - mn;
+                    } else {
+                        constexpr int levels[] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+                        b[8 + 16 * g + j % 16] |= uint8_t(code << (4 * (j / 16)));
+                        value = (sc - 32) * levels[code];
+                    }
+                    w[block * qk + 32 * g + j] = value / 1024.f;
+                }
+            }
+            continue;
+        }
         int sc = 1;
         for (int i = 0; i < qk; ++i) {
             int q;
@@ -185,5 +225,7 @@ template<class Check>
 void all_cases(Check check) {
     cases<Q6_K>(check);
     cases<Q8_0>(check);
+    cases<Q5_K>(check);
+    cases<IQ4_XS>(check);
 }
 } // namespace rerank

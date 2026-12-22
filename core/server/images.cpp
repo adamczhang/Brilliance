@@ -30,6 +30,7 @@
 #include "gen/gen.h"
 #include "mm/imaging.h"
 #include "mm/media.h"
+#include "mm/media_budget.h"
 #include "text/tokenizer.h"
 #include "mm/processor.h"
 #include "rad_internal.h"
@@ -314,6 +315,14 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             return error_response(err_unsupported(field.c_str(), "this server was started without "
                                                                  "adapters (--lora, --lora-dir)"),
                                   req.peer);
+        if (edit && !opt_.gen_edit_loras.empty()) {
+            if (!loras.empty())
+                return error_response(err_unsupported(field.c_str(),
+                                                      "edits run with the server's edit adapter "
+                                                      "(--edit-lora) alone"),
+                                      req.peer);
+            loras = opt_.gen_edit_loras;
+        }
     }
     /* An empty prompt becomes " ", as in the diffusers pipelines, unless the model pads a short
      * prompt itself (ImageGenInfo::min_tokens), as ComfyUI's tokenizers do. */
@@ -495,6 +504,11 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
 
     /* ---- the pictures */
     if (edit) {
+        /* Brilliance: a full queue is told before the pictures are decoded, not after. */
+        if (lim_.queue_full && lim_.queue_full())
+            return error_response(err_overloaded("the admission queue is full; retry shortly"),
+                                  req.peer);
+        mm::MediaCancelScope media_gone(&req.closed);
         if (files.empty())
             return error_response(err_bad("image", "an edit needs at least one picture"), req.peer);
         if ((int64_t)files.size() > info.max_refs)
@@ -503,10 +517,11 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         for (size_t i = 0; i < files.size(); ++i) {
             mm::FrameRGBA f;
             std::string why;
-            if (mm::decode_image_rgba(files[i].data(), files[i].size(), kMaxSourcePixels, &f,
-                                      &why) < 0)
-                return error_response(err_bad("image", "picture " + std::to_string(i + 1) +
-                                                           ": " + why), req.peer);
+            const int ds = mm::decode_image_rgba(files[i].data(), files[i].size(),
+                                                 kMaxSourcePixels, &f, &why);
+            if (ds < 0)
+                return error_response(err_media(ds, "image", "picture " + std::to_string(i + 1) +
+                                                                 ": " + why), req.peer);
             if (f.w <= 0 || f.h <= 0 ||
                 (!info.refs_encoder_only &&
                  (double)std::max(f.w, f.h) / (double)std::min(f.w, f.h) > 200.0))
@@ -522,9 +537,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                     ? "masks are not supported for instruction edits"
                     : "this model does not support masked edits"), req.peer);
             std::string why;
-            if (mm::decode_image_rgba(mask_bytes.data(), mask_bytes.size(), kMaxSourcePixels,
-                                      &r.mask, &why) < 0)
-                return error_response(err_bad("mask", why), req.peer);
+            const int ds = mm::decode_image_rgba(mask_bytes.data(), mask_bytes.size(),
+                                                 kMaxSourcePixels, &r.mask, &why);
+            if (ds < 0) return error_response(err_media(ds, "mask", why), req.peer);
             if (r.mask.w != r.images[0].w || r.mask.h != r.images[0].h)
                 return error_response(err_bad("mask", "the mask must be the first picture's "
                                                       "size"), req.peer);

@@ -84,6 +84,7 @@ endif()
 if(R4D_BUILD_HIP)
   set(R4D_UNITS
     r4d_router_group_scatter
+    r4d_router_group_gemm_scatter
   )
   set(R4D_SRC "")
   foreach(unit ${R4D_UNITS})

@@ -81,8 +81,10 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     std::vector<std::vector<int32_t>> by_expert((size_t)n_layer_);
     std::vector<std::vector<int32_t>> other((size_t)n_layer_ + 1);
     int64_t movable = 0;
+    has_ssd_ = false;
     for (size_t u = 0; u < n; ++u) {
         const MoveUnit& mu = plan.units[u];
+        if (mu.tier == Tier::SSD) has_ssd_ = true;
         tier_[u] = mu.tier;
         tier_pub_.set(u, (uint8_t)mu.tier);
         layer_of_[u] = mu.layer;
@@ -180,12 +182,14 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     }
     enabled_ = true;
     RAD_INFO("heat engine: %lld movable units, %d move%s a step, "
-             "decay %.3f hysteresis %.2f min-gain %.2f layer-floor %.2f credit cap %.0f admit-heat %.1f",
+             "decay %.3f hysteresis %.2f min-gain %.2f layer-floor %.2f credit cap %.0f admit-heat %.1f "
+             "prefill %s",
              (long long)movable, params_.moves_per_step,
              params_.moves_per_step == 1 ? "" : "s",
              (double)params_.decay, (double)params_.hysteresis, (double)params_.min_gain,
              (double)params_.layer_floor_frac, (double)params_.credit_cap,
-             (double)params_.admit_heat);
+             (double)params_.admit_heat,
+             params_.freeze_on_prefill && has_ssd_ ? "frozen" : "credited");
     return RAD_OK;
 }
 
@@ -238,7 +242,9 @@ void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert,
      * earlier still. */
     prefetch(counts, n);
 
-    if (prefill) {
+    /* Brilliance: 2.12.0 freezes only a plan with file-tier units (has_ssd_); freeze_on_prefill
+     * off (the engine's load, heat.h) credits a prefill pass in every plan. */
+    if (prefill && params_.freeze_on_prefill && has_ssd_) {
         int32_t routed = 0, resident = 0;
         int64_t miss = 0;
         for (int32_t j = 0; j < n; ++j) {

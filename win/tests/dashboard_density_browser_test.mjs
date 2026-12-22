@@ -124,10 +124,11 @@ try {
       rows.push({ profile: n.dataset.profile, label: n.querySelector("strong").textContent, tip: n.title });
     return rows; })()`);
   const labels = Object.fromEntries(mistral.map((row) => [row.profile, row.label]));
-  assert.equal(labels["mistral-medium-35-4card"], "Recommended", JSON.stringify(mistral));
+  assert.equal(labels["mistral-medium-35-4card"], "Mistral Medium 3.5 128B", JSON.stringify(mistral));
+  assert(!mistral.some(row => row.label === "Recommended"), "Mistral is Preview");
   assert.equal(labels["mistral-medium-35-4card-eagle"], "EAGLE drafter");
   assert.equal(labels["mistral-medium-35-4card-vision"], "pictures");
-  assert.equal(mistral[0].profile, "mistral-medium-35-4card", "the recommended profile leads its family");
+  assert.equal(mistral[0].profile, "mistral-medium-35-4card", "the base profile leads this Preview family");
   assert.equal(mistral.find((row) => row.profile === "mistral-medium-35-4card-eagle").tip, "Mistral Medium 3.5 128B · EAGLE drafter");
   const raw = await evalPage(`[...document.querySelectorAll("#model-list .catalog-row")].filter((row) =>
     row.querySelector("strong").textContent === (row.dataset.profile || "").split("/").pop()).map((row) => row.dataset.profile)`);

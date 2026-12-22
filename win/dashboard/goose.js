@@ -1,4 +1,4 @@
-import { applyChatChange, chooseWorkingFolder, findModelProfile, json, loadAndContinue, loadableProfile, modelTitle, preferences } from "./dashboard.js";
+import { applyChatChange, chooseWorkingFolder, findModelProfile, json, loadAndContinue, loadableProfile, modelTitle, preferences, renderQuickLoad } from "./dashboard.js";
 import { SandboxComposer } from "./goose_composer.js";
 import { renderContextMessage, renderContextNotices } from "./goose_context.js";
 import { modelLabel, mountModelPicker } from "./goose_models.js";
@@ -416,14 +416,20 @@ function controls() {
   const usable = active ? chat.state === "ready" && !chat.model_blocked && !chat.engine_unavailable :
     available && !missing;
   const locked = acting || composer.inert || starting || chat?.busy || chat?.operating || state.configuring || state.sending;
+  const modeChoice = $("chat-mode");
+  const chatMode = (active ? chat.mode : modeChoice.value) === "chat";
   const emptyTitle = $("chat-empty-title");
   const title = missing ? "Set up Goose to start chatting" :
     chat?.model_blocked || chat?.engine_unavailable ? "Choose a model to continue this chat" :
-    available || active ? "Start a conversation with Goose" :
+    available || active ? (chatMode ? "Start a conversation" : "Start a conversation with Goose") :
     state.defaults.local ? "Load a model to start chatting" : "Choose a model to start chatting";
   if (emptyTitle.textContent !== title) emptyTitle.textContent = title;
   $("goose-setup").hidden = !missing;
-  $("chat-open-models").hidden = !state.defaults.local || available;
+  const hideModels = !state.defaults.local || available;
+  if ($("chat-open-models").hidden !== hideModels) {
+    $("chat-open-models").hidden = hideModels;
+    renderQuickLoad();
+  }
   model.hidden = active;
   model.disabled = !state.models.length || locked;
   updateModelPicker(chat, locked);
@@ -443,12 +449,12 @@ function controls() {
   $("send").disabled = inputLocked;
   $("send").textContent = chat?.busy ? "Queue draft" : "Send";
   // The mode choice shows the open chat's mode and switches it, or picks the mode of the next chat.
-  const modeChoice = $("chat-mode");
   if (active && chat.mode && !state.modeSwitching) modeChoice.value = chat.mode_error ? "" : chat.mode;
   modeChoice.disabled = Boolean(state.modeSwitching || (active && (chat.recipe_active || !usable || locked || chat.state !== "ready")));
   // Chat mode is a plain chat without Goose's extensions, so the composer doesn't offer / commands and @ files.
-  const chatMode = (active ? chat.mode : modeChoice.value) === "chat";
-  prompt.placeholder = chatMode ? `Message ${chat?.model || model.value || "the model"}` : "Message Goose · / commands · @ files";
+  const modelId = chat?.model || model.value;
+  const localModel = active ? chat.local : state.defaults.local;
+  prompt.placeholder = chatMode ? `Message ${modelId && localModel ? modelTitle(modelId) : modelId || "the model"}` : "Message Goose · / commands · @ files";
   composerFeature?.render(chat, inputLocked);
   renderAttachmentStatus(types);
   for (const id of ["workspace-path", "workspace-browse", "workspace-apply"]) $(id).disabled = Boolean(locked);
@@ -476,8 +482,8 @@ function controls() {
       "Reply cancelled.") :
     chat?.context_reset ? "Goose will start the next turn with fresh context." :
     chat?.stop_reason === "max_tokens" ? "Goose reached the model’s reply limit." :
-    chat?.state === "ready" && usable ? "Goose is ready." :
-    available ? "Send a message to start a Goose session." :
+    chat?.state === "ready" && usable ? (chatMode ? "Chat is ready." : "Goose is ready.") :
+    available ? (chatMode ? "Send a message to start chatting." : "Send a message to start a Goose session.") :
     state.defaults.local ? "Load a model to enable chat." : "Choose a default model in Goose settings to enable chat.";
   if (chatStatus.textContent !== status) chatStatus.textContent = status;
 }

@@ -636,6 +636,32 @@ TEST(a_conversion_is_the_same_bytes_at_any_thread_count) {
     }
 }
 
+#if defined(_WIN32)
+/* Brilliance: a conversion releases the mapped pages of every weight it read from the checkpoint
+ * (ckpt_release_pages), and none for the weights it copied from a --reuse container. */
+TEST(a_conversion_releases_the_mapped_pages_of_the_weights_it_read) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_ws");
+    auto released = [](const std::string& log) -> long long {
+        const char* key = "released ";
+        const size_t at = log.rfind(key), end = log.find(" bytes of mapped checkpoint pages");
+        if (at == std::string::npos || end == std::string::npos || at > end) return -1;
+        return std::atoll(log.c_str() + at + std::strlen(key));
+    };
+    long long bytes = 0;
+    for (const auto& [name, t] : w.src) bytes += (long long)t.bytes.size();
+    std::string log;
+    const std::string out = d / "a.rad";
+    REQUIRE_EQ(convert(w.ckpt, { "-o", out, "--recipe", w.recipe, "-v" }, &log), 0);
+    CHECK_EQ(released(log), bytes);
+    CHECK(tiny::read_text(out) == tiny::read_text(w.base));
+    REQUIRE_EQ(convert(w.ckpt, { "-o", d / "b.rad", "--recipe", w.recipe, "--reuse", w.base, "-v" },
+                       &log), 0);
+    CHECK_EQ(released(log), 0LL);
+}
+#endif
+
 /* ================================================================== --reuse and --changed */
 
 /* --reuse copies every weight converted the same way, which for an unchanged checkpoint is all
@@ -1386,6 +1412,37 @@ TEST(plan_only_writes_nothing) {
     CHECK_EQ(convert(w.ckpt, { "-o", d / "p.rad", "--recipe", w.recipe, "--plan-only" }, &log), 0);
     CHECK(has(log, "nothing was written"));
     CHECK(!exists(d / "p.rad"));
+}
+
+/* The plan's summary counts a `cast` rule apart from the quantisers': a cast changes a weight's
+ * dtype and none of its values. Adding a cast rule for the norms leaves the quantised count where
+ * it was, and the weights it takes move from "kept as the checkpoint holds them" to "cast". */
+TEST(the_plan_summary_counts_cast_rules_apart_from_quantised_ones) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_pc");
+    const std::string cast = d / "cast.recipe";
+    REQUIRE(tiny::write_text(cast, std::string(tiny::kLlamaI8Recipe) +
+                                       "blk.*.attn_norm.weight  cast dtype=f32\n"));
+    std::string base_log, log;
+    CHECK_EQ(convert(w.ckpt, { "-o", d / "a.rad", "--recipe", w.recipe, "--plan-only" }, &base_log), 0);
+    CHECK_EQ(convert(w.ckpt, { "-o", d / "b.rad", "--recipe", cast, "--plan-only" }, &log), 0);
+    CHECK(!has(base_log, "cast by the recipe"));
+    CHECK(has(log, "cast by the recipe (to f32)"));
+    /* "plan     N weight(s): Q quantised by the recipe, C cast by the recipe (to f32), K kept ..." */
+    auto number_after = [](const std::string& l, const std::string& what) {
+        const size_t at = l.find(what);
+        return at == std::string::npos ? -1LL : std::atoll(l.c_str() + at + what.size());
+    };
+    const long long q0 = number_after(base_log, "weight(s): ");
+    const long long k0 = number_after(base_log, "quantised by the recipe, ");
+    const long long q1 = number_after(log, "weight(s): ");
+    const long long c1 = number_after(log, "quantised by the recipe, ");
+    const long long k1 = number_after(log, "(to f32), ");
+    CHECK(q0 > 0);
+    CHECK_EQ(q1, q0);
+    CHECK(c1 > 0);
+    CHECK_EQ(k1 + c1, k0);
 }
 
 /* Inkling 2's routed experts as the release stores them: e2m1 codes, an e4m3 scale per 16 of K and an

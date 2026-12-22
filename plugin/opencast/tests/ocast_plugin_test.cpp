@@ -1696,6 +1696,29 @@ void test_v63_ttc_helpers_and_gateway_e2e() {
               "Here is the code:\n```python\n# comment\ndef f(x):  \n    return x + 1\n```\n",
               "python_backend") == "PY:def f(x):\n    return x + 1");
 
+    /* Brilliance: the gateway relays inference, the model list and the probes, and nothing else. */
+    for (const char* p : { "/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages",
+                           "/v1/embeddings", "/tokenize", "/ping" }) {
+        CHECK(ocast::ttc_gateway_route_allowed("POST", p));
+        CHECK(ocast::ttc_gateway_route_allowed("OPTIONS", p));
+        CHECK(!ocast::ttc_gateway_route_allowed("DELETE", p));
+        CHECK(!ocast::ttc_gateway_route_allowed("post", p));
+    }
+    for (const char* p : { "/health", "/v1/health", "/ping", "/v1/models", "/v1/models/qwen4",
+                           "/v1/models/org/name:adapter-1.5" }) {
+        CHECK(ocast::ttc_gateway_route_allowed("GET", p));
+        CHECK(ocast::ttc_gateway_route_allowed("HEAD", p));
+    }
+    for (const char* m : { "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS" })
+        for (const char* p : { "", "/", "/dashboard", "/admin/fleet", "/admin/reload", "/admin/models/a/load",
+                               "/reset_prefix_cache", "/admin/max-in-flight", "/admin/prefix-cache/save",
+                               "/admin/control-vector", "/v1/load_lora_adapter", "/v1/loras/validate",
+                               "/sessions", "/diagnostics", "/server_info", "/metrics", "/history",
+                               "/v1/chat/completions/", "//v1/chat/completions", "/v1/chat/completions/../../admin/reload",
+                               "/v1/models/", "/v1/models/../../admin/fleet", "/v1/models/%2e%2e/admin",
+                               "/v1/models//admin", "/V1/chat/completions" })
+            CHECK(!ocast::ttc_gateway_route_allowed(m, p));
+
 #ifndef _WIN32
     /* 2. Spin up an in-process Mock Radiance HTTP/SSE backend that exercises real RouteTelemetryShared
      *    via `ocast_hc_cast_route_host` on every request! */
@@ -1722,6 +1745,8 @@ void test_v63_ttc_helpers_and_gateway_e2e() {
     std::atomic<int>  mock_judge_forced_route{ -99 };
     std::mutex        mock_mu;
     std::string       last_judge_body;
+    std::string       last_head;               /* the last request head, any route */
+    std::atomic<int>  mock_requests{ 0 };
 
     /* Router table with 8 routes matching v6.2/v6.3 route_names; dim c routes to route c. */
     const int64_t rn = 8, rhc = 1, r_nroutes = 8, r_mslots = 16;
@@ -1778,6 +1803,11 @@ void test_v63_ttc_helpers_and_gateway_e2e() {
                 }
                 if (hdr_end == std::string::npos) { ::close(cfd); return; }
                 const std::string body = req.substr(hdr_end + 4, want_len);
+                mock_requests.fetch_add(1);
+                {
+                    std::lock_guard<std::mutex> lk(mock_mu);
+                    last_head = req.substr(0, hdr_end + 2);
+                }
 
                 if (req.rfind("GET /health", 0) == 0) {
                     const char* ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
@@ -1922,7 +1952,8 @@ void test_v63_ttc_helpers_and_gateway_e2e() {
     const int gw_port = gw.bound_port();
     CHECK(gw_port > 0);
 
-    auto http_call = [&](const std::string& method, const std::string& path, const std::string& body) -> std::string {
+    auto http_call = [&](const std::string& method, const std::string& path, const std::string& body,
+                         const std::string& headers = std::string()) -> std::string {
         const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) return {};
         struct sockaddr_in dst{};
@@ -1933,7 +1964,7 @@ void test_v63_ttc_helpers_and_gateway_e2e() {
             ::close(fd);
             return {};
         }
-        std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
+        std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n" + headers;
         if (!body.empty()) {
             req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
         }
@@ -2011,6 +2042,32 @@ void test_v63_ttc_helpers_and_gateway_e2e() {
     CHECK(r_stats.find("\"ttc_fast_exit_consensus\":1") != std::string::npos);
     CHECK(r_stats.find("\"ttc_fast_exit_light\":2") != std::string::npos);
     CHECK(r_stats.find("\"judge_pins_armed\":1") != std::string::npos);
+
+    /* Brilliance: an admin route is refused here and never reaches the backend, whatever the client
+     * says about itself, the gateway's own mark included. */
+    const int before = mock_requests.load();
+    CHECK(http_call("POST", "/admin/reload", "{}").find("HTTP/1.1 403 ") == 0);
+    CHECK(http_call("POST", "/admin/reload", "{}", "X-OpenCast-Internal-TTC: 1\r\n").find("HTTP/1.1 403 ") == 0);
+    CHECK(http_call("GET", "/admin/fleet", "").find("HTTP/1.1 403 ") == 0);
+    CHECK(http_call("DELETE", "/sessions?label=a", "").find("HTTP/1.1 403 ") == 0);
+    /* A bare LF in a header is no request at all. */
+    CHECK(http_call("GET", "/health", "", "X-A: b\nX-C: d\r\n").empty());
+    CHECK(mock_requests.load() == before);
+
+    /* What is relayed is marked with the client's address and keeps its Origin, on the pass-through
+     * and on the gateway's own requests alike. */
+    const auto marked = [&] {
+        std::lock_guard<std::mutex> lk(mock_mu);
+        return last_head.find("\r\nVia: 1.1 opencast-ttc\r\n") != std::string::npos &&
+               last_head.find("\r\nX-Forwarded-For: 127.0.0.1\r\n") != std::string::npos &&
+               last_head.find("\r\nOrigin: https://app.example\r\n") != std::string::npos;
+    };
+    CHECK(http_call("GET", "/health", "", "Origin: https://app.example\r\n").find("200 OK") != std::string::npos);
+    CHECK(marked());
+    CHECK(http_call("POST", "/v1/chat/completions",
+                    "{\"model\":\"qwen4\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Hi!\"}]}",
+                    "Origin: https://app.example\r\n").find("Hello concise world!") != std::string::npos);
+    CHECK(marked());
 
     gw.stop();
     mock_stop.store(true, std::memory_order_release);

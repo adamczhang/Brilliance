@@ -83,6 +83,11 @@ int emu_bpermute(int addr, int v);
 int emu_readlane(int v, int lane);
 #define __builtin_amdgcn_ds_bpermute(a, v) emu_bpermute((a), (v))
 #define __builtin_amdgcn_readlane(v, l) emu_readlane((v), (l))
+/* The hardware's f32 exp2 and reciprocal (v_exp_f32, v_rcp_f32), as libhalo's MXFP4 relu2 clamp
+ * reads them since Radiance 2.12.0: the host's correctly rounded forms, within the 1 ulp the
+ * hardware promises. */
+#define __builtin_amdgcn_exp2f(x) std::exp2((float)(x))
+#define __builtin_amdgcn_rcpf(x) (1.0f / (float)(x))
 unsigned emu_ballot(bool p);
 #define __builtin_amdgcn_ballot_w32(p) emu_ballot((p))
 /* HIP's __ballot: the wave32 mask, zero-extended */

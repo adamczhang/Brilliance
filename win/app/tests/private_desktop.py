@@ -75,6 +75,11 @@ def main():
         # the echo then raised and the job log lost every RESULT line.
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         print(log_file.read_text(encoding="utf-8", errors="replace"), flush=True)
+    elif code.value:
+        # The script has no console on the private desktop, so a refusal before its log exists would end the job
+        # with a bare exit code (a 2026-12-21 session ended that way in 11 s).
+        print(f"private_desktop: {Path(sys.argv[2]).name} exited {code.value} before writing {log_file.name}; "
+              "run it with the same arguments from a console to read its refusal", flush=True)
     sys.exit(code.value)
 
 

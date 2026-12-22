@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-// r4d_q8.h -- block-scaled 8-bit activation quantisers (E4M3 FP8 and int8) for HyperConn reads.
+// Derived from StillDeadcode/radiance kernels/libr4d, modified for KTQ.
+// r4d_q8.h -- block-scaled 8-bit activation quantizers (E4M3 FP8 and int8) for HyperConn reads.
 #pragma once
 #include <hip/hip_runtime.h>
 #include <cstdint>

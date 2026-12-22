@@ -133,6 +133,7 @@ TEST(ppc_identity_ds1214_settings) {
     REQUIRE(d::settings(fleet, env, fp8));
     CHECK(fp8 != profiled);
     c.n_spec = 5;
+    c.draft_hybrid = false;  /* on by default from Radiance 2.12.0; the profiles turn it off */
     c.draft_coupling = c.draft_verify_traversal = true;
     CHECK(!d::settings(fleet, env, other));  // missing spechub
     c.kernel_hierarchy = {"libr4d", "spechub", "libref"};
@@ -176,6 +177,7 @@ TEST(ppc_identity_bakon3_embedded_chat) {
     c.radiance_home = "C:/fixture";
     c.tp = 4;
     c.n_spec = 5;
+    c.draft_hybrid = false;  /* on by default from Radiance 2.12.0; the profiles turn it off */
     c.draft_coupling = c.draft_verify_traversal = true;
     c.kernel_hierarchy = {"libr4d", "spechub", "libref"};
     Digest settings{}, first{}, second{};

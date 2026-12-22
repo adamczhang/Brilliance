@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# plugins/bailing_ktq/CMakeLists.txt -- Ling-3.0 / LingSante KTQ architecture plugin (ABI 50).
+# plugins/bailing_ktq/CMakeLists.txt -- Ling-3.0 / LingSante KTQ architecture plugin (ABI 52).
 
 rad_add_plugin(bailing_ktq architectures
   SOURCES bailing_ktq.cpp

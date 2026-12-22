@@ -86,6 +86,7 @@
 
 #include <arch/rad_linear.h>
 #include <arch/rad_block_moe_q.h>
+#include "rad_ml5_linear.h"
 
 #include <cmath>
 #include <cstdio>
@@ -436,8 +437,8 @@ struct NemoChonkMoe {
 
         /* ---- routed_expert_down_proj: hidden -> latent over the shortcut, then the latent's
          * MXFP8 codes for the experts' first GEMM. */
-        RAD_ARCH_TRY(fc1.declare(b, nm, g, nm.f("blk.%d.ffn_latent_in", l), s.latent, s.embd,
-                                 RAD_SHARD_NONE, grp,
+        RAD_ARCH_TRY(fc1.declare(b, nm, g, ml5_linear_base(b, nm, l, "ffn_latent_in"), s.latent,
+                                 s.embd, RAD_SHARD_NONE, grp,
                                  { nm.ckpt("%s.routed_expert_down_proj.weight", pre) },
                                  w.shortcut, w.lat.x));
         const Geom gl = mistrallarge5_expert_geom(g, s.latent);
@@ -471,14 +472,14 @@ struct NemoChonkMoe {
             gn.eps = s.eps;
             RAD_ARCH_TRY(ln_nq.declare(b, gn, w_lnorm, w.lat.x, w.ln, s.latent));
         }
-        RAD_ARCH_TRY(fc2.declare(b, nm, g, nm.f("blk.%d.ffn_latent_out", l), s.embd, s.latent,
-                                 RAD_SHARD_NONE, grp,
+        RAD_ARCH_TRY(fc2.declare(b, nm, g, ml5_linear_base(b, nm, l, "ffn_latent_out"), s.embd,
+                                 s.latent, RAD_SHARD_NONE, grp,
                                  { nm.ckpt("%s.routed_expert_up_proj.weight", pre) }, w.ln,
                                  w.out));
 
         /* ---- the shared expert over ffn_in (§4.4), and the combine (§4.5). */
-        RAD_ARCH_TRY(shared.declare(b, nm, g, l, nm.f("blk.%d.ffn_up_shexp", l),
-                                    nm.f("blk.%d.ffn_down_shexp", l),
+        RAD_ARCH_TRY(shared.declare(b, nm, g, l, ml5_linear_base(b, nm, l, "ffn_up_shexp"),
+                                    ml5_linear_base(b, nm, l, "ffn_down_shexp"),
                                     nm.ckpt("%s.shared_experts.w1.weight", pre),
                                     nm.ckpt("%s.shared_experts.w2.weight", pre), s.shared_ff,
                                     s.clamp, w.in, w.sup, w.sff, w.sout));

@@ -2,8 +2,8 @@
 # EXPERIMENTAL. 2 x 32 GiB RDNA4, one text session, drafting disabled.
 # Uses the nemochonk_ktq architecture and ktqi for hybrid KTQ and MXFP4 experts.
 # Mistral 5 Ecosystem Open-Weight License. See docs/NEMOCHONK.md.
-# SHA-256 8de4de44371e683b5d982efcbd48c0d64bd3b167410e77bef17eb16a6125ab4f
-# brilliance-fetch: keptn/nemochonk-nano-95B-a7b-preview-ktq 640356d15c98956f79b83c9803dcb6bfc53be5c5 nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad
+# SHA-256 5ba3772fe486b935efce5634945a98013bbcac7b2f8b65cf9a4af8a81f9c8412
+# brilliance-fetch: keptn/nemochonk-nano-95B-a7b-preview-ktq 65e6540f35e0cd196385f21a917ae71ea6d92256 nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad
 server:
   host: 127.0.0.1
   port: 8000
@@ -15,7 +15,7 @@ scheduler:
   load-timeout: 600s
 models:
   nemochonk-nano-ktq:
-    model: D:/models/hf/keptn/nemochonk-nano-95B-a7b-preview-ktq/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad
+    model: D:/models/hf/keptn/nemochonk-nano-95B-a7b-preview-ktq/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad
     tp: 2
     tp-wire: exact
     p2p: off

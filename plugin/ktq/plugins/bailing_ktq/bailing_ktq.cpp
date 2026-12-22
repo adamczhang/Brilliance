@@ -4,28 +4,28 @@
 // Derived from StillDeadcode/radiance arch/bailing_hybrid and kernels/libr4d (v2.9.0), modified for KTQ.
 /* bailing_ktq.cpp -- Ling-3.0 / LingSante (bailing_hybrid) KTQ architecture plugin.
  *
- * Implements plugin ABI 48 for (bailinghybrid, ktq):
- *   - 42-layer hybrid trunk: 35 Kimi Delta Attention (KDA) layers + 7 dense MLA layers
- *     (groups of 6 by default), layers 0..dense_layers-1 dense SwiGLU MLP (MlpKTQ), and
- *     routed layers dense_layers..n_layer-1 using MoeQKTQ (KTQ routed experts with
- *     GlmRouter group-limited sigmoid routing and BF16 or KTQ shared expert, width-sharded
+ * Implements Plugin ABI 52 for ("bailinghybrid", "ktq") and legacy ("bailinghybrid", "exl3"):
+ *   - 42-layer hybrid trunk: 35 Kimi Delta Attention (KDA) layers and 7 dense MLA layers
+ *     (groups of 6 by default). Layers 0..dense_layers-1 run dense SwiGLU MLP (MlpKTQ).
+ *     Routed layers dense_layers..n_layer-1 run MoeQKTQ (KTQ routed experts with GlmRouter
+ *     group-limited sigmoid routing and BF16, KTQ, or rotated int8 shared expert, width-sharded
  *     when ff_exp divides 128 * world and expert-parallel otherwise).
- *   - KDA supports 3-way attn_qkvfg (5*W, single suh), 2-way stacked attn_fg (2*W, suh+suh.1)
- *     plus attn_qkv, and unfused attn_qkv / attn_forget / attn_gate (all sharing the AQ site),
- *     feeding KdaStateKtq zero-copy via bcol column views, and BF16 b_proj (32 rows).
+ *   - KDA supports 3-way attn_qkvfg (5 * W, single suh), 2-way stacked attn_fg (2 * W,
+ *     suh + suh.1) plus attn_qkv, and unfused attn_qkv / attn_forget / attn_gate (all sharing
+ *     the AQ site), feeding KdaStateKtq zero-copy via bcol column views, plus BF16 b_proj.
  *   - MLA runs one KTQ q_proj (or q_a_proj + q_b_proj when q_lora > 0) into {T, heads, 192},
  *     feeding mla_project zero-copy via bcol for nope and strided cast into contiguous q_rope,
  *     with KTQ dense (o_proj) and BF16 kv_a_proj_with_mqa / kv_b_proj / g_proj. Stock
- *     absorbed MLA is declared unconditionally; decompressed prefill ops are declared and wired
- *     when a loaded kernel library provides and resolves them.
+ *     absorbed MLA declares unconditionally; dual-view decompressed prefill ops declare and
+ *     wire when a loaded kernel library provides and resolves them.
  *   - Serial MTP draft head (BailingMtpKtq) at layer n_layer when num_nextn_predict_layers == 1.
- *   - Vision tower (LingSante-3.1-air-VL): BailingVisionTower serves the BF16 qwen3_moe_vit
- *     blocks plus linear_proj.{0,2} when vision_config.disable_merger_proj is true (or stock
- *     VisionTower when disable_merger_proj is false and out_hidden_size == hidden_size), and
- *     falls back cleanly to text-only serving when vision weights are absent from the container.
- *     MLA RoPE currently uses 1-D gptj positions (exact for text; Bailing 3-D video_rope uses
- *     contiguous mrope_section [8, 12, 12] with interleaved gptj pairs, whereas stock v2.9.0
- *     imrope_gptj interleaves sections and requires s0 >= s1, s2).
+ *   - Vision tower (LingSante-3.1-air-VL / Ling-3.2-air): BailingVisionTower serves the BF16
+ *     qwen3_moe_vit blocks plus linear_proj.{0,2} when vision_config.disable_merger_proj is true
+ *     (or stock VisionTower when disable_merger_proj is false and out_hidden_size == hidden_size),
+ *     and falls back cleanly to text-only serving when vision weights are absent.
+ *     MLA RoPE uses 1-D gptj positions (exact for text; Bailing 3-D video_rope uses contiguous
+ *     mrope_section [8, 12, 12] with interleaved gptj pairs, whereas stock v2.11.0 imrope_gptj
+ *     interleaves sections and requires s0 >= s1, s2).
  */
 #include <cmath>
 #include <cstdint>

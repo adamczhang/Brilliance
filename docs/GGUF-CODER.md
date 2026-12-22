@@ -1,9 +1,15 @@
 # Flash-Next Coder IQ1_M on Windows
 
 This experimental profile targets [ISTA-DASLab Qwen3.8-Flash-Next GSQ-RCO Coder](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF/tree/bba88856f8c3c0c9e40e45f82d05e228b814ac43)
-on one 32 GiB RDNA4 card. It uses [zzpanic's plugin](https://github.com/zzpanic/gguf-on-radiance/releases/tag/v0.1.1).
+on one 32 GiB RDNA4 card. It uses [zzpanic's plugin](https://github.com/zzpanic/gguf-on-radiance/releases/tag/v0.1.4).
 It accepts a specially packed `.rad` file. Other GGUF models have different layouts.
 Review the Flash-Next terms at `/terms` and the terms for each input before use.
+
+The v0.1.4 Windows packer also accepts ISTA-DASLab Flash-Next IQ3_S,
+IQ3_XXS, IQ2_XS and Q2_0 pairs in a separate input directory. For Q2_0
+supply the matching raw BF16 n-gram projection as `ple_key-bf16.bin`
+beside the projector. The Coder profile and memory estimates below apply
+only to Coder IQ1_M. The other builds have no verified Windows model run.
 
 ## Use the prebuilt model
 
@@ -57,8 +63,9 @@ $out = 'D:\Coder\qwen3.8-flash-next-coder-iq1_m.rad'
 
 Replace the example bus with the PCI bus of your card. The preset starts
 one 32K session with int8 KV, an 8 GiB host pool, disk-backed n-grams and
-a host-resident vision tower. It selects `qwen4exp_gguf` and the private
-`q4g_kernels` home. One-token MTP uses reranking and coupling. For a pack
+a host-resident vision tower. Requests that name no reasoning effort get
+`medium` (the template's own default is `xhigh`). It selects
+`qwen4exp_gguf` and the private `q4g_kernels` home. One-token MTP uses reranking and coupling. For a pack
 created with `--no-mtp` in place of `--donor`, use a copy of the profile
 with `num-speculative-tokens: 0` and `draft-coupling: off`.
 

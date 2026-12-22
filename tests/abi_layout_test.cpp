@@ -83,7 +83,7 @@ void print_table(const std::vector<Row>& rows) {
 #if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
 TEST(the_windows_loader_requires_the_current_abi_fingerprint) {
     CHECK_EQ(RAD_ABI_VERSION, 52u);
-    CHECK_EQ(rad_abi_layout(), 0x93378f09242847a1ull);
+    CHECK_EQ(rad_abi_layout(), 0x22b3adddab06a1cfull);
     CHECK_EQ(rad_plugin_abi_layout(), rad_abi_layout());
     CHECK(!rad::plugin_abi_layout_matches(0xf522516bd1b5d30bull));
     CHECK(!rad::plugin_abi_layout_matches(0x9590ed9d8b3fea05ull));
@@ -91,6 +91,7 @@ TEST(the_windows_loader_requires_the_current_abi_fingerprint) {
     CHECK(!rad::plugin_abi_layout_matches(0x9c9e47f4e54c4b19ull));
     CHECK(!rad::plugin_abi_layout_matches(0x7f149ddad09b7e69ull));
     CHECK(!rad::plugin_abi_layout_matches(0x9a22f6fcbbdfb824ull));  /* ABI 51 (Radiance 2.10.1) */
+    CHECK(!rad::plugin_abi_layout_matches(0x93378f09242847a1ull));  /* ABI 52 (Radiance 2.11.0) */
 }
 
 TEST(the_windows_sdk_descriptor_is_bounded_and_identical_in_c_and_cpp) {
@@ -411,7 +412,8 @@ TEST(the_flux2_fields_are_appended_past_the_generator_declarations_end) {
     CHECK_EQ(offsetof(RadGeneratorDecl, vit_short_min), (size_t)512);
     CHECK_EQ(offsetof(RadGeneratorDecl, vit_short_max), (size_t)520);
     CHECK_EQ(offsetof(RadGeneratorDecl, ref_crop_top_left), (size_t)528);
-    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)536);
+    CHECK_EQ(offsetof(RadGeneratorDecl, text_rows), (size_t)536);
+    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)544);
 }
 
 /* Covered-mode flag on RadKVStream, appended past its ABI 50 72-byte end. */

@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 const [chrome, url, profile, firstChat, secondChat, only] = process.argv.slice(2);
 // Every step starts from its own page state, so one can run alone (dashboard_races_test.py's
 // DASHBOARD_RACE_STEPS), for example to show each one fails on the code before the fix.
-const steps = new Set((only || "scan,picker,review,estimate,plan,history,sandbox,status,view").split(","));
+const steps = new Set((only || "scan,picker,review,estimate,plan,history,sandbox,status,catalog,view").split(","));
 const extras = steps.has("extras");
 if (extras) {
   assert.equal(only, "extras", "Use the standalone static fixture for extras");
@@ -60,7 +60,7 @@ async function connect(address) {
 
 let control;
 let page;
-const report = { view_writes: null, plan: null };
+const report = { view_writes: null, plan: null, catalog: null };
 try {
   const active = await wait(() => readFile(join(profile, "DevToolsActivePort"), "utf8").catch(() => ""),
     "headless browser");
@@ -94,7 +94,8 @@ try {
   }
   await wait(() => evalPage("document.readyState === 'complete' && Boolean(" + $("#scan-settings-open") + ")"),
     "Dashboard");
-  if (!extras) await evalPage(`(() => {
+  // The page's fetch hook. The catalog step also installs it before a reload, ahead of the page's own first requests.
+  const hooks = `(() => {
     const real = window.fetch.bind(window);
     const holds = new Map();
     window.__log = [];
@@ -129,7 +130,8 @@ try {
       if (window.__engine && address === "/api/stop") return Response.json({ generation: 2 });
       return real(input, init);
     };
-  })()`);
+  })()`;
+  if (!extras) await evalPage(hooks);
 
   if (steps.has("scan")) {
     // 1. Detect local models, then Sandbox, before the preference and catalog reads return.
@@ -1162,6 +1164,63 @@ try {
     await evalPage('delete document.hidden; document.dispatchEvent(new Event("visibilitychange"))');
     await wait(() => evalPage(polls), "benchmark refresh on restore", 1500);
     await evalPage("window.__canned = null; delete window.__benchDeferred");
+    await go("#chat", "chat");
+  }
+
+  if (steps.has("catalog")) {
+    // 6. First start on a new PC: the first catalog request is held, then fails (live defect: one request at page
+    //    load, its error written inside the hidden launch form, nothing asked again). The page shows the wait and
+    //    the error where the list goes, keeps asking, and shows the list when one arrives, with no user action.
+    // Chromium runs scripts added for new documents only while the Page domain is enabled.
+    await page.send("Page.enable");
+    const { identifier } = await page.send("Page.addScriptToEvaluateOnNewDocument",
+      { source: hooks + ';window.__hold("^/api/catalog$");' });
+    await page.send("Page.reload", {});
+    await wait(() => evalPage("window.__waiting?.('^/api/catalog$') === 1"), "held first catalog request")
+      .catch(async (error) => {
+        const seen = await evalPage("JSON.stringify({ hooked: typeof window.__waiting, log: window.__log?.map((e) => e.address) })")
+          .catch((failure) => failure.message);
+        throw new Error(error.message + ": " + seen);
+      });
+    await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+    await go("#models", "models");
+    const notice = () => evalPage(`(() => { const node = ${$("#catalog-status")};
+      return { text: node.textContent, error: node.classList.contains("error"),
+               shown: !node.hidden && node.getClientRects().length > 0 }; })()`);
+    assert.deepEqual(await notice(), { text: "Loading the model list…", error: false, shown: true });
+    assert.equal(await evalPage($("#native-file") + ".hidden"), true, "Open .rad… before a catalog");
+    assert.equal(await evalPage($("#model-list") + ".textContent"), "", "no empty-list hint while loading");
+    await evalPage($('[data-filter="local"]') + ".click()");
+    assert.equal(await evalPage($("#model-list") + ".textContent"), "", "My models claims no files while loading");
+    assert.equal((await notice()).shown, true);
+    const asked = () => evalPage("window.__log.filter((entry) => entry.address === '/api/catalog').length");
+    assert.equal(await asked(), 1);
+    // The request fails; the next one waits to be asked, then is held too.
+    await release("^/api/catalog$", true);
+    await hold("^/api/catalog$");
+    await wait(async () => (await notice()).error, "catalog error shown");
+    assert.deepEqual(await notice(), {
+      text: "The model list did not load: Failed to fetch. Brilliance keeps trying.", error: true, shown: true });
+    assert.equal(await evalPage($("#native-file") + ".hidden"), true);
+    await wait(async () => await held("^/api/catalog$") === 1, "catalog asked again", 6_000);
+    assert.equal(await asked(), 2, "one catalog request at a time");
+    assert.equal((await notice()).shown, true);
+    await release("^/api/catalog$");
+    // The list fills in: rows, or the catalog's own "nothing here" hint (on My models, if the page switches there).
+    await wait(async () => !(await notice()).shown && await evalPage($("#model-list") + ".children.length > 0"),
+      "model list shown");
+    assert.equal(await notice().then((value) => value.text), "");
+    const native = await evalPage(`fetch("/api/catalog", { headers: { "X-Brilliance-Dashboard": "1" } })
+      .then((reply) => reply.json()).then((data) => Boolean(data.native_profile))`);
+    assert.equal(await evalPage($("#native-file") + ".hidden"), !native, "Open .rad… follows the catalog");
+    // The machine reading finishes after the catalog: the page asks once for the new memory figures.
+    const before = await asked();
+    await evalPage('window.__engine = { memory_reading: "read" }');
+    await wait(async () => await asked() > before, "catalog asked for the memory figures", 6_000);
+    await delay(4_500);
+    assert.equal(await asked(), before + 1, "one catalog request per change in the machine reading");
+    await evalPage("delete window.__engine");
+    report.catalog = { native, requests: await asked() };
     await go("#chat", "chat");
   }
 

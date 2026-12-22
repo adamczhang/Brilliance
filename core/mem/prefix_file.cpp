@@ -93,6 +93,16 @@ uint64_t stamp_of(uint64_t now, uint64_t age) { return now - std::min(age, now -
 
 int64_t slot_bytes_of(const HostArena* a) { return a && a->enabled() ? a->slot_bytes() : 0; }
 
+/* Brilliance: ftell's long is 32 bits on Windows, so a file past 2 GiB (--prefix-cache-mib 3072
+ * writes one) would report -1 bytes. */
+int64_t tell64(FILE* f) {
+#if defined(_WIN32)
+    return (int64_t)_ftelli64(f);
+#else
+    return (int64_t)std::ftell(f);
+#endif
+}
+
 /* The caller's identity plus what this file's records are cut to. */
 std::string file_id(const std::string& identity, int64_t slot, int64_t ck, int64_t block) {
     return identity + fmt("; slot %lld, snapshot %lld, block %lld", (long long)slot, (long long)ck,
@@ -304,7 +314,7 @@ int PrefixCache::write_save(const std::string& path, const SaveSnapshot& snap, F
 
     /* Written whole or not at all: a crash mid-write leaves only the .tmp, which is never read. */
     bool ok = o.ok && std::fflush(o.f) == 0 && ::fsync(::fileno(o.f)) == 0;
-    out->bytes = (int64_t)std::ftell(o.f);
+    out->bytes = tell64(o.f);
     ok = std::fclose(o.f) == 0 && ok;
 #if defined(_WIN32)
     /* Brilliance: the CRT's rename refuses an existing target; rename(2) replaces it. */
@@ -417,8 +427,28 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
     if (!out) return RAD_E_INVAL;
     *out = FileStats{};
     In in;
+#if defined(_WIN32)
+    /* Brilliance (issue #46): binary whatever the host's default translation mode. Every Brilliance
+     * executable links binmode.obj, so this does not change radiance.exe; it keeps the KV bytes
+     * exact in any other host of this code. */
+    const int fd = ::open(path.c_str(), O_RDONLY | O_BINARY | O_NOFOLLOW | O_CLOEXEC);
+#else
     const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return errno == ENOENT ? RAD_E_NOTFOUND : RAD_E_IO;
+#endif
+    if (fd < 0) {
+        if (errno == ENOENT) return RAD_E_NOTFOUND;
+#if defined(_WIN32)
+        /* Brilliance (issue #46): the CRT folds access denied and a sharing violation into one
+         * errno; the Windows error tells them apart. */
+        const unsigned long werr = (unsigned long)_doserrno;
+        RAD_WARN("prefix cache: cannot open %s: %s (Windows error %lu: %s)", path.c_str(),
+                 std::strerror(errno), werr,
+                 werr ? rad::os::win32_message(werr).c_str() : "none recorded");
+#else
+        RAD_WARN("prefix cache: cannot open %s: %s", path.c_str(), std::strerror(errno));
+#endif
+        return RAD_E_IO;
+    }
     auto cold = [&](const char* why) {
         RAD_WARN("prefix cache: %s is not used (%s); starting cold", path.c_str(), why);
         return RAD_E_FORMAT;
@@ -594,7 +624,7 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
         *out = FileStats{};
         return cold("short file or bad checksum");
     }
-    out->bytes = (int64_t)std::ftell(in.f);
+    out->bytes = tell64(in.f);
     /* Rows whose chain lost a block that was not saved (no host copy) are cut at the next step. */
     dead_pending_ = true;
     return RAD_OK;

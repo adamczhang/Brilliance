@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-// r4d_fwht.h -- wave-local fast Walsh-Hadamard transform in registers, no LDS and no barrier.
+// Derived from StillDeadcode/radiance kernels/libr4d, modified for KTQ.
+// r4d_fwht.h -- wave-local fast Walsh-Hadamard transform in registers without LDS or barriers.
 //
 // Mapping: one wave32 holds a HAD-wide block with VPL = HAD / 32 contiguous values per lane,
 // so lane l holds indices l * VPL .. l * VPL + VPL - 1. Cross-lane stages use DPP xor exchanges
@@ -24,6 +25,7 @@ __device__ __forceinline__ void r4d_fwht_xstage(float* v, int lane) {
 /* Unnormalized in-register FWHT of a HAD-wide block held VPL = HAD / 32 values per lane. */
 template <int HAD>
 __device__ __forceinline__ void r4d_fwht_wave(float* v, int lane) {
+    static_assert(HAD >= 32 && (HAD & (HAD - 1)) == 0, "HAD must be a power of two >= 32");
     constexpr int VPL = HAD / 32;
 #pragma unroll
     for (int h = 1; h < VPL; h <<= 1) {

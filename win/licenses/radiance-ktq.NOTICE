@@ -24,8 +24,8 @@ ABI 52 SDK. Original out-of-tree components authored by keptn42 include:
 - ktqi MoE extensions (layer-shared suh fast path, CBG=2 up/SSUH tiling,
   latent MoE dimensions, moe_ktq_down_gather, ungated relu2 up)
 - RDNA 4 delta kernel plugins: libr4d_qwen4_prefill, libr4d_bailing,
-  libr4d_nemochonk, and OOT kernels in libr4d_qwen4moe, libr4d_ricursive,
-  and libr4d_hy4flash
+  libr4d_museglimmer, libr4d_nemochonk, and OOT kernels in libr4d_qwen4moe,
+  libr4d_ricursive, and libr4d_hy4flash
 
 This project builds on and incorporates contributions from the following
 projects and authors (per-file authorship is recorded in each file's
@@ -40,8 +40,8 @@ Licensed under the Apache License, Version 2.0.
 The architecture plugins, shared block helpers, delta kernel headers, and host
 test harness in this repository derive from Radiance's plugin ABI and reference
 architectures (qwen35, qwen4exp_fp8, gemma4_bf16, bailing_hybrid, nemotronh,
-mistral3, ricursive, deepseek41, hyv4flash, museglimmer, rad_block_moe_q, rad_block_dflash2),
-with upstream and community contributions by:
+mistral3, mistrallarge5, ricursive, deepseek41, hyv4flash, museglimmer,
+rad_block_moe_q, rad_block_dflash2), with upstream and community contributions by:
 
 - Deadcode and the Radiance contributors: Radiance inference engine, plugin
   ABI, out-of-tree SDK, and stock model architectures
@@ -68,6 +68,9 @@ with upstream and community contributions by:
   f32-residual option in qwen4_ktq and libr4d_qwen4moe (PR #331)
 - Sergey7210: Rotated-only INT8 HyperConn LDS tile store fix and GPU
   regression test in libr4d_qwen4moe r4d_hc_f32.hip (Issue #362, PR #363)
+- C_Tamas: RDNA 4 verify_had_rows, dsp8_merge, and proposal_wave decode/verify
+  kernels (upstream StillDeadcode/radiance PRs #1455, #1456) ported into
+  plugins/libr4d_nemochonk/ (PR #385)
 - hazyumps: Upstream Mistral Large 5 (mistrallarge5) architecture, GDP linear
   attention, SDSA sparse attention, and Pixtral vision integration
   (StillDeadcode/radiance#1394), adapted for hybrid KTQ-v1 serving in
@@ -76,7 +79,8 @@ with upstream and community contributions by:
   parallelism relay prototype adapted on branch exp/pp2xtp2 (PR #284)
 - 1337hero: Initial rotated int8 (IQ8R) trunk quantization recipe for
   NemoChonk-Nano-95B-A7B-Preview
-- aex90832, corndog2000, krisf: Bug reports and hardware reproduction testing
+- aex90832, corndog2000, GlowsourceAI, krisf: Bug reports and hardware
+  reproduction testing
 
 For the full contributor list, see CONTRIBUTORS.md. For individual per-release
 fixes, kernel optimizations, and bug reports, see CHANGELOG.md.

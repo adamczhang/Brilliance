@@ -175,9 +175,16 @@ function Protect-Text([string]$t) {
 
 # ------------------------------------------------------------------ running things
 # Every program runs hidden, its output to a file, and is waited for; never ended by force.
+# THIS PROCESS'S ENVIRONMENT, $null or '' meaning "remove it", in Windows PowerShell 5.1 and 7 alike
+# (discussion #21): PowerShell hands $null to a .NET string parameter as '', which PowerShell 7.5 (.NET 9)
+# keeps as an empty variable. The same helper as libexec\settings.ps1's; this tool runs on its own.
+function Set-BrlProcessEnv([string]$Name, $Value) {
+  if ($null -eq $Value -or "$Value" -eq '') { [Environment]::SetEnvironmentVariable($Name, [NullString]::Value, 'Process') }
+  else { [Environment]::SetEnvironmentVariable($Name, [string]$Value, 'Process') }
+}
 function Invoke-Step([string]$exe, [string[]]$argv, [string]$log, [hashtable]$envs = @{}) {
   $saved = @{}
-  foreach ($k in $envs.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process'); [Environment]::SetEnvironmentVariable($k, $envs[$k], 'Process') }
+  foreach ($k in $envs.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process'); Set-BrlProcessEnv $k $envs[$k] }
   try {
     $quoted = @($argv | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } })
     $err = "$log.stderr"
@@ -197,7 +204,7 @@ function Invoke-Step([string]$exe, [string[]]$argv, [string]$log, [hashtable]$en
     }
     return $p.ExitCode
   } finally {
-    foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }
+    foreach ($k in $saved.Keys) { Set-BrlProcessEnv $k $saved[$k] }
   }
 }
 # A running server's log is held open for writing by its console (cmd's >>): read it with a share

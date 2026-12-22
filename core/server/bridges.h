@@ -495,11 +495,13 @@ public:
     void feed(std::string_view text, std::vector<ReplyDelta>* out) override {
         if (keep_) raw_.append(text);
         s_->feed(text, out ? &ev_ : nullptr);
+        log_recovered_names();
         move_out(out);
     }
 
     void finish(std::vector<ReplyDelta>* out) override {
         s_->finish(out ? &ev_ : nullptr);
+        log_recovered_names();
         move_out(out);
         /* A reply outside the format (a call to an unknown function, text inside a call, a call
          * after closing prose) is still returned whole, but logged once: either the model writes
@@ -529,6 +531,19 @@ public:
     }
 
 private:
+    /* One line per call whose undeclared name was read as a declared tool (issue #49), so a report
+     * of a wrong tool name carries both names without a trace run. Only the names are logged. */
+    void log_recovered_names() {
+        const std::vector<ReplyCall>& calls = s_->message().calls;
+        for (; named_ < calls.size(); ++named_) {
+            const ReplyCall& c = calls[named_];
+            if (!c.written_name.empty())
+                RAD_INFO("server: the reply called the tool '%s', which the request does not "
+                         "declare; read as '%s'", log_sanitize(c.written_name).c_str(),
+                         log_sanitize(c.name).c_str());
+        }
+    }
+
     void move_out(std::vector<ReplyDelta>* out) {
         if (!out) return;
         for (ReplyEvent& e : ev_) {
@@ -550,6 +565,7 @@ private:
     std::unique_ptr<ReplyStream> s_;
     const std::string*           name_;
     std::vector<ReplyEvent>      ev_;
+    size_t                       named_ = 0;   /* calls log_recovered_names has looked at */
     bool                         keep_ = false, warned_ = false;
     std::string                  raw_;   /* the reply, kept only when trace logging is on */
 };
@@ -1061,7 +1077,8 @@ public:
                 std::shared_ptr<mm::Item>* out, std::string* why) override {
         if (!accepts(k)) { if (why) *why = "this kind of media is not served"; return RAD_E_UNSUPPORTED; }
         if (k == MediaKind::Audio) return p_->audio(bytes.data(), bytes.size(), out, why);
-        if (k == MediaKind::Video) return p_->video(bytes.data(), bytes.size(), out, why);
+        if (k == MediaKind::Video) return p_->video(bytes.data(), bytes.size(), out, why,
+                                                    opts.max_pixels);
         mm::ImageMode mode;
         mode.kind = (int32_t)opts.image_mode;
         mode.base_size = opts.image_base_size;

@@ -1,5 +1,251 @@
 # radiance-ktq
 
+## ktq-2.12.0-r0.7.4, 2026-12-21
+
+[keptn42/radiance-ktq](https://codeberg.org/keptn42/radiance-ktq/src/tag/ktq-2.12.0-r0.7.4) at tag
+`ktq-2.12.0-r0.7.4` (tag object `c89502d1`), `e5c733622c9eb50baf719bba44bae3d60b66697d` (Radiance v2.12.0,
+ABI 52), Apache-2.0 (exllamav3's trellis code MIT). Every part of this folder is on this tag. Containers are
+not re-converted and no profile changes. A three-way merge of `c4ce448c..e5c73362` over the paths in the file
+map (68 upstream commits; 195 files changed, 89 of them in the map): 45 files taken as upstream's bytes (ours
+equalled r0.7.2's), 7 new files, 21 clean merges and 16 resolved by hand, listed below. NOTICE, LICENSE and
+the folder list are unchanged. Outside the map: `libr4d_hy4flash`, `libr4d_deepseek41`, `libr4d_ricursive`,
+`libr4d_qwen4moe`, the other architecture plugins, tools, CI and docs.
+
+Why r0.7.4 and not r0.7.3. r0.7.3 (`ef412f3a`, the same day) removed every legacy `("<arch>", "exl3")`
+container claim and the `exl3i` tensor encoding (upstream PR #433). That would have refused keptn's Hy4-flash
+EXL3 files (`hy4-2card*`, `hy4-4card-m410`) and the Ling Sante EXL3 files (`ling-sante-exl3-m300-*`), which
+the shipped profiles load. r0.7.4 is r0.7.3 with that removal reverted (PR #447, `b6f76dd`, an exact reverse
+of `27c6686` for every file in the map) and the cutover deferred to r0.8.0. `bailing_ktq`'s `exl3` claim and
+ktqi's `exl3i` encodings are present here.
+
+- `plugins/nemochonk_ktq`, `plugins/libr4d_nemochonk`: NemoChonk Flash 422B on four and eight cards
+  (`r4d_ar_wres_nrank.hip`, `r4d_ar_wres_wht6_nrank.hip`: the TP4/TP8 all-reduces; `r4d_gdp_chunk_nemo.hip`;
+  Ragged-KTQ-v1 dead-neuron compaction), the SDSA prefill LayerNorm shared-memory race fix (`lds_barrier`,
+  issues #418 and #419), IQ8R and preload `kpar2` GEMM forms, sparse MQA `H=32 BQ=1`, GDP `fused22` value
+  splits, the wide-residual block with optional declarations and stock fallbacks, and two defaults turned on:
+  `RADIANCE_NEMO_PREFILL_OVERLAP` (the lane-1 prefill overlap, with the `#1453` router row-split guard,
+  `MoeQKTQ::Config::no_router_row_split`) and `RADIANCE_NEMO_SHARD_DSA`.
+- `plugins/libr4d_museglimmer`, `plugins/museglimmer_ktq`: TP4 all-reduce sandwich rows (with `_host` twins),
+  chained BF16 `logit_rerank`, mixed-BF16 attention, GQA 8 WMMA, split `gqa=16` window rows.
+- `plugins/bailing_ktq`, `plugins/libr4d_bailing`: the fused grouped sigmoid router GEMM plus top-k scatter
+  (new `r4d_router_group_gemm_scatter.hip`, M up to 64) with a three-tier fallback in `rad_block_moe_q_ktq.h`.
+- `plugins/ktqi`, `common/ktqimport`: the Ragged-KTQ-v1 blob ABI (new `ktqi_ragged_abi.h`), ragged decode and
+  prefill tiles, `KTQI_MOE_H_A8` prefill-only, zeroed `KtqiMoe` padding (the co-resident unload replay fix, #438).
+- All libraries: `RADIANCE_CHAIN_UNBOUNDED=1` by default, as Radiance 2.12.0 lifts the 384-wave chain cap.
+
+Windows notes for r0.7.4:
+  Host twins: every collective row with a write or n-rank init and one P2P constraint gets a `_host` twin
+    (`host_twins()` in `libr4d_nemochonk/r4d_rows.cpp`): 93 collective rows, 93 twins (was 23 of 23), 280
+    kernels in all. The n-rank twins' host init uses `hipHostMalloc` (coherent, mapped, portable) as the
+    two-rank twins do. libr4d_museglimmer's new four-rank rows have their own `_host` twins.
+  Concurrency: upstream marks a collective concurrent only in its lane-1 overlap form (`overlap=1`, its own
+    mailbox instance); Brilliance keeps every other row with an init serialized, as before.
+  Defaults: `RADIANCE_NEMO_PREFILL_OVERLAP` follows upstream (on). It engages only on two or more cards with
+    prompts over 64 tokens, on the engine's second lane (a stream and events on the HIP backend).
+    `RADIANCE_CHAIN_UNBOUNDED` follows upstream; Windows never chains (only the AQL backend does), so it sizes
+    plain launches only. `RADIANCE_NEMO_SHARD_DSA` follows upstream but has no effect on Windows: the SDSA
+    row-sharded prefill needs the fused o_q epilogue, which stays off there (`RADIANCE_NEMO_SDSA_FUSED_OQ`).
+  Fusions: upstream now enables the wide-residual write path whenever a fused all-reduce + write + read row
+    is declared, not only `ar_wres_write`, so on Windows the TP2 packed all-reduce + write + MoE gather +
+    latent norm runs through its `_host` twin in place of the latent `ar_rmsnorm`. The GDP update's fused
+    o_norm + i8g form (`nemo_gdp_update_rsplit` with `norm_eps`) replaces `gdp_post`, and the up GEMM's
+    ReLU^2 epilogue also covers group 256 for up to 8 rows.
+  Checked on GPU (2026-12-21, R9700, -20% / -20 mV / 2518 MHz, a HIP build of this port):
+    Device tests on one card: libr4d_museglimmer, libr4d_nemochonk, libr4d_bailing, ktqi `test_moe` and
+      `ktqi_gpu_test` pass. The loopbacks that put several ranks on one card are skipped on Windows, so the
+      four- and eight-rank all-reduces are built and claimed but have not run on cards.
+    Selection tables (`--debug-graph`, two cards, p2p off): NemoChonk Nano resolves 7 collective rows (10 with
+      MTP, 18 with MTP and `tp-wire: wht6`) and Muse Glimmer h650 2, all to `_host` twins; no collective of
+      these libraries resolves to a P2P row. Ling Sante and Hy4-flash resolve their ktqi rows.
+    Launches, each loading, answering and stopping cleanly: NemoChonk Nano h385 TP2 with and without MTP (an
+      807-token prompt, prefill overlap on by default), Muse Glimmer 1.5 m500 (one card) and h650 (TP2) with the
+      release kit's text, tools, thinking, picture and video checks and DFlash2 drafting, Qwen4-35B m464 (one
+      card), Hy4-flash EXL3 m300 TP2 and m410 TP4 `-b32`, Ling Sante EXL3 m300 TP2 and TP4 `-b32`, and
+      Flash-Next TP2 with libr4d_nemochonk in its kernel list. TP2 is buses 3 and 9.
+    Peak VRAM a card, in GiB: Glimmer m500 31.05, h650 30.98; NemoChonk Nano 23.45 (24.37 with MTP); Qwen4 30.39;
+      Hy4 TP2 31.05; Ling TP2 28.86; Flash-Next 30.97; on bus 32, Hy4 TP4 30.88 and Ling TP4 18.72.
+    Not run: Muse Glimmer h700 (its file is archived), NemoSand, and NemoChonk Flash 422B (no file here).
+
+Brilliance changes made at this merge, one line each (the r0.7.2, r0.7.1 and r0.7.0 lists below still hold):
+  LLP64: the new `r4d_ar_wres_nrank.hip`, `r4d_ar_wres_wht6_nrank.hip`, `r4d_gdp_chunk_nemo.hip` and
+    `r4d_flash_nrank_decl.h`, and upstream's new code in `r4d_muse_tail.hip`, `r4d_gdp_update_rsplit.hip` and
+    `r4d_dsa_score_prefill.hip`, have their lone `long` made `int64_t`; the first five gain the `Modified for
+    Brilliance on Windows (LLP64)` line. The clean merges kept their existing ones.
+  plugins/libr4d_nemochonk/CMakeLists.txt: Brilliance's, with the three new sources.
+  plugins/ktqi/CMakeLists.txt (added after the merge, 2026-12-21): `KTQI_BUILD_ID` is a definition of `rows.c`
+    for the `ktqi` target only, not of the whole target. The id is `git describe`, so upstream's rule compiled
+    all of ktqi again after every commit, about eight minutes for two chips with no KTQ change. `rows.c` is the
+    only file that reads it, and `rad_plugin_info` reports the same text. `KTQI_BUILD_TARGET` stays on the
+    target: it changes only with the GPU target list.
+    At the next tag: take upstream's file, drop the `KTQI_BUILD_ID` line from `target_compile_definitions(ktqi
+    ...)` and put back the `set_property(SOURCE rows.c ...)` block below it. First check that `rows.c` is still
+    the only reader (`git grep KTQI_BUILD_ID`). Drop this change if upstream scopes the id itself.
+  plugins/libr4d_nemochonk/r4d_gemm_i8a8_nemo.hip: upstream's, less one always-true `__HIP__` test that
+    `gpu_kernel_audit` refuses in a .hip file; the code compiled is the same.
+  plugins/libr4d_nemochonk/r4d_rows.cpp: upstream's concurrency rule for overlap collectives beside
+    Brilliance's serialized init rows; `mtp_couple_propose` and the KFD bypass merged cleanly.
+  plugins/libr4d_nemochonk/r4d_dsa_score_prefill.hip, r4d_router_sigmoid_fused.hip, r4d_mtp_fused.hip,
+    plugins/libr4d_bailing/r4d_rows.cpp, tests/libr4d_bailing_gpu_test.hip: upstream's code with Brilliance's
+    existing lines kept.
+  plugins/libr4d_nemochonk/tests/libr4d_nemochonk_claim_test.cpp: 50 schemas (upstream's 49 plus
+    `mtp_couple_propose`), 280 kernels (187 plus 93 host twins), 289 with IQ8R; the IQ8R child check runs in a
+    process started through the compat `posix_spawn` on Windows, as there is no `fork`; the relu2 and GDP
+    update claims expect Brilliance's serialized flag, as those rows have an init.
+  plugins/libr4d_nemochonk/tests/libr4d_nemochonk_gpu_test.hip: the new TP4/TP8 host-twin and Nano collective
+    tests skip on Windows below four (or eight) cards, like the other loopback tests.
+  plugins/libr4d_museglimmer/tests/libr4d_museglimmer_gpu_test.hip: the two- and four-rank loopbacks skip on
+    Windows (they also run the P2P forms).
+  plugins/ktqi/tests/ktqi_moe_host_test.cpp, tests/test_moe.hip: the ragged-blob buffers use `_aligned_malloc`
+    and `_aligned_free` on Windows (the UCRT has no `posix_memalign`).
+  common/ktq_arch/rad_block_moe_q_ktq.h: upstream's, plus Brilliance's `glm_router_base`.
+  plugins/nemochonk_ktq/nemochonk_ktq.cpp: upstream's `try_read2` and `declare_weights` structure and startup
+    note over Brilliance's ML5 names (`nm.ckpt`, `ml5_linear_base`, the new MTP shortcut-MoE `fc1` included).
+  plugins/nemochonk_ktq/rad_block_wide_resid.h: now upstream's bytes; upstream adopted optional declarations
+    with `rad_op_resolved`, so Brilliance's `declare_ops` split is gone.
+  plugins/nemochonk_ktq/rad_block_gdp.h, rad_block_latent_moe_ktq.h, rad_block_sdsa.h: upstream's, plus
+    Brilliance's delta (ML5 names, the stock `gdp_update` fallback only with the 22-operand schema, the relu2
+    rotated fusion and latent all-reduce probe, the fused o_q epilogue off by default on Windows).
+  plugins/nemochonk_ktq/tests/nemochonk_ktq_test.cpp: the SDSA row-shard tests turn the fused o_q epilogue
+    on for their run on Windows, as they check its exchange ops; the three stock `gdp_update` fused22
+    fallback cases expect none when the installed schema has 13 operands.
+Outside this folder: `plugin/nemosand/overlay.py` anchors on upstream's renamed `try_read2`;
+  `tests/nemochonk_ktq_h385_test.cpp` accepts the three fused forms above and allows `norm_eps` on
+  `nemo_gdp_update_rsplit` (its schema takes it; the 13-operand stock `gdp_update` still never gets it);
+  `win/upstream/upstream-paths.tsv` lists the 7 new files; REFERENCE.md lists the 20 new KTQ settings and
+  the new defaults.
+
+## ktq-2.11.0-r0.7.2, 2026-12-20
+
+[keptn42/radiance-ktq](https://codeberg.org/keptn42/radiance-ktq/src/tag/ktq-2.11.0-r0.7.2) at tag
+`ktq-2.11.0-r0.7.2` (tag object `63d8095e`), `c4ce448c2bc5f0efe5b0f85a56ba43dce7711b4f` (Radiance v2.11.0,
+ABI 52), Apache-2.0 (exllamav3's trellis code MIT). Every part of this folder was on this tag until r0.7.4. A
+drop-in point release on r0.7.1; containers are not re-converted. A three-way merge of `62198b7d..c4ce448c` over the paths in
+the file map (12 upstream commits; 44 files changed, 33 of them in the map): 12 files taken as upstream's bytes
+(ours equalled r0.7.1's), 2 new files, 14 clean merges and 5 resolved by hand, listed below. NOTICE, LICENSE
+and the folder list are unchanged. The other 11 files are outside the map: `plugins/deepseek41_ktq` (the TP4
+`ar_pcn_world` collective-deadlock fix and the vision-group fix), `plugins/libr4d_hy4flash` (a schema probe),
+`radiance-target.json` (two deepseek41 ggml entries), CI, CHANGELOG, `docs/` and `examples/`.
+
+- `plugins/nemochonk_ktq`, `plugins/libr4d_nemochonk`: Round 10 (#416). The fused WHT6 TP2 prefill
+  all-reduce plus wide-residual write and read (new `r4d_ar_wres_wht6.hip`; three schemas, five rows, used only
+  when the wire is not exact), the fast DSA token-score prefill row (new `r4d_dsa_score_prefill.hip`), the stock-shaped
+  MQA sparse row, kpar2, MXFP4 and GDP tunings, MTP `dense_prep`, and the opt-in lane-1 prefill overlap
+  `RADIANCE_NEMO_PREFILL_OVERLAP` (off unless set; Brilliance does not set it). Decode all-reduces may now return
+  `RAD_LINK_ENDED` when the launch is handed a `link_gate`.
+- `plugins/ktqi`, `common/ktq_arch`: MoE decode tuning and 53.5 MiB a card less scratch (the dead `H_A8`
+  buffer), helper clean-ups, the DFlash2 `fc` shard comment.
+
+Windows notes for r0.7.2:
+  `RAD_LINK_ENDED` cannot happen on Windows. Only the AQL backend (`core/device/aql.cpp`, not built here)
+    hands a launch a `link_gate`, and the nemochonk and museglimmer all-reduce kernels pass it on only when
+    `in->host` is 0, so the host-mailbox twins Windows selects never end early.
+  The five WHT6 rows use `ar_wres_write_init` with one P2P constraint, so each gets a host-mailbox `_host`
+    twin like the r0.7.1 rows (23 twins in all), which Windows' p2p-off TP2 selects. Their kernel reads the
+    peer through the `r4d_archk` staging mirror in host mode, and its local pack buffer is plain `hipMalloc`. No chained or P2P-only
+    path is taken without a host fallback; the wide-residual block still falls back to local
+    `wres_write_read*` when no fused row resolves.
+  `RADIANCE_NEMO_PREFILL_OVERLAP` stays opt-in.
+  Checked 2026-12-20 on two R9700s with `--debug-graph` selection tables (p2p off): NemoChonk Nano TP2
+    resolves its 5 collectives (6 with MTP) to libr4d_nemochonk `_host` twins, and a `tp-wire: wht6` copy adds
+    the three WHT6 schemas' `_host` twins (9 in all); Muse Glimmer h650 and h700 resolve `muse_ar_post_norm_add`
+    and `muse_ar_sandwich_norm` to libr4d_museglimmer's `_host` twins. No collective of either library
+    resolved to a P2P row.
+  Model checks on r0.7.2 (2026-12-20, R9700, -20% / -20 mV / 2518 MHz): Muse Glimmer 1.5 KTQ m500 (one card), h650 and h700 (TP2,
+    buses 3 and 9; h700 through its new `muse-glimmer-1.5-30b-ktq-2card-h700` profile) pass the release kit's
+    text, tools, thinking, picture and video checks, a system role, thinking at high, low and xhigh, and DFlash2
+    drafting, peaking at 31.05 GiB (one card) and 30.98 GiB a card (TP2). NemoChonk Nano h385 TP2 (with and
+    without MTP, an 807-token prompt), Qwen4-35B KTQ m464 (both profiles), Hy4-flash EXL3 m300 TP2 (all four
+    profiles) and m410 TP4 `-b32` (bus 32 at 25.74 GiB loaded, 30.18 at its peak), Ling Sante EXL3 m300 TP2 (both) and TP4 `-b32` (bus 32
+    at 17.16 GiB loaded, 17.90 at its peak), and Flash-Next TP2 with libr4d_nemochonk in its kernel list (KTQ issue #404) each load and
+    answer. The three delta libraries' device tests pass on one card (the one-GPU 2-rank loopbacks skipped).
+  Thinking on Muse Glimmer 1.5 (the KTQ files and U5 alike): the template has no off switch, and the profiles
+    no longer map none or minimal to low (2026-12-20). Measured: `enable_thinking: false` reasons
+    as at the profile's high; `reasoning_effort` none and minimal reason as at xhigh, the template's own default
+    (the server sends no effort for them); both are accepted and answered, with the reasoning parsed apart.
+
+Brilliance changes made at this merge, one line each (the r0.7.1 and r0.7.0 lists below still hold):
+  LLP64: `r4d_ar_wres_wht6.hip`, `r4d_dsa_score_prefill.hip` and `r4d_plugin.h` (its new `NemoArWht6Handles`,
+    shared by host and device: `stage`, `max_numel`, `slot_bytes`, `scale_off_bytes` are `int64_t`, not `long`)
+    carry the `Modified for Brilliance on Windows (LLP64)` line; the 14 clean merges kept their existing ones.
+  plugins/libr4d_nemochonk/CMakeLists.txt: Brilliance's, with the two new sources.
+  plugins/libr4d_nemochonk/tests/libr4d_nemochonk_claim_test.cpp: 41 schemas (upstream's 40 plus
+    `mtp_couple_propose`), 97 kernels (74 plus 23 host twins); upstream's new loop with Brilliance's
+    concurrency rule (collective and init rows are not concurrent).
+  plugins/libr4d_nemochonk/tests/libr4d_nemochonk_gpu_test.hip: upstream's new MQA and DSA tests run; the new
+    one-GPU 2-rank `r10_ar_wht6` loopback is skipped on Windows like `stufe2_collectives_and_zskip`.
+  plugins/nemochonk_ktq/nemochonk_ktq.cpp: upstream's startup note (with `prefill_overlap`) over Brilliance's
+    ML5 names.
+  plugins/nemochonk_ktq/rad_block_wide_resid.h: upstream's WHT6 block (guarded by `rad_op_resolved`);
+    Brilliance's optional declarations kept, and the fused branches no longer declare their own all-reduce
+    fallback (upstream's later `!op_ar_fallback` branch declares it once).
+  plugins/nemochonk_ktq/tests/nemochonk_ktq_test.cpp: upstream's, with the SDSA row-shard test setting
+    `RADIANCE_NEMO_SDSA_FUSED_OQ=1` on Windows, where the fused o_q epilogue is off by default.
+Outside this folder: tests/nemochonk_ktq_h385_test.cpp (Brilliance's) refuses stock
+  `ar_wres_write_read_had_quant_i8g`, as libr4d leaves those rows out on Windows, and accepts any of the three
+  fused read forms; REFERENCE.md lists the 36 KTQ settings r0.7.1 and r0.7.2 read.
+
+## ktq-2.11.0-r0.7.1, 2026-12-20
+
+[keptn42/radiance-ktq](https://codeberg.org/keptn42/radiance-ktq/src/tag/ktq-2.11.0-r0.7.1) at tag
+`ktq-2.11.0-r0.7.1`, `62198b7d6a81e4695ebefc16ce6bd04a1dd04c8c` (Radiance v2.11.0, ABI 52), Apache-2.0
+(exllamav3's trellis code MIT). Every part of this folder was on this tag until r0.7.2. A three-way merge of
+`a7f42cac..62198b7d` over the paths in the file map (48 upstream commits, 115 files): 64 files taken as
+upstream's bytes (ours equalled r0.7.0's), 8 new files, 17 clean merges and 25 resolved by hand, all
+listed below. No folder was added or removed upstream; `radiance-target.json` stays 2.11.0, ABI 52.
+
+- `plugins/ktqi`: narrow-N `ks_slices` tuning, multi-suh `ktqi_nt_prep` (new test
+  `tests/ktqi_nt_prep_arch_test.cpp`), the `down_gather` `h_a8` bound and ABI guards (#401).
+- `common/ktq_arch`, `common/r4d`, `common/ktqimport`: hardened `ktq_hpack`, `r4d_args`, `dflash2` and
+  `moe_q_ktq` helpers; DFlash2 shards the rotated int8 `dflash.fc` rows across TP ranks.
+- `plugins/museglimmer_ktq`: the rope table, fused gated and tree attention, the fused BF16 logits
+  softcap (only for a plain one-plane BF16 `output.weight`), multi-suh prep on the attention inputs and
+  the KTQ recipe docs. Its README records the Muse Glimmer 1.5 chat-channel framing issue in stock
+  Radiance 2.11.0 (StillDeadcode/radiance PR 1433), which is core work, not this folder's.
+- `plugins/libr4d_museglimmer`: 29 kernels (27 plus the two all-reduce `_host` twins), new
+  `r4d_muse_attn_gate.hip` and `r4d_muse_tail.hip` (chained gated, tree and GQA attention, the chained
+  tail) and `tests/libr4d_museglimmer_schema_probe.cpp`. Its paged attention rows serve the stock ops
+  `attn_paged` and `attn_paged_qrow_tree` for any head-128 model with GQA 16, 8 or 4, at priority 75
+  (above stock decode, 70) or 65 for GQA 8 (above stock prefill, 60; `5beab99`).
+- `plugins/nemochonk_ktq`, `plugins/libr4d_nemochonk`: Round 9 (#406): fused prefill wide-resid, the
+  packed 3840 all-reduce, SDSA rows sharded with q and o exchanges, MXFP4 zero-skip, kpar2 GEMM
+  (`r4d_gemm_i8a8_nemo.hip`, `r4d_gfx12_occupancy.h`), MTP pruning; READMEs; `draft_ids_remap` pair
+  layout. The three new all-reduce rows (packed 3840, SDSA q and o exchange) use `ar_wres_write_init`
+  with one P2P constraint, so each gets a host-mailbox `_host` twin, which Windows' p2p-off TP2 selects.
+- `plugins/bailing_ktq`, `plugins/libr4d_bailing`, `plugins/qwen4_ktq`: ABI 52 comment and doc
+  alignment, dead helpers removed, `mtp-draft-head-q2` documented.
+
+Brilliance changes made at this merge, one line each (the r0.7.0 list below still holds):
+  LLP64 headers (17 files: `libr4d_nemochonk/*.hip`, `common/r4d/r4d_ar_seq.h`, the bailing claim test and
+    others): upstream's new code, with the existing `Modified for Brilliance` line and int64_t fields kept.
+    Upstream's new code in those files had its lone `long` made `int64_t` the same way before the merge;
+    the new files have none.
+  plugins/libr4d_nemochonk/CMakeLists.txt: Brilliance's, with the new `r4d_gemm_i8a8_nemo.hip` source.
+  plugins/libr4d_nemochonk/r4d_rows.cpp: upstream's three new schemas (`ar_wres_write_read_moe_gather`,
+    `sdsa_tp2_q_exchange`, `sdsa_tp2_o_exchange_i8g`) beside Brilliance's `mtp_couple_propose`.
+  plugins/libr4d_nemochonk/tests/libr4d_nemochonk_claim_test.cpp: 35 schemas (upstream's 34 plus
+    `mtp_couple_propose`), 81 kernels (63 plus 18 host twins).
+  plugins/libr4d_nemochonk/tests/libr4d_nemochonk_gpu_test.hip: upstream's new kpar2 tests run; the new
+    one-GPU 2-rank `stufe2_collectives_and_zskip` test is skipped on Windows like the other loopback tests.
+  plugins/libr4d_museglimmer/CMakeLists.txt: the schema probe module is not built on Windows (as in
+    libr4d_bailing and libr4d_nemochonk); the GPU test keeps `TIMEOUT 0`.
+  plugins/libr4d_museglimmer/tests/libr4d_museglimmer_gpu_test.hip: upstream's new attention and tail
+    tests run on Windows; only the 2-rank loopback stays skipped.
+  plugins/nemochonk_ktq/nemochonk_ktq.cpp: upstream's new probes (gdp_in, dense and shared up and down, the
+    MTP shared-expert base) resolve through `nm.ckpt` and `ml5_linear_base`, as the existing ones do.
+  plugins/nemochonk_ktq/rad_block_sdsa.h: rebuilt from r0.7.1 plus Brilliance's delta (ML5 names, the
+    fused o_q epilogue off by default on Windows); Brilliance's two comment rewordings give way to
+    upstream's text.
+  plugins/nemochonk_ktq/rad_block_latent_moe_ktq.h: upstream's `fg8` and its optional wire-6 probe; the
+    latent norm asks for `kArAny` (was an exact wire) and still takes the fused all-reduce only when the op
+    resolves to a kernel on this rank.
+  plugins/qwen4_ktq/qwen4_ktq.cpp, tests/qwen4_ktq_test.cpp: Brilliance's (upstream changed only ABI
+    comments); README.md: upstream's, without the `f32-residual` lines, which are not built here.
+Outside this folder (r0.7.1 needs it): core/plugin/loader.cpp leaves `libr4d_museglimmer.dll` out of
+  automatic discovery, as it does `libr4d_nemochonk.dll`. Its new attention rows would otherwise take
+  stock `attn_paged` from every head-128 GQA 16/8/4 model when a profile names no kernel list.
+  `win/dashboard/model_plugins.py` names it for Muse Glimmer (KTQ_DELTAS, unchanged), and
+  tests/shipped_plugins_test.cpp checks that stock discovery does not load it.
+
 ## ktq-2.11.0-r0.7.0, 2026-12-19
 
 [keptn42/radiance-ktq](https://codeberg.org/keptn42/radiance-ktq/src/tag/ktq-2.11.0-r0.7.0) at tag
@@ -61,6 +307,9 @@ Brilliance changes to the new plugins, one line each:
     not taken; `step` refuses encoder and image rows); `blk.*` linears resolve through `nm.ckpt` and
     `rad_ml5_linear.h`'s `ml5_linear_base`, so containers that store `mtp.mtp.blk.*` names load; `probe`
     keeps `chain_pays = RAD_CHAIN_ALWAYS`.
+  plugins/nemochonk_ktq/rad_block_gdp.h: check the canonical GDP operand count before
+    declaring the optional G128 fusion. ABI 52 here has the 13-operand schema and rejects
+    the 22-operand variant's norm_eps parameter even on optional declarations.
   plugins/nemochonk_ktq/rad_block_ml5_mtp.h: upstream's, without the image rows. Brilliance's earlier
     Windows MTP refactor (one shortlist path, a LinearQ-owned eh quantizer) is dropped for upstream's.
   plugins/nemochonk_ktq/rad_block_wide_resid.h, rad_block_latent_moe_ktq.h: the P2P-only fused
@@ -116,8 +365,8 @@ Brilliance changes to the new plugins, one line each:
   tests still carry upstream's timeouts (180-900 s); they are left for a later pass.
 The CMake files of the museglimmer plugins are upstream's, apart from libr4d_museglimmer's GPU-test timeout above. In Brilliance's CMakeLists.txt
 libr4d_bailing follows libr4d_nemochonk, then the museglimmer plugins. `museglimmer_ktq_claim_test` is skipped on Windows like the other
-`ktq_add_claim_test` targets. Brilliance's loader discovers `libr4d_museglimmer.dll` by itself: its ops
-are its own names and shadow none of libr4d's.
+`ktq_add_claim_test` targets. At r0.7.0 Brilliance's loader discovered `libr4d_museglimmer.dll` by itself:
+its ops were its own names and shadowed none of libr4d's. From r0.7.1 it does not (see above).
 
 Pending, to report upstream (not changed here):
 
@@ -273,10 +522,13 @@ names). Upstream path -> path here:
   plugins/libr4d_nemochonk/      -> plugins/libr4d_nemochonk/
   plugins/libr4d_bailing/        -> plugins/libr4d_bailing/
   common/r4d/                    -> common/r4d/
+  (ktq-2.11.0-r0.7.1 adds files inside these folders and no new folder.)
 Not taken: plugins/libr4d_qwen4moe and plugins/libr4d_qwen4_prefill (serve only an experimental profile,
   2026-12-19), plugins/libr4d_hy4flash, plugins/libr4d_ricursive, and keptn's other architecture
   plugins (qwen35_ktq, gemma4_ktq, hyv4flash_ktq, deepseek41_ktq, nemotronh_ktq, nemotron35_embed_ktq,
   nemotron35_decision_ktq, ricursive_ktq, ktquant). Adding any of them is new scope.
+  Also not taken: common/ktq_arch/rad_block_ministral3_ktq.h (used only by the nemotron35 plugins above) and
+  plugins/nemochonk_ktq/rad_block_vision.h (the Pixtral tower; NemoChonk is text only on Windows).
 Also taken unchanged: LICENSE, NOTICE, LICENSES/MIT-exllamav3.txt, LICENSES/MIT-ggml.txt (NOTICE's ggml
   section, for deepseek41_ktq, which is not built; kept so NOTICE stays upstream's bytes).
 Brilliance's own PP2xTP2 (plugin/pp2xtp2, hugypufy's arch/common/rad_pipe_relay.h) never used keptn's
@@ -300,7 +552,8 @@ Brilliance changes to the vendored files are listed below, one line each.
     ktqi_moe_cohort_arch_test needs it; the claim test is skipped on Windows (it needs an executable's
     exported symbols seen by a loaded module). On Windows ktqi links with /opt:nolldtailmerge and /Brepro,
     so its bytes depend on its source alone (the build id's string no longer moves .rdata; no link time
-    stamp); keptn's plugins/ktqi/CMakeLists.txt is unchanged. It adds the two museglimmer plugins after
+    stamp); keptn's plugins/ktqi/CMakeLists.txt differs only in the build id's scope (listed under r0.7.4, at
+    the top). It adds the two museglimmer plugins after
     libr4d_nemochonk.
   The libr4d_museglimmer and qwen4_ktq changes are listed under ktq-2.11.0-r0.7.0 at the top.
 Dropped at ktq-2.9.0-r0.6.10, now upstream's own: the bailing_ktq history gather bound by max_tok; the

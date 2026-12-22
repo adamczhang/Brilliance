@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* rad_qsa_ktq.h -- thin OOT wrapper around Radiance v2.7.0's QsaIndexer.
+/* rad_qsa_ktq.h -- thin OOT wrapper around QsaIndexer.
  *
- * Radiance v2.7.0 natively declares and issues fused `qsa_work_bkey_tail` inside
- * `rad::arch::QsaIndexer`. This wrapper preserves the `KTQ_FUSE_QSA_WPT=0` A/B toggle
- * for benchmarking fused vs unfused (`qsa_work` + `qsa_block_key` + `qsa_tail_store`).
+ * QsaIndexer natively declares and issues fused `qsa_work_bkey_tail`. This wrapper preserves
+ * the `KTQ_FUSE_QSA_WPT=0` A/B toggle to benchmark fused vs unfused
+ * (`qsa_work` + `qsa_block_key` + `qsa_tail_store`).
  */
 #ifndef RAD_QSA_KTQ_H
 #define RAD_QSA_KTQ_H

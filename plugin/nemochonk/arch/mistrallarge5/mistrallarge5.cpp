@@ -443,6 +443,37 @@ static int probe_trunk(RadBuilder* b, Model& m) {
     return RAD_OK;
 }
 
+/* Brilliance: this plugin keeps one int8 scale group for the whole trunk (probe_trunk). A container
+ * converted with a group per linear (gdp_out and ffn_latent_out at 128 of K so that four cards
+ * split them, the rest at IQ8R's 256, as RadianceTP4-Lab's Flash IQ3R-S recipe does) is refused
+ * here once, by name, where the first GDP out projection would otherwise stop on LinearQ's
+ * mixed-group text. The probe makes gdp_out's name map, so GdpQ::declare does not probe it again
+ * (LinearQ::mapped). */
+static int check_trunk_group(RadBuilder* b, Model& m) {
+    if (!m.trunk_i8) return RAD_OK;
+    for (Layer& lay : m.layers) {
+        if (lay.bl.mixer != 'M') continue;
+        const int i = lay.bl.mix;
+        const char* on = m.nm.f("blk.%d.gdp_out", i);
+        RAD_ARCH_TRY(lay.gdp.out.probe(b, m.nm, m.g, on,
+                                       { m.nm.ckpt("layers.%d.attention.wo.weight", i) }));
+        if (lay.gdp.out.probed_i8 && lay.gdp.out.probed_g8 != m.trunk_g8) {
+            fprintf(stderr, "radiance: mistrallarge5: '%s.weight' keeps an int8 scale per %lld "
+                            "columns and the trunk one per %lld; this plugin serves one scale "
+                            "group across the trunk. A container converted with a group per linear "
+                            "(the Flash IQ3R-S recipe, which also stores trellis-coded experts) is "
+                            "not served here: start it with the experimental/"
+                            "nemochonk-flash-iq3r-4card profile, which loads the tp4lab plugin, or "
+                            "use one whose gdp_out is BF16 or keeps the trunk's group "
+                            "(docs/NEMOCHONK.md)\n",
+                    on, (long long)lay.gdp.out.probed_g8, (long long)m.trunk_g8);
+            return RAD_E_UNSUPPORTED;
+        }
+        return RAD_OK;
+    }
+    return RAD_OK;
+}
+
 /* The two per-model state groups of the GDP mixers: the recurrent state (f32, whole heads a rank,
  * [head_v, head_k] per head) and the causal conv window (bf16, this rank's conv channels). */
 static int declare_gdp_groups(RadBuilder* b, Model& m) {
@@ -611,7 +642,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.sdsa_cfg.idx_heads = s.dsa_heads;
     // The Windows text plugin serves BF16 core KV. The FP8 index is independent.
     if (ctx->kv_dtype != RAD_DT_INVALID && ctx->kv_dtype != RAD_BF16) {
-        fprintf(stderr, "radiance: mistrallarge5: --kv-cache-dtype must be bf16\n");
+        fprintf(stderr, "radiance: mistrallarge5: this plugin serves a BF16 KV cache only; set "
+                        "--kv-cache-dtype bf16 (kv-cache-dtype: bf16 in a profile)\n");
         return RAD_E_UNSUPPORTED;
     }
     m.sdsa_cfg.kv_dtype = RAD_BF16;
@@ -623,6 +655,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.layers.resize(s.blocks.size());
     for (size_t k = 0; k < s.blocks.size(); ++k) m.layers[k].bl = s.blocks[k];
     RAD_ARCH_TRY(probe_trunk(b, m));
+    RAD_ARCH_TRY(check_trunk_group(b, m));
     /* A container converted before the head was declared (or with --max-spec 0) has none of its
      * tensors. Only a serve reads a container (rad-convert reads the checkpoint, which has them),
      * so this is a speculative serve: refused by name rather than left to the missing weight.

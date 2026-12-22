@@ -38,7 +38,7 @@ static uint32_t rnd() { RNG ^= RNG << 13; RNG ^= RNG >> 7; RNG ^= RNG << 17; ret
 static uint16_t f2h(float f) { _Float16 h = (_Float16)f; uint16_t u; std::memcpy(&u, &h, 2); return u; }
 static uint16_t f2bf(float f) { uint32_t u; std::memcpy(&u, &f, 4); u += 0x7FFF + ((u >> 16) & 1); return (uint16_t)(u >> 16); }
 
-static const RadKernelInfo *RA = nullptr, *RQ = nullptr;
+static const RadKernelInfo *RA = nullptr, *RF = nullptr, *RQ = nullptr, *RP = nullptr;
 static int FAILS = 0;
 
 static RadTensor tensor(void* d, uint32_t dt, int64_t r0, int64_t r1) {
@@ -715,6 +715,125 @@ static void bench_sites(int reps) {
     }
 }
 
+// ---- ktqi_nt_prep: single-read multi-suh f16 rotation vs unfused ktqi_dense, byte for byte
+// Tests Muse-Glimmer (q/gate 2048x6656, k 128x6656, v 256x6656) and stacked (4096x2560) across
+// T in {1, 4, 16, 17, 64, 512}, bf16/f16 input, act=f16 and act=a8g128 (T=4,16), chain=0/1.
+static int test_nt_prep() {
+    if (!RF || !RP) { std::printf("nt_prep: SKIP (rows ktqi_gemm_nt / ktqi_nt_prep absent)\n"); return 0; }
+    struct Case { const char* name; int N, K; bool stacked; int plane, planes; };
+    const Case cases[] = {
+        { "muse_q",   2048, 6656, false, 0, 4 },
+        { "muse_k",    128, 6656, false, 2, 4 },
+        { "muse_v",    256, 6656, false, 3, 4 },
+        { "stk_6p",   4096, 2560, true,  4, 6 },
+    };
+    int n = 0;
+    for (const Case& c : cases)
+        for (int T : { 1, 4, 16, 17, 64, 512 })
+            for (int xbf : { 1, 0 }) {
+                if (T == 512 && !xbf) continue;   // keep runtime brisk while covering T2 prefill
+                const int m = 48, K = c.K, N = c.N, np = c.planes;
+                const int64_t ld = (T == 17) ? (int64_t)np * K + 128 : (int64_t)np * K;
+                RadEncoding e;
+                ktqi_encoding_make(m, KTQI_CB_MAD, c.stacked, N, K, &e);
+                const int W = ktqi_row_words(K, m);
+                std::vector<uint32_t> rec((size_t)(N / 16) * W);
+                for (auto& x : rec) x = rnd() ^ (rnd() << 16);
+                char rt[16];
+                ktqi_rate_str(m, rt);
+                RadParam p_lay[6] = { RAD_INT("M", 512), RAD_INT("N", N), RAD_INT("K", K),
+                                      RAD_STR("rate", rt), RAD_STR("codebook", "mad"), RAD_STR("act", "f16") };
+                RadTensor pl = tensor(rec.data(), RAD_U32, N / 16, W);
+                RadLayout L;
+                int sel = KTQI_PLANE_RECORD;
+                if (RF->layout(p_lay, 6, KTQI_OPD_RECORD, &e, &sel, &pl, 1, &L) != RAD_OK) { ++FAILS; return n; }
+                std::vector<char> rl((size_t)L.bytes);
+                RF->relayout(p_lay, 6, KTQI_OPD_RECORD, &e, &sel, &pl, 1, rl.data(), L.bytes);
+                std::vector<std::vector<uint16_t>> sv(np, std::vector<uint16_t>(K));
+                for (auto& v : sv) for (auto& q : v) q = f2h((rnd() & 1 ? -1.f : 1.f) * (0.5f + (rnd() & 1023) / 1024.f));
+                std::vector<uint16_t> svh(N);
+                for (auto& q : svh) q = f2h((rnd() & 1 ? -1.f : 1.f) * (0.5f + (rnd() & 1023) / 1024.f));
+                std::vector<uint16_t> xh((size_t)T * K);
+                for (auto& q : xh) { float f = ((int)(rnd() & 0xFFFF) - 32768) / 8192.0f; q = xbf ? f2bf(f) : f2h(f); }
+                void *drec = dput(rl.data(), rl.size()), *dx = dput(xh.data(), xh.size() * 2), *dsvh = dput(svh.data(), N * 2);
+                std::vector<void*> ds(np);
+                for (int i = 0; i < np; ++i) ds[i] = dput(sv[i].data(), K * 2);
+                void *dpbuf, *dy0, *dy1;
+                HIPCHECK(hipMalloc(&dpbuf, (size_t)T * ld * 2));
+                HIPCHECK(hipMalloc(&dy0, (size_t)T * N * 2));
+                HIPCHECK(hipMalloc(&dy1, (size_t)T * N * 2));
+                HIPCHECK(hipMemset(dpbuf, 0xA5, (size_t)T * ld * 2));
+
+                RadParam pp[4] = { RAD_INT("M", T), RAD_INT("K", K), RAD_INT("planes", np),
+                                   RAD_INT("chain", T <= 64 ? 1 : 0) };
+                RadTensor tp[KTQI_PREP_N_OPD]{};
+                tp[KTQI_PREP_X] = tensor(dx, xbf ? RAD_BF16 : RAD_F16, T, K);
+                for (int i = 0; i < np; ++i) tp[KTQI_PREP_S0 + i] = tensor(ds[i], RAD_F16, 1, K);
+                tp[KTQI_PREP_OUT] = tensor(dpbuf, RAD_F16, T, ld);
+                RadArgs ap{};
+                ap.p = pp; ap.n_p = 4; ap.t = tp; ap.n_t = KTQI_PREP_N_OPD; ap.world_size = 1;
+                const int rp_rc = RP->launch(&ap, nullptr);
+
+                auto run_dense = [&](const RadKernelInfo* row, const char* act, bool use_prep, void* y) {
+                    std::vector<RadParam> p = { RAD_INT("M", 512), RAD_INT("N", N), RAD_INT("K", K),
+                                                RAD_STR("rate", rt), RAD_STR("codebook", "mad"), RAD_STR("act", act) };
+                    if (use_prep) {
+                        p.push_back(RAD_INT("aq_plane", c.plane));
+                        p.push_back(RAD_INT("aq_planes", np));
+                    }
+                    RadTensor t[7]{};
+                    t[0] = tensor(dx, xbf ? RAD_BF16 : RAD_F16, T, K);
+                    t[1] = tensor(drec, KTQI_DT_TILES, N / 16, W);
+                    t[2] = tensor(ds[c.plane], RAD_F16, 1, K);
+                    t[3] = tensor(dsvh, RAD_F16, N, 1);
+                    t[4] = tensor(c.stacked ? ds[c.plane + 1] : nullptr, RAD_F16, 1, K);
+                    t[5] = tensor(y, RAD_BF16, T, N);
+                    t[6] = tensor(use_prep ? dpbuf : nullptr, RAD_F16, T, ld);
+                    RadArgs a{};
+                    a.p = p.data(); a.n_p = (int)p.size(); a.t = t; a.n_t = 7; a.world_size = 1;
+                    const int64_t sb = row->scratch(&a);
+                    void* sc = nullptr;
+                    if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)sb));
+                    if (sb > 0) HIPCHECK(hipMemset(sc, 0x5A, (size_t)sb));
+                    a.scratch = sc; a.scratch_bytes = sb;
+                    const int rc = row->launch(&a, nullptr);
+                    HIPCHECK(hipDeviceSynchronize());
+                    if (sc) HIPCHECK(hipFree(sc));
+                    return rc;
+                };
+
+                const int r0 = run_dense(RF, "f16", false, dy0);
+                const int r1 = run_dense(RF, "f16", true,  dy1);
+                std::vector<uint16_t> y0((size_t)T * N), y1((size_t)T * N);
+                HIPCHECK(hipMemcpy(y0.data(), dy0, y0.size() * 2, hipMemcpyDeviceToHost));
+                HIPCHECK(hipMemcpy(y1.data(), dy1, y1.size() * 2, hipMemcpyDeviceToHost));
+                long diff = 0;
+                for (size_t i = 0; i < y0.size(); ++i) diff += y0[i] != y1[i];
+                bool bad = rp_rc != RAD_OK || r0 != RAD_OK || r1 != RAD_OK || diff != 0;
+                std::printf("nt_prep %-8s T %3d x %-4s p %d/%d f16: %ld/%zu differ%s\n",
+                            c.name, T, xbf ? "bf16" : "f16", c.plane, np, diff, y0.size(), bad ? "  FAIL" : "");
+                FAILS += bad; ++n;
+
+                if ((T == 4 || T == 16) && xbf) {
+                    const int a0 = run_dense(RA, "a8g128", false, dy0);
+                    const int a1 = run_dense(RA, "a8g128", true,  dy1);
+                    HIPCHECK(hipMemcpy(y0.data(), dy0, y0.size() * 2, hipMemcpyDeviceToHost));
+                    HIPCHECK(hipMemcpy(y1.data(), dy1, y1.size() * 2, hipMemcpyDeviceToHost));
+                    long adiff = 0;
+                    for (size_t i = 0; i < y0.size(); ++i) adiff += y0[i] != y1[i];
+                    bool abad = a0 != RAD_OK || a1 != RAD_OK || adiff != 0;
+                    std::printf("nt_prep %-8s T %3d x bf16 p %d/%d a8g: %ld/%zu differ%s\n",
+                                c.name, T, c.plane, np, adiff, y0.size(), abad ? "  FAIL" : "");
+                    FAILS += abad; ++n;
+                }
+
+                HIPCHECK(hipFree(drec)); HIPCHECK(hipFree(dx)); HIPCHECK(hipFree(dsvh));
+                HIPCHECK(hipFree(dpbuf)); HIPCHECK(hipFree(dy0)); HIPCHECK(hipFree(dy1));
+                for (void* d : ds) HIPCHECK(hipFree(d));
+            }
+    return n;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: test_aq KTQI.so [LIBR4D.so] | test_aq KTQI.so --bench [REPS]\n"); return 2; }
     void* h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
@@ -723,8 +842,10 @@ int main(int argc, char** argv) {
     auto cnt = (int (*)())dlsym(h, "rad_kernel_count");
     auto at = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
     for (int i = 0; i < cnt(); ++i) {
+        if (!std::strcmp(at(i)->name, "ktqi_gemm_nt")) RF = at(i);
         if (!std::strcmp(at(i)->name, "ktqi_gemm_nt_a8")) RA = at(i);
         if (!std::strcmp(at(i)->name, "ktqi_actq")) RQ = at(i);
+        if (!std::strcmp(at(i)->name, "ktqi_nt_prep")) RP = at(i);
     }
     if (!RA || !RQ) { std::fprintf(stderr, "rows ktqi_gemm_nt_a8 and ktqi_actq wanted\n"); return 2; }
     PIN = (void (*)(int, int64_t))dlsym(h, "ktqi_test_pin");
@@ -842,6 +963,7 @@ int main(int argc, char** argv) {
                 for (void* d : ds) HIPCHECK(hipFree(d));
             }
     n += test_xb();
+    n += test_nt_prep();
     n += test_pre_v6();
     n += test_pre(argc > 2 ? argv[2] : nullptr);
     n += test_res(argc > 2 ? argv[2] : nullptr);

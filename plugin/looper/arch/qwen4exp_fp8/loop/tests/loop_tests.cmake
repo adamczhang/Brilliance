@@ -46,11 +46,13 @@ set(HC_CASCADE_TEST_ADAPTER "" CACHE FILEPATH
 # arch/common that is meant to change the graph. Moved 2026-12-19 from 24e0aae529be (stock 2.10) to the Radiance
 # 2.11.0 merge's last qwen4exp_fp8 / arch/common commit: 2.11's flat MTP norm (rad_block_mtp_hc.h, ngroup 1) and
 # the mtp-draft-head-q2 option change the declared graph's hash; every step trace and op count stays the same.
-set(LOOP_TEST_STOCK_REF "44b0b14a2d27" CACHE STRING
+# Moved 2026-12-21 to the Radiance 2.12.0 merge (ce6f414b2460): 2.12's rad_block_mtp_hc.h and arch/common changes
+# move the declared graph's hash at TP1, TP2 and TP4; again every step trace and op count stays the same.
+set(LOOP_TEST_STOCK_REF "ce6f414b2460" CACHE STRING
     "Radiance Looper tests: the commit whose qwen4exp_fp8 the stock fingerprint and source checks compare with")
-# A build tree configured before the move keeps the old value in its cache; move it there too.
-if(LOOP_TEST_STOCK_REF STREQUAL "24e0aae529be")
-  set(LOOP_TEST_STOCK_REF "44b0b14a2d27" CACHE STRING
+# A build tree configured before a move keeps the old value in its cache; move it there too.
+if(LOOP_TEST_STOCK_REF STREQUAL "24e0aae529be" OR LOOP_TEST_STOCK_REF STREQUAL "44b0b14a2d27")
+  set(LOOP_TEST_STOCK_REF "ce6f414b2460" CACHE STRING
       "Radiance Looper tests: the commit whose qwen4exp_fp8 the stock fingerprint and source checks compare with" FORCE)
 endif()
 

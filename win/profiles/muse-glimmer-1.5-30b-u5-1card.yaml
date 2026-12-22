@@ -1,19 +1,25 @@
 # Brilliance profile: Meta Muse Glimmer 1.5 30B at 5 bits (U5) with its DFlash2 drafter on ONE Radeon AI
 # PRO R9700, as the conversion was made to run: the whole file on one 32 GB card, an int8 KV cache, 262,144
 # tokens of context and sixteen requests at once, 4,096-token batches and up to 7 drafted tokens with an
-# adaptive draft window. Text, tools and pictures in.
+# adaptive draft window. Text, tools, pictures and video in.
 # Format: an asymmetric 5-bit trunk (u5, an f16 scale and u8 zero per 128), an int8 output head, a
 # rotated-int8 DFlash2 drafter with a 2-bit draft head, and a BF16 vision tower. Brilliance reads every
 # one of these encodings with the museglimmer architecture as it stands.
 #
-# The chat template: the file's own (Meta's) uses Jinja's `is sameas false`, which Brilliance's template
-# engine does not parse, so the start would stop. This profile uses the uploader's muse15.jinja from the
-# same repository instead: Meta's template with only that test spelled `is sameas(false)`, the same text
-# in every conversation Brilliance can send (rendered offline and compared, 2026-12-19). The template has
-# no switch for thinking off: the model always thinks first. A request that names no effort thinks at
-# high (reasoning-effort: high; the template's own default is xhigh, which a request can still ask for,
-# as xhigh or max). none and minimal (and thinking off) become low, the least the template has. A
-# client's token limit counts the reasoning too, so give a request a few thousand tokens.
+# The chat template: the file's own, which is Meta's. Its `is not sameas false` test compiles since
+# Radiance PR #1433 (Kezi). Until then this profile used the uploader's muse15.jinja from the same
+# repository, Meta's template with only that test spelled `is sameas(false)`; both render the same text
+# in every conversation Brilliance can send (tests/museglimmer15_chat_test.cpp). muse15.jinja still works
+# here as `override-chat-template: <its path>`.
+# The model reasons before it answers, and its chat template has no switch for it. A request that names
+# no effort reasons at high here (reasoning-effort: high; the template's own default is xhigh, which a
+# request can still ask for, as xhigh or max), and reasoning_effort: low gives shorter reasoning.
+# A request that asks for no thinking ({"enable_thinking": false}, or reasoning_effort none or minimal)
+# gets the template's lowest level, low, and a thinking budget of 0, so the answer follows at once; a
+# thinking_token_budget of its own is kept. With tools in the request it gets the lowest level only and
+# still reasons a little: a budget of 0 there opens the reply to the user and loses the tool call
+# (measured on h650, 2026-12-21). A client's token limit counts the reasoning too, so give a request a
+# few thousand tokens.
 # Drafts: up to 7 a step, the uploader's setting; they measured 7 as 11-22% faster than 15 from 20K to 60K
 # tokens into a conversation (Radiance 2.10.1).
 # Memory on one R9700: 23.41 GiB of weights on the card (the vision tower's 3.24 GiB with them), the
@@ -23,7 +29,9 @@
 # the KV cache.
 # Checked on Windows (2026-12-19, one R9700): Chat Completions, Responses and Messages, whole and
 # streamed; typed tool calls and round trips; a picture; thinking at the default (high), low and xhigh;
-# four requests at once. Loads in about 20 s; the card at 31.0 GiB (the engine takes the whole card);
+# four requests at once. With the file's own template (2026-12-20): the same checks, a short video (each
+# frame pooled 2x2, the file's video_compression_ratio 4: 250 prompt tokens where 514 were before) and a
+# streamed multi-turn tool chat with no channel header in the answer. Loads in about 20 s; the card at 31.0 GiB (the engine takes the whole card);
 # host Available fell about 9.3 GiB at start. Drafting acceptance 58% over those checks. Speed not
 # measured here; the uploader measured 93.9 tok/s for one request and 318.6 total at sixteen with 15
 # drafts (their figures, Radiance 2.10.1).
@@ -35,8 +43,8 @@
 # ddd7b612a2), a community conversion of Meta's Muse Glimmer 1.5 30B and its DFlash2 assistant,
 # muse15-u5.rad, 25.73 GiB (27,625,082,880 bytes), SHA-256
 # 82b58b688885b2d785cf24ffc86b011c328937642941fa2f336990730a6b305e. Point `model:` at where it is, or
-# `.\serve.ps1 muse-glimmer-1.5-30b-u5-1card -Fetch` downloads it and the template (the lines below),
-# checks the SHA-256 and serves them without an edit here.
+# `.\serve.ps1 muse-glimmer-1.5-30b-u5-1card -Fetch` downloads it (the line below), checks the SHA-256
+# and serves it without an edit here.
 #
 # LICENCE: Apache 2.0, as Meta's Muse Glimmer 1.5 30B, with Meta's Muse Glimmer Usage Policy: you must
 # not use the model, or allow others to use it, for the uses it lists. The server shows both at
@@ -55,8 +63,6 @@ server:
 models:
   muse-glimmer-1.5:
     model: D:/models/hf/Tangenius/Muse-Glimmer-1.5-30B-U5-DFlash2-Radiance/muse15-u5.rad
-    # brilliance-fetch-template: Tangenius/Muse-Glimmer-1.5-30B-U5-DFlash2-Radiance ddd7b612a25cdc6b9e672ab7f6c731075c66cfd0 muse15.jinja
-    override-chat-template: D:/models/hf/Tangenius/Muse-Glimmer-1.5-30B-U5-DFlash2-Radiance/muse15.jinja
     tp: 1
     max-num-seqs: 16
     max-model-len: 262144
@@ -70,6 +76,6 @@ models:
     top-p: 0.95
     top-k: 64
     reasoning-effort: high
-    reasoning-effort-map: none=low,minimal=low,max=xhigh
+    reasoning-effort-map: max=xhigh
     default-max-tokens: 16384
     max-tokens-cap: 16384

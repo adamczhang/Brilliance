@@ -107,6 +107,67 @@ struct Format {
     int block, bytes;
 };
 
+// Known unit weights, independent of the device decoder. Cross the M=16
+// boundary and cover the partial final tile with an exact integer dot.
+void check_unit_weights(const KernelPlugin& lib, const char* type, int bytes, bool logits) {
+    constexpr int cols = 256, width = 32;
+    const bool small = bytes == 18 || bytes == 22;
+    const int pitch = bytes * (small ? 8 : 1);
+    std::vector<uint8_t> blocks(width * pitch);
+    for (int i = 0; i < width * pitch; i += bytes) {
+        auto* b = blocks.data() + i;
+        if (small) {
+            b[1] = 0x3c;
+            if (bytes == 22) std::fill_n(b + 2, 4, 0xff);
+            std::fill_n(b + bytes - 16, 16, bytes == 22 ? 0x11 : 0x99);
+        } else if (logits) { // IQ4_XS, scale 33 - 32, code 8
+            b[1] = 0x3c;
+            b[2] = b[3] = 0xaa;
+            std::fill_n(b + 4, 4, 0x11);
+            std::fill_n(b + 8, 128, 0x88);
+        } else { // Q3_K, scale 33 - 32, code 5 - 4
+            std::fill_n(b, 32, 0xff);
+            std::fill_n(b + 32, 64, 0x55);
+            std::fill_n(b + 96, 8, 0x11);
+            std::fill_n(b + 104, 4, 0xaa);
+            b[109] = 0x3c;
+        }
+    }
+    Device<uint8_t> weights(blocks);
+    for (int rows : {1, 17}) {
+        const char* name = logits ? (rows == 1 ? "q4g_logits_gemv" : "q4g_logits_tiled") :
+            small ? (rows == 1 ? "q4g_gemm32_gemv" : "q4g_gemm32_tiled") :
+                    (rows == 1 ? "q4g_gemm_gemv" : "q4g_gemm_tiled");
+        const auto* kernel = lib.row_or_throw(name, logits ? "logits_gemm_ggml" : "gemm_nt_ggml", true);
+        std::vector<uint16_t> input(rows * cols);
+        for (int i = 0; i < rows; ++i)
+            std::fill_n(input.data() + i * cols, cols, rad_f32_to_bf16(float(i + 1)));
+        Device<uint16_t> x(input);
+        const auto evaluate = [&](auto zero, auto dtype) {
+            using Value = decltype(zero);
+            Device<Value> y(std::vector<Value>(rows * width + 16, zero));
+            run(kernel, {tens(x.p, RAD_BF16, {rows, cols}), tens(weights.p, RAD_U8, {width, pitch}),
+                         tens(y.p, dtype, {rows, width})},
+                {pstr("type", type), pint("M", rows), pint(logits ? "n_vocab" : "N", width),
+                 pint(logits ? "n_embd" : "K", cols), pstr("dtype", "bf16")});
+            const auto got = y.get();
+            for (int i = 0; i < int(got.size()); ++i) {
+                const float dot = float(cols * (i / width + 1));
+                const Value want = i >= rows * width ? zero :
+                    (logits ? Value(dot) : Value(rad_f32_to_bf16(dot)));
+                if (got[i] != want) {
+                    std::fprintf(stderr, "%s %s at %d: got %g expected %g\n", type, name, i,
+                                 double(got[i]), double(want));
+                    std::exit(1);
+                }
+            }
+        };
+        if (logits) evaluate(0.f, RAD_F32);
+        else evaluate(uint16_t(0), RAD_BF16);
+    }
+    std::printf("%s unit weights match for decode and prefill\n", type);
+}
+
 void check_experts(const KernelPlugin& lib, const KernelPlugin& ref, Format f) {
     auto* gpu = lib.row_or_throw(f.row, "moe_gemm_ggml", true);
     auto* cpu = reference(ref, "q4g_ref_moe", "moe_gemm_ggml");
@@ -124,6 +185,12 @@ void check_experts(const KernelPlugin& lib, const KernelPlugin& ref, Format f) {
         const uint16_t d = uint16_t(0x2800 + shift * 1024);
         std::memcpy(p, &d, 2);
         for (int i = 2; i < f.bytes; ++i) p[i] = uint8_t(rng());
+        if (!std::strcmp(f.type, "iq1_m")) {
+            // The four high nibbles together encode a finite fp16 scale.
+            for (int j = 0; j < 4; ++j)
+                p[49 + 2*j] = uint8_t((p[49 + 2*j] & 15) | (((d >> (4*j)) & 15) << 4));
+        }
+        if (!std::strcmp(f.type, "q3_K")) std::memcpy(p + 108, &d, 2);
         if (q2) {
             for (int j = 0; j < 64; ++j) {
                 const int code = (p[2 + j / 4] >> (2 * (j % 4))) & 3;
@@ -230,10 +297,17 @@ static int check_device(int argc, char** argv) {
         }
         rerank::all_cases([&](const rerank::Case& c) { check_rerank(lib, c); });
         std::puts("Rerank ids, scores and guards match");
+        check_unit_weights(lib, "q4_0", 18, false);
+        check_unit_weights(lib, "q5_0", 22, false);
+        check_unit_weights(lib, "q3_K", 110, false);
+        check_unit_weights(lib, "iq4_xs", 136, true);
         check_regroup(lib, ref);
         std::puts("SSM regroup matches q4g_ref");
         check_experts(lib, ref, {"q2_0", "q4g_moe64_gemv", 64, 18});
         check_experts(lib, ref, {"iq2_s", "q4g_moe_gemv", 256, 82});
+        check_experts(lib, ref, {"iq2_xs", "q4g_moe_gemv", 256, 74});
+        check_experts(lib, ref, {"iq1_m", "q4g_moe_gemv", 256, 56});
+        check_experts(lib, ref, {"q3_K", "q4g_moe_gemv", 256, 110});
         check_experts(lib, ref, {"iq3_s", "q4g_moe_gemv", 256, 110});
         check_experts(lib, ref, {"iq4_nl", "q4g_moe_nl_tiled", 32, 18});
     } catch (const std::exception& e) {

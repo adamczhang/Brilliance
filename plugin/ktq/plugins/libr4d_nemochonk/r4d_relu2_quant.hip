@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Modified for Brilliance on Windows (LLP64: `long` is int64_t).
-/* r4d_relu2_quant.hip -- Fused clamped ReLU^2 + activation quantization kernels for NemoChonk:
- *   1. relu2_clamped_had_quant_i8g: relu2_clamped -> 128-wide FWHT -> symmetric int8 (g=128/256)
- *      Replaces relu2_clamped + had_quant_act_i8g across 12 dense + 30 shared FFNs (42 launches/step).
- *   2. relu2_clamped_quant_fp8: relu2_clamped -> per-32 UE8M0 E4M3 FP8 quantization
- *      Replaces relu2_clamped + quant_act_fp8(ue8m0, g=32) across 18 MXFP4 MoE layers (18 launches/step).
+/* r4d_relu2_quant.hip: Fused clamped ReLU^2 and activation quantization kernels for NemoChonk.
+ *   1. relu2_clamped_had_quant_i8g: clamped ReLU^2, 128-wide FWHT, and symmetric int8 (g=128/256).
+ *   2. relu2_clamped_quant_fp8: clamped ReLU^2 and per-32 UE8M0 E4M3 FP8 quantization.
  *
- * Both kernels are zero-LDS, zero-barrier, 100% chained (r4dchain) for decode, and bit-exact to
- * the unfused pairs.
+ * Both kernels use zero LDS, zero barriers, and level-2 r4dchain support.
  */
 
 #include <hip/hip_runtime.h>
@@ -34,8 +31,18 @@ __device__ __forceinline__ float bf_f32(uint16_t h) {
 __device__ __forceinline__ float rnd_bf16(float f) {
     return bf_f32(rne_bf16(f));
 }
+__device__ __forceinline__ float fast_tanh_pos(float x) {
+    if (x < 0.004f) return x;
+#if __has_builtin(__builtin_amdgcn_exp2f) && __has_builtin(__builtin_amdgcn_rcpf)
+    const float e = __builtin_amdgcn_exp2f(x * (-2.8853900817779268147f));
+    return (1.0f - e) * __builtin_amdgcn_rcpf(1.0f + e);
+#else
+    return tanhf(x);
+#endif
+}
 __device__ __forceinline__ float relu2c_f32(float v, float limit, float inv_lim, int round_clamp) {
-    float t = limit * tanhf(inv_lim != 0.0f ? (v * inv_lim) : (v / limit));
+    if (v <= 0.0f) return 0.0f;
+    float t = limit * fast_tanh_pos(inv_lim != 0.0f ? (v * inv_lim) : (v / limit));
     if (round_clamp) t = rnd_bf16(t);
     if (!(t >= 0.0f) && !(t != t)) t = 0.0f;
     return t * t;
@@ -68,7 +75,7 @@ void relu2_clamped_had_quant_i8g_kernel(
     int64_t x_ld, int64_t q_ld, int64_t s_ld, int64_t xo_ld,
     float limit, float inv_lim, int round_clamp)
 {
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
     const int lane = (int)(threadIdx.x & 31u);
     const int wave = (int)(threadIdx.x >> 5);
@@ -141,7 +148,7 @@ void relu2_clamped_quant_fp8_g32_kernel(
     int64_t x_ld, int64_t q_ld, int64_t s_ld, int64_t xo_ld,
     float limit, float inv_lim, int round_clamp)
 {
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
     int64_t eff_rows = rows;
     if (live_ptr) {
@@ -203,9 +210,10 @@ void relu2_clamped_quant_fp8_g32_kernel(
     if constexpr (CH::on) r4d_chain_done();
 }
 
-unsigned grid_waves(int64_t total_waves) {
+unsigned grid_waves(int64_t total_waves, bool ch) {
     const int64_t wgs = (total_waves + kRqWaves - 1) / kRqWaves;
-    return (unsigned)(wgs < 1 ? 1 : (wgs > 16384 ? 16384 : wgs));
+    const uint32_t cl = (uint32_t)(wgs < 1 ? 1 : (wgs > 16384 ? 16384 : wgs));
+    return ch ? cl : r4d_cliff_rows(cl, 1u, (uint32_t)kRqWaves);
 }
 
 float exact_inv_pow2(float limit) {
@@ -226,59 +234,62 @@ extern "C" int r4d_rad_nemo_relu2_clamped_had_quant_i8g(const RadArgs* a, RadStr
         (txo && txo->data && txo->dtype != RAD_BF16))
         return R4D_NO(RAD_E_DTYPE);
 
-    const int64_t M_t = (int64_t)tx->shape[0];
-    const int64_t M   = std::min<int64_t>(M_t, (int64_t)r4d_geti_or(a, "M", M_t));
-    const int64_t n   = (int64_t)r4d_geti_or(a, "n", (int64_t)tx->shape[1]);
+    const int64_t n   = (int64_t)r4d_geti_or(a, "n", tx->rank >= 1 ? (int64_t)tx->shape[tx->rank - 1] : 0);
     const int64_t grp = (int64_t)r4d_geti_or(a, "group", 256);
     const float limit = (float)r4d_getf(a, "limit", 16.0);
     const int round_c = (int)r4d_geti_or(a, "round", 0);
 
-    if (M < 1 || (grp != 128 && grp != 256) || n < grp || (n % grp) != 0 || !(limit > 0.0f))
+    if ((grp != 128 && grp != 256) || n < grp || (n % grp) != 0 || !(limit > 0.0f))
         return R4D_NO(RAD_E_SHAPE);
-    if (tx->rank != 2 || tq->rank != 2 || ts->rank != 2 ||
-        tx->stride[1] != 1 || tq->stride[1] != 1 || ts->stride[1] != 1 ||
-        (int64_t)tx->shape[1] < n || (int64_t)tq->shape[1] < n || (int64_t)ts->shape[1] < n / grp)
+    long long xr = 0, qr = 0, sr = 0;
+    const long long x_ld = r4d_rows_pitch_ge(tx, n, &xr);
+    const long long q_ld = r4d_rows_pitch_ge(tq, n, &qr);
+    const long long s_ld = r4d_rows_pitch_ge(ts, n / grp, &sr);
+    if (x_ld < n || q_ld < n || s_ld < n / grp || xr < 1 || qr < 1 || sr < 1)
         return R4D_NO(RAD_E_SHAPE);
-    if (((uintptr_t)tx->data & 7u) || (tx->stride[0] & 3) ||
-        ((uintptr_t)tq->data & 3u) || (tq->stride[0] & 3))
+    const int64_t M = std::min<int64_t>((int64_t)xr, (int64_t)r4d_geti_or(a, "M", xr));
+    if (M < 1 || qr < M || sr < M) return R4D_NO(RAD_E_SHAPE);
+    if (((uintptr_t)tx->data & 7u) || (x_ld & 3) ||
+        ((uintptr_t)tq->data & 3u) || (q_ld & 3))
         return R4D_NO(RAD_E_UNSUPPORTED);
 
     uint16_t* xoptr = (txo && txo->data) ? (uint16_t*)txo->data : nullptr;
     int64_t xo_ld = 0;
     if (xoptr) {
-        if (txo->rank != 2 || txo->stride[1] != 1 || (int64_t)txo->shape[1] < n ||
-            ((uintptr_t)xoptr & 7u) || (txo->stride[0] & 3))
+        long long xor_ = 0;
+        const long long xop = r4d_rows_pitch_ge(txo, n, &xor_);
+        if (xop < n || xor_ < M || ((uintptr_t)xoptr & 7u) || (xop & 3))
             return R4D_NO(RAD_E_SHAPE);
-        xo_ld = (int64_t)txo->stride[0];
+        xo_ld = (int64_t)xop;
     }
 
     const int n_groups = (int)(n / grp);
-    const dim3 grid(grid_waves(M * (int64_t)n_groups));
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+    const dim3 grid(grid_waves(M * (int64_t)n_groups, ch));
     const dim3 blk(kRqWaves * 32);
     const float inv_lim = exact_inv_pow2(limit);
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
     const hipStream_t st = (hipStream_t)s;
 
     if (grp == 256) {
         if (ch)
             return R4D_EMIT(st, (relu2_clamped_had_quant_i8g_kernel<2, r4dchain>), grid, blk, 0,
                             (const uint16_t*)tx->data, (int8_t*)tq->data, (float*)ts->data, xoptr,
-                            M, n_groups, (int64_t)tx->stride[0], (int64_t)tq->stride[0],
-                            (int64_t)ts->stride[0], xo_ld, limit, inv_lim, round_c);
+                            M, n_groups, (int64_t)x_ld, (int64_t)q_ld,
+                            (int64_t)s_ld, xo_ld, limit, inv_lim, round_c);
         return R4D_EMIT(st, (relu2_clamped_had_quant_i8g_kernel<2, R4dUnchained>), grid, blk, 0,
                         (const uint16_t*)tx->data, (int8_t*)tq->data, (float*)ts->data, xoptr,
-                        M, n_groups, (int64_t)tx->stride[0], (int64_t)tq->stride[0],
-                        (int64_t)ts->stride[0], xo_ld, limit, inv_lim, round_c);
+                        M, n_groups, (int64_t)x_ld, (int64_t)q_ld,
+                        (int64_t)s_ld, xo_ld, limit, inv_lim, round_c);
     }
     if (ch)
         return R4D_EMIT(st, (relu2_clamped_had_quant_i8g_kernel<1, r4dchain>), grid, blk, 0,
                         (const uint16_t*)tx->data, (int8_t*)tq->data, (float*)ts->data, xoptr,
-                        M, n_groups, (int64_t)tx->stride[0], (int64_t)tq->stride[0],
-                        (int64_t)ts->stride[0], xo_ld, limit, inv_lim, round_c);
+                        M, n_groups, (int64_t)x_ld, (int64_t)q_ld,
+                        (int64_t)s_ld, xo_ld, limit, inv_lim, round_c);
     return R4D_EMIT(st, (relu2_clamped_had_quant_i8g_kernel<1, R4dUnchained>), grid, blk, 0,
                     (const uint16_t*)tx->data, (int8_t*)tq->data, (float*)ts->data, xoptr,
-                    M, n_groups, (int64_t)tx->stride[0], (int64_t)tq->stride[0],
-                    (int64_t)ts->stride[0], xo_ld, limit, inv_lim, round_c);
+                    M, n_groups, (int64_t)x_ld, (int64_t)q_ld,
+                    (int64_t)s_ld, xo_ld, limit, inv_lim, round_c);
 }
 
 extern "C" int r4d_rad_nemo_relu2_clamped_quant_fp8(const RadArgs* a, RadStream s) {
@@ -293,31 +304,34 @@ extern "C" int r4d_rad_nemo_relu2_clamped_quant_fp8(const RadArgs* a, RadStream 
         (tlv && tlv->data && tlv->dtype != RAD_I32))
         return R4D_NO(RAD_E_DTYPE);
 
-    const int64_t M_t = (int64_t)tx->shape[0];
-    const int64_t M   = std::min<int64_t>(M_t, (int64_t)r4d_geti_or(a, "M", M_t));
-    const int64_t n   = (int64_t)r4d_geti_or(a, "n", (int64_t)tx->shape[1]);
+    const int64_t n   = (int64_t)r4d_geti_or(a, "n", tx->rank >= 1 ? (int64_t)tx->shape[tx->rank - 1] : 0);
     const int64_t grp = (int64_t)r4d_geti_or(a, "group", 32);
     const int  ue8 = (int)r4d_geti_or(a, "ue8m0", 1);
     const float limit = (float)r4d_getf(a, "limit", 16.0);
     const int round_c = (int)r4d_geti_or(a, "round", 1);
 
-    if (M < 1 || grp != 32 || n < 128 || (n & 127) != 0 || !(limit > 0.0f))
+    if (grp != 32 || n < 128 || (n & 127) != 0 || !(limit > 0.0f))
         return R4D_NO(RAD_E_SHAPE);
-    if (tx->rank != 2 || tq->rank != 2 || ts->rank != 2 ||
-        tx->stride[1] != 1 || tq->stride[1] != 1 || ts->stride[1] != 1 ||
-        (int64_t)tx->shape[1] < n || (int64_t)tq->shape[1] < n || (int64_t)ts->shape[1] < n / 32)
+    long long xr = 0, qr = 0, sr = 0;
+    const long long x_ld = r4d_rows_pitch_ge(tx, n, &xr);
+    const long long q_ld = r4d_rows_pitch_ge(tq, n, &qr);
+    const long long s_ld = r4d_rows_pitch_ge(ts, n / 32, &sr);
+    if (x_ld < n || q_ld < n || s_ld < n / 32 || xr < 1 || qr < 1 || sr < 1)
         return R4D_NO(RAD_E_SHAPE);
-    if (((uintptr_t)tx->data & 7u) || (tx->stride[0] & 3) ||
-        ((uintptr_t)tq->data & 3u) || (tq->stride[0] & 3))
+    const int64_t M = std::min<int64_t>((int64_t)xr, (int64_t)r4d_geti_or(a, "M", xr));
+    if (M < 1 || qr < M || sr < M) return R4D_NO(RAD_E_SHAPE);
+    if (((uintptr_t)tx->data & 7u) || (x_ld & 3) ||
+        ((uintptr_t)tq->data & 3u) || (q_ld & 3))
         return R4D_NO(RAD_E_UNSUPPORTED);
 
     uint16_t* xoptr = (txo && txo->data) ? (uint16_t*)txo->data : nullptr;
     int64_t xo_ld = 0;
     if (xoptr) {
-        if (txo->rank != 2 || txo->stride[1] != 1 || (int64_t)txo->shape[1] < n ||
-            ((uintptr_t)xoptr & 7u) || (txo->stride[0] & 3))
+        long long xor_ = 0;
+        const long long xop = r4d_rows_pitch_ge(txo, n, &xor_);
+        if (xop < n || xor_ < M || ((uintptr_t)xoptr & 7u) || (xop & 3))
             return R4D_NO(RAD_E_SHAPE);
-        xo_ld = (int64_t)txo->stride[0];
+        xo_ld = (int64_t)xop;
     }
     const int32_t* lvptr = nullptr;
     if (tlv && tlv->data) {
@@ -326,30 +340,30 @@ extern "C" int r4d_rad_nemo_relu2_clamped_quant_fp8(const RadArgs* a, RadStream 
     }
 
     const int n_b128 = (int)(n / 128);
-    const dim3 grid(grid_waves(M * (int64_t)n_b128));
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+    const dim3 grid(grid_waves(M * (int64_t)n_b128, ch));
     const dim3 blk(kRqWaves * 32);
     const float inv_lim = exact_inv_pow2(limit);
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
     const hipStream_t st = (hipStream_t)s;
 
     if (ue8) {
         if (ch)
             return R4D_EMIT(st, (relu2_clamped_quant_fp8_g32_kernel<true, r4dchain>), grid, blk, 0,
                             (const uint16_t*)tx->data, (uint8_t*)tq->data, (float*)ts->data, xoptr,
-                            lvptr, M, n_b128, (int64_t)tx->stride[0], (int64_t)tq->stride[0],
-                            (int64_t)ts->stride[0], xo_ld, limit, inv_lim, round_c);
+                            lvptr, M, n_b128, (int64_t)x_ld, (int64_t)q_ld,
+                            (int64_t)s_ld, xo_ld, limit, inv_lim, round_c);
         return R4D_EMIT(st, (relu2_clamped_quant_fp8_g32_kernel<true, R4dUnchained>), grid, blk, 0,
                         (const uint16_t*)tx->data, (uint8_t*)tq->data, (float*)ts->data, xoptr,
-                        lvptr, M, n_b128, (int64_t)tx->stride[0], (int64_t)tq->stride[0],
-                        (int64_t)ts->stride[0], xo_ld, limit, inv_lim, round_c);
+                        lvptr, M, n_b128, (int64_t)x_ld, (int64_t)q_ld,
+                        (int64_t)s_ld, xo_ld, limit, inv_lim, round_c);
     }
     if (ch)
         return R4D_EMIT(st, (relu2_clamped_quant_fp8_g32_kernel<false, r4dchain>), grid, blk, 0,
                         (const uint16_t*)tx->data, (uint8_t*)tq->data, (float*)ts->data, xoptr,
-                        lvptr, M, n_b128, (int64_t)tx->stride[0], (int64_t)tq->stride[0],
-                        (int64_t)ts->stride[0], xo_ld, limit, inv_lim, round_c);
+                        lvptr, M, n_b128, (int64_t)x_ld, (int64_t)q_ld,
+                        (int64_t)s_ld, xo_ld, limit, inv_lim, round_c);
     return R4D_EMIT(st, (relu2_clamped_quant_fp8_g32_kernel<false, R4dUnchained>), grid, blk, 0,
                     (const uint16_t*)tx->data, (uint8_t*)tq->data, (float*)ts->data, xoptr,
-                    lvptr, M, n_b128, (int64_t)tx->stride[0], (int64_t)tq->stride[0],
-                    (int64_t)ts->stride[0], xo_ld, limit, inv_lim, round_c);
+                    lvptr, M, n_b128, (int64_t)x_ld, (int64_t)q_ld,
+                    (int64_t)s_ld, xo_ld, limit, inv_lim, round_c);
 }

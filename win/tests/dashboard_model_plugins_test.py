@@ -109,7 +109,7 @@ class ModelPlugins(unittest.TestCase):
         self.assertFalse(self.choose()[0]["choices"])
 
     def test_glimmer_ktq_adds_its_delta_kernels_when_installed(self):
-        # radiance-ktq r0.7.0's museglimmer_ktq needs ktqi and libr4d_museglimmer; an explicit list
+        # radiance-ktq r0.7.4's museglimmer_ktq needs ktqi and libr4d_museglimmer; an explicit list
         # loads only what it names, so the delta library follows ktqi when a kernel home has it.
         self.root = self.root / "win"
         self.rad("museglimmer", quant="ktq", model="muse_glimmer", scheme=b"ktqi")
@@ -146,6 +146,17 @@ class ModelPlugins(unittest.TestCase):
         for name in ("ling-sante-exl3-m300-2card", "ling-sante-exl3-m300-2card-depth2", "ling-sante-exl3-m300-4card"):
             source = (WIN / f"profiles/{name}.yaml").read_text(encoding="utf-8")
             self.assertEqual(mp.profile_choice(source)[1], ["libr4d", "libavx", "ktqi", "libr4d_bailing"], name)
+
+    def test_nemosand_requires_the_joined_container_and_adapter(self):
+        self.rad("nemosand", quant="ktq", model="nemosand", scheme=b"ktqi", layers=40, width=3072)
+        for suffix in ("", "-no-draft"):
+            source = (WIN / f"profiles/nemosand-nano-2card{suffix}.yaml").read_text(encoding="utf-8")
+            self.assertEqual(self.choose(source)[0]["selected"], "nemosand")
+            with self.assertRaises(ValueError):
+                self.choose(source.replace("sand_mem,", ""))
+        self.rad("mistrallarge5", quant="ktq", model="mistrallarge5", scheme=b"ktqi", layers=40, width=3072)
+        with self.assertRaises(ValueError):
+            self.choose(source)
 
     def test_nemochonk_ktq_adds_libr4d_nemochonk_when_installed(self):
         # Without a NemoChonk preset the generic KTQ path still loads nemochonk_ktq's delta kernels.
@@ -267,6 +278,36 @@ class ModelPlugins(unittest.TestCase):
                 self.choose(preset)
             with self.assertRaisesRegex(ValueError, "RDNA4"):
                 mp.resolve(self.path, preset, self.root, homes=[rdna3])
+
+    def test_tp4lab_flash_is_directive_only(self):
+        folder = WIN / "profiles/experimental"
+        tp4 = (folder / "nemochonk-flash-iq3r-4card.yaml").read_text(encoding="utf-8")
+        flash = (folder / "nemochonk-flash-4card.yaml").read_text(encoding="utf-8")
+        order = ["nano_r4d", "libr4d", "libgeneric", "libavx", "libref"]
+        self.assertEqual(mp.profile_choice(tp4), ("tp4lab", order))
+        self.rad(arch="mistrallarge5", quant="w8a8_fwht128", model="mistrallarge5", layers=92, width=5632,
+                 layer_alias="92")
+        for choice in ("", "tp4lab"):
+            decision, override, home = self.choose(tp4, choice)
+            self.assertEqual((decision["selected"], decision["fixed"], override, home), ("tp4lab", True, order, "tp4lab"))
+        for choice in ("off", "auto", "ktq"):
+            with self.assertRaisesRegex(ValueError, "requires the tp4lab"):
+                self.choose(tp4, choice)
+        # The same claim never selects the second DLL on its own.
+        for choice in ("", "auto", "off"):
+            self.assertNotEqual(self.choose(flash, choice)[2], "tp4lab")
+        self.assertEqual(self.choose(flash, "tp4lab")[2], "tp4lab")
+        self.rad(arch="mistrallarge5", model="mistrallarge5", layers=72, width=3072)
+        with self.assertRaisesRegex(ValueError, "92 layers"):
+            self.choose(tp4)
+        self.rad(arch="mistrallarge5", quant="ktq", layers=92, width=5632)
+        with self.assertRaisesRegex(ValueError, "KTQ"):
+            self.choose(tp4)
+        self.rad()
+        with self.assertRaisesRegex(ValueError, "NemoChonk"):
+            self.choose(tp4)
+        self.patch("tp4lab", arch="mistrallarge5", kernel="fast")
+        self.assertNotIn("tp4lab", [r["id"] for r in mp.installed(self.root)])
 
     def test_looper_is_profile_only_and_preserves_kernel_discovery(self):
         self.patch()

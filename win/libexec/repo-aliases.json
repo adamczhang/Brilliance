@@ -1,0 +1,45 @@
+{
+  "schema": "brilliance-repo-aliases/1",
+  "about": [
+    "Hugging Face repositories whose owner renamed them after users had downloaded them. The hub redirects the",
+    "old name, so a fetch by either name gets the same files, but a copy already on disk sits in the old name's",
+    "folder (<store>\\<owner>\\<repo>). Brilliance treats both names as one model: a copy found under either",
+    "folder is used where it is (nothing is moved or renamed), and a new download goes to the current name's",
+    "folder ('to'). Read by libexec\\hfget.ps1 (every fetch: serve.ps1 -Fetch and radiance --model <owner/repo>),",
+    "serve.ps1 (a profile's model: path that is not there) and the Desktop (dashboard\\repo_aliases.py).",
+    "Maintained by the Brilliance project. Checks: win\\tests\\repo_alias_test.ps1, tests\\hf_model_test.cpp (win_renamed_*),",
+    "win\\tests\\dashboard_repo_alias_test.py. An entry stays while its old name can be on a user's disk.",
+    "'verified' lists the files checked at the rename: a copy without hfget's record is accepted at that size,",
+    "and a record, when there is one, must carry that SHA-256."
+  ],
+  "renamed": [
+    {
+      "from": "Danielkgr/Muse-Glimmer-1.5-30B-Radiance",
+      "to": "Danielkgr/Muse-Glimmer-1.5-30B-IQ8R-Radiance",
+      "date": "2026-12-20",
+      "evidence": "the hub answers the old name with a 307 to the new one; revision e333fce4b8 and its file are unchanged",
+      "verified": [
+        {
+          "revision": "e333fce4b804207f164b5f2c648d38f43f824c87",
+          "file": "Muse-Glimmer-1.5-30B-IQ8R.rad",
+          "bytes": 36547170304,
+          "sha256": "1dcb04ba0680497be7d375e76ef7cd98fe1340496ced504318a0522866307c48"
+        }
+      ]
+    },
+    {
+      "from": "dad-vibes/Relic-Y2K-20B-Chat-IQ8R-V4-rad",
+      "to": "dad-vibes/ChatY2K-IQ8R-V4-Radiance",
+      "date": "2026-12-21",
+      "evidence": "the hub answers the old name with a 307 to the new one; revision bfd2e2d363 and its file are unchanged; the hub does not show the day of the rename, so the date is the day this was checked",
+      "verified": [
+        {
+          "revision": "bfd2e2d36329f412dee3700325c81f053902ef8d",
+          "file": "relic-y2k-20b-chat-iq8r-v4.rad",
+          "bytes": 21258019584,
+          "sha256": "07bd9517a58bb6ab8ea746d22389f499dc25a38badaae495d5bb9f23cd89e5c6"
+        }
+      ]
+    }
+  ]
+}

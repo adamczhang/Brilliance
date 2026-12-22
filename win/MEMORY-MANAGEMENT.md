@@ -11,6 +11,21 @@ or a setting here goes there too.
 
 ## 1. Quick reference (agents start here)
 
+The checkpoint reader allows up to 256 MiB per ONNX initializer and 512 MiB across
+all ONNX sidecars in a checkpoint, measured after decoding. It skips a file over
+either limit and logs a warning. A plugin that needs those tensors cannot use it.
+These limits do not apply to the main safetensors weights.
+
+Media requests share two allowances per process. The decoder reserves up to 4 GiB in
+total, based on estimated working sizes. Prepared chat media, filter images and
+transcription samples share another 8 GiB. These are accounting limits, not a cap on
+total process memory. When busy, a decode can wait up to 60 seconds before HTTP 429.
+Reduce the input if one decode exceeds its entire allowance.
+
+One input video can use up to 216,000 frames, 274,877,906,944 decoded pixels,
+3,456,000 packets across the counting and decoding passes, and 2 GiB of sampled RGB
+frames. The first limit reached applies. Trim or downsample a clip that exceeds one.
+
 | Limit | Value on the test machine (4 x R9700, about 125.5 GiB RAM, Adrenalin 26.11.2) | Where it comes from |
 |---|---|---|
 | Windows shared-memory budget | 99.67 GiB per card, per process | Windows (WDDM), from installed RAM |
@@ -356,6 +371,9 @@ one below the required reserve stops startup.
   set above it, at 6 GiB.
 - **What is left for locking:** about RAM - (Windows and background, about 14 GiB idle on the test machine) -
   floor - the server's own pageable memory (KV copies in RAM, checkpoints, the RAM store, file cache).
+- **Converting:** `rad-convert` maps the checkpoint's files and releases a weight's mapped pages from its
+  working set once the weight is written. A single weight stays mapped in full until then. Not measured on
+  a long conversion.
 
 ## 6. Sizing guide: RAM and cards
 

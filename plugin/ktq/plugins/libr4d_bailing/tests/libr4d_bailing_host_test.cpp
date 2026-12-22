@@ -28,9 +28,17 @@ int                  rad_kernel_chain(int);
 int                  rad_kernel_collective(int);
 }
 
-/* Minimal host link stub for the HIP launch symbol referenced by r4d_rows.cpp. */
+/* Minimal host link stubs for the HIP launch symbols referenced by r4d_rows.cpp. */
 extern "C" {
 int r4d_rad_router_sigmoid_group_topk_scatter(const RadArgs*, RadStream) {
+    return RAD_E_UNSUPPORTED;
+}
+int r4d_rad_bailing_router_sigmoid_gemm_group_topk_scatter_init(const RadParam*, int, int, int,
+                                                                void**) {
+    return RAD_E_UNSUPPORTED;
+}
+void r4d_rad_bailing_router_sigmoid_gemm_group_topk_scatter_fini(void*) {}
+int r4d_rad_bailing_router_sigmoid_gemm_group_topk_scatter(const RadArgs*, RadStream) {
     return RAD_E_UNSUPPORTED;
 }
 }
@@ -137,10 +145,10 @@ TEST(kfd_topology_line_parser_handles_cpu_gfx12_and_non_gfx12) {
 }
 
 TEST(retires_stock_mla_expand_and_exports_group_router_scatter) {
-    CHECK_EQ(rad_kernel_schema_count(), 1);
-    CHECK_EQ(rad_kernel_count(), 1);
+    CHECK_EQ(rad_kernel_schema_count(), 2);
+    CHECK_EQ(rad_kernel_count(), 2);
 
-    /* Stock v2.9.0 MLA expand rows must no longer be shadowed. */
+    /* Stock Radiance (v2.9.0+) MLA expand rows must stay unshadowed. */
     CHECK(find_schema("mla_expand_paged") == nullptr);
     CHECK(find_schema("mla_expand_rows") == nullptr);
     CHECK(find_kernel("mla_expand_paged_wmma_bf16") == nullptr);
@@ -160,12 +168,32 @@ TEST(retires_stock_mla_expand_and_exports_group_router_scatter) {
     CHECK(k->launch != nullptr);
     CHECK(k->opd_shape != nullptr);
 
+    const RadOpSchema* sc1 = find_schema("bailing_router_sigmoid_gemm_group_topk_scatter");
+    REQUIRE(sc1 != nullptr);
+    CHECK_EQ(sc1->n_params, 12);
+    CHECK_EQ(sc1->n_operands, 11);
+    CHECK(sc1->operands[2].optional == 1);
+    CHECK(sc1->operands[9].optional == 1);
+    CHECK(sc1->operands[10].optional == 1);
+
+    const RadKernelInfo* k1 = find_kernel("bailing_router_sigmoid_gemm_group_topk_scatter_bf16");
+    REQUIRE(k1 != nullptr);
+    CHECK(std::strcmp(k1->op, "bailing_router_sigmoid_gemm_group_topk_scatter") == 0);
+    CHECK_EQ(k1->priority, (int)R4D_PRIO_BAILING_ROUTER);
+    CHECK(k1->init != nullptr);
+    CHECK(k1->fini != nullptr);
+    CHECK(k1->launch != nullptr);
+    CHECK(k1->opd_shape != nullptr);
+
     CHECK_EQ(rad_kernel_concurrent(0), 1);
-    CHECK_EQ(rad_kernel_concurrent(1), 0);
+    CHECK_EQ(rad_kernel_concurrent(1), 1);
+    CHECK_EQ(rad_kernel_concurrent(2), 0);
     CHECK_EQ(rad_kernel_chain(0), 2);
-    CHECK_EQ(rad_kernel_chain(1), 0);
+    CHECK_EQ(rad_kernel_chain(1), 2);
+    CHECK_EQ(rad_kernel_chain(2), 0);
     CHECK_EQ(rad_kernel_chain(-1), 0);
     CHECK_EQ(rad_kernel_collective(0), 0);
+    CHECK_EQ(rad_kernel_collective(1), 0);
 }
 
 TEST(shape_hook_validates_group_router_scatter_geometry) {
@@ -211,6 +239,92 @@ TEST(shape_hook_validates_group_router_scatter_geometry) {
         p_int("n_group", 8), p_int("topk_group", 4),
     };
     CHECK_EQ(r4d_shape_router_sigmoid_group_topk_scatter(bad_group, 5, 0, &d), RAD_E_UNSUPPORTED);
+}
+
+TEST(shape_hook_validates_fused_gemm_group_router_scatter_geometry) {
+    const RadParam ok_p[] = {
+        p_int("M", 32), p_int("K", 2560), p_int("n_expert", 512), p_int("n_local", 256),
+        p_int("top_k", 8), p_int("n_group", 8), p_int("topk_group", 4), p_int("norm", 1),
+        p_f64("route_scale", 2.5), p_str("dtype", "bf16"), p_int("expert_base", 256),
+    };
+    const int n_ok = (int)(sizeof(ok_p) / sizeof(ok_p[0]));
+    RadOpdDesc d{};
+
+    CHECK_EQ(r4d_shape_bailing_router_sigmoid_gemm_group_topk_scatter(ok_p, n_ok, 0, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(d.shape[0], 32);
+    CHECK_EQ(d.shape[1], 2560);
+
+    CHECK_EQ(r4d_shape_bailing_router_sigmoid_gemm_group_topk_scatter(ok_p, n_ok, 1, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(d.shape[0], 512);
+    CHECK_EQ(d.shape[1], 2560);
+
+    CHECK_EQ(r4d_shape_bailing_router_sigmoid_gemm_group_topk_scatter(ok_p, n_ok, 2, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(d.shape[0], 512);
+
+    CHECK_EQ(r4d_shape_bailing_router_sigmoid_gemm_group_topk_scatter(ok_p, n_ok, 3, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(d.shape[0], 32);
+    CHECK_EQ(d.shape[1], 512);
+
+    CHECK_EQ(r4d_shape_bailing_router_sigmoid_gemm_group_topk_scatter(ok_p, n_ok, 6, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_I32);
+    CHECK_EQ(d.shape[0], 256);
+
+    CHECK_EQ(r4d_shape_bailing_router_sigmoid_gemm_group_topk_scatter(ok_p, n_ok, 7, &d), RAD_OK);
+    CHECK_EQ(d.shape[0], 257);
+
+    CHECK_EQ(r4d_shape_bailing_router_sigmoid_gemm_group_topk_scatter(ok_p, n_ok, 9, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(d.shape[0], 32);
+    CHECK_EQ(d.shape[1], 1);
+
+    CHECK_EQ(r4d_shape_bailing_router_sigmoid_gemm_group_topk_scatter(ok_p, n_ok, 10, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_I32);
+    CHECK_EQ(d.shape[0], 256);
+
+    CHECK_EQ(r4d_shape_bailing_router_sigmoid_gemm_group_topk_scatter(ok_p, n_ok, 11, &d),
+             RAD_E_SHAPE);
+
+    /* E=256, K=2048, M=64 passes. */
+    const RadParam e256_p[] = {
+        p_int("M", 64), p_int("K", 2048), p_int("n_expert", 256), p_int("top_k", 8),
+        p_int("n_group", 8), p_int("topk_group", 4),
+    };
+    CHECK_EQ(r4d_shape_bailing_router_sigmoid_gemm_group_topk_scatter(e256_p, 6, 3, &d), RAD_OK);
+    CHECK_EQ(d.shape[0], 64);
+    CHECK_EQ(d.shape[1], 256);
+
+    /* Reject M > 64, K % 16 != 0, M * top_k > 1024, and bad group split. */
+    const RadParam m65[] = {
+        p_int("M", 65), p_int("K", 2560), p_int("n_expert", 512), p_int("top_k", 8),
+        p_int("n_group", 8), p_int("topk_group", 4),
+    };
+    CHECK_EQ(r4d_shape_bailing_router_sigmoid_gemm_group_topk_scatter(m65, 6, 0, &d),
+             RAD_E_UNSUPPORTED);
+
+    const RadParam bad_k[] = {
+        p_int("M", 8), p_int("K", 2564), p_int("n_expert", 512), p_int("top_k", 8),
+        p_int("n_group", 8), p_int("topk_group", 4),
+    };
+    CHECK_EQ(r4d_shape_bailing_router_sigmoid_gemm_group_topk_scatter(bad_k, 6, 0, &d),
+             RAD_E_UNSUPPORTED);
+
+    const RadParam too_many_slots[] = {
+        p_int("M", 64), p_int("K", 2560), p_int("n_expert", 512), p_int("top_k", 24),
+        p_int("n_group", 8), p_int("topk_group", 4),
+    };
+    CHECK_EQ(r4d_shape_bailing_router_sigmoid_gemm_group_topk_scatter(too_many_slots, 6, 0, &d),
+             RAD_E_UNSUPPORTED);
+
+    const RadParam bad_grp[] = {
+        p_int("M", 8), p_int("K", 2560), p_int("n_expert", 100), p_int("top_k", 8),
+        p_int("n_group", 8), p_int("topk_group", 4),
+    };
+    CHECK_EQ(r4d_shape_bailing_router_sigmoid_gemm_group_topk_scatter(bad_grp, 6, 0, &d),
+             RAD_E_UNSUPPORTED);
 }
 
 int main(int argc, char** argv) { return radtest::run_all(argc, argv); }

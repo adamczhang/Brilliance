@@ -92,8 +92,9 @@ static inline const RadOpSchema* ktqi_rerank_schema(void) {
 __host__ __device__
 #endif
 static inline int64_t ktqi_rerank_row(int64_t v, int64_t n, int r16) {
+    if (!r16) return v;
     const int64_t e8 = n / 8;
-    return r16 ? (v % e8) / 16 * 128 + v / e8 * 16 + v % 16 : v;
+    return (v % e8) / 16 * 128 + v / e8 * 16 + v % 16;
 }
 
 #ifdef __cplusplus

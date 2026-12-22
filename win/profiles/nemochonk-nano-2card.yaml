@@ -1,8 +1,8 @@
 # Brilliance profile: NemoChonk Nano 95B-A7B Preview, native MXFP4 experts and IQ8R trunk.
 # Two 32 GiB RDNA4 cards, one text session. The embedded MTP head drafts two tokens.
 # Mistral 5 Ecosystem Open-Weight License. See docs/NEMOCHONK.md for terms and limits.
-# SHA-256 d8959467493e8efd48735039b60c66a79fda444732cbaee9522e23ce675f9067
-# brilliance-fetch: 1337Hero/nemochonk-nano-native-radiance 438fad5e92cefd912a5bb40d7d92f74036739767 nemochonk-nano-iq8r.rad
+# SHA-256 d56c59dbd7310c4dac42d69878b84bea2504abb2f764d742548e9a3561c4da29
+# brilliance-fetch: 1337Hero/nemochonk-nano-native-radiance a917529abc0e5ae385d600b3dcab8bd0980ad584 nemochonk-nano-iq8r.rad
 server:
   host: 127.0.0.1
   port: 8000

@@ -48,11 +48,19 @@ check(data["first_test"]["family"] == "MiniCPM5-2B", "the first test has a displ
 check(data["recommended"], "there are recommended profiles")
 check([(e["tp"], e["download_gib"]) for e in data["recommended"] if e["profile"] == "relic-y2k-20b-iq8r-v4-1card"] == [(1, 19.80)],
       "Setup lists the single-card Relic conversion exactly once with its download size")
-check([(e["tp"], e["download_gib"]) for e in data["recommended"] if e["profile"] == "nemochonk-nano-2card"] == [(2, 56.11)],
+check([(e["tp"], e["download_gib"]) for e in data["recommended"] if e["profile"] == "nemochonk-nano-2card"] == [(2, 55.15)],
       "Setup lists the two-card Nano IQ8R profile exactly once with its download size")
+# A container the user joins from parts by hand, following its repository's instructions: no fetch
+# line downloads it, and README gives its speed under the table because the workload differs, so it
+# has no total and can never be a card count's suggestion.
+JOINED_BY_HAND = {"nemosand-nano-2card"}
+check(JOINED_BY_HAND <= {e["profile"] for e in data["recommended"]}, "the hand-joined profiles are recommended")
 for e in data["recommended"]:
     check(e["download_gib"] and e["download_gib"] > 0, "%s has a download size" % e["profile"])
-    check((e["total_tok_s"] or 0) > 0, "%s has a measured speed" % e["profile"])
+    if e["profile"] in JOINED_BY_HAND:
+        check(e["total_tok_s"] is None, "%s has no total in the speed table" % e["profile"])
+    else:
+        check((e["total_tok_s"] or 0) > 0, "%s has a measured speed" % e["profile"])
     check(os.path.isfile(os.path.join(REPO, "win", "profiles", e["profile"] + ".yaml")), "%s is a profile" % e["profile"])
 for k, prof in data["suggested"].items():
     same = [e for e in data["recommended"] if str(e["tp"]) == k]
@@ -62,7 +70,7 @@ for k, prof in data["suggested"].items():
         check(pick[0]["total_tok_s"] == max(e["total_tok_s"] for e in same if e["total_tok_s"] is not None), "the %s-card suggestion is the fastest" % k)
 check(set(data["suggested"]) >= {"1", "2", "4"}, "a suggestion for 1, 2 and 4 cards: %s" % data["suggested"])
 
-# Each setup profile downloads the container tested with it: one model `# brilliance-fetch:` line
+# Each setup profile downloads the container tested with it (the hand-joined ones aside): one model `# brilliance-fetch:` line
 # whose revision is a full commit id, never a branch such as `main` (serve.ps1 -Fetch and the desktop app
 # both download from that line).
 FETCH_LINE = re.compile(r"^\s*#\s*brilliance-fetch\s*:\s*(\S+)\s+(\S+)", re.MULTILINE)
@@ -71,6 +79,9 @@ check(not smoke_problems and smokes, "README's recommended list reads: %s" % smo
 for prof in sorted({r["recommended"] for r in smokes} | {data["first_test"]["profile"]}):
     with open(os.path.join(REPO, "win", "profiles", prof + ".yaml"), encoding="utf-8-sig") as f:
         lines = FETCH_LINE.findall(f.read())
+    if prof in JOINED_BY_HAND:
+        check(not lines, "%s, joined by hand, has no brilliance-fetch line: %s" % (prof, lines))
+        continue
     check(len(lines) == 1, "%s has one brilliance-fetch line: %s" % (prof, lines))
     check(all(re.fullmatch(r"[0-9a-f]{40}", rev) for _, rev in lines),
           "%s fetches at a full commit id, not a branch: %s" % (prof, lines))

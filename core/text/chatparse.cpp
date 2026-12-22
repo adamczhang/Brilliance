@@ -926,8 +926,22 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
             m.arg_name.build({ m.name_end });
             m.arg_name_loose.build({ m.name_end_core });
         }
-        m.value.build({ f.arg_value_suffix });
-        m.value_loose.build({ m.value_core });
+        /* A model that writes the atem-spelled close (`</atem:parameter>`) for a format whose
+         * suffix is the bare close is read as the same suffix: the loose call path has no
+         * other way to end a value there. */
+        auto atem_variant = [](const std::string& suffix) {
+            if (suffix.compare(0, 2, "</") != 0 || suffix.find("atem:") != std::string::npos)
+                return std::string();
+            return "</atem:" + suffix.substr(2);
+        };
+        std::vector<std::string> value_pats{ f.arg_value_suffix };
+        if (const std::string v = atem_variant(f.arg_value_suffix); !v.empty())
+            value_pats.push_back(v);
+        m.value.build(value_pats);
+        std::vector<std::string> value_loose_pats{ m.value_core };
+        if (const std::string v = atem_variant(m.value_core); !v.empty())
+            value_loose_pats.push_back(v);
+        m.value_loose.build(value_loose_pats);
         m.cdata_end.build({ std::string(kCdClose) });
         split_ws(f.call_close, &m.cc_core, &trail);
         auto apart = [](const std::string& a, const std::string& b) {
@@ -1066,10 +1080,13 @@ static bool loose_argument(std::string_view s, size_t at, size_t end, std::strin
     if (close == std::string_view::npos) return false;
     const size_t tail1 = sub.find("</parameter", close + 1);
     const size_t tail2 = sub.find("</" + std::string(kDsml) + " parameter", close + 1);
+    const size_t tail3 = sub.find("</atem:parameter", close + 1);
     size_t tail = std::string_view::npos;
     if (tail1 != std::string_view::npos) tail = tail1;
     if (tail2 != std::string_view::npos && (tail == std::string_view::npos || tail2 < tail))
         tail = tail2;
+    if (tail3 != std::string_view::npos && (tail == std::string_view::npos || tail3 < tail))
+        tail = tail3;
     if (tail == std::string_view::npos) return false;
     const size_t gt = sub.find('>', tail);
     next_arg = (gt == std::string_view::npos) ? sub.size() : gt + 1;
@@ -1203,8 +1220,13 @@ size_t ReplyParser::hold_bound() const {
                             std::max({ F.cc_core.size(), F.section_close_core.size(), next_call }));
     }
     const size_t think_hold_cap = impl_->defer ? (size_t(32) << 10) : 0;
+    const size_t muse_hold_cap =
+        !impl_->pure && impl_->opt.extract_reasoning &&
+                F.f.reasoning_open == "to=self<|message|>" &&
+                F.f.content_open == "to=user<|message|>"
+            ? size_t(192) : 0;
     return F.longest + frame + std::max(term, kFenceOpen.size()) + ValueOut::kHead + 1 +
-           3 * 3 + ValueOut::kScalar + look + think_hold_cap;
+           3 * 3 + ValueOut::kScalar + look + think_hold_cap + muse_hold_cap;
 }
 
 bool ReplyParser::holds_calls_in_reasoning() const { return impl_->defer; }
@@ -1455,8 +1477,9 @@ struct ReplyStream::Impl {
     explicit Impl(const ReplyParser::Impl& p) : P(p), F(p.fmt->impl()) {
         content.init(P.terminators.empty() ? nullptr : &P.terms, &P.terminators);
         st = P.pure ? St::Text : St::LeadWs;
-        think_hold_on = P.calls && !F.f.reasoning_breaks.empty();
+        think_hold_on = P.opt.extract_reasoning && P.calls && !F.f.reasoning_breaks.empty();
         harmony_init();
+        muse_init();
         frame_init();
         if (P.anywhere) {
             text_dfa = P.calls ? &F.text_think : &F.think_only;
@@ -1531,7 +1554,8 @@ struct ReplyStream::Impl {
     bool        val_lead_done = false;  /* St::ValJson: optional leading newline already read */
     JsonScan    js;
     std::string vheld;
-    size_t      vs_pos = 0;
+    size_t      vs_pos = 0;      /* matched prefix of value_suffix() in St::ValJsonEnd */
+    size_t      av_pos = 0;       /* matched prefix of its atem-spelled variant, if any */
     /* The bytes after a value's suffix while they decide what it was (St::ValClose), and the
      * argument names the open call has given, which a later tag cannot start again. */
     std::string vtail;
@@ -1547,6 +1571,7 @@ struct ReplyStream::Impl {
     bool        think_hold_on = false;
     std::string think_hold;
     bool        think_handoff = false;
+    std::string text_hold;      /* St::Text bytes held while they could grow into a tool header */
 
     /* The argument object being read: its open brackets; whether a key (not a value) is being
      * read; a separator read but not yet written (written only once the next member shows the
@@ -1663,27 +1688,104 @@ struct ReplyStream::Impl {
         }
     }
 
-    /* The handoff position from the last `<|eom|>`: the tail reads as the tool-channel
-     * header -- optional `<|start|>assistant`, ws, `to=`, recipient name bytes (never
-     * `user`: that transition matches the reply close above and is consumed by it), then
-     * `<|message|>` or a prefix of it while the header streams. npos: no handoff. */
-    size_t tool_handoff_at() const {
-        static const std::string eom = "<|eom|>", start = "<|start|>assistant", to = "to=";
-        /* The framing is bounded (terminator + assistant + `to=` + a recipient + the message
-         * marker); scanning only the tail keeps a byte-at-a-time stream linear. */
-        const size_t wstart = think_hold.size() - std::min(kHoldWindow, think_hold.size());
-        size_t p = std::string::npos;
-        for (size_t q = think_hold.find(eom, wstart); q != std::string::npos;
-             q = think_hold.find(eom, q + 1))
-            p = q;
-        if (p == std::string::npos) return std::string::npos;
-        size_t k = p + eom.size();
-        if (think_hold.compare(k, start.size(), start) == 0) k += start.size();
-        while (k < think_hold.size() && is_ws((unsigned char)think_hold[k])) ++k;
-        if (think_hold.compare(k, to.size(), to) != 0) return std::string::npos;
-        return p;   /* everything from `<|eom|>` on is the tool call's framing */
+    /* Match the tool-channel header grammar starting at `i` in think_hold:
+     *   [<|eom|>] [<|start|>assistant] ws* to= NAME [<|message|>]
+     * 0: not a header prefix; 1: a valid prefix -- the tail may still grow into a header;
+     * 2: a complete header. An eom marker makes `to=` decisive (the pre-existing rule);
+     * without one the message marker must be complete, and `user` is the answer channel,
+     * never a tool handoff. */
+    int header_match(const std::string& buf, size_t i, std::string* recipient = nullptr,
+                     size_t* end = nullptr, bool* complete = nullptr) const {
+        static const std::string eom = "<|eom|>", start = "<|start|>assistant",
+                                 to = "to=", msg = "<|message|>";
+        const std::string& s = buf;
+        const size_t n = s.size();
+        auto eat = [&](const std::string& lit, size_t& k) {
+            if (k >= n) return 1;   /* nothing left: the tail may still grow */
+            const size_t avail = n - k;
+            if (avail >= lit.size()) {
+                if (s.compare(k, lit.size(), lit) != 0) return 0;
+                k += lit.size();
+                return 2;
+            }
+            return lit.compare(0, avail, s, k, avail) == 0 ? 1 : 0;
+        };
+        size_t k = i;
+        bool saw_eom = false;
+        int r = eat(eom, k);
+        if (r == 1) return 1;
+        if (r == 2) {
+            saw_eom = true;
+            r = eat(start, k);
+            if (r == 1) return 1;
+            if (r == 0 && k < n && s[k] == '<') return 0;   /* a '<' that is not the start */
+        } else if (k < n && s[k] == '<') {
+            /* A '<' here must be the start prefix, or it is not a header. */
+            r = eat(start, k);
+            if (r != 2) return r;
+        }
+        while (k < n && is_ws((unsigned char)s[k])) ++k;
+        if (k >= n) return 1;
+        r = eat(to, k);
+        if (r != 2) return r;   /* 1: partial `to=`; 0: not a header */
+        const size_t name_at = k;
+        while (k < n && is_name_byte((unsigned char)s[k])) ++k;
+        if (recipient) recipient->assign(s.data() + name_at, k - name_at);
+        if (saw_eom) {   /* eom + `to=` is framing whatever follows */
+            if (complete) *complete = eat(msg, k) == 2;
+            if (end) *end = k;
+            return 2;
+        }
+        if (k >= n) return 1;    /* the name or the marker may still grow */
+        r = eat(msg, k);
+        if (r != 2) return r;
+        const size_t name_len = (k - msg.size()) - name_at;
+        if (name_len == 4 && s.compare(name_at, 4, "user") == 0) return 0;
+        if (end) *end = k;
+        if (complete) *complete = true;
+        return 2;
     }
 
+    /* Header-start candidates in the tail: the eom marker, the start marker, or a `to=` at
+     * a word boundary. Returns the last candidate whose header_match() is `want`, or npos. */
+    size_t header_candidate(const std::string& buf, int want) const {
+        static const std::string eom = "<|eom|>", start = "<|start|>", to = "to=";
+        const size_t wstart = buf.size() - std::min(kHoldWindow, buf.size());
+        size_t found = std::string::npos;
+        auto consider = [&](size_t q) {
+            /* The header's first byte, whether held as a prefix or dropped as complete:
+             * a `to=` match alone would leave the start marker in the reasoning. */
+            bool complete = false;
+            const int hm = header_match(buf, q, nullptr, nullptr, &complete);
+            /* A header complete by the eom rule but still awaiting its message marker
+             * is a prefix for holding purposes. */
+            if ((hm == want || (want == 1 && hm == 2 && !complete)) &&
+                found == std::string::npos) found = q;
+        };
+        for (const std::string& lit : { eom, start }) {
+            for (size_t q = buf.find(lit, wstart); q != std::string::npos;
+                 q = buf.find(lit, q + 1))
+                consider(q);
+        }
+        for (size_t q = buf.find(to, wstart); q != std::string::npos;
+             q = buf.find(to, q + 1))
+            if (q == 0 || is_ws((unsigned char)buf[q - 1])) consider(q);
+        if (want == 1 && found == std::string::npos) {
+            /* A trailing `t` or `to` at a word boundary may still grow into `to=`. */
+            const size_t n = buf.size();
+            for (size_t k = std::min(to.size() - 1, n); k > 0; --k) {
+                const size_t q = n - k;
+                if ((q == 0 || is_ws((unsigned char)buf[q - 1])) &&
+                    to.compare(0, k, buf, q, k) == 0) { found = q; break; }
+            }
+        }
+        return found;
+    }
+
+    /* The handoff position from the last complete tool-channel header: with or without the
+     * preceding eom marker, the tail reads as the header and everything from it on is the
+     * tool call's framing. npos: no handoff. */
+    size_t tool_handoff_at() const { return header_candidate(think_hold, 2); }
     /* Muse's channel protocol, per the reference parsers (vLLM's muse reasoning/tool
      * parsers; llama.cpp PR #26841): reasoning streams until `<|eom|>`, and the model
      * sometimes leaves the analysis channel WITHOUT it, opening a tool channel directly
@@ -1707,45 +1809,13 @@ struct ReplyStream::Impl {
                 for (size_t k = std::min(mk.size(), think_hold.size()); k > 0; --k)
                     if (think_hold.compare(think_hold.size() - k, k, mk, 0, k) == 0)
                         emit = std::min(emit, think_hold.size() - k);
-            const size_t wstart_t = think_hold.size() - std::min(kHoldWindow, think_hold.size());
-            {
-                static const std::string eom = "<|eom|>", start = "<|start|>assistant", to = "to=";
-                for (size_t q = think_hold.find(eom, wstart_t); q != std::string::npos;
-                     q = think_hold.find(eom, q + 1)) {
-                    size_t k = q + eom.size();
-                    if (k == think_hold.size()) { emit = std::min(emit, q); break; }
-                    /* Optional `<|start|>assistant` (complete or partial prefix at end of tail). */
-                    if (think_hold.compare(k, start.size(), start) == 0) {
-                        k += start.size();
-                    } else if (think_hold.size() - k < start.size() &&
-                               start.compare(0, think_hold.size() - k, think_hold, k,
-                                             think_hold.size() - k) == 0) {
-                        emit = std::min(emit, q);
-                        break;
-                    }
-                    while (k < think_hold.size() && is_ws((unsigned char)think_hold[k])) ++k;
-                    if (k == think_hold.size()) { emit = std::min(emit, q); break; }
-                    if (think_hold.size() - k < to.size() &&
-                        to.compare(0, think_hold.size() - k, think_hold, k,
-                                   think_hold.size() - k) == 0) {
-                        emit = std::min(emit, q);
-                        break;
-                    }
-                }
-            }
-            size_t at = std::string::npos;
-            for (size_t q = think_hold.find("to=", wstart_t); q != std::string::npos;
-                 q = think_hold.find("to=", q + 1))
-                at = q;
-            if (at != std::string::npos) {
-                bool tail = true;
-                for (size_t k = at + 3; k < think_hold.size(); ++k)
-                    if (!is_name_byte((unsigned char)think_hold[k])) { tail = false; break; }
-                if (tail) {
-                    size_t a = at;
-                    while (a > 0 && is_ws((unsigned char)think_hold[a - 1])) --a;
-                    emit = std::min(emit, a);
-                }
+            /* A tail that is a valid prefix of a header -- the eom marker, the start
+             * marker, or `to=NAME` with the message marker not yet complete -- stays held
+             * from the header's first byte, not just from its last component. */
+            const size_t prefix = header_candidate(think_hold, 1);
+            if (prefix != std::string::npos) {
+                emit = std::min(emit, prefix);
+                while (emit > 0 && is_ws((unsigned char)think_hold[emit - 1])) --emit;
             }
             if (emit >= think_hold.size()) {
                 emit_reasoning_upto(emit);
@@ -1766,12 +1836,97 @@ struct ReplyStream::Impl {
                c == '_' || c == '.' || c == '-';
     }
 
+    /* Markdown code fences in the answer: a call opener or section opener that arrives while a
+     * ``` fence is open is quoted text, not a call (a model asked to show a call writes its native
+     * call syntax inside a fence; Muse Glimmer 1.5 does this with <atem:function_calls>). The
+     * fence state is the parity of ``` runs in the content emitted so far. */
+    bool in_fence = false;
+    int fence_ticks = 0;
+    void track_fence(const char* p, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            if (p[i] == '`') { if (++fence_ticks == 3) { in_fence = !in_fence; fence_ticks = 0; } }
+            else fence_ticks = 0;
+        }
+    }
+
     void text_out(const char* p, size_t n) {
         if (n == 0) return;
+        track_fence(p, n);
         if (post_call && (!F.f.call_open.empty() || !P.opt.parallel_tool_calls)) lenient();
-        touch(1);
-        content.add(p, n, msg.content);
+        if (!think_hold_on) {
+            touch(1);
+            content.add(p, n, msg.content);
+            return;
+        }
+        text_hold.append(p, n);
+        flush_text_hold(false);
     }
+
+    /* A complete channel header in the answer -- after the reasoning close, or between
+     * the calls of one turn -- is framing, not content: drop it. The text that follows
+     * (a commentary note, an answer) is the answer's own and stays. A tail that could
+     * still grow into such a header is held from its first byte. */
+    void flush_text_hold(bool final_feed) {
+        if (text_hold.empty()) return;
+        for (;;) {
+            size_t drop = std::string::npos, drop_end = 0;
+            const size_t wstart = text_hold.size() - std::min(kHoldWindow, text_hold.size());
+            for (const std::string& lit : {"<|eom|>", "<|start|>"} ) {
+                for (size_t q = text_hold.find(lit, wstart); q != std::string::npos;
+                     q = text_hold.find(lit, q + 1)) {
+                    std::string recipient; size_t end = 0; bool complete = false;
+                    if (header_match(text_hold, q, &recipient, &end, &complete) == 2 &&
+                        complete &&
+                        (drop == std::string::npos || q < drop)) { drop = q; drop_end = end; }
+                }
+            }
+            for (size_t q = text_hold.find("to=", wstart); q != std::string::npos;
+                 q = text_hold.find("to=", q + 1)) {
+                if (q != 0 && !is_ws((unsigned char)text_hold[q - 1])) continue;
+                std::string recipient; size_t end = 0; bool complete = false;
+                if (header_match(text_hold, q, &recipient, &end, &complete) == 2 &&
+                    complete &&
+                    (drop == std::string::npos || q < drop)) { drop = q; drop_end = end; }
+            }
+            if (drop == std::string::npos) break;
+            if (drop > 0) {
+                touch(1);
+                content.add(text_hold.data(), drop, msg.content);
+            }
+            text_hold.erase(0, drop_end);
+        }
+        if (final_feed) {
+            if (!text_hold.empty()) {
+                touch(1);
+                content.add(text_hold.data(), text_hold.size(), msg.content);
+                text_hold.clear();
+            }
+            return;
+        }
+        /* A trailing partial marker (`<`, `< |st`, ...) may still grow into a header:
+         * hold it, as flush_think_hold does for the reasoning side. */
+        static const std::string markers[] = {"<|eom|>", "<|start|>", "<|message|>"};
+        size_t emit = text_hold.size();
+        for (const std::string& mk : markers)
+            for (size_t k = std::min(mk.size(), text_hold.size()); k > 0; --k) {
+                /* The tail is a prefix of the marker only when it starts at a `<`:
+                 * a bare `|` at the end is ordinary text. */
+                if (text_hold[text_hold.size() - k] == '<' &&
+                    text_hold.compare(text_hold.size() - k, k, mk, 0, k) == 0)
+                    emit = std::min(emit, text_hold.size() - k);
+            }
+        const size_t prefix = header_candidate(text_hold, 1);
+        if (prefix != std::string::npos) {
+            emit = std::min(emit, prefix);
+            while (emit > 0 && is_ws((unsigned char)text_hold[emit - 1])) --emit;
+        }
+        if (emit > 0) {
+            touch(1);
+            content.add(text_hold.data(), emit, msg.content);
+            text_hold.erase(0, emit);
+        }
+    }
+
 
     void args_out(std::string_view s) {
         std::string& a = msg.calls.back().arguments;
@@ -2025,15 +2180,35 @@ struct ReplyStream::Impl {
     }
 
     void begin_call(bool exact) {
+        /* The call's content offset is measured now, so any held answer text goes out first
+         * (complete tool headers in it are framing and are dropped, as at the reply's end). */
+        if (think_hold_on) flush_text_hold(true);
         complete_section_call();
         if (!exact || tool < 0) lenient();
         if (!P.opt.parallel_tool_calls && calls > 0) lenient();
         if (cur >= 0) publish(cur, false);
         if (cur == 2) publish(2, true);
-        const std::string_view nm = F.f.json_envelope_only() ? std::string_view(name) :
-            trim_trailing_ws(std::string_view(name).substr(0, name.size() - F.ns_core.size()));
+        std::string nm = F.f.json_envelope_only() ? name : std::string(trim_trailing_ws(std::string_view(name).substr(
+            0, name.size() - F.ns_core.size())));
+        std::string written;
+        /* A namespaced name for a declared bare tool (`read.read` for `read`, as a template
+         * that renders namespace tools primes) is that tool, not a new one. Only the suffix
+         * after the last dot is tried, and only when the full name is undeclared. */
+        if (tool < 0 && !F.f.json_envelope_only()) {
+            const size_t dot = nm.rfind('.');
+            if (dot != std::string::npos && dot + 1 < nm.size()) {
+                auto it = P.by_name.find(nm.substr(dot + 1));
+                if (it != P.by_name.end()) {
+                    tool = (int)it->second;
+                    written = nm;
+                    nm = nm.substr(dot + 1);
+                    lenient();
+                }
+            }
+        }
         ReplyCall c;
         c.name.assign(nm);
+        c.written_name = std::move(written);
         c.at = fr_raw(att_at >= P.tail.size() ? att_at - P.tail.size() : 0);
         c.content_at = msg.content.size();
         c.content_held = content.pending();
@@ -2706,6 +2881,7 @@ struct ReplyStream::Impl {
      * surrogate escape, a vertical tab or form feed after the value). Such a value is read by the
      * grammar's other arm, as text, so the arguments stay JSON. */
     void json_value_done(std::string_view text) {
+
         const bool ok = Json::accept(text);
         if (val_mixed_types && !ok) {
             begin_value_out(ValueOut::String);
@@ -2896,6 +3072,15 @@ struct ReplyStream::Impl {
                 else close_with_no_block();
                 return p;
             }
+            /* Muse Glimmer only: real calls open their own `to=NAME` turn, so an ATEM block inside
+             * a ``` fence in plain/user content is always a quotation. Other formats keep their
+             * grammar's reading. */
+            if (in_fence && F.f.name == "plugin:museglimmer" &&
+                ((size_t)hit < n_open || (size_t)hit == F.section_open_hit)) {
+                const std::string& marker = F.text_markers[(size_t)hit];
+                text_out(marker.data(), marker.size());
+                return p;
+            }
             if ((size_t)hit < n_open) {
                 if (!F.section_open_core.empty() && !section_active) {
                     /* The call-looking tag is ordinary content outside the required wrapper. */
@@ -2909,7 +3094,7 @@ struct ReplyStream::Impl {
                 open_section();
             } else if ((size_t)hit == F.section_close_hit) {
                 if (!section_active) {
-                    lenient();
+                    if (!(in_fence && F.f.name == "plugin:museglimmer")) lenient();
                     const std::string& marker = F.text_markers[(size_t)hit];
                     text_out(marker.data(), marker.size());
                 } else {
@@ -3228,6 +3413,7 @@ struct ReplyStream::Impl {
                     ++lead;
                 vs_pos = (lead > 0 && vheld.size() >= lead &&
                           vheld.compare(vheld.size() - lead, lead, vs, 0, lead) == 0) ? lead : 0;
+                av_pos = vs_pos;
                 if (!vs.empty() && vs_pos == vs.size()) {
                     json_value_done(std::string_view(vheld).substr(0, vheld.size() - vs.size()));
                     vheld.clear();
@@ -3248,16 +3434,38 @@ struct ReplyStream::Impl {
                 st = St::Body;
                 return p;
             }
+            /* The atem-spelled close (`</atem:parameter>`) ends the value for a format whose
+             * suffix is the bare close, as in ValText. */
+            const std::string av = (vs.compare(0, 2, "</") == 0 &&
+                                    vs.find("atem:") == std::string::npos)
+                                       ? "</atem:" + vs.substr(2) : std::string();
             const char c = *p;
             vheld.push_back(c);
-            if (vs_pos < vs.size() && c == vs[vs_pos]) {
-                if (++vs_pos == vs.size()) {
-                    json_value_done(std::string_view(vheld).substr(0, vheld.size() - vs.size()));
-                    vheld.clear();
-                    st = St::Body;
-                }
+            const bool vs_ok = vs_pos < vs.size() && c == vs[vs_pos];
+            const bool av_ok = !av.empty() && av_pos < av.size() && c == av[av_pos];
+            if (!vs_ok && !av_ok) {
+                /* JSON followed by something else: the grammar reads the argument as text, all of
+                 * it, from its first byte. */
+                start_text_value(ValueOut::String);
+                read_again(vheld);
+                vheld.clear();
                 return p + 1;
             }
+            /* The atem spelling is longer, so it wins when both complete on the same byte
+             * (the bare cursor resyncs at the `parameter` inside `</atem:parameter>`). */
+            if (av_ok && ++av_pos == av.size()) {
+                json_value_done(std::string_view(vheld).substr(0, vheld.size() - av.size()));
+                vheld.clear();
+                st = St::Body;
+                return p + 1;
+            }
+            if (vs_ok && ++vs_pos == vs.size()) {
+                json_value_done(std::string_view(vheld).substr(0, vheld.size() - vs.size()));
+                vheld.clear();
+                st = St::Body;
+                return p + 1;
+            }
+            return p + 1;
             /* JSON followed by something else: the grammar reads the argument as text, all of
              * it, from its first byte. */
             start_text_value(ValueOut::String);
@@ -4277,6 +4485,7 @@ struct ReplyStream::Impl {
         hold.clear();
         ds = 0;
         if (think_hold_on) flush_think_hold(true);
+        if (think_hold_on) flush_text_hold(true);
         if (!think_text) think_pend.clear();
         content.finish(msg.content);
         /* The grammar opens a call only at name_prefix; an unconstrained DeepSeek reply can write
@@ -4595,6 +4804,541 @@ struct ReplyStream::Impl {
         publish(1, true);
         publish(2, true);
     }
+
+    /* ------------------------------------------------------------ Muse Glimmer channels
+     *
+     * Muse Glimmer 1.0 and 1.5 are channel-framed after `<|start|>assistant`:
+     *   [ws]to=self<|message|>...      -> reasoning (ATEM tags quoted here are plain text)
+     *   [ws]to=user<|message|>...      -> user-visible content
+     *   [ws]to=commentary<|message|>...-> user-visible commentary content
+     *   [ws]to=<TOOL><|message|>...    -> ATEM `<atem:function_calls>...</atem:function_calls>`
+     *                                     handed off to the inner call parser (section_active)
+     * Subsequent channel transitions begin with `<|eom|>[<|start|>assistant][ws]to=<NAME><|message|>`
+     * or `<|start|>assistant[ws]to=<NAME><|message|>` (the documented defect where `<|eom|>` is
+     * omitted). Channel boundaries are ignored inside an active ATEM section so tool parameters
+     * may quote channel headers verbatim. Replies that do not start with a channel header fall
+     * back to plain content via the inner parser. */
+    enum class MSt : uint8_t { Start, Body };
+    enum class MCh : uint8_t { Self, Content, Tool, Plain };
+    bool        muse_on = false;
+    bool        muse_sec_ws = false;
+    bool        muse_bare = false;   /* the reply wrote a header with no recipient: read `<|message|>` alone as one */
+    MSt         mst = MSt::Start;
+    MCh         mch = MCh::Plain;
+    size_t      muse_pos = 0;
+    std::string mhold;
+
+    void muse_init() {
+        muse_on = !P.pure && P.opt.extract_reasoning &&
+                  F.f.reasoning_open == "to=self<|message|>" &&
+                  F.f.content_open == "to=user<|message|>";
+        if (!muse_on) return;
+        think_hold_on = false;
+        st = P.opt.response_format ? after_think() : St::Text;
+        muse_sec_ws = false;
+        muse_bare = false;
+        mst = MSt::Start;
+        mch = MCh::Plain;
+        muse_pos = 0;
+        mhold.clear();
+    }
+
+    static bool muse_name_byte(unsigned char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+               c == '_' || c == '.' || c == '-' || c == ':' || c == '/';
+    }
+
+    static bool muse_recip_prefix_ok(std::string_view name, bool allow_any) {
+        if (allow_any) return true;
+        for (std::string_view k : { std::string_view("self"), std::string_view("user"),
+                                    std::string_view("commentary") })
+            if (name.size() <= k.size() && k.compare(0, name.size(), name) == 0) return true;
+        return false;
+    }
+
+    static bool muse_recip_ok(std::string_view name, bool allow_any) {
+        if (allow_any) return !name.empty();
+        return name == "self" || name == "user" || name == "commentary";
+    }
+
+    /* Match a Muse channel header at `s[pos]`:
+     *   with_prefix=true:  `<|eom|>[<|start|>assistant][ws]to=<NAME><|message|>`
+     *                      or `<|start|>assistant[ws]to=<NAME><|message|>`
+     *   with_prefix=false: `to=<NAME><|message|>`
+     * Returns 1 on complete match (*end at the body, *recip the recipient,
+     * *orphan the tool index only for a missing ATEM wrapper),
+     * 0 on a valid partial prefix reaching `s.size()`, -1 on mismatch. */
+    int match_muse_header(std::string_view s, size_t pos, bool with_prefix, bool allow_any,
+                          size_t* end, std::string_view* recip, bool final_feed = false,
+                          bool lenient = false, bool* bare = nullptr, int* orphan = nullptr) const {
+        static constexpr std::string_view kEom   = "<|eom|>";
+        static constexpr std::string_view kStart = "<|start|>assistant";
+        static constexpr std::string_view kTo    = "to=";
+        static constexpr std::string_view kMsg   = "<|message|>";
+        constexpr size_t kMaxRecip = 128;
+        constexpr size_t kMaxHeaderWs = 8;
+
+        auto lit = [&](size_t& k, std::string_view w) -> int {
+            const size_t rem = s.size() - k;
+            if (rem < w.size()) return s.compare(k, rem, w, 0, rem) == 0 ? 0 : -1;
+            if (s.compare(k, w.size(), w) != 0) return -1;
+            k += w.size();
+            return 1;
+        };
+
+        size_t k = pos;
+        /* Whether `<|start|>assistant` stands before the header: in the prompt for the reply's
+         * first header, read here for a later one. */
+        bool had_start = !with_prefix;
+        if (with_prefix) {
+            const int e = lit(k, kEom);
+            if (e == 0) return 0;
+            const bool had_eom = (e == 1);
+            const int st_r = lit(k, kStart);
+            if (st_r == 0) return 0;
+            /* Once the reply has written a header with no recipient (`lenient`), a `<|message|>`
+             * on its own is that fine-tune's message break too: it drops `<|eom|><|start|>assistant`
+             * as well. */
+            if (!had_eom && st_r < 0 && !lenient) return -1;
+            had_start = (st_r == 1) || (lenient && !had_eom);
+            size_t ws_n = 0;
+            while (k < s.size() && is_ws((unsigned char)s[k])) {
+                if (++ws_n > kMaxHeaderWs) return -1;
+                ++k;
+            }
+            if (k == s.size()) return 0;
+        }
+        const int t = lit(k, kTo);
+        if (t == 0) return 0;
+        if (t < 0) {
+            /* A header that names no recipient, `<|start|>assistant<|message|>`. The released
+             * model always names one; a fine-tune trained on answers without it (OBLITERATUS's
+             * Muse-Glimmer-1.5-30B-OBLITERATED) writes its answer this way, and a call as
+             * `<|start|>assistant<|message|>NAME<|message|><atem:function_calls>` or with the
+             * section straight after the header. Read as the user channel, or as the tool's
+             * where the request has tools and the body starts with `NAME<|message|>` or with the
+             * section. `final_feed`: nothing follows `s`, so a name that runs to its end is the
+             * answer's first word. */
+            static constexpr std::string_view kSection = "<atem:function_calls>";
+            static constexpr std::string_view kUser = "user";
+            static constexpr std::string_view kCall = "atem";
+            if (!had_start) return -1;
+            size_t b = k;
+            const int m0 = lit(b, kMsg);
+            if (m0 <= 0) return m0;
+            /* The same fine-tune repeats the marker (`<|message|><|message|><|message|>`): one break. */
+            auto skip_repeats = [&](size_t& at) -> bool {
+                for (;;) {
+                    size_t n2 = at;
+                    const int r2 = lit(n2, kMsg);
+                    if (r2 == 1) { at = n2; continue; }
+                    return !(r2 == 0 && at < s.size() && !final_feed);   /* false: a partial marker, wait */
+                }
+            };
+            if (!skip_repeats(b)) return 0;
+            if (bare) *bare = true;
+            if (allow_any) {
+                if (b == s.size()) {
+                    if (!final_feed) return 0;
+                } else if (muse_name_byte((unsigned char)s[b])) {
+                    size_t n = b;
+                    while (n < s.size() && n - b < kMaxRecip && muse_name_byte((unsigned char)s[n])) ++n;
+                    if (n == s.size()) {
+                        if (!final_feed) return 0;
+                    } else {
+                        size_t a = n;
+                        const int m1 = lit(a, kMsg);
+                        if (m1 == 0 && !final_feed) return 0;
+                        if (m1 == 1) {
+                            /* A name only where the call's section follows: `Done.<|message|>...`
+                             * is an answer, not a tool called `Done.`. */
+                            if (!skip_repeats(a)) return 0;
+                            size_t sec = a;
+                            const int c = lit(sec, kSection);
+                            if (c == 0 && !final_feed) return 0;
+                            if (c == 1) {
+                                if (end) *end = a;
+                                if (recip) *recip = s.substr(b, n - b);
+                                return 1;
+                            }
+                        }
+                    }
+                } else if (s[b] == '<') {
+                    size_t a = b;
+                    const int c = lit(a, kSection);
+                    if (c == 0 && !final_feed) return 0;
+                    if (c == 1) {
+                        if (end) *end = b;
+                        if (recip) *recip = kCall;
+                        return 1;
+                    }
+                }
+            }
+            if (end) *end = b;
+            if (recip) *recip = kUser;
+            return 1;
+        }
+        const size_t name_start = k;
+        while (k < s.size() && muse_name_byte((unsigned char)s[k])) {
+            if (k - name_start >= kMaxRecip) return -1;
+            ++k;
+        }
+        const std::string_view name = s.substr(name_start, k - name_start);
+        if (k == s.size()) return muse_recip_prefix_ok(name, allow_any) ? 0 : -1;
+        if (!muse_recip_ok(name, allow_any)) return -1;
+        const int m = lit(k, kMsg);
+        if (m == 0) return 0;
+        if (m < 0) {
+            /* Glimmer #49: only a real assistant boundary (including the generation
+             * prompt) can introduce a damaged header. Never repair quoted prose.
+             * A missing message marker must lead straight into an ATEM section.
+             * A spaced marker may also have lost both wrapper tags. In that case
+             * require a complete parameter opener belonging to the declared tool. */
+            if (!orphan || !allow_any || !had_start || name == "user" || name == "self" ||
+                name == "commentary" || F.section_open_core != "<atem:function_calls>") return -1;
+            const auto found = P.by_name.find(std::string(name));
+            if (found == P.by_name.end()) return -1;
+            const int spaced = lit(k, "< |message|>");
+            if (spaced == 0) return 0;
+            size_t ws = 0;
+            while (k < s.size() && is_ws((unsigned char)s[k])) {
+                if (++ws > kMaxHeaderWs) return -1;
+                ++k;
+            }
+            size_t a = k;
+            const int sec = lit(a, F.section_open_core);
+            if (sec == 0) return 0;
+            if (sec < 0) {
+                if (spaced < 0) return -1;
+                const int param = lit(a, F.f.arg_prefix);
+                if (param <= 0) return param;
+                const size_t begin = a;
+                while (a < s.size() && muse_name_byte((unsigned char)s[a])) {
+                    if (a - begin >= kMaxRecip) return -1;
+                    ++a;
+                }
+                if (a == s.size()) return 0;
+                const auto& params = P.tools[found->second].params;
+                if (a == begin || !params.count(std::string(s.substr(begin, a - begin)))) return -1;
+                const int suffix = lit(a, F.f.arg_name_suffix);
+                if (suffix <= 0) return suffix;
+                *orphan = (int)found->second;
+            }
+        }
+        if (end) *end = k;
+        if (recip) *recip = name;
+        return 1;
+    }
+
+    /* Brilliance: a partial channel header at the end of a reply that starts with a whole
+     * `<|eom|>` or `<|start|>` (special tokens), not with a prefix of one. */
+    static bool muse_framing_tail(std::string_view s) {
+        static constexpr std::string_view kEom   = "<|eom|>";
+        static constexpr std::string_view kStart = "<|start|>";
+        return s.substr(0, kEom.size()) == kEom || s.substr(0, kStart.size()) == kStart;
+    }
+
+    void muse_set_channel(std::string_view recip, int orphan, size_t at) {
+        if (orphan >= 0) {
+            // Resume at the first parameter. Keep the ordinary ATEM value parser,
+            // close requirements, event indices and original byte positions.
+            open_section();
+            begin_attempt(St::Text);
+            att_at = at;
+            tool = orphan;
+            name = P.tools[tool].name + F.ns_core;
+            begin_call(false);
+        }
+        if (recip == "self") mch = MCh::Self;
+        else if (recip == "user" || recip == "commentary") mch = MCh::Content;
+        else mch = MCh::Tool;
+    }
+
+    void muse_emit_reasoning(const char* p, size_t n) {
+        if (n == 0) return;
+        touch(0);
+        if (think_text) { msg.reasoning.append(p, n); return; }
+        for (size_t i = 0; i < n; ++i)
+            if (!is_blank((unsigned char)p[i])) { think_text = true; break; }
+        think_pend.append(p, n);
+        if (think_text) { msg.reasoning += think_pend; think_pend.clear(); }
+    }
+
+    void muse_emit_content(const char* p, size_t n, size_t at) {
+        if (n == 0) return;
+        if (P.opt.response_format) {
+            run(std::string_view(p, n), at);
+            return;
+        }
+        touch(1);
+        content.add(p, n, msg.content);
+    }
+
+    /* Feed `in` to the inner ATEM parser while `section_active` holds, stopping at the exact
+     * byte `</atem:function_calls>` closes the section so subsequent channel headers return
+     * to the Muse router untouched. Returns the bytes consumed directly from `in` (or `in.size()`
+     * with `*extra` populated if a refeed closed the section with unconsumed refeed tail). */
+    size_t muse_feed_atem(std::string_view in, size_t at, size_t* next_pos, std::string* extra) {
+        const char* const root_end = in.data() + in.size();
+        stack.push_back({ in.data(), in.size(), at });
+        while (!stack.empty() && section_active) {
+            Seg s = stack.back();
+            stack.pop_back();
+            seg_p = s.p;
+            seg_at = s.at;
+            const char* p = s.p;
+            const char* e = s.p + s.n;
+            while (p < e && section_active) {
+                if (muse_sec_ws) {
+                    if (is_ws((unsigned char)*p)) { ++p; continue; }
+                    muse_sec_ws = false;
+                }
+                p = step(p, e);
+                if (!refeed.empty()) {
+                    const size_t now = here(p);
+                    if (p < e) stack.push_back({ p, (size_t)(e - p), now });
+                    owned.push_back(std::move(refeed));
+                    refeed.clear();
+                    const size_t n = owned.back().size();
+                    stack.push_back({ owned.back().data(), n, now >= n ? now - n : 0 });
+                    break;
+                }
+            }
+            if (!section_active && p < e) stack.push_back({ p, (size_t)(e - p), here(p) });
+        }
+        extra->clear();
+        size_t consumed = in.size();
+        if (stack.empty()) {
+            *next_pos = at + in.size();
+        } else if (stack.size() == 1 && stack[0].p >= in.data() &&
+                   stack[0].p + stack[0].n == root_end) {
+            consumed = (size_t)(stack[0].p - in.data());
+            *next_pos = stack[0].at;
+        } else {
+            *next_pos = stack.back().at;
+            while (!stack.empty()) {
+                const Seg s = stack.back();
+                stack.pop_back();
+                extra->append(s.p, s.n);
+            }
+        }
+        stack.clear();
+        owned.clear();
+        return consumed;
+    }
+
+    size_t muse_section_open_partial(std::string_view s) const {
+        const std::string& so = F.section_open_core;
+        if (so.empty()) return s.size();
+        const size_t max_k = std::min(s.size(), so.size() - 1);
+        for (size_t k = max_k; k > 0; --k)
+            if (s.compare(s.size() - k, k, so, 0, k) == 0) return s.size() - k;
+        return s.size();
+    }
+
+    void muse_drain(bool final_feed) {
+        size_t off = 0;
+        size_t cached_so = 0;
+        bool   have_so = false;
+        auto finish_drain = [&] {
+            if (off >= mhold.size()) mhold.clear();
+            else if (off > 0) mhold.erase(0, off);
+        };
+        while (off < mhold.size()) {
+            const std::string_view sv = std::string_view(mhold).substr(off);
+            if (mst == MSt::Start) {
+                size_t end = 0;
+                std::string_view recip;
+                int orphan = -1;
+                const int r = match_muse_header(sv, 0, /*with_prefix=*/false, P.calls,
+                                                &end, &recip, final_feed, muse_bare, &muse_bare, &orphan);
+                if (r == 1) {
+                    muse_set_channel(recip, orphan, muse_pos);
+                    muse_pos += end;
+                    off += end;
+                    mst = MSt::Body;
+                    continue;
+                }
+                if (r == 0 && !final_feed) { finish_drain(); return; }
+                mst = MSt::Body;
+                mch = MCh::Plain;
+                continue;
+            }
+            if (mch == MCh::Plain) {
+                const std::string chunk(sv);
+                mhold.clear();
+                run(chunk, muse_pos);
+                muse_pos += chunk.size();
+                return;
+            }
+            if (mch == MCh::Self || mch == MCh::Content) {
+                auto emit = [&](const char* p, size_t n) {
+                    if (mch == MCh::Self) muse_emit_reasoning(p, n);
+                    else muse_emit_content(p, n, muse_pos);
+                };
+                size_t scan_from = 0;
+                bool switched = false;
+                while (scan_from < sv.size()) {
+                    const size_t q = P.calls ? sv.find_first_of("< \t\r\n", scan_from)
+                                             : sv.find('<', scan_from);
+                    if (q == std::string::npos) break;
+                    size_t end = 0;
+                    std::string_view recip;
+                    // Without a special marker require a declared tool and the actual
+                    // section opener. Keep quoted headers in the original channel.
+                    const bool bare = sv[q] != '<';
+                    if (bare && q + 1 < sv.size() && sv[q + 1] != 't') { scan_from = q + 1; continue; }
+                    int orphan = -1;
+                    int r = bare ? match_muse_header(sv, q + 1, false, P.calls, &end, &recip, final_feed)
+                                 : match_muse_header(sv, q, true, P.calls, &end, &recip,
+                                                     final_feed, muse_bare, &muse_bare, &orphan);
+                    if (bare && r == 1) {
+                        size_t k = end;
+                        while (k < sv.size() && k - end < 8 && is_ws((unsigned char)sv[k])) ++k;
+                        const std::string_view tail = sv.substr(k), so = F.section_open_core;
+                        if (so.empty() || !P.by_name.count(std::string(recip))) r = -1;
+                        else if (!tail.starts_with(so)) r = so.starts_with(tail) ? 0 : -1;
+                    }
+                    if (r == 1) {
+                        emit(sv.data(), q + bare);
+                        muse_set_channel(recip, orphan, muse_pos + q);
+                        muse_pos += end;
+                        off += end;
+                        switched = true;
+                        break;
+                    }
+                    if (r == 0) {
+                        if (!final_feed) {
+                            emit(sv.data(), q);
+                            muse_pos += q;
+                            off += q;
+                            finish_drain();
+                            return;
+                        }
+                        /* Brilliance: the reply ended inside a channel transition. When the
+                         * tail holds a whole `<|eom|>` or `<|start|>` marker, each one token,
+                         * it is framing the token limit cut off: drop it, so no header piece
+                         * reaches the reasoning or the answer. A tail that is only a prefix of
+                         * the first marker ("<", "<|eo") cannot be that token: it is text the
+                         * model wrote, and stays, as a held word tail does on the plain path
+                         * (finish_all). */
+                        if (muse_framing_tail(sv.substr(q))) {
+                            emit(sv.data(), q);
+                            muse_pos += sv.size();
+                            mhold.clear();
+                            return;
+                        }
+                        break;
+                    }
+                    scan_from = q + 1;
+                }
+                if (switched) continue;
+                emit(sv.data(), sv.size());
+                muse_pos += sv.size();
+                mhold.clear();
+                return;
+            }
+            /* MCh::Tool */
+            if (section_active) {
+                size_t next_pos = muse_pos;
+                std::string extra;
+                const size_t consumed = muse_feed_atem(sv, muse_pos, &next_pos, &extra);
+                muse_pos = next_pos;
+                if (!extra.empty()) {
+                    mhold = std::move(extra);
+                    off = 0;
+                    have_so = false;
+                    continue;
+                }
+                off += consumed;
+                if (off < mhold.size()) continue;
+                mhold.clear();
+                return;
+            }
+            size_t so = std::string::npos;
+            if (!F.section_open_core.empty()) {
+                if (!have_so || (cached_so != std::string::npos && cached_so < off)) {
+                    cached_so = mhold.find(F.section_open_core, off);
+                    have_so = true;
+                }
+                if (cached_so != std::string::npos) so = cached_so - off;
+            }
+            size_t ch = std::string::npos, ch_end = 0;
+            std::string_view ch_recip;
+            int orphan = -1;
+            size_t partial_ch = sv.size();
+            for (size_t q = sv.find('<'); q != std::string::npos; q = sv.find('<', q + 1)) {
+                if (so != std::string::npos && q >= so) break;
+                size_t end = 0;
+                std::string_view recip;
+                const int r = match_muse_header(sv, q, /*with_prefix=*/true, P.calls,
+                                                &end, &recip, final_feed, muse_bare, &muse_bare, &orphan);
+                if (r == 1) { ch = q; ch_end = end; ch_recip = recip; break; }
+                if (r == 0 && partial_ch == sv.size()) partial_ch = q;
+            }
+            if (so != std::string::npos && (ch == std::string::npos || so < ch)) {
+                const size_t skip = so + F.section_open_core.size();
+                muse_pos += skip;
+                off += skip;
+                open_section();
+                muse_sec_ws = true;
+                st = St::Text;
+                ds = 0;
+                hold.clear();
+                continue;
+            }
+            if (ch != std::string::npos) {
+                muse_set_channel(ch_recip, orphan, muse_pos + ch);
+                muse_pos += ch_end;
+                off += ch_end;
+                continue;
+            }
+            if (final_feed) {
+                muse_pos += sv.size();
+                mhold.clear();
+                return;
+            }
+            const size_t keep_from = std::min(partial_ch, muse_section_open_partial(sv));
+            muse_pos += keep_from;
+            off += keep_from;
+            finish_drain();
+            return;
+        }
+        finish_drain();
+    }
+
+    void muse_feed(std::string_view bytes) {
+        const char* p = bytes.data();
+        const char* const e = p + bytes.size();
+        if (mst == MSt::Start && mhold.empty()) {
+            while (p < e && is_ws((unsigned char)*p)) { ++p; ++muse_pos; }
+        }
+        if (p < e) {
+            if (mst == MSt::Body && mch == MCh::Plain) {
+                const size_t n = (size_t)(e - p);
+                run(std::string_view(p, n), muse_pos);
+                muse_pos += n;
+            } else {
+                mhold.append(p, (size_t)(e - p));
+                muse_drain(/*final_feed=*/false);
+            }
+        }
+        fed += bytes.size();
+    }
+
+    void muse_finish() {
+        muse_drain(/*final_feed=*/true);
+        if (section_active || mch == MCh::Plain || P.opt.response_format) {
+            finish_all();
+            return;
+        }
+        if (!think_text) think_pend.clear();
+        content.finish(msg.content);
+        if (cur >= 0) publish(cur, true);
+        publish(0, true);
+        publish(1, true);
+        publish(2, true);
+    }
 };
 
 ReplyStream::ReplyStream() = default;
@@ -4613,6 +5357,7 @@ void ReplyStream::feed(std::string_view bytes, std::vector<ReplyEvent>* out) {
     m.feed_tail();
     if (!bytes.empty()) {
         if (m.harmony_on) m.harmony_feed(bytes);
+        else if (m.muse_on) m.muse_feed(bytes);
         else if (m.fr_on) m.frame_feed(bytes);
         else m.feed(bytes);
     }
@@ -4626,6 +5371,8 @@ void ReplyStream::finish(std::vector<ReplyEvent>* out) {
     m.out = out;
     if (m.harmony_on) {
         m.harmony_finish();
+    } else if (m.muse_on) {
+        m.muse_finish();
     } else {
         m.feed_tail();
         if (m.fr_on) m.frame_finish();
@@ -4664,7 +5411,7 @@ ReplyHeld ReplyStream::held() const {
                   (m.msg.calls.empty() || m.msg.calls.back().arguments.size() <= m.sent_a
                        ? 0
                        : m.msg.calls.back().arguments.size() - m.sent_a) +
-                  m.srun.size() + m.qtail.size() + m.hhold.size() +
+                  m.srun.size() + m.qtail.size() + m.hhold.size() + m.mhold.size() +
                   (m.st == St::ValClose ? m.value_suffix().size() + m.vtail.size() : 0) +
                   (m.fr == ReplyStream::Impl::Fr::Scan || m.fr == ReplyStream::Impl::Fr::Head
                        ? m.fh.size() : 0);

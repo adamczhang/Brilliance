@@ -3790,6 +3790,17 @@ void stamps_at_exit() {}
 void set_profiling_enabled(bool) {}
 bool profiling_enabled() { return false; }
 int64_t signals_made() { return 0; }
+/* Pinned host NUMA residency (upstream 2.12.0, #1569): sampled with move_pages and set with mbind,
+ * neither of which Windows has; reported as aql.cpp's own non-HIP build reports it, no node and no
+ * bytes, so the diagnostics print nothing for it. */
+void pinned_numa_stats(int* target_node, int* spilled_node, int64_t* total_bytes,
+                       int64_t* spilled_bytes, int* mbind_errno) {
+    if (target_node) *target_node = -1;
+    if (spilled_node) *spilled_node = -1;
+    if (total_bytes) *total_bytes = 0;
+    if (spilled_bytes) *spilled_bytes = 0;
+    if (mbind_errno) *mbind_errno = 0;
+}
 }  /* namespace aql */
 
 }  /* namespace rad */

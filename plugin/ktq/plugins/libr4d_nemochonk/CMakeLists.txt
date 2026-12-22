@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 C_Tamas
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# Brilliance Windows port of radiance-ktq ktq-2.11.0-r0.7.0. Build independently with
+# Brilliance Windows port of radiance-ktq ktq-2.12.0-r0.7.4. Build independently with
 # the installed ABI 52 SDK or as a subdirectory of plugin/ktq.
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
@@ -35,8 +36,13 @@ rad_add_plugin(libr4d_nemochonk kernels
               r4d_relu2_quant.hip
               r4d_wres_fused.hip
               r4d_ar_wres_write.hip
+              r4d_ar_wres_wht6.hip
+              r4d_ar_wres_nrank.hip
+              r4d_ar_wres_wht6_nrank.hip
+              r4d_dsa_score_prefill.hip
               r4d_router_sigmoid_fused.hip
               r4d_gdp_update_rsplit.hip
+              r4d_gdp_chunk_nemo.hip
               r4d_layernorm_bf16.hip
               r4d_draft_ids_remap.hip
               r4d_sdsa_fused.hip
@@ -44,6 +50,7 @@ rad_add_plugin(libr4d_nemochonk kernels
               r4d_ple_conv_w4_bf16.hip
               r4d_mtp_fused.hip
               r4d_upstream_tamas.hip
+              r4d_gemm_i8a8_nemo.hip
   INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
   GPU_TARGETS ${KTQ_NEMO_TARGETS})
 target_compile_definitions(libr4d_nemochonk PRIVATE KTQ_NEMO_BUILD_TARGET="${KTQ_NEMO_BUILD_TARGET}")

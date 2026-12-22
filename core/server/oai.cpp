@@ -292,6 +292,16 @@ ApiError err_overloaded(const std::string& why) {
     return e;
 }
 
+ApiError err_media(int status, const std::string& param, const std::string& why) {
+    if (status == RAD_E_FULL) return err_overloaded(why);
+    ApiError e = err_bad(param, why);
+    if (status == RAD_E_CANCELLED) {
+        e.status = 499;
+        e.type = "client_closed_request";
+    }
+    return e;
+}
+
 std::vector<std::string> dry_breakers(const std::vector<std::string>& deployment, bool set) {
     if (set || !deployment.empty()) return deployment;
     return { "\n", ":", "\"", "*" };
@@ -1167,11 +1177,14 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
  * Three spellings ask whether the model reasons before answering:
  * `chat_template_kwargs: {"enable_thinking": false}` (vLLM's clients), top-level
  * `enable_thinking` (a common shorthand), and OpenAI's `reasoning_effort`, whose "none" and
- * "minimal" turn thinking off.
+ * "minimal" ask for thinking off.
  *
  * "Off" is enable_thinking = false for a template that reads it. One that does not, and has the
  * two words on its own effort ladder, gets the word as its `reasoning_effort` instead
- * (probe_off_efforts, apply_off_effort).
+ * (probe_off_efforts, apply_off_effort). One that has neither cannot turn thinking off at all
+ * (template_always_reasons): every way of asking for it off gets the template's lowest level and,
+ * in a request without tools that names no thinking budget, a budget of 0 (apply_lowest_effort,
+ * parse_thinking_budget), and the startup log says so (off_efforts_note).
  *
  * The kwarg alone is not enough: the vendored llama.cpp chat layer copies chat_template_kwargs
  * into the template context and then overwrites `enable_thinking` with its own boolean field
@@ -1263,7 +1276,8 @@ void map_reasoning_effort(const OaiLimits& lim, ChatRenderOptions* opt) {
     apply_no_think_effort(lim, opt);
 }
 
-std::vector<std::string> probe_off_efforts(const IChatTemplate& chat) {
+std::vector<std::string> probe_off_efforts(const IChatTemplate& chat, bool* ignores_switch) {
+    if (ignores_switch) *ignores_switch = false;
     const json messages = json::array({ json{ { "role", "user" }, { "content", "Hello" } } });
     auto render = [&](bool think, const char* effort, ChatRender* out) {
         ChatRenderOptions opt;
@@ -1282,6 +1296,7 @@ std::vector<std::string> probe_off_efforts(const IChatTemplate& chat) {
     ChatRender plain, off;
     if (!render(true, nullptr, &plain) || !render(false, nullptr, &off) || !same(plain, off))
         return {};
+    if (ignores_switch) *ignores_switch = true;
     std::vector<std::string> out;
     for (const char* w : { "none", "minimal" }) {
         ChatRender r;
@@ -1306,12 +1321,43 @@ void apply_off_effort(const std::vector<std::string>& template_off, const std::s
     else opt->template_kwargs.emplace("reasoning_effort", json(eff).dump());
 }
 
-std::string off_efforts_note(const std::vector<std::string>& template_off) {
+bool template_always_reasons(const OaiLimits& lim) {
+    /* Only a template with levels of its own is known to reason. One that takes any word and
+     * ignores the switch may name no thinking at all (a model that never reasons), so nothing
+     * is said about it. */
+    const auto& set = lim.reasoning_efforts;
+    return lim.template_ignores_thinking && !set.empty() && lim.template_off_efforts.empty() &&
+           std::find(set.begin(), set.end(), "no_think") == set.end();
+}
+
+bool apply_lowest_effort(const OaiLimits& lim, ChatRenderOptions* opt) {
+    if (!template_always_reasons(lim)) return false;
+    auto it = opt->template_kwargs.find("reasoning_effort");
+    if (it != opt->template_kwargs.end()) {
+        bool over = false, deep = false;
+        const json v = parse_json_bounded(it->second, 0, &over, &deep);
+        if (!over && !deep && v.is_string() && is_off_effort(v.get<std::string>()))
+            opt->enable_thinking = false;
+    }
+    if (opt->enable_thinking) return false;
+    /* Off wins over a level named beside it, as on a template that reads the switch. */
+    opt->template_kwargs["reasoning_effort"] = json(lim.reasoning_efforts.front()).dump();
+    return true;
+}
+
+std::string off_efforts_note(const std::vector<std::string>& template_off, bool always_reasons,
+                             const std::string& lowest_effort) {
     auto has = [&](const char* w) {
         return std::find(template_off.begin(), template_off.end(), w) != template_off.end();
     };
     const bool none = has("none"), minimal = has("minimal");
     if (none && minimal) return "'none' and 'minimal' are passed to it as levels of its own";
+    /* No switch to set: say what the words get instead of promising thinking off. */
+    if (!none && !minimal && always_reasons)
+        return "this model always reasons: its chat template does not read enable_thinking, so "
+               "'none', 'minimal' and enable_thinking false get the template's lowest level" +
+               (lowest_effort.empty() ? std::string() : ", '" + lowest_effort + "',") +
+               " and, without tools, a thinking budget of 0 unless the request sets its own";
     if (!none && !minimal) return "'none' and 'minimal' turn thinking off";
     /* One word on the template's ladder and one not: the other can only set enable_thinking,
      * which this template was probed not to read. Say so instead of promising it turns thinking
@@ -1343,7 +1389,8 @@ ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, in
             ApiError e = err_bad("reasoning_effort",
                                  "'" + v.get<std::string>() + "' is not a level this model's chat "
                                  "template takes. It takes " + list + "; " +
-                                 off_efforts_note(lim.template_off_efforts));
+                                 off_efforts_note(lim.template_off_efforts,
+                                                  template_always_reasons(lim), set.front()));
             e.code = "unsupported_value";
             e.supported = { "none", "minimal" };
             e.supported.insert(e.supported.end(), set.begin(), set.end());
@@ -1357,8 +1404,8 @@ ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, in
                                                    "request" : why);
 }
 
-static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions* opt,
-                          std::string* effective_effort, ApiError* err) {
+int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions* opt,
+                   std::string* effective_effort, bool* lowest, ApiError* err) {
     auto kw = b.find("chat_template_kwargs");
     const bool has_kw = kw != b.end() && !kw->is_null();
     if (has_kw && !kw->is_object()) {
@@ -1483,6 +1530,7 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
         else opt->template_kwargs.emplace("reasoning_effort", json(effort).dump());
     }
     apply_no_think_effort(lim, opt);
+    *lowest = apply_lowest_effort(lim, opt);
     effective_effort->clear();
     if (auto it = opt->template_kwargs.find("reasoning_effort"); it != opt->template_kwargs.end()) {
         bool over = false, deep = false;
@@ -1895,6 +1943,47 @@ int check_template_json(const json& msg, const std::string& role, ApiError* err)
     return RAD_OK;
 }
 
+/* Brilliance: refuses a media or file part while the admission queue is full: the request would
+ * be refused once parsed, and its media is most of the work of parsing it. */
+static int media_admitted(const OaiLimits& lim, ApiError* err) {
+    if (!lim.queue_full || !lim.queue_full()) return RAD_OK;
+    *err = err_overloaded("the admission queue is full; retry shortly");
+    return RAD_E_FULL;
+}
+
+/* Brilliance: one media part through the processor, and its patches counted against what prepared
+ * media may hold until the encoder reads it (mm::media_hold_budget). `*held` is the request's own
+ * sum: a request that alone is over the budget can never be served, so that is a 400, while one
+ * that does not fit beside others is a 429. `could_not` opens the refusal of unusable media. */
+static int prepare_media(const OaiDeps& d, MediaKind kind, const std::vector<uint8_t>& bytes,
+                         const MediaOpts& opts, const char* field, const char* could_not,
+                         int64_t* held, std::shared_ptr<mm::Item>* item, ApiError* err) {
+    std::string why;
+    const int s = d.mm->prepare(kind, bytes, opts, item, &why);
+    if (s < 0 || !*item) {
+        if (why.empty()) why = rad_strerror(s);
+        const bool ours = s == RAD_E_FULL || s == RAD_E_CANCELLED;
+        *err = err_media(s, field, ours ? why : could_not + why);
+        return s < 0 ? s : RAD_E_INVAL;
+    }
+    const int64_t n = (int64_t)((*item)->pixels.size() * sizeof(uint16_t));
+    if (n == 0) return RAD_OK;
+    *held += n;
+    const int64_t cap = mm::media_hold_budget().capacity();
+    if (*held > cap) {
+        *err = err_bad(field, "the request's media takes over " + std::to_string(cap >> 20) +
+                                  " MiB once prepared, more than this server holds; send less of "
+                                  "it, or smaller");
+        return RAD_E_INVAL;
+    }
+    if (!mm::media_hold_budget().try_acquire(n, &(*item)->hold)) {
+        *err = err_overloaded("the server is holding as much prepared media as its memory budget "
+                              "allows; retry shortly");
+        return RAD_E_FULL;
+    }
+    return RAD_OK;
+}
+
 /* Read and decode one media content part. Returns 1 with `*kind` and `*bytes` set for an image,
  * video or audio part, 0 for any other type (the caller decides), negative with `*err` for a
  * media part that cannot be served. `field` prefixes the error's field name
@@ -1942,6 +2031,7 @@ static int read_media_part(const json& part, const std::string& type, const std:
                 "model was loaded without one");
             return RAD_E_UNSUPPORTED;
         }
+        RAD_TRY(media_admitted(lim, err));
         return from_url(is_image ? "image_url" : "video_url");
     }
     if (type == "input_audio" || type == "audio_url") {
@@ -1952,6 +2042,7 @@ static int read_media_part(const json& part, const std::string& type, const std:
                 "without one");
             return RAD_E_UNSUPPORTED;
         }
+        RAD_TRY(media_admitted(lim, err));
         if (type == "audio_url") return from_url("audio_url");
         auto ia = part.find("input_audio");
         if (ia == part.end() || !ia->is_object() || !ia->contains("data") ||
@@ -2029,6 +2120,73 @@ static bool spells_media_marker(const json& v, bool allow_content_markers = fals
     return false;
 }
 
+// A screenshot can accompany a quoted log or source snippet anywhere in
+// the history. Separate the opening bracket in text only. In particular,
+// never rewrite a media_marker part inserted by lower_content_parts.
+static void quote_media_literals(json& messages) {
+    auto quote_string = [](json& v) {
+        auto& s = v.get_ref<std::string&>();
+        size_t pos = s.find(RAD_MEDIA_MARKER);
+        if (pos == std::string::npos) return;
+        std::string out;
+        size_t start = 0;
+        do {
+            out.append(s, start, pos - start + 1);
+            out.push_back(' ');
+            start = pos + 1;
+            pos = s.find(RAD_MEDIA_MARKER, start);
+        } while (pos != std::string::npos);
+        out.append(s, start);
+        s.swap(out);
+    };
+    auto quote = [&](json& obj, const char* key) {
+        auto it = obj.find(key);
+        if (it != obj.end() && it->is_string()) quote_string(*it);
+    };
+    // Both the standard and the flat call format can carry arguments as
+    // serialized JSON or as an object. Only quote values, never field names.
+    auto arguments = [&](json& call) {
+        auto it = call.find("arguments");
+        if (it == call.end()) return;
+        if (it->is_string()) return quote_string(*it);
+        std::vector<json*> pending{&*it};
+        while (!pending.empty()) {
+            json& value = *pending.back();
+            pending.pop_back();
+            if (value.is_string()) quote_string(value);
+            else if (value.is_array() || value.is_object())
+                for (auto& child : value) pending.push_back(&child);
+        }
+    };
+    for (auto& msg : messages) {
+        quote(msg, "content");
+        quote(msg, "reasoning_content");
+        quote(msg, "reasoning");
+        auto content = msg.find("content");
+        if (content != msg.end() && content->is_array()) {
+            for (auto& part : *content) {
+                const auto type = str_or(part, "type");
+                if (type == "text" || type == "thinking" || type == "reasoning" ||
+                    type == "reasoning_text") {
+                    quote(part, "text");
+                    quote(part, "thinking");
+                    quote(part, "reasoning");
+                    quote(part, "reasoning_content");
+                    quote(part, "summary");
+                }
+            }
+        }
+        auto calls = msg.find("tool_calls");
+        if (calls != msg.end() && calls->is_array()) {
+            for (auto& call : *calls) {
+                auto fn = call.find("function");
+                arguments(call);
+                if (fn != call.end()) arguments(*fn);
+            }
+        }
+    }
+}
+
 /* Rewrite content parts in place: text stays, media becomes the marker and its bytes go to
  * `media` as (kind, bytes) in the order the markers appear in the rendered prompt. */
 static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits& lim,
@@ -2089,6 +2247,7 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
 
             if (is_document_part(type)) {
                 json rep = json::array();
+                RAD_TRY(media_admitted(lim, err));
                 RAD_TRY(expand_document(part, type, "messages[].content[]", d.docs, doc_pictures,
                                         &doc_pages_left, &n_docs, &rep, media, err));
                 docs.emplace_back(pi, std::move(rep));
@@ -2144,9 +2303,9 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
             *cit = std::move(spliced);
         }
     }
-    /* Beside media, text that spells the marker would be taken for a media part's place in the
-     * rendered prompt (tokenize_with_media); refused, as the embeddings endpoint refuses it. With
-     * no media the marker is plain text. */
+    // Only ordinary text may quote the marker. Keep the structural check
+    // below for unexpected keys, fields and forged marker objects.
+    if (!media->empty()) quote_media_literals(messages);
     if (!media->empty() && spells_media_marker(messages, /*allow_content_markers=*/true)) {
         *err = err_bad("messages", std::string("a message contains \"") + RAD_MEDIA_MARKER +
                                        "\", which this server reserves for the place of a media "
@@ -2191,6 +2350,7 @@ int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
         return mo;
     };
     size_t pos = 0, mi = 0;
+    int64_t held = 0;
     for (;;) {
         size_t at = rendered.find(marker, pos);
         std::string seg = rendered.substr(pos, at == std::string::npos ? std::string::npos : at - pos);
@@ -2211,15 +2371,9 @@ int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
             return RAD_E_INVAL;
         }
         std::shared_ptr<mm::Item> item;
-        std::string why;
-        const int s = d.mm->prepare(media[mi].first, media[mi].second, opts_for(media[mi].first),
-                                    &item, &why);
-        if (s < 0 || !item) {
-            *err = err_bad("messages[].content[]", "the media could not be used: " +
-                                                       (why.empty() ? std::string(rad_strerror(s))
-                                                                    : why));
-            return s < 0 ? s : RAD_E_INVAL;
-        }
+        RAD_TRY(prepare_media(d, media[mi].first, media[mi].second, opts_for(media[mi].first),
+                              "messages[].content[]", "the media could not be used: ", &held,
+                              &item, err));
         media[mi].second.clear();
         media[mi].second.shrink_to_fit();
         mm::Placed pl;
@@ -2238,15 +2392,9 @@ int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
      * expands to tokens and finds no marker has lost them, and one that expands to nothing has not. */
     while (mi < media.size()) {
         std::shared_ptr<mm::Item> item;
-        std::string why;
-        const int s = d.mm->prepare(media[mi].first, media[mi].second, opts_for(media[mi].first),
-                                    &item, &why);
-        if (s < 0 || !item) {
-            *err = err_bad("messages[].content[]",
-                           "the media could not be used: " +
-                               (why.empty() ? std::string(rad_strerror(s)) : why));
-            return s < 0 ? s : RAD_E_INVAL;
-        }
+        RAD_TRY(prepare_media(d, media[mi].first, media[mi].second, opts_for(media[mi].first),
+                              "messages[].content[]", "the media could not be used: ", &held,
+                              &item, err));
         if (!item->expand.empty()) {
             *err = err_bad("messages",
                            "the chat template dropped a media part: the request carried more media "
@@ -2345,10 +2493,16 @@ static int clamp_max_tokens(size_t n_prompt, const OaiLimits& lim, const char* f
  *
  * Budget spellings: vLLM's `thinking_token_budget`, Qwen's `thinking_budget`, and llama.cpp's.
  * A budget on an unknown span is a 400 naming why, not unbounded reasoning. The deployment's
- * default applies only where the span is known. */
+ * default applies only where the span is known.
+ *
+ * `no_thinking` is a request without tools for no thinking on a template that cannot turn it off
+ * (apply_lowest_effort). Its budget is 0 when the request names no bound of its own; the
+ * deployment's bounds are for requests that reason, so they are not read for it. With tools the
+ * budget stays as it was: closing the block writes the closer, and Muse Glimmer's closer opens the
+ * user's channel (`to=user`), where a reply that should call a tool would answer in text. */
 static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimits& lim,
                                  const ChatRender& render, const std::string& effective_effort,
-                                 SamplingParams* sp, ApiError* err) {
+                                 bool no_thinking, SamplingParams* sp, ApiError* err) {
     ReasoningSpan span;
     size_t n_close = 0, n_open = 0;
     if (!render.think_close.empty() && d.tok) {
@@ -2520,7 +2674,7 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
     ThinkingTokenRange range;
     bool has_range = false;
     if (auto it = lim.reasoning_effort_budgets.find(effective_effort);
-        !effective_effort.empty() && it != lim.reasoning_effort_budgets.end()) {
+        !no_thinking && !effective_effort.empty() && it != lim.reasoning_effort_budgets.end()) {
         range = it->second;
         has_range = true;
     }
@@ -2581,7 +2735,9 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
         }
     }
     if (!named)
-        budget = has_range ? range.max_tokens : lim.default_thinking_budget;
+        budget = no_thinking && !min_named ? 0
+                 : has_range               ? range.max_tokens
+                                           : lim.default_thinking_budget;
     if (budget > INT32_MAX) {
         *err = err_bad(named ? named : "reasoning.max_tokens",
                        "must be at most 2147483647");
@@ -3007,7 +3163,8 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     opt.allow_defer_think = lim.defer_think_grammar;
 
     std::string effective_effort;
-    RAD_TRY(parse_thinking(b, lim, &opt, &effective_effort, err));
+    bool lowest_effort = false;
+    RAD_TRY(parse_thinking(b, lim, &opt, &effective_effort, &lowest_effort, err));
     out->reasoning_effort = effective_effort;
     if (out->reasoning_effort.empty()) {
         if (auto it = opt.template_kwargs.find("reasoning_effort"); it != opt.template_kwargs.end()) {
@@ -3074,7 +3231,8 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     out->reply_parser        = render.parser;
     out->preserved_tokens    = render.preserved_tokens;
     out->parse_tools         = out->tools_present && render.parser != nullptr;
-    RAD_TRY(parse_thinking_budget(b, d, lim, render, effective_effort, &out->sp, err));
+    RAD_TRY(parse_thinking_budget(b, d, lim, render, effective_effort,
+                                  lowest_effort && !out->tools_present, &out->sp, err));
     /* Safety fallback: if the template emitted a `<think>`-deferred post-`</think>` grammar but
      * the closing marker could not be tokenized into a valid open `ReasoningSpan` (e.g., >16
      * tokens or null tokenizer), re-render without deferral so we get the eager whole-reply
@@ -3416,6 +3574,7 @@ static int nemotron35_embedding_input(const json& messages, const OaiDeps& d, co
     for (const auto& piece : pieces)
         n_images += piece.image ? 1 : 0;
     PromptInput p;
+    int64_t held = 0;
     auto media = std::make_shared<mm::PromptMedia>();
     for (const auto& piece : pieces) {
         if (!piece.image) {
@@ -3443,12 +3602,8 @@ static int nemotron35_embedding_input(const json& messages, const OaiDeps& d, co
         opts.image_tokens = image_tokens;
         opts.several_pictures = n_images > 1;
         std::shared_ptr<mm::Item> item;
-        const int status = d.mm->prepare(kind, bytes, opts, &item, &why);
-        if (status < 0 || !item) {
-            *err = err_bad(part_field, "the image could not be used: " +
-                                           (why.empty() ? std::string(rad_strerror(status)) : why));
-            return status < 0 ? status : RAD_E_INVAL;
-        }
+        RAD_TRY(prepare_media(d, kind, bytes, opts, part_field, "the image could not be used: ",
+                              &held, &item, err));
         p.text += "[IMG]";
         mm::Placed pl;
         pl.item = std::move(item);

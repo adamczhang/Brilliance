@@ -64,6 +64,8 @@ DONOR = """      mtp.draft_head.weight u2 2x2 4 B  @0 int block=1x128,codes=u2
       blk.48.ffn_gate_inp.weight bf16 2x2 8 B  @8 checkpoint
       blk.48.attn_q_norm.weight bf16 2 4 B  @16 checkpoint
 """
+TRUNK = "      blk.1.ssm_out.weight q6_k 512x2 840 B  @24 ggufimport src=test\n"
+PACKED = bytes(range(1, 61))
 
 
 class PackTest(unittest.TestCase):
@@ -87,6 +89,8 @@ class PackTest(unittest.TestCase):
         self.args = [str(self.model), str(self.output), "--bin", str(self.root), "--home", str(self.root),
                      "--host-kernel", str(self.root / "q4g_stub.dll")]
         self.calls = []
+        self.gguf_donor = False
+        self.packed = PACKED
 
     def fake_run(self, command, env, log):
         self.calls.append(log.name)
@@ -97,11 +101,11 @@ class PackTest(unittest.TestCase):
         self.assertEqual(env["QPACK_SRC"], self.first.as_posix())
         work = log.parent
         if log.name == "donor.list":
-            log.write_text(DONOR)
+            log.write_text(("  source quant  gguf\n" if self.gguf_donor else "  source quant  iqr-v4\n") + DONOR)
             return
         donor = (work / "donor.list").exists()
         if log.name == "pack.list":
-            log.write_text("weight directory (5 entries)\n  ggufimport src=test\n" + (DONOR if donor else ""))
+            log.write_text("weight directory (5 entries)\n  ggufimport src=test\n" + TRUNK + (DONOR if donor else ""))
             return
         self.assertEqual(command[1], (work / "skel").as_posix())
         self.assertIn("--cpu", command)
@@ -130,7 +134,8 @@ class PackTest(unittest.TestCase):
                         self.assertEqual(tensor(name), bytes(len(tensor(name))))
                         write(name, name, "ggufimport src=" + env["QPACK_SRC"])
                 if donor:
-                    self.assertEqual(tensor("mtp.layers.0.self_attn.q_norm.weight"), b"\x00\x40"*2)
+                    gain = b"\x80\x3f" if self.gguf_donor else b"\x00\x40"
+                    self.assertEqual(tensor("mtp.layers.0.self_attn.q_norm.weight"), gain*2)
                     for n, (enc, shape, _, rule) in drafter.entries(work / "donor.list").items():
                         write(n, drafter.sources(n, shape)[0][0], rule, enc, shape)
             log.touch()
@@ -141,7 +146,7 @@ class PackTest(unittest.TestCase):
                 self.assertIn("blk.1.ssm_out.weight", changed)
                 self.assertIn("mtp.layers.0.self_attn.q_norm.weight", changed)
                 self.assertNotIn("lm_head.weight", changed)
-            target.write_bytes(b"synthetic")
+            target.write_bytes(self.packed)
             log.write_text("--reuse: 1 weight(s), 4 B, copied" if donor else "")
 
     def invoke(self, *extra, run=None):
@@ -151,8 +156,32 @@ class PackTest(unittest.TestCase):
     def test_donor(self):
         self.invoke("--donor", str(self.donor))
         self.assertEqual(self.calls, ["donor.list", "plan.log", "convert.log", "pack.list"])
-        self.assertEqual(self.output.read_bytes(), b"synthetic")
+        self.assertEqual(self.output.read_bytes(), PACKED)
         self.assertTrue(next(self.root.glob("qpack-*/pack.sha256")).is_file())
+        self.assertIn("none of them empty", next(self.root.glob("qpack-*/check_pack.log")).read_text())
+
+    def test_gguf_donor_gains_as_is(self):
+        # A donor packed from a GGUF already holds the +1 (gguf-on-radiance v0.1.2's pack.sh check).
+        self.gguf_donor = True
+        self.invoke("--donor", str(self.donor))
+        self.assertEqual(self.output.read_bytes(), PACKED)
+
+    def test_empty_weight_refused(self):
+        # gguf-on-radiance v0.1.3: a weight copied from a sparse donor's hole is all zeros.
+        for zero in (slice(16, 20), slice(24, 60)):
+            with self.subTest(zero=zero):
+                packed = bytearray(PACKED)
+                packed[zero] = bytes(zero.stop - zero.start)
+                self.packed, self.calls = bytes(packed), []
+                output = self.root / f"zero-{zero.start}.rad"
+                args = self.args[:]
+                args[1] = str(output)
+                with patch.object(pack, "run", self.fake_run):
+                    with self.assertRaisesRegex(ValueError, "empty weights"):
+                        pack.pack(pack.parse_args(args + ["--donor", str(self.donor)]))
+                self.assertFalse(output.exists())
+                log = sorted(self.root.glob("qpack-*/check_pack.log"), key=os.path.getmtime)[-1]
+                self.assertIn("all zeros", log.read_text())
 
     def test_plan_only(self):
         self.invoke("--no-mtp", "--plan-only")
@@ -236,6 +265,37 @@ class PackTest(unittest.TestCase):
         self.first.touch()
         with self.assertRaises(ValueError):
             pack.inputs(self.model)
+
+    def test_format_selection(self):
+        for fmt in pack.FORMATS[1:]:
+            first = self.model / (fmt + "-00001-of-00002.gguf")
+            synthetic(first)
+            with self.assertRaises(ValueError):
+                pack.inputs(self.model)
+            for path in gg.shard_paths(str(self.first)):
+                Path(path).unlink()
+            self.assertEqual(pack.inputs(self.model)[0], first)
+            self.first = first
+
+    def test_new_blocks_and_ple_key(self):
+        name = "blk.0.ple_key.weight"
+        path = self.root / "types.gguf"
+        formats = [(6, 32, 22), (11, 256, 110), (16, 256, 66), (17, 256, 74),
+                   (18, 256, 98), (29, 256, 56), (42, 64, 18)]
+        gg.write(path, [], [(name if t == 42 else f"blk.{t}.weight", [k, 1], t, bytes(size))
+                            for t, k, size in formats])
+        model = gg.GGUF(str(path))
+        for t, k, size in formats:
+            self.assertEqual(gg.TYPES[t][1:], (k, size))
+        with self.assertRaises(SystemExit):
+            pack.skeleton.ple_key(model, None)
+        key = self.model / "ple_key-bf16.bin"
+        for size in (127, 129):
+            key.write_bytes(bytes(size))
+            with self.assertRaises(SystemExit):
+                pack.skeleton.ple_key(model, key)
+        key.write_bytes(bytes(range(128)))
+        self.assertEqual(pack.skeleton.ple_key(model, key), {name: bytes(range(128))})
 
     def test_shard_guards(self):
         extra = self.model / pack.FIRST

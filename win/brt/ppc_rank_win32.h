@@ -256,6 +256,7 @@ struct Launch {
             !job::ppc_wanted(c.process_per_card, std::getenv(job::kEnvPpc), nullptr, &bad) ||
             !bad.empty()) return false;
         c.process_per_card = true;  // match the supervisor's validated effective override
+        id::detail::default_hybrid_off(c);  // and its default
         if (!eligible(c)) return false;
         const bool no_limit = !c.given.count("--ppc-pin-limit-gib") &&
                               (c.ppc_pin_limit_gib == -1 || c.ppc_pin_limit_gib == 0);

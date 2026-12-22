@@ -1,7 +1,7 @@
 # plugin/ernie55: RadianceErnie55
 
 The source pin below describes upstream, not DLL compatibility. Rebuild Windows plugins with
-the matching [Brilliance SDK ABI 2](../../win/PLUGINS.md) on Radiance ABI 51.
+the matching [Brilliance SDK ABI 2](../../win/PLUGINS.md) on Radiance ABI 52.
 
 Brilliance's port of Code000-211's ERNIE-5.5-Flash work, kept as the fork keeps it so the next release of
 the fork can be taken as a near drop-in (`win/PLUGINS.md`, section 5, "Rules for a new port").

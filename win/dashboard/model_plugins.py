@@ -17,12 +17,14 @@ ENC_SIZE = 2 * 24 + 8 + 8 * 64
 IDENT = re.compile(r"[a-z][a-z0-9_-]{0,47}")
 # These names cannot be claimed by a developer manifest. Looper activation
 # comes exclusively from the profile's qwen4exp_fp8 options.
-RESERVED = {"opencast", "looper", "loopk", "hc-cascade", "hc_cascade"}
+RESERVED = {"opencast", "looper", "loopk", "hc-cascade", "hc_cascade", "tp4lab"}
 LOOPER_OPTIONS = re.compile(r"(?im)^[ \t]*looper-(?:mode|adapter|passes)[ \t]*:")
 STANDARD = ("libr4d", "libavx", "libgeneric", "libref", "spechub")
 # KTQ architectures whose kernels ship in a separate delta library beside ktqi (radiance-ktq
-# ktq-2.11.0-r0.7.0). The NemoChonk Nano KTQ presets also name libr4d_nemochonk themselves, and
-# Ling's exl3 presets name libr4d_bailing in their own kernel lists.
+# ktq-2.12.0-r0.7.4). The NemoChonk Nano KTQ presets also name libr4d_nemochonk themselves, and
+# Ling's exl3 presets name libr4d_bailing in their own kernel lists. The engine's automatic
+# discovery skips libr4d_nemochonk and libr4d_museglimmer (core/plugin/loader.cpp), so this list
+# is what loads them.
 KTQ_DELTAS = {
     "museglimmer": "libr4d_museglimmer",
     "bailinghybrid": "libr4d_bailing",
@@ -186,6 +188,18 @@ def resolve(path, source, root, plugin="", *, homes=None):
                     required=False, fixed=True, reason="Using the Flash-Next Coder GGUF kernels."), None, ""
     if coder:
         raise ValueError("Use the experimental Flash-Next Coder GGUF profile for this container.")
+    if "sand_mem" in kernels:
+        if rdna3 or choice not in ("", "auto", "nemosand") or LOOPER_OPTIONS.search(source):
+            raise ValueError("NemoSand requires RDNA4 and its own adapter kernels.")
+        if not {"ktqi", "nano_r4d", "libr4d_nemochonk"}.issubset(kernels):
+            raise ValueError("Use the complete NemoSand two-card preset.")
+        if model and (model["arch"] != "nemosand" or model["quant"] != "ktq"
+                      or model.get("n_layers", 40) != 40 or model.get("n_embd", 3072) != 3072):
+            raise ValueError("Select the joined NemoSand H385 Q8_0 container.")
+        return dict(choices=[dict(id="nemosand", label="NemoSand / KTQ H385")], selected="nemosand",
+                    required=False, fixed=True, reason="Using the NemoSand Q8_0 adapter."), None, ""
+    if model.get("arch") == "nemosand":
+        raise ValueError("Use a NemoSand two-card preset for this file.")
     if "nano_r4d" in kernels:
         if rdna3:
             raise ValueError("NemoChonk GPU profiles require RDNA4 (gfx12).")
@@ -195,6 +209,19 @@ def resolve(path, source, root, plugin="", *, homes=None):
         # the DLL, and the KTQ preset must keep ktqi immediately after nano_r4d.
         if LOOPER_OPTIONS.search(source):
             raise ValueError("NemoChonk presets cannot use Looper options.")
+        # plugin/tp4lab ships a second mistrallarge5.dll in its own home (RadianceTP4-Lab's
+        # Flash port). It claims what the stock one claims, so only its profile's directive or
+        # an explicit -Plugin tp4lab puts that home first; it is never detected.
+        if directive == "tp4lab" and choice != "tp4lab":
+            raise ValueError("This NemoChonk Flash preset requires the tp4lab plugin.")
+        if choice == "tp4lab":
+            if "ktqi" in kernels or (model and (model["quant"] in ("ktq", "exl3") or model["ktq"])):
+                raise ValueError("The tp4lab plugin does not serve KTQ or EXL3 weights.")
+            if model and model.get("n_layers", 92) != 92:
+                raise ValueError("The tp4lab plugin is proven only on NemoChonk Flash (92 layers).")
+            return (dict(choices=[dict(id="tp4lab", label="Pearcenator / RadianceTP4-Lab")], selected="tp4lab",
+                         required=False, fixed=True, reason="Using the RadianceTP4-Lab NemoChonk Flash plugin."),
+                    list(kernels), "tp4lab")
         if "ktqi" in kernels:
             if model and model["quant"] not in ("ktq", "exl3"):
                 raise ValueError("This NemoChonk Nano preset needs KTQ or EXL3 weights.")
@@ -277,10 +304,10 @@ def resolve(path, source, root, plugin="", *, homes=None):
             order.remove(row["kernel"])
         if active == "ktq":
             order.append(row["kernel"])
-            # A KTQ architecture with its own delta kernels (radiance-ktq r0.7.0's museglimmer_ktq,
+            # A KTQ architecture with its own delta kernels (radiance-ktq r0.7.4's museglimmer_ktq,
             # bailing_ktq and nemochonk_ktq) needs them too: an explicit list loads only what it names. Upstream's TP1 and TP2
-            # examples omit server.kernels, and the engine's unconfigured load then ranks
-            # libr4d_museglimmer after libr4d and ktqi (filename order, core/plugin/loader.cpp).
+            # examples omit server.kernels; on Windows the engine's unconfigured load skips
+            # libr4d_museglimmer, whose rows also serve stock attn_paged (core/plugin/loader.cpp).
             delta = KTQ_DELTAS.get(model.get("arch"))
             if delta and any((d / (delta + ".dll")).is_file() for d in kernel_folders(root, homes)):
                 order.append(delta)

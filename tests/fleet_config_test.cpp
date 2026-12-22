@@ -112,6 +112,7 @@ TEST(cold_card_capabilities_are_typed_and_specific_to_the_model) {
 TEST(server_and_memory_keys_reach_every_model) {
     fleet::FleetConfig fc;
     CHECK_EQ(yload("server:\n  host: \"::\"\n  port: 8123\n  log: debug\n  allow-host: [a.example, b.example]\n"
+                  "  cors-origin: [https://a.example, http://127.0.0.1:3000]\n"
                   "memory:\n  gpu-headroom-mib: 160\n  host-mib: 4096\n  disk-tier: /var/cache/r\n"
                   "models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n", &fc), RAD_OK);
     CHECK_EQ(fc.models.size(), 2u);
@@ -119,6 +120,7 @@ TEST(server_and_memory_keys_reach_every_model) {
         CHECK_EQ(m.cfg.host, "::");
         CHECK_EQ(m.cfg.port, 8123);
         CHECK_EQ(m.cfg.allow_hosts.size(), 2u);
+        CHECK_EQ(m.cfg.cors_origins.size(), 2u);
         CHECK_EQ(m.cfg.gpu_headroom_mib, 160);
         CHECK_EQ(m.cfg.given.at("--port"), "server.port");
         CHECK_EQ(m.cfg.given.at("--gpu-headroom-mib"), "memory.gpu-headroom-mib");
@@ -226,6 +228,21 @@ TEST(pinned_host_memory_can_name_its_node) {
     CHECK(refused("memory:\n  pinned-numa-node: node0\nmodels:\n  a: {model: /m/a.rad}\n"));
     /* The fleet's own key: a model entry that names it is the misplaced message, not a misspelling. */
     CHECK(refused("models:\n  a: {model: /m/a.rad, pinned-numa-node: 0}\n"));
+}
+
+/* memory.pinned-numa-policy: prefer (default, MPOL_PREFERRED) or bind (MPOL_BIND). */
+TEST(pinned_host_memory_policy_is_prefer_or_bind) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK(!fc.pinned_numa_bind);
+    CHECK_EQ(yload("memory:\n  pinned-numa-node: 1\n  pinned-numa-policy: bind\n"
+                   "models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK(fc.pinned_numa_bind);
+    CHECK_EQ(yload("memory:\n  pinned-numa-policy: prefer\n"
+                   "models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK(!fc.pinned_numa_bind);
+    CHECK(refused("memory:\n  pinned-numa-policy: interleave\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad, pinned-numa-policy: bind}\n"));
 }
 
 TEST(adaptive_vram_is_a_model_setting) {
@@ -437,6 +454,11 @@ TEST(fleet_keys_on_a_model) {
     CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n    park: {restore: full}\n", &fc), RAD_OK);
     CHECK(fc.models[0].park.restore == fleet::ParkSpec::Restore::Full);
     CHECK(refused("models:\n  q:\n    model: /m/q.rad\n    park: {restore: whole}\n"));
+    CHECK(fc.models[0].park.weights == fleet::ParkSpec::Weights::Container);
+    CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n    park: {ram: required, weights: ram}\n", &fc), RAD_OK);
+    CHECK(fc.models[0].park.weights == fleet::ParkSpec::Weights::Ram);
+    CHECK(fc.models[0].park.ram == fleet::ParkSpec::Ram::Required);
+    CHECK(refused("models:\n  q:\n    model: /m/q.rad\n    park: {weights: disk}\n"));
 }
 
 /* metadata: is the operator's, passed through as JSON: any YAML values under a mapping, on a
@@ -594,15 +616,14 @@ TEST(defaults_sit_under_models) {
     CHECK_EQ(fc.models[1].priority, 5);
 }
 
-/* The scheduling policy is a model key like any other: defaults set it fleet-wide. */
-TEST(sched_policy_is_a_model_key) {
+/* Admission aging is a model key like any other: defaults set it fleet-wide. */
+TEST(sched_max_wait_is_a_model_key) {
     fleet::FleetConfig fc;
-    CHECK_EQ(yload("defaults:\n  sched-policy: throughput\n  sched-max-wait-ms: 1200000\n"
-                   "models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n    sched-policy: latency\n", &fc),
+    CHECK_EQ(yload("defaults:\n  sched-max-wait-ms: 1200000\n"
+                   "models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n    sched-max-wait-ms: 300000\n", &fc),
              RAD_OK);
-    CHECK(fc.models[0].cfg.sched_policy == Config::SchedPolicy::Throughput);
     CHECK_EQ(fc.models[0].cfg.sched_max_wait_ms, 1200000);
-    CHECK(fc.models[1].cfg.sched_policy == Config::SchedPolicy::Latency);
+    CHECK_EQ(fc.models[1].cfg.sched_max_wait_ms, 300000);
 }
 
 /* One model of a fleet holds slots and another none: the flag is per model like any other. */

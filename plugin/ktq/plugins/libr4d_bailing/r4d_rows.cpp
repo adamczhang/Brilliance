@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 50 exports for libr4d_bailing.
+/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 52 exports for libr4d_bailing.
  *
  * Pure host C++ (no <hip/hip_runtime.h>), so host unit tests and schema checks build without ROCm.
- * Stock Radiance v2.9.0 libr4d.so natively serves BF16 WMMA mla_expand_paged and mla_expand_rows.
- * This delta plugin exports only ops absent from stock v2.9.0:
- *   - router_sigmoid_group_topk_scatter_f32: chained group-limited sigmoid routing + stable
+ * Stock Radiance v2.11.0 libr4d.so serves BF16 WMMA mla_expand_paged and mla_expand_rows natively.
+ * This delta plugin exports only ops absent from stock v2.11.0:
+ *   - router_sigmoid_group_topk_scatter_f32: chained group-limited sigmoid routing plus stable
  *     single-workgroup scatter (with optional shared gate fill and inverse gather map).
+ *   - bailing_router_sigmoid_gemm_group_topk_scatter_bf16: chained fused BF16/F32 router GEMM,
+ *     group-limited sigmoid routing, and stable counting scatter for M <= 64.
  *
  * Modified for Brilliance on Windows: no KFD sysfs check (the loader's gfx12 target check stands).
  */
@@ -32,9 +34,10 @@
 #define P_STR(k)  { (k), RAD_P_STR, RAD_REQUIRED, 0 }
 #define P_STRO(k) { (k), RAD_P_STR, RAD_OPTIONAL, 0 }
 
-#define C_GE(k, v) { (k), RAD_C_GE, (long long)(v), nullptr }
-#define C_LE(k, v) { (k), RAD_C_LE, (long long)(v), nullptr }
-#define C_IN(k, s) { (k), RAD_C_IN, 0, (s) }
+#define C_GE(k, v)  { (k), RAD_C_GE,  (long long)(v), nullptr }
+#define C_LE(k, v)  { (k), RAD_C_LE,  (long long)(v), nullptr }
+#define C_DIV(k, v) { (k), RAD_C_DIV, (long long)(v), nullptr }
+#define C_IN(k, s)  { (k), RAD_C_IN,  0, (s) }
 
 /* ==================================================================================== schemas */
 
@@ -63,12 +66,46 @@ static const RadOperandSpec oRouterSigmoidGroupScatter[] = {
     { "inverse",       RAD_OPD_OUT,    1 },
 };
 
+static const RadParamSpec pBailingRouterSigmoidGemmGroupScatter[] = {
+    P_INT("M"),
+    P_INT("K"),
+    P_INT("n_expert"),
+    P_INTO("n_local"),
+    P_INT("top_k"),
+    P_INT("n_group"),
+    P_INT("topk_group"),
+    P_INT("norm"),
+    P_F64("route_scale"),
+    P_STR("dtype"),
+    P_INTO("expert_base"),
+    P_STRO("protect"),
+};
+static const RadOperandSpec oBailingRouterSigmoidGemmGroupScatter[] = {
+    { "a",             RAD_OPD_IN,     0 },
+    { "b",             RAD_OPD_WEIGHT, 0 },
+    { "bias",          RAD_OPD_WEIGHT, 1 },
+    { "logits",        RAD_OPD_OUT,    0 },
+    { "ids",           RAD_OPD_OUT,    0 },
+    { "weights",       RAD_OPD_OUT,    0 },
+    { "sorted_tok",    RAD_OPD_OUT,    0 },
+    { "expert_offset", RAD_OPD_OUT,    0 },
+    { "expert_count",  RAD_OPD_OUT,    0 },
+    { "gate",          RAD_OPD_OUT,    1 },
+    { "inverse",       RAD_OPD_OUT,    1 },
+};
+
 static const RadOpSchema kSchemas[] = {
     SCHEMA("router_sigmoid_group_topk_scatter", pRouterSigmoidGroupScatter,
            oRouterSigmoidGroupScatter,
            "Group-limited sigmoid correction-bias routing (router_sigmoid_group_topk) fused with "
            "stable single-workgroup scatter (moe_scatter / moe_scatter_inv) and optional ungated "
            "shared-arm gate fill (1.0 bf16) in one chained launch; bounded by M * top_k <= 1024."),
+    SCHEMA("bailing_router_sigmoid_gemm_group_topk_scatter",
+           pBailingRouterSigmoidGemmGroupScatter,
+           oBailingRouterSigmoidGemmGroupScatter,
+           "Fused BF16/F32 router GEMM, group-limited sigmoid correction-bias routing, stable "
+           "single-workgroup scatter, and optional gate fill and inverse slot map in one chained "
+           "launch; bounded by M <= 64 and M * top_k <= 1024."),
 };
 
 /* ==================================================================================== kernels */
@@ -87,6 +124,22 @@ static const RadConstraint cRouterSigmoidGroupScatter[] = {
     C_IN("dtype", "f32"),
 };
 
+static const RadConstraint cBailingRouterSigmoidGemmGroupScatter[] = {
+    C_GE("M", 1),
+    C_LE("M", 64),
+    C_GE("K", 16),
+    C_DIV("K", 16),
+    C_GE("n_expert", 2),
+    C_LE("n_expert", 512),
+    C_GE("top_k", 1),
+    C_LE("top_k", 32),
+    C_GE("n_group", 1),
+    C_LE("n_group", 32),
+    C_GE("topk_group", 1),
+    C_LE("topk_group", 32),
+    C_IN("dtype", "bf16"),
+};
+
 static const RadKernelInfo kKernels[] = {
     { "router_sigmoid_group_topk_scatter_f32", "router_sigmoid_group_topk_scatter", "moe",
       "Chained group-limited sigmoid routing, stable counting sort, optional gate fill and inverse map",
@@ -96,6 +149,17 @@ static const RadKernelInfo kKernels[] = {
       ROW(cRouterSigmoidGroupScatter), NOTUNE,
       nullptr, nullptr, r4d_rad_router_sigmoid_group_topk_scatter, nullptr, nullptr, nullptr,
       r4d_shape_router_sigmoid_group_topk_scatter, nullptr, nullptr, 0 },
+    { "bailing_router_sigmoid_gemm_group_topk_scatter_bf16",
+      "bailing_router_sigmoid_gemm_group_topk_scatter", "moe",
+      "Chained BF16/F32 router GEMM + group-limited sigmoid routing + stable scatter (M <= 64)",
+      "M <= 64, K % 16 == 0, n_expert <= 512, n_group <= 32, top_k <= 32, M * top_k <= 1024",
+      "bf16 activations; bf16/f32 weights; optional f32/bf16 bias; f32 logits/weights; i32 scatter",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_BAILING_ROUTER,
+      ROW(cBailingRouterSigmoidGemmGroupScatter), NOTUNE,
+      r4d_rad_bailing_router_sigmoid_gemm_group_topk_scatter_init,
+      r4d_rad_bailing_router_sigmoid_gemm_group_topk_scatter_fini,
+      r4d_rad_bailing_router_sigmoid_gemm_group_topk_scatter, nullptr, nullptr, nullptr,
+      r4d_shape_bailing_router_sigmoid_gemm_group_topk_scatter, nullptr, nullptr, 0 },
 };
 
 /* ==================================================================================== exports */

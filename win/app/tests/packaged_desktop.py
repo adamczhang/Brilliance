@@ -69,6 +69,8 @@ def write_json(path, data):
 
 
 def isolated_env(work, debug_port, *, gpu=False):
+    if ct.windll.shell32.IsUserAnAdmin():
+        raise RuntimeError("Run the Desktop fixture without elevation so its local update feed applies")
     # Inherit only Windows startup and scheduler variables. External providers
     # and feeds come from explicit loopback fixtures.
     env = {key: value for key, value in os.environ.items()

@@ -133,6 +133,17 @@ def _total(cell):
         return None
 
 
+def renamed_repos(repo):
+    """{old name (casefolded): current name} from win/libexec/repo-aliases.json: a renamed Hugging Face
+    repository is one model under both names, so README's row and a profile's fetch line match either way."""
+    try:
+        data = json.loads(Path(os.path.join(repo, "win", "libexec", "repo-aliases.json")).read_text(encoding="utf-8"))
+        return {e["from"].casefold(): e["to"] for e in data.get("renamed", [])
+                if isinstance(e, dict) and isinstance(e.get("from"), str) and isinstance(e.get("to"), str)}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
 def setup_list(repo):
     """What serve.ps1 -Setup suggests, as JSON-ready data: a quick first test, then README's recommended
     profiles with their tp, their download (every container file whose row names the profile, in GiB)
@@ -142,6 +153,8 @@ def setup_list(repo):
     rows, problems = readme_smokes(repo)
     text = Path(os.path.join(repo, "README.md")).read_text(encoding="utf-8")
     sizes, files, repos = {}, {}, {}
+    renamed = renamed_repos(repo)
+    current = lambda name: renamed.get(name.casefold(), name).casefold()
     m = re.search(r"^%s\s*$(.*)" % re.escape(TABLE), text, re.MULTILINE | re.DOTALL)
     if m:
         in_table = False
@@ -164,7 +177,7 @@ def setup_list(repo):
                 files[fm.group(1)] = g
             rm = re.search(r"\[`([^`]+/[^`]+)`\]", cells[1])
             if rm:
-                repos.setdefault(rm.group(1), []).append(g)
+                repos.setdefault(current(rm.group(1)), []).append(g)
     else:
         problems.append("README has no '%s' section" % TABLE)
     speeds = {}
@@ -198,7 +211,7 @@ def setup_list(repo):
             return None
         if fm.group(2):
             return files.get(fm.group(2))
-        one = repos.get(fm.group(1), [])   # a repository of one container
+        one = repos.get(current(fm.group(1)), [])   # a repository of one container
         return one[0] if len(one) == 1 else None
 
     out, suggested, best = [], {}, {}

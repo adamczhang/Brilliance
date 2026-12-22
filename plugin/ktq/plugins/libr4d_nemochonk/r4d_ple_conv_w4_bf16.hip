@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_ple_conv_w4_bf16.hip -- Chained vectorized RDNA 4 depthwise causal conv1d + SiLU (width=4,
- * dilation=1, BF16) for NemoChonk GDP mixers (n = 8448 -> 66 WGs = full 64-CU saturation):
- *   32 threads/WG (1 wave32) x 4 contiguous channels/thread = 128 channels/WG,
- *   uint2 (8B) coalesced x/y/resid loads & stores, 3-tap register shift window,
- *   IEEE expf SiLU, and fused speculative/commit conv-state write-back.
+/* r4d_ple_conv_w4_bf16.hip: Chained vectorized RDNA 4 depthwise causal conv1d and SiLU
+ * (width=4, dilation=1, BF16) for NemoChonk GDP mixers (64-WG persistent at n = 8448 on 64 CUs).
+ * Uses 1 wave32 x 4 contiguous channels/thread (128 channels/WG), uint2 coalesced loads and
+ * stores, a 3-tap register shift window, fast exp2f+rcpf SiLU, and fused conv-state write-back.
  */
 
 #include <hip/hip_runtime.h>
@@ -27,7 +26,11 @@ __device__ __forceinline__ uint16_t pc_rne_bf16(float f) {
 }
 
 __device__ __forceinline__ float pc_silu_fast(float z) {
+#if __has_builtin(__builtin_amdgcn_exp2f) && __has_builtin(__builtin_amdgcn_rcpf)
+    return z * __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-z * 1.4426950408889634074f));
+#else
     return z / (1.0f + expf(-z));
+#endif
 }
 
 __device__ __forceinline__ uint2 pc_ld_u2(const uint16_t* p) {
@@ -67,136 +70,133 @@ void nemo_ple_conv_w4_bf16_kernel(
 {
     if constexpr (CH::on) r4d_chain_wait();
 
-    const uint32_t c4 = (blockIdx.x * kPcThr + threadIdx.x) * 4u;
-    const uint32_t s  = blockIdx.z;
-    bool ok = (c4 < n);
-    int32_t bos = 0, slen = 0, t0 = 0, t1 = 0, slot = 0;
-    long long off = 0;
-    if (ok) {
-        bos  = cu[s];
-        slen = cu[s + 1] - bos;
-        t0   = (int32_t)(blockIdx.y * (uint32_t)kPcBT);
-        t1   = (t0 + kPcBT < slen) ? (t0 + kPcBT) : slen;
-        slot = sidx ? sidx[s] : (int32_t)s;
-        off  = nacc ? ((long long)nacc[s] - 1LL) : 0LL;
-        if (slen <= 0 || t0 >= slen || slot < 0 ||
-            (cs && (off < 0 || off + 3LL > state_len))) {
-            ok = false;
-        }
-    }
+    const uint32_t s = blockIdx.z;
+    const uint32_t cb = (n / 4u + kPcThr - 1u) / kPcThr;
+    const int32_t bos  = cu[s];
+    const int32_t slen = cu[s + 1] - bos;
+    const int32_t t0   = (int32_t)(blockIdx.y * (uint32_t)kPcBT);
+    const int32_t t1   = (t0 + kPcBT < slen) ? (t0 + kPcBT) : slen;
+    const int32_t slot = sidx ? sidx[s] : (int32_t)s;
+    const long long off = nacc ? ((long long)nacc[s] - 1LL) : 0LL;
+    const bool seq_ok = !(slen <= 0 || t0 >= slen || slot < 0 ||
+                          (cs && (off < 0 || off + 3LL > state_len)));
 
-    if (ok) {
+    if (seq_ok) {
         const bool warm = cs && (!hini || hini[s] != 0);
+        for (uint32_t cblk = blockIdx.x; cblk < cb; cblk += gridDim.x) {
+            const uint32_t c4 = (cblk * kPcThr + threadIdx.x) * 4u;
+            if (c4 >= n) continue;
 
-        /* Load 4 channels x 4 taps into registers once. */
-        float wt[4][4];
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const uint16_t* const wk = w + (size_t)(c4 + (uint32_t)k) * wld;
-            if (wld == 4u) {
-                pc_unpack4(pc_ld_u2(wk), wt[k]);
-            } else {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) wt[k][j] = bf16_to_f32(wk[j]);
-            }
-        }
-
-        const uint16_t* const xc  = x + (size_t)bos * xld + c4;
-        const uint16_t* const rc  = HAS_RESID ? (resid + (size_t)bos * rld + c4) : nullptr;
-        uint16_t*       const yc  = y + (size_t)bos * yld + c4;
-        uint16_t*       const dst = cs ? (cs + (size_t)slot * (size_t)cs_slot + (size_t)c4 * (size_t)cs_ch) : nullptr;
-        const uint16_t* const hc  = warm ? (dst + (size_t)off * (size_t)cs_tok) : nullptr;
-
-        auto ld_src = [&](int32_t idx, float (&out)[4]) {
-            if (idx >= 0) {
-                pc_unpack4(pc_ld_u2(xc + (size_t)idx * xld), out);
-            } else if (hc) {
-                const size_t hpos = (size_t)(idx + 3) * (size_t)cs_tok;
-#pragma unroll
-                for (int k = 0; k < 4; ++k)
-                    out[k] = bf16_to_f32(hc[(size_t)k * (size_t)cs_ch + hpos]);
-            } else {
-#pragma unroll
-                for (int k = 0; k < 4; ++k) out[k] = 0.0f;
-            }
-        };
-
-        auto ld_src_bits = [&](int32_t idx, uint16_t (&out)[4]) {
-            if (idx >= 0) {
-                const uint2 u = pc_ld_u2(xc + (size_t)idx * xld);
-                out[0] = (uint16_t)(u.x & 0xffffu);
-                out[1] = (uint16_t)(u.x >> 16);
-                out[2] = (uint16_t)(u.y & 0xffffu);
-                out[3] = (uint16_t)(u.y >> 16);
-            } else if (hc) {
-                const size_t hpos = (size_t)(idx + 3) * (size_t)cs_tok;
-#pragma unroll
-                for (int k = 0; k < 4; ++k)
-                    out[k] = hc[(size_t)k * (size_t)cs_ch + hpos];
-            } else {
-#pragma unroll
-                for (int k = 0; k < 4; ++k) out[k] = 0u;
-            }
-        };
-
-        /* 3-tap register shift window: s0 = x[t-3], s1 = x[t-2], s2 = x[t-1]. */
-        float s0[4], s1[4], s2[4];
-        ld_src(t0 - 3, s0);
-        ld_src(t0 - 2, s1);
-        ld_src(t0 - 1, s2);
-
-        for (int32_t t = t0; t < t1; ++t) {
-            float s3[4];
-            pc_unpack4(pc_ld_u2(xc + (size_t)t * xld), s3);
-            float rv[4];
-            if constexpr (HAS_RESID) pc_unpack4(pc_ld_u2(rc + (size_t)t * rld), rv);
-            uint16_t ob[4];
+            /* Load 4 channels x 4 taps into registers once. */
+            float wt[4][4];
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                float acc = s0[k] * wt[k][0];
-                acc = fmaf(s1[k], wt[k][1], acc);
-                acc = fmaf(s2[k], wt[k][2], acc);
-                acc = fmaf(s3[k], wt[k][3], acc);
-                const float sv = pc_silu_fast(acc);
-                ob[k] = pc_rne_bf16(HAS_RESID ? (rv[k] + sv) : sv);
-                s0[k] = s1[k];
-                s1[k] = s2[k];
-                s2[k] = s3[k];
+                const uint16_t* const wk = w + (size_t)(c4 + (uint32_t)k) * wld;
+                if (wld == 4u) {
+                    pc_unpack4(pc_ld_u2(wk), wt[k]);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) wt[k][j] = bf16_to_f32(wk[j]);
+                }
             }
-            pc_st_u2(yc + (size_t)t * yld, pc_pack4(ob));
-        }
 
-        if (dst && blockIdx.y == 0u) {
-            if (nacc) {
-                uint16_t keep0[4], keep1[4];
+            const uint16_t* const xc  = x + (size_t)bos * xld + c4;
+            const uint16_t* const rc  = HAS_RESID ? (resid + (size_t)bos * rld + c4) : nullptr;
+            uint16_t*       const yc  = y + (size_t)bos * yld + c4;
+            uint16_t*       const dst = cs ? (cs + (size_t)slot * (size_t)cs_slot + (size_t)c4 * (size_t)cs_ch) : nullptr;
+            const uint16_t* const hc  = warm ? (dst + (size_t)off * (size_t)cs_tok) : nullptr;
+
+            auto ld_src = [&](int32_t idx, float (&out)[4]) {
+                if (idx >= 0) {
+                    pc_unpack4(pc_ld_u2(xc + (size_t)idx * xld), out);
+                } else if (hc) {
+                    const size_t hpos = (size_t)(idx + 3) * (size_t)cs_tok;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                        out[k] = bf16_to_f32(hc[(size_t)k * (size_t)cs_ch + hpos]);
+                } else {
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) out[k] = 0.0f;
+                }
+            };
+
+            auto ld_src_bits = [&](int32_t idx, uint16_t (&out)[4]) {
+                if (idx >= 0) {
+                    const uint2 u = pc_ld_u2(xc + (size_t)idx * xld);
+                    out[0] = (uint16_t)(u.x & 0xffffu);
+                    out[1] = (uint16_t)(u.x >> 16);
+                    out[2] = (uint16_t)(u.y & 0xffffu);
+                    out[3] = (uint16_t)(u.y >> 16);
+                } else if (hc) {
+                    const size_t hpos = (size_t)(idx + 3) * (size_t)cs_tok;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                        out[k] = hc[(size_t)k * (size_t)cs_ch + hpos];
+                } else {
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) out[k] = 0u;
+                }
+            };
+
+            /* 3-tap register shift window: s0 = x[t-3], s1 = x[t-2], s2 = x[t-1]. */
+            float s0[4], s1[4], s2[4];
+            ld_src(t0 - 3, s0);
+            ld_src(t0 - 2, s1);
+            ld_src(t0 - 1, s2);
+
+            for (int32_t t = t0; t < t1; ++t) {
+                float s3[4];
+                pc_unpack4(pc_ld_u2(xc + (size_t)t * xld), s3);
+                float rv[4];
+                if constexpr (HAS_RESID) pc_unpack4(pc_ld_u2(rc + (size_t)t * rld), rv);
+                uint16_t ob[4];
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    keep0[k] = hc ? hc[(size_t)k * (size_t)cs_ch + 1u * (size_t)cs_tok] : (uint16_t)0;
-                    keep1[k] = hc ? hc[(size_t)k * (size_t)cs_ch + 2u * (size_t)cs_tok] : (uint16_t)0;
+                    float acc = s0[k] * wt[k][0];
+                    acc = fmaf(s1[k], wt[k][1], acc);
+                    acc = fmaf(s2[k], wt[k][2], acc);
+                    acc = fmaf(s3[k], wt[k][3], acc);
+                    const float sv = pc_silu_fast(acc);
+                    ob[k] = pc_rne_bf16(HAS_RESID ? (rv[k] + sv) : sv);
+                    s0[k] = s1[k];
+                    s1[k] = s2[k];
+                    s2[k] = s3[k];
                 }
+                pc_st_u2(yc + (size_t)t * yld, pc_pack4(ob));
+            }
+
+            if (dst && blockIdx.y == 0u) {
+                if (nacc) {
+                    uint16_t keep0[4], keep1[4];
 #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    dst[(size_t)k * (size_t)cs_ch + 0u]              = keep0[k];
-                    dst[(size_t)k * (size_t)cs_ch + (size_t)cs_tok]  = keep1[k];
-                }
-                for (int32_t t = 0; t < slen && 2LL + (long long)t < state_len; ++t) {
-                    const uint2 u = pc_ld_u2(xc + (size_t)t * xld);
-                    const size_t pos = (size_t)(2 + t) * (size_t)cs_tok;
-                    dst[0u * (size_t)cs_ch + pos] = (uint16_t)(u.x & 0xffffu);
-                    dst[1u * (size_t)cs_ch + pos] = (uint16_t)(u.x >> 16);
-                    dst[2u * (size_t)cs_ch + pos] = (uint16_t)(u.y & 0xffffu);
-                    dst[3u * (size_t)cs_ch + pos] = (uint16_t)(u.y >> 16);
-                }
-            } else {
-                uint16_t k0[4], k1[4], k2[4];
-                ld_src_bits(slen - 3, k0);
-                ld_src_bits(slen - 2, k1);
-                ld_src_bits(slen - 1, k2);
+                    for (int k = 0; k < 4; ++k) {
+                        keep0[k] = hc ? hc[(size_t)k * (size_t)cs_ch + 1u * (size_t)cs_tok] : (uint16_t)0;
+                        keep1[k] = hc ? hc[(size_t)k * (size_t)cs_ch + 2u * (size_t)cs_tok] : (uint16_t)0;
+                    }
 #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    dst[(size_t)k * (size_t)cs_ch + 0u * (size_t)cs_tok] = k0[k];
-                    dst[(size_t)k * (size_t)cs_ch + 1u * (size_t)cs_tok] = k1[k];
-                    dst[(size_t)k * (size_t)cs_ch + 2u * (size_t)cs_tok] = k2[k];
+                    for (int k = 0; k < 4; ++k) {
+                        dst[(size_t)k * (size_t)cs_ch + 0u]             = keep0[k];
+                        dst[(size_t)k * (size_t)cs_ch + (size_t)cs_tok] = keep1[k];
+                    }
+                    for (int32_t t = 0; t < slen && 2LL + (long long)t < state_len; ++t) {
+                        const uint2 u = pc_ld_u2(xc + (size_t)t * xld);
+                        const size_t pos = (size_t)(2 + t) * (size_t)cs_tok;
+                        dst[0u * (size_t)cs_ch + pos] = (uint16_t)(u.x & 0xffffu);
+                        dst[1u * (size_t)cs_ch + pos] = (uint16_t)(u.x >> 16);
+                        dst[2u * (size_t)cs_ch + pos] = (uint16_t)(u.y & 0xffffu);
+                        dst[3u * (size_t)cs_ch + pos] = (uint16_t)(u.y >> 16);
+                    }
+                } else {
+                    uint16_t k0[4], k1[4], k2[4];
+                    ld_src_bits(slen - 3, k0);
+                    ld_src_bits(slen - 2, k1);
+                    ld_src_bits(slen - 1, k2);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        dst[(size_t)k * (size_t)cs_ch + 0u * (size_t)cs_tok] = k0[k];
+                        dst[(size_t)k * (size_t)cs_ch + 1u * (size_t)cs_tok] = k1[k];
+                        dst[(size_t)k * (size_t)cs_ch + 2u * (size_t)cs_tok] = k2[k];
+                    }
                 }
             }
         }

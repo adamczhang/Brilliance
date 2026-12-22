@@ -61,6 +61,7 @@
 #include "gen/video.h"
 #include "mm/imaging.h"
 #include "mm/media.h"
+#include "mm/media_budget.h"
 #include "mm/mp4.h"
 #include "rad_internal.h"
 
@@ -389,6 +390,12 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
             "audio_guidance_rescale", "priority" }, "/v1/videos", &verr))
         return error_response(verr, req.peer);
     auto bad = [&](const char* k, const std::string& why) { return error_response(err_bad(k, why), req.peer); };
+    /* Brilliance: media whose decode answered `st` (a full media budget is a 429, not the file's
+     * fault); a client that left ends its decode. */
+    auto bad_media = [&](int st, const char* k, const std::string& why) {
+        return error_response(err_media(st, k, why), req.peer);
+    };
+    mm::MediaCancelScope media_gone(&req.closed);
     auto has = [](const json& o, const char* k) { return has_nonnull(o, k); };
     auto number = [](const json& v, double* out) { return json_or_str_num(v, out); };
 
@@ -813,12 +820,12 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
                 m.kind != gen::VideoRefMedia::LAST_FRAME)
                 continue;
             std::string why;
-            if (deps_.mm->encoder_image_canvas((const uint8_t*)m.data.data(), m.data.size(),
-                                               (int32_t)W, (int32_t)H,
-                                               m.kind == gen::VideoRefMedia::LAST_FRAME ||
-                                                   first_center,
-                                               &canvas[i], &why) < 0)
-                return bad(m.name.c_str(), "'" + m.name + "' could not be decoded: " + why);
+            const int cs = deps_.mm->encoder_image_canvas(
+                (const uint8_t*)m.data.data(), m.data.size(), (int32_t)W, (int32_t)H,
+                m.kind == gen::VideoRefMedia::LAST_FRAME || first_center, &canvas[i], &why);
+            if (cs < 0)
+                return bad_media(cs, m.name.c_str(),
+                                 "'" + m.name + "' could not be decoded: " + why);
             pixels(m, { canvas[i] });
             /* A latent upscale's first steps pin it at their own size, prepared the same way. */
             if (r->upscale > 1.0) {
@@ -827,12 +834,12 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
                 int32_t sw = 0, sh = 0;
                 gen::video_small_size(geo, r->width, r->height, r->upscale, &sw, &sh);
                 mm::Frame small;
-                if (deps_.mm->encoder_image_canvas((const uint8_t*)m.data.data(), m.data.size(),
-                                                   sw, sh,
-                                                   m.kind == gen::VideoRefMedia::LAST_FRAME ||
-                                                       first_center,
-                                                   &small, &why) < 0)
-                    return bad(m.name.c_str(), "'" + m.name + "' could not be decoded: " + why);
+                const int ss = deps_.mm->encoder_image_canvas(
+                    (const uint8_t*)m.data.data(), m.data.size(), sw, sh,
+                    m.kind == gen::VideoRefMedia::LAST_FRAME || first_center, &small, &why);
+                if (ss < 0)
+                    return bad_media(ss, m.name.c_str(),
+                                     "'" + m.name + "' could not be decoded: " + why);
                 m.small_h = small.h;
                 m.small_w = small.w;
                 m.small_pixels.assign(small.rgb.begin(), small.rgb.end());
@@ -860,11 +867,17 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
             put(out, t.substr(p + kSlot.size()), true);
         };
         if ((ref2va || has_keys) && deps_.mm && deps_.mm->accepts(MediaKind::Image)) {
-            /* Every picture is processed before any token is laid down. ComfyUI also shows the text
-             * encoder a video's frames at 2 fps, which this does not. */
+            /* Every picture (and every reference video when the tower accepts video, at 2 fps
+             * with `<T.T seconds>` timestamps as ComfyUI does) is processed before any token is
+             * laid down. */
             std::vector<std::shared_ptr<mm::Item>> pics;
+            std::vector<std::shared_ptr<mm::Item>> vids;
             MediaOpts mo;
             mo.max_pixels = (int64_t)W * (int64_t)H;   /* scaled to the video's area */
+            MediaOpts mo_vid;
+            mo_vid.max_pixels = info.max_enc_side > 0
+                                    ? (int64_t)info.max_enc_side * (int64_t)info.max_enc_side
+                                    : (int64_t)W * (int64_t)H;
             /* A keyframe is shown to the tower as well as pinned, as its canvas frame. */
             auto anchor = [](const gen::VideoRefMedia& m) {
                 return m.kind == gen::VideoRefMedia::IMAGE ||
@@ -875,21 +888,33 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
                 return m.kind == gen::VideoRefMedia::FIRST_FRAME ||
                        m.kind == gen::VideoRefMedia::LAST_FRAME;
             };
+            const bool want_vids = ref2va && deps_.mm->accepts(MediaKind::Video);
             for (size_t i = 0; i < r->refs.size(); ++i) {
                 const gen::VideoRefMedia& m = r->refs[i];
-                if (!anchor(m)) continue;
-                std::shared_ptr<mm::Item> it;
-                std::string why;
-                int rc;
-                if (keyframe(m) && !canvas.empty() && canvas[i].w > 0)
-                    rc = deps_.mm->prepare_frame(canvas[i], &it, &why);
-                else {
+                if (anchor(m)) {
+                    std::shared_ptr<mm::Item> it;
+                    std::string why;
+                    int rc;
+                    if (keyframe(m) && !canvas.empty() && canvas[i].w > 0)
+                        rc = deps_.mm->prepare_frame(canvas[i], &it, &why);
+                    else {
+                        const std::vector<uint8_t> bytes(m.data.begin(), m.data.end());
+                        rc = deps_.mm->prepare(MediaKind::Image, bytes, mo, &it, &why);
+                    }
+                    if (rc < 0 || !it)
+                        return bad_media(rc, m.name.c_str(),
+                                         "'" + m.name + "' could not be used: " + why);
+                    pics.push_back(std::move(it));
+                } else if (want_vids && m.kind == gen::VideoRefMedia::VIDEO) {
+                    std::shared_ptr<mm::Item> it;
+                    std::string why;
                     const std::vector<uint8_t> bytes(m.data.begin(), m.data.end());
-                    rc = deps_.mm->prepare(MediaKind::Image, bytes, mo, &it, &why);
+                    const int rc = deps_.mm->prepare(MediaKind::Video, bytes, mo_vid, &it, &why);
+                    if (rc < 0 || !it)
+                        return bad_media(rc, m.name.c_str(),
+                                         "'" + m.name + "' could not be used: " + why);
+                    vids.push_back(std::move(it));
                 }
-                if (rc < 0 || !it)
-                    return bad(m.name.c_str(), "'" + m.name + "' could not be used: " + why);
-                pics.push_back(std::move(it));
             }
             auto has_soundtrack = [&](int32_t idx) {
                 for (const gen::VideoRefMedia& m : r->refs)
@@ -898,7 +923,7 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
             };
             put(&r->tokens, t.substr(0, p), true);
             std::shared_ptr<mm::PromptMedia> media;
-            if (!pics.empty()) media = std::make_shared<mm::PromptMedia>();
+            if (!pics.empty() || !vids.empty()) media = std::make_shared<mm::PromptMedia>();
             size_t i = 0;
             for (const gen::VideoRefMedia& m : r->refs) {
                 if (!anchor(m)) continue;
@@ -911,11 +936,20 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
                 media->items.push_back(std::move(pl));
             }
             int audio_ord = 0;
+            size_t vi = 0;
             for (const gen::VideoRefMedia& m : r->refs) {
                 if (m.kind != gen::VideoRefMedia::VIDEO) continue;
                 if (has_soundtrack(m.index))
                     put(&r->tokens, "<Audio " + std::to_string(++audio_ord) + ">: ", false);
                 put(&r->tokens, "<Video " + std::to_string(m.index) + ">: ", false);
+                if (vi < vids.size()) {
+                    mm::Placed pl;
+                    pl.item = vids[vi++];
+                    pl.tok = (int32_t)r->tokens.size();
+                    r->tokens.insert(r->tokens.end(), pl.item->expand.begin(),
+                                     pl.item->expand.end());
+                    media->items.push_back(std::move(pl));
+                }
             }
             for (const gen::VideoRefMedia& m : r->refs) {
                 if (m.kind != gen::VideoRefMedia::AUDIO) continue;
@@ -953,8 +987,9 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
         }
         mm::Frame f;
         std::string why;
-        if (mm::decode_image(ref_bytes.data(), ref_bytes.size(), kMaxRefPixels, &f, &why) < 0)
-            return bad("input_reference", "the picture could not be read: " + why);
+        const int ds = mm::decode_image(ref_bytes.data(), ref_bytes.size(), kMaxRefPixels, &f, &why);
+        if (ds < 0)
+            return bad_media(ds, "input_reference", "the picture could not be read: " + why);
         if (info.image_crf > 0) {
             mm::Frame rt;
             const int e = mm::h264_roundtrip(f, info.image_crf, &rt, &why);
@@ -1007,9 +1042,11 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
                 const int32_t got =
                     m.kind == gen::VideoRefMedia::GUIDE_AUDIO ? std::max(ch, 1) : 1;
                 std::vector<float> s;
-                if (deps_.mm->encoder_audio(p, n, (int32_t)info.sample_rate, got,
-                                            info.max_enc_samples, &s, &why) < 0 || s.empty())
-                    return bad(m.name.c_str(), "'" + m.name + "' could not be decoded: " + why);
+                const int as = deps_.mm->encoder_audio(p, n, (int32_t)info.sample_rate, got,
+                                                       info.max_enc_samples, &s, &why);
+                if (as < 0 || s.empty())
+                    return bad_media(as, m.name.c_str(),
+                                     "'" + m.name + "' could not be decoded: " + why);
                 m.enc_channels = ch;
                 m.enc_n = (int64_t)s.size() / got;
                 m.enc_samples.clear();
@@ -1018,7 +1055,8 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
                 continue;
             }
             if (st < 0 || fr.empty())
-                return bad(m.name.c_str(), "'" + m.name + "' could not be decoded: " + why);
+                return bad_media(st, m.name.c_str(),
+                                 "'" + m.name + "' could not be decoded: " + why);
             pixels(m, fr);
         }
     }
@@ -1578,10 +1616,11 @@ HttpResponse Server::handle_restoration_video(const HttpRequest& req) {
     int fps_num = 0, fps_den = 0;
     std::string why;
     /* Decoded within the largest side any scale allows; the scale is checked against it below. */
-    if (mm::decode_restoration_clip(clip_bytes.data(), clip_bytes.size(), gen::restoration_max_frames(info), info.tile_side,
-                                    gen::restoration_max_pixels, &r.frames, &fps_num, &fps_den, &why,
-                                    &audio) < 0)
-        return error_response(err_bad("input_reference", why), req.peer);
+    mm::MediaCancelScope media_gone(&req.closed);
+    const int ds = mm::decode_restoration_clip(clip_bytes.data(), clip_bytes.size(), gen::restoration_max_frames(info),
+                                               info.tile_side, gen::restoration_max_pixels, &r.frames, &fps_num,
+                                               &fps_den, &why, &audio);
+    if (ds < 0) return error_response(err_media(ds, "input_reference", why), req.peer);
     const int w = r.frames.front().w, h = r.frames.front().h;
     if (width && !int(scale_d))
         for (const int candidate : {1, 2, 4})

@@ -6,28 +6,6 @@
 #include <hip/hip_runtime.h>
 #include <cstdint>
 
-/* Native register vectors (promoted to VGPRs, avoiding HIP uint4 scratch spills). */
-typedef short        v8s       __attribute__((ext_vector_type(8)));
-typedef float        v8f       __attribute__((ext_vector_type(8)));
-typedef unsigned int r4d_u32x4 __attribute__((ext_vector_type(4)));
-
-/* f32 -> bf16 RTNE keeping NaNs quieted, in the high 16 bits of a 32-bit word. */
-__device__ __forceinline__ uint32_t bf16_hi_rne_nan(float f) {
-    const uint32_t u = __float_as_uint(f);
-    const uint32_t r = u + 0x7fffu + ((u >> 16) & 1u);
-    const uint32_t q = u | 0x400000u;
-    return f != f ? q : r;
-}
-
-/* Pack two bf16 values from the high halves of lo and hi into one 32-bit word (lo in low half). */
-__device__ __forceinline__ uint32_t bf16_pack_hi(uint32_t lo, uint32_t hi) {
-    return __builtin_amdgcn_perm(hi, lo, 0x07060302u);
-}
-
-__device__ __forceinline__ uint32_t bf16x2_rne_nan(float lo, float hi) {
-    return bf16_pack_hi(bf16_hi_rne_nan(lo), bf16_hi_rne_nan(hi));
-}
-
 /* Exchange lane ^ N without the LDS crossbar (row_xmask DPP16 for N < 16, v_permlanex16 for 16).
  * Requires all 32 lanes active (EXEC == 0xFFFFFFFF). */
 template <int N>
@@ -50,6 +28,46 @@ __device__ __forceinline__ unsigned long long r4d_xor_lane_u64(unsigned long lon
     const uint32_t lo = r4d_xor_lane_u32<N>((uint32_t)v);
     const uint32_t hi = r4d_xor_lane_u32<N>((uint32_t)(v >> 32));
     return ((unsigned long long)hi << 32) | lo;
+}
+
+/* Wave32 float sum via DPP row_xmask + v_permlanex16 (requires EXEC == 0xFFFFFFFF). */
+template <int CTRL>
+__device__ __forceinline__ float r4d_dpp_xor_add(float v) {
+    return v + __builtin_bit_cast(float,
+        __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), CTRL, 0xF, 0xF, true));
+}
+
+__device__ __forceinline__ float r4d_wave_sum(float v) {
+    v += r4d_xor_lane<16>(v);
+    v = r4d_dpp_xor_add<0x168>(v);
+    v = r4d_dpp_xor_add<0x164>(v);
+    v = r4d_dpp_xor_add<0x162>(v);
+    v = r4d_dpp_xor_add<0x161>(v);
+    return v;
+}
+
+/* Whole-register BF16 <-> F32 conversion helpers (zero half-register stalls on LLVM 22/24). */
+__device__ __forceinline__ float r4d_bf16_to_f32(uint16_t h) {
+    return __builtin_bit_cast(float, (uint32_t)h << 16);
+}
+
+__device__ __forceinline__ float r4d_bf16w_lo(uint32_t w) {
+    return __uint_as_float(w << 16);
+}
+
+__device__ __forceinline__ float r4d_bf16w_hi(uint32_t w) {
+    return __uint_as_float(w & 0xffff0000u);
+}
+
+__device__ __forceinline__ uint32_t r4d_bf16_hi_rne_nan(float f) {
+    const uint32_t u = __float_as_uint(f);
+    const uint32_t r = u + 0x7fffu + ((u >> 16) & 1u);
+    const uint32_t q = u | 0x400000u;
+    return f != f ? q : r;
+}
+
+__device__ __forceinline__ uint32_t r4d_bf16_pack_hi(uint32_t lo, uint32_t hi) {
+    return __builtin_amdgcn_perm(hi, lo, 0x07060302u);
 }
 
 /* Inclusive wave32 prefix sum in VALU DPP registers (row_shr 1, 2, 4, 8 + readlane(15)).

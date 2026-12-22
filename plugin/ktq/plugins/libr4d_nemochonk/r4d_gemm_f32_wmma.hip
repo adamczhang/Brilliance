@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Modified for Brilliance on Windows (LLP64: `long` is int64_t).
-/* r4d_gemm_f32_wmma.hip -- RDNA4 (gfx1201) WMMA BF16/F32 -> F32 gemm_nt_f32 kernel for prefill (M >= 65).
+/* r4d_gemm_f32_wmma.hip: RDNA 4 (gfx1201) WMMA BF16/F32 -> F32 gemm_nt_f32 kernel for prefill.
  *
- * Computes Y[M, N] (f32) = A[M, K] (bf16) @ B[N, K]^T (bf16 or f32) using 64x64 double-buffered
- * LDS tiles and 4 waves of v_wmma_f32_16x16x16_bf16_w32_gfx12 (2x2 WMMA tiles per wave).
- *
- * For RAD_BF16 weights: exact BF16 product accumulation in IEEE-754 F32 (20 KiB LDS/WG).
- * For RAD_F32  weights (e.g. GlmRouter projection [512, 3072]): Ozaki 2-term BF16 split
- *   w = w_hi + w_lo (where w_hi = rne_bf16(w), w_lo = rne_bf16(w - w_hi)) gives ~15 bits of
- *   mantissa accuracy (100% exact when weights originated from BF16, <1e-5 rel err on arbitrary
- *   F32) at full RDNA4 WMMA throughput (~8x faster than stock scalar/SIMT F32-weight gemm_nt_f32).
+ * Computes Y[M, N] (f32) = A[M, K] (bf16) @ B[N, K]^T (bf16 or f32) for M >= 65 using 64x64
+ * double-buffered LDS tiles and 4 waves of v_wmma_f32_16x16x16_bf16_w32_gfx12.
+ * For RAD_BF16 weights, accumulates exact BF16 products in IEEE-754 F32 (20 KiB LDS/WG).
+ * For RAD_F32 weights, splits each weight into two BF16 terms (w = w_hi + w_lo, 30 KiB LDS/WG).
  */
 
 #include <hip/hip_runtime.h>
@@ -92,6 +88,7 @@ void nemo_gemm_nt_f32_wmma_kernel(
 
     const int m0 = (int)blockIdx.y * kBM;
     const int n0 = (int)blockIdx.x * kBN;
+    if (m0 >= M) return;
 
     v8f acc[2][2];
 #pragma unroll
@@ -135,7 +132,7 @@ void nemo_gemm_nt_f32_wmma_kernel(
     if (nkt > 0) {
         fetch_tile(0, a0, a1, b0, b1);
         store_tile(0, a0, a1, b0, b1);
-        __syncthreads();
+        lds_barrier();
     }
 
     for (int kt = 0; kt < nkt; ++kt) {
@@ -167,7 +164,7 @@ void nemo_gemm_nt_f32_wmma_kernel(
 
         if (kt + 1 < nkt) {
             store_tile(nxt, na0, na1, nb0, nb1);
-            __syncthreads();
+            lds_barrier();
         }
     }
 
@@ -212,6 +209,7 @@ void nemo_gemm_nt_f32_w32_wmma_kernel(
 
     const int m0 = (int)blockIdx.y * kBM;
     const int n0 = (int)blockIdx.x * kBN;
+    if (m0 >= M) return;
 
     v8f acc[2][2];
 #pragma unroll
@@ -261,7 +259,7 @@ void nemo_gemm_nt_f32_w32_wmma_kernel(
     if (nkt > 0) {
         fetch_tile(0, a0, a1, bh0, bl0, bh1, bl1);
         store_tile(0, a0, a1, bh0, bl0, bh1, bl1);
-        __syncthreads();
+        lds_barrier();
     }
 
     for (int kt = 0; kt < nkt; ++kt) {
@@ -297,7 +295,7 @@ void nemo_gemm_nt_f32_w32_wmma_kernel(
 
         if (kt + 1 < nkt) {
             store_tile(nxt, na0, na1, nbh0, nbl0, nbh1, nbl1);
-            __syncthreads();
+            lds_barrier();
         }
     }
 
@@ -326,36 +324,41 @@ extern "C" int r4d_rad_nemo_gemm_nt_f32_wmma(const RadArgs* a, RadStream s) {
     const RadTensor* ty = r4d_opt(a, 2);
     if (!ta || !tb || !ty || !ta->data || !tb->data || !ty->data) return R4D_NO(RAD_E_INVAL);
     if (ta->dtype != RAD_BF16 || ty->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
-    if (ta->rank != 2 || tb->rank != 2 || ty->rank != 2) return R4D_NO(RAD_E_SHAPE);
-    if (ta->stride[1] != 1 || tb->stride[1] != 1 || ty->stride[1] != 1) return R4D_NO(RAD_E_SHAPE);
 
-    const int64_t M = std::min<int64_t>((int64_t)ta->shape[0], (int64_t)r4d_geti_or(a, "M", (int64_t)ta->shape[0]));
-    const int64_t N = (int64_t)r4d_geti_or(a, "N", (int64_t)tb->shape[0]);
-    const int64_t K = (int64_t)r4d_geti_or(a, "K", (int64_t)ta->shape[1]);
-    if (M < 1 || N < 1 || K < 1 || (int64_t)tb->shape[0] < N || (int64_t)ta->shape[1] < K ||
-        (int64_t)tb->shape[1] < K || (int64_t)ty->shape[0] < M || (int64_t)ty->shape[1] < N)
+    const int64_t N = (int64_t)r4d_geti_or(a, "N", tb->rank >= 1 ? (int64_t)tb->shape[0] : 0);
+    const int64_t K = (int64_t)r4d_geti_or(a, "K", tb->rank >= 1 ? (int64_t)tb->shape[tb->rank - 1] : 0);
+    if (N < 1 || K < 1 || (N & 15) != 0 || (K & 15) != 0) return R4D_NO(RAD_E_SHAPE);
+
+    long long ar = 0, br = 0, yr = 0;
+    const long long a_ld = r4d_rows_pitch_ge(ta, K, &ar);
+    const long long b_ld = r4d_rows_pitch_ge(tb, K, &br);
+    const long long y_ld = r4d_rows_pitch_ge(ty, N, &yr);
+    if (a_ld < K || b_ld < K || y_ld < N || ar < 1 || br < N || yr < 1)
         return R4D_NO(RAD_E_SHAPE);
-    if ((N & 15) != 0 || (K & 15) != 0) return R4D_NO(RAD_E_SHAPE);
+    const int64_t M = std::min<int64_t>((int64_t)ar, (int64_t)r4d_geti_or(a, "M", ar));
+    if (M < 1 || yr < M) return R4D_NO(RAD_E_SHAPE);
 
-    const bool a_al8 = (((uintptr_t)ta->data & 15u) == 0u) && ((ta->stride[0] & 7) == 0);
-    const dim3 grid((unsigned)((N + kBN - 1) / kBN), (unsigned)((M + kBM - 1) / kBM), 1u);
+    const bool a_al8 = (((uintptr_t)ta->data & 15u) == 0u) && ((a_ld & 7) == 0);
+    const uint32_t gx = (uint32_t)((N + kBN - 1) / kBN);
+    const uint32_t gy = r4d_cliff_rows((uint32_t)((M + kBM - 1) / kBM), gx, (uint32_t)(kThreads / 32));
+    const dim3 grid(gx, gy, 1u);
 
     if (tb->dtype == RAD_F32) {
-        const bool b_al4 = (((uintptr_t)tb->data & 15u) == 0u) && ((tb->stride[0] & 3) == 0);
+        const bool b_al4 = (((uintptr_t)tb->data & 15u) == 0u) && ((b_ld & 3) == 0);
         hipLaunchKernelGGL(nemo_gemm_nt_f32_w32_wmma_kernel, grid, dim3(kThreads), 0, (hipStream_t)s,
                            (const uint16_t*)ta->data, (const float*)tb->data, (float*)ty->data,
                            (int)M, (int)N, (int)K,
-                           (int64_t)ta->stride[0], (int64_t)tb->stride[0], (int64_t)ty->stride[0],
+                           (int64_t)a_ld, (int64_t)b_ld, (int64_t)y_ld,
                            a_al8, b_al4);
         return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
     }
     if (tb->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
 
-    const bool b_al8 = (((uintptr_t)tb->data & 15u) == 0u) && ((tb->stride[0] & 7) == 0);
+    const bool b_al8 = (((uintptr_t)tb->data & 15u) == 0u) && ((b_ld & 7) == 0);
     hipLaunchKernelGGL(nemo_gemm_nt_f32_wmma_kernel, grid, dim3(kThreads), 0, (hipStream_t)s,
                        (const uint16_t*)ta->data, (const uint16_t*)tb->data, (float*)ty->data,
                        (int)M, (int)N, (int)K,
-                       (int64_t)ta->stride[0], (int64_t)tb->stride[0], (int64_t)ty->stride[0],
+                       (int64_t)a_ld, (int64_t)b_ld, (int64_t)y_ld,
                        a_al8, b_al8);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }

@@ -38,6 +38,11 @@ int64_t pread_some(const os::File& f, void* dst, int64_t bytes, int64_t off) {
     const int64_t got = f.read_at(dst, bytes, off);
     return got < 0 ? (int64_t)RAD_E_IO : got;
 }
+/* Radiance 2.12.0's one-transfer read of an aligned extent. os::File has no EINTR and returns a
+ * short count at end of file, so it is pread_some here. */
+static int64_t pread_block(const os::File& f, void* dst, int64_t bytes, int64_t off) {
+    return pread_some(f, dst, bytes, off);
+}
 int pread_exact(const os::File& f, void* dst, int64_t bytes, int64_t off) {
     if (f.read_exact(dst, bytes, off) != 0) return RAD_E_IO;
     note_read_progress((uint64_t)bytes);
@@ -61,6 +66,17 @@ int64_t pread_some(int fd, void* dst, int64_t bytes, int64_t off) {
         done += r;
     }
     return done;
+}
+
+/* One pread of an aligned extent, retried only for EINTR. A short transfer is returned as-is:
+ * the caller knows how many bytes it actually needs, and a second pread from an unaligned offset
+ * past EOF would be rejected by O_DIRECT. */
+static int64_t pread_block(int fd, void* dst, int64_t bytes, int64_t off) {
+    for (;;) {
+        const ssize_t r = ::pread(fd, dst, (size_t)bytes, (off_t)off);
+        if (r < 0 && errno == EINTR) continue;
+        return r < 0 ? (int64_t)RAD_E_IO : r;
+    }
 }
 
 /* Fill `bytes` exactly. A short pread inside the file is a torn read, not a smaller one: end of
@@ -338,7 +354,7 @@ int DirectFile::read_at(void* dst, int64_t off, int64_t bytes) {
         const int64_t e = std::min(off + bytes, base + span);
         if (e <= s) continue;
 
-        const int64_t got = pread_some(io(), bounce_, span, base);
+        const int64_t got = pread_block(io(), bounce_, span, base);
         if (got < 0) return (int)got;
         /* A short read is fine only if it still covers the requested slice. */
         if (got < e - base) return RAD_E_IO;
@@ -355,7 +371,7 @@ int DirectFile::read_covering(void* dst, int64_t off, int64_t bytes, int64_t nee
     const bool aligned = (off % A) == 0 && (bytes % A) == 0 &&
                          ((uintptr_t)dst % (uintptr_t)A) == 0;
     if (!aligned) return read_at(dst, off, need);
-    const int64_t got = pread_some(io(), dst, bytes, off);   /* Brilliance: io(), the handle on Windows */
+    const int64_t got = pread_block(io(), dst, bytes, off);   /* Brilliance: io(), the handle on Windows */
     if (got < 0) return (int)got;
     return got >= need ? RAD_OK : RAD_E_IO;
 }
@@ -390,7 +406,7 @@ int DirectFile::write_at(const void* src, int64_t off, int64_t bytes) {
         const int64_t span = std::min(bounce_bytes_, hi - base);
         /* Read-modify-write the whole chunk, including fully covered interior blocks. The extra
          * reads are deliberate: this path is for correctness at boundaries, not throughput. */
-        const int64_t got = pread_some(io(), bounce_, span, base);
+        const int64_t got = pread_block(io(), bounce_, span, base);
         if (got < 0) return (int)got;
         if (got < span) std::memset(bounce_ + got, 0, (size_t)(span - got));
 

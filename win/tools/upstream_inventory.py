@@ -160,7 +160,10 @@ def check_transport(text, errors):
                 'r4d_rad_ar_ln_win_host_init', 'r4d_rad_ar_hc_wide_win_init', 'r4d_rad_ar_hc_wide_win_host_init',
                 # ABI 51 uses a windowed init for this Linux-only fused collective.
                 # Windows keeps the unfused native transport and quantization rows.
-                'r4d_rad_ar_rmsnorm_had_quant_i8g_4rank'}
+                'r4d_rad_ar_rmsnorm_had_quant_i8g_4rank',
+                # Radiance 2.12.0's post-norm sandwich forms write peers on the wide transport; Windows
+                # fences their kernels and rows and keeps the host-mailbox exchange.
+                'r4d_rad_ar_rmsnorm_post_had_quant_i8g_2rank', 'r4d_rad_ar_rmsnorm_post_had_quant_i8g_4rank'}
     if len(common.keys() & windows.keys()) != 40 or common.keys() - windows.keys() != windowed:
         errors.append('collective entry coverage changed: review common definitions and Windows windowed exceptions')
     for name in sorted(common.keys() & windows.keys()):

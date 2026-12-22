@@ -166,7 +166,7 @@ int embed_ktqi_args(const RadArgs* a, EmbedKtqiCall* o) {
 int embed_ktqi_host_launch(const RadArgs* a, RadStream s) {
     (void)s;
     EmbedKtqiCall c;
-    memset(&c, 0, sizeof c);   /* no stack garbage in the padding: a recorded launch replays byte for byte */
+    std::memset(&c, 0, sizeof c);   /* clear struct padding so recorded launches replay byte-for-byte */
     const int rc = embed_ktqi_args(a, &c);
     if (rc != RAD_OK) return rc;
     const int W = c.m / 2;

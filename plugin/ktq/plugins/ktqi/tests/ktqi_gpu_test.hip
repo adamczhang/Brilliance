@@ -160,7 +160,8 @@ static Plugin open_plugin(const char* path, const char* op) {
     P.info = inf();
     for (int i = 0; i < cnt(); ++i) {
         const RadKernelInfo* r = at(i);
-        const bool prefill_only = r->name && !std::strcmp(r->name, "ktqi_moe_down_gather");
+        const bool prefill_only = r->name && (!std::strcmp(r->name, "ktqi_moe_down_gather") ||
+                                              !std::strcmp(r->name, "ktqi_moe_down_ragged_gather"));
         const int want_ch = (r->domain == RAD_DOMAIN_DEVICE && !prefill_only) ? 2 : 0;
         if (ch(i) != want_ch) {
             fail(std::string("rad_kernel_chain mismatch on row ") + (r->name ? r->name : "?"));

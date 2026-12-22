@@ -242,20 +242,22 @@ static std::string response_head(int fd) {
     return got.substr(0, got.find("\r\n\r\n"));
 }
 
-/* The transport settings reach the listener: CORS headers are on unless turned off, and a body
- * past --max-body-mib is refused before it is read. */
+/* The transport settings reach the listener: a listed origin is answered with CORS headers unless
+ * they are turned off, and a body past --max-body-mib is refused before it is read. */
 TEST(the_transport_settings_reach_the_listener) {
-    const std::string probe = "GET /health HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+    const std::string probe = "GET /health HTTP/1.1\r\nHost: t\r\nOrigin: https://app.test\r\n"
+                              "Connection: close\r\n\r\n";
     {
-        LiveServer s(4, 1);
+        LiveServer s(4, 1, [](ServerOptions& o) { o.cors_origins = { "https://app.test" }; });
         REQUIRE(s.srv->port() > 0);
         const int fd = s.open(probe);
         REQUIRE(fd >= 0);
-        CHECK(has(response_head(fd), "Access-Control-Allow-Origin: *"));
+        CHECK(has(response_head(fd), "Access-Control-Allow-Origin: https://app.test"));
     }
     {
         LiveServer s(4, 1, [](ServerOptions& o) {
             o.cors = false;
+            o.cors_origins = { "https://app.test" };
             o.max_body_bytes = 64;
         });
         REQUIRE(s.srv->port() > 0);
@@ -356,11 +358,14 @@ Reply ask(LiveServer& s, const std::string& req, bool head_only = false) {
 
 /* With --api-key every route but the probes and the page asks for it, as `Authorization: Bearer`
  * (OpenAI's; the scheme is case-insensitive, RFC 9110) or `X-Api-Key` (Anthropic's), under any
- * capitalisation of the header names. A refusal is a 401 with an error object and the CORS
- * headers a browser needs to read it, and arrives before the body is read: a client sending a
- * large body without the key is answered at once. A preflight needs no key. */
+ * capitalisation of the header names. A refusal is a 401 with an error object and, for a listed
+ * origin, the CORS headers its page needs to read it, and arrives before the body is read: a
+ * client sending a large body without the key is answered at once. A preflight needs no key. */
 TEST(the_api_key_gate_holds_every_route_but_the_probes) {
-    LiveServer s(4, 1, [](ServerOptions& o) { o.api_key = "k"; });
+    LiveServer s(4, 1, [](ServerOptions& o) {
+        o.api_key = "k";
+        o.cors_origins = { "https://app.test" };
+    });
     REQUIRE(s.srv->port() > 0);
     s.sched.hang = false;
     s.sched.reply = "ok";
@@ -369,11 +374,11 @@ TEST(the_api_key_gate_holds_every_route_but_the_probes) {
     };
     for (const char* h : { "", "Authorization: Bearer wrong\r\n", "X-Api-Key: wrong\r\n",
                            "Authorization: k\r\n", "Authorization: Basic k\r\n" }) {
-        const Reply r = ask(get("/v1/models", h));
+        const Reply r = ask(get("/v1/models", std::string("Origin: https://app.test\r\n") + h));
         CHECK_EQ(r.status, 401);
         const json e = json::parse(r.body, nullptr, false);
         CHECK(e.is_object() && e["error"].value("type", "") == "authentication_error");
-        CHECK_EQ(r.header("Access-Control-Allow-Origin"), std::string("*"));
+        CHECK_EQ(r.header("Access-Control-Allow-Origin"), std::string("https://app.test"));
     }
     for (const char* h : { "Authorization: Bearer k\r\n", "X-Api-Key: k\r\n",
                            "authorization: Bearer k\r\n", "x-api-key: k\r\n",
@@ -406,6 +411,7 @@ TEST(the_api_key_gate_holds_every_route_but_the_probes) {
     CHECK(ask("DELETE /sessions/chat-7 HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer k\r\n\r\n")
               .status != 401);
     const Reply pre = ask("OPTIONS /sessions/chat-7 HTTP/1.1\r\nHost: t\r\n"
+                          "Origin: https://app.test\r\n"
                           "Access-Control-Request-Method: DELETE\r\n\r\n");
     CHECK_EQ(pre.status, 204);
     CHECK(has(pre.header("Access-Control-Allow-Methods"), "DELETE"));
@@ -592,11 +598,12 @@ TEST(the_chain_is_walked_right_to_left_and_the_socket_vouches_for_it) {
     CHECK_EQ(attributed_client("::1", "2001:db8::5", lo), std::string("2001:db8::5"));
 }
 
-/* A vouched proxy changes who the log talks about and nothing else. This is the whole attack
- * the peer split exists for: with --trusted-proxy armed on its own loopback, a proxy that is
- * told (or tricked) into forwarding X-Forwarded-For would otherwise hand the loopback guards —
- * the keyless /diagnostics, the admin routes — to any caller it can carry. The guard reads the
- * socket; the named address changes not one answer. */
+/* A vouched proxy changes who the log talks about and never makes anyone the operator. This is the
+ * whole attack the peer split exists for: with --trusted-proxy armed on its own loopback, a proxy
+ * that is told (or tricked) into forwarding X-Forwarded-For would otherwise hand the loopback
+ * guards — the keyless /diagnostics, the admin routes — to any caller it can carry. The guard
+ * reads the socket, and (Brilliance) refuses a request that says it was relayed, vouched or not:
+ * the socket is then the proxy's, and no address the header names is read. */
 TEST(a_vouched_proxy_names_the_caller_without_becoming_the_authority) {
     LiveServer s(4, 1, [](ServerOptions& o) {
         o.diagnostics_json = [] { return std::string(R"({"findings":[]})"); };
@@ -604,14 +611,16 @@ TEST(a_vouched_proxy_names_the_caller_without_becoming_the_authority) {
     });
     REQUIRE(s.srv->port() > 0);
     /* The socket is loopback; the vouched proxy vouches for 203.0.113.7. The log carries the
-     * named address (checked at the unit level above); the guard still answers it as the
-     * socket it is. */
-    CHECK_EQ(ask(s, "GET /diagnostics HTTP/1.1\r\nHost: localhost\r\n"
-                    "X-Forwarded-For: 203.0.113.7\r\n\r\n")
-                 .status,
-             200);
-    /* And the default posture, once: no --trusted-proxy, an X-Forwarded-For from wherever is
-     * simply not read — the same request over the same socket reads the same. */
+     * named address (checked at the unit level above); the guard refuses it, whatever address the
+     * header names, and refuses an unmarked relay on the same socket. */
+    CHECK_EQ(ask(s, "GET /diagnostics HTTP/1.1\r\nHost: localhost\r\n\r\n").status, 403);
+    for (const char* named : { "203.0.113.7", "127.0.0.1" })
+        CHECK_EQ(ask(s, std::string("GET /diagnostics HTTP/1.1\r\nHost: localhost\r\n"
+                                    "X-Forwarded-For: ") + named + "\r\n\r\n")
+                     .status,
+                 403);
+    /* And the default posture, once: no --trusted-proxy, the same request over the same socket
+     * reads the same. */
     LiveServer plain(4, 1, [](ServerOptions& o) {
         o.diagnostics_json = [] { return std::string(R"({"findings":[]})"); };
     });
@@ -619,13 +628,190 @@ TEST(a_vouched_proxy_names_the_caller_without_becoming_the_authority) {
     CHECK_EQ(ask(plain, "GET /diagnostics HTTP/1.1\r\nHost: localhost\r\n"
                         "X-Forwarded-For: 203.0.113.7\r\n\r\n")
                  .status,
-             200);
+             403);
     /* A cross-origin browser through the vouched proxy reads cross-origin exactly as it does
      * without the header: attribution adds no Origin and removes no guard. */
     CHECK_EQ(ask(s, "GET /diagnostics HTTP/1.1\r\nHost: localhost\r\n"
                     "Origin: http://evil.test\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n")
                  .status,
              403);
+}
+
+/* ================================================================== browsers and the operator key */
+
+namespace {
+
+int count_of(const std::string& s, const std::string& what) {
+    int n = 0;
+    for (size_t at = 0; (at = s.find(what, at)) != std::string::npos; at += what.size()) ++n;
+    return n;
+}
+
+/* The `error.type` of a refusal, "" when the body is no error object. */
+std::string error_type(const Reply& r) {
+    const json j = json::parse(r.body, nullptr, false);
+    return j.is_object() && j.contains("error") && j["error"].is_object() ? j["error"].value("type", "")
+                                                                          : std::string();
+}
+
+}  /* namespace */
+
+/* Brilliance: a keyless server takes no request from a page on another origin, a "simple" one that
+ * a browser sends without a preflight included, and says no before it reads the body. Its own
+ * pages, clients that are no browser, and the probes are answered as before. */
+TEST(a_page_on_another_origin_is_refused_before_its_request_runs) {
+    LiveServer s(4, 1);
+    REQUIRE(s.srv->port() > 0);
+    s.sched.hang = false;
+    s.sched.reply = "ok";
+    const std::string body = R"({"prompt":"a"})";
+    for (const char* origin : { "http://evil.test", "https://t.evil.test", "http://t:81", "null", "file://" }) {
+        const std::string o = std::string("Origin: ") + origin + "\r\n";
+        const std::vector<std::string> requests = {
+            post("/tokenize", body, o),
+            "POST /v1/completions HTTP/1.1\r\nHost: t\r\nContent-Type: text/plain\r\n" + o +
+                "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body,
+            "POST /reset_prefix_cache HTTP/1.1\r\nHost: localhost\r\n" + o + "Content-Length: 0\r\n\r\n",
+            "DELETE /sessions/a HTTP/1.1\r\nHost: localhost\r\n" + o + "\r\n",
+            get("/v1/models", o),
+            "OPTIONS /v1/completions HTTP/1.1\r\nHost: t\r\n" + o +
+                "Access-Control-Request-Method: POST\r\n\r\n",
+            /* 100 MB announced and none sent: answered all the same. */
+            "POST /v1/completions HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\n" + o +
+                "Content-Length: 100000000\r\n\r\n",
+        };
+        for (const std::string& req : requests) {
+            const Reply r = ask(s, req);
+            CHECK_EQ(r.status, 403);
+            if (r.status != 403) fprintf(stderr, "    %s: %s\n", origin, req.substr(0, req.find('\r')).c_str());
+            CHECK_EQ(error_type(r), std::string("permission_error"));
+            CHECK_EQ(r.header("Connection"), std::string("close"));
+            CHECK(!has(r.head, "Access-Control-"));
+        }
+        /* The probes and the page answer; the browser keeps the answer from the other page. */
+        for (const char* p : { "/health", "/ping", "/" }) {
+            const Reply r = ask(s, get(p, o));
+            CHECK_EQ(r.status, 200);
+            CHECK(!has(r.head, "Access-Control-"));
+        }
+    }
+    for (const char* o : { "", "Origin: http://t\r\n", "Origin: http://T\r\n" }) {
+        const Reply r = ask(s, post("/tokenize", body, o));
+        CHECK_EQ(r.status, 200);
+        CHECK(!has(r.head, "Access-Control-"));
+    }
+}
+
+/* --cors-origin: the listed origins, exactly, with the origin itself in the answer and never `*`. */
+TEST(a_listed_origin_is_served_and_its_near_misses_are_not) {
+    LiveServer s(4, 1, [](ServerOptions& o) {
+        o.cors_origins = { "https://app.test", "http://127.0.0.1:3000" };
+        o.max_body_bytes = 4096;
+        o.diagnostics_json = [] { return std::string(R"({"findings":[]})"); };
+    });
+    REQUIRE(s.srv->port() > 0);
+    const std::string body = R"({"prompt":"a"})", acao = "Access-Control-Allow-Origin";
+    for (const char* origin : { "https://app.test", "http://127.0.0.1:3000" }) {
+        const std::string o = std::string("Origin: ") + origin + "\r\n";
+        const Reply r = ask(s, post("/tokenize", body, o));
+        CHECK_EQ(r.status, 200);
+        CHECK_EQ(r.header(acao), std::string(origin));
+        CHECK_EQ(r.header("Vary"), std::string("Origin"));
+        const Reply pre = ask(s, "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: t\r\n" + o +
+                                     "Access-Control-Request-Method: POST\r\n"
+                                     "Access-Control-Request-Headers: authorization, x-stainless-os\r\n\r\n");
+        CHECK_EQ(pre.status, 204);
+        CHECK_EQ(pre.header(acao), std::string(origin));
+        CHECK_EQ(pre.header("Access-Control-Allow-Headers"), std::string("authorization, x-stainless-os"));
+        CHECK(has(pre.header("Access-Control-Allow-Methods"), "DELETE"));
+        CHECK(!pre.header("Access-Control-Max-Age").empty());
+        /* The refusals a page must be able to read carry the header once: a browser takes two for none. */
+        CHECK_EQ(count_of(ask(s, get("/no-such-route", o)).head, acao), 1);
+        const Reply big = ask(s, post("/v1/completions", std::string(8192, 'x'), o));
+        CHECK_EQ(big.status, 413);
+        CHECK_EQ(count_of(big.head, acao), 1);
+    }
+    for (const char* origin : { "http://app.test", "https://app.test:8443", "https://app.test.evil.test",
+                                "https://evil-app.test", "http://127.0.0.1:30000", "http://localhost:3000", "null" }) {
+        const Reply r = ask(s, post("/tokenize", body, std::string("Origin: ") + origin + "\r\n"));
+        CHECK_EQ(r.status, 403);
+        CHECK(!has(r.head, acao));
+    }
+    const Reply plain = ask(s, post("/tokenize", body));
+    CHECK_EQ(plain.status, 200);
+    CHECK(!has(plain.head, acao));
+    /* Listed to use the server, not to run it: the operator's routes still refuse its pages. */
+    const std::string diag = "GET /diagnostics HTTP/1.1\r\nHost: localhost\r\n";
+    CHECK_EQ(ask(s, diag + "\r\n").status, 403);
+    CHECK_EQ(ask(s, diag + "Origin: https://app.test\r\n\r\n").status, 403);
+}
+
+/* With an API key the key decides, as it did: its holder is served whatever page it is on. Only a
+ * listed origin gets the headers a browser asks for, so another site's page still reads nothing. */
+TEST(an_api_key_holder_is_served_whatever_its_origin) {
+    LiveServer s(4, 1, [](ServerOptions& o) { o.api_key = "k"; });
+    REQUIRE(s.srv->port() > 0);
+    const std::string body = R"({"prompt":"a"})", evil = "Origin: http://evil.test\r\n";
+    CHECK_EQ(ask(s, post("/tokenize", body, evil)).status, 401);
+    const Reply r = ask(s, post("/tokenize", body, evil + "Authorization: Bearer k\r\n"));
+    CHECK_EQ(r.status, 200);
+    CHECK(!has(r.head, "Access-Control-"));
+    CHECK_EQ(ask(s, "OPTIONS /tokenize HTTP/1.1\r\nHost: t\r\n" + evil +
+                        "Access-Control-Request-Method: POST\r\n\r\n").status, 403);
+}
+
+/* A server with an operator key and no API key: inference stays keyless, and the operator's routes
+ * take the key by either header and from any address or relay. The address alone, a relay's client
+ * and another origin's page get nothing. */
+TEST(the_operator_key_guards_the_operator_routes_and_leaves_inference_keyless) {
+    auto diag = [](ServerOptions& o) {
+        o.diagnostics_json = [] { return std::string(R"({"findings":[]})"); };
+    };
+    /* /reset_prefix_cache answers 501 past its guard: the fake scheduler has no prefix cache. */
+    auto reset = [](const std::string& headers, const char* host = "localhost") {
+        return std::string("POST /reset_prefix_cache HTTP/1.1\r\nHost: ") + host + "\r\n" + headers +
+               "Content-Length: 0\r\n\r\n";
+    };
+    auto read = [](const std::string& headers) {
+        return "GET /diagnostics HTTP/1.1\r\nHost: localhost\r\n" + headers + "\r\n";
+    };
+    const std::string body = R"({"prompt":"a"})", xff = "X-Forwarded-For: 203.0.113.7\r\n";
+    {
+        LiveServer s(4, 1, [&](ServerOptions& o) { diag(o); o.operator_key = "op"; });
+        REQUIRE(s.srv->port() > 0);
+        for (const char* h : { "", "Authorization: Bearer wrong\r\n", "X-Api-Key: wrong\r\n", "Authorization: op\r\n" }) {
+            const Reply r = ask(s, reset(h));
+            CHECK_EQ(r.status, 401);
+            CHECK_EQ(error_type(r), std::string("authentication_error"));
+            CHECK_EQ(ask(s, read(h)).status, 401);
+        }
+        for (const std::string h : { "Authorization: Bearer op\r\n", "X-Api-Key: op\r\n" }) {
+            CHECK_EQ(ask(s, reset(h)).status, 501);
+            CHECK_EQ(ask(s, reset(h, "public.example")).status, 501);
+            CHECK_EQ(ask(s, reset(h + xff)).status, 501);
+            CHECK_EQ(ask(s, reset(h + "Origin: http://localhost\r\n")).status, 501);
+            CHECK_EQ(ask(s, reset(h + "Origin: http://evil.test\r\n")).status, 403);
+            CHECK_EQ(ask(s, read(h)).status, 200);
+        }
+        CHECK_EQ(ask(s, reset(xff)).status, 403);
+        CHECK_EQ(ask(s, reset("", "public.example")).status, 403);
+        CHECK_EQ(ask(s, post("/tokenize", body)).status, 200);
+        CHECK_EQ(ask(s, post("/tokenize", body, xff)).status, 200);
+    }
+    {
+        /* No key at all: no guarded reads or changes over HTTP. A relay that marks nothing and
+         * writes its own Host sends exactly the first request here. */
+        LiveServer s(4, 1, diag);
+        REQUIRE(s.srv->port() > 0);
+        const Reply r = ask(s, reset(""));
+        CHECK_EQ(r.status, 403);
+        CHECK(has(r.body, "operator-key-env"));
+        CHECK_EQ(ask(s, reset("Authorization: Bearer op\r\n")).status, 403);
+        CHECK_EQ(ask(s, read("")).status, 403);
+        for (const char* h : { "Via: 1.1 opencast-ttc\r\n", "Forwarded: for=127.0.0.1\r\n", "X-Real-IP: 127.0.0.1\r\n" })
+            CHECK_EQ(ask(s, read(h)).status, 403);
+        CHECK_EQ(ask(s, post("/tokenize", body, xff)).status, 200);
+    }
 }
 
 /* A 401 from the key gate ends the connection. The refused request's body was never read, and
@@ -1060,6 +1246,19 @@ TEST(a_realtime_message_over_the_bound_closes_the_socket) {
         }
         return got;
     };
+    /* Brilliance: a browser opens a socket to any host with no preflight, so another origin's page
+     * is refused at the upgrade; the server's own page is not. */
+    const std::pair<const char*, const char*> pages[] = {
+        { "http://evil.test", " 403 " }, { "null", " 403 " }, { "http://t", " 101 " } };
+    for (const auto& [origin, answer] : pages) {
+        const int up = dial(srv->port(), 2);
+        REQUIRE(up >= 0);
+        CHECK(send_all(up, std::string("GET /v1/realtime HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\n"
+                                       "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                                       "Sec-WebSocket-Version: 13\r\nOrigin: ") + origin + "\r\n\r\n"));
+        CHECK(has(response_head(up), answer));
+        sock_close(up);
+    }
     const int fd = dial(srv->port(), 2);
     REQUIRE(fd >= 0);
     CHECK(send_all(fd, "GET /v1/realtime HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\n"

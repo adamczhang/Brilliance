@@ -233,7 +233,9 @@ private:
             paint();
             return 0;
         case WM_TIMER:
-            if (wparam == Poll) poll();
+            // MessageBoxW runs a nested message loop. Leave companion events
+            // queued until the dialog has finished using its owner window.
+            if (wparam == Poll && !prompt_open_) poll();
             if (wparam == NoticeExpiry) finish_notice();
             return 0;
         case WM_CLOSE:
@@ -460,7 +462,11 @@ private:
     void notify(const std::wstring& error) {
         auto detail = error + L"\n\nDashboard log:\n" + (package_.state() / L"companion.log").wstring();
         trace(package_, mode_, L"ERROR " + detail);
-        if (mode_.empty()) show_error(window_, detail);
+        if (mode_.empty() && !prompt_open_) {
+            prompt_open_ = true;
+            show_error(window_, detail);
+            prompt_open_ = false;
+        }
     }
 
     void request_quit() {
@@ -487,9 +493,12 @@ private:
     }
 
     void confirm_download_quit() {
+        prompt_open_ = true;
+        activate();
         const int choice = MessageBoxW(window_,
             L"Cancel the download and close Brilliance? The partial files can resume next time.",
             L"Brilliance Desktop", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+        prompt_open_ = false;
         if (choice == IDYES) {
             send_quit(true);
         } else {
@@ -704,6 +713,7 @@ private:
     bool ready_ = false;
     bool loaded_ = false;
     bool closing_ = false;
+    bool prompt_open_ = false;
     bool failed_ = false;
     bool quit_failed_ = false;
     bool reopen_ = false;

@@ -41,6 +41,7 @@ static const Shape SHAPES[] = {
     { "gate_up", 34816, 5120, true }, { "down", 5120, 17408, false }, { "gdn_qkv", 10240, 5120, false },
     { "gdn_z", 6144, 5120, false }, { "attn_qg", 12288, 5120, false }, { "attn_k", 1024, 5120, false },
     { "attn_v", 1024, 5120, false }, { "attn_o", 5120, 6144, false }, { "ssm_out", 5120, 6144, false },
+    { "muse_kv1", 256, 6656, false }, { "muse_kv2", 128, 6656, false }, { "muse_o2", 6656, 2048, false },
 };
 
 static uint64_t RNG = 0x9E3779B97F4A7C15ull;
@@ -159,7 +160,8 @@ int main(int argc, char** argv) {
                 const int wgs = cbs_ * (T > 16 ? (T + 63) / 64 : 1);   // a slice's workgroups (the slab form's rows of 64)
                 int ksn = ((T > 16 ? 320 : 512) + wgs - 1) / wgs;   // nt.c KTQI_KS_WG_MT / KTQI_KS_WG
                 if (T <= 16 && ksn > 1 && wgs * ksn >= 505 && wgs * (ksn - 1) >= 384) --ksn;
-                ksn = std::min(std::min(ksn, nkb / (T > 16 ? 5 : cbs_ >= 16 ? 6 : 4)), 32);   // KTQI_KS_MT_BLOCKS / KTQI_KS_DEC_BLOCKS
+                const int min_blocks = wgs <= 2 ? 2 : (T > 16 ? 5 : cbs_ >= 16 ? 6 : 4);
+                ksn = std::min(std::min(ksn, nkb / min_blocks), 32);   // KTQI_KS_NARROW_BLOCKS / MT / DEC
                 if (ksn < 2) ksn = 1;
                 const auto off = run(T, 1, 1)[0];
                 const auto on = run(T, 0, 20);

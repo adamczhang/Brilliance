@@ -64,7 +64,7 @@ struct DocPage {
 using DocPages = std::vector<DocPage>;
 
 enum class DocError { None, NoReader, Password, Security, Format, TooManyPages, Page, Timeout,
-                      Crashed, Internal };
+                      Crashed, Internal, Busy /* Brilliance: the media budget is full */ };
 
 class DocReader {
 public:

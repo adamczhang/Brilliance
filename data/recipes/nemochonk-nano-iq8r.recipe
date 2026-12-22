@@ -23,9 +23,10 @@
 # one bf16 scale a row, each 128 of K rotated by the unnormalised Hadamard before rounding
 # (transform=fwht128). Round to nearest with a scale search; no calibration data is read.
 #
-# arch/mistrallarge5 declares the latent-norm output and the shared expert's product without the
-# int8 pair, so blk.*.ffn_latent_out.weight and blk.*.ffn_down_shexp.weight cannot be int8 and are
-# left out.
+# arch/mistrallarge5 declares the latent-norm output without the int8 pair, so
+# blk.*.ffn_latent_out.weight cannot be int8 and is left out. blk.*.ffn_down_shexp.weight is left
+# bf16 by this recipe; the plugin also serves it as int8 (the shared expert's product gets its
+# int8 pair on an int8 trunk).
 #
 # Kept as the checkpoint holds them: the routed experts (MXFP4), the router, the norms and
 # scalars, the indexer's attn_idx_wkw (a bf16 LinearQ by design), the MTP head's linears, the

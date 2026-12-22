@@ -306,9 +306,10 @@ int Server::speech_request(const json& body, const std::string& text,
             if (left < hop)
                 return fail(err_bad(at + ".audio", "the references are longer than this model "
                                                    "takes"));
-            if (mm::decode_audio(bytes.data(), bytes.size(), (int32_t)info.ref_rate, left + 1,
-                                 &pcm, &dwhy) < 0)
-                return fail(err_bad(at + ".audio", "the clip could not be used: " + dwhy));
+            const int ds = mm::decode_audio(bytes.data(), bytes.size(), (int32_t)info.ref_rate,
+                                            left + 1, &pcm, &dwhy);
+            if (ds < 0)
+                return fail(err_media(ds, at + ".audio", "the clip could not be used: " + dwhy));
             if (add_ref(at, std::move(pcm), e["text"].get<std::string>()) < 0) return -1;
         }
         if (refs.empty()) r->ref_cu.clear(), r->ref_len.clear();
@@ -338,10 +339,11 @@ int Server::speech_request(const json& body, const std::string& text,
                                              "' could not be read"));
         std::vector<float> pcm;
         std::string dwhy;
-        if (mm::decode_audio(bytes.data(), bytes.size(), (int32_t)info.ref_rate,
-                             info.ref_max_samples + 1, &pcm, &dwhy) < 0)
-            return fail(err_bad("voice", "the voice library's clip for '" + name +
-                                             "' could not be used: " + dwhy));
+        const int ds = mm::decode_audio(bytes.data(), bytes.size(), (int32_t)info.ref_rate,
+                                        info.ref_max_samples + 1, &pcm, &dwhy);
+        if (ds < 0)
+            return fail(err_media(ds, "voice", "the voice library's clip for '" + name +
+                                                   "' could not be used: " + dwhy));
         r->ref_cu.assign(1, 0);
         if (add_ref("voice", std::move(pcm), said->second) < 0) return -1;
     }
@@ -704,10 +706,12 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
                 return error_response(err_bad("voice", "the voice library's clip for '" + name +
                                                            "' could not be read"), req.peer);
             std::string dwhy;
-            if (mm::decode_audio(bytes.data(), bytes.size(), (int32_t)info.ref_rate,
-                                 info.ref_max_samples + 1, &lib_held.samples, &dwhy) < 0)
-                return error_response(err_bad("voice", "the voice library's clip for '" + name +
-                                                           "' could not be used: " + dwhy),
+            const int ds = mm::decode_audio(bytes.data(), bytes.size(), (int32_t)info.ref_rate,
+                                            info.ref_max_samples + 1, &lib_held.samples, &dwhy);
+            if (ds < 0)
+                return error_response(err_media(ds, "voice", "the voice library's clip for '" +
+                                                                 name + "' could not be used: " +
+                                                                 dwhy),
                                       req.peer);
             lib_held.text = said->second;
             have_lib_held = true;

@@ -43,6 +43,7 @@ The full text of each licence is at `/terms/licenses` on this server.
 | Nemotron 3.5 Rerank 8B (rerank) | OpenMDW 1.1 | None |
 | Nemotron 3.5 Bolt E4B | OpenMDW 1.1, with Apache 2.0 for the Google Gemma 4 base | None |
 | Nemotron 3.5 Bolt 74B-A9B | OpenMDW 1.1 | None |
+| Nemotron Cascade 3 30B | OpenMDW 1.1 | None |
 | Gemma 4 31B and 12B | Apache 2.0 | None |
 | Qwen3.6-35B-A3B | Apache 2.0 | None |
 | Ornith 1.5 | MIT, with Apache 2.0 for the 122B DFlash2 drafter | None |
@@ -58,6 +59,7 @@ The full text of each licence is at `/terms/licenses` on this server.
 | Hy4-flash | Tencent Hy License 1.0 | Yes, below: a separate licence for large Model-as-a-Service businesses; the licence and notices kept with copies |
 | ERNIE-5.5-Flash-Preview | Apache 2.0 | None |
 | GLM-5.3-Flash | MIT | None |
+| NemoSand Nano H385 Q8_0 | Mistral 5 Ecosystem, DeepSeek MIT and MITNC-1.0 | See the component restrictions below |
 | NemoChonk Nano 95B-A7B Preview | Mistral 5 Ecosystem Open-Weight License | See below for commercial licensing and notice requirements |
 | NemoChonk Flash 422B-A24B Preview | Mistral 5 Ecosystem Open-Weight License | See below for commercial licensing and notice requirements |
 | Mistral Medium 3.5 | Modified MIT License (Mistral AI) | Yes, below: no rights for a company whose monthly revenue exceeds US$20 million; the attribution and permission notice kept with copies |
@@ -470,9 +472,17 @@ What it means in practice:
 
 By using Hy4-flash here you agree to its licence.
 
+## NemoSand Nano H385 Q8_0
+
+Read the combined notices at /terms/licenses/nemosand before use. The Mistral 5 Ecosystem
+terms below apply to the backbone, including commercial licensing requirements. Keep the
+DeepSeek MIT notice for the table. RNA4219's MITNC-1.0 covers the adapter and derivatives.
+Preserve the complete notice and Section 2 exclusion on redistribution. That section excludes
+Anthropic, its affiliates and specified parties acting on their behalf. See the full text for scope.
+
 ## NemoChonk Nano and Flash
 
-The Mistral 5 Ecosystem Open-Weight License applies to Nano (IQ8R and KTQ) and Flash (IQ8R). Read the full licence at
+The Mistral 5 Ecosystem Open-Weight License applies to Nano (IQ8R and KTQ) and Flash (IQ8R and IQ3R-S). Read the full licence at
 `/terms/licenses/mistral-5-ecosystem` before serving it. Sections 1 to 3 set out when you must
 keep the notices and when you need a separate commercial licence from Mistral.
 

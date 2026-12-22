@@ -133,7 +133,9 @@ class CatalogFamilyTests(unittest.TestCase):
                     expected.remove("    num-speculative-tokens: 0")
                     expected.extend(["    kv-cache-dtype: fp8", "    num-speculative-tokens: 5",
                                      "    draft-coupling: on", "    draft-depth: fixed",
-                                     "    draft-verify: traversal", "    checkpoint-draft-window: true"])
+                                     "    draft-verify: traversal", "    checkpoint-draft-window: true",
+                                     "    draft-hybrid: off    # Radiance 2.12.0 turns it on by default; "
+                                     "these proofs ran without it"])
                     if tp == 4:
                         expected[expected.index("    host-pool-mib: 36864")] = "    host-pool-mib: 45056"
                         expected[expected.index("    expert-ram-mib: 24576")] = "    expert-ram-mib: 8192"

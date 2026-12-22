@@ -7,8 +7,8 @@
 /* rows.c -- ktqi, the gfx1201 kernel library for KTQ's dense linear (ktqi_dense): its identity, its rows, the
  * shape hook.
  *
- * Two rows of ktqi_dense, one launch (nt.c picks the path), one stored weight form (the same layout hooks), and
- * ktqi_actq (version 3: the producer-side A8 quantiser, AQ):
+ * Two rows of ktqi_dense, one launch (nt.c selects the path), one stored weight form (shared layout hooks),
+ * and ktqi_actq (interface version 10: producer-side A8 activation quantizer):
  *   ktqi_gemm_nt     act f16, codebook mad: the f16 WMMA kernel (nt_pass; T2 from 512 rows)
  *   ktqi_gemm_nt_a8  act a8t / a8g128 .. a8g1024, codebook mad: the A8 path (ktqi_a8.h) at launches
  *                     of 129 real rows or more, nt_pass below; mad at a8g128 and 1 .. 8 rows: the byte-sum GEMV
@@ -101,6 +101,16 @@ static const RadConstraint c_aq[] = {
     RAD_CLE("planes", KTQI_AQ_MAX_PLANES),
 };
 #define N_AQ (int)(sizeof c_aq / sizeof c_aq[0])
+
+/* ktqi_nt_prep: K in 128s, 1 .. KTQI_PREP_MAX_PLANES planes */
+static const RadConstraint c_prep[] = {
+    RAD_CGE("M", 1),
+    RAD_CGE("K", 128),
+    RAD_CDIV("K", 128),
+    RAD_CGE("planes", 1),
+    RAD_CLE("planes", KTQI_PREP_MAX_PLANES),
+};
+#define N_PREP (int)(sizeof c_prep / sizeof c_prep[0])
 
 /* ktqi_rerank: the device row's candidate ceiling, K and N in 128s */
 static const RadConstraint c_rr[] = {
@@ -205,10 +215,68 @@ static const RadConstraint c_moe_dn4[] = {
     RAD_CGE("top_k", 1),
 };
 #define N_MOE_DN4 (int)(sizeof c_moe_dn4 / sizeof c_moe_dn4[0])
+static const RadConstraint c_moe_up4[] = {
+    RAD_CGE("M", 1),
+    RAD_CIN("codebook", "mad"),
+    RAD_CIN("act", "relu2"),
+    RAD_CGE("K", 128),
+    RAD_CDIV("K", 128),
+    RAD_CGE("N", 128),
+    RAD_CDIV("N", 128),
+    RAD_CGE("N_1", 128),
+    RAD_CDIV("N_1", 128),
+    RAD_CGE("N_2", 128),
+    RAD_CDIV("N_2", 128),
+    RAD_CGE("N_3", 128),
+    RAD_CDIV("N_3", 128),
+    RAD_CGE("n_expert", 1),
+    RAD_CGE("top_k", 1),
+};
+#define N_MOE_UP4 (int)(sizeof c_moe_up4 / sizeof c_moe_up4[0])
 
-/* rows 0 .. 3 are the dense, quant and rerank rows above; 4 .. 7 the embedding gathers (embed_tq and embed_ktqi, device
- * then host) */
-#define KTQI_N_DENSE_ROWS 4
+static const RadConstraint c_moe_up_rk[] = {
+    RAD_CGE("M", 1),
+    RAD_CIN("codebook", "mad"),
+    RAD_CIN("act", "relu2"),
+    RAD_CGE("K", 128),
+    RAD_CDIV("K", 128),
+    RAD_CGE("N", 128),
+    RAD_CDIV("N", 128),
+    RAD_CGE("n_expert", 1),
+    RAD_CGE("top_k", 1),
+    RAD_CGE("chunk_exp", 1),
+};
+#define N_MOE_UP_RK (int)(sizeof c_moe_up_rk / sizeof c_moe_up_rk[0])
+static const RadConstraint c_moe_dn_rk[] = {
+    RAD_CGE("M", 1),
+    RAD_CIN("codebook", "mad"),
+    RAD_CGE("K", 128),
+    RAD_CDIV("K", 128),
+    RAD_CGE("N", 128),
+    RAD_CDIV("N", 128),
+    RAD_CGE("n_expert", 1),
+    RAD_CGE("top_k", 1),
+    RAD_CGE("chunk_exp", 1),
+};
+#define N_MOE_DN_RK (int)(sizeof c_moe_dn_rk / sizeof c_moe_dn_rk[0])
+static const RadConstraint c_moe_dn_rkg[] = {
+    RAD_CGE("M", 1),
+    RAD_CGE("K", 128),
+    RAD_CDIV("K", 128),
+    RAD_CGE("N", 128),
+    RAD_CDIV("N", 128),
+    RAD_CGE("n_expert", 1),
+    RAD_CGE("top_k", 1),
+    RAD_CGE("chunk_exp", 1),
+    RAD_CGE("m", 2),
+    RAD_CLE("m", 128),
+    RAD_CDIV("m", 2),
+};
+#define N_MOE_DN_RKG (int)(sizeof c_moe_dn_rkg / sizeof c_moe_dn_rkg[0])
+
+/* rows 0 .. 4 are the dense, quant, rerank, and multi-suh prep rows; 5 .. 8 the embedding gathers (embed_tq and
+ * embed_ktqi, device then host) */
+#define KTQI_N_DENSE_ROWS 5
 
 static const RadKernelInfo k_rows[] = {
     {
@@ -247,7 +315,7 @@ static const RadKernelInfo k_rows[] = {
     },
     {
         .name = "ktqi_actq", .op = KTQI_OP_ACTQ, .family = "quant",
-        .computes = "KTQ's A8 activation quantiser for up to six consumers of one x (ktqi_abi.h version 7): per row "
+        .computes = "KTQ A8 activation quantizer for up to six consumers of one x (ktqi_abi.h version 10): per row "
                     "and consumer i, x x s_i rotated (128 points), one f32 scale a 128 inputs, int8 -- the dense op's own "
                     "a8g128 planes, byte for byte, packed per row as [planes][K] int8 then [planes][K / 128] f32; with pre "
                     "rmsnorm / silu_mul / gelu_mul / mul / sigmoid_mul of the producer's bf16 output (libr4d's arithmetic), "
@@ -272,6 +340,18 @@ static const RadKernelInfo k_rows[] = {
         .constraints = c_rr, .n_constraints = N_RR,
         .launch = ktqi_rerank_launch, .opd_shape = ktqi_rerank_shape,
         .layout = ktqi_nt_layout, .relayout = ktqi_nt_relayout, .unrelayout = ktqi_nt_unrelayout,
+    },
+    {
+        .name = "ktqi_nt_prep", .op = KTQI_OP_PREP, .family = "quant",
+        .computes = "KTQ single-read multi-suh f16 input rotation for up to six dense consumers sharing one x: "
+                    "reads each (row, 128-K block) of x once and writes f16(had128(f16(x * s_i)) / sqrt(128)) "
+                    "for each plane i into [M, planes * K] f16, consumed by ktqi_dense via aq",
+        .shape = "any M; K % 128; planes 1 .. 6",
+        .dtypes = "x f16 or bf16; s0 .. s5 f16; out f16",
+        .domain = RAD_DOMAIN_DEVICE, .priority = 100,
+        .constraints = c_prep, .n_constraints = N_PREP,
+        .launch = ktqi_prep_launch, .opd_shape = ktqi_prep_shape,
+        .layout = ktqi_prep_layout, .relayout = ktqi_prep_relayout, .unrelayout = ktqi_prep_unrelayout,
     },
     {
         .name = "embed_tq_gather", .op = EMBED_TQ_OP, .family = "vocab",
@@ -382,6 +462,18 @@ static const RadKernelInfo k_rows[] = {
         .unrelayout = ktqi_moe_dn4_unrelayout,
     },
     {
+        .name = "ktqi_moe_up_mod4", .op = KTQI_OP_MOE_UP4, .family = "moe",
+        .computes = "four-class routed experts' ungated up over ktqi records (e mod 4, act = relu2, width-sharded ETP)",
+        .shape = "any M; K % 128, N_q % 128; four classes e mod 4; rates 0.125 .. 8",
+        .dtypes = "ktqi (the rate in the dtype slot, codebook= mad); a f16 or bf16; h f16",
+        .domain = RAD_DOMAIN_DEVICE, .priority = 100,
+        .constraints = c_moe_up4, .n_constraints = N_MOE_UP4,
+        .init = ktqi_moe_init, .fini = ktqi_moe_fini,
+        .launch = ktqi_moe_up4_launch, .scratch = ktqi_moe_up4_scratch,
+        .layout = ktqi_moe_up4_layout, .relayout = ktqi_moe_up4_relayout, .opd_shape = ktqi_moe_up4_shape,
+        .unrelayout = ktqi_moe_up4_unrelayout,
+    },
+    {
         .name = "ktqi_moe_down_gather", .op = KTQI_OP_MOE_DNG, .family = "moe",
         .computes = "routed experts' down + deterministic int32 fixed-point gather + optional shared expert and "
                     "HyperConn write over ktqi records (eliminates [T, N] intermediate expert buffer)",
@@ -393,6 +485,43 @@ static const RadKernelInfo k_rows[] = {
         .launch = ktqi_moe_dng_launch, .scratch = ktqi_moe_dng_scratch,
         .layout = ktqi_moe_dng_layout, .relayout = ktqi_moe_dng_relayout, .opd_shape = ktqi_moe_dng_shape,
         .unrelayout = ktqi_moe_dng_unrelayout,
+    },
+    {
+        .name = "ktqi_moe_up_ragged", .op = KTQI_OP_MOE_UP_RK, .family = "moe",
+        .computes = "Ragged-KTQ-v1 routed experts ungated up over up to 8 self-describing U8 chunk blobs "
+                    "(per-expert W_e <= N, clamped relu2, optional h_rot via dn chunks)",
+        .shape = "any M; K % 128, N % 128; chunk_exp >= 1, up to 8 chunks; rates 0.125 .. 8",
+        .dtypes = "ktqi ragged U8 chunk blobs (rate in dtype, codebook= mad); a f16 or bf16; h f16",
+        .domain = RAD_DOMAIN_DEVICE, .priority = 100,
+        .constraints = c_moe_up_rk, .n_constraints = N_MOE_UP_RK,
+        .init = ktqi_moe_init, .fini = ktqi_moe_fini,
+        .launch = ktqi_moe_uprk_launch, .scratch = ktqi_moe_uprk_scratch,
+        .opd_shape = ktqi_moe_uprk_shape,
+    },
+    {
+        .name = "ktqi_moe_down_ragged", .op = KTQI_OP_MOE_DN_RK, .family = "moe",
+        .computes = "Ragged-KTQ-v1 routed experts down over up to 8 self-describing U8 chunk blobs "
+                    "(per-expert W_e <= K, optional h_rot)",
+        .shape = "any M; K % 128, N % 128; chunk_exp >= 1, up to 8 chunks; rates 0.125 .. 8",
+        .dtypes = "ktqi ragged U8 chunk blobs (rate in dtype, codebook= mad); h f16; y bf16",
+        .domain = RAD_DOMAIN_DEVICE, .priority = 100,
+        .constraints = c_moe_dn_rk, .n_constraints = N_MOE_DN_RK,
+        .init = ktqi_moe_init, .fini = ktqi_moe_fini,
+        .launch = ktqi_moe_dnrk_launch, .scratch = ktqi_moe_dnrk_scratch,
+        .opd_shape = ktqi_moe_dnrk_shape,
+    },
+    {
+        .name = "ktqi_moe_down_ragged_gather", .op = KTQI_OP_MOE_DN_RKG, .family = "moe",
+        .computes = "Ragged-KTQ-v1 routed experts down + deterministic int32 fixed-point gather + "
+                    "optional shared expert and HyperConn write over up to 8 chunk blobs "
+                    "(eliminates [T, N] intermediate expert buffer)",
+        .shape = "any M; K % 128, N % 128; chunk_exp >= 1, up to 8 chunks; hc_n 0..8; m even 2..128",
+        .dtypes = "ktqi ragged U8/U32 chunk blobs (codebook mad); x f16; ew f32/bf16; sout/sgate/hc_inj/y/hc_h bf16",
+        .domain = RAD_DOMAIN_DEVICE, .priority = 100,
+        .constraints = c_moe_dn_rkg, .n_constraints = N_MOE_DN_RKG,
+        .init = ktqi_moe_init, .fini = ktqi_moe_fini,
+        .launch = ktqi_moe_dnrkg_launch, .scratch = ktqi_moe_dnrkg_scratch,
+        .opd_shape = ktqi_moe_dnrkg_shape,
     },
     {
         .name = "ref_moe_ktqi_gate_up", .op = KTQI_OP_MOE_GU, .family = "moe",
@@ -433,6 +562,30 @@ static const RadKernelInfo k_rows[] = {
         .domain = RAD_DOMAIN_HOST, .priority = 0,
         .constraints = c_moe_dn4, .n_constraints = N_MOE_DN4,
         .launch = ktqi_moe_ref_down4, .opd_shape = ktqi_moe_dn4_shape,
+    },
+    {
+        .name = "ref_moe_ktqi_up_mod4", .op = KTQI_OP_MOE_UP4, .family = "moe",
+        .computes = "the host reference (moe_ref.c): four-class ungated up",
+        .shape = "as the device row", .dtypes = "the container's planes (record u32, scales f16)",
+        .domain = RAD_DOMAIN_HOST, .priority = 0,
+        .constraints = c_moe_up4, .n_constraints = N_MOE_UP4,
+        .launch = ktqi_moe_ref_up4, .opd_shape = ktqi_moe_up4_shape,
+    },
+    {
+        .name = "ref_moe_ktqi_up_ragged", .op = KTQI_OP_MOE_UP_RK, .family = "moe",
+        .computes = "the host reference (moe_ref.c): ragged-ktq-v1 ungated up",
+        .shape = "as the device row", .dtypes = "ragged U8 chunk blobs (ktqi_ragged_abi.h)",
+        .domain = RAD_DOMAIN_HOST, .priority = 0,
+        .constraints = c_moe_up_rk, .n_constraints = N_MOE_UP_RK,
+        .launch = ktqi_moe_ref_up_rk, .opd_shape = ktqi_moe_uprk_shape,
+    },
+    {
+        .name = "ref_moe_ktqi_down_ragged", .op = KTQI_OP_MOE_DN_RK, .family = "moe",
+        .computes = "the host reference (moe_ref.c): ragged-ktq-v1 down",
+        .shape = "as the device row", .dtypes = "ragged U8 chunk blobs (ktqi_ragged_abi.h)",
+        .domain = RAD_DOMAIN_HOST, .priority = 0,
+        .constraints = c_moe_dn_rk, .n_constraints = N_MOE_DN_RK,
+        .launch = ktqi_moe_ref_dn_rk, .opd_shape = ktqi_moe_dnrk_shape,
     },
     {
         .name = "host_embed_lookup_packed", .op = EMBED_PACKED_OP, .family = "vocab",
@@ -496,6 +649,7 @@ int ktqi_check_kfd_topology(const char* root) {
 }
 
 int rad_plugin_open(void) {
+    ktqi_ks_env_init();
     ktqi_moe_env_init();
     return ktqi_check_kfd_topology("/sys/class/kfd/kfd/topology/nodes");
 }
@@ -506,7 +660,7 @@ static const char* const k_opt_ksn_vals[]  = { "auto", "1", "2", "4", "8" };
 
 static const RadOptionSpec k_options[] = {
     { "moe-h-a8", RAD_OPT_ENUM, "auto", k_opt_h_a8_vals, 3,
-      "fuse a8g128 into MoE gate_up/up h_rot=1 epilogue (auto follows KTQI_MOE_H_A8)" },
+      "fuse a8g128 into MoE I8 prefill h_rot=1 epilogue (auto follows KTQI_MOE_H_A8, default on)" },
     { "moe-mode", RAD_OPT_ENUM, "auto", k_opt_mode_vals, 4,
       "MoE matmul backend override (auto follows KTQI_MOE_MODE)" },
     { "moe-i8-wide-mult", RAD_OPT_INT, "16", NULL, 0,
@@ -522,15 +676,19 @@ const RadOptionSpec* rad_plugin_option_at(int i) {
     return (i < 0 || i >= rad_plugin_option_count()) ? NULL : &k_options[i];
 }
 
-int                rad_kernel_schema_count(void) { return ktqi_schema_count() + 4 + ktqi_moe_schema_count(); }
+int                rad_kernel_schema_count(void) { return ktqi_schema_count() + 5 + ktqi_moe_schema_count() + 1; }
 const RadOpSchema* rad_kernel_schema_at(int i) {
     const int n = ktqi_schema_count();
+    const int nm = ktqi_moe_schema_count();
     if (i < n) return ktqi_schema_at(i);
     if (i == n) return ktqi_rerank_schema();
-    if (i == n + 1) return embed_tq_schema();
-    if (i == n + 2) return embed_ktqi_schema();
-    if (i == n + 3) return embed_packed_schema();
-    return ktqi_moe_schema_at(i - n - 4);
+    if (i == n + 1) return ktqi_prep_schema();
+    if (i == n + 2) return embed_tq_schema();
+    if (i == n + 3) return embed_ktqi_schema();
+    if (i == n + 4) return embed_packed_schema();
+    if (i < n + 5 + nm) return ktqi_moe_schema_at(i - n - 5);
+    if (i == n + 5 + nm) return ktqi_moe_dnrkg_schema();
+    return 0;
 }
 int                rad_kernel_count(void) { return (int)(sizeof k_rows / sizeof k_rows[0]); }
 const RadKernelInfo* rad_kernel_at(int i) { return i >= 0 && i < rad_kernel_count() ? &k_rows[i] : 0; }
@@ -544,30 +702,31 @@ void rad_plugin_freed(const void* base, int64_t bytes) {
 }
 
 /* Concurrent (the engine may overlap launches with disjoint operands and scratch): the dense rows,
- * ktqi_actq, and the three device MoE rows. Dense KS, A8 gemmd, and ActQ residual arrival counters
- * are keyed per (device, stream, output) and recycled by rad_plugin_freed(); MoE kernels keep no
- * __device__ counters across launches. Embedding gathers and host references stay non-concurrent. */
+ * ktqi_actq, ktqi_rerank, and the device MoE rows. Dense KS, A8 gemmd, and ActQ residual arrival
+ * counters are keyed per (device, stream, output) and recycled by rad_plugin_freed(); MoE kernels
+ * keep no __device__ counters across launches. Embedding gathers and host references stay non-concurrent. */
 int rad_kernel_concurrent(int i) {
-    const int moe0 = KTQI_N_DENSE_ROWS + 4;   /* ktqi_moe_gate_up, _down, _up, _gate_up_mod4, _down_mod4, _down_gather */
-    return i >= 0 && (i < KTQI_N_DENSE_ROWS || (i >= moe0 && i <= moe0 + 5));
+    const int moe0 = KTQI_N_DENSE_ROWS + 4;   /* ktqi_moe_gate_up, _down, _up, _gate_up_mod4, _down_mod4, _up_mod4, _down_gather, _up_ragged, _down_ragged, _down_ragged_gather */
+    return i >= 0 && (i < KTQI_N_DENSE_ROWS || (i >= moe0 && i <= moe0 + 9));
 }
 
 /* Chaining (RadKernelChainFn, rad_abi.h): every decode/verify device row (dense, actq, rerank, embed,
  * and base routed-expert rows) emits r4dchain forms at decode/verify heights (M <= 64) when `chain` = 1.
  * Returns 2 because every chained form invalidates the scalar data cache behind its agent-scope
- * acquire, so the engine can omit the packet processor's acquire. Prefill-only moe_ktq_down_gather and
- * host reference rows stay 0. */
+ * acquire, so the engine can omit the packet processor's acquire. Prefill-only moe_ktq_down_gather,
+ * moe_ktq_down_ragged_gather, and host reference rows stay 0. */
 int rad_kernel_chain(int i) {
-    const int dng_row = KTQI_N_DENSE_ROWS + 9; /* ktqi_moe_down_gather */
+    const int dng_row   = KTQI_N_DENSE_ROWS + 10; /* ktqi_moe_down_gather */
+    const int dnrkg_row = KTQI_N_DENSE_ROWS + 13; /* ktqi_moe_down_ragged_gather */
     if (i < 0 || i >= rad_kernel_count()) return 0;
-    if (i == dng_row) return 0;
+    if (i == dng_row || i == dnrkg_row) return 0;
     return k_rows[i].domain == RAD_DOMAIN_DEVICE ? 2 : 0;
 }
 
-/* the host rows of the two embedding gathers (rows 5 and 7) and of the routed-expert ops (14 .. 18) are their
+/* the host rows of the two embedding gathers (rows 6 and 8) and of the routed-expert ops (19 .. 26) are their
  * references; every other row serves */
 int rad_kernel_reference(int i) {
-    const int ref0 = KTQI_N_DENSE_ROWS + 10;
+    const int ref0 = KTQI_N_DENSE_ROWS + 14;
     return i == KTQI_N_DENSE_ROWS + 1 || i == KTQI_N_DENSE_ROWS + 3 ||
-           (i >= ref0 && i <= ref0 + 4);
+           (i >= ref0 && i <= ref0 + 7);
 }

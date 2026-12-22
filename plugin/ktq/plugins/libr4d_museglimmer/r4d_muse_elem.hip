@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_muse_elem.hip -- chained RDNA 4 elementwise and single-card sandwich norm kernels for
- * Muse Glimmer 1.0 / 1.5 (gfx1201):
- *   - muse_sigmoid_mul:   y = bf16(a * bf16(sigmoid(g)))  (fuses op_sig + op_mul when aq_o is off)
+/* r4d_muse_elem.hip -- chained vectorized RDNA 4 elementwise and single-card sandwich norm kernels
+ * for Meta Muse Glimmer 1.0 / 1.5 (gfx1201):
+ *   - muse_sigmoid_mul:   y = bf16(a * bf16(sigmoid(g)))  (standalone fallback when aq_o is on)
  *   - muse_post_norm_add: x = bf16(x + bf16(rmsnorm(branch, w_post, wadd, eps)))
  *   - muse_sandwich_norm: x = bf16(x + bf16(rmsnorm(branch, w_post, wadd, post_eps)));
- *                         h = bf16(rmsnorm(x, w_pre, wadd, pre_eps))  (3 ops -> 1 at T=2..16!)
+ *                         h = bf16(rmsnorm(x, w_pre, wadd, pre_eps))
  *
- * Every kernel uses 256-lane ascending-wave sum-of-squares (bit-exact with stock rmsnorm) and
- * zero dynamic LDS (zero spills, full occupancy).
+ * Fast path (n <= 8192, n % 8 == 0, 16-byte aligned, covering Muse Glimmer n=6656):
+ *   - 128-bit uint4/float4 loads and stores (8 bf16 elements per transaction)
+ *   - Register-staged branch and x_new (4 uint4s = 16 VGPRs per thread), cutting HBM reads in half
+ *   - Zero dynamic LDS, zero spills, r4d_chain_wait_vec() (no redundant s_dcache_inv)
  */
 #include <hip/hip_runtime.h>
 #include <cmath>
@@ -24,6 +26,40 @@ namespace {
 
 constexpr uint32_t kElemThr   = 256u;
 constexpr uint32_t kElemWaves = kElemThr / 32u;
+constexpr uint32_t kMaxVec    = 4u;   /* up to 256 * 4 * 8 = 8192 elements register-staged */
+
+/* ---- helpers -------------------------------------------------------------------------------- */
+
+__device__ __forceinline__ void load_gain8(const void* __restrict__ w, uint32_t q, int wf32,
+                                           float (&g)[8]) {
+    if (wf32) {
+        const float4* const w4 = reinterpret_cast<const float4*>(w);
+        const float4 lo = w4[2u * q];
+        const float4 hi = w4[2u * q + 1u];
+        g[0] = lo.x; g[1] = lo.y; g[2] = lo.z; g[3] = lo.w;
+        g[4] = hi.x; g[5] = hi.y; g[6] = hi.z; g[7] = hi.w;
+    } else {
+        const uint4 v = reinterpret_cast<const uint4*>(w)[q];
+        g[0] = bf16w_lo(v.x); g[1] = bf16w_hi(v.x);
+        g[2] = bf16w_lo(v.y); g[3] = bf16w_hi(v.y);
+        g[4] = bf16w_lo(v.z); g[5] = bf16w_hi(v.z);
+        g[6] = bf16w_lo(v.w); g[7] = bf16w_hi(v.w);
+    }
+}
+
+__device__ __forceinline__ float sumsq_u4(uint4 v) {
+    const float f0 = bf16w_lo(v.x), f1 = bf16w_hi(v.x);
+    const float f2 = bf16w_lo(v.y), f3 = bf16w_hi(v.y);
+    const float f4 = bf16w_lo(v.z), f5 = bf16w_hi(v.z);
+    const float f6 = bf16w_lo(v.w), f7 = bf16w_hi(v.w);
+    return ((f0 * f0 + f1 * f1) + (f2 * f2 + f3 * f3)) +
+           ((f4 * f4 + f5 * f5) + (f6 * f6 + f7 * f7));
+}
+
+__device__ __forceinline__ float muse_gain_at(const void* w, uint32_t i, int wf32) {
+    return wf32 ? reinterpret_cast<const float*>(w)[i]
+                : bf16_to_f32(reinterpret_cast<const uint16_t*>(w)[i]);
+}
 
 /* ---- muse_sigmoid_mul ----------------------------------------------------------------------- */
 
@@ -49,15 +85,15 @@ __device__ __forceinline__ void muse_sigmoid_mul_body(
             uint32_t dy[4];
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                const float s0 = bf16_to_f32(f32_to_bf16(1.0f / (1.0f + expf(-bf16w_lo(dg[k])))));
-                const float s1 = bf16_to_f32(f32_to_bf16(1.0f / (1.0f + expf(-bf16w_hi(dg[k])))));
+                const float s0 = bf16_to_f32(f32_to_bf16(1.0f / (1.0f + __expf(-bf16w_lo(dg[k])))));
+                const float s1 = bf16_to_f32(f32_to_bf16(1.0f / (1.0f + __expf(-bf16w_hi(dg[k])))));
                 dy[k] = bf16x2_rne_nan(bf16w_lo(da[k]) * s0, bf16w_hi(da[k]) * s1);
             }
             y4[q] = make_uint4(dy[0], dy[1], dy[2], dy[3]);
         }
     } else {
         for (uint32_t i = threadIdx.x; i < n; i += kElemThr) {
-            const float s = bf16_to_f32(f32_to_bf16(1.0f / (1.0f + expf(-bf16_to_f32(gr[i])))));
+            const float s = bf16_to_f32(f32_to_bf16(1.0f / (1.0f + __expf(-bf16_to_f32(gr[i])))));
             yr[i] = f32_to_bf16(bf16_to_f32(ar[i]) * s);
         }
     }
@@ -67,19 +103,14 @@ template <bool VEC8, class CH>
 __global__ __launch_bounds__(kElemThr) void muse_sigmoid_mul_kernel(
     const uint16_t* __restrict__ a, const uint16_t* __restrict__ g, uint16_t* __restrict__ y,
     uint32_t M, uint32_t n, uint32_t a_ld, uint32_t g_ld, uint32_t y_ld) {
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
     muse_sigmoid_mul_body<VEC8>(a, g, y, M, n, a_ld, g_ld, y_ld);
     if constexpr (CH::on) r4d_chain_done();
 }
 
 /* ---- muse_post_norm_add / muse_sandwich_norm ------------------------------------------------ */
 
-__device__ __forceinline__ float muse_gain_at(const void* w, uint32_t i, int wf32) {
-    return wf32 ? reinterpret_cast<const float*>(w)[i]
-                : bf16_to_f32(reinterpret_cast<const uint16_t*>(w)[i]);
-}
-
-template <bool WITH_PRE>
+template <bool WITH_PRE, bool VEC8>
 __device__ __forceinline__ void muse_sandwich_norm_body(
     uint16_t* __restrict__ x, const uint16_t* __restrict__ br,
     const void* __restrict__ w_post, const void* __restrict__ w_pre,
@@ -93,66 +124,148 @@ __device__ __forceinline__ void muse_sandwich_norm_body(
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5;
-    uint16_t* const xr       = x + (size_t)m * x_ld;
+    uint16_t* const xr        = x + (size_t)m * x_ld;
     const uint16_t* const brr = br + (size_t)m * br_ld;
-    uint16_t* const hr       = WITH_PRE ? (h_out + (size_t)m * h_ld) : nullptr;
+    uint16_t* const hr        = WITH_PRE ? (h_out + (size_t)m * h_ld) : nullptr;
 
-    /* Pass 1: exact 256-lane sum-of-squares of branch for post_norm(post_eps). */
-    float ss1 = 0.0f;
-    for (uint32_t i = tid; i < n; i += kElemThr) {
-        const float v = bf16_to_f32(brr[i]);
-        ss1 += v * v;
-    }
-    ss1 = r4d_wave_sum(ss1);
-    if (lane == 0u) s_lds[wave] = ss1;
-    lds_barrier();
-    float tot1 = 0.0f;
+    if constexpr (VEC8) {
+        const uint32_t wpr = n >> 3;
+        const uint4* const br4 = reinterpret_cast<const uint4*>(brr);
+        uint4* const x4        = reinterpret_cast<uint4*>(xr);
+        uint4* const h4        = WITH_PRE ? reinterpret_cast<uint4*>(hr) : nullptr;
+
+        /* Pass 1: single 128-bit read of branch staged into registers + sum-of-squares. */
+        uint4 v_reg[kMaxVec];
+        float ss1 = 0.0f;
 #pragma unroll
-    for (uint32_t w = 0; w < kElemWaves; ++w) tot1 += s_lds[w];
-    const float inv1 = rsqrtf(tot1 / (float)n + post_eps);
-
-    /* Pass 2: post_norm(br) + x -> x_new stored in-place; accumulate ss2 for next pre_norm. */
-    float ss2 = 0.0f;
-    for (uint32_t i = tid; i < n; i += kElemThr) {
-        const float gp = muse_gain_at(w_post, i, wp_f32) + wadd;
-        const uint16_t post_h = f32_to_bf16((bf16_to_f32(brr[i]) * inv1) * gp);
-        const uint16_t xn_h   = f32_to_bf16(bf16_to_f32(xr[i]) + bf16_to_f32(post_h));
-        xr[i] = xn_h;
-        if constexpr (WITH_PRE) {
-            const float v = bf16_to_f32(xn_h);
-            ss2 += v * v;
+        for (uint32_t k = 0; k < kMaxVec; ++k) {
+            const uint32_t q = tid + k * kElemThr;
+            if (q < wpr) {
+                const uint4 vb = br4[q];
+                v_reg[k] = vb;
+                ss1 += sumsq_u4(vb);
+            }
         }
-    }
-
-    if constexpr (WITH_PRE) {
-        /* Barrier before writing h_out ensures every thread finished reading brr when h_out == br. */
-        ss2 = r4d_wave_sum(ss2);
+        ss1 = r4d_wave_sum(ss1);
+        if (lane == 0u) s_lds[wave] = ss1;
         lds_barrier();
-        if (lane == 0u) s_lds[wave] = ss2;
-        lds_barrier();
-        float tot2 = 0.0f;
+        float tot1 = 0.0f;
 #pragma unroll
-        for (uint32_t w = 0; w < kElemWaves; ++w) tot2 += s_lds[w];
-        const float inv2 = rsqrtf(tot2 / (float)n + pre_eps);
+        for (uint32_t w = 0; w < kElemWaves; ++w) tot1 += s_lds[w];
+        const float inv1 = rsqrtf(tot1 / (float)n + post_eps);
 
-        /* Pass 3: pre_norm(x_new, w_pre, pre_eps) -> h_out. */
+        /* Pass 2: post_norm(v_reg) + x -> x_new stored in-place and staged back into v_reg. */
+        float ss2 = 0.0f;
+#pragma unroll
+        for (uint32_t k = 0; k < kMaxVec; ++k) {
+            const uint32_t q = tid + k * kElemThr;
+            if (q < wpr) {
+                float gp[8];
+                load_gain8(w_post, q, wp_f32, gp);
+                const uint4 vx = x4[q];
+                const uint4 vb = v_reg[k];
+                const uint32_t db[4] = { vb.x, vb.y, vb.z, vb.w };
+                const uint32_t dx[4] = { vx.x, vx.y, vx.z, vx.w };
+                uint32_t dn[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float p0 = bf16_to_f32(f32_to_bf16((bf16w_lo(db[j]) * inv1) * (gp[2 * j] + wadd)));
+                    const float p1 = bf16_to_f32(f32_to_bf16((bf16w_hi(db[j]) * inv1) * (gp[2 * j + 1] + wadd)));
+                    dn[j] = bf16x2_rne_nan(bf16w_lo(dx[j]) + p0, bf16w_hi(dx[j]) + p1);
+                }
+                const uint4 vxn = make_uint4(dn[0], dn[1], dn[2], dn[3]);
+                x4[q] = vxn;
+                if constexpr (WITH_PRE) {
+                    v_reg[k] = vxn;
+                    ss2 += sumsq_u4(vxn);
+                }
+            }
+        }
+
+        if constexpr (WITH_PRE) {
+            ss2 = r4d_wave_sum(ss2);
+            lds_barrier();
+            if (lane == 0u) s_lds[wave] = ss2;
+            lds_barrier();
+            float tot2 = 0.0f;
+#pragma unroll
+            for (uint32_t w = 0; w < kElemWaves; ++w) tot2 += s_lds[w];
+            const float inv2 = rsqrtf(tot2 / (float)n + pre_eps);
+
+            /* Pass 3: pre_norm(v_reg, w_pre, pre_eps) -> h_out (zero re-read of x). */
+#pragma unroll
+            for (uint32_t k = 0; k < kMaxVec; ++k) {
+                const uint32_t q = tid + k * kElemThr;
+                if (q < wpr) {
+                    float gg[8];
+                    load_gain8(w_pre, q, wg_f32, gg);
+                    const uint4 vx = v_reg[k];
+                    const uint32_t dx[4] = { vx.x, vx.y, vx.z, vx.w };
+                    uint32_t dh[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        dh[j] = bf16x2_rne_nan((bf16w_lo(dx[j]) * inv2) * (gg[2 * j] + wadd),
+                                               (bf16w_hi(dx[j]) * inv2) * (gg[2 * j + 1] + wadd));
+                    }
+                    h4[q] = make_uint4(dh[0], dh[1], dh[2], dh[3]);
+                }
+            }
+        }
+    } else {
+        /* Scalar fallback for arbitrary n > 8192 or unaligned pointers. */
+        float ss1 = 0.0f;
         for (uint32_t i = tid; i < n; i += kElemThr) {
-            const float gg = muse_gain_at(w_pre, i, wg_f32) + wadd;
-            hr[i] = f32_to_bf16((bf16_to_f32(xr[i]) * inv2) * gg);
+            const float v = bf16_to_f32(brr[i]);
+            ss1 += v * v;
+        }
+        ss1 = r4d_wave_sum(ss1);
+        if (lane == 0u) s_lds[wave] = ss1;
+        lds_barrier();
+        float tot1 = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0; w < kElemWaves; ++w) tot1 += s_lds[w];
+        const float inv1 = rsqrtf(tot1 / (float)n + post_eps);
+
+        float ss2 = 0.0f;
+        for (uint32_t i = tid; i < n; i += kElemThr) {
+            const float gp = muse_gain_at(w_post, i, wp_f32) + wadd;
+            const uint16_t post_h = f32_to_bf16((bf16_to_f32(brr[i]) * inv1) * gp);
+            const uint16_t xn_h   = f32_to_bf16(bf16_to_f32(xr[i]) + bf16_to_f32(post_h));
+            xr[i] = xn_h;
+            if constexpr (WITH_PRE) {
+                const float v = bf16_to_f32(xn_h);
+                ss2 += v * v;
+            }
+        }
+
+        if constexpr (WITH_PRE) {
+            ss2 = r4d_wave_sum(ss2);
+            lds_barrier();
+            if (lane == 0u) s_lds[wave] = ss2;
+            lds_barrier();
+            float tot2 = 0.0f;
+#pragma unroll
+            for (uint32_t w = 0; w < kElemWaves; ++w) tot2 += s_lds[w];
+            const float inv2 = rsqrtf(tot2 / (float)n + pre_eps);
+
+            for (uint32_t i = tid; i < n; i += kElemThr) {
+                const float gg = muse_gain_at(w_pre, i, wg_f32) + wadd;
+                hr[i] = f32_to_bf16((bf16_to_f32(xr[i]) * inv2) * gg);
+            }
         }
     }
 }
 
-template <bool WITH_PRE, class CH>
+template <bool WITH_PRE, bool VEC8, class CH>
 __global__ __launch_bounds__(kElemThr) void muse_sandwich_norm_kernel(
     uint16_t* __restrict__ x, const uint16_t* __restrict__ br,
     const void* __restrict__ w_post, const void* __restrict__ w_pre,
     uint16_t* __restrict__ h_out,
     uint32_t M, uint32_t n, uint32_t x_ld, uint32_t br_ld, uint32_t h_ld,
     float post_eps, float pre_eps, float wadd, int wp_f32, int wg_f32) {
-    if constexpr (CH::on) r4d_chain_wait();
-    muse_sandwich_norm_body<WITH_PRE>(x, br, w_post, w_pre, h_out, M, n, x_ld, br_ld, h_ld,
-                                      post_eps, pre_eps, wadd, wp_f32, wg_f32);
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    muse_sandwich_norm_body<WITH_PRE, VEC8>(x, br, w_post, w_pre, h_out, M, n, x_ld, br_ld, h_ld,
+                                            post_eps, pre_eps, wadd, wp_f32, wg_f32);
     if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -224,17 +337,29 @@ static int launch_sandwich_elem(const RadArgs* a, RadStream stream, bool with_pr
 
     const int wp_f32 = twp->dtype == RAD_F32 ? 1 : 0;
     const int wg_f32 = (with_pre && twg->dtype == RAD_F32) ? 1 : 0;
+    const bool vec8  = (n <= (long long)(kElemThr * kMaxVec * 8u)) &&
+                       ((n & 7) == 0) && ((x_ld & 7) == 0) && ((br_ld & 7) == 0) &&
+                       (!with_pre || (h_ld & 7) == 0) &&
+                       (((uintptr_t)tx->data & 15u) == 0u) &&
+                       (((uintptr_t)tbr->data & 15u) == 0u) &&
+                       (((uintptr_t)twp->data & 15u) == 0u) &&
+                       (!with_pre || ((((uintptr_t)twg->data & 15u) == 0u) &&
+                                      (((uintptr_t)th->data & 15u) == 0u)));
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     const uint32_t g_rows = r4d_cliff_rows((uint32_t)Mx, 1u, kElemWaves);
 
-#define EMIT_SW(P_, CH_)                                                                       \
-    R4D_EMIT(stream, (muse_sandwich_norm_kernel<P_, CH_>), dim3(g_rows), dim3(kElemThr), 0,    \
+#define EMIT_SW(P_, V_, CH_)                                                                   \
+    R4D_EMIT(stream, (muse_sandwich_norm_kernel<P_, V_, CH_>), dim3(g_rows), dim3(kElemThr), 0,\
              (uint16_t*)tx->data, (const uint16_t*)tbr->data, twp->data,                       \
              with_pre ? twg->data : nullptr, with_pre ? (uint16_t*)th->data : nullptr,         \
              (uint32_t)Mx, (uint32_t)n, (uint32_t)x_ld, (uint32_t)br_ld, (uint32_t)h_ld,       \
              post_eps, pre_eps, wadd, wp_f32, wg_f32)
-    if (with_pre) return chain ? EMIT_SW(true, r4dchain)  : EMIT_SW(true, R4dUnchained);
-    return               chain ? EMIT_SW(false, r4dchain) : EMIT_SW(false, R4dUnchained);
+    if (with_pre) {
+        if (vec8) return chain ? EMIT_SW(true, true, r4dchain)  : EMIT_SW(true, true, R4dUnchained);
+        return           chain ? EMIT_SW(true, false, r4dchain) : EMIT_SW(true, false, R4dUnchained);
+    }
+    if (vec8) return chain ? EMIT_SW(false, true, r4dchain)  : EMIT_SW(false, true, R4dUnchained);
+    return           chain ? EMIT_SW(false, false, r4dchain) : EMIT_SW(false, false, R4dUnchained);
 #undef EMIT_SW
 }
 

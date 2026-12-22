@@ -33,6 +33,16 @@
   Windows PowerShell 5.1 compatible; ASCII only.
 #>
 
+# THIS PROCESS'S ENVIRONMENT, set with $null or '' meaning "remove it", as Windows PowerShell 5.1 has
+# always done (discussion #21). PowerShell hands $null to a .NET string parameter as '', and from
+# PowerShell 7.5 (.NET 9) [Environment]::SetEnvironmentVariable(name, '') keeps the name with an empty
+# value: HIP_VISIBLE_DEVICES= reached radiance and HIP showed it no card. [NullString]::Value is the
+# null .NET needs to remove it, in 5.1 and 7 alike.
+function Set-BrlProcessEnv([string]$Name, $Value) {
+  if ($null -eq $Value -or "$Value" -eq '') { [Environment]::SetEnvironmentVariable($Name, [NullString]::Value, 'Process') }
+  else { [Environment]::SetEnvironmentVariable($Name, [string]$Value, 'Process') }
+}
+
 $BrlSettingsSchema = 1
 $BrlSettingsKeys = @('schema', 'model_dir', 'cards', 'port', 'listen', 'api_key', 'update_channel', 'update_check', 'profile_default', 'log_dir')
 
@@ -446,7 +456,7 @@ function Get-BrlCards([string]$exe) {
   [Environment]::SetEnvironmentVariable('SEE_MASK_NOZONECHECKS', '1', 'Process')
   try {
     $p = Start-Process -FilePath $exe -ArgumentList "--list-cards --out `"$out`" --for-pid $PID" -WindowStyle Hidden -PassThru
-  } finally { [Environment]::SetEnvironmentVariable('SEE_MASK_NOZONECHECKS', $savedZone, 'Process') }
+  } finally { Set-BrlProcessEnv 'SEE_MASK_NOZONECHECKS' $savedZone }
   # Its handle now, so the exit code can still be read after the probe has gone.
   try { $null = $p.Handle } catch { }
   if (-not $p.WaitForExit(60000)) { throw "the HIP runtime did not answer within 60 s while listing the cards (pid $($p.Id), left running); close other GPU programs and try again" }

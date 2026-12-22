@@ -136,6 +136,7 @@ class BenchmarksTests(unittest.TestCase):
         self.assertEqual(args[args.index("--buses") + 1], "6")
         self.assertEqual(args[args.index("--ram") + 1], "8")
         self.assertEqual(args[args.index("--est") + 1], "4.5")
+        self.assertEqual(args[args.index("--runbook") + 1], "dashboard-betterbench")
         self.assertTrue(args[-2].endswith("benchmark_runner.py"))
         self.assertNotIn("approve", args)
         with self.assertRaisesRegex(ValueError, "current BetterBench"):

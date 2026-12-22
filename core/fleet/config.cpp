@@ -50,6 +50,8 @@ const char* const kServerKeys[] = {
     "process-per-card", "ppc-pin-limit-gib",
     /* Brilliance: upstream #865's request-field strictness belongs to the one listener. */
     "strict-api",
+    /* Brilliance: who may use the one listener from a browser, and who may change the server. */
+    "cors-origin", "operator-key-env",
 };
 
 /* The memory level's options: the per-card pair (gpu-memory-mib, gpu-headroom-mib) and the host
@@ -67,7 +69,7 @@ const Replaced kReplaced[] = {
 };
 
 /* Flags given more than once on a command line; a YAML sequence repeats them. */
-const char* const kRepeatable[] = { "lora", "allow-host", "trusted-proxy" };
+const char* const kRepeatable[] = { "lora", "allow-host", "trusted-proxy", "cors-origin" };
 
 /* The fleet's own keys on a model. `defaults:` may carry every one but aliases, capabilities,
  * pool, balance, cards, metadata, request-defaults and plugin-options (read_model_keys). */
@@ -349,7 +351,8 @@ private:
             return key + " belongs under memory: or a model";
         if (level != "memory" && level != "model" && key == "card-headroom-mib")
             return key + " belongs under memory: or a model";
-        if (level != "memory" && (key == "host-mib" || key == "disk-tier" || key == "pinned-numa-node"))
+        if (level != "memory" && (key == "host-mib" || key == "disk-tier" || key == "pinned-numa-node" ||
+                                  key == "pinned-numa-policy"))
             return key + " belongs under memory:";
         if (level != "model" && flags_.count(key))
             return key + " is a per-model key; put it under the model or defaults:";
@@ -693,6 +696,14 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
             out->pinned_numa_node = (int)node;
             continue;
         }
+        if (k == "pinned-numa-policy") {
+            std::string pol;
+            if (int s = scalar_text(it, &pol); s < 0) return s;
+            if (pol == "prefer") out->pinned_numa_bind = false;
+            else if (pol == "bind") out->pinned_numa_bind = true;
+            else return fail(it.node, it.path + ": expected prefer or bind");
+            continue;
+        }
         /* The upper bound is the device's own ceiling on queues a card holds ahead of its streams
          * (fleet.cpp kMaxQueuesAhead); a card holds no more whatever this says. */
         if (k == "queue-reserve") {
@@ -709,6 +720,7 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
             valid.push_back("disk-tier");
             valid.push_back("card-headroom-mib");
             valid.push_back("pinned-numa-node");
+            valid.push_back("pinned-numa-policy");
             valid.push_back("queue-reserve");
             return refuse_key(it, "memory", "memory", valid);
         }
@@ -1156,7 +1168,7 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
             else if (v == "disk")   e->park.ram = ParkSpec::Ram::Allowed;
             else if (v == "unload") e->park.ram = ParkSpec::Ram::Never;
             else return fail(it.node, it.path + " takes ram, disk, unload or a mapping of "
-                                      "{vram, ram, restore}, not '" + v + "'");
+                                      "{vram, ram, restore, weights}, not '" + v + "'");
             return RAD_OK;
         }
         std::vector<Item> fields;
@@ -1164,9 +1176,9 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
         for (const Item& f : fields) {
             const std::string& fk = f.key;
             std::string v;
-            if (fk != "vram" && fk != "ram" && fk != "restore")
-                return fail(f.node, f.path + ": park has vram:, ram: and restore:" +
-                                        suggest(fk, { "vram", "ram", "restore" }));
+            if (fk != "vram" && fk != "ram" && fk != "restore" && fk != "weights")
+                return fail(f.node, f.path + ": park has vram:, ram:, restore: and weights:" +
+                                        suggest(fk, { "vram", "ram", "restore", "weights" }));
             if (int s = scalar_text(f, &v); s < 0) return s;
             if (fk == "vram") {
                 if      (v == "none")    e->park.vram = ParkSpec::Vram::None;
@@ -1183,6 +1195,10 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
                 else if (v == "full") e->park.restore = ParkSpec::Restore::Full;
                 else if (v == "live") e->park.restore = ParkSpec::Restore::Live;
                 else return fail(f.node, f.path + " takes auto, full or live, not '" + v + "'");
+            } else if (fk == "weights") {
+                if      (v == "container") e->park.weights = ParkSpec::Weights::Container;
+                else if (v == "ram")       e->park.weights = ParkSpec::Weights::Ram;
+                else return fail(f.node, f.path + " takes container or ram, not '" + v + "'");
             } else {
                 if      (v == "required") e->park.ram = ParkSpec::Ram::Required;
                 else if (v == "allowed")  e->park.ram = ParkSpec::Ram::Allowed;
@@ -1628,7 +1644,10 @@ void print_reference(FILE* to) {
         "                                       the room, and do not lower it on a fleet that parks\n"
         "  disk-tier: DIR                       the prefix-cache disk tier and park files\n"
         "  pinned-numa-node: N                  prefer this NUMA node for pinned host memory\n"
-        "                                       (default: the node nearest each card)\n");
+        "                                       (default: the node nearest each card)\n"
+        "  pinned-numa-policy: prefer|bind      mbind policy for pinned host memory (prefer): bind\n"
+        "                                       uses MPOL_BIND so clean page cache is reclaimed on\n"
+        "                                       the target node instead of spilling to a remote node\n");
     print_keys(to, memory, "  ");
     fprintf(to,
         "\nscheduler:\n"

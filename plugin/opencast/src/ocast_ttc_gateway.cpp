@@ -420,6 +420,42 @@ bool parse_host_port_endpoint(const std::string& spec, const std::string& defaul
     return true;
 }
 
+/* ================================================================ 2b. Brilliance: the relayed routes */
+
+bool ttc_gateway_route_allowed(const std::string& method, const std::string& path) {
+    static const char* const kPost[] = {
+        "/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions",
+        "/completion", "/infill", "/v1/responses", "/responses", "/v1/messages",
+        "/v1/messages/count_tokens", "/v1/chat/completions/input_tokens",
+        "/chat/completions/input_tokens", "/v1/responses/input_tokens", "/responses/input_tokens",
+        "/v1/embeddings", "/embeddings", "/rerank", "/v1/rerank", "/classify", "/v1/classify",
+        "/tokenize", "/detokenize", "/apply-template", "/ping",
+    };
+    static const char* const kGet[] = {
+        "/health", "/v1/health", "/healthz", "/ping", "/v1/models", "/models",
+    };
+    const auto post = [&] {
+        for (const char* p : kPost) if (path == p) return true;
+        return false;
+    };
+    const auto get = [&] {
+        for (const char* p : kGet) if (path == p) return true;
+        /* One model's card. The id is plain characters, so no encoding of a longer path passes. */
+        static const std::string kModel = "/v1/models/";
+        if (path.size() <= kModel.size() || path.compare(0, kModel.size(), kModel) != 0) return false;
+        for (size_t i = kModel.size(); i < path.size(); ++i) {
+            const unsigned char c = (unsigned char)path[i];
+            if (!std::isalnum(c) && c != '-' && c != '_' && c != '.' && c != ':' && c != '/')
+                return false;
+        }
+        return path.find("..") == std::string::npos && path.find("//") == std::string::npos;
+    };
+    if (method == "POST") return post();
+    if (method == "GET" || method == "HEAD") return get();
+    if (method == "OPTIONS") return post() || get();   /* a browser's preflight */
+    return false;
+}
+
 /* ================================================================ 3. Minimal RFC-8259 JSON DOM */
 
 namespace {
@@ -796,6 +832,18 @@ int connect_tcp(const std::string& host, int port, std::string* err) {
     return fd;
 }
 
+/* Brilliance: the address of the client on `fd`, "unknown" when the socket no longer says. */
+std::string peer_address(int fd) {
+    struct sockaddr_storage ss{};
+    socklen_t len = sizeof(ss);
+    char host[NI_MAXHOST] = {};
+    if (::getpeername(fd, reinterpret_cast<struct sockaddr*>(&ss), &len) != 0 ||
+        ::getnameinfo(reinterpret_cast<struct sockaddr*>(&ss), len, host, sizeof(host), nullptr, 0,
+                      NI_NUMERICHOST) != 0)
+        return "unknown";
+    return host;
+}
+
 struct HttpHeaderList {
     std::vector<std::pair<std::string, std::string>> items;
 
@@ -943,6 +991,14 @@ struct ParsedHttpReq {
 bool read_http_request(BufferedSocket& sock, ParsedHttpReq* out) {
     std::string hdr_block;
     if (!sock.read_until("\r\n\r\n", &hdr_block, 131072)) return false;
+    /* Brilliance: a CR, LF or NUL inside a line would be written on to the backend, which may end
+     * the line there and read a request this gateway never saw. */
+    for (size_t i = 0; i < hdr_block.size(); ++i) {
+        const char c = hdr_block[i];
+        if (c == '\0' || (c == '\r' && (i + 1 == hdr_block.size() || hdr_block[i + 1] != '\n')) ||
+            (c == '\n' && (i == 0 || hdr_block[i - 1] != '\r')))
+            return false;
+    }
     const size_t eol0 = hdr_block.find("\r\n");
     const std::string req_line = (eol0 == std::string::npos) ? hdr_block : hdr_block.substr(0, eol0);
     const size_t sp1 = req_line.find(' ');
@@ -1190,7 +1246,10 @@ std::string build_backend_http_post(const std::string& target,
     req += "X-OpenCast-Internal-TTC: 1\r\n";
     for (const auto& kv : client_headers.items) {
         const std::string lk = ascii_lower(kv.first);
-        if (lk == "authorization" || lk == "x-api-key" || lk == "cookie" ||
+        /* Brilliance: Origin and the relay headers too, so the backend applies its own rule for
+         * browser pages and sees that the request came through a relay. */
+        if (lk == "authorization" || lk == "x-api-key" || lk == "cookie" || lk == "origin" ||
+            lk == "via" || lk == "x-forwarded-for" || lk == "forwarded" ||
             lk.rfind("x-request-", 0) == 0) {
             req += kv.first + ": " + kv.second + "\r\n";
         }
@@ -1872,6 +1931,19 @@ struct TtcGateway::Impl {
             handle_stats_endpoint(client_sock.fd);
             return;
         }
+
+        /* Brilliance: the backend sees this gateway's loopback socket and its own Host, which is
+         * what its keyless admin routes take for the operator. So only inference is relayed, and
+         * what is relayed says so: the backend never takes a marked request for the operator's. */
+        if (!ttc_gateway_route_allowed(req.method, req.path)) {
+            send_http_json(client_sock.fd, 403, "Forbidden",
+                           "{\"error\":{\"message\":\"the OpenCast gateway relays inference only; "
+                           "ask the Radiance server itself for this route\","
+                           "\"type\":\"permission_error\"}}");
+            return;
+        }
+        req.headers.items.emplace_back("Via", "1.1 opencast-ttc");
+        req.headers.items.emplace_back("X-Forwarded-For", peer_address(client_sock.fd));
 
         const bool is_chat = (req.method == "POST") &&
                              (req.path == "/v1/chat/completions" || req.path == "/chat/completions");

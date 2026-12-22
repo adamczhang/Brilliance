@@ -97,6 +97,7 @@ function Resolve-BrlActivation($Selection, $Bin, $Inherited, $Profile, [bool]$Pr
   if (@($homes | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Container) }).Count) { return $result }
   if ($Selection.Kernels -contains 'nano_r4d' -or $Selection.Kernels -contains 'q4g_kernels') {
     $arch = if ($Selection.Kernels -contains 'q4g_kernels') { 'qwen4exp_gguf' }
+            elseif ($Selection.Kernels -contains 'sand_mem') { 'nemosand' }
             elseif ($Selection.Kernels -contains 'ktqi') { 'nemochonk_ktq' } else { 'mistrallarge5' }
     if (-not ($homes | Where-Object { Test-Path -LiteralPath (Join-Path $_ "architectures\$arch.dll") -PathType Leaf })) {
       $why = "profile $Profile needs the architecture plugin $arch.dll in the stock plugin home. Extract the whole Brilliance ZIP again into a new folder"

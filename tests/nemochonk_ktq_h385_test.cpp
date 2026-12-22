@@ -51,6 +51,31 @@ void nano_encs(RadBuilder& b, bool u2) {
 }
 }  // namespace
 
+TEST(nemochonk_ktq_g128_uses_compatible_gdp_schema) {
+    Chonk f;
+    f.kv.m.quant = "ktq";
+    RadBuilder b;
+    nano_encs(b, true);
+    auto g128 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(g128.transform, "fwht128");
+    b.encs.insert(b.encs.begin(), {"gdp_out.", g128});
+    auto ctx = build_ctx(0, 2);
+    ctx.max_spec = 3;
+    REQUIRE_EQ(nemochonk_ktq::declare(&b, f.meta(), &ctx), RAD_OK);
+    // The stock gdp_update may be the 13-operand form without norm_eps, so it never gets that
+    // parameter. libr4d_nemochonk's own nemo_gdp_update_rsplit schema takes it (optional, with the
+    // o_norm/o_q operands), and radiance-ktq r0.7.4 declares its fused o_norm + i8g form there.
+    constexpr bool stock_f22 = sizeof(kRadSo_gdp_update) / sizeof(kRadSo_gdp_update[0]) == 22;
+    int updates = 0;
+    for (const auto& op : b.ops) {
+        if (op.op != "gdp_update" && op.op != "nemo_gdp_update_rsplit") continue;
+        ++updates;
+        if (op.op == "gdp_update" && !stock_f22)
+            for (const auto& param : op.p) CHECK(param.key != "norm_eps");
+    }
+    CHECK(updates > 0);
+}
+
 TEST(nemochonk_ktq_serial_heads_merge_before_coupling) {
     Chonk f;
     f.kv.m.quant = "ktq";
@@ -62,6 +87,9 @@ TEST(nemochonk_ktq_serial_heads_merge_before_coupling) {
         // r0.7.0's gather + all-reduce + norm fusion is P2P-only: no kernel without peer access,
         // which Windows never has, so the latent all-reduce and its fused norm run instead.
         b.refuse.insert("ar_moe_gather_rmsnorm_had_quant_i8g");
+        // Brilliance's libr4d leaves out the stock ar_wres_write_read_had_quant_i8g rows on Windows
+        // (libr4d/r4d_rows.cpp), so r0.7.1's TP2 exact prefill fusion resolves to no kernel there.
+        b.refuse.insert("ar_wres_write_read_had_quant_i8g");
         auto ctx = build_ctx(rank, 2);
         ctx.max_spec = 2;
         ctx.draft_coupling = coupled;
@@ -97,11 +125,25 @@ TEST(nemochonk_ktq_serial_heads_merge_before_coupling) {
         const auto v = run_passes(b, nemochonk_ktq::step, {ver.get(), hist.get(), r2.get()}, rank, 2);
         CHECK_PASSES(b, v);
         REQUIRE_EQ(v.size(), (size_t)3);
-        CHECK(issue_of(b, *v[0], "wres_read2_norm_had_quant_i8g"));
-        CHECK(issue_of(b, *v[0], "gdp_post_had_quant_i8g"));
-        CHECK(issue_of(b, *v[0], "relu2_clamped_had_quant_i8g"));
+        // The dual next read is fused: on its own, or (radiance-ktq r0.7.1) into the write, as the
+        // TP2 all-reduce + write + read2 for steps of up to 64 rows or the local write + read2.
+        CHECK(issue_of(b, *v[0], "wres_read2_norm_had_quant_i8g") ||
+              issue_of(b, *v[0], "ar_wres_write_read2_norm_had_quant_i8g") ||
+              issue_of(b, *v[0], "wres_write_read2_norm_had_quant_i8g"));
+        // radiance-ktq r0.7.4 folds three of these steps into wider kernels, each with a host twin
+        // or no collective at all, so Windows resolves them too: the GDP update's fused o_norm +
+        // i8g form (nemo_gdp_update_rsplit with norm_eps) replaces gdp_post, the up GEMM's ReLU^2
+        // epilogue at group 256 for up to 8 rows replaces the activation quant, and the packed
+        // all-reduce + wide-residual write + MoE gather + latent norm replaces the latent
+        // ar_rmsnorm.
+        const auto* upd = issue_of(b, *v[0], "nemo_gdp_update_rsplit");
+        const bool upd_fused = upd && param(b.op_of(upd->op), "norm_eps");
+        CHECK(issue_of(b, *v[0], "gdp_post_had_quant_i8g") || upd_fused);
+        CHECK(issue_of(b, *v[0], "relu2_clamped_had_quant_i8g") ||
+              issue_of(b, *v[0], "gemm_nt_q_relu2_had_i8g"));
         CHECK(!issue_of(b, *v[0], "ar_wres_write"));
-        CHECK(issue_of(b, *v[0], "ar_rmsnorm_had_quant_i8g"));
+        CHECK(issue_of(b, *v[0], "ar_rmsnorm_had_quant_i8g") ||
+              issue_of(b, *v[0], "ar_wres_write_read_moe_gather_norm_had_quant_i8g"));
         CHECK(!issue_of(b, *v[0], "ar_moe_gather_rmsnorm_had_quant_i8g"));
         for (int rd : {1, 2}) {
             const auto& pass = *v[rd];

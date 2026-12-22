@@ -214,6 +214,19 @@ HttpResponse Server::handle_tokenize(const HttpRequest& req) {
             }
         }
         map_reasoning_effort(lim_, &opt);
+        /* Brilliance (issue #50): a template that always reasons writes the level into the prompt,
+         * and an off word picks it, so this counts the prompt chat renders. */
+        if (server::template_always_reasons(lim_)) {
+            ChatRenderOptions as_chat;
+            as_chat.add_generation_prompt = opt.add_generation_prompt;
+            as_chat.split_media = opt.split_media;
+            std::string effort;
+            bool lowest = false;
+            ApiError terr;
+            if (parse_thinking(b, lim_, &as_chat, &effort, &lowest, &terr) < 0)
+                return error_response(terr, req.peer);
+            opt = std::move(as_chat);
+        }
 
         json tools = json::array();
         auto t = b.find("tools");
@@ -665,7 +678,7 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
 
 /* ================================================================== /diagnostics */
 /* The startup report, regenerated per request (ServerOptions::diagnostics_json), behind the API
- * key like /server_info. Without a key it is served to loopback clients only: it describes the
+ * key like /server_info. Without a key it is served to the operator only: it describes the
  * host (kernel, boot parameters, PCI layout, memory limits), which a keyless server bound to
  * 0.0.0.0 would otherwise hand to anyone who can reach the port. */
 HttpResponse Server::handle_diagnostics(const HttpRequest& req) {
@@ -673,17 +686,11 @@ HttpResponse Server::handle_diagnostics(const HttpRequest& req) {
         return error_response(err_not_implemented(
             "the server was not given a diagnostics provider; this build has no engine attached"),
                 req.peer);
-    if (opt_.api_key.empty() && !local_operator(req)) {
-        /* A cross-origin browser is not a loopback client even when the victim's own machine
-         * serves this port, and under rebinding or a localhost proxy the socket alone says
-         * loopback for anyone: the Host is what still names who the client asked. */
-        ApiError e;
-        e.status = 403;
-        e.type = "permission_error";
-        e.message = "without --api-key, /diagnostics answers only a loopback client naming this "
-                    "machine; start the server with --api-key to read it from elsewhere";
-        return error_response(e, req.peer);
-    }
+    /* A cross-origin browser is not a loopback client even when the victim's own machine
+     * serves this port, and under rebinding or a localhost proxy the socket alone says
+     * loopback for anyone: the Host is what still names who the client asked. */
+    if (!operator_may(req))
+        return error_response(operator_error(req, "reading /diagnostics"), req.peer);
     metrics_.observe_http(200);
     return HttpResponse::json_body(200, opt_.diagnostics_json());
 }
@@ -697,12 +704,8 @@ HttpResponse Server::handle_reset_prefix_cache(const HttpRequest& req) {
 
     /* Wiping every client's cached prefix is an operator act: keyless, it belongs to the
      * machine, not to whichever browser or page can reach the port. */
-    if (opt_.api_key.empty() && !local_operator(req))
-        return error_response(
-            err_forbidden("without --api-key, /reset_prefix_cache runs only from a loopback "
-                          "client naming this machine; start the server with --api-key to run "
-                          "it from elsewhere"),
-            req.peer);
+    if (!operator_may(req))
+        return error_response(operator_error(req, "resetting the prefix cache"), req.peer);
 
     const int64_t n = deps_.sched->reset_prefix_cache();
     if (n < 0)
@@ -719,12 +722,8 @@ HttpResponse Server::handle_reset_prefix_cache(const HttpRequest& req) {
 HttpResponse Server::handle_max_in_flight(const HttpRequest& req) {
     if (!deps_.sched)
         return error_response(err_not_implemented("the server has no engine attached"), req.peer);
-    if (opt_.api_key.empty() && !local_operator(req))
-        return error_response(
-            err_forbidden("without --api-key, /admin/max-in-flight runs only from a loopback "
-                          "client naming this machine; start the server with --api-key to run "
-                          "it from elsewhere"),
-            req.peer);
+    if (!operator_may(req))
+        return error_response(operator_error(req, "changing max_in_flight"), req.peer);
 
     bool over = false, deep = false;
     const json body = parse_json_bounded(req.body, 0, &over, &deep);
@@ -766,12 +765,8 @@ HttpResponse Server::handle_prefix_cache_save(const HttpRequest& req) {
     if (!deps_.save_prefix_cache)
         return error_response(
             err_not_implemented("this server does not support saving the prefix cache"), req.peer);
-    if (opt_.api_key.empty() && !local_operator(req))
-        return error_response(
-            err_forbidden("without --api-key, /admin/prefix-cache/save runs only from a loopback "
-                          "client naming this machine; start the server with --api-key to run "
-                          "it from elsewhere"),
-            req.peer);
+    if (!operator_may(req))
+        return error_response(operator_error(req, "saving the prefix cache"), req.peer);
 
     if (!req.body.empty()) {
         bool over = false, deep = false;

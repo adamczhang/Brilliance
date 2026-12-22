@@ -6,6 +6,7 @@
 /* ktqi_moe_schema_test.cpp -- verifies the moe_ktq_gate_up / moe_ktq_down / moe_ktq_up schemas
  * declared by ktqi (common/ktqimport/include/ktqi_moe_abi.h). */
 #include "ktqi_moe_abi.h"
+#include "ktqi_moe.h"
 
 #include <cstdio>
 #include <cstring>
@@ -13,19 +14,28 @@
 static int fails = 0;
 
 int main() {
-    if (ktqi_moe_schema_count() != 6) {
-        std::printf("FAIL: ktqi declares %d moe ops, want 6\n", ktqi_moe_schema_count());
+    if (ktqi_moe_schema_count() != 9) {
+        std::printf("FAIL: ktqi declares %d moe ops, want 9\n", ktqi_moe_schema_count());
         return 1;
     }
     const RadOpSchema* g = ktqi_moe_schema_at(0), *d = ktqi_moe_schema_at(1), *u = ktqi_moe_schema_at(2);
     const RadOpSchema* g4 = ktqi_moe_schema_at(3), *d4 = ktqi_moe_schema_at(4), *dg = ktqi_moe_schema_at(5);
-    if (!g || !d || !u || !g4 || !d4 || !dg || std::strcmp(g->op, "moe_ktq_gate_up") != 0 ||
+    const RadOpSchema* u4 = ktqi_moe_schema_at(6), *ur = ktqi_moe_schema_at(7), *dr = ktqi_moe_schema_at(8);
+    if (!g || !d || !u || !g4 || !d4 || !dg || !u4 || !ur || !dr || std::strcmp(g->op, "moe_ktq_gate_up") != 0 ||
         std::strcmp(d->op, "moe_ktq_down") != 0 || std::strcmp(u->op, "moe_ktq_up") != 0 ||
         std::strcmp(g4->op, "moe_ktq_gate_up_mod4") != 0 ||
         std::strcmp(d4->op, "moe_ktq_down_mod4") != 0 ||
-        std::strcmp(dg->op, "moe_ktq_down_gather") != 0) {
+        std::strcmp(dg->op, "moe_ktq_down_gather") != 0 ||
+        std::strcmp(u4->op, "moe_ktq_up_mod4") != 0 ||
+        std::strcmp(ur->op, "moe_ktq_up_ragged") != 0 ||
+        std::strcmp(dr->op, "moe_ktq_down_ragged") != 0) {
         std::printf("FAIL: unexpected op names\n");
         return 1;
+    }
+    if (ur->n_params != 11 || ur->n_operands != KTQI_UPRK_N_OPD ||
+        dr->n_params != 9 || dr->n_operands != KTQI_DNRK_N_OPD) {
+        std::printf("FAIL: ragged moe param or operand count mismatch\n");
+        ++fails;
     }
     if (dg->n_params != 12 || dg->n_operands != KTQI_DNG_N_OPD ||
         std::strcmp(dg->params[10].key, "hc") != 0 || std::strcmp(dg->params[11].key, "act") != 0) {
@@ -76,10 +86,63 @@ int main() {
     }
     const KtqiMoePos* pg4 = ktqi_moe_positions(KTQI_MOE_GATE_UP4);
     const KtqiMoePos* pd4 = ktqi_moe_positions(KTQI_MOE_DOWN4);
+    const KtqiMoePos* pu4 = ktqi_moe_positions(KTQI_MOE_UP4);
     if (!pg4 || pg4->n_opd != KTQI_GU4_N_OPD || !pd4 || pd4->n_opd != KTQI_DN4_N_OPD ||
         pg4->plane[3][KTQI_MP_RECORD] < 0 || pd4->plane[3][KTQI_MP_RECORD] < 0) {
         std::printf("FAIL: mod4 position table mismatch\n");
         ++fails;
+    }
+    if (u4->n_params != 16 || u4->n_operands != KTQI_UP4_N_OPD ||
+        std::strcmp(u4->params[14].key, "act") != 0 || u4->params[14].type != RAD_P_STR ||
+        u4->params[14].required != RAD_REQUIRED ||
+        std::strcmp(u4->params[15].key, "limit") != 0 || u4->params[15].type != RAD_P_F64 ||
+        u4->params[15].required != RAD_OPTIONAL) {
+        std::printf("FAIL: moe_ktq_up_mod4 schema mismatch\n");
+        ++fails;
+    }
+    if (!pu4 || pu4->n_opd != KTQI_UP4_N_OPD ||
+        pu4->plane[0][KTQI_MP_SUH1] != -1 || pu4->plane[3][KTQI_MP_SUH1] != -1 ||
+        pu4->plane[3][KTQI_MP_RECORD] != KTQI_UP4_R3 ||
+        pu4->plane[3][KTQI_MP_DN_SUH] != KTQI_UP4_D3) {
+        std::printf("FAIL: moe_ktq_up_mod4 position table mismatch\n");
+        ++fails;
+    }
+    const RadOpSchema* drg = ktqi_moe_dnrkg_schema();
+    if (!drg || std::strcmp(drg->op, "moe_ktq_down_ragged_gather") != 0 ||
+        drg->n_params != 12 || drg->n_operands != KTQI_DNRKG_N_OPD) {
+        std::printf("FAIL: moe_ktq_down_ragged_gather schema count mismatch\n");
+        ++fails;
+    } else {
+        static const char* const want_p[12] = {
+            "n_expert", "n_chunks", "chunk_exp", "top_k", "K", "N",
+            "m", "h_rot", "hc_n", "gated", "M", "chain"
+        };
+        for (int i = 0; i < 12; ++i) {
+            if (std::strcmp(drg->params[i].key, want_p[i]) != 0 || drg->params[i].type != RAD_P_INT) {
+                std::printf("FAIL: moe_ktq_down_ragged_gather param %d mismatch\n", i);
+                ++fails;
+            }
+        }
+        static const char* const want_o[KTQI_DNRKG_N_OPD] = {
+            "x", "sorted", "off", "ew",
+            "dn_0", "dn_1", "dn_2", "dn_3", "dn_4", "dn_5", "dn_6", "dn_7",
+            "sout", "sgate", "hc_inj", "y", "hc_h"
+        };
+        for (int i = 0; i < KTQI_DNRKG_N_OPD; ++i) {
+            if (std::strcmp(drg->operands[i].name, want_o[i]) != 0) {
+                std::printf("FAIL: moe_ktq_down_ragged_gather operand %d mismatch\n", i);
+                ++fails;
+            }
+        }
+        if (drg->operands[KTQI_DNRKG_DN0].role != RAD_OPD_WEIGHT || drg->operands[KTQI_DNRKG_DN0].optional != 0 ||
+            drg->operands[KTQI_DNRKG_DN1].role != RAD_OPD_WEIGHT || drg->operands[KTQI_DNRKG_DN1].optional != 1 ||
+            drg->operands[KTQI_DNRKG_SOUT].optional != 1 || drg->operands[KTQI_DNRKG_SGATE].optional != 1 ||
+            drg->operands[KTQI_DNRKG_HC_INJ].optional != 1 ||
+            drg->operands[KTQI_DNRKG_Y].role != RAD_OPD_OUT || drg->operands[KTQI_DNRKG_Y].optional != 1 ||
+            drg->operands[KTQI_DNRKG_HC_H].role != RAD_OPD_INOUT || drg->operands[KTQI_DNRKG_HC_H].optional != 1) {
+            std::printf("FAIL: moe_ktq_down_ragged_gather operand role/optionality mismatch\n");
+            ++fails;
+        }
     }
     std::printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);
     return fails ? 1 : 0;

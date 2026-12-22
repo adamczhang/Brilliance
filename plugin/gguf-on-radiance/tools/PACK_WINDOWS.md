@@ -1,8 +1,8 @@
 # Windows host conversion for Flash-Next Coder
 
-This is the Windows entry point for the v0.1.1 pack.sh flow, for Brilliance on Windows. Use 64-bit Windows Python 3.11+ (standard library only). The Python
+This is the Windows entry point for the v0.1.4 pack.sh flow, for Brilliance on Windows. Use 64-bit Windows Python 3.11+ (standard library only). The Python
 helpers beside pack_windows.py are adapted from zzpanic/gguf-on-radiance
-621c09f1c4c5efcd3fb9c84874faab1214d135af. Keep the upstream license and notices
+5c1c150f6d1cac50ea624f7ad30ebc045aac07ab. Keep the upstream license and notices
 with the integration. Run from the plugin directory.
 
 ## Prerequisites
@@ -18,9 +18,11 @@ with the integration. Run from the plugin directory.
   build-win\hip\plugin\gguf-on-radiance\ref_home\conversion-kernels\q4g_stub.dll.
   Keep this DLL outside all serving plugin homes. Every launch is refused.
 * Keep the projector at the input root. Put the shards there or in the Hub's
-  IQ1_M subdirectory. Supply exactly one pair ending in
-  IQ1_M-00001-of-00002.gguf and IQ1_M-00002-of-00002.gguf with the same prefix,
-  plus mmproj-Qwen3.8-Flash-Next-BF16.gguf. Provide a compatible Flash-Next
+  matching quant subdirectory. Supply one pair with a common prefix ending in
+  FORMAT-00001-of-00002.gguf and FORMAT-00002-of-00002.gguf. Use IQ1_M for
+  Coder, or IQ3_S, IQ3_XXS, IQ2_XS or Q2_0 for the unpruned Flash-Next builds.
+  Q2_0 also needs the original raw BF16 ple_key-bf16.bin at the input root,
+  alongside the projector. Use mmproj-Qwen3.8-Flash-Next-BF16.gguf for all formats. Provide a compatible Flash-Next
   MTP donor or explicitly opt out of MTP. Check model licenses before use.
 * Use absolute ASCII paths on fixed local drives, an existing output directory
   and a new .rad filename. Avoid commas in shard paths and semicolons in all
@@ -44,16 +46,18 @@ python -I -B .\tools\pack_windows.py 'D:\Input Files' D:\Packs\coder-no-mtp.rad 
 ~~~
 
 Omit @rows when the host libraries already cover the required operations.
-Donor mode adds one to the donor's plain BF16 norm gains. Also pass
---mtp-as-is when the donor already stores corrected gains, for example a
-previously corrected pack. With --no-mtp disable MTP drafting when serving.
+Donor mode adds one to the donor's plain BF16 norm gains. A donor whose
+header says `source quant gguf` (a pack made by this tool or by upstream's
+pack.sh) already stores corrected gains and is copied as it is. Pass
+--mtp-as-is for any other donor that does. With --no-mtp disable MTP
+drafting when serving.
 
 ## Files and safeguards
 
 Each run creates a fresh qpack-<random> directory beside the requested output.
 It retains a private copy of the selected DLLs, skel, plan.log, sources.jsonl,
-and, as applicable, donor.list, changed.txt, convert.log, pack.list and
-pack.sha256. Keep these local. They can contain paths, metadata and weights.
+and, as applicable, donor.list, changed.txt, convert.log, pack.list,
+check_pack.log and pack.sha256. Keep these local. They can contain paths, metadata and weights.
 Review and remove old work directories manually when no longer needed.
 
 The helper launches only the two named executables with a fresh environment,
@@ -69,8 +73,10 @@ The skeleton holds real floats, vision data, tokenizer and template. The
 recipe expands $QPACK_SRC from the child environment after tokenization.
 Every I8 placeholder must map to ggufimport in the --sources plan. With a donor,
 --changed excludes the trunk and plain head tensors from reuse. The helper
-checks the resulting head directory and reuse count. It hashes the staged
-file and publishes by Windows rename without replacement. After any failure
+checks the resulting head directory and reuse count, then runs upstream's
+check_pack.py, which refuses a pack with a weight that is all zeros (a weight
+copied from a sparse donor's hole loads and then writes gibberish). It hashes
+the staged file and publishes by Windows rename without replacement. After any failure
 inspect the work directory. A staged packed.rad is unpublished, even if
 pack.sha256 exists. Use the hash against the final file in the output directory.
 

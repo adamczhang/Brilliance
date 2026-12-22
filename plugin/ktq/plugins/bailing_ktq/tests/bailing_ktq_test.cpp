@@ -34,6 +34,7 @@ static int HAS_LINEAR_PROJ_WEIGHTS = 0;
 static int FORCE_BETA_KTQI = 0;
 static int FORCE_TOK_KTQI = 0;
 static int FORCE_TOK_TQ = 0;
+static int FORCE_ROUTER_BF16 = 0;
 
 static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
                                 int64_t* shape, uint32_t* rank) {
@@ -120,6 +121,10 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
         }
         if (shape) { shape[0] = 2560; shape[1] = 768; }
         if (rank) *rank = 2;
+        return RAD_OK;
+    }
+    if (source && FORCE_ROUTER_BF16 && std::strstr(source, ".glm_router.weight")) {
+        *out = rad_enc_plain(RAD_BF16);
         return RAD_OK;
     }
     if (source && (std::strstr(source, ".ffn_gate_up_shexp.") ||
@@ -608,8 +613,8 @@ void test_decomp_prefill_conditional() {
     RadModelMeta* m = mb.finish(42, false, false);
     reg_ling_ktqi(42, false, true);
 
-    /* Baseline ABI 48 kernels (decomp ops undeclared): zero decomp ops or scratch buffers
-     * declared, and T >= 64 prefill runs through absorbed mla_attn_paged. */
+    /* Baseline kernels without decompressed MLA ops: declare zero decomp ops or scratch buffers,
+     * and run T >= 64 prefill through absorbed mla_attn_paged. */
     {
         RadBuilder b_stock{};
         undeclare_decomp(b_stock);
@@ -1058,7 +1063,9 @@ void test_tp2_prime_and_tp4_optimizations() {
             assert(count_issued(b, v[(size_t)idx].get(), "all_reduce") == 0);
             assert(count_issued(b, v[(size_t)idx].get(), "add") == 0);
             assert(count_issued(b, v[(size_t)idx].get(), "add_rmsnorm") == 0);
-            assert(count_issued(b, v[(size_t)idx].get(), "router_sigmoid_group_topk_scatter") == 40);
+            assert(count_issued(b, v[(size_t)idx].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 40);
+            assert(count_issued(b, v[(size_t)idx].get(), "router_sigmoid_group_topk_scatter") == 0);
+            assert(count_issued(b, v[(size_t)idx].get(), "gemm_nt_f32") == 0);
             assert(count_issued(b, v[(size_t)idx].get(), "moe_scatter_inv") == 0);
             assert(count_issued(b, v[(size_t)idx].get(), "moe_gather_inv") == 40);
             assert(count_issued(b, v[(size_t)idx].get(), "moe_scatter") == 0);
@@ -1073,7 +1080,9 @@ void test_tp2_prime_and_tp4_optimizations() {
         assert(count_issued(b, v[3].get(), "all_reduce") == 1);
         assert(count_issued(b, v[3].get(), "add") == 0);
         assert(count_issued(b, v[3].get(), "cast") == 1);
-        assert(count_issued(b, v[3].get(), "router_sigmoid_group_topk_scatter") == 1);
+        assert(count_issued(b, v[3].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 1);
+        assert(count_issued(b, v[3].get(), "router_sigmoid_group_topk_scatter") == 0);
+        assert(count_issued(b, v[3].get(), "gemm_nt_f32") == 0);
         assert(count_issued(b, v[3].get(), "moe_scatter_inv") == 0);
         assert(count_issued(b, v[3].get(), "moe_gather_inv") == 1);
 
@@ -1291,7 +1300,9 @@ void test_tp2_prime_and_tp4_optimizations() {
         assert(count_issued(b, v[0].get(), "all_reduce") == 85);
         assert(count_issued(b, v[0].get(), "add") == 0);
         assert(count_issued(b, v[0].get(), "add_rmsnorm") == 84);
-        assert(count_issued(b, v[0].get(), "router_sigmoid_group_topk_scatter") == 40);
+        assert(count_issued(b, v[0].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 40);
+        assert(count_issued(b, v[0].get(), "router_sigmoid_group_topk_scatter") == 0);
+        assert(count_issued(b, v[0].get(), "gemm_nt_f32") == 0);
         assert(count_issued(b, v[0].get(), "moe_scatter_inv") == 0);
         assert(count_issued(b, v[0].get(), "moe_gather_inv") == 40);
         assert(!sh_down_before_moe_down(b, v[0].get(), want_sh));
@@ -1313,7 +1324,9 @@ void test_tp2_prime_and_tp4_optimizations() {
         assert(count_issued(b, v[0].get(), "fill") == 1);
         assert(count_issued(b, v[0].get(), "add") == 0);
         assert(count_issued(b, v[0].get(), "add_rmsnorm") == 84);
-        assert(count_issued(b, v[0].get(), "router_sigmoid_group_topk_scatter") == 40);
+        assert(count_issued(b, v[0].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 40);
+        assert(count_issued(b, v[0].get(), "router_sigmoid_group_topk_scatter") == 0);
+        assert(count_issued(b, v[0].get(), "gemm_nt_f32") == 0);
         assert(count_issued(b, v[0].get(), "moe_scatter_inv") == 0);
         assert(count_issued(b, v[0].get(), "moe_gather_inv") == 40);
         assert(count_issued(b, v[1].get(), "fill") == 1);
@@ -3219,10 +3232,10 @@ void test_issue_255_router_f16_adaptive_mla() {
         assert(kda_ops == 70);  /* 35 KDA layers * (prefill + verify) */
     }
 
-    /* 3. Fused router_sigmoid_group_topk_scatter: issued for M <= 128 (M*8 <= 1024) on both
-     * TP1 (no redundant gate fill due to shared_one_external) and TP2 (fuses gate fill too),
-     * falling back cleanly to router_sigmoid_group_topk + moe_scatter_inv at M = 256 and when
-     * the op is undeclared. */
+    /* 3. Fused grouped router fallback ladder across TP1 and TP2:
+     * M <= 64 takes bailing_router_sigmoid_gemm_group_topk_scatter (0 gemm_nt_f32);
+     * 65 <= M <= 128 takes gemm_nt_f32 + router_sigmoid_group_topk_scatter;
+     * M = 256 (M*8 > 1024) and absent plugin fall back to router_sigmoid_group_topk + moe_scatter_inv. */
     for (int world : { 1, 2 }) {
         RadBuilder b{};
         undeclare_decomp(b);
@@ -3231,32 +3244,45 @@ void test_issue_255_router_f16_adaptive_mla() {
         assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
         auto dc1   = rad_fake::kit(b, { 1 }, {});
         auto ver32 = rad_fake::kit(b, { 32 }, {});
+        auto pf96  = rad_fake::kit(b, {}, { 96 }, 64);
         auto pf256 = rad_fake::kit(b, {}, { 256 }, 64);
         auto v = rad_fake::run_passes(b, bailing_ktq::step,
-                                      { dc1.get(), ver32.get(), pf256.get() }, 0, world);
+                                      { dc1.get(), ver32.get(), pf96.get(), pf256.get() },
+                                      0, world);
         CHECK_PASSES(b, v);
-        /* T=1 and T=32 take router_sigmoid_group_topk_scatter (40 routed layers). */
+        /* T=1 and T=32 take fused GEMM + group top-k + scatter (40 routed layers). */
         for (int idx : { 0, 1 }) {
-            assert(cnt_op(b, v[idx].get(), "router_sigmoid_group_topk_scatter") == 40);
+            assert(cnt_op(b, v[idx].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 40);
+            assert(cnt_op(b, v[idx].get(), "router_sigmoid_group_topk_scatter") == 0);
+            assert(cnt_op(b, v[idx].get(), "gemm_nt_f32") == 0);
             assert(cnt_op(b, v[idx].get(), "router_sigmoid_group_topk") == 0);
             assert(cnt_op(b, v[idx].get(), "moe_scatter_inv") == 0);
             /* Both TP1 and TP2 use 1 external shared-one fill per step (shared_one_external=1). */
             assert(cnt_op(b, v[idx].get(), "fill") == 1);
         }
+        /* T=96 exceeds M=64 GEMM fusion band -> falls back to gemm_nt_f32 + router_sigmoid_group_topk_scatter. */
+        assert(cnt_op(b, v[2].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 0);
+        assert(cnt_op(b, v[2].get(), "router_sigmoid_group_topk_scatter") == 40);
+        assert(cnt_op(b, v[2].get(), "gemm_nt_f32") == 40);
+        assert(cnt_op(b, v[2].get(), "router_sigmoid_group_topk") == 0);
+        assert(cnt_op(b, v[2].get(), "moe_scatter_inv") == 0);
         /* T=256 exceeds 1024 slots -> falls back to separate group router + moe_scatter_inv. */
-        assert(cnt_op(b, v[2].get(), "router_sigmoid_group_topk_scatter") == 0);
-        assert(cnt_op(b, v[2].get(), "router_sigmoid_group_topk") == 40);
-        assert(cnt_op(b, v[2].get(), "moe_scatter_inv") == 40);
+        assert(cnt_op(b, v[3].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 0);
+        assert(cnt_op(b, v[3].get(), "router_sigmoid_group_topk_scatter") == 0);
+        assert(cnt_op(b, v[3].get(), "router_sigmoid_group_topk") == 40);
+        assert(cnt_op(b, v[3].get(), "moe_scatter_inv") == 40);
     }
     {
         RadBuilder b_nofuse{};
         undeclare_decomp(b_nofuse);
+        b_nofuse.undeclared.insert("bailing_router_sigmoid_gemm_group_topk_scatter");
         b_nofuse.undeclared.insert("router_sigmoid_group_topk_scatter");
         RadBuildCtx ctx = make_ctx(0, 2, 128, 0);
         assert(bailing_ktq::declare(&b_nofuse, m, &ctx) == RAD_OK);
         auto dc1 = rad_fake::kit(b_nofuse, { 1 }, {});
         auto v = rad_fake::run_passes(b_nofuse, bailing_ktq::step, { dc1.get() }, 0, 2);
         CHECK_PASSES(b_nofuse, v);
+        assert(cnt_op(b_nofuse, v[0].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 0);
         assert(cnt_op(b_nofuse, v[0].get(), "router_sigmoid_group_topk_scatter") == 0);
         assert(cnt_op(b_nofuse, v[0].get(), "router_sigmoid_group_topk") == 40);
         assert(cnt_op(b_nofuse, v[0].get(), "moe_scatter_inv") == 40);
@@ -3533,6 +3559,205 @@ void test_int8_records() {
     printf("  -> OK (bailing_ktq KDA/MLA/Dense/Shared/MTP i8a8h + TP1/TP2 + refusals)\n");
 }
 
+void test_issue_396_fused_group_router() {
+    printf("[TEST] #396: fused grouped router GEMM + top-k scatter across Ling 3.0/3.1-VL/3.2/E256 and fallbacks...\n");
+    EXPERTS_PLAIN = 0;
+    FORCE_BETA_KTQI = 0;
+    FORCE_TOK_KTQI = 0;
+    FORCE_TOK_TQ = 0;
+    FORCE_ROUTER_BF16 = 0;
+    HAS_VIT_WEIGHTS = 0;
+    HAS_LINEAR_PROJ_WEIGHTS = 0;
+
+    auto cnt_op = [](const RadBuilder& b_, const RadCtx* c_, const char* name) {
+        int n = 0;
+        for (const auto& is : c_->issues)
+            if (const auto* o = b_.op_of(is.op); o && o->op == name) ++n;
+        return n;
+    };
+
+    /* 1. Ling-3.0-flash-Sante (E=512, n_group=8, topk_group=4, top_k=8, K=2560, MTP=1) with both
+     * F32 and BF16 router weights across TP1 and TP2, verifying exact M=64/65/128/256 boundaries. */
+    reg_ling_ktqi(42, /*mtp=*/true, /*with_head=*/true);
+    {
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(42, /*mtp=*/true, /*vl=*/false);
+        for (int router_bf16 : { 0, 1 }) {
+            FORCE_ROUTER_BF16 = router_bf16;
+            for (int world : { 1, 2 }) {
+                RadBuilder b{};
+                undeclare_decomp(b);
+                RadBuildCtx ctx = make_ctx(0, world, 256, 3);
+                ctx.max_seqs = 8;
+                assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+
+                const RecWeight* rw = rad_fake::find_w(b, "blk.2.glm_router.weight");
+                assert(rw && rw->d.dtype == (uint32_t)(router_bf16 ? RAD_BF16 : RAD_F32));
+
+                /* 40 trunk MoE layers + 1 MTP MoE layer declare the fused op. */
+                assert(rad_fake::count_op(b, "bailing_router_sigmoid_gemm_group_topk_scatter") == 41);
+                const RecOp* ro = rad_fake::find_op(b, "bailing_router_sigmoid_gemm_group_topk_scatter");
+                assert(ro && ro->optional && ro->resolved);
+                const RecParam* pm = rad_fake::param(ro, "M");
+                assert(pm && pm->ival == 1 && pm->ihi == 64);
+                assert(rad_fake::pint(ro, "K") == 2560);
+                assert(rad_fake::pint(ro, "n_expert") == 512);
+                assert(rad_fake::pint(ro, "n_local") == 512);
+                assert(rad_fake::pint(ro, "top_k") == 8);
+                assert(rad_fake::pint(ro, "n_group") == 8);
+                assert(rad_fake::pint(ro, "topk_group") == 4);
+                assert(rad_fake::pint(ro, "norm") == 1);
+                assert(std::fabs(rad_fake::pflt(ro, "route_scale") - 2.5) < 1e-9);
+                assert(rad_fake::pstr(ro, "dtype") == "bf16");
+                assert(bailing_ktq::g_model[0].layers[2].moe.op_sigmoid_group_gemm_scatter != 0);
+                assert(bailing_ktq::g_model[0].layers[2].moe.sigmoid_group_gemm_rows == 64);
+
+                auto dc1   = rad_fake::kit(b, { 1 }, {});
+                auto ver4  = rad_fake::kit(b, { 4 }, {});
+                auto pf64  = rad_fake::kit(b, {}, { 64 }, 64);
+                auto pf65  = rad_fake::kit(b, {}, { 65 }, 64);
+                auto pf128 = rad_fake::kit(b, {}, { 128 }, 64);
+                auto pf256 = rad_fake::kit(b, {}, { 256 }, 64);
+                auto r2    = rad_fake::round_pass(b, 3, 2);
+                auto v = rad_fake::run_passes(
+                    b, bailing_ktq::step,
+                    { dc1.get(), ver4.get(), pf64.get(), pf65.get(), pf128.get(), pf256.get(), r2.get() },
+                    0, world);
+                CHECK_PASSES(b, v);
+
+                /* M = 1, 4, 64: 1-launch fused GEMM + group top-k + scatter. */
+                for (int idx : { 0, 1, 2 }) {
+                    assert(cnt_op(b, v[(size_t)idx].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 40);
+                    assert(cnt_op(b, v[(size_t)idx].get(), "router_sigmoid_group_topk_scatter") == 0);
+                    assert(cnt_op(b, v[(size_t)idx].get(), "router_sigmoid_group_topk") == 0);
+                    assert(cnt_op(b, v[(size_t)idx].get(), "gemm_nt_f32") == 0);
+                    assert(cnt_op(b, v[(size_t)idx].get(), "moe_scatter_inv") == 0);
+                }
+                /* M = 65, 128: fall back cleanly to gemm_nt_f32 + router_sigmoid_group_topk_scatter. */
+                for (int idx : { 3, 4 }) {
+                    assert(cnt_op(b, v[(size_t)idx].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 0);
+                    assert(cnt_op(b, v[(size_t)idx].get(), "router_sigmoid_group_topk_scatter") == 40);
+                    assert(cnt_op(b, v[(size_t)idx].get(), "gemm_nt_f32") == 40);
+                    assert(cnt_op(b, v[(size_t)idx].get(), "moe_scatter_inv") == 0);
+                }
+                /* M = 256: fall back to separate router_sigmoid_group_topk + moe_scatter_inv. */
+                assert(cnt_op(b, v[5].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 0);
+                assert(cnt_op(b, v[5].get(), "router_sigmoid_group_topk_scatter") == 0);
+                assert(cnt_op(b, v[5].get(), "router_sigmoid_group_topk") == 40);
+                assert(cnt_op(b, v[5].get(), "moe_scatter_inv") == 40);
+                /* MTP draft round 2 (M=3): fused grouped router on MTP layer. */
+                assert(cnt_op(b, v[6].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 1);
+                assert(cnt_op(b, v[6].get(), "router_sigmoid_group_topk_scatter") == 0);
+                assert(cnt_op(b, v[6].get(), "gemm_nt_f32") == 0);
+            }
+        }
+        FORCE_ROUTER_BF16 = 0;
+    }
+
+    /* 2. LingSante-3.1-air-VL (vl=true, mtp=false) and Ling-3.2-air (vl=true, mtp=true). */
+    HAS_VIT_WEIGHTS = 1;
+    HAS_LINEAR_PROJ_WEIGHTS = 1;
+    for (bool mtp : { false, true }) {
+        reg_ling_ktqi(42, mtp, /*with_head=*/true);
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(42, mtp, /*vl=*/true);
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(0, 2, 128, mtp ? 3 : 0, 256);
+        assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+        assert(b.encoder_name == "vision");
+        assert(rad_fake::count_op(b, "bailing_router_sigmoid_gemm_group_topk_scatter") == (mtp ? 41 : 40));
+
+        auto dc1  = rad_fake::kit(b, { 1 }, {});
+        auto pf64 = rad_fake::kit(b, {}, { 64 }, 64);
+        auto pf65 = rad_fake::kit(b, {}, { 65 }, 64);
+        auto v = rad_fake::run_passes(b, bailing_ktq::step,
+                                      { dc1.get(), pf64.get(), pf65.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+        assert(cnt_op(b, v[0].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 40);
+        assert(cnt_op(b, v[0].get(), "gemm_nt_f32") == 0);
+        assert(cnt_op(b, v[1].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 40);
+        assert(cnt_op(b, v[1].get(), "gemm_nt_f32") == 0);
+        assert(cnt_op(b, v[2].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 0);
+        assert(cnt_op(b, v[2].get(), "router_sigmoid_group_topk_scatter") == 40);
+    }
+    HAS_VIT_WEIGHTS = 0;
+    HAS_LINEAR_PROJ_WEIGHTS = 0;
+
+    /* 3. E=256 grouped MoE variant (n_group=8, topk_group=4, top_k=8). */
+    reg_ling_ktqi(42, /*mtp=*/false, /*with_head=*/true);
+    {
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(42, /*mtp=*/false, /*vl=*/false);
+        rad_fake::MetaKV kv(*m);
+        kv.m.n_expert = 256;
+        kv.set("num_experts", "256");
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(0, 2, 256, 0);
+        assert(bailing_ktq::declare(&b, kv.meta(), &ctx) == RAD_OK);
+        assert(rad_fake::count_op(b, "bailing_router_sigmoid_gemm_group_topk_scatter") == 40);
+        const RecOp* ro = rad_fake::find_op(b, "bailing_router_sigmoid_gemm_group_topk_scatter");
+        assert(ro && rad_fake::pint(ro, "n_expert") == 256);
+        assert(rad_fake::pint(ro, "n_group") == 8 && rad_fake::pint(ro, "topk_group") == 4);
+        assert(rad_fake::pint(ro, "top_k") == 8);
+
+        auto dc1  = rad_fake::kit(b, { 1 }, {});
+        auto pf64 = rad_fake::kit(b, {}, { 64 }, 64);
+        auto pf65 = rad_fake::kit(b, {}, { 65 }, 64);
+        auto v = rad_fake::run_passes(b, bailing_ktq::step,
+                                      { dc1.get(), pf64.get(), pf65.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+        assert(cnt_op(b, v[0].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 40);
+        assert(cnt_op(b, v[0].get(), "gemm_nt_f32") == 0);
+        assert(cnt_op(b, v[1].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 40);
+        assert(cnt_op(b, v[1].get(), "gemm_nt_f32") == 0);
+        assert(cnt_op(b, v[2].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 0);
+        assert(cnt_op(b, v[2].get(), "router_sigmoid_group_topk_scatter") == 40);
+    }
+
+    /* 4. Fallback when the fused op is undeclared or refused at declare time. */
+    {
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(42, /*mtp=*/false, /*vl=*/false);
+        for (int mode : { 0, 1 }) {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            if (mode == 0)
+                b.undeclared.insert("bailing_router_sigmoid_gemm_group_topk_scatter");
+            else
+                b.refuse.insert("bailing_router_sigmoid_gemm_group_topk_scatter");
+            RadBuildCtx ctx = make_ctx(0, 2, 128, 0);
+            assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+            assert(bailing_ktq::g_model[0].layers[2].moe.op_sigmoid_group_gemm_scatter == 0);
+            auto dc1 = rad_fake::kit(b, { 1 }, {});
+            auto v = rad_fake::run_passes(b, bailing_ktq::step, { dc1.get() }, 0, 2);
+            CHECK_PASSES(b, v);
+            assert(cnt_op(b, v[0].get(), "bailing_router_sigmoid_gemm_group_topk_scatter") == 0);
+            assert(cnt_op(b, v[0].get(), "router_sigmoid_group_topk_scatter") == 40);
+            assert(cnt_op(b, v[0].get(), "gemm_nt_f32") == 40);
+        }
+    }
+
+    /* 5. Unsupported shape (non-grouped n_group=1, topk_group=1) must not declare the grouped op. */
+    {
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(42, /*mtp=*/false, /*vl=*/false);
+        rad_fake::MetaKV kv(*m);
+        kv.set("n_group", "1");
+        kv.set("topk_group", "1");
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(0, 2, 128, 0);
+        assert(bailing_ktq::declare(&b, kv.meta(), &ctx) == RAD_OK);
+        assert(rad_fake::count_op(b, "bailing_router_sigmoid_gemm_group_topk_scatter") == 0);
+        assert(bailing_ktq::g_model[0].layers[2].moe.op_sigmoid_group_gemm_scatter == 0);
+    }
+
+    reg_ling_ktqi(42, true, true);
+    printf("  -> OK\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -3551,6 +3776,7 @@ int main() {
     test_prefill_hardening();
     test_issue_255_router_f16_adaptive_mla();
     test_int8_records();
+    test_issue_396_fused_group_router();
     assert(radtest::failures().load() == 0);
     printf("bailing_ktq_test: all checks passed\n");
     return 0;

@@ -5,13 +5,11 @@
 // Derived from StillDeadcode/radiance arch/common (v2.9.0), modified for KTQ.
 /* rad_block_mlp_ktq.h -- SwiGLU feed-forward block, one stacked KTQ gate_up GEMM.
  *
- * Derived from Radiance's arch/common/rad_block_mlp.h: the checkpoint's gate and up
- * projections are stacked at import (the ktqquant quantiser's ffn_gate_up rule: the gate
- * half in rows [0, n_ff) on the suh plane, the up half in rows [n_ff, 2n_ff) on the suh1
- * plane), served by one dense KTQ op (N = 2*n_ff, the kernel's stacked path) feeding
- * silu_mul, plus op_down. Keeps RMSNorm, silu_mul, and all-reduce / residual add.
- * The residual add may be left to the next block's norm and this norm may take the previous block's (ktq_fuse.h).
- */
+ * Derived from Radiance arch/common/rad_block_mlp.h: the importer stacks gate and up
+ * projections into one weight (ktqquant ffn_gate_up rule: gate in rows [0, n_ff) on suh,
+ * up in rows [n_ff, 2*n_ff) on suh.1). One stacked KTQ dense op (N = 2*n_ff) feeds
+ * silu_mul and op_down, keeping RMSNorm, silu_mul, all-reduce, and residual add.
+ * The residual add can fold into the next block norm, and this norm can fold the previous add (ktq_fuse.h). */
 #ifndef RAD_BLOCK_MLP_KTQ_H
 #define RAD_BLOCK_MLP_KTQ_H
 

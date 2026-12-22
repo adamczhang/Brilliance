@@ -6,6 +6,7 @@
 // ktqi_a8_gemm.hip -- the A8 path's GEMM (ktqi_a8.h): radiance's i8a8 prefill tile with KTQ's store
 // (ktqi_8a8.hip.h) over one column chunk's int8 plane. Its own translation unit: the tile's helpers must not meet the
 // helpers of ktqr4d_common.hip.h of the same names.
+#include <cstring>
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -35,6 +36,7 @@ extern "C" int ktqi_a8_gemm(const KtqiA8Args* a, void* stream) {
     return RAD_E_SHAPE;
   if (a->y_dt < 0 || a->y_dt > 2) return RAD_E_DTYPE;
   Tile p;
+  std::memset(&p, 0, sizeof p);
   p.A = (const uint8_t*)a->aq;
   p.Sa = a->sa;
   p.W = (const uint8_t*)a->wq;

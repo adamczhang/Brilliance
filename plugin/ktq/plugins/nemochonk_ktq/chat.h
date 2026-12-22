@@ -5,30 +5,20 @@
 /* NemoChonk-Nano (Mistral Tekken v15) reply format: [THINK]...[/THINK] and
  * [TOOL_CALLS]NAME[ARGS]{json}.
  *
- * The grammar vLLM's MistralParser reads (vllm/parser/mistral.py, spec mtp_vision_io.md section 5):
- *
- *   reply     := [ "[THINK]" reasoning "[/THINK]" ] content? tool_call*  "</s>"
+ * Reply grammar:
+ *   reply     := [ "[THINK]" reasoning "[/THINK]" ] content? tool_call* "</s>"
  *   tool_call := "[TOOL_CALLS]" NAME "[ARGS]" json_object
  *
- *   * The model writes its own [THINK]; the template writes no generation prompt
- *     (deploy/chat-templates/mistrallarge5.jinja), so the reply starts outside the block.
- *   * [TOOL_CALLS] inside an unclosed block ends it (parser:241-245): a reasoning break.
- *   * Parallel calls are back to back, each opened by its own [TOOL_CALLS] (parser:285-289); a
- *     call has no close of its own, so the object's closing brace ends it.
- *   * Arguments are one JSON object (ChatArgs::Object, no dialect).
- *   * No [CALL_ID] in v15 output (mistral_common InstructTokenizerV13 dropped it); the server
- *     makes the ids.
+ * Rules:
+ *   - The model emits [THINK] directly because the chat template writes no generation prompt.
+ *   - [TOOL_CALLS] inside an unclosed thinking block ends reasoning.
+ *   - Parallel calls appear back to back, each opened by [TOOL_CALLS] and closed by the JSON
+ *     object's closing brace.
+ *   - Arguments use one JSON object (RAD_CHAT_ARGS_OBJECT).
+ *   - Tekken v15 omits [CALL_ID]; the server assigns call IDs.
  *
- * [THINK], [/THINK], [TOOL_CALLS] and [ARGS] are special tokens (ids 34, 35, 9, 32); naming them
- * here is what makes the decoder render them as text for the parser (chatfmt.h,
- * chat_format_markers).
- *
- * The plugin exports this (mistrallarge5.cpp) with
- *
- *   inline const RadChatFormat* chat_format(const RadModelMeta*) { return mistrallarge5_chat_format(); }
- *   RAD_ARCH_CHAT_FORMAT(mistrallarge5)
- *
- * tests/mistrallarge5_chat_test.cpp checks it against the template and real replies. */
+ * Naming [THINK], [/THINK], [TOOL_CALLS], and [ARGS] makes the decoder render those special
+ * tokens as text for the chat parser. */
 #pragma once
 #include "rad_builder.h"
 
@@ -59,7 +49,7 @@ inline const RadChatFormat* mistrallarge5_chat_format() {
     return &f;
 }
 
-/* The plugin's chat format for every model of the family (the same grammar for Nano and Flash). */
+/* Return the shared Tekken v15 chat format for this model family. */
 inline const RadChatFormat* chat_format(const RadModelMeta*) { return mistrallarge5_chat_format(); }
 
 }  /* namespace mistrallarge5 */

@@ -171,8 +171,22 @@ int Engine::run_diagnose() {
     uint64_t salt_n = 0;
     /* "none" and "minimal" reach the template as the server sends them, so the workload is the
      * prompt chat traffic gets. */
-    const std::vector<std::string> off_efforts =
-        use_chat ? server::probe_off_efforts(chat) : std::vector<std::string>();
+    server::OaiLimits lim;
+    if (use_chat && server::is_off_effort(cfg_.reasoning_effort)) {
+        lim.template_off_efforts = server::probe_off_efforts(chat, &lim.template_ignores_thinking);
+        auto takes = [&](const char* w) {
+            server::ChatRenderOptions o;
+            o.quiet = true;
+            o.template_kwargs["reasoning_effort"] = json(w).dump();
+            server::ChatRender r;
+            std::string why;
+            return chat.apply(json::array({ json{ { "role", "user" }, { "content", "Hello" } } }),
+                              json::array(), o, &r, &why) >= 0;
+        };
+        if (!takes("radiance-probe-not-a-level"))
+            for (const char* w : server::kEffortLevels)
+                if (takes(w)) lim.reasoning_efforts.push_back(w);
+    }
     auto render = [&](const json& messages, std::vector<int32_t>* out) -> int {
         char tag[64];
         std::snprintf(tag, sizeof tag, "diagnose request %llu", (unsigned long long)++salt_n);
@@ -180,9 +194,10 @@ int Engine::run_diagnose() {
         if (use_chat) {
             server::ChatRenderOptions o;
             const std::string& def = cfg_.reasoning_effort;
-            if (server::is_off_effort(def))
-                server::apply_off_effort(off_efforts, def, /*replace=*/false, &o);
-            else if (!def.empty()) o.template_kwargs.emplace("reasoning_effort", json(def).dump());
+            if (server::is_off_effort(def)) {
+                server::apply_off_effort(lim.template_off_efforts, def, /*replace=*/false, &o);
+                server::apply_lowest_effort(lim, &o);
+            } else if (!def.empty()) o.template_kwargs.emplace("reasoning_effort", json(def).dump());
             server::ChatRender r;
             std::string why;
             const int st = chat.apply(msgs, json::array(), o, &r, &why);

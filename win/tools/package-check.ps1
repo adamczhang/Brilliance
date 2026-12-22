@@ -120,12 +120,15 @@ $want = 'bin\brl-stacks.exe', 'bin\radiance.map', 'bin\rad-convert.exe', 'bin\ra
         'share\radiance\architectures\relicy2k.dll', 'profiles\relic-y2k-20b-iq8r-v4-1card.yaml',
         'share\radiance\recipes\relic-y2k-20b-iq8r-v4.recipe',
         'share\radiance\architectures\mistrallarge5.dll', 'docs\NEMOCHONK.md',
-        'share\radiance\architectures\nemochonk_ktq.dll',
+        'share\radiance\architectures\nemosand.dll', 'share\doc\radiance\third_party\NemoSand.LICENSE',
+        'share\doc\radiance\model-licenses\nemosand.txt',
+        'profiles\nemosand-nano-2card.yaml', 'profiles\nemosand-nano-2card-no-draft.yaml',
+        'share\radiance\architectures\nemochonk_ktq.dll', 'share\radiance\architectures\nemotronnano.dll',
         'share\radiance\architectures\qwen4exp_gguf.dll', 'share\radiance\quantizers\ggufimport.dll',
         'profiles\experimental\flashnext-coder-gguf-1card.yaml', 'docs\GGUF-CODER.md',
         'tools\gguf-coder\q4g_stub.dll', 'tools\gguf-coder\pack_windows.py',
         'tools\gguf-coder\drafter.py', 'tools\gguf-coder\gguflib.py', 'tools\gguf-coder\skeleton.py',
-        'tools\gguf-coder\tokenizer.py', 'tools\gguf-coder\vision.py',
+        'tools\gguf-coder\tokenizer.py', 'tools\gguf-coder\vision.py', 'tools\gguf-coder\check_pack.py',
         'profiles\experimental\nemochonk-nano-ktq-2card.yaml', 'profiles\experimental\nemochonk-flash-4card.yaml',
         'profiles\experimental\nemochonk-nano-ktq-2card-mtp.yaml', 'profiles\experimental\nemochonk-flash-4card-mtp.yaml',
         'share\radiance\chat-templates\mistrallarge5.jinja', 'profiles\nemochonk-nano-2card.yaml',
@@ -183,7 +186,7 @@ if (Test-Path -LiteralPath (Join-Path $root 'MANIFEST.json')) {
   $pm = [IO.File]::ReadAllText((Join-Path $root 'MANIFEST.json')) | ConvertFrom-Json
   if ($pm.PSObject.Properties['variant']) { Result $false "MANIFEST names a package variant ($($pm.variant)); one package covers every chip" }
   if ("$($pm.package)" -notlike '*-cpu') {
-    $want += 'share\radiance\kernels\nano_r4d.dll', 'share\radiance\kernels\ktqi.dll'
+    $want += 'share\radiance\kernels\sand_mem.dll', 'share\radiance\kernels\nano_r4d.dll', 'share\radiance\kernels\ktqi.dll'
     $want += 'share\radiance\kernels\pearce_r4d.dll', 'share\radiance\kernels\libr4d_nemochonk.dll', 'share\radiance\kernels\libr4d_museglimmer.dll', 'share\radiance\kernels\libr4d_bailing.dll'
     $want += 'share\radiance-q4g\kernels\q4g_kernels.dll'
     $chips = @($pm.toolchain.gpu_targets)
@@ -205,7 +208,7 @@ if (Test-Path -LiteralPath $recommendations -PathType Leaf) {
   Result ($relic.Count -eq 1 -and $relic[0].tp -eq 1 -and $relic[0].download_gib -eq 19.80) 'Setup lists Relic IQ8R-V4 for one card'
   $nano = @($setup.recommended | Where-Object profile -match '^(experimental/)?nemochonk-')
   Result ($nano.Count -eq 1 -and $nano[0].profile -eq 'nemochonk-nano-2card') 'Only the original Nano profile is recommended'
-  Result ($nano.Count -eq 1 -and $nano[0].tp -eq 2 -and $nano[0].download_gib -eq 56.11) 'Setup lists Nano IQ8R for two cards'
+  Result ($nano.Count -eq 1 -and $nano[0].tp -eq 2 -and $nano[0].download_gib -eq 55.15) 'Setup lists Nano IQ8R for two cards'
 }
 $quickStart = Join-Path $root 'README.txt'
 if (Test-Path -LiteralPath $quickStart) {

@@ -327,6 +327,8 @@ struct ServerOptions {
     /* --lora-merge: the weights hold one combination at a time, so a request with no adapters
      * also goes through gen_lora_acquire (with none) and waits its turn for the base. */
     bool gen_lora_merge = false;
+    /* --edit-lora: the adapter every /v1/images/edits request runs with, alone. Empty: none. */
+    std::vector<std::pair<std::string, double>> gen_edit_loras;
 
     std::string api_key;
     /* Extra Host authorities the keyless "loopback only" guards accept (--allow-host): names an
@@ -338,6 +340,9 @@ struct ServerOptions {
      * Attribution for the log; no guard reads it. See TransportOptions::trusted_proxies. */
     std::vector<std::string> trusted_proxies;
     bool        cors = true;
+    /* Brilliance: --cors-origin and --operator-key-env. See TransportOptions. */
+    std::vector<std::string> cors_origins;
+    std::string operator_key;
 
     /* The transport's timeouts and body bound. See TransportOptions. */
     int         read_timeout_s = 30;
@@ -409,16 +414,25 @@ public:
      * the one whose render is the same; "" when none matches or the probe found no set. */
     const std::string& template_default_effort() const { return template_default_effort_; }
     /* Which of "none" and "minimal" the probe above found the template takes as levels of its
-     * own (OaiLimits::template_off_efforts); empty when they turn thinking off. */
+     * own (OaiLimits::template_off_efforts); empty when they set enable_thinking false. */
     const std::vector<std::string>& template_off_efforts() const {
         return lim_.template_off_efforts;
     }
+    /* Whether the probe above found that nothing turns this template's thinking off
+     * (template_always_reasons): "none" and "minimal" then get its lowest level. */
+    bool template_always_reasons() const { return server::template_always_reasons(lim_); }
     /* Renders each --reasoning-effort-map target as a request's effort. Empty when the template
      * takes all of them; otherwise the first refusal, naming the target. */
     std::string check_reasoning_effort_map() const;
     /* The identity the keyless "loopback only" guards accept: loopback socket, no foreign
      * Origin, and a Host that names this box (server::local_operator, http.cpp). */
     bool local_operator(const HttpRequest& req) const;
+    /* Brilliance: what every guarded route asks. With an API key the transport's gate has asked
+     * already; without one the caller is the operator (local_operator) and, for a request that
+     * changes the server, carries a credential (change_authorized, http.h). */
+    bool operator_may(const HttpRequest& req) const;
+    /* The refusal that goes with it; `what` starts its message (server::operator_refusal). */
+    ApiError operator_error(const HttpRequest& req, const char* what) const;
     void stop();
     /* stop() without the transport: for a server behind a Front (front.h), which owns the socket.
      * Ends video and shape jobs and drains finished generations. */
@@ -675,7 +689,7 @@ private:
 
     /* Turn a parsed request into `n_choices` submitted engine requests. */
     int   submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err,
-                     const std::function<bool()>* gone = nullptr);
+                     const HttpRequest* http = nullptr);
     void  cancel_all(std::vector<Generation>& gens, bool count_disconnect);
     /* While `gens` run: once the client has left (499) or the server is stopping, every
      * generation is cancelled and retired, `n` queue places are released, and the answer is

@@ -288,6 +288,9 @@ class Schedules:
         state = self.app.scheduler.snapshot() if self.app.scheduler else {
             "available": False, "state": "disabled", "message": "Schedules require the packaged desktop app.",
         }
+        if state.get("state") == "idle" and not self.app.closing:
+            self.app.scheduler.activate()
+            state = self.app.scheduler.snapshot()
         with self.lock:
             jobs = []
             if state["available"] and not self.app.closing:

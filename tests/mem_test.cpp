@@ -41,6 +41,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(_WIN32)
+#include "os/os.h"   /* Brilliance: create_private_fd and owner_only_file (issue #46) */
+#include <fcntl.h>
+#include <io.h>
+#endif
+
 using namespace rad;
 
 /* ------------------------------------------------------------------ fixtures */
@@ -3474,6 +3480,67 @@ TEST(a_full_store_evicts_the_least_recently_used_snapshot_tip_or_not) {
     CHECK_EQ(f.pc.stats().ckpt_evictions, 2ll);
 }
 
+/* Issue #1506: clearing the cache while a checkpoint is pinned in handed_ or reserved_ must
+ * never allow that checkpoint to be resurrected once the prefix is republished. While pinned it
+ * remains held for the in-flight step, is invisible to lookup, and is retired as soon as the pin
+ * clears (begin_step or commit/abort). */
+TEST(reset_must_not_resurrect_a_handed_or_reserved_checkpoint) {
+    /* Handed checkpoint: drained vs mid-step reset. */
+    for (bool drained : { false, true }) {
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/1);
+        PCBinding<PrefixCache> bind(&f.pc);
+        const auto a = tok_run(5151, 16 * 9);
+        publish(f, 1, a, 128);
+        const int32_t s = ckpt_at(f, 1, chain_of(a), 64);
+
+        f.pc.begin_step();
+        std::vector<std::vector<int32_t>> hit;
+        REQUIRE_EQ(f.pc.lookup(a, {}, &hit).checkpoint_slot, s);
+        if (drained) f.pc.begin_step();
+
+        const int64_t dropped = bind.reset();
+        CHECK_EQ(dropped, 8ll);
+        if (drained) {
+            CHECK(!f.kv.checkpoint_held(s));
+        } else {
+            /* Still pinned for the current step, but already doomed and invisible to lookup. */
+            CHECK(f.kv.checkpoint_held(s));
+        }
+
+        /* Even if republished before begin_step, a doomed checkpoint must never resurrect. */
+        f.pc.begin_step();
+        CHECK(!f.kv.checkpoint_held(s));
+        hit.clear();
+        CHECK_EQ(f.pc.lookup(a, {}, &hit).checkpoint_slot, -1);
+
+        publish(f, 2, a, 128);
+        hit.clear();
+        CHECK_EQ(f.pc.lookup(a, {}, &hit).checkpoint_slot, -1);
+    }
+
+    /* Reserved checkpoint: clear() while save is in flight retires it on commit_checkpoint(). */
+    {
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/2);
+        const auto a = tok_run(5252, 16 * 9);
+        publish(f, 1, a, 128);
+        const auto ch = chain_of(a);
+        f.pc.begin_step();
+        int32_t s = -1;
+        CHECK_OK(f.pc.reserve_checkpoint(1, 64, ch[3], &s));
+        REQUIRE(s >= 0);
+
+        f.pc.clear();
+        CHECK(f.kv.checkpoint_held(s));
+
+        f.pc.commit_checkpoint(ch[3]);
+        CHECK(!f.kv.checkpoint_held(s));
+
+        publish(f, 2, a, 128);
+        std::vector<std::vector<int32_t>> hit;
+        CHECK_EQ(f.pc.lookup(a, {}, &hit).checkpoint_slot, -1);
+    }
+}
+
 TEST(a_snapshot_handed_out_this_step_is_not_evicted) {
     Fixture f(/*with_linear=*/true, /*ckpt_slots=*/1);
     const auto a = tok_run(5151, 16 * 9);
@@ -6128,6 +6195,7 @@ struct TransferCase {
     bool mixed = false;
     /* Issue restore with compute == nullptr and poll restore_state() instead of ordering compute. */
     bool async_restore = false;
+    bool empty_follower = false;
 };
 static void run_transfer(const TransferCase& tc) {
     const int world = tc.world;
@@ -6150,8 +6218,22 @@ static void run_transfer(const TransferCase& tc) {
         /* The zero group is the one not replicated: attention, or the key cache beside a
          * replicated attention group, which leaves that rank's own window empty. */
         if (zero_last && r == world - 1) groups[tc.replicated ? 2 : 1].zero = true;
+        if (tc.empty_follower && r == world - 1) groups[1].zero = groups[2].zero = true;
         if (tc.replicated) groups[1].replicated = true;
         if (tc.mixed) groups[2].block_size = 8;
+        if (tc.empty_follower && r == world - 1) {
+            // Mirror configure_kv: an empty follower inherits the leader's
+            // block count before it carves its logical tables.
+            auto& follower = *fx.back();
+            const auto* lead = fx.front()->kv.plan(1);
+            REQUIRE(lead != nullptr);
+            REQUIRE_EQ(configure_pools(follower.pools, follower.cfg), RAD_OK);
+            REQUIRE_EQ(follower.kv.plan_groups(groups, follower.cfg), RAD_OK);
+            follower.kv.cap_paged_tokens(lead->n_blocks * lead->block_size);
+            REQUIRE_EQ(follower.kv.carve(follower.pools.kv()), RAD_OK);
+            REQUIRE_EQ(follower.pc.configure(follower.cfg, &follower.kv, follower.cfg.checkpoint_interval), RAD_OK);
+            continue;
+        }
         REQUIRE_EQ(fx.back()->build_groups(groups), RAD_OK);
     }
     Fixture& f = *fx[0];
@@ -6201,6 +6283,28 @@ static void run_transfer(const TransferCase& tc) {
                                        /*max_copy=*/64, /*max_chain=*/64, /*leader=*/r == 0,
                                        /*device=*/0, /*slot_off=*/win_off[(size_t)r],
                                        /*shared=*/nullptr), RAD_OK);
+    }
+
+    RadStream shared = nullptr;
+    if (tc.empty_follower) {
+        REQUIRE_EQ(rad_stream_create(&shared, 0), RAD_OK);
+        REQUIRE(!x.front()->borrow_transfer_stream(compute.front(), compute.front(), nullptr));
+        REQUIRE(!x.front()->borrow_transfer_stream(shared, compute.front(), shared));
+        REQUIRE(x.front()->borrow_transfer_stream(shared, compute.front(), nullptr));
+        REQUIRE(!x.front()->borrow_transfer_stream(shared, compute.front(), nullptr));
+        REQUIRE(!x.back()->borrow_transfer_stream(shared, compute.back(), nullptr));
+        REQUIRE(x.back()->enabled());
+        CHECK_EQ(L.own_bytes.back(), 0);
+        CHECK_EQ(x.back()->copy_state(), 1);
+        std::vector<TierJob> partial(3);
+        partial[0].blocks.resize(cg.size(), 1);
+        partial[2].blocks.resize(cg.size(), 2);
+        std::vector<char> ok;
+        CHECK_OK(x.back()->issue_restore(partial, compute.back(), &ok));
+        CHECK((ok == std::vector<char>{1, 0, 0}));
+        TierExec leader;
+        CHECK_EQ(leader.configure(&reg, &fx.back()->kv, &t, cg, 3, 64, 64, true, 0, 0, nullptr),
+                 RAD_E_UNSUPPORTED);
     }
 
     /* Skew the groups' block ids: they allocate in step, so an index row read for the wrong group
@@ -6299,9 +6403,25 @@ static void run_transfer(const TransferCase& tc) {
     for (const BlockHash& k : keys) CHECK(t.droppable(k));
 
     for (auto& xp : x) xp->close();
+    if (shared) {
+        CHECK_OK(rad_stream_sync(shared));
+        rad_stream_destroy(shared);
+    }
     for (RadStream s : compute) rad_stream_destroy(s);
     f.pc.set_tiers(nullptr);
     unsetenv("RADIANCE_DEBUG_TIER_VERIFY");
+}
+
+TEST(host_prefix_reuse_survives_a_follower_with_only_zero_groups) {
+    for (int world : {2, 3, 4, 6, 8}) {
+        TransferCase tc;
+        tc.world = world;
+        tc.empty_follower = true;
+        tc.mixed = true;
+        run_transfer(tc);
+        tc.fragment = true;
+        run_transfer(tc);
+    }
 }
 
 TEST(a_conversation_restored_from_host_is_byte_identical_in_new_blocks) {
@@ -9408,6 +9528,97 @@ TEST(prefix_file_off_lock_save_pins_slots_and_load_hardening) {
         CHECK_EQ(z.f.pc.load(path, "id-bad", nullptr, &st), RAD_E_FORMAT);
     }
 }
+
+/* Brilliance (issue #46): the file's payload is raw KV. Ctrl-Z (0x1a) and CR LF bytes come back
+ * exactly through the real save and load. On Windows the load also runs with the CRT's default
+ * translation mode set to text: every Brilliance executable links binmode.obj (so radiance.exe and
+ * this test start binary), and the loader must not depend on it. */
+static void fill_ctrl_bytes(void* p, int64_t n, size_t salt) {
+    static const unsigned char pat[] = { 0x1a, 0x0d, 0x0a, 0x00, 0xff, 0x0a, 0x0d, 0x1a, 0x1a };
+    unsigned char* b = static_cast<unsigned char*>(p);
+    for (int64_t i = 0; i < n; ++i) b[i] = pat[((size_t)i + salt) % sizeof pat];
+}
+static bool has_ctrl_bytes(const void* p, int64_t n, size_t salt) {
+    std::vector<unsigned char> want((size_t)n);
+    fill_ctrl_bytes(want.data(), n, salt);
+    return std::memcmp(p, want.data(), (size_t)n) == 0;
+}
+
+TEST(a_saved_prefix_cache_keeps_ctrl_z_and_crlf_bytes) {
+    const std::string path = radtest::tmp_path("rad_pcs_bytes_" + std::to_string(::getpid()));
+    TierFixture x;
+    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    const auto a = tok_run(37000, 320);
+    publish_hybrid(x, 1, a, { 320 });
+    x.f.kv.free_sequence(1);
+    CHECK_EQ(copy_now(x.t).size(), 20u);
+    for (int32_t s = 0; s < x.t.arena().capacity(); ++s)
+        fill_ctrl_bytes(x.t.arena().at(s), x.t.arena().slot_bytes(), 0);
+    for (int32_t s = 0; s < x.f.ck.capacity(); ++s)
+        fill_ctrl_bytes(x.f.ck.at(s), x.f.ck.slot_bytes(), 3);
+
+    PrefixCache::FileStats st;
+    CHECK_OK(x.f.pc.save(path, "id-ctrl", x.f.ck.mem_arena(), &st));
+    CHECK_EQ(st.entries, 20ll);
+    CHECK_EQ(st.snapshots, 1ll);
+    CHECK(st.bytes > 0);
+    const int64_t saved_bytes = st.bytes;
+
+    TierFixture y;
+    CHECK_OK(y.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+#if defined(_WIN32)
+    int start_mode = 0;
+    CHECK_EQ(_get_fmode(&start_mode), 0);
+    CHECK_EQ(start_mode, _O_BINARY);                  /* binmode.obj, as in radiance.exe */
+    struct TextMode {
+        int prev;
+        explicit TextMode(int p) : prev(p) { (void)_set_fmode(_O_TEXT); }
+        ~TextMode() { (void)_set_fmode(prev); }
+    } text_mode(start_mode);
+    {
+        /* The switch took: a descriptor opened with no mode flag is in text mode now. */
+        const int probe = ::open(path.c_str(), O_RDONLY);
+        REQUIRE(probe >= 0);
+        CHECK_EQ(_setmode(probe, _O_BINARY), _O_TEXT);
+        ::close(probe);
+    }
+#endif
+    CHECK_OK(y.f.pc.load(path, "id-ctrl", y.f.ck.mem_arena(), &st));
+    CHECK_EQ(st.entries, 20ll);
+    CHECK_EQ(st.snapshots, 1ll);
+    CHECK_EQ(st.bytes, saved_bytes);
+    for (int32_t s = 0; s < 20; ++s)
+        CHECK(has_ctrl_bytes(y.t.arena().at(s), y.t.arena().slot_bytes(), 0));
+    CHECK(has_ctrl_bytes(y.f.ck.at(0), y.f.ck.slot_bytes(), 3));
+    CHECK(::access(path.c_str(), F_OK) != 0);         /* used once */
+}
+
+#if defined(_WIN32)
+/* Brilliance (issue #46): the loader's ownership test passes a file this process made private, both
+ * on the descriptor that made it and on a fresh read-only open of its name. An elevated run is the
+ * case the report hit (the token's default owner is then BUILTIN\Administrators, and
+ * create_private_fd names this user instead); this binary runs unelevated under ctest. */
+TEST(a_private_file_passes_the_owner_only_check) {
+    const std::string path = radtest::tmp_path("rad_private_fd_" + std::to_string(::getpid()));
+    (void)rad::os::remove_file(path);
+    const int fd = rad::os::create_private_fd(path);
+    REQUIRE(fd >= 0);
+    const unsigned char bytes[] = { 0x1a, 0x0d, 0x0a, 0x42 };
+    CHECK_EQ(::write(fd, bytes, sizeof bytes), (int)sizeof bytes);
+    CHECK(rad::os::owner_only_file(fd));
+    ::close(fd);
+    CHECK_EQ(rad::os::create_private_fd(path), -1);   /* CREATE_NEW: an existing name is refused */
+    CHECK_EQ(errno, EEXIST);
+    const int rd = ::open(path.c_str(), O_RDONLY | O_BINARY);
+    REQUIRE(rd >= 0);
+    CHECK(rad::os::owner_only_file(rd));
+    unsigned char back[8] = {};
+    CHECK_EQ(::read(rd, back, sizeof back), (int)sizeof bytes);
+    CHECK(std::memcmp(back, bytes, sizeof bytes) == 0);
+    ::close(rd);
+    CHECK_EQ(rad::os::remove_file(path), 0);
+}
+#endif
 
 TEST(sweep_dead_gives_up_a_conversation_its_lost_end_left_unusable) {
     TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/8);

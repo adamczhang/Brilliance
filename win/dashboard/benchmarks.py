@@ -33,6 +33,11 @@ def betterbench_python():
                     and (packages / "numpy/__init__.py").is_file()) else None
 
 
+# The row of the development tree's test runbook (RUNBOOK-TESTS.md) this held job follows. The development
+# machine's scheduler refuses a job under the Brilliance project folder that names none; other schedulers keep it.
+RUNBOOK_ID = "dashboard-betterbench"
+
+
 def scheduler_script():
     configured = os.environ.get("BRILLIANCE_DASHBOARD_SCHEDULER")
     if not configured:
@@ -307,7 +312,8 @@ class Benchmarks:
                 if scheduler:
                     args = ["submit", "--owner", "dashboard-betterbench", "--title", submission_title(config),
                             "--cls", "M", "--hold", "--est", str(estimate), "--ram", str(ram),
-                            "--kind", "betterbench", "--buses", buses, "--ports", "1", "--cwd", str(folder)]
+                            "--kind", "betterbench", "--runbook", RUNBOOK_ID, "--buses", buses, "--ports", "1",
+                            "--cwd", str(folder)]
                     refused = False
                     try:
                         result = scheduler_command(scheduler, args + ["--"] + worker, folder)

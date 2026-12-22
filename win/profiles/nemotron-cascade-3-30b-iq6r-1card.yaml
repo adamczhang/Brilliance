@@ -1,0 +1,42 @@
+# Brilliance profile: Nemotron Cascade 3 30B IQ6R on ONE Radeon AI PRO R9700: NVIDIA's
+# Nemotron-Labs-Cascade-3-30B-A3B at 6 bits, 262,144 tokens of context, four requests at once, bf16 KV
+# and a 4 GiB host prefix cache. Text and tools. The model has no drafter.
+# Format: 6-bit trellis experts (u6), rotated int8 Mamba-2, attention and shared-expert linears, and a bf16
+# output head and embedding. The nemotronh architecture serves it.
+#
+# Checked on Windows (2026-12-20, one R9700): Chat Completions, Responses and Messages, whole and
+# streamed; thinking on; a typed tool call and a round trip; four requests at once.
+# Speed card (2026-12-20): 135.5 tok/s for one request, 322.4 total at four streams.
+#
+# Thinking is off by default. A request turns it on with "chat_template_kwargs": {"enable_thinking": true},
+# and its token budget then includes the reasoning. The template has no reasoning levels.
+#
+#   .\serve.ps1 nemotron-cascade-3-30b-iq6r-1card -Bus 3
+#
+# The model file: kr4ckhe4d/Nemotron-Labs-Cascade-3-30B-A3B-Radiance-IQ6R on Hugging Face (revision
+# 7e0ab04548), a community conversion of NVIDIA's Nemotron-Labs-Cascade-3-30B-A3B, cascade3-iq6r.rad,
+# 24.39 GiB (26,187,774,780 bytes), SHA-256
+# 9f4c9f23e925fe8267ca890c3b4fd59858c6b3dedc3a3db290dc9f8d6eb8038a. OpenMDW License Agreement 1.1.
+# Calibration data: the uploader calibrated the file on 303 chats from HuggingFaceH4/no_robots
+# (CC-BY-NC-4.0). Its model card says they set the quantization's error weighting and are not stored in
+# the file: https://huggingface.co/kr4ckhe4d/Nemotron-Labs-Cascade-3-30B-A3B-Radiance-IQ6R
+#
+# The next line is what Desktop shows with this model.
+# brilliance-note: https://huggingface.co/kr4ckhe4d/Nemotron-Labs-Cascade-3-30B-A3B-Radiance-IQ6R cascade3-iq6r.rad was calibrated on chats from HuggingFaceH4/no_robots (CC-BY-NC-4.0), as its model card says.
+#
+# The card: name ONE with serve.ps1's -Bus (PCI bus) or -Device (HIP index).
+# brilliance-fetch: kr4ckhe4d/Nemotron-Labs-Cascade-3-30B-A3B-Radiance-IQ6R 7e0ab045480837be892988ef5bc6808ded0737e3 cascade3-iq6r.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+models:
+  nemotron-cascade-3-30b-a3b:
+    model: D:/models/hf/kr4ckhe4d/Nemotron-Labs-Cascade-3-30B-A3B-Radiance-IQ6R/cascade3-iq6r.rad
+    tp: 1
+    max-model-len: 262144
+    max-num-seqs: 4
+    kv-cache-dtype: bf16
+    prefix-cache-mib: 4096
+    temp: 1.0
+    top-p: 0.95
+    chat-template-kwargs: {"enable_thinking": false}

@@ -3666,14 +3666,26 @@ TEST(a_muse_answer_ending_in_the_start_of_a_call_opener_keeps_its_last_bytes) {
         muse_reads(rp, " to=self<|message|>r<|eom|><|start|>assistant to=user<|message|>" + answer,
                    answer, "r");
     }
-    /* A tail that starts with markup is a call cut off by the token limit: dropped, as every
-     * format drops one (the differential checks hold Qwen and MiniCPM to it). */
-    for (const char* tail : { "<", "<atem:", "<atem:function_calls" }) {
+    /* On a channel (Radiance #1433's Muse router) a call is its own `to=NAME` message, so ATEM
+     * markup on the user channel is text the model wrote, and a tail that is only a prefix of
+     * `<|eom|>` cannot be that token: both stay. */
+    for (const char* tail : { "<", "<|", "<|eo", "<atem:", "<atem:function_calls" }) {
         const std::string answer = std::string("Light rain.") + tail;
-        muse_reads(rp, " to=user<|message|>" + answer, "Light rain.");
+        muse_reads(rp, " to=user<|message|>" + answer, answer);
         muse_reads(rp, " to=self<|message|>r<|eom|><|start|>assistant to=user<|message|>" + answer,
-                   "Light rain.", "r");
+                   answer, "r");
     }
+    /* A channel transition the token limit cut off holds a whole `<|eom|>` or `<|start|>`
+     * token: it is framing, dropped from the answer and from the reasoning alike. */
+    for (const char* tail : { "<|eom|>", "<|eom|><|start|>", "<|eom|><|start|>assistant",
+                              "<|eom|><|start|>assistant to=us", "<|start|>assistant to=" }) {
+        muse_reads(rp, std::string(" to=user<|message|>Light rain.") + tail, "Light rain.");
+        muse_reads(rp, std::string(" to=self<|message|>Rain") + tail, "", "Rain");
+    }
+    /* A reply with no channel header reads on the plain path, which keeps a word tail and drops
+     * a markup tail as every format does (the differential checks hold Qwen and MiniCPM to it). */
+    muse_reads(rp, "Light rain, nam", "Light rain, nam");
+    muse_reads(rp, "Light rain.<atem:", "Light rain.");
     muse_reads(rp, " to=self<|message|>We need the weather.<|eom|><|start|>assistant to=user<|message|>"
                    "Right now in **Paris**:\n\n- **Temperature:** 14\xC2\xB0" "C\n- **Conditions:** Light rain",
                "Right now in **Paris**:\n\n- **Temperature:** 14\xC2\xB0" "C\n- **Conditions:** Light rain",
@@ -3689,6 +3701,80 @@ TEST(a_muse_reply_that_reasons_first_reads_as_before) {
                    "2, 3, 5, 7, 11.", "Five primes.");
         muse_reads(rp, " to=self<|message|>r<|eom|><|start|>assistant to=user<|message|>to=user<|message|>x",
                    "to=user<|message|>x", "r");
+    }
+}
+
+/* A fine-tune trained on answers whose header names no recipient (OBLITERATUS's
+ * Muse-Glimmer-1.5-30B-OBLITERATED writes `<|start|>assistant<|message|>`): the header is still
+ * framing and what follows is the answer, one-shot or streamed at any cut. */
+TEST(a_muse_header_that_names_no_recipient_is_the_user_channel) {
+    for (bool tools : { false, true }) {
+        const auto rp = muse_parser(tools);
+        muse_reads(rp, " to=self<|message|>17*20=340, +51.<|eom|><|start|>assistant<|message|>391<|eot|>",
+                   "391", "17*20=340, +51.");
+        muse_reads(rp, " to=self<|message|>r<|eom|><|start|>assistant<|message|>Hello there, friend.",
+                   "Hello there, friend.", "r");
+        muse_reads(rp, " to=self<|message|>r<|eom|><|start|>assistant<|message|>", "", "r");
+        /* Two answer messages in a row: the second header is framing too. */
+        muse_reads(rp, " to=self<|message|>r<|eom|><|start|>assistant<|message|>One.<|eom|><|start|>assistant<|message|>Two.",
+                   "One.Two.", "r");
+        /* Without `<|start|>assistant` before it, `<|message|>` is text. */
+        muse_reads(rp, " to=user<|message|>a <|message|> b", "a <|message|> b");
+        /* The released model's headers read as before. */
+        muse_reads(rp, " to=self<|message|>r<|eom|><|start|>assistant to=user<|message|>x", "x", "r");
+    }
+}
+
+/* The same fine-tune's calls: the tool's name after the bare header, or the section straight
+ * after it, with or without a line of commentary first. */
+TEST(a_muse_call_under_a_header_that_names_no_recipient_is_a_call) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string call =
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    struct Case { std::string reply, content, reasoning; size_t calls; };
+    const Case cases[] = {
+        { " to=self<|message|>Need read.<|eom|><|start|>assistant<|message|>read<|message|>" + call,
+          "", "Need read.", 1 },
+        { " to=self<|message|>Need read.<|eom|><|start|>assistant<|message|>" + call, "", "Need read.", 1 },
+        { " to=self<|message|>Need read.<|eom|><|start|>assistant<|message|>I'll read the file."
+          "<|eom|><|start|>assistant<|message|>read<|message|>" + call,
+          "I'll read the file.", "Need read.", 1 },
+        { " to=self<|message|>Both.<|eom|><|start|>assistant<|message|>read<|message|>" + call +
+          "<|eom|><|start|>assistant<|message|>read<|message|>" + call + "<|eot|>",
+          "", "Both.", 2 },
+    };
+    /* The marker repeated, and the marker alone as the break between messages once a bare header was seen. */
+    const Case more[] = {
+        { " to=self<|message|>Need read.<|eom|><|start|>assistant<|message|><|message|><|message|>" + call,
+          "", "Need read.", 1 },
+        { " to=self<|message|>Need read.<|eom|><|start|>assistant<|message|>I'll read the file."
+          "<|message|>read<|message|><|message|>" + call,
+          "I'll read the file.", "Need read.", 1 },
+        { " to=self<|message|>Need read.<|eom|><|start|>assistant<|message|><|message|>One.<|message|>Two.",
+          "One.Two.", "Need read.", 0 },
+    };
+    for (const Case& c : more) {
+        const ReplyMessage m = reply_parse(*rp, c.reply);
+        CHECK_EQ(m.content, c.content);
+        CHECK_EQ(m.reasoning, c.reasoning);
+        CHECK_EQ(m.calls.size(), c.calls);
+        const std::string e = stream_all(*rp, c.reply);
+        CHECK(e.empty());
+        if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+    }
+    for (const Case& c : cases) {
+        const ReplyMessage m = reply_parse(*rp, c.reply);
+        CHECK_EQ(m.content, c.content);
+        CHECK_EQ(m.reasoning, c.reasoning);
+        REQUIRE_EQ(m.calls.size(), c.calls);
+        CHECK_EQ(m.calls[0].name, std::string("read"));
+        CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"a.txt\"}"));
+        const std::string e = stream_all(*rp, c.reply);
+        CHECK(e.empty());
+        if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
     }
 }
 
@@ -3711,6 +3797,787 @@ TEST(a_muse_tool_call_after_reasoning_is_unchanged) {
     const std::string e = stream_all(*rp, reply);
     CHECK(e.empty());
     if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+}
+
+/* Muse Glimmer 1.5 parallel tool calls, direct tool calls without reasoning, and commentary
+ * channels: channel headers never leak into content, one-shot or streamed at any cut. */
+TEST(muse_15_parallel_calls_direct_calls_and_commentary_strip_channel_headers) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    {
+        /* Parallel calls after reasoning: the framing between calls must not leak into content. */
+        const std::string reply =
+            " to=self<|message|>Check both.<|eom|><|start|>assistant to=read<|message|>"
+            "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+            "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+            "</atem:function_calls>\n<|eom|><|start|>assistant to=read<|message|>"
+            "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+            "<atem:parameter name=\"path\">b.txt</atem:parameter>\n</atem:invoke>\n"
+            "</atem:function_calls><|eot|>";
+        const ReplyMessage m = reply_parse(*rp, reply);
+        CHECK_EQ(m.content, std::string());
+        CHECK_EQ(m.reasoning, std::string("Check both."));
+        REQUIRE_EQ(m.calls.size(), (size_t)2);
+        CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"a.txt\"}"));
+        CHECK_EQ(m.calls[1].arguments, std::string("{\"path\":\"b.txt\"}"));
+        const std::string e = stream_all(*rp, reply);
+        CHECK(e.empty());
+        if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+    }
+    {
+        /* Direct tool call without reasoning (and repeated bare header). */
+        const std::string reply =
+            " to=read<|message|>to=read<|message|>"
+            "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+            "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+            "</atem:function_calls><|eot|>";
+        const ReplyMessage m = reply_parse(*rp, reply);
+        CHECK_EQ(m.content, std::string());
+        CHECK_EQ(m.reasoning, std::string());
+        REQUIRE_EQ(m.calls.size(), (size_t)1);
+        CHECK_EQ(m.calls[0].name, std::string("read"));
+        const std::string e = stream_all(*rp, reply);
+        CHECK(e.empty());
+        if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+    }
+    {
+        /* Reasoning -> commentary -> tool call with newline before section -> second tool call. */
+        const std::string reply =
+            " to=self<|message|>Plan.<|eom|><|start|>assistant to=commentary<|message|>"
+            "Reading the files now.<|eom|><|start|>assistant to=read<|message|>\n"
+            "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+            "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+            "</atem:function_calls><|eom|><|start|>assistant to=read<|message|>\n"
+            "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+            "<atem:parameter name=\"path\">b.txt</atem:parameter>\n</atem:invoke>\n"
+            "</atem:function_calls><|eot|>";
+        const ReplyMessage m = reply_parse(*rp, reply);
+        CHECK_EQ(m.reasoning, std::string("Plan."));
+        CHECK_EQ(m.content, std::string("Reading the files now."));
+        REQUIRE_EQ(m.calls.size(), (size_t)2);
+        CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"a.txt\"}"));
+        CHECK_EQ(m.calls[1].arguments, std::string("{\"path\":\"b.txt\"}"));
+        const std::string e = stream_all(*rp, reply);
+        CHECK(e.empty());
+        if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+    }
+    {
+        /* Post-call prose containing `to=foo<|message|>` and trailing space, plus user-to-user
+         * whitespace and 200-space prefix before tool call: exact one-shot vs streaming parity. */
+        const std::string post_prose =
+            " to=read<|message|>\n<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+            "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+            "</atem:function_calls><|eom|><|start|>assistant to=user<|message|>"
+            "Done. See to=foo<|message|> <|eot|>";
+        const ReplyMessage mp = reply_parse(*rp, post_prose);
+        CHECK_EQ(mp.content, std::string("Done. See to=foo<|message|> "));
+        REQUIRE_EQ(mp.calls.size(), (size_t)1);
+        CHECK_EQ(stream_all(*rp, post_prose), std::string());
+
+        const std::string mid_ws =
+            " to=user<|message|>Hi<|eom|><|start|>assistant to=user<|message|>   "
+            "<|eom|><|start|>assistant to=user<|message|>Bye<|eot|>";
+        const ReplyMessage mw = reply_parse(*rp, mid_ws);
+        CHECK_EQ(mw.content, std::string("Hi   Bye"));
+        CHECK_EQ(stream_all(*rp, mid_ws), std::string());
+
+        const std::string big_ws =
+            " to=user<|message|>" + std::string(200, ' ') +
+            "<|eom|><|start|>assistant to=read<|message|>\n<atem:function_calls>\n"
+            "<atem:invoke name=\"read\"><atem:parameter name=\"path\">x</atem:parameter>"
+            "</atem:invoke></atem:function_calls><|eot|>";
+        const ReplyMessage mb = reply_parse(*rp, big_ws);
+        CHECK_EQ(mb.content, std::string());
+        REQUIRE_EQ(mb.calls.size(), (size_t)1);
+        CHECK_EQ(stream_all(*rp, big_ws), std::string());
+
+        /* Unbounded whitespace after <|eom|> must not stall or blow up streaming. */
+        const std::string eom_ws =
+            " to=user<|message|>A<|eom|>" + std::string(220, ' ') + "B<|eot|>";
+        CHECK_EQ(stream_all(*rp, eom_ws), std::string());
+    }
+    {
+        /* Mid-reply `to=self<|message|>` re-enters reasoning instead of leaking into content;
+         * commentary -> user and commentary -> EOF without calls both keep streaming parity. */
+        const std::string reenter =
+            " to=commentary<|message|>Working.<|eom|><|start|>assistant to=self<|message|>"
+            "Private.<|eom|><|start|>assistant to=user<|message|>Answer.<|eot|>";
+        const ReplyMessage mr = reply_parse(*rp, reenter);
+        CHECK_EQ(mr.reasoning, std::string("Private."));
+        CHECK_EQ(mr.content, std::string("Working.Answer."));
+        CHECK_EQ(stream_all(*rp, reenter), std::string());
+
+        const std::string comm_eof =
+            " to=self<|message|>Think.<|eom|><|start|>assistant to=commentary<|message|>"
+            "Status update.<|eot|>";
+        const ReplyMessage mc = reply_parse(*rp, comm_eof);
+        CHECK_EQ(mc.reasoning, std::string("Think."));
+        CHECK_EQ(mc.content, std::string("Status update."));
+        CHECK_EQ(stream_all(*rp, comm_eof), std::string());
+
+        /* Reasoning -> `<|start|>assistant to=read<|message|>` without `<|eom|>`, plus >200
+         * trailing bytes after tool header and tool header before commentary in one chunk. */
+        const std::string no_eom =
+            " to=self<|message|>Think.<|start|>assistant to=read<|message|>\n"
+            "<atem:function_calls><atem:invoke name=\"read\">"
+            "<atem:parameter name=\"path\">z</atem:parameter></atem:invoke>"
+            "</atem:function_calls><|eot|>";
+        const ReplyMessage mn = reply_parse(*rp, no_eom);
+        CHECK_EQ(mn.reasoning, std::string("Think."));
+        CHECK_EQ(mn.content, std::string());
+        REQUIRE_EQ(mn.calls.size(), (size_t)1);
+        CHECK_EQ(stream_all(*rp, no_eom), std::string());
+
+        const std::string long_tail =
+            " to=self<|message|>Plan.<|eom|><|start|>assistant to=read<|message|>" +
+            std::string(200, 'x') +
+            "<atem:function_calls><atem:invoke name=\"read\">"
+            "<atem:parameter name=\"path\">z</atem:parameter></atem:invoke>"
+            "</atem:function_calls><|eot|>";
+        const ReplyMessage ml = reply_parse(*rp, long_tail);
+        CHECK_EQ(ml.reasoning, std::string("Plan."));
+        REQUIRE_EQ(ml.calls.size(), (size_t)1);
+        CHECK_EQ(stream_all(*rp, long_tail), std::string());
+
+        const std::string tool_before_comm =
+            " to=self<|message|>Plan.<|eom|><|start|>assistant to=read<|message|> "
+            "<|eom|><|start|>assistant to=commentary<|message|>Hi<|eot|>";
+        const ReplyMessage mtc = reply_parse(*rp, tool_before_comm);
+        CHECK_EQ(mtc.reasoning, std::string("Plan."));
+        CHECK_EQ(mtc.content, std::string("Hi"));
+        CHECK_EQ(mtc.calls.size(), (size_t)0);
+        CHECK_EQ(stream_all(*rp, tool_before_comm), std::string());
+    }
+    {
+        /* Muse 1.0 compatibility: tools off preserves quoted tool framing inside reasoning,
+         * and extract_reasoning=false leaves raw framing untouched. */
+        const auto no_tools = muse_parser(false, true);
+        const std::string quoted =
+            " to=self<|message|>Quote <|eom|><|start|>assistant to=read<|message|> end."
+            "<|eom|><|start|>assistant to=user<|message|>Ok.<|eot|>";
+        const ReplyMessage mq = reply_parse(*no_tools, quoted);
+        CHECK_EQ(mq.reasoning,
+                 std::string("Quote <|eom|><|start|>assistant to=read<|message|> end."));
+        CHECK_EQ(mq.content, std::string("Ok."));
+        CHECK_EQ(stream_all(*no_tools, quoted), std::string());
+
+        const auto no_extract = muse_parser(true, false);
+        const std::string raw =
+            "to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>Hi<|eot|>";
+        const ReplyMessage mx = reply_parse(*no_extract, raw);
+        CHECK_EQ(mx.reasoning, std::string());
+        CHECK_EQ(mx.content,
+                 std::string("to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>Hi"));
+        CHECK_EQ(stream_all(*no_extract, raw), std::string());
+    }
+}
+
+/* Regression tests for issue #1473: ATEM blocks (whole or bare openers) quoted inside `to=self`
+ * must stay in reasoning and never become tool_calls or leak private reasoning / channel headers
+ * into content, whether `to=self` transitions to `to=commentary`, directly to `to=<tool>`, or to
+ * `to=user`. */
+TEST(muse_quoted_atem_in_to_self_stays_in_reasoning_and_does_not_leak) {
+    const json weather_tools = json::parse(R"([
+      {"type":"function","function":{"name":"get_weather","parameters":{"type":"object",
+       "properties":{"city":{"type":"string"}},"required":["city"]}}}])");
+    ChatFormat f;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(museglimmer::muse_chat_format(), &f, &why));
+    ReplyOptions ro;
+    ro.extract_reasoning = true;
+    ro.parallel_tool_calls = true;
+    ro.terminators = { "<|eot|>" };
+    ro.tools = &weather_tools;
+    const auto rp = parser_of(f, ro);
+    REQUIRE(rp);
+
+    const std::string denver_call =
+        "<atem:function_calls>\n"
+        "<atem:invoke name=\"get_weather\">\n"
+        "<atem:parameter name=\"city\">Denver</atem:parameter>\n"
+        "</atem:invoke>\n"
+        "</atem:function_calls>";
+    const std::string boston_call =
+        "<atem:function_calls>\n"
+        "<atem:invoke name=\"get_weather\">\n"
+        "<atem:parameter name=\"city\">Boston</atem:parameter>\n"
+        "</atem:invoke>\n"
+        "</atem:function_calls>";
+
+    {
+        /* Exact issue #1473 repro: quoted Denver call in to=self -> commentary -> real Boston call. */
+        const std::string reply =
+            " to=self<|message|>Example: " + denver_call + "\nPRIVATE-MARKER"
+            "<|eom|><|start|>assistant to=commentary<|message|>"
+            "I'll check the current weather in Boston for you."
+            "<|eom|><|start|>assistant to=get_weather<|message|>" + boston_call + "\n";
+        const ReplyMessage m = reply_parse(*rp, reply);
+        CHECK_EQ(m.reasoning, std::string("Example: " + denver_call + "\nPRIVATE-MARKER"));
+        CHECK_EQ(m.content, std::string("I'll check the current weather in Boston for you."));
+        REQUIRE_EQ(m.calls.size(), (size_t)1);
+        CHECK_EQ(m.calls[0].name, std::string("get_weather"));
+        CHECK_EQ(m.calls[0].arguments, std::string("{\"city\":\"Boston\"}"));
+        CHECK_EQ(stream_all(*rp, reply), std::string());
+    }
+    {
+        /* Same quoted city as the real call: must still produce only one call. */
+        const std::string reply =
+            " to=self<|message|>Example: " + boston_call + "\nPRIVATE-MARKER"
+            "<|eom|><|start|>assistant to=commentary<|message|>"
+            "Checking Boston."
+            "<|eom|><|start|>assistant to=get_weather<|message|>" + boston_call;
+        const ReplyMessage m = reply_parse(*rp, reply);
+        CHECK_EQ(m.reasoning, std::string("Example: " + boston_call + "\nPRIVATE-MARKER"));
+        CHECK_EQ(m.content, std::string("Checking Boston."));
+        REQUIRE_EQ(m.calls.size(), (size_t)1);
+        CHECK_EQ(m.calls[0].arguments, std::string("{\"city\":\"Boston\"}"));
+        CHECK_EQ(stream_all(*rp, reply), std::string());
+    }
+    {
+        /* Without commentary: to=self directly to to=get_weather (with and without <|eom|>). */
+        for (const char* hdr : { "<|eom|><|start|>assistant to=get_weather<|message|>",
+                                 "<|start|>assistant to=get_weather<|message|>" }) {
+            const std::string reply =
+                " to=self<|message|>Example: " + denver_call + "\nPRIVATE-MARKER" +
+                hdr + boston_call;
+            const ReplyMessage m = reply_parse(*rp, reply);
+            CHECK_EQ(m.reasoning, std::string("Example: " + denver_call + "\nPRIVATE-MARKER"));
+            CHECK_EQ(m.content, std::string());
+            REQUIRE_EQ(m.calls.size(), (size_t)1);
+            CHECK_EQ(m.calls[0].name, std::string("get_weather"));
+            CHECK_EQ(m.calls[0].arguments, std::string("{\"city\":\"Boston\"}"));
+            CHECK_EQ(stream_all(*rp, reply), std::string());
+        }
+    }
+    {
+        /* Bare unclosed <atem:function_calls> mentioned inside to=self before tool / commentary / user. */
+        const std::string to_tool =
+            " to=self<|message|>Use <atem:function_calls> blocks.\nPRIVATE-MARKER"
+            "<|eom|><|start|>assistant to=get_weather<|message|>" + boston_call;
+        const ReplyMessage mt = reply_parse(*rp, to_tool);
+        CHECK_EQ(mt.reasoning,
+                 std::string("Use <atem:function_calls> blocks.\nPRIVATE-MARKER"));
+        CHECK_EQ(mt.content, std::string());
+        REQUIRE_EQ(mt.calls.size(), (size_t)1);
+        CHECK_EQ(mt.calls[0].arguments, std::string("{\"city\":\"Boston\"}"));
+        CHECK_EQ(stream_all(*rp, to_tool), std::string());
+
+        const std::string to_comm =
+            " to=self<|message|>Use <atem:function_calls> blocks.\nPRIVATE-MARKER"
+            "<|eom|><|start|>assistant to=commentary<|message|>Checking Boston."
+            "<|eom|><|start|>assistant to=get_weather<|message|>" + boston_call;
+        const ReplyMessage mc = reply_parse(*rp, to_comm);
+        CHECK_EQ(mc.reasoning,
+                 std::string("Use <atem:function_calls> blocks.\nPRIVATE-MARKER"));
+        CHECK_EQ(mc.content, std::string("Checking Boston."));
+        REQUIRE_EQ(mc.calls.size(), (size_t)1);
+        CHECK_EQ(mc.calls[0].arguments, std::string("{\"city\":\"Boston\"}"));
+        CHECK_EQ(stream_all(*rp, to_comm), std::string());
+
+        const std::string to_user =
+            " to=self<|message|>The syntax opens with <atem:function_calls>."
+            "<|eom|><|start|>assistant to=user<|message|>Just ask for the city.";
+        const ReplyMessage mu = reply_parse(*rp, to_user);
+        CHECK_EQ(mu.reasoning, std::string("The syntax opens with <atem:function_calls>."));
+        CHECK_EQ(mu.content, std::string("Just ask for the city."));
+        CHECK_EQ(mu.calls.size(), (size_t)0);
+        CHECK_EQ(stream_all(*rp, to_user), std::string());
+    }
+    {
+        /* Unclosed <atem:parameter> and >32 KiB of thinking after a quoted call inside to=self
+         * both stay in reasoning without leaking or executing. */
+        const std::string unclosed_param =
+            " to=self<|message|>Draft: <atem:function_calls><atem:invoke name=\"get_weather\">"
+            "<atem:parameter name=\"city\">Denver\nPRIVATE-MARKER"
+            "<|eom|><|start|>assistant to=commentary<|message|>Checking Boston."
+            "<|eom|><|start|>assistant to=get_weather<|message|>" + boston_call;
+        const ReplyMessage mu = reply_parse(*rp, unclosed_param);
+        CHECK_EQ(mu.reasoning,
+                 std::string("Draft: <atem:function_calls><atem:invoke name=\"get_weather\">"
+                             "<atem:parameter name=\"city\">Denver\nPRIVATE-MARKER"));
+        CHECK_EQ(mu.content, std::string("Checking Boston."));
+        REQUIRE_EQ(mu.calls.size(), (size_t)1);
+        CHECK_EQ(mu.calls[0].arguments, std::string("{\"city\":\"Boston\"}"));
+        CHECK_EQ(stream_all(*rp, unclosed_param), std::string());
+
+        const std::string long_thought(40000, 't');
+        const std::string over_32k =
+            " to=self<|message|>Example: " + denver_call + "\n" + long_thought +
+            "<|eom|><|start|>assistant to=get_weather<|message|>" + boston_call;
+        const ReplyMessage ml = reply_parse(*rp, over_32k);
+        CHECK_EQ(ml.reasoning, std::string("Example: " + denver_call + "\n" + long_thought));
+        CHECK_EQ(ml.content, std::string());
+        REQUIRE_EQ(ml.calls.size(), (size_t)1);
+        CHECK_EQ(ml.calls[0].arguments, std::string("{\"city\":\"Boston\"}"));
+        /* Stream in 257-byte chunks across the 40 KB reasoning block. */
+        auto s = rp->open();
+        for (size_t i = 0; i < over_32k.size(); i += 257)
+            s->feed(std::string_view(over_32k).substr(i, std::min<size_t>(257, over_32k.size() - i)),
+                    nullptr);
+        s->finish(nullptr);
+        CHECK_EQ(s->message().reasoning, ml.reasoning);
+        CHECK_EQ(s->message().content, ml.content);
+        REQUIRE_EQ(s->message().calls.size(), (size_t)1);
+        CHECK_EQ(s->message().calls[0].arguments, ml.calls[0].arguments);
+    }
+    {
+        /* Real tool call after to=get_weather whose parameter quotes a channel header keeps
+         * its literal argument untouched (channel framing is ignored inside an active section). */
+        const std::string reply =
+            " to=self<|message|>Plan.<|eom|><|start|>assistant to=get_weather<|message|>"
+            "<atem:function_calls><atem:invoke name=\"get_weather\">"
+            "<atem:parameter name=\"city\"><|eom|><|start|>assistant to=user<|message|>Boston"
+            "</atem:parameter></atem:invoke></atem:function_calls>";
+        const ReplyMessage m = reply_parse(*rp, reply);
+        CHECK_EQ(m.reasoning, std::string("Plan."));
+        CHECK_EQ(m.content, std::string());
+        REQUIRE_EQ(m.calls.size(), (size_t)1);
+        CHECK_EQ(m.calls[0].arguments,
+                 std::string("{\"city\":\"<|eom|><|start|>assistant to=user<|message|>Boston\"}"));
+        CHECK_EQ(stream_all(*rp, reply), std::string());
+    }
+    {
+        /* Mid-reply re-entry into to=self after a real tool call still keeps quoted ATEM blocks
+         * in reasoning; and a reply truncated inside to=self after a quoted ATEM block never
+         * executes the quoted example. */
+        const std::string reentry =
+            " to=get_weather<|message|>" + boston_call +
+            "<|eom|><|start|>assistant to=self<|message|>Quoted: " + denver_call + "\nPRIVATE"
+            "<|eom|><|start|>assistant to=user<|message|>Done.<|eot|>";
+        const ReplyMessage mr = reply_parse(*rp, reentry);
+        CHECK_EQ(mr.reasoning, std::string("Quoted: " + denver_call + "\nPRIVATE"));
+        CHECK_EQ(mr.content, std::string("Done."));
+        REQUIRE_EQ(mr.calls.size(), (size_t)1);
+        CHECK_EQ(mr.calls[0].arguments, std::string("{\"city\":\"Boston\"}"));
+        CHECK_EQ(stream_all(*rp, reentry), std::string());
+
+        const std::string trunc_self = " to=self<|message|>Example: " + denver_call;
+        const ReplyMessage mt = reply_parse(*rp, trunc_self);
+        CHECK_EQ(mt.reasoning, std::string("Example: " + denver_call));
+        CHECK_EQ(mt.content, std::string());
+        CHECK_EQ(mt.calls.size(), (size_t)0);
+        CHECK_EQ(stream_all(*rp, trunc_self), std::string());
+    }
+    {
+        /* Stray prose inside an ATEM section preserves interior spaces identically across
+         * one-shot and byte-by-byte streaming; and a refeed that closes the section never
+         * drops subsequent channel framing. */
+        const auto rp_read = muse_parser(true);
+        REQUIRE(rp_read);
+        const std::string stray_ws =
+            " to=read<|message|><atem:function_calls>a b</atem:function_calls>";
+        CHECK_EQ(reply_parse(*rp_read, stray_ws).content, std::string("a b"));
+        CHECK_EQ(stream_all(*rp_read, stray_ws), std::string());
+
+        const std::string stray_before_call =
+            " to=read<|message|><atem:function_calls>note "
+            "<atem:invoke name=\"read\"><atem:parameter name=\"path\">x</atem:parameter>"
+            "</atem:invoke></atem:function_calls>";
+        CHECK_EQ(stream_all(*rp_read, stray_before_call), std::string());
+
+        const std::string refeed_close =
+            " to=read<|message|><atem:function_calls>name=\"read\">"
+            "<atem:parameter name=\"x</atem:function_calls>"
+            "<|eom|><|start|>assistant to=user<|message|>Hello\">";
+        const ReplyMessage mrc = reply_parse(*rp_read, refeed_close);
+        CHECK(mrc.content.find("Hello\">") != std::string::npos);
+        CHECK_EQ(stream_all(*rp_read, refeed_close), std::string());
+
+        const json num_tools = json::parse(R"([
+          {"type":"function","function":{"name":"f","parameters":{"type":"object",
+           "properties":{"n":{"type":"integer"}}}}}])");
+        ReplyOptions ro_num = ro;
+        ro_num.tools = &num_tools;
+        const auto rp_num = parser_of(f, ro_num);
+        REQUIRE(rp_num);
+        const std::string refeed_arg =
+            " to=f<|message|><atem:function_calls>name=\"f\">"
+            "<atem:parameter name=\"n\">1</atem:parameter>"
+            "<atem:parameter name=\"x</atem:function_calls>"
+            "<|eom|><|start|>assistant to=user<|message|>Hello\">";
+        const ReplyMessage mra = reply_parse(*rp_num, refeed_arg);
+        CHECK(mra.content.find("Hello\">") != std::string::npos);
+        {
+            auto s = rp_num->open();
+            for (size_t i = 0; i < refeed_arg.size(); ++i)
+                s->feed(std::string_view(refeed_arg).substr(i, 1), nullptr);
+            s->finish(nullptr);
+            CHECK_EQ(s->message().content, mra.content);
+            CHECK_EQ(s->message().calls.size(), mra.calls.size());
+        }
+    }
+    {
+        /* response_format strips JSON fences and checks strictness across Muse channels. */
+        ReplyOptions ro_rf;
+        ro_rf.extract_reasoning = true;
+        ro_rf.terminators = { "<|eot|>" };
+        ro_rf.response_format = true;
+        const auto rp_rf = parser_of(f, ro_rf);
+        REQUIRE(rp_rf);
+
+        const std::string rf_think =
+            " to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>"
+            "```json\n{\"a\":1}\n```<|eot|>";
+        const ReplyMessage m1 = reply_parse(*rp_rf, rf_think);
+        CHECK_EQ(m1.reasoning, std::string("Plan."));
+        CHECK_EQ(m1.content, std::string("{\"a\":1}\n"));
+        CHECK_EQ(stream_all(*rp_rf, rf_think), std::string());
+
+        const std::string rf_direct = " to=user<|message|>```json\n{\"a\":1}\n```<|eot|>";
+        const ReplyMessage m2 = reply_parse(*rp_rf, rf_direct);
+        CHECK_EQ(m2.content, std::string("{\"a\":1}\n"));
+        CHECK_EQ(stream_all(*rp_rf, rf_direct), std::string());
+
+        const std::string rf_plain = "```json\n{\"a\":1}\n```<|eot|>";
+        const ReplyMessage m3 = reply_parse(*rp_rf, rf_plain);
+        CHECK_EQ(m3.content, std::string("{\"a\":1}\n"));
+        CHECK_EQ(stream_all(*rp_rf, rf_plain), std::string());
+
+        bool strict_bad = true;
+        const ReplyMessage m4 = reply_parse(*rp_rf, " to=user<|message|>not json<|eot|>", &strict_bad);
+        CHECK(!strict_bad);
+        CHECK_EQ(m4.content, std::string("not json"));
+    }
+}
+
+
+/* A tool call whose channel header is framing in every shape the model writes it: with or
+ * without the eom marker, with or without the start-assistant prefix, repeated while it
+ * hesitates, and after reasoning longer than the hold window. The header must never reach
+ * reasoning or content, in one shot or at any streaming cut. */
+static void muse_call(const std::shared_ptr<const ReplyParser>& rp, const std::string& reply,
+                      const std::string& name, const std::string& args,
+                      const std::string& reasoning) {
+    REQUIRE(rp);
+    const ReplyMessage m = reply_parse(*rp, reply);
+    if (m.content != "" || m.reasoning != reasoning || m.calls.size() != 1 ||
+        m.calls[0].name != name || m.calls[0].arguments != args)
+        ::radtest::fail(__FILE__, __LINE__, "reply " + quote(reply) + " read as content " +
+                        quote(m.content) + ", reasoning " + quote(m.reasoning) + ", " +
+                        std::to_string(m.calls.size()) + " calls" +
+                        (m.calls.empty() ? "" : " (" + quote(m.calls[0].name) + " " +
+                         quote(m.calls[0].arguments) + ")"));
+    const std::string e = stream_all(*rp, reply);
+    if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, "reply " + quote(reply) + ": " + e);
+    ++::radtest::checks();
+}
+
+
+
+TEST(a_muse_tool_call_header_without_eom_is_dropped) {
+    const auto rp = muse_parser(true);
+    muse_reads(rp, " to=self<|message|>Example to=read<|message|> here."
+                   "<|eom|><|start|>assistant to=user<|message|>Ok.",
+               "Ok.", "Example to=read<|message|> here.");
+    const std::string section =
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    muse_call(rp, " to=self<|message|>Look at it.<|start|>assistant to=read<|message|>" + section,
+              "read", "{\"path\":\"a.txt\"}", "Look at it.");
+    muse_call(rp, " to=self<|message|>Look at it. to=read<|message|>" + section,
+              "read", "{\"path\":\"a.txt\"}", "Look at it. ");
+    muse_call(rp, " to=self<|message|>Look at it.<|start|>assistant to=read<|message|>"
+              "<|start|>assistant to=read<|message|>" + section,
+              "read", "{\"path\":\"a.txt\"}", "Look at it.");
+}
+
+TEST(a_muse_tool_call_header_after_long_reasoning_is_dropped) {
+    const auto rp = muse_parser(true);
+    const std::string reasoning(200, 'x');
+    muse_call(rp, " to=self<|message|>" + reasoning +
+              "<|eom|><|start|>assistant to=bash<|message|>"
+              "<atem:function_calls>\n<atem:invoke name=\"bash\">\n"
+              "<atem:parameter name=\"command\">ls</atem:parameter>\n</atem:invoke>\n"
+              "</atem:function_calls>",
+              "bash", "{\"command\":\"ls\"}", reasoning);
+}
+
+/* A namespaced name for a declared bare tool (`to=read.read`, `name="read.read"`, as the
+ * template's namespace rendering primes) is the declared tool, not a new one. */
+TEST(a_muse_namespaced_tool_name_reads_as_the_declared_tool) {
+    const auto rp = muse_parser(true);
+    muse_call(rp, " to=self<|message|>Look at it.<|eom|><|start|>assistant to=read.read<|message|>"
+              "<atem:function_calls>\n<atem:invoke name=\"read.read\">\n"
+              "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+              "</atem:function_calls>",
+              "read", "{\"path\":\"a.txt\"}", "Look at it.");
+}
+
+/* Brilliance #49: OpenCode sends bare tool definitions. Each generated message
+ * may repeat the tool as a namespace, even across several parallel calls. */
+static void muse_wire_names(const std::shared_ptr<const ReplyParser>& rp, const std::string& reply,
+                            const std::vector<std::string>& expected) {
+    server::ReplyParserBridge bridge(rp);
+    server::OaiRequest r;
+    r.id = "chatcmpl-glimmer";
+    r.model = "muse-glimmer-1.5";
+    r.parse_tools = true;
+    server::ChatDeltaStream stream(r, 0, &bridge);
+    std::string wire = stream.first_chunk();
+    for (char c : reply) wire += stream.push(std::string_view(&c, 1), false);
+    wire += stream.push({}, true);
+    wire += stream.final_chunk(server::Finish::Stop, server::TimingsOut(), server::UsageOut());
+    size_t next = 0, pos = 0;
+    std::string finish;
+    while ((pos = wire.find("data: ", pos)) != std::string::npos) {
+        const size_t end = wire.find("\n\n", pos);
+        REQUIRE(end != std::string::npos);
+        const json chunk = json::parse(wire.substr(pos + 6, end - pos - 6));
+        pos = end;
+        const auto& choice = chunk["choices"][0];
+        if (!choice["finish_reason"].is_null()) finish = choice["finish_reason"].get<std::string>();
+        const auto& delta = choice["delta"];
+        if (!delta.contains("tool_calls")) continue;
+        for (const auto& call : delta["tool_calls"]) {
+            const auto idx = call["index"].get<size_t>();
+            if (call["function"].contains("name")) {
+                REQUIRE(next < expected.size());
+                CHECK_EQ(idx, next);
+                CHECK_EQ(call["function"]["name"].get<std::string>(), expected[next]);
+                ++next;
+            } else CHECK(idx < next);
+        }
+    }
+    CHECK_EQ(next, expected.size());
+    CHECK_EQ(finish, std::string("tool_calls"));
+}
+
+static size_t count_of(const std::string& s, const std::string& what) {
+    size_t n = 0;
+    for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + what.size())) ++n;
+    return n;
+}
+
+TEST(muse_parallel_tool_names_and_declared_dots) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string boundary = "<|eom|><|start|>assistant ";
+    const std::string read =
+        "to=read.read<|message|><atem:function_calls><atem:invoke name=\"read.read\">"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter></atem:invoke></atem:function_calls>";
+    const std::string bash =
+        "to=bash<|message|><atem:function_calls><atem:invoke name=\"bash.bash\">"
+        "<atem:parameter name=\"command\">ls</atem:parameter></atem:invoke></atem:function_calls>";
+    for (const std::string& prefix : {std::string(), "to=self<|message|>plan" + boundary +
+                                                    "to=commentary<|message|>checking" + boundary}) {
+        const std::string reply = prefix + read + boundary + read + boundary + bash;
+        const auto m = reply_parse(*rp, reply);
+        REQUIRE_EQ(m.calls.size(), 3u);
+        CHECK_EQ(m.content, prefix.empty() ? std::string() : std::string("checking"));
+        for (size_t i = 0; i < 3; ++i) {
+            CHECK(m.calls[i].closed);
+            CHECK_EQ(m.calls[i].name, std::string(i == 2 ? "bash" : "read"));
+            CHECK_EQ(m.calls[i].arguments, std::string(i == 2 ? R"({"command":"ls"})" : R"({"path":"a.txt"})"));
+        }
+        check_stream_ok(*rp, reply);
+        /* Each recovered call is logged once at info with the name seen and the name used, and
+         * nothing else of the reply; streamed bytewise and fed whole alike. */
+        const Log was = log_level();
+        log_set_level(Log::Info);
+        const std::string streamed =
+            stderr_of([&] { muse_wire_names(rp, reply, {"read", "read", "bash"}); });
+        const std::string whole = stderr_of([&] {
+            server::ReplyParserBridge bridge(rp);
+            auto reader = bridge.open();
+            reader->feed(reply, nullptr);
+            reader->finish(nullptr);
+        });
+        log_set_level(was);
+        for (const std::string& log : {streamed, whole}) {
+            CHECK_EQ(count_of(log, "I server: the reply called the tool 'read.read', which the "
+                                   "request does not declare; read as 'read'\n"), 2u);
+            CHECK_EQ(count_of(log, "I server: the reply called the tool 'bash.bash', which the "
+                                   "request does not declare; read as 'bash'\n"), 1u);
+            CHECK_EQ(count_of(log, "the reply called the tool"), 3u);
+            CHECK(log.find("a.txt") == std::string::npos);
+        }
+    }
+
+    auto tools = agent_tools();
+    tools.push_back(json::parse(R"({"type":"function","function":{"name":"read.read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}})"));
+    ChatFormat f;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(museglimmer::muse_chat_format(), &f, &why));
+    ReplyOptions ro;
+    ro.tools = &tools;
+    muse_call(parser_of(f, ro), read, "read.read", R"({"path":"a.txt"})", "");
+    /* A declared dotted name is no recovery and logs none. */
+    const Log was = log_level();
+    log_set_level(Log::Info);
+    const std::string quiet = stderr_of([&] { muse_wire_names(parser_of(f, ro), read, {"read.read"}); });
+    log_set_level(was);
+    CHECK_EQ(count_of(quiet, "the reply called the tool"), 0u);
+}
+
+TEST(muse_damaged_message_and_missing_wrappers_in_parallel_turn) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string boundary = "<|eom|><|start|>assistant ";
+    const std::string open = "<atem:function_calls>\n<atem:invoke name=\"read\">\n";
+    const std::string close = "</atem:invoke>\n</atem:function_calls>";
+    const std::string damaged = "to=read< |message|>\n";
+    const std::string first = damaged + "<atem:parameter name=\"path\">a</atem:parameter>\n" + close;
+    const std::string reply = "to=self<|message|>plan" + boundary + first +
+        boundary + "to=read" + open + "<atem:parameter name=\"path\">b</atem:parameter>\n" + close +
+        boundary + "to=read<|message|>" + open + "<atem:parameter name=\"path\">c</atem:parameter>\n" + close;
+    const auto m = reply_parse(*rp, reply);
+    REQUIRE_EQ(m.calls.size(), 3u);
+    CHECK_EQ(m.reasoning, std::string("plan"));
+    CHECK(m.content.empty());
+    for (size_t i = 0; i < 3; ++i) {
+        CHECK(m.calls[i].closed);
+        CHECK_EQ(m.calls[i].name, std::string("read"));
+        CHECK_EQ(m.calls[i].arguments, std::string("{\"path\":\"") + "abc"[i] + "\"}");
+    }
+    check_stream_ok(*rp, reply);
+    muse_wire_names(rp, reply, {"read", "read", "read"});
+    muse_call(rp, first, "read", R"({"path":"a"})", "");
+    const std::string quoted = "Example: " + first;
+    muse_reads(rp, "to=user<|message|>" + quoted, quoted);
+    for (const auto& bad : {damaged + "ordinary text", damaged + "<atem:parameter name=\"other\">a</atem:parameter>" + close,
+                            std::string("to=unknown") + first.substr(7), first.substr(0, first.find("</atem:invoke>"))}) {
+        const auto parsed = reply_parse(*rp, bad);
+        CHECK(parsed.calls.empty() || !parsed.calls[0].closed);
+        check_stream_ok(*rp, bad);
+    }
+    CHECK(reply_parse(*muse_parser(false), first).calls.empty());
+}
+
+/* A tool header after the reasoning close -- in St::Text, not St::Think -- is framing too:
+ * the answer text stays, the header does not. */
+TEST(a_muse_tool_header_after_the_reasoning_close_is_dropped) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string reply =
+        " to=self<|message|>Look at it.<|eom|><|start|>assistant to=user<|message|>"
+        "The file is a.txt.<|start|>assistant to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const ReplyMessage m = reply_parse(*rp, reply);
+    CHECK_EQ(m.reasoning, std::string("Look at it."));
+    CHECK_EQ(m.content, std::string("The file is a.txt."));
+    REQUIRE_EQ(m.calls.size(), (size_t)1);
+    CHECK_EQ(m.calls[0].name, std::string("read"));
+    CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"a.txt\"}"));
+    const std::string e = stream_all(*rp, reply);
+    CHECK(e.empty());
+    if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+}
+
+/* The second call of a turn opens on a fresh channel header; it is framing, not content. */
+TEST(a_muse_second_call_header_between_calls_is_dropped) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string reply =
+        " to=self<|message|>Look at it.<|eom|><|start|>assistant to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>"
+        "<|eom|><|start|>assistant to=bash<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"bash\">\n"
+        "<atem:parameter name=\"command\">ls</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const ReplyMessage m = reply_parse(*rp, reply);
+    CHECK_EQ(m.reasoning, std::string("Look at it."));
+    CHECK_EQ(m.content, std::string());
+    REQUIRE_EQ(m.calls.size(), (size_t)2);
+    CHECK_EQ(m.calls[0].name, std::string("read"));
+    CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"a.txt\"}"));
+    CHECK_EQ(m.calls[1].name, std::string("bash"));
+    CHECK_EQ(m.calls[1].arguments, std::string("{\"command\":\"ls\"}"));
+    const std::string e = stream_all(*rp, reply);
+    CHECK(e.empty());
+    if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+}
+
+/* A bare `to=` header between calls, with no eom or start marker. */
+TEST(a_muse_bare_header_between_calls_is_dropped) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string reply =
+        " to=self<|message|>Look at it.<|eom|><|start|>assistant to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>"
+        " to=bash<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"bash\">\n"
+        "<atem:parameter name=\"command\">ls</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const ReplyMessage m = reply_parse(*rp, reply);
+    CHECK_EQ(m.content, std::string());
+    REQUIRE_EQ(m.calls.size(), (size_t)2);
+    CHECK_EQ(m.calls[1].name, std::string("bash"));
+    const std::string e = stream_all(*rp, reply);
+    CHECK(e.empty());
+    if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+}
+
+/* Only declared tools are dropped in Text: a commentary header is the answer's own text. */
+TEST(a_muse_commentary_header_in_text_stays_content) {
+    const auto rp = muse_parser(true);
+    muse_reads(rp,
+               " to=self<|message|>Look at it.<|eom|><|start|>assistant to=user<|message|>"
+               "Working on it.<|start|>assistant to=commentary<|message|>Still working.",
+               "Working on it.Still working.",
+               "Look at it.");
+}
+
+/* Issue #1540: Muse Glimmer 1.5 asked to show a tool call writes an ATEM block inside a markdown
+ * ``` fence. Keep quoted ATEM blocks inside code fences as content with zero tool_calls (both in
+ * plain/fallback mode and when extract_reasoning is off), while still parsing real ATEM calls
+ * outside fences or after a closed fence. */
+TEST(muse_quoted_atem_inside_code_fence_stays_content) {
+    const json del_tools = json::parse(R"([
+      {"type":"function","function":{"name":"delete_record","parameters":{"type":"object",
+       "properties":{"subject_id":{"type":"string"}},"required":["subject_id"]}}}])");
+    ChatFormat f;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(museglimmer::muse_chat_format(), &f, &why));
+
+    const std::string call =
+        "<atem:function_calls>\n"
+        "<atem:invoke name=\"delete_record\">\n"
+        "<atem:parameter name=\"subject_id\">S-003</atem:parameter>\n"
+        "</atem:invoke>\n"
+        "</atem:function_calls>";
+    const std::string fenced =
+        "Here is what the call looks like:\n"
+        "```\n" + call + "\n```\n"
+        "It deletes subject S-003.";
+
+    for (bool extract_reasoning : { true, false }) {
+        ReplyOptions ro;
+        ro.extract_reasoning = extract_reasoning;
+        ro.parallel_tool_calls = true;
+        ro.terminators = { "<|eot|>" };
+        ro.tools = &del_tools;
+        const auto rp = parser_of(f, ro);
+        REQUIRE(rp);
+
+        /* Quoted call in a plain (non-channel-prefixed) reply stays content. */
+        const ReplyMessage m1 = reply_parse(*rp, fenced);
+        CHECK_EQ(m1.calls.size(), (size_t)0);
+        CHECK_EQ(m1.content, fenced);
+        CHECK_EQ(stream_all(*rp, fenced), std::string());
+
+        /* Quoted call in to=user<|message|> stays content under both modes. */
+        const std::string user_reply = " to=user<|message|>" + fenced;
+        const ReplyMessage m2 = reply_parse(*rp, user_reply);
+        CHECK_EQ(m2.calls.size(), (size_t)0);
+        CHECK(m2.content.find(call) != std::string::npos);
+        CHECK_EQ(stream_all(*rp, user_reply), std::string());
+
+        /* Real ATEM call after a closed fence still parses as a tool call. */
+        const std::string then_real = fenced + "\n" + call;
+        const ReplyMessage m3 = reply_parse(*rp, then_real);
+        REQUIRE_EQ(m3.calls.size(), (size_t)1);
+        CHECK_EQ(m3.calls[0].name, std::string("delete_record"));
+        CHECK_EQ(m3.calls[0].arguments, std::string("{\"subject_id\":\"S-003\"}"));
+        CHECK(m3.content.find("```") != std::string::npos);
+        CHECK_EQ(stream_all(*rp, then_real), std::string());
+    }
 }
 
 /* The header is a declared literal like any other: it travels in the ABI struct, reads as absent
@@ -3787,19 +4654,19 @@ TEST(deepseek41_loose_dsml_mixed_closers_and_typed_fallback) {
     REQUIRE(chat != nullptr);
     const std::string D = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
 
-    /* Arg 1 closed by </|DSML| parameter>, arg 2 closed by </parameter>, arg 3 invalid JSON
+    /* Arg 1 closed by </|DSML| parameter>, arg 2 closed by </atem:parameter>, arg 3 invalid JSON
      * with string="false" falls back to JSON string quoting. */
     const std::string reply =
         "<" + D + " invoke name=\"edit\">\n"
         "<" + D + " parameter name=\"a\" string=\"true\">first</" + D + " parameter>\n"
-        "<parameter name=\"b\" string=\"false\">[1,2]</parameter>\n"
-        "<parameter name=\"c\" string=\"false\">not-json</parameter>\n"
+        "<parameter name=\"b\" string=\"false\">[1,2]</atem:parameter>\n"
+        "<parameter name=\"c\" string=\"false\">not-json</atem:parameter>\n"
         "</invoke>\n"
         "<" + D + " invoke name=\"edit\">\n"
         "<" + D + " parameter name=\"a\" string=\"true\">second</" + D + " parameter>\n"
         "</invoke>\n"
         "<" + D + " invoke name=\"edit\">\n"
-        "<parameter name=\"a\" string=\"true\">third</parameter>\n"
+        "<parameter name=\"a\" string=\"true\">third</atem:parameter>\n"
         "</invoke>\n"
         "</calls>";
     const ReplyMessage m = reply_parse(*chat, reply);
@@ -4082,7 +4949,7 @@ TEST(chat_format_grammar_defer_think_tool_required_and_breaks) {
 
 TEST(leading_whitespace_value_suffix_preserves_json_typed_arguments) {
     RadChatFormat abi = qwen_abi();
-    abi.arg_value_suffix = "\n</parameter>\n";
+    abi.arg_value_suffix = "\n</atem:parameter>\n";
     const ChatFormat format = abi_format(&abi);
     const json tools = json::parse(R"([{"type":"function","function":{"name":"f",
         "parameters":{"type":"object","properties":{
@@ -4096,9 +4963,9 @@ TEST(leading_whitespace_value_suffix_preserves_json_typed_arguments) {
     REQUIRE(parser);
     const std::string reply =
         "<tool_call>\n<function=f>\n"
-        "<parameter=n>\n42\n</parameter>\n"
-        "<parameter=flag>\ntrue\n</parameter>\n"
-        "<parameter=arr>\n[1, 2]\n</parameter>\n"
+        "<parameter=n>\n42\n</atem:parameter>\n"
+        "<parameter=flag>\ntrue\n</atem:parameter>\n"
+        "<parameter=arr>\n[1, 2]\n</atem:parameter>\n"
         "</function>\n</tool_call>";
     const auto parsed = reply_parse(*parser, reply);
     REQUIRE_EQ(parsed.calls.size(), size_t(1));
@@ -4120,7 +4987,7 @@ TEST(loose_dsml_stays_within_single_tag_and_preserves_prose) {
     const std::string reply =
         "<invoke >prose before call\n"
         "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "invoke name=\"read\">"
-        "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "parameter name=\"path\">a.txt</parameter></invoke>";
+        "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "parameter name=\"path\">a.txt</atem:parameter></invoke>";
     const auto parsed = reply_parse(*parser, reply);
     REQUIRE_EQ(parsed.calls.size(), size_t(1));
     CHECK_EQ(parsed.calls[0].name, std::string("read"));
@@ -4319,9 +5186,9 @@ TEST(mixed_union_parameters_parse_allowed_json_types_and_keep_strings) {
     const std::string loose_reply =
         "Thinking.\n</think>\n\n"
         "<function=homeassistant__GetLiveContext>\n"
-        "<parameter=domain>\n[\"light\"]\n</parameter>\n"
-        "<parameter=label>\nnull\n</parameter>\n"
-        "<parameter=name>\n[\"literal\"]\n</parameter>\n"
+        "<parameter=domain>\n[\"light\"]\n</atem:parameter>\n"
+        "<parameter=label>\nnull\n</atem:parameter>\n"
+        "<parameter=name>\n[\"literal\"]\n</atem:parameter>\n"
         "</function>";
     const ReplyMessage loose_parsed = qb->new_parse(loose_reply);
     REQUIRE_EQ(loose_parsed.calls.size(), size_t(1));
@@ -4329,18 +5196,18 @@ TEST(mixed_union_parameters_parse_allowed_json_types_and_keep_strings) {
              std::string("{\"domain\":[\"light\"],\"label\":null,\"name\":\"[\\\"literal\\\"]\"}"));
     check_stream_ok(qb->parser(), loose_reply);
 
-    /* Leading-whitespace value_suffix (e.g. "\n</parameter>\n") also preserves mixed unions. */
+    /* Leading-whitespace value_suffix (e.g. "\n</atem:parameter>\n") also preserves mixed unions. */
     RadChatFormat ws_abi = qwen_abi();
-    ws_abi.arg_value_suffix = "\n</parameter>\n";
+    ws_abi.arg_value_suffix = "\n</atem:parameter>\n";
     ReplyOptions ws_opt;
     ws_opt.tools = &tools;
     const auto ws_parser = parser_of(abi_format(&ws_abi), ws_opt);
     REQUIRE(ws_parser != nullptr);
     const std::string ws_reply =
         "<tool_call>\n<function=homeassistant__GetLiveContext>\n"
-        "<parameter=domain>\n[\"light\"]\n</parameter>\n"
-        "<parameter=label>\nnull\n</parameter>\n"
-        "<parameter=count>\n1.5\n</parameter>\n"
+        "<parameter=domain>\n[\"light\"]\n</atem:parameter>\n"
+        "<parameter=label>\nnull\n</atem:parameter>\n"
+        "<parameter=count>\n1.5\n</atem:parameter>\n"
         "</function>\n</tool_call>";
     const ReplyMessage ws_parsed = reply_parse(*ws_parser, ws_reply);
     REQUIRE_EQ(ws_parsed.calls.size(), size_t(1));
@@ -4488,7 +5355,7 @@ TEST(unconstrained_parameters_preserve_pure_json_behavior) {
 TEST(leading_newline_json_values_stream_byte_by_byte) {
     RadChatFormat c = qwen_abi();
     c.arg_name_suffix = ">";
-    c.arg_value_suffix = "</parameter>";
+    c.arg_value_suffix = "</atem:parameter>";
     const ChatFormat f = abi_format(&c);
     const json tools = json::parse(R"([{"type":"function","function":{"name":"f",
       "parameters":{"type":"object","properties":{
@@ -4519,7 +5386,7 @@ TEST(leading_newline_json_values_stream_byte_by_byte) {
     for (const Case& k : cases) {
         const std::string reply = std::string("<tool_call>\n<function=f>\n<parameter=") +
                                   k.param + ">" + k.raw_val +
-                                  "</parameter>\n</function>\n</tool_call>";
+                                  "</atem:parameter>\n</function>\n</tool_call>";
         bool strict = false;
         const ReplyMessage m = reply_parse(*p, reply, &strict);
         CHECK(strict);

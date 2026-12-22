@@ -4,17 +4,17 @@
  * SPDX-FileCopyrightText: Copyright 2026 keptn42
  * SPDX-FileCopyrightText: Copyright 2026 rkcth
  * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
-// ktqi_nt.hip.h -- ktqi's dense linear (ktqi_dense) on gfx1201's f16 matrix cores, with the trellis decode a template
-// parameter R, a rate policy (ktqi_rate.hip.h): Plan at integer K, the run-time plan at fractional and sub-1 rates,
-// the codebook mad on either. Everything else -- the GSCR rotation, MT / ALDS prefill form,
-// T2's two-pass prefill, the epilogue -- is shared with the other kernels (ktqr4d_common.hip.h), unchanged. Included by
-// ktqi_nt_mad.hip, which sets the codebook (mad) and exports its launch.
+// ktqi_nt.hip.h -- Dense linear (ktqi_dense) kernels on gfx1201 FP16 and INT8 matrix cores.
+// Parameterizes trellis decode by rate policy R (ktqi_rate.hip.h) for integer and fractional rates
+// under codebook mad. Shares GSCR rotation, prefill staging, T2 two-pass prefill, and epilogue
+// helpers from ktqr4d_common.hip.h. Included by ktqi_nt_mad_int.hip and ktqi_nt_mad_frac.hip.
 //
 // Kernel names carry ktqi_ (two plugins in one process must not export the same kernel symbols).
 #pragma once
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <atomic>
 
@@ -30,7 +30,7 @@
 
 static_assert(sizeof(KtqiGemm) <= RAD_CHAIN_KARG_OFF, "KtqiGemm must fit before RAD_CHAIN_KARG_OFF");
 static_assert(sizeof(Ktqr4dDenseGemm) <= RAD_CHAIN_KARG_OFF, "Ktqr4dDenseGemm must fit before RAD_CHAIN_KARG_OFF");
-static_assert(sizeof(KtqiGemm) <= RAD_CHAIN_KARG_OFF, "KtqiGemm must fit before RAD_CHAIN_KARG_OFF");
+static_assert(sizeof(KtqiPrepArgs) <= RAD_CHAIN_KARG_OFF, "KtqiPrepArgs must fit before RAD_CHAIN_KARG_OFF");
 static_assert(sizeof(KtqiGemm) <= 512, "KtqiGemm + implicit kernargs must fit in 768 B AQL slot");
 
 #ifndef KTQR4D_NT          // nontemporal weight loads (decode band); some fractional-K launches load plainly: ktqi_plain_loads
@@ -851,7 +851,8 @@ __global__ void __launch_bounds__(256) ktqi_nt_prep8_kernel(Ktqr4dDenseGemm p) {
 }
 
 extern "C" int ktqi_nt_prep8_go(const Ktqr4dDenseGemm* p, unsigned blocks, int chain, void* stream) {
-  Ktqr4dDenseGemm arg = *p;
+  Ktqr4dDenseGemm arg;
+  std::memcpy(&arg, p, sizeof arg);
   void* args[] = {&arg};
   const void* fn = chain ? (const void*)ktqi_nt_prep8_kernel<r4dchain> : (const void*)ktqi_nt_prep8_kernel<R4dUnchained>;
   return hipLaunchKernel(fn, dim3(blocks), dim3(256), args, 0, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
@@ -885,6 +886,92 @@ __global__ void __launch_bounds__(256) ktqi_nt_prep_kernel(Ktqr4dDenseGemm p) {
   if constexpr (CH::on) r4d_chain_wait();
   ktqi_nt_prep_body(p);
   if constexpr (CH::on) r4d_chain_done();
+}
+
+// Single-read multi-suh f16 input rotation (ktqi_nt_prep): reads x [M, K] once per (row, 128-K block)
+// and writes up to 6 rotated f16 planes [M, planes * K] bit-identical to ktqi_nt_prep_kernel.
+// Uses a wave-strided grid loop so chained launches can cap blocks to fit v2.11 chain_room().
+template <int PLANES>
+static __device__ __forceinline__ void ktqi_nt_prep_multi_body(const KtqiPrepArgs& a) {
+  const int lane = (int)threadIdx.x % WAVE32;
+  const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
+  const unsigned blocks = (unsigned)(a.K / 128);
+  const unsigned total = (unsigned)a.M * blocks;
+  const unsigned step = gridDim.x * 8u;
+  const bool f16 = a.x_bf16 == 0;
+  typedef const __attribute__((address_space(1))) v2u* gv2;
+  const gu8 xb = (gu8)(const unsigned char*)a.x;
+  _Float16* const ob = (_Float16*)a.out;
+  for (unsigned task = blockIdx.x * 8u + (unsigned)wave; task < total; task += step) {
+    const unsigned row = task / blocks;
+    const unsigned bk = task - row * blocks;
+    const size_t col_off = (size_t)bk * 128u + (size_t)(4 * lane);
+    const v2u bx = *(gv2)(xb + ((size_t)row * (size_t)a.x_pitch + col_off) * 2u);
+    _Float16* const orow = ob + (size_t)row * (size_t)a.out_pitch + col_off;
+#pragma unroll
+    for (int i = 0; i < PLANES; ++i) {
+      const gu8 sx = (gu8)(const unsigned char*)a.s[i];
+      const v2u bs = *(gv2)(sx + col_off * 2u);
+      *(v2u*)(orow + (size_t)i * (size_t)a.K) = rotate128_math(bx, bs, f16, lane);
+    }
+  }
+}
+
+template <int PLANES, class CH = R4dUnchained>
+__global__ void __launch_bounds__(256) ktqi_nt_prep_multi_kernel(KtqiPrepArgs a) {
+  if constexpr (CH::on) r4d_chain_wait();
+  ktqi_nt_prep_multi_body<PLANES>(a);
+  if constexpr (CH::on) r4d_chain_done();
+}
+
+static unsigned ktqi_prep_chain_blocks() {
+  static std::atomic<int> cached{-1};
+  int v = cached.load(std::memory_order_relaxed);
+  if (v < 0) {
+    const char* u = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+    // Unbounded chain (Radiance >= 2.12 / #1486): default ON (0 disables the 32-block cap).
+    // Explicit RADIANCE_CHAIN_UNBOUNDED=0 restores the legacy 32-block (256-wave) cap.
+    v = (u && u[0] == '0' && !u[1]) ? 32 : 0;
+    if (const char* s = std::getenv("KTQI_PREP_CHAIN_BLOCKS")) {
+      char* end = nullptr;
+      const long p = std::strtol(s, &end, 10);
+      if (end != s && *end == '\0' && p >= 0 && p <= 1024) v = (int)p;
+    }
+    cached.store(v, std::memory_order_relaxed);
+  }
+  return (unsigned)v;
+}
+
+template <class CH>
+static const void* ktqi_prep_multi_fn(int planes) {
+  switch (planes) {
+    case 1: return (const void*)ktqi_nt_prep_multi_kernel<1, CH>;
+    case 2: return (const void*)ktqi_nt_prep_multi_kernel<2, CH>;
+    case 3: return (const void*)ktqi_nt_prep_multi_kernel<3, CH>;
+    case 4: return (const void*)ktqi_nt_prep_multi_kernel<4, CH>;
+    case 5: return (const void*)ktqi_nt_prep_multi_kernel<5, CH>;
+    case 6: return (const void*)ktqi_nt_prep_multi_kernel<6, CH>;
+    default: return nullptr;
+  }
+}
+
+extern "C" int ktqi_launch_nt_prep(const KtqiPrepArgs* a, void* stream) {
+  if (!a || a->M < 1 || a->K < 128 || (a->K % 128) != 0 || a->planes < 1 || a->planes > 6) return RAD_E_SHAPE;
+  const long long tasks = (long long)a->M * (a->K / 128);
+  if (tasks <= 0 || tasks > 0x3FFFFFFFLL) return RAD_E_SHAPE;
+  const bool use_chain = a->chain != 0 && a->M <= KTQI_CHAIN_MAX_M;
+  const void* fn = use_chain ? ktqi_prep_multi_fn<r4dchain>(a->planes) : ktqi_prep_multi_fn<R4dUnchained>(a->planes);
+  if (!fn) return RAD_E_SHAPE;
+  unsigned nb = (unsigned)((tasks + 7) / 8);
+  if (use_chain) {
+    const unsigned cap = ktqi_prep_chain_blocks();
+    if (cap > 0 && nb > cap) nb = cap;
+  }
+  nb = ktqi_cliff_rows(nb, 1u, 8u);
+  KtqiPrepArgs arg;
+  std::memcpy(&arg, a, sizeof arg);
+  void* args[] = {&arg};
+  return hipLaunchKernel(fn, dim3(nb), dim3(256), args, 0, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 #endif
 
@@ -1054,7 +1141,8 @@ extern "C" void ktqi_nt_freed(const void* base, int64_t bytes) {
 }
 
 extern "C" int ktqi_nt_prep_go(const Ktqr4dDenseGemm* p, unsigned blocks, int chain, void* stream) {
-  Ktqr4dDenseGemm arg = *p;
+  Ktqr4dDenseGemm arg;
+  std::memcpy(&arg, p, sizeof arg);
   void* args[] = {&arg};
   const void* fn = chain ? (const void*)ktqi_nt_prep_kernel<KTQI_DEV_CB_MAD, r4dchain>
                          : (const void*)ktqi_nt_prep_kernel<KTQI_DEV_CB_MAD, R4dUnchained>;
@@ -1063,7 +1151,8 @@ extern "C" int ktqi_nt_prep_go(const Ktqr4dDenseGemm* p, unsigned blocks, int ch
 }
 
 extern "C" int ktqi_t2_gemm_go(const KtqiGemm* q, unsigned grid, void* stream) {
-  KtqiGemm arg = *q;
+  KtqiGemm arg;
+  std::memcpy(&arg, q, sizeof arg);
   void* qargs[] = {&arg};
   return hipLaunchKernel((const void*)ktqi_gemm_t2_kernel<KTQI_DEV_CB_MAD>, dim3(grid), dim3(256), qargs, (size_t)32768,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
@@ -1207,8 +1296,10 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   if (a->T < 1 || (a->T + rows_wg - 1) / rows_wg > 65535) return RAD_E_UNSUPPORTED;
   if (K % 128 || a->y_cols % 128) return RAD_E_SHAPE;
   if (wv * sk * WAVE32 * rg > (int)KTQR4D_NT_LB) return RAD_E_SHAPE;
-  if (!a->xr) return RAD_E_INVAL;   // the GSCR region (the row's scratch hook)
-  KtqiGemm q = *qa;
+  if (!a->xr) return RAD_E_INVAL;   // the GSCR region (the row's scratch hook) or external ktqi_nt_prep plane
+  if (qa->xr_ext && npw != 2) return RAD_E_SHAPE;
+  KtqiGemm q;
+  std::memcpy(&q, qa, sizeof q);
   q.g.sk = sk;
   Ktqr4dDenseGemm& p = q.g;
   void* args[] = {&p};    // the prep and T2 GEMM kernels: the same block
@@ -1224,7 +1315,7 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   const int64_t pp = ktqi_pins[KTQI_PIN_DEC_PREP];
   const int64_t prep_min = use_chain ? KTQI_DEC_PREP_MIN_WORK_CHAIN : KTQI_DEC_PREP_MIN_WORK;
   const bool pre1 = mt == 1 && npw == 2 &&
-                    (pp == 2 || (pp != 1 && (long long)(a->y_cols / 128) * a->T * K >= prep_min));
+                    (qa->xr_ext || pp == 2 || (pp != 1 && (long long)(a->y_cols / 128) * a->T * K >= prep_min));
   // INT8 VERIFY (nt.c sets q.i8): nt_pass_i8 over the rows quantised once (ktqi_nt_prep8_kernel), the grid as nt_pass's
   const bool i8 = qa->i8 && npw == 2 && rg == 1 && mt >= 2 && mt <= 4;
   if (qa->i8x && !i8) return RAD_E_SHAPE;   // a producer's int8 rows: no bf16 rows to fall back on
@@ -1241,11 +1332,13 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   // N 256 stacked T2 read the gate half for the up rows)
   if (a->T >= KTQR4D_T2_MIN && a->raw && !ktqi_pins[KTQI_PIN_T2_OFF] && a->y_cols % T2_BN == 0 && K % (16 * T2_KC) == 0 &&
       (!a->cls[0].suh1 || (a->y_cols / 2) % T2_BN == 0)) {
-    const int mats = a->cls[0].suh1 ? 2 : 1;
-    const long long tasks = (long long)a->T * (K / 128) * mats;
-    const unsigned nb = ktqi_cliff_rows((unsigned)((tasks + 7) / 8), 1u, 8u);
-    if (ktqi_nt_prep_go(&p, nb, 0, stream) != RAD_OK)
-      return RAD_E_DEVICE;
+    if (!qa->xr_ext) {
+      const int mats = a->cls[0].suh1 ? 2 : 1;
+      const long long tasks = (long long)a->T * (K / 128) * mats;
+      const unsigned nb = ktqi_cliff_rows((unsigned)((tasks + 7) / 8), 1u, 8u);
+      if (ktqi_nt_prep_go(&p, nb, 0, stream) != RAD_OK)
+        return RAD_E_DEVICE;
+    }
     const void* df = wdec_fn<R>();
     int nc = (int)(T2_CHUNK_BYTES / ((long long)K * 2)) / T2_BN * T2_BN;
     if (nc < T2_BN) nc = T2_BN;
@@ -1274,7 +1367,7 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
     q.i8_so = K;
     q.i8_ms = rb;
   }
-  if (((mt > 1 || pre1) && !i8) || own8) {   // the prefill form / pre1 / i8: the rows rotated once, by their own dispatch (stream-ordered before the GEMM)
+  if (!qa->xr_ext && (((mt > 1 || pre1) && !i8) || own8)) {   // the prefill form / pre1 / i8: the rows rotated once, by their own dispatch (stream-ordered before the GEMM)
     const int mats = a->cls[0].suh1 ? 2 : 1;
     const long long tasks = (long long)a->T * (K / 128) * mats;
     const unsigned nb = ktqi_cliff_rows((unsigned)((tasks + 7) / 8), 1u, 8u);

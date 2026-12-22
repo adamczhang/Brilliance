@@ -91,8 +91,11 @@ int read_ask(const HttpRequest& q, const OaiLimits& lim, const gen::ShapeGenInfo
     if (bytes.empty()) return bad("image", "'image' is not valid base64");
     mm::FrameRGBA f;
     std::string why;
-    if (mm::decode_image_rgba(bytes.data(), bytes.size(), kMaxSourcePixels, &f, &why) < 0)
-        return bad("image", "the picture could not be decoded: " + why);
+    const int ds = mm::decode_image_rgba(bytes.data(), bytes.size(), kMaxSourcePixels, &f, &why);
+    if (ds < 0) {
+        *err = err_media(ds, "image", "the picture could not be decoded: " + why);
+        return RAD_E_INVAL;
+    }
 
     auto r = std::make_unique<gen::ShapeRequest>();
     if (gen::shape_picture(info, f, &r->patches, &why) < 0) return bad("image", why);

@@ -9,7 +9,7 @@ if(NOT COMMAND rad_add_plugin)
   endif()
 endif()
 
-# Flash-Next Coder v0.1.1. Compile the extended block codec into each DLL
+# Flash-Next GGUF v0.1.4. Compile the extended block codec into each DLL
 # privately. No new encodings are added to stock libquant.
 set(Q4G_LIBQUANT ${CMAKE_CURRENT_SOURCE_DIR}/vendor/libquant)
 set(q4g_codec vendor/libquant/lq_ggml_planes.cpp vendor/libquant/lq_ggml_tables.cpp)
@@ -67,7 +67,7 @@ if(BRL_IN_TREE)
   target_compile_features(q4g_stub PRIVATE cxx_std_20)
   install(TARGETS q4g_stub LIBRARY DESTINATION tools/gguf-coder)
   install(FILES tools/pack_windows.py tools/drafter.py tools/gguflib.py
-                tools/skeleton.py tools/tokenizer.py tools/vision.py
+                tools/skeleton.py tools/tokenizer.py tools/vision.py tools/check_pack.py
           DESTINATION tools/gguf-coder)
 endif()
 if(RAD_BUILD_TESTS)

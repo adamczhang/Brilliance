@@ -2,18 +2,16 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Modified for Brilliance on Windows (LLP64: pointer-sized fields are int64_t).
+// Derived from StillDeadcode/radiance kernels/libr4d, modified for KTQ.
 // r4d_ar_seq.h -- device-resident sequence counters, wrap-safe waits, link wake, and P2P push
-// verification for 2-rank exact all-reduce junctions in libr4d_qwen4moe.
+// verification for 2-rank exact all-reduce junctions in OOT libr4d plugins.
 #pragma once
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include "r4d_common.h"
 
 __device__ __forceinline__ void r4d_lds_barrier() {
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    asm volatile("s_wait_dscnt 0" ::: "memory");
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+    lds_barrier();
 }
 
 __device__ __forceinline__ void r4d_ar_seq_take(unsigned int* __restrict__ ctrs, unsigned int nbw,

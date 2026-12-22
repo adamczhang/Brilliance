@@ -23,7 +23,7 @@
   AN UPDATE. The release list comes from GitHub's API (unauthenticated; one request), the newest
   release on the channel is compared with this version, and a newer one is fetched: its ZIP and
   the .sha256 published beside it, the ZIP checked against that (and against GitHub's own digest
-  when it gives one) before anything is unpacked. No .sha256, or a mismatch: refused. The ZIP is
+  when it gives one, required when elevated) before anything is unpacked. No .sha256, or a mismatch: refused. The ZIP is
   unpacked into R\.update-tmp, its layout and every file's hash checked against its MANIFEST.json,
   then moved to R\versions\<version>, and current switched to it: a new junction is made beside it
   and renamed over (current -> current.old, current.new -> current). Interrupted anywhere, the old
@@ -60,7 +60,8 @@
   logic stays for any later per-target package; for the normal package it changes nothing.
   For tests: BRILLIANCE_UPDATE_API names the release list (a file: URI works), and
   BRILLIANCE_UPDATE_TEST_PROCS stands in for the running processes ("none", or pid|path;... with
-  path ? for one whose path cannot be read).
+  path ? for one whose path cannot be read). An elevated process ignores both: it takes the release
+  list from GitHub only and looks at the real processes, whatever environment it inherited.
 
   Windows PowerShell 5.1 compatible; ASCII only.
 #>
@@ -277,16 +278,45 @@ function Set-UpdChannel($L, [string]$c) {
 }
 
 # ============================================================================== GitHub
+# AN ELEVATED PROCESS TAKES ITS RELEASES FROM GITHUB ONLY. Any program of the same user can set a user
+# environment variable, and an elevated PowerShell or Desktop inherits it: a release list named that
+# way would choose the code that runs as administrator. So the test variables count only without
+# elevation, and a token that cannot be read counts as elevated.
+function Test-UpdElevated {
+  try {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    return (New-Object Security.Principal.WindowsPrincipal $id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  } catch { return $true }
+}
+function Get-UpdFeed {
+  if ($env:BRILLIANCE_UPDATE_API -and -not (Test-UpdElevated)) { return $env:BRILLIANCE_UPDATE_API }
+  return $UpdApi
+}
+# With GitHub's list in use, every address asked for is https on GitHub, the assets' included.
+function Assert-UpdSource([string]$uri) {
+  if ((Get-UpdFeed) -cne $UpdApi) { return }
+  $u = $null
+  if (-not [Uri]::TryCreate($uri, [UriKind]::Absolute, [ref]$u) -or $u.Scheme -ne 'https' -or -not $u.IsDefaultPort -or
+      $u.UserInfo -or $u.Host -notin 'api.github.com', 'github.com') {
+    throw "'$uri' is not an https address on GitHub; refused"
+  }
+}
+# Into $outFile, or with none returned as text: the release list never sits in the temp folder,
+# where another process of the user could change it before it is read.
 function Invoke-UpdGet([string]$uri, [string]$outFile, [int]$timeoutS) {
+  Assert-UpdSource $uri
   $u = [Uri]$uri
+  $req = @{ Uri = $uri; UseBasicParsing = $true; TimeoutSec = $timeoutS }
+  if ($outFile) { $req.OutFile = $outFile }
   if ($u.Scheme -eq 'file') {
-    Invoke-WebRequest -Uri $uri -UseBasicParsing -OutFile $outFile -TimeoutSec $timeoutS | Out-Null
+    if (-not $outFile) { return [IO.File]::ReadAllText($u.LocalPath, [Text.Encoding]::UTF8) }
+    Invoke-WebRequest @req | Out-Null
     return
   }
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
   try {
-    Invoke-WebRequest -Uri $uri -UseBasicParsing -OutFile $outFile -TimeoutSec $timeoutS -UserAgent $UpdAgent `
-      -Headers @{ Accept = 'application/vnd.github+json' } | Out-Null
+    $got = Invoke-WebRequest @req -UserAgent $UpdAgent -Headers @{ Accept = 'application/vnd.github+json' }
+    if (-not $outFile) { return [Text.Encoding]::UTF8.GetString($got.RawContentStream.ToArray()) }
   } catch [Net.WebException] {
     $r = $_.Exception.Response
     if ($r -and [int]$r.StatusCode -eq 403 -and "$($r.Headers['X-RateLimit-Remaining'])" -eq '0') {
@@ -298,12 +328,7 @@ function Invoke-UpdGet([string]$uri, [string]$outFile, [int]$timeoutS) {
   }
 }
 function Get-UpdReleases([int]$timeoutS) {
-  $api = $(if ($env:BRILLIANCE_UPDATE_API) { $env:BRILLIANCE_UPDATE_API } else { $UpdApi })
-  $tmp = Join-Path ([IO.Path]::GetTempPath()) ("brilliance-releases-$PID-" + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.json')
-  try {
-    Invoke-UpdGet $api $tmp $timeoutS
-    $j = ConvertFrom-Json ([IO.File]::ReadAllText($tmp, [Text.Encoding]::UTF8))
-  } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  $j = ConvertFrom-Json (Invoke-UpdGet (Get-UpdFeed) '' $timeoutS)
   return @($j | ForEach-Object { $_ })
 }
 # The newest release on the channel that has a package: its version, the ZIP and the .sha256.
@@ -546,7 +571,7 @@ function Expand-UpdZip([string]$zip, [string]$dest) {
 # ============================================================================== servers
 function Get-UpdServers([string]$root) {
   $procs = @()
-  $t = $env:BRILLIANCE_UPDATE_TEST_PROCS
+  $t = $(if (Test-UpdElevated) { '' } else { $env:BRILLIANCE_UPDATE_TEST_PROCS })
   if ($t) {
     foreach ($e in ($t -split ';')) {
       if (-not $e -or $e -eq 'none') { continue }
@@ -835,6 +860,9 @@ function Invoke-UpdUpdate($L) {
   $cur = Get-UpdInstalledVersion $L.Version
   if (-not $cur) { throw "this package's MANIFEST.json gives no release version ('$($L.Version)'): -Update updates a released package" }
   $root = $L.Root
+  if (($env:BRILLIANCE_UPDATE_API -or $env:BRILLIANCE_UPDATE_TEST_PROCS) -and (Test-UpdElevated)) {
+    Write-Host "update: elevated: BRILLIANCE_UPDATE_API and BRILLIANCE_UPDATE_TEST_PROCS are for tests and ignored here; releases come from $UpdApi"
+  }
   if ($Channel) {
     if ($Channel -notin 'stable', 'prerelease') { throw "-Channel takes stable or prerelease, not '$Channel'" }
     if (-not $WhatIf) { Set-UpdChannel $L $Channel; Write-Host "update: channel $Channel saved in $(Join-Path $L.UserDir 'settings.json')" }
@@ -906,7 +934,11 @@ function Invoke-UpdUpdate($L) {
     Invoke-UpdGet "$($b.Zip.browser_download_url)" $zipPath 60
     $got = Get-UpdSha $zipPath
     if ($got -ne $want) { Remove-UpdTree $tmp; throw "the download's SHA-256 is $got, and the release's .sha256 says $want; refused, nothing was changed" }
-    if ($b.Zip.PSObject.Properties['digest'] -and "$($b.Zip.digest)" -match '^sha256:([0-9a-f]{64})$' -and $Matches[1] -ne $got) {
+    $hasDigest = $b.Zip.PSObject.Properties['digest'] -and "$($b.Zip.digest)" -match '^sha256:([0-9a-f]{64})$'
+    if (-not $hasDigest -and (Test-UpdElevated)) {
+      Remove-UpdTree $tmp; throw "elevated updates require GitHub's SHA-256 asset digest; refused, nothing was changed"
+    }
+    if ($hasDigest -and "$($b.Zip.digest)" -ne "sha256:$got") {
       Remove-UpdTree $tmp; throw "the download's SHA-256 is $got, and GitHub's digest for the asset is $($Matches[1]); refused, nothing was changed"
     }
     Write-Host "update: SHA-256 checked ($got)"

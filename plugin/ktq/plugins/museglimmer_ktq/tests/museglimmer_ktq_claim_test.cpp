@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* museglimmer_ktq_claim_test.cpp -- verify ABI 51 claim exports, chat format, and rad_arch_probe
+/* museglimmer_ktq_claim_test.cpp -- verify ABI 52 claim exports, chat format, and rad_arch_probe
  * for museglimmer_ktq.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>
@@ -76,11 +76,19 @@ void check_probe(void* h) {
     v15_meta.kv("draft.architectures", "DFlash2DraftModel");
     v15_meta.kv("draft.dflash_config.block_size", "16");
     v15_meta.build();
+    unsetenv("RADIANCE_MUSE_DRAFT_TREE");
     RadArchProbe p_v15{};
     check(probe_fn(&v15_meta.m, &p_v15) == RAD_OK && p_v15.enc_merge == 16 &&
           p_v15.draft_depth == 15 && p_v15.draft_depth_fixed == 1 &&
-          p_v15.chain_pays == RAD_CHAIN_ALWAYS && p_v15.shape_probe_ok == 0,
-          "rad_arch_probe Muse 1.5 vision vcr=4 (enc_merge=16) + DFlash2 (depth=15 fixed)");
+          p_v15.tree_pays == 0 && p_v15.chain_pays == RAD_CHAIN_ALWAYS &&
+          p_v15.shape_probe_ok == 0,
+          "rad_arch_probe Muse 1.5 vision vcr=4 (enc_merge=16) + DFlash2 (depth=15 fixed, tree_pays=0 default)");
+
+    setenv("RADIANCE_MUSE_DRAFT_TREE", "1", 1);
+    RadArchProbe p_v15_tree{};
+    check(probe_fn(&v15_meta.m, &p_v15_tree) == RAD_OK && p_v15_tree.tree_pays == 1 &&
+          p_v15_tree.draft_depth == 15 && p_v15_tree.draft_depth_fixed == 1,
+          "rad_arch_probe Muse 1.5 DFlash2 tree_pays=1 under RADIANCE_MUSE_DRAFT_TREE=1");
 
     MetaPack df1_meta = text_meta;
     df1_meta.kv("draft.architectures", "DFlashDraftModel");
@@ -88,8 +96,10 @@ void check_probe(void* h) {
     df1_meta.build();
     RadArchProbe p_df1{};
     check(probe_fn(&df1_meta.m, &p_df1) == RAD_OK && p_df1.draft_depth == 15 &&
-          p_df1.draft_depth_fixed == 1 && p_df1.chain_pays == RAD_CHAIN_ALWAYS,
+          p_df1.draft_depth_fixed == 1 && p_df1.tree_pays == 0 &&
+          p_df1.chain_pays == RAD_CHAIN_ALWAYS,
           "rad_arch_probe Muse 1.0 DFlash1 fields");
+    unsetenv("RADIANCE_MUSE_DRAFT_TREE");
 }
 
 void check_chat_format(void* h) {

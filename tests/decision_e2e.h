@@ -267,6 +267,7 @@ struct Call {
 #endif
         return false;
     }
+    std::string headers;   /* Brilliance: more request header lines, each with its CRLF */
     bool send(int port, const char* method, const std::string& path, const std::string& body) {
 #if defined(_WIN32)
         fd = win_socket();   /* Brilliance: SOCK_CLOEXEC is WSA_FLAG_NO_HANDLE_INHERIT (win_socket) */
@@ -280,7 +281,7 @@ struct Call {
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         if (connect(fd, (sockaddr*)&a, sizeof a) != 0) return fail("connect");
         std::string req = std::string(method) + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" +
-                          "Connection: close\r\nContent-Type: application/json\r\n" +
+                          "Connection: close\r\nContent-Type: application/json\r\n" + headers +
                           "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
         for (size_t off = 0; off < req.size();) {
             const ssize_t n = ::send(fd, req.data() + off, req.size() - off, MSG_NOSIGNAL);

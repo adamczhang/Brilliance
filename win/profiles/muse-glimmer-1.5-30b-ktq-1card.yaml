@@ -7,12 +7,16 @@
 # by keptn's museglimmer_ktq architecture plugin with the ktqi and libr4d_museglimmer kernels (radiance-ktq
 # ktq-2.11.0-r0.7.0). Brilliance picks the KTQ plugin from the file and adds ktqi and libr4d_museglimmer
 # after the stock kernels by itself.
-# The model thinks before it answers unless the request sends chat_template_kwargs
-# {"enable_thinking": false} and no tools. A request that names no effort thinks at high here
-# (reasoning-effort: high; the template's own default is xhigh, which a request can still ask for,
-# as xhigh or max). A client's token limit counts the reasoning too, so give a thinking request a few
-# thousand tokens.
-# Media requests think too, even with thinking off: give pictures and video a few thousand tokens.
+# The model reasons before it answers, and its chat template has no switch for it. A request that names
+# no effort reasons at high here (reasoning-effort: high; the template's own default is xhigh, which a
+# request can still ask for, as xhigh or max), and reasoning_effort: low gives shorter reasoning.
+# A request that asks for no thinking ({"enable_thinking": false}, or reasoning_effort none or minimal)
+# gets the template's lowest level, low, and a thinking budget of 0, so the answer follows at once; a
+# thinking_token_budget of its own is kept. With tools in the request it gets the lowest level only and
+# still reasons a little: a budget of 0 there opens the reply to the user and loses the tool call
+# (measured on h650, 2026-12-21). A client's token limit counts the reasoning too, so give a request a
+# few thousand tokens.
+# Media requests think too: give pictures and video a few thousand tokens.
 # Checked on Windows (2026-12-19, one R9700): Chat Completions, Responses and Messages, whole and
 # streamed; typed tool calls and round trips; a picture; video in both colour orders; audio refused;
 # thinking high and low; eight requests at once. Peak 31.05 GiB on the card, 11.64 GiB pinned host memory.

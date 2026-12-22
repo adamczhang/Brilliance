@@ -39,6 +39,7 @@
 // step a piece), so one buffer set can carry any mix of one-shot and two-shot launches. The slot
 // stride must hold the largest requirement in the mix.
 #include "r4d.h"
+#include "r4d_ar_coded_w.h"
 #include "r4d_ar_wide.h"
 #include "r4d_ar_shards.h"
 #include "r4d_ar_arc.h"     // the chunk codec (r4d_arc_enc / r4d_arc_dec), shared with the two-rank fused writes
@@ -597,6 +598,37 @@ int r4d_ar_twoshot_coded_ok(long long n_elem, long long dtype, long long world, 
   if (dtype != 0 || world <= 0 || n_elem % (world * 256) != 0) return 0;
   const long long SL = n_elem / 8 / world;
   return 2 * r4d_arc_region_bytes(SL) <= (size_t)slot_stride16 * 16 ? 1 : 0;
+}
+
+long long r4d_ar_twoshot_4rank_coded_w_bytes(long long n_elem, const int* shard_weights) {
+  if (n_elem < 1 || !shard_weights) return 0;
+  const long long groups = (n_elem + r4d_coded4::kGroup - 1) / r4d_coded4::kGroup;
+  const long long sg = rad_gpu_ar_shard_max_bound(groups, 4, shard_weights);
+  const long long sc = (sg + r4d_coded4::kCg - 1) / r4d_coded4::kCg;
+  return 2 * (((sc * (long long)r4d_coded4::kChunkBytes) + 255LL) & ~255LL);
+}
+
+int r4d_ar_twoshot_4rank_coded_w_ok(long long n_elem, long long dtype, long long slot_stride16,
+                                    const int* shard_weights) {
+  return dtype == 0 && shard_weights &&
+         r4d_coded4::coded_u4_fits_slot(n_elem, slot_stride16 * 16, shard_weights) ? 1 : 0;
+}
+
+void r4d_ar_twoshot_4rank_exact_coded_w(long long peer_scratch0, long long peer_scratch1, long long peer_scratch2,
+                                        long long peer_flags0, long long peer_flags1, long long peer_flags2,
+                                        long long my_scratch, long long my_flags, long long seq_ctrs,
+                                        long long slot_stride16, long long inp, long long out, long long n_elem,
+                                        long long rank, long long stream, long long nblocks, long long nthreads,
+                                        long long drain, long long acq, long long pub, long long gate, long long gate_ctr,
+                                        long long chain, const int* shard_weights) {
+  if (!r4d_ar_twoshot_4rank_coded_w_ok(n_elem, 0, slot_stride16, shard_weights))
+    throw std::runtime_error("all_reduce (coded, weighted): message or slot outside the coded form");
+  const long long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
+  const long long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
+  const long long pieces = (n_elem >= 4000000LL) ? 2LL : 1LL;
+  r4d_coded4::launch_4rank_coded_u4(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16 * 16,
+                                    inp, out, n_elem, 0LL, rank, stream, nblocks, nthreads, drain,
+                                    acq, pub, gate, gate_ctr, shard_weights, pieces, chain != 0);
 }
 
 void r4d_ar_twoshot_4rank_exact_coded(long long peer_scratch0, long long peer_scratch1, long long peer_scratch2,

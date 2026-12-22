@@ -38,6 +38,12 @@ std::string ttc_classify_route_fallback(const std::string& prompt_text, const Bu
  * TURN_BOUNDARY, plus optional FORCE_CLOSE_HINT). */
 uint32_t    extract_request_guard_flags_json(const std::string& json_body);
 
+/* Brilliance: whether the gateway relays `method` `path` (the raw path, without its query). It is a
+ * front for inference: the generation, embedding, tokenizer and model-list routes and the health
+ * probes, each spelled exactly. The server's admin, status, media and dashboard routes are asked at
+ * the server itself, which cannot tell the gateway's clients from its own machine. */
+bool ttc_gateway_route_allowed(const std::string& method, const std::string& path);
+
 struct TtcGatewayConfig {
     std::string listen_host          = "127.0.0.1";
     int         listen_port          = 0;           /* 0 = ephemeral OS port (query bound_port()) */

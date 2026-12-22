@@ -29,6 +29,7 @@
 
 #include "gen/filter.h"
 #include "mm/media.h"
+#include "mm/media_budget.h"
 #include "rad_internal.h"
 #include "text/tokenizer.h"
 
@@ -44,6 +45,20 @@ namespace {
 
 /* The largest picture decoded before the model's own limit is checked. */
 constexpr int64_t kMaxDecodePixels = (int64_t)16384 * 16384;
+
+/* Brilliance: the request's picture decoded, and `copies` of it counted in `hold` for the time the
+ * request keeps them. */
+int read_source(const std::vector<uint8_t>& file, int copies, mm::FrameRGBA* out,
+                mm::MediaLease* hold, ApiError* err) {
+    std::string why;
+    const int s = mm::decode_image_rgba(file.data(), file.size(), kMaxDecodePixels, out, &why);
+    if (s < 0) { *err = err_media(s, "image", why); return s; }
+    if (mm::media_hold_budget().try_acquire((int64_t)out->rgba.size() * copies, hold))
+        return RAD_OK;
+    *err = err_overloaded("the server is holding as many decoded pictures as its memory budget "
+                          "allows; retry shortly");
+    return RAD_E_FULL;
+}
 
 /* The request's one picture, undecoded, and its other fields as one JSON object: multipart
  * `image` parts (a `mask` part passed over) or JSON `image` / `images`. `what` names the request
@@ -195,13 +210,17 @@ HttpResponse Server::handle_filter(const HttpRequest& req, bool edit) {
         body["size"] != "auto" && !parse_size(body["size"].get<std::string>(), &width, &height))
         return error_response(err_bad("size", "expected WIDTHxHEIGHT"), req.peer);
 
-    /* ---- the picture */
+    /* ---- the picture. Brilliance: decoded once the request has its place in the queue, and
+     * counted (mm::media_hold_budget) for as long as it may wait there. */
+    if (auto no = admit(1, req.peer)) return *no;
+    auto release_admission = [this](Server*) { release(1); };
+    std::unique_ptr<Server, decltype(release_admission)> admission(this, release_admission);
+    mm::MediaCancelScope media_gone(&req.closed);
+    mm::MediaLease hold;
     auto r = std::make_unique<gen::FilterRequest>();
     {
-        std::string why;
-        if (mm::decode_image_rgba(file.data(), file.size(), kMaxDecodePixels, &r->picture,
-                                  &why) < 0)
-            return error_response(err_bad("image", why), req.peer);
+        ApiError e;
+        if (read_source(file, 1, &r->picture, &hold, &e) < 0) return error_response(e, req.peer);
     }
     const int32_t pw = r->picture.w, ph = r->picture.h;
     if (width > 16 * (int64_t)pw || height > 16 * (int64_t)ph)
@@ -229,9 +248,6 @@ HttpResponse Server::handle_filter(const HttpRequest& req, bool edit) {
     const int32_t in_w = r->picture.w, in_h = r->picture.h;
     const int32_t r_scale = r->scale, r_level = r->level;
 
-    if (auto no = admit(1, req.peer)) return *no;
-    auto release_admission = [this](Server*) { release(1); };
-    std::unique_ptr<Server, decltype(release_admission)> admission(this, release_admission);
     {
         std::string why;
         const int s = deps_.filter->submit(std::move(r), &why);
@@ -332,12 +348,16 @@ HttpResponse Server::handle_mask(const HttpRequest& req) {
         if (read_output(body, cut, &format, &comp, &e) < 0) return error_response(e, req.peer);
     }
 
+    /* Brilliance: as handle_filter; a cut-out keeps a second copy. */
+    if (auto no = admit(1, req.peer)) return *no;
+    auto release_admission = [this](Server*) { release(1); };
+    std::unique_ptr<Server, decltype(release_admission)> admission(this, release_admission);
+    mm::MediaCancelScope media_gone(&req.closed);
+    mm::MediaLease hold;
     auto r = std::make_unique<gen::FilterRequest>();
     {
-        std::string why;
-        if (mm::decode_image_rgba(file.data(), file.size(), kMaxDecodePixels, &r->picture,
-                                  &why) < 0)
-            return error_response(err_bad("image", why), req.peer);
+        ApiError e;
+        if (read_source(file, cut ? 2 : 1, &r->picture, &hold, &e) < 0) return error_response(e, req.peer);
     }
     /* The cut-out's colour, kept while the request travels without it. */
     std::vector<uint8_t> rgba = cut ? r->picture.rgba : std::vector<uint8_t>{};
@@ -345,9 +365,6 @@ HttpResponse Server::handle_mask(const HttpRequest& req) {
     std::shared_ptr<gen::FilterTicket> ticket = r->ticket;
     const int32_t in_w = r->picture.w, in_h = r->picture.h;
 
-    if (auto no = admit(1, req.peer)) return *no;
-    auto release_admission = [this](Server*) { release(1); };
-    std::unique_ptr<Server, decltype(release_admission)> admission(this, release_admission);
     {
         std::string why;
         const int s = deps_.filter->submit(std::move(r), &why);

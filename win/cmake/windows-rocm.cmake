@@ -27,4 +27,14 @@ else()
 endif()
 # CMake 4.4 selects the HIP architecture before the first device target exists.
 set(CMAKE_HIP_ARCHITECTURES "${GPU_TARGETS}" CACHE STRING "Default HIP target architectures")
+# clang compiles a file's device code once per chip, one chip after the other, unless it is told
+# how many to run at once. With one job per chip a two-chip kernel file takes about half as long
+# (185 s to 94 s for ktqi_nt_mad_frac.hip on 2026-12-21) and the device images are the same bytes
+# in the same order. The build's -j still bounds the number of files, so the gain is in the long
+# files that finish a build on their own. This seeds a new tree only: an existing tree keeps its
+# flags until win\build.ps1 -Reconfigure, which recompiles every device file once.
+list(LENGTH GPU_TARGETS BRL_HIP_CHIPS)
+if(BRL_HIP_CHIPS GREATER 1 AND NOT "${CMAKE_HIP_FLAGS_INIT}" MATCHES "offload-jobs")
+  string(APPEND CMAKE_HIP_FLAGS_INIT " --offload-jobs=${BRL_HIP_CHIPS}")
+endif()
 list(PREPEND CMAKE_PREFIX_PATH "${BRL_ROCM_ROOT}")

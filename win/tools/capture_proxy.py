@@ -21,9 +21,10 @@ class H(http.server.BaseHTTPRequestHandler):
 
     def fwd(self, body):
         req = urllib.request.Request(a.upstream + self.path, data=body, method=self.command)
-        for k in ("Content-Type", "Accept", "Authorization"):
+        for k in ("Content-Type", "Accept", "Authorization", "Origin"):
             if self.headers.get(k):
                 req.add_header(k, self.headers[k])
+        req.add_header("Via", "1.1 capture-proxy")   # the server must not take this for its operator
         try:
             r = urllib.request.urlopen(req, timeout=600)
         except urllib.error.HTTPError as e:

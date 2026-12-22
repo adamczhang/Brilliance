@@ -161,7 +161,7 @@ int embed_tq_args(const RadArgs* a, EmbedTqCall* o) {
 int embed_tq_host_launch(const RadArgs* a, RadStream s) {
     (void)s;
     EmbedTqCall c;
-    memset(&c, 0, sizeof c);   /* no stack garbage in the padding: a recorded launch replays byte for byte */
+    std::memset(&c, 0, sizeof c);   /* clear struct padding so recorded launches replay byte-for-byte */
     const int rc = embed_tq_args(a, &c);
     if (rc != RAD_OK) return rc;
     const uint32_t mask = (1u << c.bits) - 1u;

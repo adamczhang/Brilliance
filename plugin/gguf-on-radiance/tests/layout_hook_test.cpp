@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 extern "C" int q4g_ggml_layout(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
 extern "C" int q4g_ggml_relayout(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
@@ -17,12 +18,12 @@ extern "C" int q4g_ggml_unrelayout(const RadParam*, int, int, const RadEncoding*
 static int fails = 0;
 static void check(bool ok, const char* what) { std::printf("  %-58s %s\n", what, ok ? "ok" : "FAILED"); fails += !ok; }
 
-static void run(int64_t K, bool moe, const char* label) {
+static void run(int64_t K, bool moe, const char* label, lq::ggml::ggml_type type = lq::ggml::GGML_TYPE_IQ2_S) {
     const int64_t rows = 96;
-    const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(lq::ggml::GGML_TYPE_IQ2_S);
-    if (!k || !k->unpack) { check(false, "iq2_s unpack available"); return; }
-    const RadEncoding e = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_IQ2_S);
-    const int64_t nb = K / 256, rb = nb * 82;
+    const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(type);
+    if (!k || !k->unpack) { check(false, "unpack available"); return; }
+    const RadEncoding e = lq::ggml::encoding_of(type);
+    const int64_t nb = K / k->block, rb = nb * int64_t(k->block_bytes);
     std::vector<uint8_t> aos((size_t)(rows * rb));
     std::mt19937_64 r(K * 7 + moe);
     for (auto& b : aos) b = (uint8_t)r();
@@ -45,22 +46,23 @@ static void run(int64_t K, bool moe, const char* label) {
         for (int i = 0; i < e.n_planes; ++i) row[(size_t)i] = prow(i, rr);
         k->unpack(aos.data() + rr * rb, nb, row.data());
     }
-    lq::ggml::write_shared(lq::ggml::GGML_TYPE_IQ2_S, e, all.data());
-    std::vector<RadParam> p = { RAD_STR("type", "iq2_s"), RAD_INT("K", K), RAD_INT("N", rows) };
+    lq::ggml::write_shared(type, e, all.data());
+    std::vector<RadParam> p = { RAD_STR("type", k->name), RAD_INT("K", K), RAD_INT("N", rows) };
     if (moe) p.push_back(RAD_INT("n_expert", 512));
     int sel[RAD_ENC_MAX_PLANES]; for (int i = 0; i < e.n_planes; ++i) sel[i] = i;
     RadLayout L{};
     const int st = q4g_ggml_layout(p.data(), (int)p.size(), 1, &e, sel, planes, e.n_planes, &L);
-    const bool want = moe && K % 512 == 0 && q4g_sb2::on();
+    const std::string tag = std::string("ggml_") + k->name;
+    const bool want = type == lq::ggml::GGML_TYPE_IQ2_S && moe && K % 512 == 0 && q4g_sb2::on();
     std::printf("%s (K %lld, %s): tag %s, %lld bytes\n", label, (long long)K, moe ? "expert" : "dense", st == 0 && L.tag ? L.tag : "?", (long long)L.bytes);
-    check(st == 0 && L.bytes == rows * rb && L.shape[1] == rb, "same shape and bytes as the 82-byte form");
-    check(st == 0 && L.tag && !std::strcmp(L.tag, want ? "ggml_iq2_s_sb2" : "ggml_iq2_s"), want ? "tag says sb2" : "tag is the stock iq2_s one");
+    check(st == 0 && L.bytes == rows * rb && L.shape[1] == rb, "same shape and bytes as the native form");
+    check(st == 0 && L.tag && !std::strcmp(L.tag, want ? "ggml_iq2_s_sb2" : tag.c_str()), want ? "tag says sb2" : "tag matches the block type");
     if (st != RAD_OK || L.bytes != rows * rb) return;
     std::vector<uint8_t> dst((size_t)L.bytes);
     check(q4g_ggml_relayout(p.data(), (int)p.size(), 1, &e, sel, planes, e.n_planes, dst.data(), (int64_t)dst.size()) == 0, "relayout ran");
     std::vector<uint8_t> expect = aos;
     if (want) q4g_sb2::pack_rows(expect.data(), (long long)expect.size());
-    check(dst == expect, want ? "stored bytes = the 82-byte blocks rearranged as sb2" : "stored bytes = the 82-byte blocks");
+    check(dst == expect, want ? "stored bytes = the native blocks rearranged as sb2" : "stored bytes = the native blocks");
     std::vector<std::vector<uint8_t>> back = pl;
     for (auto& b : back) std::fill(b.begin(), b.end(), 0xCD);
     RadTensor bp[RAD_ENC_MAX_PLANES]; std::memcpy(bp, planes, sizeof bp);
@@ -84,6 +86,10 @@ int main(int argc, char** argv) {
     run(2560, true, "routed gate_up");
     run(1280, true, "an expert with K % 512 != 0");
     run(2560, false, "dense");
+    using namespace lq::ggml;
+    for (auto type : {GGML_TYPE_Q4_0, GGML_TYPE_Q5_0, GGML_TYPE_Q3_K, GGML_TYPE_IQ2_XS,
+                      GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_XXS})
+        run(512, type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ1_M, "v0.1.4", type);
     std::printf("%s\n", fails ? "FAILED" : "all checks passed");
     return fails != 0;
 }

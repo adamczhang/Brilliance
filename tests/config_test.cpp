@@ -89,6 +89,10 @@ TEST(a_retired_flag_is_refused) {
     CHECK_EQ(parse({ "--kv-idle-to-host", "30" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse({ "--kv-idle-to-disk", "1800" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse({ "--kv-host-cache-mib", "4096" }, &c), RAD_E_INVAL);
+    /* Brilliance: 2.12.0 also refuses --mixed-step-target-ms, --long-prefill-token-threshold and
+     * --prefill-room-gate; Windows keeps them as options (core/config.cpp, diagnose_removed_flag), and
+     * legal_values() below proves they parse. */
+    CHECK_EQ(parse({ "--sched-policy", "throughput" }, &c), RAD_E_INVAL);
 }
 
 /* An empty key is no key: --api-key "" -- or --api-key "$UNSET_VAR" in a unit file whose variable
@@ -115,6 +119,40 @@ TEST(an_api_key_env_that_is_unset_is_refused_and_one_that_is_set_is_the_key) {
     CHECK(c.api_key == "s3cret");
     CHECK(c.api_key_env == "RAD_TEST_KEY_ENV");
     unsetenv("RAD_TEST_KEY_ENV");
+}
+
+/* Brilliance: the operator key, by the name of its environment variable only: an unset one is
+ * refused at startup, an API key beside it is a second guard for the same routes, and the key is
+ * never printed. */
+TEST(an_operator_key_env_is_read_and_refused_beside_an_api_key) {
+    unsetenv("RAD_TEST_OPERATOR_KEY");
+    CHECK_EQ(parse_fresh({ "--operator-key-env", "RAD_TEST_OPERATOR_KEY" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--operator-key-env", "" }), RAD_E_INVAL);
+    setenv("RAD_TEST_OPERATOR_KEY", "0p-s3cret", 1);
+    Config c;
+    CHECK_EQ(parse({ "--operator-key-env", "RAD_TEST_OPERATOR_KEY" }, &c), 0);
+    CHECK(c.operator_key == "0p-s3cret");
+    CHECK(c.operator_key_env == "RAD_TEST_OPERATOR_KEY");
+    CHECK(c.api_key.empty());
+    CHECK_EQ(parse_fresh({ "--operator-key-env", "RAD_TEST_OPERATOR_KEY", "--api-key", "k" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--api-key", "k", "--operator-key-env", "RAD_TEST_OPERATOR_KEY" }), RAD_E_INVAL);
+    const std::string err = stderr_of([&] {
+        parse_fresh({ "--api-key", "k", "--operator-key-env", "RAD_TEST_OPERATOR_KEY" });
+    });
+    CHECK(has(err, "--operator-key-env") && !has(err, "0p-s3cret"));
+    unsetenv("RAD_TEST_OPERATOR_KEY");
+}
+
+/* Brilliance: --cors-origin repeats, takes one origin at a time (server::parse_cors_origin, whose
+ * cases are server_test's), keeps it as a browser writes it, and contradicts --no-cors. */
+TEST(cors_origin_repeats_and_refuses_anything_but_an_origin) {
+    for (const char* bad : { "", "*", "null", "app.example", "https://app.example/", "https://a.example,https://b.example" })
+        CHECK_EQ(parse_fresh({ "--cors-origin", bad }), RAD_E_INVAL);
+    Config c;
+    CHECK_EQ(parse({ "--cors-origin", "https://App.Example:443", "--cors-origin", "http://127.0.0.1:3000" }, &c), 0);
+    REQUIRE(c.cors_origins.size() == 2);
+    CHECK(c.cors_origins[0] == "https://app.example" && c.cors_origins[1] == "http://127.0.0.1:3000");
+    CHECK_EQ(parse_fresh({ "--no-cors", "--cors-origin", "https://app.example" }), RAD_E_INVAL);
 }
 
 /* The keyless remote switch is off unless named, and it is refused beside an API key -- by flag
@@ -295,6 +333,10 @@ TEST(the_lora_flags_reach_their_fields_and_refuse_what_serves_no_adapter) {
     CHECK(e.lora.enabled());
     CHECK_EQ(e.lora.slots(), 2);
     CHECK_EQ(e.lora.rank(true), 64);
+    Config f;
+    CHECK_OK(parse({ "--lora", "a=/ad/a", "--edit-lora", "a:0.8" }, &f));
+    CHECK_EQ(f.lora.edit, std::string("a"));
+    CHECK_EQ(f.lora.edit_scale, 0.8);
 
     auto refused = [](std::initializer_list<const char*> v, const char* why) {
         int st = RAD_OK;
@@ -314,6 +356,8 @@ TEST(the_lora_flags_reach_their_fields_and_refuse_what_serves_no_adapter) {
     refused({ "--lora", "a=/x", "--lora-target-modules", "self_attn.q_proj" }, "leaf names");
     refused({ "--lora", "a=/x", "--lora-target-modules", ".*proj" }, "leaf names");
     refused({ "--lora", "a=/x", "--lora-target-modules", " , " }, "names no module");
+    refused({ "--edit-lora", "a" }, "none is served");
+    refused({ "--lora", "a=/x", "--edit-lora", "b" }, "'b' is not one of");
     refused({ "--lora", "a=/x", "--kld-lora", "a" }, "in KL mode");
     refused({ "--lora", "a=/x", "--kld-lora", "b", "--kld-ref", "/r" }, "'b' is not one of");
     refused({ "--lora", "a=/x", "--kld-ref", "/r", "--kld-lora-sources", "d" }, "give --kld-lora");
@@ -358,6 +402,23 @@ TEST(the_prefix_cache_disk_flags_are_gone_and_the_host_size_was_renamed) {
     CHECK_EQ(parse({ "--prefix-cache-ttl", "-1" }, &n), RAD_E_INVAL);
     Config h;
     CHECK_EQ(parse({ "--prefix-cache-ttl", "1h" }, &h), RAD_E_INVAL);
+}
+
+TEST(prefix_cache_ttl_stop_needs_a_save_file_and_a_ttl) {
+    Config no_save;
+    CHECK_EQ(parse({ "--prefix-cache-ttl-stop", "true" }, &no_save), RAD_E_INVAL);
+    Config no_ttl;
+    CHECK_EQ(parse({ "--prefix-cache-ttl-stop", "true", "--prefix-cache-save", "/c.pcs",
+                     "--prefix-cache-ttl", "0" }, &no_ttl), RAD_E_INVAL);
+    Config ok;
+    CHECK_EQ(parse({ "--prefix-cache-ttl-stop", "true", "--prefix-cache-save", "/c.pcs",
+                     "--prefix-cache-ttl", "60" }, &ok), RAD_OK);
+    CHECK(ok.prefix_cache_ttl_stop);
+    CHECK_EQ(ok.prefix_cache_ttl, 60ll);
+    Config off;
+    CHECK_EQ(parse({ "--prefix-cache-ttl-stop", "false", "--prefix-cache-save", "/c.pcs" }, &off),
+             RAD_OK);
+    CHECK(!off.prefix_cache_ttl_stop);
 }
 
 TEST(the_sizes_and_counts_reach_the_fields_they_name) {
@@ -540,10 +601,10 @@ TEST(prefill_stage_takes_auto_or_on) {
 TEST(the_span_pass_and_the_span_minimum_need_a_span) {
     LogGuard lg;
     Config d;
-    CHECK(!d.prefill_span_step);
+    CHECK(d.prefill_span_step);
     CHECK_EQ(d.prefill_span_min, -1);
     CHECK_EQ(parse({ "--prefill-span", "2" }, &d), RAD_OK);
-    CHECK(!d.prefill_span_step);
+    CHECK(d.prefill_span_step);
     CHECK_EQ(d.prefill_span_min, -1);
 
     Config c;
@@ -554,10 +615,15 @@ TEST(the_span_pass_and_the_span_minimum_need_a_span) {
     CHECK_EQ(parse({ "--prefill-span", "2", "--prefill-span-pass", "whole" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--prefill-span-pass", "step" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--prefill-span", "1", "--prefill-span-pass", "step" }), RAD_E_INVAL);
-    /* piece without a span is the default said aloud. */
+    /* piece without a span is accepted as an explicit value. */
     CHECK_EQ(parse_fresh({ "--prefill-span-pass", "piece" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--prefill-span", "2" }), RAD_OK);
 
     /* --prefill-tail-snapshot: on by default, off and on parse, nothing else does. */
+    CHECK(!d.prefill_tail_64);
+    Config margin;
+    CHECK_EQ(parse({ "--prefill-tail-64" }, &margin), RAD_OK);
+    CHECK(margin.prefill_tail_64);
     CHECK(d.prefill_tail_snapshot);
     Config t;
     CHECK_EQ(parse({ "--prefill-tail-snapshot", "off" }, &t), RAD_OK);
@@ -600,7 +666,7 @@ TEST(prefill_interleave_takes_a_step_count_up_to_64) {
     Config d;
     REQUIRE_EQ(parse({}, &d), RAD_OK);
     CHECK_EQ(d.prefill_interleave, 0);
-    CHECK(!d.prefill_interleave_set);   /* not given: bring-up serves auto:1 */
+    CHECK(!d.prefill_interleave_set);   /* not given: bring-up serves auto:0.25 */
     Config c;
     CHECK_EQ(parse({ "--prefill-interleave", "4" }, &c), RAD_OK);
     CHECK_EQ(c.prefill_interleave, 4);
@@ -623,35 +689,13 @@ TEST(prefill_interleave_takes_a_step_count_up_to_64) {
     CHECK_EQ(parse({ "--prefill-interleave", "auto:x" }, &c), RAD_E_INVAL);
 }
 
-TEST(mixed_step_target_is_an_opt_in_soft_millisecond_target) {
-    Config d;
-    REQUIRE_EQ(parse({}, &d), RAD_OK);
-    CHECK_EQ(d.mixed_step_target_ms, 0);
-    Config c;
-    CHECK_EQ(parse({ "--mixed-step-target-ms", "150" }, &c), RAD_OK);
-    CHECK_EQ(c.mixed_step_target_ms, 150);
-    CHECK_EQ(parse({ "--mixed-step-target-ms", "60001" }, &c), RAD_E_INVAL);
-    CHECK_EQ(parse({ "--mixed-step-target-ms", "-1" }, &c), RAD_E_INVAL);
-}
-
-/* --long-prefill-token-threshold is a token count; 0 (off) is the default. */
-TEST(long_prefill_token_threshold_takes_a_token_count) {
-    Config d;
-    REQUIRE_EQ(parse({}, &d), RAD_OK);
-    CHECK_EQ(d.long_prefill_token_threshold, 0);
-    Config c;
-    CHECK_EQ(parse({ "--long-prefill-token-threshold", "1024" }, &c), RAD_OK);
-    CHECK_EQ(c.long_prefill_token_threshold, 1024);
-    CHECK_EQ(parse({ "--long-prefill-token-threshold", "-1" }, &c), RAD_E_INVAL);
-}
-
-/* The draft-window extensions and the DSpark walk are off by default; the probe interval, its
- * back-off and the hybrid's match are bounded counts. */
+/* The draft-window extensions and the DSpark walk are off by default; the hybrid is on by
+ * default; the probe interval, its back-off and the hybrid's match are bounded counts. */
 TEST(draft_depth0_hybrid_and_dspark_walk_take_their_ranges) {
     Config d;
     REQUIRE_EQ(parse({}, &d), RAD_OK);
     CHECK(!d.draft_depth0);
-    CHECK(!d.draft_hybrid);
+    CHECK(d.draft_hybrid);
     CHECK(!d.dspark_walk);
     CHECK_EQ(d.draft_probe, 16);
     CHECK_EQ(d.draft_probe_backoff, 0);
@@ -728,7 +772,6 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--long-prefill-token-threshold", { "1024" } },
         { "--prefill-room-gate", { "off" } },
         { "--preempt-wait-ms", { "5000" } },
-        { "--sched-policy", { "throughput" } },
         { "--sched-max-wait-ms", { "120000" } },
         { "--max-num-seqs", { "4" } },
         { "--max-model-len", { "4096" } }, { "--rope-scaling", { "yarn:4" } },
@@ -743,6 +786,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
+        { "--prefix-cache-ttl-stop", { "true", "--prefix-cache-save", "/c.pcs" } },
         { "--prefix-cache-save", { "/c.pcs" } },
         { "--handoff-pool-mib", { "512" } }, { "--handoff-p2p-mib", { "512" } },
         { "--handoff-min-tokens", { "2048" } },
@@ -787,6 +831,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--host", { "127.0.0.1" } }, { "--port", { "8001" } }, { "--api-key", { "k" } },
         { "--api-key-env", { "RAD_KEY_ENV_INVENTORY" } },
         { "--allow-host", { "box" } },
+        { "--operator-key-env", { "RAD_KEY_ENV_INVENTORY" } },
+        { "--cors-origin", { "https://app.example" } },
         { "--keep-token", { "<td>" } },
         { "--trusted-proxy", { "127.0.0.0/8" } },
         { "--served-model-name", { "m" } }, { "--mm-max-patches", { "1024" } },
@@ -850,6 +896,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--max-loras", { "2", "--lora-target-modules", "q_proj" } },
         { "--max-lora-rank", { "32", "--lora", "a=/adapters/a" } },
         { "--lora-merge", { "auto", "--lora-dir", "/" } },
+        { "--edit-lora", { "a:0.8", "--lora", "a=/adapters/a" } },
         { "--lora-target-modules", { "q_proj,v_proj", "--max-loras", "1" } },
         { "--kld-lora", { "a", "--lora", "a=/adapters/a", "--kld-ref", "/r" } },
         { "--kld-lora-sources", { "doc/", "--kld-lora", "a", "--lora", "a=/adapters/a",
@@ -871,8 +918,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
  * given on the command line. --help is not a setting. */
 TEST(every_listed_option_parses_and_is_reported_as_given) {
     LogGuard lg;
-    /* --api-key-env resolves at parse time and fails closed on an unset name, so the inventory
-     * needs the variable it names to exist. */
+    /* --api-key-env and --operator-key-env resolve at parse time and fail closed on an unset name,
+     * so the inventory needs the variable they name to exist. */
     setenv("RAD_KEY_ENV_INVENTORY", "inventory-key", 1);
     const auto opts = usage_options();
     CHECK(opts.size() > 90);
@@ -1494,6 +1541,7 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
              RAD_OK);
     CHECK(a.draft_depth_adaptive);
     CHECK(a.draft_coupling);
+    CHECK(a.draft_verify_traversal);
     CHECK_EQ(a.draft_depth_max, 6);
     CHECK_EQ(a.draft_depth_min, 2);
     CHECK_EQ(a.draft_depth_lag, 0);
@@ -1503,6 +1551,11 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     CHECK_EQ(parse({ "--draft-depth", "fixed" }, &a), RAD_OK);
     CHECK(!a.draft_depth_adaptive);
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-verify", "traversal" }), RAD_OK);
+    {
+        Config tok;
+        CHECK_EQ(parse({ "--draft-depth", "adaptive", "--draft-verify", "token" }, &tok), RAD_OK);
+        CHECK(tok.draft_depth_adaptive && tok.draft_coupling && !tok.draft_verify_traversal);
+    }
     for (const char* bad : { "on", "auto", "" }) CHECK_EQ(parse_fresh({ "--draft-depth", bad }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth" }), RAD_E_INVAL);
     for (const char* bad : { "-0.1", "1.5", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-stop", bad }), RAD_E_INVAL);
@@ -1601,9 +1654,10 @@ TEST(the_draft_verify_is_token_block_or_traversal) {
     CHECK(!c.draft_verify_traversal);
     CHECK(c.draft_coupling);
     Config t;
-    CHECK_EQ(parse({ "--draft-coupling", "on", "--draft-verify", "traversal" }, &t), RAD_OK);
+    CHECK_EQ(parse({ "--draft-verify", "traversal" }, &t), RAD_OK);
     CHECK(t.draft_verify_traversal);
     CHECK(!t.draft_verify_block);
+    CHECK(t.draft_coupling);
     CHECK_EQ(parse({ "--draft-verify", "rowwise" }, &t), RAD_OK);
     CHECK(!t.draft_verify_traversal);
     CHECK_EQ(parse({ "--draft-verify", "token" }, &t), RAD_OK);
@@ -1614,8 +1668,7 @@ TEST(the_draft_verify_is_token_block_or_traversal) {
     CHECK_EQ(parse({ "--draft-verify" }, &b), RAD_E_INVAL);
     Config off;
     CHECK_EQ(parse({ "--draft-verify", "block", "--draft-coupling", "off" }, &off), RAD_E_INVAL);
-    Config nocouple;
-    CHECK_EQ(parse({ "--draft-verify", "traversal" }, &nocouple), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--draft-verify", "traversal", "--draft-coupling", "off" }, &off), RAD_E_INVAL);
 }
 
 /* --draft-coupling is off unless asked for, and only off and on parse: a misspelt value must not
@@ -1814,6 +1867,8 @@ TEST(the_request_defaults_and_bounds_are_unset_until_given) {
     CHECK_EQ(d.http_max_body_mib, 512ll);
     CHECK_EQ(d.retry_after_s, 1);
     CHECK(d.cors);
+    CHECK(d.cors_origins.empty());
+    CHECK(d.operator_key.empty());
     CHECK(!d.media_flags_set());
 }
 
@@ -2267,7 +2322,7 @@ TEST(usage_names_every_flag_it_documents) {
                            "--presence-penalty", "--dry-sequence-breakers",
                            "--chat-template-kwargs", "--reasoning-format", "--max-n",
                            "--max-queued-requests", "--max-stop-strings", "--http-threads",
-                           "--max-body-mib", "--no-cors", "--strict-api", "--image-max-pixels", "--video-fps",
+                           "--max-body-mib", "--no-cors", "--cors-origin", "--operator-key-env", "--strict-api", "--image-max-pixels", "--video-fps",
                            "--max-source-pixels", "--download-dir",
                            "--DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey" })
         CHECK(has(text, f));

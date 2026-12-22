@@ -223,6 +223,7 @@ int run(int argc, char** argv) {
     // The launcher can enable PPC on an otherwise threaded YAML profile.
     // Freeze the effective value on both sides before computing identities.
     if (bound) cfg.process_per_card = true;
+    if (id::default_hybrid_off(cfg)) RAD_INFO("%s", id::kHybridOff);
     const bool matrix = bound && id::layout(cfg);
     if (bound && !id::supports_binding(cfg)) {
         RAD_ERR("brt-ppc-host bound launch requires DS1214 with its template or a supported TP4 profile");

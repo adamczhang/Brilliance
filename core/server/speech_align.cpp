@@ -240,10 +240,16 @@ HttpResponse Server::handle_align(const HttpRequest& req) {
     const int64_t max_n = deps_.mm->audio_max_samples();
     std::vector<float> samples;
     {
+        /* Brilliance: a full queue is told before the recording is decoded, not after. */
+        if (lim_.queue_full && lim_.queue_full())
+            return error_response(err_overloaded("the admission queue is full; retry shortly"),
+                                  req.peer);
+        mm::MediaCancelScope media_gone(&req.closed);
         std::string why;
         const std::vector<uint8_t> bytes(file->data.begin(), file->data.end());
-        if (deps_.mm->decode_audio(bytes, kMaxSeconds * rate, &samples, &why) < 0)
-            return error_response(err_bad("file", "the audio could not be used: " + why),
+        const int s = deps_.mm->decode_audio(bytes, kMaxSeconds * rate, &samples, &why);
+        if (s < 0)
+            return error_response(err_media(s, "file", "the audio could not be used: " + why),
                                   req.peer);
     }
     if (samples.empty())

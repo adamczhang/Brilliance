@@ -779,6 +779,91 @@ TEST(heat_caps_what_one_histogram_credits) {
     CHECK(std::fabs(h.heat(a) - 400.0f * hp.decay) < 1e-3f);
 }
 
+/* Radiance issue #1491 (Brilliance difference; heat.h: freeze_on_prefill). With Radiance's default
+ * a pure prefill pass leaves heat untouched, so the pooled experts a long prompt routes to are never
+ * promoted and are streamed over the link every pass. From 2.12.0 that freeze holds only where the
+ * plan has file-tier units, so expert 6 is put on the file tier here (it is never routed). Brilliance's
+ * engine load turns the freeze off in every plan:
+ * the prefill histogram then decays and credits exactly as a decode one does (under the credit
+ * cap), and step() promotes the prompt's hot pooled expert. */
+TEST(heat_prefill_credit_follows_the_prompt_unless_frozen) {
+    auto run = [](bool freeze, float* heat_after, size_t* swaps) {
+        HeatFixture hf;
+        MoveUnit& on_file = hf.plan.units[(size_t)hf.unit_of_expert(6)];
+        on_file.tier = Tier::SSD;
+        on_file.movable = false;
+        HeatEngine h;
+        HeatParams hp;
+        hp.freeze_on_prefill = freeze;
+        CHECK_OK(h.init(hf.plan, hp));
+        CHECK(h.enabled());
+        const int32_t hot = hf.unit_of_expert(7), res = hf.unit_of_expert(0);
+        CHECK(h.tier(hot) != Tier::VRAM);
+        CHECK(h.tier(res) == Tier::VRAM);
+
+        /* A decode step credits resident expert 0, then a prefill pass routes pooled expert 7. */
+        const int32_t dec[8] = {3, 0, 0, 0, 0, 0, 0, 0};
+        h.observe(0, dec, 8, 1.0f, /*prefill=*/false);
+        const uint64_t routed_before = h.stats().routed;
+        const int32_t pf[8] = {0, 0, 0, 0, 0, 0, 0, 40};
+        h.observe(0, pf, 8, 1.0f, /*prefill=*/true);
+        CHECK(h.stats().routed > routed_before);   /* telemetry either way */
+        heat_after[0] = h.heat(res);
+        heat_after[1] = h.heat(hot);
+        std::vector<Swap> sw;
+        CHECK_OK(h.step(&sw));
+        *swaps = sw.size();
+        if (!sw.empty()) CHECK_EQ(sw[0].promote, hot);
+        return hp.decay;
+    };
+
+    float frozen[2] = {}, credited[2] = {};
+    size_t frozen_swaps = 99, credited_swaps = 0;
+    run(true, frozen, &frozen_swaps);
+    const float d = run(false, credited, &credited_swaps);
+
+    /* Radiance, with a file tier: the prefill pass neither decays expert 0 nor credits expert 7. */
+    CHECK_EQ(frozen[0], 3.0f);
+    CHECK_EQ(frozen[1], 0.0f);
+    CHECK_EQ(frozen_swaps, (size_t)0);
+    /* 2.10.1 (Brilliance): decay once, credit the count, promote the prompt's expert. */
+    CHECK(std::fabs(credited[0] - 3.0f * d) < 1e-4f);
+    CHECK_EQ(credited[1], 40.0f);
+    CHECK(credited_swaps >= (size_t)1);
+}
+
+TEST(copyless_copies_do_not_displace_expert_placement) {
+    /* VRAM + host pool hold every expert exactly, with a single spare slot left for one
+     * copy-on-demotion. Funding residents' host copies while the fill is still running used to
+     * spend that room on copies before the cold tail was placed, spilling experts the plan had
+     * room for (or refusing DID NOT FIT with the file tier off). Copies now come out of the
+     * room left after placement: the plan fits and funds what fits. */
+    Fixture f;
+    const rad_weight m = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {m}, false);
+    for (int l = 0; l < 4; ++l) {
+        std::vector<rad_weight> layer;
+        for (int e = 0; e < 8; ++e)
+            layer.push_back(f.weight(fmt("blk.%d.ffn_gate_exps.%d.weight", l, e), 1 * MiB,
+                                     RAD_ACCESS_CONDITIONAL, l, e));
+        f.op("moe_gemm", layer, false);
+    }
+    Config cfg = make_config("expert_tiered", 9, 28);
+    cfg.copyless_residents = true;
+    Plan p;
+    REQUIRE_EQ(run_plan(f.prog, cfg, &p), RAD_OK);
+    CHECK(p.fits());
+    CHECK_EQ(count_tier(f.prog, p, Tier::SSD), 0);
+    int funded = 0, residents = 0;
+    for (const MoveUnit& mu : p.units) {
+        if (mu.access != RAD_ACCESS_CONDITIONAL) continue;
+        if (mu.tier == Tier::VRAM) ++residents;
+        if (mu.copy) ++funded;
+    }
+    CHECK_EQ(residents, 5);
+    CHECK_EQ(funded, 1);
+}
+
 TEST(heat_respects_the_move_budget) {
     HeatFixture hf;
     HeatEngine h;
@@ -3904,6 +3989,82 @@ TEST(the_stager_stages_the_next_steps_first_layers_and_never_the_draft_head) {
     const uint64_t cold = units_at_first_op();
     CHECK_EQ(warm, (uint64_t)0);
     CHECK(cold > 0);
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+}
+
+/* A park between two chunks of a prompt. Engine::park discards the arena, the ring with it, so the
+ * layers staged early for the next chunk must not be read from it after the restore: they go home
+ * at the park, and the next armed pass stages them again and reads the pool's bytes. */
+TEST(a_park_between_prompt_chunks_returns_the_layers_staged_early) {
+    constexpr int kL = 6, kE = 8;
+    PrefillRig r;
+    r.init(kL, kE, 16, 128);
+    Mover& m = r.rig.m;
+    RadStream compute = r.rig.s;
+    const int64_t ring = r.most * 8 / (2 * RAD_ALIGN_UNIT) * (2 * RAD_ALIGN_UNIT);
+    std::vector<char> region((size_t)ring);
+    PrefillStager st;
+    CHECK_OK(st.init(r.f.prog, r.plan, &m, region.data(), nullptr, ring, 64));
+    REQUIRE(st.enabled());
+    const int lead = (int)PrefillStager::lead();
+    REQUIRE(lead >= 1 && lead < kL);
+    for (int l = 0; l < kL; ++l) {
+        REQUIRE(!r.pw[(size_t)l].empty());
+        for (rad_weight w : r.pw[(size_t)l])
+            std::memset(r.home[w], 1 + (int)(w % 100), (size_t)r.f.prog.weights[w].logical_bytes);
+    }
+
+    auto in_ring = [&](int l) { return r.in_span(r.pw[(size_t)l], region.data(), ring); };
+    auto at_home = [&](int l) { return r.at_home(r.pw[(size_t)l]); };
+    auto reads_the_pools_bytes = [&](int l) {
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        for (rad_weight w : r.pw[(size_t)l])
+            if (std::memcmp(m.residency()->lookup(w)->ptr, r.home[w],
+                            (size_t)r.f.prog.weights[w].logical_bytes) != 0) return false;
+        return true;
+    };
+    auto run_pass = [&]() {
+        for (int h = 0; h < 1 + 2 * kL; ++h) {
+            bool resync = false;
+            CHECK_OK(st.before_op(h, compute, &resync));
+            if (h >= 2 && h % 2 == 0) CHECK(reads_the_pools_bytes((h - 2) / 2));
+            CHECK_OK(st.after_op(h, compute));
+        }
+    };
+
+    RadBatch b{};
+    b.n_tok = 128;
+    st.set_ring(st.ring_full());
+    st.set_next_prefill(true);
+    CHECK(st.begin_pass(&b));
+    run_pass();
+    CHECK_OK(st.end_pass(compute));
+    for (int l = 0; l < lead; ++l) CHECK(in_ring(l));
+
+    /* The park: the copies land, then the memory goes and comes back holding something else. */
+    std::vector<std::pair<const void*, int64_t>> spare;
+    st.forget_ring();
+    CHECK_OK(m.drop_slab(nullptr, &spare));
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    CHECK_OK(rad_stream_sync(compute));
+    std::memset(region.data(), 0xEE, region.size());
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+
+    /* The retried prompt's first chunk, armed with the ring where it was. */
+    const uint64_t layers_before = m.stats().stage_layers;
+    CHECK(st.begin_pass(&b));
+    run_pass();
+    CHECK_EQ(m.stats().stage_layers, layers_before + (uint64_t)kL);
+    CHECK_OK(st.end_pass(compute));
+
+    /* Nothing staged early: nothing to forget. */
+    st.set_next_prefill(false);
+    CHECK(st.begin_pass(&b));
+    run_pass();
+    CHECK_OK(st.end_pass(compute));
+    st.forget_ring();
+    for (int l = 0; l < kL; ++l) CHECK(at_home(l));
+    CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
 }
 
@@ -8094,10 +8255,13 @@ struct M2PathRig {
             }
         }
         /* The copyless variant needs a funded resident and a pooled unit (whose address places
-         * the pool, see pool_unit_ptr); the other cases need the classic layout below. */
+         * the pool, see pool_unit_ptr); the other cases need the classic layout below. From
+         * Radiance 2.12.0 the planner funds copies only from the pool room left after every
+         * expert has its tier, so a funded layout has no file-tier unit (with equal units, a
+         * spare slot would have taken it). */
         if (copyless)
             return q.dynamic && klass >= 0 && !funded.empty() && !pooled.empty() &&
-                   !file.empty() && q.disk_units == 0 && q.ram_units == (int64_t)file.size();
+                   q.disk_units == 0 && q.ram_units == (int64_t)file.size();
         return q.dynamic && klass >= 0 && !resident.empty() && pooled.size() >= 2 &&
                q.classes[(size_t)klass].n_shadow >= 2 && file_layers.size() >= 2 &&
                q.disk_units == 0 && q.ram_units == (int64_t)file.size();
@@ -8161,7 +8325,10 @@ struct M2PathRig {
         } else if (rig.init(f.prog, p, path) < 0) {
             return 3;
         }
-        if (rig.m.build_ram_store() < 0 || rig.m.ram_store_bytes() <= 0) return 3;
+        /* The copyless layout has no file-tier unit from Radiance 2.12.0 (see sort_units), so its
+         * RAM store is empty and the stager covers no layer; none of its cases reads the file. */
+        const bool any_file = !file.empty();
+        if (rig.m.build_ram_store() < 0 || (any_file && rig.m.ram_store_bytes() <= 0)) return 3;
         for (const std::vector<int32_t>* set : { &resident, &pooled })
             for (int32_t u : *set)
                 for (rad_weight w : p.units[(size_t)u].weights) {
@@ -8175,7 +8342,7 @@ struct M2PathRig {
         if (rad_stream_sync(rig.s) < 0) return 3;
         if (h.init(p, HeatParams{}) < 0 || !h.enabled()) return 3;
         if (fs.init(f.prog, p, &rig.m, &SharedCounts::get, &counts) < 0) return 3;
-        if (fs.n_layers() != (size_t)L) return 3;
+        if (fs.n_layers() != (any_file ? (size_t)L : 0)) return 3;
         return 0;
     }
 
@@ -9920,6 +10087,28 @@ TEST(pure_prefill_preserves_decode_heat_and_skips_file_pool_eviction) {
     CHECK_EQ(h.heat(u21), 0.0f);
     CHECK_EQ(h.stats().dispatches, disp_before);
     CHECK(h.stats().routed > routed_before);
+
+    /* Without a file/SSD tier (host RAM experts only), pure prefill credits heat normally so long
+     * prompts promote their active experts into VRAM instead of repeatedly streaming them. */
+    {
+        Config cr = base_config();
+        cr.placement = "expert_tiered";
+        cr.vram_weights_mib = 12;
+        cr.host_pool_mib = 32;
+        cr.weights_disk_tier = false;
+        PlannerInput inr{&f.prog, &cr, 0, 1, prof.data(), (int64_t)prof.size()};
+        Plan pr;
+        CHECK_OK(Planner(inr).plan(&pr));
+        REQUIRE(pr.dynamic);
+        HeatEngine hr;
+        CHECK_OK(hr.init(pr, HeatParams{}));
+        REQUIRE(hr.enabled());
+        const int32_t r21 = unit_at(pr, 2, 1);
+        const uint64_t rdisp = hr.stats().dispatches;
+        hr.observe(2, pf_hist, 4, 1.0f, /*prefill=*/true);
+        CHECK(hr.heat(r21) > 0.0f);
+        CHECK_EQ(hr.stats().dispatches, rdisp + 1);
+    }
 
     /* A pure prefill pass (RAD_PHASE_PREFILL, n_tok > 0) must not evict pinned pool entries or
      * deposit file-tier units into the pool. */

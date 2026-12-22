@@ -13,6 +13,7 @@
  * codes plane. The tables are the container's planes: record u32 [N / 16, row words] (16-row groups, tiles in k order),
  * the scale vectors f16 by element count; a table is the engine's pointer table (stride[0] == 0) or the stacked form. */
 #include "ktqi_moe.h"
+#include "ktqi_ragged_abi.h"
 #include "ktqi_decode.h"
 #include "ktq_decode.h"
 
@@ -96,8 +97,8 @@ int ktqi_moe_ref_launch(const RadArgs* a, int op) {
     const RadTensor* tab[4][KTQI_MP_N];
     if (!x || !y || !ts || !to) return RAD_E_INVAL;
     const int gate_up = op == KTQI_MOE_GATE_UP || op == KTQI_MOE_GATE_UP4;
-    const int is_up = op == KTQI_MOE_UP;
-    const int mod4 = op == KTQI_MOE_GATE_UP4 || op == KTQI_MOE_DOWN4;
+    const int is_up = op == KTQI_MOE_UP || op == KTQI_MOE_UP4;
+    const int mod4 = op == KTQI_MOE_GATE_UP4 || op == KTQI_MOE_DOWN4 || op == KTQI_MOE_UP4;
     const int tok_in = gate_up || is_up;
     int n_odd = 0, n_want = 0;
     for (int c = 0; c < 4; ++c)
@@ -237,3 +238,184 @@ int ktqi_moe_ref_down(const RadArgs* a, RadStream s) { (void)s; return ktqi_moe_
 int ktqi_moe_ref_up(const RadArgs* a, RadStream s) { (void)s; return ktqi_moe_ref_launch(a, KTQI_MOE_UP); }
 int ktqi_moe_ref_gate_up4(const RadArgs* a, RadStream s) { (void)s; return ktqi_moe_ref_launch(a, KTQI_MOE_GATE_UP4); }
 int ktqi_moe_ref_down4(const RadArgs* a, RadStream s) { (void)s; return ktqi_moe_ref_launch(a, KTQI_MOE_DOWN4); }
+int ktqi_moe_ref_up4(const RadArgs* a, RadStream s) { (void)s; return ktqi_moe_ref_launch(a, KTQI_MOE_UP4); }
+
+static void rk_tiles_to_rows(const uint32_t* tiles, int64_t rows, int64_t cols, int m, uint32_t* out) {
+    const int64_t nt = rows / 16, kt = cols / 16, tw = m / 2;
+    for (int64_t t = 0; t < nt; ++t)
+        for (int64_t k = 0; k < kt; ++k)
+            memcpy(out + (t * kt + k) * tw, tiles + (k * nt + t) * tw, (size_t)tw * 4);
+}
+
+static int check_rk_blob_host(const RadTensor* t, int is_up, int64_t fixed_dim, int expect_m, int expect_cb,
+                              int64_t need_exp, const uint8_t** base_out) {
+    if (!t || !t->data) return RAD_E_INVAL;
+    if (t->dtype != RAD_U32 && t->dtype != RAD_U8) return RAD_E_DTYPE;
+    if (!rad_tensor_is_contiguous(t)) return RAD_E_STRIDE;
+    if (!rad_ptr_aligned(t->data, KTQI_RK_ALIGN)) return RAD_E_ALIGN;
+    const int64_t eb = (t->dtype == RAD_U32) ? 4 : 1;
+    const int64_t nbytes = rad_tensor_numel(t) * eb;
+    if (nbytes < (int64_t)sizeof(KtqiRkHeader)) return RAD_E_SHAPE;
+    const uint8_t* base = (const uint8_t*)t->data;
+    const KtqiRkHeader* h = (const KtqiRkHeader*)base;
+    if (h->magic != KTQI_RK_MAGIC || h->version != KTQI_RK_VERSION) return RAD_E_DTYPE;
+    if ((int)h->is_up != is_up) return RAD_E_SHAPE;
+    if ((int64_t)h->fixed_dim != fixed_dim) return RAD_E_SHAPE;
+    if (expect_m > 0 && (int)h->m != expect_m) return RAD_E_DTYPE;
+    if (expect_cb >= 0 && (int)h->cb != expect_cb) return RAD_E_DTYPE;
+    if ((int64_t)h->n_exp < need_exp) return RAD_E_SHAPE;
+    if (h->total_bytes > (uint64_t)nbytes) return RAD_E_SHAPE;
+    if (h->meta_off + (uint64_t)h->n_exp * sizeof(KtqiRkExp) > (uint64_t)nbytes) return RAD_E_SHAPE;
+    *base_out = base;
+    return RAD_OK;
+}
+
+static int ktqi_moe_ref_rk_launch(const RadArgs* a, int op) {
+    KtqiMoeGeom g;
+    const KtqiMoePos* at = ktqi_moe_positions(op);
+    int rc = ktqi_moe_geom_parse(op, a->p, a->n_p, &g);
+    if (rc != RAD_OK) return rc;
+    if (a->n_t < at->n_opd) return RAD_E_INVAL;
+    const int is_up = (op == KTQI_MOE_UP_RK);
+    const int is_dn = (op == KTQI_MOE_DN_RK);
+    const RadTensor* x = rad_arg_in(a, at->x);
+    const RadTensor* y = rad_arg_in(a, at->y);
+    const RadTensor* ts = rad_arg_in(a, at->sorted);
+    const RadTensor* to = rad_arg_in(a, at->offset);
+    if (!x || !y || !ts || !to) return RAD_E_INVAL;
+    if (is_up ? (x->dtype != RAD_F16 && x->dtype != RAD_BF16) : (x->dtype != RAD_F16)) return RAD_E_DTYPE;
+    if (y->dtype != (is_up ? (uint32_t)RAD_F16 : (uint32_t)RAD_BF16)) return RAD_E_DTYPE;
+    if (ts->dtype != RAD_I32 || to->dtype != RAD_I32) return RAD_E_DTYPE;
+    if (!rad_tensor_is_contiguous(ts) || !rad_tensor_is_contiguous(to)) return RAD_E_STRIDE;
+    if (x->rank < 2 || y->rank < 2) return RAD_E_SHAPE;
+    if (x->stride[x->rank - 1] != 1 || y->stride[y->rank - 1] != 1) return RAD_E_STRIDE;
+    const int64_t T = rad_tensor_rows(y), xrows = rad_tensor_rows(x);
+    const int64_t xp = rad_tensor_row_pitch(x), yp = rad_tensor_row_pitch(y);
+    if (is_up ? (rad_tensor_lastdim(y) < g.y_cols) : (rad_tensor_lastdim(y) != g.y_cols)) return RAD_E_SHAPE;
+    if (rad_tensor_lastdim(x) < g.K) return RAD_E_SHAPE;
+    if (rad_tensor_numel(ts) < T || rad_tensor_numel(to) < g.n_expert + 1) return RAD_E_SHAPE;
+    if (is_dn && xrows < T) return RAD_E_SHAPE;
+
+    const int64_t fixed_dim = is_up ? g.K : g.N;
+    const int64_t max_W = is_up ? g.N : g.K;
+    const uint8_t* up_b[8] = { 0 };
+    const uint8_t* dn_b[8] = { 0 };
+    for (int ci = 0; ci < g.n_chunks; ++ci) {
+        const int64_t e0 = (int64_t)ci * g.chunk_exp;
+        const int64_t ne_c = (g.n_expert - e0 < g.chunk_exp) ? (g.n_expert - e0) : g.chunk_exp;
+        if (is_up) {
+            rc = check_rk_blob_host(rad_arg_in(a, KTQI_UPRK_UP(ci)), 1, fixed_dim, g.m, g.cb, ne_c, &up_b[ci]);
+            if (rc != RAD_OK) return rc;
+            if (g.h_rot) {
+                rc = check_rk_blob_host(rad_arg_in(a, KTQI_UPRK_DN(ci)), 0, fixed_dim, 0, -1, ne_c, &dn_b[ci]);
+                if (rc != RAD_OK) return rc;
+            }
+        } else {
+            rc = check_rk_blob_host(rad_arg_in(a, KTQI_DNRK_DN0 + ci), 0, fixed_dim, g.m, g.cb, ne_c, &dn_b[ci]);
+            if (rc != RAD_OK) return rc;
+        }
+    }
+
+    const int32_t* tok = (const int32_t*)ts->data;
+    const int32_t* off = (const int32_t*)to->data;
+    if (off[0] < 0 || off[g.n_expert] > T) return RAD_E_SHAPE;
+    for (int64_t e = 0; e < g.n_expert; ++e)
+        if (off[e + 1] < off[e]) return RAD_E_SHAPE;
+    if (is_up)
+        for (int64_t i = off[0]; i < off[g.n_expert]; ++i)
+            if (tok[i] >= 0 && tok[i] / g.top_k >= xrows) return RAD_E_SHAPE;
+
+    const int64_t N_max = g.N, K_max = g.K, W_max = g.y_cols;
+    float* what = (float*)malloc((size_t)N_max * (size_t)K_max * 4);
+    uint32_t* rec_row = (uint32_t*)malloc((size_t)ktqi_rk_rec_bytes(max_W, fixed_dim, g.m));
+    float* xf = (float*)malloc((size_t)K_max * 4);
+    float* xr = (float*)malloc((size_t)K_max * 4);
+    float* acc = (float*)malloc((size_t)N_max * 4);
+    float* hv = (float*)malloc((size_t)W_max * 4);
+    if (!what || !rec_row || !xf || !xr || !acc || !hv) {
+        free(what); free(rec_row); free(xf); free(xr); free(acc); free(hv);
+        return RAD_E_NOMEM;
+    }
+    for (int64_t i = off[0]; i < T; ++i)
+        if (i >= off[g.n_expert] || tok[i] < 0) memset((uint16_t*)y->data + i * yp, 0, (size_t)W_max * 2);
+
+    rc = RAD_OK;
+    for (int64_t e = 0; e < g.n_expert && rc == RAD_OK; ++e) {
+        if (off[e + 1] == off[e]) continue;
+        const int ci = (int)(e / g.chunk_exp);
+        const int el = (int)(e - (int64_t)ci * g.chunk_exp);
+        const uint8_t* base = is_up ? up_b[ci] : dn_b[ci];
+        const KtqiRkHeader* hdr = (const KtqiRkHeader*)base;
+        const KtqiRkExp* ex = (const KtqiRkExp*)(base + hdr->meta_off) + el;
+        const int64_t W_e = (int64_t)ex->W;
+        if (W_e < 128 || W_e > max_W || (W_e % 128) != 0) { rc = RAD_E_SHAPE; break; }
+        const int64_t N = is_up ? W_e : fixed_dim;
+        const int64_t K = is_up ? fixed_dim : W_e;
+        const uint32_t* rec_k = (const uint32_t*)(base + hdr->rec_off + ex->rec_byte_off);
+        rk_tiles_to_rows(rec_k, N, K, g.m, rec_row);
+
+        KtqiView v;
+        memset(&v, 0, sizeof v);
+        v.rows = N;
+        v.cols = K;
+        v.m = g.m;
+        v.cb = g.cb;
+        v.record = rec_row;
+        if (is_up) {
+            v.suh = (const uint16_t*)(base + hdr->suh_off + (uint64_t)el * (uint64_t)fixed_dim * 2u);
+            v.svh = (const uint16_t*)(base + hdr->svh_off + (uint64_t)ex->w_elem_off * 2u);
+        } else {
+            v.suh = (const uint16_t*)(base + hdr->suh_off + (uint64_t)ex->w_elem_off * 2u);
+            v.svh = (const uint16_t*)(base + hdr->svh_off + (uint64_t)el * (uint64_t)fixed_dim * 2u);
+        }
+        const uint16_t* dn = NULL;
+        if (is_up && g.h_rot) {
+            const KtqiRkHeader* dhdr = (const KtqiRkHeader*)dn_b[ci];
+            const KtqiRkExp* dex = (const KtqiRkExp*)(dn_b[ci] + dhdr->meta_off) + el;
+            if ((int64_t)dex->W != W_e) { rc = RAD_E_SHAPE; break; }
+            dn = (const uint16_t*)(dn_b[ci] + dhdr->suh_off + (uint64_t)dex->w_elem_off * 2u);
+        }
+        if (ktqi_decode_what_rows(&v, 0, N, what) != 0) { rc = RAD_E_INVAL; break; }
+
+        for (int64_t i = off[e]; i < off[e + 1]; ++i) {
+            if (tok[i] < 0) continue;
+            const uint16_t* xrow = (const uint16_t*)x->data + (is_up ? tok[i] / g.top_k : i) * xp;
+            for (int64_t k = 0; k < K; ++k) xf[k] = x->dtype == RAD_BF16 ? rad_bf16_to_f32(xrow[k]) : h2f(xrow[k]);
+            if (is_up) {
+                prologue(xf, v.suh, K, xr);
+                gemv(xr, what, N, K, acc);
+                ktq_had128(acc, N);
+                for (int64_t n = 0; n < N; ++n) {
+                    const float v0 = acc[n] * h2f(v.svh[n]);
+                    float rv = v0 > 0.0f ? v0 : 0.0f;
+                    if (g.limit > 0.0f) {
+                        const float tv = g.limit * tanhf(rv / g.limit);
+                        rv = rad_bf16_to_f32(f2bf(tv));
+                    }
+                    hv[n] = h2f(f2h(rv * rv));
+                }
+                uint16_t* out = (uint16_t*)y->data + i * yp;
+                if (dn) {
+                    float* t2 = acc;
+                    prologue(hv, dn, N, t2);
+                    for (int64_t n = 0; n < N; ++n) out[n] = f2h(t2[n]);
+                } else {
+                    for (int64_t n = 0; n < N; ++n) out[n] = f2h(hv[n]);
+                }
+                if (N < W_max) memset(out + N, 0, (size_t)(W_max - N) * 2);
+            } else {
+                if (g.h_rot) memcpy(xr, xf, (size_t)K * 4);
+                else prologue(xf, v.suh, K, xr);
+                gemv(xr, what, N, K, acc);
+                ktq_had128(acc, N);
+                uint16_t* out = (uint16_t*)y->data + i * yp;
+                for (int64_t n = 0; n < N; ++n) out[n] = f2bf(acc[n] * h2f(v.svh[n]));
+            }
+        }
+    }
+    free(what); free(rec_row); free(xf); free(xr); free(acc); free(hv);
+    return rc;
+}
+
+int ktqi_moe_ref_up_rk(const RadArgs* a, RadStream s) { (void)s; return ktqi_moe_ref_rk_launch(a, KTQI_MOE_UP_RK); }
+int ktqi_moe_ref_dn_rk(const RadArgs* a, RadStream s) { (void)s; return ktqi_moe_ref_rk_launch(a, KTQI_MOE_DN_RK); }

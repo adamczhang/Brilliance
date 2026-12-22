@@ -376,6 +376,7 @@ public:
     void set_tp_group(long long g) { tp_group_ = g; }
 #if defined(_WIN32)
     // Set on the private engine's registry before any rank starts.
+    void set_sand_file(const std::string& path) { sand_file_ = path; }
     void set_attempt_wgps(int count) { attempt_wgps_ = count; }
 #endif
     /* A declare that launches nothing (--debug-graph on the host backend, fake ranks): init() is
@@ -462,6 +463,7 @@ private:
     Geometry  device_facts_;
     long long tp_group_ = -1;
 #if defined(_WIN32)
+    std::string sand_file_;
     int attempt_wgps_ = 0;
 #endif
     bool      declare_only_ = false;

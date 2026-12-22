@@ -13,6 +13,8 @@ click lands inside a few milliseconds:
   240-character limit, and a stage-prefixed refusal keeps its error, at 390 and 728 pixels in the dark theme.
 - A burst of navigation saves only the final view, once.
 - A hidden Sandbox keeps chat state current without repainting the transcript or fast polling.
+- First start: a first catalog request that is held, then fails, shows a visible wait and error where the list
+  goes; the page asks again until the list arrives, and once more when the machine reading finishes.
 """
 
 import json
@@ -96,6 +98,12 @@ class DashboardRaceBrowserTests(unittest.TestCase):
             f"    model: {root.as_posix()}/absent.rad\n    tp: 1\n", encoding="utf-8")
         self.model = root / "tiny.rad"
         self.model.write_bytes(b"RAD1")
+        if "catalog" in (step.strip() for step in steps.split(",")):
+            # The local-file profile, so "Open .rad…" has something to open once the catalog arrives.
+            native = root / "libexec/native-local.yaml"
+            native.parent.mkdir()
+            native.write_text("models:\n  local-model:\n    model: native-local-requires-model.rad\n    tp: 1\n"
+                              "    max-num-seqs: 1\n    max-model-len: 8192\n", encoding="utf-8")
         profile.write_text(f"models:\n  tiny:\n    model: {self.model.as_posix()}\n"
                            "    tp: 1\n    max-model-len: 32768\n    max-num-seqs: 8\n", encoding="utf-8")
         state = root / "user/dashboard"
@@ -159,7 +167,8 @@ class DashboardRaceBrowserTests(unittest.TestCase):
         return Mock(**{"wait.return_value": 0})
 
     def test_click_races(self):
-        # Optional comma list of steps: scan, picker, review, estimate, plan, history, sandbox, status, polling, view.
+        # Optional comma list of steps: scan, picker, review, estimate, plan, history, sandbox, status, polling, catalog,
+        # view.
         # The default is unchanged. DASHBOARD_RACE_STEPS=extras runs separately.
         steps = self.steps
         chosen = set(steps.split(",")) if steps else {"estimate", "plan", "view"}
@@ -178,6 +187,10 @@ class DashboardRaceBrowserTests(unittest.TestCase):
                 "cancel-update", "install-update", "confirm-update", "reopen-update",
             ])
             print(json.dumps(report))
+        if "catalog" in chosen:
+            self.assertIsNotNone(report["catalog"], report)
+            if "catalog" in steps.split(","):
+                self.assertTrue(report["catalog"]["native"], "the fixture's local-file profile is in the catalog")
         if "view" in chosen:
             writes = report["view_writes"]
             self.assertEqual([write["view"] for write in writes], ["recipes"], report)

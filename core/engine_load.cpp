@@ -2218,6 +2218,14 @@ StartupStatus Engine::load_weights() {
             float mv = (float)hp.moves_per_step;
             envf("RADIANCE_HEAT_MOVES", &mv);
             hp.moves_per_step = (int)mv;
+            /* Brilliance: a prefill pass credits heat, as on Radiance 2.10.1 (Radiance issue
+             * #1491; heat.h: freeze_on_prefill). BRILLIANCE_HEAT_PREFILL_FREEZE=1 restores
+             * stock's frozen hot set (from 2.12.0, a plan with file-tier units only), for the A/B. */
+            hp.freeze_on_prefill = false;
+            if (const char* e = std::getenv("BRILLIANCE_HEAT_PREFILL_FREEZE"); e && *e) {
+                if ((e[0] == '0' || e[0] == '1') && !e[1]) hp.freeze_on_prefill = e[0] == '1';
+                else RAD_WARN("BRILLIANCE_HEAT_PREFILL_FREEZE='%s' is not 0 or 1; ignored", e);
+            }
         }
         RAD_TRY(r->heat.init(r->plan, hp));
 

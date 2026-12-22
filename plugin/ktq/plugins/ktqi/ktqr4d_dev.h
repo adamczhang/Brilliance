@@ -47,9 +47,25 @@ typedef struct Ktqr4dDenseGemm {
 #include "ktqr4d_gemm_fields.h"
 } Ktqr4dDenseGemm;
 
-/* Routed MoE header (up to 4 classes for _mod4 ETP). */
+/* Ragged-KTQ-v1 chunk table (up to 8 disjoint expert chunks, ktqi_ragged_abi.h).
+ * Shares offset 0 of Ktqr4dGemm with cls[4] (152 B <= 288 B) so sizeof(KtqiMoe) is unchanged. */
+typedef struct Ktqr4dRk {
+    const void* up_blob[8]; /* up chunk blobs (when n_class == -1) */
+    const void* dn_blob[8]; /* down chunk blobs (dn_suh for up_ragged, weights for down_ragged) */
+    int32_t     n_chunks;   /* 1..8 */
+    int32_t     chunk_exp;  /* experts per chunk (e.g. 64) */
+    int32_t     fixed_dim;  /* hidden / latent width (e.g. 1536) */
+    int32_t     max_W;      /* max W_e across local chunks */
+    int32_t     is_up_rk;   /* 1 = up_ragged, 0 = down_ragged */
+    int32_t     cb_step;    /* 0 = 2D (cb, unit) grid; 1 or 2 = 1D compact tile worklist step */
+} Ktqr4dRk;
+
+/* Routed MoE header (up to 4 classes for _mod4 ETP, or ragged chunk table when n_class < 0). */
 typedef struct Ktqr4dGemm {
-    Ktqr4dCls     cls[4];
+    union {
+        Ktqr4dCls cls[4];
+        Ktqr4dRk  rk;
+    };
 #include "ktqr4d_gemm_fields.h"
 } Ktqr4dGemm;
 

@@ -754,6 +754,96 @@ void pack_iq3_s(const uint8_t* const* row, int64_t nb, void* v) {
     }
 }
 
+/* The types ISTA-DASLab's Q2_0, IQ2_XS and IQ3_XXS builds add (Dec 2026): each the unpack above run backwards. */
+void pack_q4_0(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q4_0* b = (block_q4_0*)v;
+    for (int64_t i = 0; i < nb; ++i) {
+        for (int j = 0; j < 16; ++j)
+            b[i].qs[j] = (uint8_t)((nib(row[0], 32 * i + j) | nib(row[0], 32 * i + j + 16) << 4) ^ 0x88);
+        b[i].d = get16(row[1], i);
+    }
+}
+
+void pack_q5_0(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q5_0* b = (block_q5_0*)v;
+    BitsIn c(row[0]);
+    for (int64_t i = 0; i < nb; ++i) {
+        uint32_t qh = 0;
+        std::memset(b[i].qs, 0, sizeof b[i].qs);
+        for (int j = 0; j < QK5_0; ++j) {
+            const uint32_t q = c.get(5) ^ 16u;               /* q - 16 in five bits */
+            b[i].qs[j % 16] |= (uint8_t)((q & 15u) << (j < 16 ? 0 : 4));
+            qh |= (q >> 4) << j;
+        }
+        for (int k = 0; k < 4; ++k) b[i].qh[k] = (uint8_t)(qh >> (8 * k));
+        b[i].d = get16(row[1], i);
+    }
+}
+
+void pack_q3_K(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q3_K* b = (block_q3_K*)v;
+    BitsIn c(row[0]), s(row[1]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_q3_K& x = b[i];
+        std::memset(x.hmask, 0, sizeof x.hmask);
+        std::memset(x.qs, 0, sizeof x.qs);
+        std::memset(x.scales, 0, sizeof x.scales);
+        for (int k = 0; k < QK_K; ++k) {
+            const uint32_t q = c.get(3) ^ 4u;                /* q - 4 in three bits */
+            x.qs[32 * (k / 128) + k % 32] |= (uint8_t)((q & 3u) << (2 * ((k % 128) / 32)));
+            x.hmask[k % 32] |= (uint8_t)((q >> 2) << (k / 32));
+        }
+        for (int j = 0; j < QK_K / 16; ++j) {
+            const uint32_t sc = s.get(6) ^ 32u;              /* sc - 32 in six bits */
+            x.scales[j % 8] |= (uint8_t)((sc & 15u) << (j < 8 ? 0 : 4));
+            x.scales[8 + j % 4] |= (uint8_t)((sc >> 4) << (2 * (j / 4)));
+        }
+        x.d = get16(row[2], i);
+    }
+}
+
+void pack_iq2_xs(const uint8_t* const* row, int64_t nb, void* v) {
+    block_iq2_xs* b = (block_iq2_xs*)v;
+    BitsIn c(row[0]), s(row[3]);
+    for (int64_t i = 0; i < nb; ++i) {
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            for (int l = 0; l < 4; ++l)
+                b[i].qs[4 * ib32 + l] = (uint16_t)(c.get(9) | (uint32_t)(row[2][32 * i + 4 * ib32 + l] & 127u) << 9);
+            const uint32_t lo = (s.get(5) - 1u) / 2u, hi = (s.get(5) - 1u) / 2u;
+            b[i].scales[ib32] = (uint8_t)(lo | hi << 4);
+        }
+        b[i].d = get16(row[4], i);
+    }
+}
+
+void pack_iq1_m(const uint8_t* const* row, int64_t nb, void* v) {
+    block_iq1_m* b = (block_iq1_m*)v;
+    BitsIn c(row[0]), s(row[2]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_iq1_m& x = b[i];
+        const uint32_t d = get16(row[3], i);
+        uint32_t sc[4];
+        for (int k = 0; k < 4; ++k) sc[k] = ((d >> (4 * k)) & 15u) << 12;
+        for (int ib = 0; ib < QK_K / 32; ++ib) {
+            uint32_t h = 0;
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t code = c.get(11);
+                x.qs[4 * ib + l] = (uint8_t)code;
+                const uint32_t neg = get16(row[4], (QK_K / 8) * i + 4 * ib + l) == iq1_zero(true) ? 8u : 0u;
+                h |= ((code >> 8) | neg) << (4 * l);
+            }
+            x.qh[2 * ib] = (uint8_t)h;
+            x.qh[2 * ib + 1] = (uint8_t)(h >> 8);
+            for (int k = 0; k < 2; ++k)
+                sc[ib / 2] |= ((s.get(4) - 1u) / 2u) << (6 * (ib % 2) + 3 * k);
+        }
+        for (int k = 0; k < 4; ++k) {
+            x.scales[2 * k] = (uint8_t)sc[k];
+            x.scales[2 * k + 1] = (uint8_t)(sc[k] >> 8);
+        }
+    }
+}
+
 struct PackEntry { ggml_type type; PackFn fn; };
 const PackEntry kPacks[] = {
     { GGML_TYPE_Q8_0,    pack_q8_0 },
@@ -768,6 +858,11 @@ const PackEntry kPacks[] = {
     { GGML_TYPE_IQ2_S,   pack_iq2_s },
     { GGML_TYPE_IQ3_S,   pack_iq3_s },
     { kTypeQ2_0,         pack_q2_0 },
+    { GGML_TYPE_Q4_0,    pack_q4_0 },
+    { GGML_TYPE_Q5_0,    pack_q5_0 },
+    { GGML_TYPE_Q3_K,    pack_q3_K },
+    { GGML_TYPE_IQ2_XS,  pack_iq2_xs },
+    { GGML_TYPE_IQ1_M,   pack_iq1_m },
 };
 
 }  /* namespace */

@@ -1,4 +1,5 @@
 #include "server.h"
+#include "request_scope.h"
 #include "loras.h"
 #include "server_priv.h"
 
@@ -17,6 +18,7 @@
 #include "json_partial.h"
 #include "adapters/systemone.h"
 #include "rad_internal.h"
+#include "mm/media_budget.h"
 #include "ppc/ctl.h"   /* Brilliance, PPC-1: a process-per-card leader refuses media per request */
 #include "text/tokenizer.h"
 
@@ -55,6 +57,12 @@ Server::Server(const Deps& d, const ServerOptions& o)
         lim_.media_refusal = "this server runs one process a card (process-per-card), which does not "
                              "carry image, video or audio input yet; send text only, or serve the model "
                              "in one process (process-per-card: false)";
+    /* Brilliance: a full queue refuses a request's media before it is decoded, not after. */
+    lim_.queue_full = [this] {
+        if (in_flight_.load(std::memory_order_acquire) < queue_depth_) return false;
+        metrics_.observe_rejected();
+        return true;
+    };
     lim_.supports_logprobs = opt_.supports_logprobs;
     lim_.default_reasoning_effort = opt_.default_reasoning_effort;
     lim_.default_thinking_budget = opt_.default_thinking_budget;
@@ -98,6 +106,19 @@ bool Server::local_operator(const HttpRequest& req) const {
     /* The three-leg rule itself lives beside the request it reads (server::local_operator,
      * http.cpp) so the fleet's front applies the very same one. */
     return server::local_operator(req, opt_.host, opt_.local_hosts, opt_.keyless_remote_access);
+}
+
+bool Server::operator_may(const HttpRequest& req) const {
+    return !opt_.api_key.empty() || (local_operator(req) && change_authorized(req));
+}
+
+ApiError Server::operator_error(const HttpRequest& req, const char* what) const {
+    const OperatorRefusal r = operator_refusal(req, opt_.host, opt_.local_hosts, what);
+    ApiError e;
+    e.status = r.status;
+    e.type = r.type;
+    e.message = r.message;
+    return e;
 }
 
 Server::~Server() { stop(); }
@@ -330,6 +351,8 @@ int Server::run() {
     t.max_queued = kSpareWorkers;
     t.api_key = opt_.api_key;
     t.cors = opt_.cors;
+    t.cors_origins = opt_.cors_origins;
+    t.operator_key = opt_.operator_key;
     t.keyless_remote_access = opt_.keyless_remote_access;
     t.read_timeout_s = opt_.read_timeout_s;
     t.write_timeout_s = opt_.write_timeout_s;
@@ -366,11 +389,12 @@ void Server::check_template_defaults(std::string* kwargs_why, std::string* effor
 std::vector<std::string> Server::probe_reasoning_efforts() {
     lim_.reasoning_efforts.clear();
     lim_.template_off_efforts.clear();
+    lim_.template_ignores_thinking = false;
     if (!deps_.chat) return {};
     /* Before the levels, and whatever they turn out to be: a template that takes any word can
      * still be one that reads "none" as a level and never reads enable_thinking. The renders
      * below send neither word, so they do not depend on this. */
-    lim_.template_off_efforts = probe_off_efforts(*deps_.chat);
+    lim_.template_off_efforts = probe_off_efforts(*deps_.chat, &lim_.template_ignores_thinking);
     OaiLimits l = lim_;
     l.default_template_kwargs.clear();
     l.default_reasoning_effort.clear();
@@ -392,7 +416,7 @@ std::vector<std::string> Server::probe_reasoning_efforts() {
     std::string plain;
     if (!render("", &plain) || render("radiance-probe-not-a-level", nullptr)) return {};
     std::vector<std::string> set, same;
-    for (const char* w : { "low", "medium", "high", "xhigh", "max", "no_think" }) {
+    for (const char* w : kEffortLevels) {
         std::string text;
         if (!render(w, &text)) continue;
         set.push_back(w);
@@ -567,7 +591,8 @@ void Server::log_admitted(const OaiRequest& r) const {
 /* ------------------------------------------------------------------ submission */
 
 int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err,
-                       const std::function<bool()>* gone) {
+                       const HttpRequest* http) {
+    const auto* gone = http ? &http->closed : nullptr;
     const int64_t n_choices = r.n_choices();
     if (n_choices <= 0 || n_choices > queue_depth_) {
         *err = err_bad("prompt", "invalid choice count");
@@ -721,6 +746,8 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.priority = r.priority;
             rq.stream = r.stream;
             rq.media = r.prompts[p].media;
+            if (http && k == 0 && rq.media && lora_slot < 0 && !projection_on && !rq.cvec_on2)
+                ds41vision::mark(*rq.media, *http);
             rq.history_end = r.prompts[p].history_end;
             rq.session_label = r.session_label;
             rq.response_id = r.id;
@@ -1345,7 +1372,7 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r) 
     r.t_received_ns = req.t_received_ns;
     std::vector<Generation> gens;
     ApiError err;
-    const int sub = submit_all(r, &gens, &err, &req.closed);
+    const int sub = submit_all(r, &gens, &err, &req);
     if (sub < 0) {
         if (sub == RAD_E_CANCELLED)
             if (auto no = abandoned(req, gens, r.n_choices(), r.shape, &r)) return *no;
@@ -1607,7 +1634,7 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
     st->peer_closed = req.closed;
 
     ApiError err;
-    const int sub = submit_all(st->r, &st->gens, &err, &req.closed);
+    const int sub = submit_all(st->r, &st->gens, &err, &req);
     if (sub < 0) {
         if (sub == RAD_E_CANCELLED)
             if (auto no = abandoned(req, st->gens, r.n_choices(), r.shape, &st->r)) return *no;
@@ -1906,6 +1933,7 @@ std::optional<HttpResponse> Server::refuse_text(const std::string& peer, ApiShap
 
 HttpResponse Server::handle_chat(const HttpRequest& req) {
     if (auto no = refuse_text(req.peer)) return *no;
+    mm::MediaCancelScope media_gone(&req.closed);   /* Brilliance: a client that left ends its decode */
     OaiRequest r;
     ApiError err;
     if (parse_chat_request(req.body, odeps_, lim_, &r, &err) < 0)
@@ -1920,9 +1948,12 @@ HttpResponse Server::handle_apply_template(const HttpRequest& req) {
     if (!deps_.tok || !deps_.chat)
         return error_response(err_not_implemented("rendering a chat requires a chat template; "
                                                   "this model was loaded without one"), req.peer);
+    mm::MediaCancelScope media_gone(&req.closed);
+    OaiLimits lim = lim_;
+    lim.queue_full = nullptr;   /* Brilliance: nothing is queued here */
     OaiRequest r;
     ApiError err;
-    if (parse_chat_request(req.body, odeps_, lim_, &r, &err) < 0)
+    if (parse_chat_request(req.body, odeps_, lim, &r, &err) < 0)
         return error_response(err, req.peer);
     json o;
     o["prompt"] = r.prompts.empty() ? std::string() : r.prompts[0].text;
@@ -1942,11 +1973,14 @@ HttpResponse Server::count_tokens(const HttpRequest& req, ToChat to_chat, ApiSha
         return error_response(err_not_implemented("rendering a chat requires a chat template; "
                                                   "this model was loaded without one"),
                               req.peer, shape);
+    mm::MediaCancelScope media_gone(&req.closed);
+    OaiLimits lim = lim_;
+    lim.queue_full = nullptr;   /* Brilliance: nothing is queued here */
     std::string chat;
     ApiError err;
     OaiRequest r;
-    if ((to_chat && to_chat(req.body, lim_, &chat, nullptr, &err) < 0) ||
-        parse_chat_request(to_chat ? chat : req.body, odeps_, lim_, &r, &err) < 0)
+    if ((to_chat && to_chat(req.body, lim, &chat, nullptr, &err) < 0) ||
+        parse_chat_request(to_chat ? chat : req.body, odeps_, lim, &r, &err) < 0)
         return error_response(err, req.peer, shape);
     json o;
     if (object) o["object"] = object;
@@ -1963,6 +1997,7 @@ HttpResponse Server::count_tokens(const HttpRequest& req, ToChat to_chat, ApiSha
  * go out in Anthropic's shapes. */
 HttpResponse Server::handle_messages(const HttpRequest& req) {
     if (auto no = refuse_text(req.peer, ApiShape::Anthropic)) return *no;
+    mm::MediaCancelScope media_gone(&req.closed);
     std::string chat, label;
     bool cm = false;
     ApiError err;
@@ -2156,6 +2191,7 @@ HttpResponse Server::handle_infill(const HttpRequest& req) {
  * served by the chat path, answered as a response object or its event stream. */
 HttpResponse Server::handle_responses(const HttpRequest& req) {
     if (auto no = refuse_text(req.peer)) return *no;
+    mm::MediaCancelScope media_gone(&req.closed);
     std::string chat, echo;
     ApiError err;
     OaiRequest r;
@@ -2224,6 +2260,7 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
                                : "/v1/embeddings requires an embedding model; this one generates "
                                  "text"), req.peer);
 
+    mm::MediaCancelScope media_gone(&req.closed);
     OaiRequest r;
     ApiError err;
     const int parsed = rerank     ? parse_rerank_request(req.body, odeps_, lim_, &r, &err)
@@ -3008,8 +3045,8 @@ HttpResponse Server::handle_validate_loras(const HttpRequest& req) {
         error.type = type;
         return error_response(error, req.peer);
     };
-    if (opt_.api_key.empty() && !local_operator(req))
-        return fail("loras", "adapter validation requires operator access", 403, "permission_error");
+    if (!operator_may(req))
+        return error_response(operator_error(req, "validating adapters"), req.peer);
 
     bool over = false, deep = false;
     const json body = parse_json_bounded(req.body, 0, &over, &deep);
@@ -3058,8 +3095,8 @@ HttpResponse Server::handle_loras(const HttpRequest& req) {
 }
 
 /* Runtime LoRA admin, vLLM's routes and bodies: {"lora_name", "lora_path"} to load, {"lora_name"}
- * to unload. The path is read on this machine, so without --api-key only a loopback client may
- * ask, the rule /diagnostics follows. */
+ * to unload. The path is read on this machine, so without --api-key only the operator may ask
+ * (operator_may). */
 HttpResponse Server::handle_lora_admin(const HttpRequest& req, bool load) {
     auto fail = [&](int status, const char* type, const std::string& msg) {
         ApiError e;
@@ -3071,15 +3108,13 @@ HttpResponse Server::handle_lora_admin(const HttpRequest& req, bool load) {
     if (!opt_.lora_load || !opt_.lora_unload)
         return fail(404, "not_found_error", "this server was started without runtime LoRA (--lora or "
                                             "--max-loras)");
-    if (opt_.api_key.empty() && !local_operator(req))
+    if (!operator_may(req))
         /* A cross-origin browser counts as neither loopback nor local: the victim's own browser
          * is loopback to this port, and that is exactly how a hostile page would reach here —
          * under DNS rebinding it even arrives with a matching Host unless the Host names the
          * loopback, and through a localhost proxy every remote client does. Reading a path on
-         * this machine is a local operator's act. */
-        return fail(403, "permission_error", "loading an adapter reads a path on this machine, and a "
-                                             "server started without --api-key takes it only from a "
-                                             "loopback client naming this machine");
+         * this machine is the operator's act, and takes the operator's key. */
+        return error_response(operator_error(req, "loading or unloading an adapter"), req.peer);
     /* Bounded like a generation body: this parses client text the same way, and a deep bracket
      * nest would overflow this worker's stack when the tree is torn down. */
     bool over = false, deep = false;

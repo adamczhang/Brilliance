@@ -34,6 +34,13 @@ struct OnnxTensor {
     uint64_t             bytes = 0;
 };
 
+/* Limit decoded auxiliary weights, including aligned views, consistently across
+ * platforms. The checkpoint shares one allowance across all its ONNX sidecars. */
+struct OnnxBudget {
+    uint64_t per_tensor = 256ull << 20;
+    uint64_t remaining = 512ull << 20;
+};
+
 class OnnxFile {
 public:
     OnnxFile() = default;
@@ -42,13 +49,13 @@ public:
     OnnxFile& operator=(const OnnxFile&) = delete;
 
     /* RAD_OK, or a negative RAD_E_* with `why` saying what was refused. */
-    int  open(const std::string& path, std::string* why);
+    int  open(const std::string& path, std::string* why, OnnxBudget& budget);
     void close();
 
     const std::vector<OnnxTensor>& tensors() const { return tensors_; }
 
 private:
-    int parse(std::string* why);
+    int parse(std::string* why, OnnxBudget& budget);
 
 #if defined(_WIN32)
     os::MappedFile mapping_;

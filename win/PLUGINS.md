@@ -24,6 +24,9 @@ listed with its reason in the project's `UPSTREAM.md`.
 | 9 | RadianceDeepSeek41 (Pearcenator) | https://github.com/Pearcenator/RadianceDeepSeek41 | Experimental RDNA4 prefill for DeepSeek 1214 DSpark | [Port map](../plugin/pearcenator/UPSTREAM.md) |
 | 10 | DeepSeek Computer Use | https://api-docs.deepseek.com/guides/computer_use/ | Optional Desktop Agent extension using the user's DSH installation | [MCP contract](../plugin/deepseek-computer-use/UPSTREAM.md) |
 | 11 | gguf-on-radiance (zzpanic) | https://github.com/zzpanic/gguf-on-radiance | Experimental Flash-Next Coder importer, architecture and isolated GPU kernels | [Port map](../plugin/gguf-on-radiance/UPSTREAM.md) |
+| 12 | nemotronnano (freqmodn) | https://huggingface.co/freqmodn/Cascade-3-30B-A3B-rad-iq4r-v4 | `nemotronnano` architecture for freqmodn's Nemotron Cascade 3 container, on one card | [Port map](../plugin/nemotronnano/UPSTREAM.md) |
+| 13 | RadianceTP4-Lab (Pearcenator) | https://github.com/Pearcenator/RadianceTP4-Lab | Experimental `mistrallarge5` architecture for the NemoChonk Flash 422B IQ3R-S container on four cards, in a plugin home of its own | [Port map](../plugin/tp4lab/UPSTREAM.md) |
+| 14 | NemoSand (RNA4219) | https://github.com/RNA4219/NemoSand | `nemosand` architecture and `sand_mem` kernels for NemoSand Nano on two cards, under MITNC-1.0 | [Port map](../plugin/nemosand/UPSTREAM.md) |
 
 Everything else Brilliance took from forks and pull requests (Hy4-Flash, DeepSeek-V4.1, GLM, SpecHub and
 upstream fixes) is part of the base engine and tracks upstream Radiance (section 3).
@@ -61,7 +64,7 @@ applies to a single GPU-backed model and comes from an explicit choice, a profil
 directive, a profile kernel list or automatic matching, in that order. See
 [Local model loading](SUPPORT.md#plugins) for examples.
 
-## 2. The eight plugin projects
+## 2. The plugin projects
 
 ### 2.1 radiance-ktq (keptn42)
 
@@ -81,7 +84,7 @@ directive, a profile kernel list or automatic matching, in that order. See
   `nemochonk_ktq.dll` and `museglimmer_ktq.dll`.
 - **Taken and not taken.** `ktqi`, `qwen4_ktq`, `bailing_ktq`, `nemochonk_ktq`, `libr4d_nemochonk`,
   `libr4d_bailing`, `museglimmer_ktq` and `libr4d_museglimmer` are taken, every one from
-  `ktq-2.11.0-r0.7.0` (KTQ moves as one unit). Each taken delta library loads with its model
+  `ktq-2.12.0-r0.7.4` (KTQ moves as one unit). Each taken delta library loads with its model
   (`win/dashboard/model_plugins.py`, `KTQ_DELTAS`, and the profiles that list their kernels).
   `libr4d_qwen4moe` and `libr4d_qwen4_prefill` are not taken: they serve only an experimental profile.
   Upstream's other architecture plugins, its quantiser and its other delta kernel libraries are not
@@ -254,6 +257,26 @@ kernel selection are independent. [Upstream contract](../plugin/deepseek-compute
 [Pack and serve IQ1_M](../docs/GGUF-CODER.md) with the experimental one-card
 profile. The q4g_kernels DLL has a separate home. The ggufimport quantizer
 and qwen4exp_gguf architecture have distinct names in the standard home.
+
+### 2.12 nemotronnano (freqmodn)
+
+The `nemotronnano` architecture DLL is in the normal plugin home and uses the stock kernels. It
+loads only for a container that names it. Other Cascade 3 containers use the base engine's
+`nemotronh`. [Port map](../plugin/nemotronnano/UPSTREAM.md).
+
+### 2.13 RadianceTP4-Lab (Pearcenator)
+
+The `tp4lab` plugin is the NemoChonk architecture (section 2.8) plus the parts of Pearcenator's fork
+that the Flash 422B IQ3R-S container needs. Its `mistrallarge5` DLL has a separate home,
+`share\radiance-tp4lab`, and loads only for a profile that names it or with `-Plugin tp4lab`. It uses
+the stock kernels. [Port map](../plugin/tp4lab/UPSTREAM.md) and [status](../plugin/tp4lab/STATUS.md).
+
+### 2.14 NemoSand (RNA4219)
+
+The `nemosand` architecture and `sand_mem` kernel DLLs share the normal plugin home and serve
+[NemoSand Nano](SUPPORT.md#nemosand-nano-h385-q8_0). The architecture is built from the KTQ NemoChonk
+sources (section 2.1), so update the two together. The [MITNC-1.0 notice and
+exclusion](licenses/NemoSand.LICENSE) apply to it. [Port map](../plugin/nemosand/UPSTREAM.md).
 
 ## 3. Base engine, not plugins
 
