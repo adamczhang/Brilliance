@@ -46,7 +46,7 @@ static_assert(8 % KTQI_MAD_PF == 0, "KTQI_MAD_PF divides a block's 8 k steps");
 static_assert(8 % KTQI_MAD_PF_FRAC == 0, "KTQI_MAD_PF_FRAC divides a block's 8 k steps");
 
 template <class R, int NPW, int TT, bool KS>
-static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, float* lds) {
+static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, float* lds, int cb) {
   static_assert(R::CBV == KTQI_DEV_CB_MAD, "the byte-sum GEMV is mad's");
   constexpr int NW = R::NW, WV = 8 / NPW, PF = (R::FRAC && NW == 2) ? KTQI_MAD_PF_FRAC : KTQI_MAD_PF;
 #ifdef KTQI_MAD_PFX
@@ -60,7 +60,7 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
   const int h = lane >> 4, nl = lane & 15;
-  const int cb = (int)blockIdx.x, T = p.T;
+  const int T = p.T;
   const int N = w.rows, K = w.cols, ntiles = q.cnt > 0 ? q.cnt : N / 16, nkb = K / 128;   // cnt: a row span's stride
   const int mat_a = (w.suh1 != w.suh && cb * 128 >= N / 2) ? 1 : 0;
   int kb0 = 0, kb1 = nkb;
@@ -247,8 +247,10 @@ template <class R, int NPW, int TT, bool KS, class CH = R4dUnchained>
 __global__ void __launch_bounds__(256)
 ktqi_mad_gemv_kernel(KtqiGemm q) {
   if constexpr (CH::on) r4d_chain_wait();
+  const uint32_t cb = (uint32_t)blockIdx.x;
   extern __shared__ float lds[];
-  ktqi_mad_gemv_body<R, NPW, TT, KS>(q, lds);
+  if (cb < ((uint32_t)q.g.y_cols >> 7))
+    ktqi_mad_gemv_body<R, NPW, TT, KS>(q, lds, (int)cb);
   if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -344,8 +346,12 @@ static int ktqi_mad_launch_t(const KtqiGemm* qa, int npw, void* stream) {
     q.xq_plane = 0;
   }
   void* qargs[] = {&q};
-  dim3 grid((unsigned)(a->y_cols / 128), 1u, ks ? (unsigned)q.ksn : 1u);
-  dim3 block((unsigned)(8 / npw * WAVE32));
+  const unsigned ncb = (unsigned)(a->y_cols / 128);
+  const unsigned gz = ks ? (unsigned)q.ksn : 1u;
+  const unsigned wv = (unsigned)(8 / npw);
+  const unsigned gx = ktqi_cliff_rows(ncb, gz, wv);
+  dim3 grid(gx, 1u, gz);
+  dim3 block((unsigned)(wv * WAVE32));
   return hipLaunchKernel(fn, grid, block, qargs, (size_t)(ks ? 8192 + 16 : 8192), (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 

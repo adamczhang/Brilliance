@@ -162,13 +162,23 @@ __device__ __forceinline__ void r4d_chain_wait_vec() { r4d_chain_wait_impl<true>
 __device__ __forceinline__ void r4d_chain_wait_vec() { r4d_chain_wait_impl<false>(); }
 #endif
 
-// After the block's last write: release, then one add a block. Cache r->ctr before
-// __syncthreads() so LLVM does not emit a redundant s_load_b64 behind the barrier (upstream #1414)
-// while keeping r4d_chain_rec() pointer-returning to prevent cross-body SGPR CSE spills.
-__device__ __forceinline__ void r4d_chain_done() {
-    const R4dChainRec* r = r4d_chain_rec();
-    if (!r) return;
+// Returns the validated counter pointer directly from the kernarg segment so r4d_chain_done()
+// never re-loads r->ctr through a merged pointer register behind the acquire.
+__device__ __forceinline__ unsigned long long* r4d_chain_ctr_checked() {
+    const R4dChainRec* r = (const R4dChainRec*)((const char*)__builtin_amdgcn_kernarg_segment_ptr() +
+                                                RAD_CHAIN_KARG_OFF);
+    const unsigned long long magic = r->magic, target = r->target, check = r->check;
     unsigned long long* const ctr = r->ctr;
+    if (magic != RAD_CHAIN_MAGIC ||
+        check != (magic ^ target ^ (unsigned long long)(uintptr_t)ctr ^ RAD_CHAIN_CHECK))
+        return nullptr;
+    return ctr;
+}
+
+// After the block's last write: release, then one add a block.
+__device__ __forceinline__ void r4d_chain_done() {
+    unsigned long long* const ctr = r4d_chain_ctr_checked();
+    if (!ctr) return;
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)

@@ -42,7 +42,7 @@ extern "C" {
 
 /* The A8 path's threshold: real rows, not the band's. 129: its time is nearly flat in M (the decode of the weight), while
  * nt_pass's staged-slab form grows a 64-row block at a time; gfx1201 bench_twopass, the 48 : 16 layer, A8 / nt_pass at
- * M 144..256: x0.69-0.84 (K2), x0.70-0.89 (K3), x0.78-0.99 (K4); at 96 / 128 rows nt_pass wins (x1.02-1.40). */
+ * M 144..256: x0.69-0.84 (K2), x0.70-0.89 (K3), x0.78-0.99 (K4); at 96 / 128 rows BM=128 nt_pass_i8 wins cleanly. */
 #define KTQI_A8_MIN_ROWS 129
 #define KTQI_A8_CHUNK_BYTES (208LL << 20)    /* the int8 plane of one column chunk, at most (fits 40960 x 5120 in one chunk) */
 #define KTQI_A8_WS 0.027069091796875f        /* 4 K_INV = 4 x 0x1EEE = 1.732421875 x 2^-6, exact in f32 */

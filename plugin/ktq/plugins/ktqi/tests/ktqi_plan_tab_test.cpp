@@ -75,7 +75,9 @@ int main() {
             }
         }
     }
-    /* Integer K4/K5 3-load word sharing invariant (Plan<BITS>: woff[0][1] == woff[1][0] for all 32 lanes). */
+    /* Integer K4/K5 3-load word sharing invariant (Plan<BITS>: woff[0][1] == woff[1][0] for all 32 lanes),
+     * plus integer K3 JOIN (3 loads/tile: de1 - de0 in {0, 1}) and K7 JOIN3 (5 loads/tile: de1 - de0 in {1, 2}). */
+    long k3bad = 0, k7bad = 0;
     for (int bits = 4; bits <= 5; ++bits) {
         const int words = 8 * bits;
         for (int lane = 0; lane < 32; ++lane) {
@@ -87,10 +89,38 @@ int main() {
             k5bad += (de0 != r1w0);
         }
     }
-    const long tot_bad = bad + jbad + j3bad + m2bad + nw2bad + k5bad;
+    {
+        const int bits = 3, words = 8 * bits;
+        for (int lane = 0; lane < 32; ++lane) {
+            const int nn = lane & 15, h = lane >> 4;
+            const int base = 32 * (nn & 7) + 4 * (nn >> 3) + 16 * h;
+            const int de0 = ((base + 4) * bits - 1) >> 5;
+            const int de1 = ((base + 12) * bits - 1) >> 5;
+            const int r1w0 = (de1 - 1) + (((de1 - 1) >> 31) & words);
+            const int r1w1 = de1;
+            k3bad += !(de1 == de0 || de1 == de0 + 1);
+            k3bad += ((de1 != de0 ? r1w0 : r1w1) != de0);
+        }
+    }
+    {
+        const int bits = 7, words = 8 * bits;
+        for (int lane = 0; lane < 32; ++lane) {
+            const int nn = lane & 15, h = lane >> 4;
+            const int base = 32 * (nn & 7) + 4 * (nn >> 3) + 16 * h;
+            const int de0 = ((base + 4) * bits - 1) >> 5;
+            const int de1 = ((base + 12) * bits - 1) >> 5;
+            const int r1w0 = (de1 - 2) + (((de1 - 2) >> 31) & words);
+            const int r1w1 = (de1 - 1) + (((de1 - 1) >> 31) & words);
+            const int diff = de1 - de0;
+            k7bad += !(diff == 1 || diff == 2) || de0 < 0 || de1 >= words;
+            k7bad += ((diff == 1 ? r1w1 : r1w0) != de0);
+        }
+    }
+    const long tot_bad = bad + jbad + j3bad + m2bad + nw2bad + k5bad + k3bad + k7bad;
     printf("ktqi plan table: %ld lane-positions over 56 rates vs ktqi_plan(), %ld diff; "
-           "JOIN %ld/%ld bad; JOIN3 %ld/%ld bad; MODE2-ubfe %ld bad; NW2(<86) %ld bad; K4/K5-share %ld bad\n"
+           "JOIN %ld/%ld bad; JOIN3 %ld/%ld bad; MODE2-ubfe %ld bad; NW2(<86) %ld bad; "
+           "K4/K5-share %ld bad; K3-JOIN %ld bad; K7-JOIN3 %ld bad\n"
            "PLAN TAB %s\n",
-           n, bad, jn, jbad, j3n, j3bad, m2bad, nw2bad, k5bad, tot_bad ? "FAIL" : "PASS");
+           n, bad, jn, jbad, j3n, j3bad, m2bad, nw2bad, k5bad, k3bad, k7bad, tot_bad ? "FAIL" : "PASS");
     return tot_bad != 0;
 }

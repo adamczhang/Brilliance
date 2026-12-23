@@ -1616,8 +1616,23 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const GlmRouter::Src rs{ src.router, src.router_bias, src.router_bias_vl };
         Geom rg = g;
         if (c.router_k) rg.n_embd = c.router_k;
-        const char* router_base = src.glm_router_base ? src.glm_router_base : nm.f("blk.%d.glm_router", l);
-        RAD_ARCH_TRY(glm_router.declare(b, nm, rg, l, router_base, rc, wire, rs));
+        /* Brilliance: an explicit glm_router_base wins. Otherwise upstream's lookup (#1589): GlmRouter::declare
+         * scopes `name` via `nm` itself, so prefer the clean unscoped stem on new containers while remaining
+         * compatible with legacy double-scoped `mtp.mtp.*` containers. */
+        char grn[64];
+        std::snprintf(grn, sizeof grn, "blk.%d.glm_router", l);
+        const char* gr_stem = grn;
+        if (src.glm_router_base) {
+            gr_stem = src.glm_router_base;
+        } else {
+            RadEncoding ge{};
+            if (!weight_enc(b, nm.f("%s.weight", grn), &ge)) {
+                const char* legacy = nm.f("%s", grn);
+                if (std::strcmp(legacy, grn) != 0 && weight_enc(b, nm.f("%s.weight", legacy), &ge))
+                    gr_stem = legacy;
+            }
+        }
+        RAD_ARCH_TRY(glm_router.declare(b, nm, rg, l, gr_stem, rc, wire, rs));
         if (c.no_router_row_split) glm_router.split.min_rows = 0;
         w_router = glm_router.projection;
         op_router = glm_router.op_project;
@@ -3055,23 +3070,62 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         (separate_fp32_combine ? (!op_moe_ar || !op_shared_ar) : !op_ar))
         return RAD_E_INVAL;
 
-    /* The layer as the prefetch sees it, indexed by model expert number (what the router ranks). */
-    if (!c.sigmoid_router && !c.ext_router && !act_bf16() && c.n_expert_all > 0 && n_reg > 0) {
+    /* The layer as the prefetch sees it, indexed by what the router ranks (model expert number,
+     * or place + expert_base when experts were relabelled by rate). A plain sigmoid router
+     * (no named score, no groups, GlmRouter's f32 projection and correction) is ranked as
+     * sigmoid + correction. Supports both standard FP8/MXFP4 experts and KTQ-v1 experts. */
+    const bool xp_sig = c.sigmoid_router && !c.router_score && c.n_group <= 1 &&
+                        glm_router.projection && !glm_router.correction_vl_w;
+    const bool xp_ktq = c.expert_ktqi && ktq_bank.ncls > 0 &&
+                        ktq_bank.gu[0].size() == (size_t)n_reg &&
+                        ktq_bank.gu[1].size() == (size_t)n_reg &&
+                        ktq_bank.dn[0].size() == (size_t)n_reg &&
+                        ktq_bank.dn[1].size() == (size_t)n_reg;
+    const bool xp_std = !act_bf16() && !c.expert_ktqi &&
+                        w_gu.size() >= (size_t)n_reg && w_gus.size() >= (size_t)n_reg &&
+                        w_dn.size() >= (size_t)n_reg && w_dns.size() >= (size_t)n_reg;
+    if ((!c.sigmoid_router || xp_sig) && !c.ext_router && (xp_std || xp_ktq) &&
+        c.n_expert_all > 0 && n_reg > 0) {
         const int64_t na = c.n_expert_all;
         xp_parts.assign((size_t)(na * 4), 0);
         xp_count_at.assign((size_t)na, -1);
-        for (int64_t s = 0; s < n_reg; ++s) {
-            const int64_t e = label_ids.empty() ? c.expert_base + reg[(size_t)s]
-                                                : c.expert_base + s;
-            if (e < 0 || e >= na) continue;
-            xp_parts[(size_t)(e * 4 + 0)] = w_gu[(size_t)s];
-            xp_parts[(size_t)(e * 4 + 1)] = w_gus[(size_t)s];
-            xp_parts[(size_t)(e * 4 + 2)] = w_dn[(size_t)s];
-            xp_parts[(size_t)(e * 4 + 3)] = w_dns[(size_t)s];
-            xp_count_at[(size_t)e] = (int32_t)s;
+        if (xp_ktq) {
+            const int ncls = ktq_bank.ncls;
+            size_t pos = 0;
+            for (const KtqiMoeBank::Cohort& co : ktq_bank.cohorts) {
+                for (int q = 0; q < ncls; ++q) {
+                    for (int64_t j = q; j < co.len; j += ncls) {
+                        const int64_t s = co.base + j;
+                        const int64_t e = label_ids.empty() ? c.expert_base + reg[(size_t)s]
+                                                            : c.expert_base + s;
+                        if (e >= 0 && e < na && pos < (size_t)n_reg) {
+                            xp_parts[(size_t)(e * 4 + 0)] = ktq_bank.gu[0][pos];
+                            xp_parts[(size_t)(e * 4 + 1)] = ktq_bank.gu[1][pos];
+                            xp_parts[(size_t)(e * 4 + 2)] = ktq_bank.dn[0][pos];
+                            xp_parts[(size_t)(e * 4 + 3)] = ktq_bank.dn[1][pos];
+                            xp_count_at[(size_t)e] = (int32_t)s;
+                        }
+                        ++pos;
+                    }
+                }
+            }
+        } else {
+            for (int64_t s = 0; s < n_reg; ++s) {
+                const int64_t e = label_ids.empty() ? c.expert_base + reg[(size_t)s]
+                                                    : c.expert_base + s;
+                if (e < 0 || e >= na) continue;
+                xp_parts[(size_t)(e * 4 + 0)] = w_gu[(size_t)s];
+                xp_parts[(size_t)(e * 4 + 1)] = w_gus[(size_t)s];
+                xp_parts[(size_t)(e * 4 + 2)] = w_dn[(size_t)s];
+                xp_parts[(size_t)(e * 4 + 3)] = w_dns[(size_t)s];
+                xp_count_at[(size_t)e] = (int32_t)s;
+            }
         }
         xp.layer = layer;
         xp.router = w_router;
+        xp.sigmoid = xp_sig ? 1 : 0;
+        xp.router_f32 = xp_sig ? 1 : 0;
+        xp.score_bias = xp_sig ? glm_router.correction : 0;
         xp.n_expert = na;
         xp.top_k = c.top_k;
         xp.n_parts = 4;
@@ -3525,7 +3579,8 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
     /* Predict the next routed layer's experts from this router's input, on the compute stream
      * (rad_expert_prefetch). A failure only loses the prediction. */
     if (xp_next && xp_next->xp.n_parts > 0)
-        (void)rad_expert_prefetch(c_, &xp_next->xp, w.h.x, r0, rows, g.n_embd);
+        (void)rad_expert_prefetch(c_, &xp_next->xp, c.router_k ? w.route : w.h.x, r0, rows,
+                                  c.router_k ? c.router_k : g.n_embd);
     /* Bind the block's own ecnt buffer, never the core's raw routing row: a raw-pointer operand
      * does not survive the step tape's replay (the decode path re-issues ops from the tape), so
      * the histogram the kernel writes there never lands, and a consumer reading the reported

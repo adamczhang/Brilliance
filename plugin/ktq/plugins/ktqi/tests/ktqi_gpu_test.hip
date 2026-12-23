@@ -611,8 +611,8 @@ static void test_refusals() {
 static void test_chain_parity() {
     int n = 0, bad = 0;
     const int N = 256, K = 512;
-    const int rates[] = { 32, 40, 64 };
-    const int heights[] = { 1, 4, 16, 64, 65, 128 };
+    const int rates[] = { 32, 40, 48, 64, 112 };
+    const int heights[] = { 1, 4, 16, 64, 65, 127, 128 };
     const struct { uint32_t xdt, ydt; } dtypes[] = {
         { RAD_BF16, RAD_BF16 },
         { RAD_F16,  RAD_F16  },
@@ -659,7 +659,45 @@ static void test_chain_parity() {
             }
         }
     }
-    std::printf("H chain parity (f16 + a8g128, M=1..128): %d cases, %d failed\n", n, bad);
+    // Cliff-padded lm_head shape (N=65536 -> ncb=512 -> 2048 waves on 4-wave decode -> padded to 513):
+    // verifies both nt_pass (f16) and ktqi_mad_gemv (a8g128) with chain=0/1 and K=3 JOIN.
+    {
+        const int cN = 65536, cK = 256, cm = 48;
+        Weight w = make_weight(cm, KTQI_CB_MAD, cN, cK, false, true);
+        Params base_f16(1, cN, cK, rate_s(cm).c_str(), "mad", "f16");
+        Dev d;
+        if (store_weight(w, base_f16, &d) != RAD_OK) {
+            fail("H cliff lm_head store_weight failed");
+            ++bad;
+        } else {
+            Run r{ 1, RAD_BF16, RAD_F32, 0, false };
+            void* dx = nullptr;
+            const std::vector<float> xf = make_x(r, cK, &dx);
+            for (int use_a8 : { 0, 1 }) {
+                Plugin P_sel = PI;
+                P_sel.row = use_a8 ? PI.row_a8 : PI.row;
+                const char* act = use_a8 ? "a8g128" : "f16";
+                Params p0(1, cN, cK, rate_s(cm).c_str(), "mad", act);
+                p0.p.push_back(RAD_INT("chain", 0));
+                Params p1(1, cN, cK, rate_s(cm).c_str(), "mad", act);
+                p1.p.push_back(RAD_INT("chain", 1));
+                std::vector<char> y0, y1;
+                const int rc0 = launch(P_sel, p0, w, d.rec, d.suh, nullptr, d.svh, r, dx, &y0,
+                                       KTQI_DT_TILES, cN / 16, ktqi_row_words(cK, cm));
+                const int rc1 = launch(P_sel, p1, w, d.rec, d.suh, nullptr, d.svh, r, dx, &y1,
+                                       KTQI_DT_TILES, cN / 16, ktqi_row_words(cK, cm));
+                ++n;
+                bool ok = rc0 == RAD_OK && rc1 == RAD_OK && y0 == y1;
+                if (ok && !use_a8) ok = check_y(w, xf, r, y0, "H cliff lm_head f16");
+                if (!ok) {
+                    fail(std::string("H cliff lm_head ") + act + " failed");
+                    ++bad;
+                }
+            }
+            dfree(dx);
+        }
+    }
+    std::printf("H chain parity (f16 + a8g128, M=1..128 + N=65536 cliff): %d cases, %d failed\n", n, bad);
 }
 
 int main(int argc, char** argv) {

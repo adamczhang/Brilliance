@@ -537,6 +537,27 @@ static void test_matrix() {
         ++n;
         bad += !expect(o1.rc == RAD_OK && o2.rc == RAD_OK && o1.y == o2.y, "C M 4096: a replay (three launches) differs from one");
     }
+    // Cliff-padded A8 GEMM / GEMMD (exact 2048-wave grids: 4x64x8 and 16x16x8, fused and unfused,
+    // plus K=3 JOIN, K=4/5 K4, and K=7 JOIN3 wdec8 exactness):
+    for (int fuse_off : { 0, 1 }) {
+        test_pin(KTQI_PIN_A8_FUSE_OFF, fuse_off);
+        const struct { int M, N, K, m; } cliffs[] = {
+            {  512, 8192, 512,  48 },   // gm128=4,  gn=64 -> 2048 waves -> gn_pad=65 (K=3 JOIN)
+            { 2048, 2048, 512,  64 },   // gm128=16, gn=16 -> 2048 waves -> gn_pad=17 (K=4 K4)
+            {  512, 8192, 512,  80 },   // K=5 K4 cliff
+            {  512, 8192, 512, 112 },   // K=7 JOIN3 cliff
+        };
+        for (const auto& cf : cliffs) {
+            A8Case c;
+            c.m = cf.m; c.N = cf.N; c.K = cf.K; c.Md = cf.M;
+            c.r = Run{ cf.M, RAD_BF16, RAD_BF16, 0, false };
+            c.planes = true;
+            c.exact = false;
+            go(c, std::string("C cliff M ") + std::to_string(cf.M) + " N " + std::to_string(cf.N) +
+                  " K" + rate_s(cf.m) + (fuse_off ? " unfused" : " fused"));
+        }
+        test_pin(KTQI_PIN_A8_FUSE_OFF, 0);
+    }
     // the threshold knob: A8 from 16 rows (what the bench's M 16-511 sweep runs)
     test_pin(KTQI_PIN_A8_MIN_ROWS, 16);
     for (int M : { 16, 100, 256 }) {

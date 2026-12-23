@@ -162,6 +162,11 @@ int main(int argc, char** argv) {
                 if (T <= 16 && ksn > 1 && wgs * ksn >= 505 && wgs * (ksn - 1) >= 384) --ksn;
                 const int min_blocks = wgs <= 2 ? 2 : (T > 16 ? 5 : cbs_ >= 16 ? 6 : 4);
                 ksn = std::min(std::min(ksn, nkb / min_blocks), 32);   // KTQI_KS_NARROW_BLOCKS / MT / DEC
+                while (ksn > 1 && wgs > 0) {
+                    const uint64_t w = ((uint64_t)wgs * (uint64_t)ksn * 4ull) % 2048ull;
+                    if (w != 0ull && w <= 2016ull) break;
+                    --ksn;
+                }
                 if (ksn < 2) ksn = 1;
                 const auto off = run(T, 1, 1)[0];
                 const auto on = run(T, 0, 20);
@@ -218,13 +223,13 @@ int main(int argc, char** argv) {
             if (cb == KTQI_CB_MAD && s.K % 128 == 0) {   // INT8 VERIFY (act a8g128), f32 out
                 void* yf;
                 HIPCHECK(hipMalloc(&yf, (size_t)KTQI_KS_MAX_ROWS * s.N * 4));
-                auto run8 = [&](int T, int i8v, int a8min, int reps, int ksplit = 0) {
+                auto run8 = [&](int T, int i8v, int a8min, int reps, int ksplit = 0, int chain = 0) {
                     PIN(KTQI_PIN_INT8_VERIFY, i8v);
                     PIN(KTQI_PIN_A8_MIN_ROWS, a8min);
                     PIN(KTQI_PIN_KSPLIT, ksplit);
                     PIN(KTQI_PIN_MAD_GEMV_OFF, 1);   // the byte-sum GEMV would take T 2 below K4 (its own rows, not the A8 path's)
                     std::vector<RadParam> p{ RAD_INT("M", T), RAD_INT("N", s.N), RAD_INT("K", s.K), RAD_STR("rate", rt),
-                                             RAD_STR("codebook", cbn.c_str()), RAD_STR("act", "a8g128") };
+                                             RAD_STR("codebook", cbn.c_str()), RAD_STR("act", "a8g128"), RAD_INT("chain", chain) };
                     RadTensor t[6]{};
                     t[0] = tensor(x, RAD_BF16, T, s.K);
                     t[1] = tensor(drec, KTQI_DT_TILES, s.N / 16, W);
@@ -233,7 +238,7 @@ int main(int argc, char** argv) {
                     t[4] = tensor(suh1, RAD_F16, 1, s.K);
                     t[5] = tensor(yf, RAD_F32, T, s.N);
                     RadArgs a{};
-                    a.t = t; a.n_t = 6; a.p = p.data(); a.n_p = 6; a.world_size = 1;
+                    a.t = t; a.n_t = 6; a.p = p.data(); a.n_p = (int)p.size(); a.world_size = 1;
                     const int64_t sb = RF->scratch(&a);
                     void* sc = nullptr;
                     if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)sb));
@@ -261,7 +266,7 @@ int main(int argc, char** argv) {
                     }
                     return rf > 0 ? mx / rf : 0.0;
                 };
-                for (int T : { 2, 3, 4, 8, 16, 17, 24, 32, 33, 48, 49, 64, 65, 80, 96, 97, 128 }) {
+                for (int T : { 2, 3, 4, 8, 16, 17, 24, 32, 33, 48, 49, 64, 65, 80, 96, 97, 127, 128 }) {
                     if (T < KTQI_AQ_I8V_MIN_ROWS) {   // below its rows the switch changes nothing
                         const bool same = run8(T, 1, 0, 1)[0] == run8(T, 2, 0, 1)[0];
                         std::printf("%-8s %5s %-7s %3d  INT8 VERIFY on == off (below KTQI_AQ_I8V_MIN_ROWS)%s\n", s.name, rs.c_str(),
@@ -269,19 +274,22 @@ int main(int argc, char** argv) {
                         if (!same) ++FAILS;
                         continue;
                     }
-                    const auto ref = run8(T, 2, 1, 1)[0];       // the A8 path at T rows
-                    const auto on1 = run8(T, 1, 0, 1, 1)[0];    // INT8 VERIFY unsplit
-                    const auto on = run8(T, 1, 0, 20);          // INT8 VERIFY, the shipped K split
-                    const auto dflt = run8(T, 0, 0, 1)[0], off = run8(T, 2, 0, 1)[0];
+                    const int i8_min = T >= KTQI_AQ_MIN_ROWS ? T + 1 : 0;   // pin A8 past T=128 to exercise BM=128 at full 128 rows
+                    const auto ref = run8(T, 2, 1, 1)[0];                   // the A8 path at T rows
+                    const auto on1 = run8(T, 1, i8_min, 1, 1)[0];           // INT8 VERIFY unsplit (BM=128 for T=65..128)
+                    const auto on = run8(T, 1, i8_min, 20);                 // INT8 VERIFY, the shipped K split
+                    const auto on_ch = run8(T, 1, i8_min, 1, 0, 1)[0];      // INT8 VERIFY chained (M <= KTQI_CHAIN_MAX_M=128)
+                    const auto dflt = run8(T, 0, i8_min, 1)[0], off = run8(T, 2, i8_min, 1)[0];
                     long nd1 = 0, nd = 0;
                     const double rel1 = relmax(ref, on1, &nd1), rel = relmax(ref, on[0], &nd);
                     bool rep_ok = true;
                     for (auto& o : on) rep_ok &= o == on[0];
+                    const bool ch_ok = (on_ch == on[0]);
                     const bool off_ok = dflt == off;
-                    std::printf("%-8s %5s %-7s %3d  INT8 VERIFY vs the A8 path: unsplit rel %9.3g (%ld differ), split rel %9.3g (%ld)%s%s\n",
+                    std::printf("%-8s %5s %-7s %3d  INT8 VERIFY vs the A8 path: unsplit rel %9.3g (%ld differ), split rel %9.3g (%ld)%s%s%s\n",
                                 s.name, rs.c_str(), cbn.c_str(), T, rel1, nd1, rel, nd, rep_ok ? "" : "  NOT REPEATABLE",
-                                off_ok ? "" : "  OFF != DEFAULT");
-                    if (rel1 > 1.0 / 512 || rel > 1.0 / 512 || !rep_ok || !off_ok) ++FAILS;
+                                ch_ok ? "" : "  CHAIN DIFFERS", off_ok ? "" : "  OFF != DEFAULT");
+                    if (rel1 > 1.0 / 512 || rel > 1.0 / 512 || !rep_ok || !ch_ok || !off_ok) ++FAILS;
                 }
                 HIPCHECK(hipFree(yf));
             }

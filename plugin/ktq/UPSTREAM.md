@@ -1,5 +1,44 @@
 # radiance-ktq
 
+## ktq-2.12.0-r0.7.5 (partial: ktqi and common), 2026-12-23
+
+For keptn's Muse Glimmer 1.5 KTQ v2.1 files (`keptn/muse-glimmer-1.5-30b-ktq` @ `8ebd29ad1e`, `*-dflash2.rad`:
+selective a8g128 activations), which need radiance-ktq >= ktq-2.12.0-r0.7.5. The NemoChonk plugins are held at
+r0.7.4 (below).
+[keptn42/radiance-ktq](https://codeberg.org/keptn42/radiance-ktq/src/tag/ktq-2.12.0-r0.7.5) at tag
+`ktq-2.12.0-r0.7.5`, `64d264c1e7be7f11cbf2df3244f3c3b7fb2b8340` (Radiance v2.12.0, ABI 52; radiance-target.json
+unchanged). `e5c73362..64d264c1` over the file map: 27 upstream commits, 53 files in the map, none added or removed.
+- Taken (ours equalled r0.7.4): 21 files under plugins/ktqi and common.
+- Clean three-way merges: plugins/ktqi/tests/{ktqi_gpu_test.hip, ktqi_twopass_host_test.c, test_moe.hip,
+  test_twopass.hip} (Brilliance's Windows lines kept).
+- Resolved by hand: common/ktq_arch/rad_block_moe_q_ktq.h: upstream's unscoped/legacy glm_router stem lookup
+  (#1589), with Brilliance's `glm_router_base` taking precedence when set.
+- NOT taken: plugins/nemochonk_ktq and plugins/libr4d_nemochonk stay at r0.7.4 bytes. Upstream's r0.7.5 rework
+  of both (TP8 collectives, MTP, GDP, row-sharded eh_proj; 27 files) conflicts with Brilliance's Windows deltas
+  in 14 files and 44 hunks even after llp64_sweep, and Muse Glimmer does not use them. They share only
+  common/r4d_chain.h and rad_block_moe_q_ktq.h with the changed set.
+- museglimmer_ktq, libr4d_museglimmer, qwen4_ktq, bailing_ktq, libr4d_bailing: no upstream change in this range.
+- LLP64: ktqi's new upstream code keeps upstream's bytes, as the r0.7.4 port does (its `long`s are host-side
+  counters and sizes, not device addresses).
+- radiance-target.json, NOTICE, LICENSE and the folder list: unchanged upstream; no new or removed files, so
+  win/upstream/upstream-paths.tsv is unchanged.
+Checked on GPU (2026-12-23, one R9700, a HIP build of this port with MSVC 14.52.37025, SDK 10.0.28000.0; the
+release toolset is 14.51):
+  Built: ktqi, museglimmer_ktq, libr4d_museglimmer, qwen4_ktq, bailing_ktq, libr4d_bailing, nemochonk_ktq,
+    libr4d_nemochonk (the last two at r0.7.4 source against the new common).
+  Tests: 28 of 29 KTQ tests pass on one card: ktqi test_aq, test_ks, test_moe, test_r16, test_rerank, test_twopass
+    (2,219 checks), ktqi_gpu_test, embed_ktqi(_gpu)_test and the ktqi host/plan/arch tests; museglimmer_ktq_test,
+    libr4d_museglimmer claim (14 schemas, 34 kernels) and GPU; libr4d_nemochonk claim (50 schemas, 280 kernels,
+    289 IQ8R) and GPU; nemochonk_ktq_test, qwen4_ktq_test, bailing_ktq_test, libr4d_bailing claim and GPU.
+    libr4d_bailing_host_test fails `kfd_topology_line_parser_handles_cpu_gfx12_and_non_gfx12` (cannot make its
+    temporary directory on Windows); libr4d_bailing is unchanged in this range.
+  Launches (one card, text only, 1 x 524,288 tokens, i8 KV): Muse Glimmer 1.5 v2.1 m555-dflash2 and the older
+    m500-tp1 both load and pass chat, streaming, a tool round trip and thinking off; m555 recalls a needle in a
+    358,475-token prompt. BetterBench (3 passes) against the stock r0.7.4 package serving m500: prefill
+    1,997-2,135 tok/s against 1,344-1,406 (+49-52%), decode within noise.
+  Not run: TP2/TP4 Muse Glimmer, NemoChonk, Qwen4 KTQ, Hy4-flash and Ling files (one card here).
+  Not updated: REFERENCE.md's KTQ settings for r0.7.5.
+
 ## ktq-2.12.0-r0.7.4, 2026-12-21
 
 [keptn42/radiance-ktq](https://codeberg.org/keptn42/radiance-ktq/src/tag/ktq-2.12.0-r0.7.4) at tag

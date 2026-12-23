@@ -125,32 +125,34 @@ static __device__ __forceinline__ v2u aq_pack4(const unsigned short* h) {
 // (lane l holds k % 16 = 4 (l % 4) .. + 3 of k step l / 4: half l & 1) -- ktqi_mad.hip.h's own quantiser's bytes.
 // aq_plane: consumer plane i alone (the rmsnorm site's decode band spreads a block's planes over waves).
 static __device__ __forceinline__ void aq_plane(const KtqiAqArgs& a, v2u x, int row, int kb, int lane, bool f16, int i) {
-  const int nkb = a.K / 128;
   uint8_t* const o = a.out + (size_t)row * a.out_ld;
+  const v2u sv = *(const v2u*)((const _Float16*)a.s[i] + (size_t)kb * 128 + 4 * lane);
+  const v2u v = rotate128_math(x, sv, f16, lane);
+  if (a.form == KTQI_AQ_FORM_F16) {
+    *(v2u*)((_Float16*)o + (size_t)i * a.K + (size_t)kb * 128 + 4 * lane) = v;
+    return;
+  }
+  const int nkb = a.K / 128;
   float* const so = (float*)(o + (size_t)a.planes * a.K);
   const size_t xbp = (size_t)KTQI_AQ_XB_PLANE_BYTES(a.K);
-  {
-    const v2u sv = *(const v2u*)((const _Float16*)a.s[i] + (size_t)kb * 128 + 4 * lane);
-    const v2u v = rotate128_math(x, sv, f16, lane);
-    float m = 0.0f;   // ktqi_a8_actq_kernel<1>'s fold, step for step (a NaN block included)
-    m = fmaxf(m, amax4(v));
-    m = wave_max(m);
-    const float inv = ktqi_a8_inv(m), sc = ktqi_a8_scale(m);
-    const unsigned q4 = quant4(v, inv);
-    if (a.form == KTQI_AQ_FORM_XB) {
-      uint8_t* const pb = o + (size_t)i * xbp;
-      v4u xb;
+  float m = 0.0f;   // ktqi_a8_actq_kernel<1>'s fold, step for step (a NaN block included)
+  m = fmaxf(m, amax4(v));
+  m = wave_max(m);
+  const float inv = ktqi_a8_inv(m), sc = ktqi_a8_scale(m);
+  const unsigned q4 = quant4(v, inv);
+  if (a.form == KTQI_AQ_FORM_XB) {
+    uint8_t* const pb = o + (size_t)i * xbp;
+    v4u xb;
 #pragma unroll
-      for (int e = 0; e < 4; e++) xb[e] = ((q4 >> (8 * e)) & 0xFFu) * 0x01010101u;
-      *(v4u*)(pb + (size_t)(kb * 128 + 4 * lane) * 4) = xb;
-      const int s4 = ktqi_mad_half_sum_i32(
-          __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false));
-      if (lane == 0) ((float*)(pb + (size_t)4 * a.K))[kb] = sc;
-      if (lane < 2) ((int*)(pb + (size_t)4 * a.K + 4 * nkb))[2 * kb + lane] = 126 * s4;
-    } else {
-      *((unsigned*)(o + (size_t)i * a.K + (size_t)kb * 128) + lane) = q4;
-      if (lane == 0) so[i * nkb + kb] = sc;
-    }
+    for (int e = 0; e < 4; e++) xb[e] = ((q4 >> (8 * e)) & 0xFFu) * 0x01010101u;
+    *(v4u*)(pb + (size_t)(kb * 128 + 4 * lane) * 4) = xb;
+    const int s4 = ktqi_mad_half_sum_i32(
+        __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false));
+    if (lane == 0) ((float*)(pb + (size_t)4 * a.K))[kb] = sc;
+    if (lane < 2) ((int*)(pb + (size_t)4 * a.K + 4 * nkb))[2 * kb + lane] = 126 * s4;
+  } else {
+    *((unsigned*)(o + (size_t)i * a.K + (size_t)kb * 128) + lane) = q4;
+    if (lane == 0) so[i * nkb + kb] = sc;
   }
 }
 static __device__ __forceinline__ void aq_planes(const KtqiAqArgs& a, v2u x, int row, int kb, int lane, bool f16) {
@@ -236,12 +238,15 @@ static __device__ __forceinline__ float aq_gain_at(const void* g, size_t idx, in
 
 template <bool SANDWICH>
 static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a) {
+  constexpr int kSwCacheMaxK = 6144;
   __shared__ float lds[8];
   __shared__ unsigned s_arrived;
+  __shared__ __attribute__((aligned(16))) unsigned short s_sw[SANDWICH ? kSwCacheMaxK : 1];
   const int lane = (int)threadIdx.x % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
   const int row = (int)blockIdx.x;
   if (row >= a.M) return;   /* padded grid steps past the gfx1201 2048-wave cliff */
+  const bool cache_sw = SANDWICH && (a.K <= kSwCacheMaxK);
   const unsigned short* const xr = (const unsigned short*)a.x + (size_t)row * a.x_pitch;
   const unsigned short* const rr = a.res ? (const unsigned short*)a.res + (size_t)row * a.res_pitch : nullptr;
   float s1 = 1.0f;
@@ -292,12 +297,19 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
           const size_t idx = (size_t)(i + k * 256);
-          v[k] = aq_bf2f(sw_comb(xr[idx], rr[idx], idx));
+          const unsigned short cv = sw_comb(xr[idx], rr[idx], idx);
+          if (cache_sw) s_sw[idx] = cv;
+          v[k] = aq_bf2f(cv);
         }
 #pragma unroll
         for (int k = 0; k < 4; ++k) ss += v[k] * v[k];
       }
-      for (; i < n; i += 256) { const float v = aq_bf2f(sw_comb(xr[i], rr[i], i)); ss += v * v; }
+      for (; i < n; i += 256) {
+        const unsigned short cv = sw_comb(xr[i], rr[i], i);
+        if (cache_sw) s_sw[i] = cv;
+        const float v = aq_bf2f(cv);
+        ss += v * v;
+      }
     } else if (rr) {
       for (; i + 7 * 256 < n; i += 8 * 256) {
         float v[8];
@@ -334,18 +346,37 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
     const int kb = task % nkb, pi = task / nkb;
     const bool w0 = pi == 0;
     const size_t c = (size_t)kb * 128 + 4 * lane;
-    v2u xv = *(const v2u*)(xr + c);
-    if (rr) {
-      const v2u rv = *(const v2u*)(rr + c);
-      unsigned short sv[4];
+    v2u xv;
+    if constexpr (SANDWICH) {
+      if (cache_sw) {
+        xv = *(const v2u*)(s_sw + c);
+      } else {
+        xv = *(const v2u*)(xr + c);
+        const v2u rv = *(const v2u*)(rr + c);
+        unsigned short sv[4];
 #pragma unroll
-      for (int j = 0; j < 4; j++) {
-        const unsigned short xh = (unsigned short)(xv[j >> 1] >> (16 * (j & 1)));
-        const unsigned short rh = (unsigned short)(rv[j >> 1] >> (16 * (j & 1)));
-        sv[j] = sw_comb(xh, rh, c + j);
+        for (int j = 0; j < 4; j++) {
+          const unsigned short xh = (unsigned short)(xv[j >> 1] >> (16 * (j & 1)));
+          const unsigned short rh = (unsigned short)(rv[j >> 1] >> (16 * (j & 1)));
+          sv[j] = sw_comb(xh, rh, c + j);
+        }
+        xv = aq_pack4(sv);
       }
-      xv = aq_pack4(sv);
       if (!late && w0) *(v2u*)((unsigned short*)a.xo + (size_t)row * a.xo_pitch + c) = xv;
+    } else {
+      xv = *(const v2u*)(xr + c);
+      if (rr) {
+        const v2u rv = *(const v2u*)(rr + c);
+        unsigned short sv[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+          const unsigned short xh = (unsigned short)(xv[j >> 1] >> (16 * (j & 1)));
+          const unsigned short rh = (unsigned short)(rv[j >> 1] >> (16 * (j & 1)));
+          sv[j] = sw_comb(xh, rh, c + j);
+        }
+        xv = aq_pack4(sv);
+        if (!late && w0) *(v2u*)((unsigned short*)a.xo + (size_t)row * a.xo_pitch + c) = xv;
+      }
     }
     unsigned short hv[4];
 #pragma unroll
@@ -371,25 +402,80 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
   unsigned short* const hr = a.h ? (unsigned short*)a.h + (size_t)row * a.h_pitch : nullptr;
   const int ng = a.K / 4;
   if constexpr (SANDWICH) {
+    if (cache_sw) {
 #pragma unroll 1
-    for (int q = (int)threadIdx.x; q < ng; q += 256) {
-      const v2u xv = *(const v2u*)(xr + 4 * q);
-      const v2u rv = *(const v2u*)(rr + 4 * q);
-      unsigned short sv[4];
+      for (int q0 = (int)threadIdx.x; q0 < ng; q0 += 8 * 256) {
+        v2u sv[8];
+        float gv[8][4];
 #pragma unroll
-      for (int e = 0; e < 4; e++) {
-        const unsigned short xh = (unsigned short)(xv[e >> 1] >> (16 * (e & 1)));
-        const unsigned short rh = (unsigned short)(rv[e >> 1] >> (16 * (e & 1)));
-        sv[e] = sw_comb(xh, rh, (size_t)(4 * q + e));
-      }
-      if (hr) {
-        unsigned short hv[4];
+        for (int j = 0; j < 8; j++) {
+          const int q = q0 + 256 * j;
+          if (q >= ng) break;
+          sv[j] = *(const v2u*)(s_sw + 4 * q);
+          if (hr)
 #pragma unroll
-        for (int e = 0; e < 4; e++)
-          hv[e] = aq_f2bf(aq_bf2f(sv[e]) * sc * (aq_gain_at(a.g, (size_t)(4 * q + e), a.g_f32) + a.wadd));
-        *(v2u*)(hr + 4 * q) = aq_pack4(hv);
+            for (int e = 0; e < 4; e++)
+              gv[j][e] = aq_gain_at(a.g, (size_t)(4 * q + e), a.g_f32);
+        }
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          const int q = q0 + 256 * j;
+          if (q >= ng) break;
+          if (hr) {
+            unsigned short hv[4];
+#pragma unroll
+            for (int e = 0; e < 4; e++)
+              hv[e] = aq_f2bf(aq_bf2f((unsigned short)(sv[j][e >> 1] >> (16 * (e & 1)))) * sc * (gv[j][e] + a.wadd));
+            *(v2u*)(hr + 4 * q) = aq_pack4(hv);
+          }
+          *(v2u*)(xo + 4 * q) = sv[j];
+        }
       }
-      *(v2u*)(xo + 4 * q) = aq_pack4(sv);
+      return;
+    }
+#pragma unroll 1
+    for (int q0 = (int)threadIdx.x; q0 < ng; q0 += 4 * 256) {
+      v2u xv[4], rv[4];
+      float gpv[4][4], gv[4][4];
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        const int q = q0 + 256 * j;
+        if (q >= ng) break;
+        xv[j] = *(const v2u*)(xr + 4 * q);
+        rv[j] = *(const v2u*)(rr + 4 * q);
+        if (a.gp)
+#pragma unroll
+          for (int e = 0; e < 4; e++)
+            gpv[j][e] = aq_gain_at(a.gp, (size_t)(4 * q + e), a.gp_f32);
+        if (hr)
+#pragma unroll
+          for (int e = 0; e < 4; e++)
+            gv[j][e] = aq_gain_at(a.g, (size_t)(4 * q + e), a.g_f32);
+      }
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        const int q = q0 + 256 * j;
+        if (q >= ng) break;
+        unsigned short sv[4];
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+          const unsigned short xh = (unsigned short)(xv[j][e >> 1] >> (16 * (e & 1)));
+          const unsigned short rh = (unsigned short)(rv[j][e >> 1] >> (16 * (e & 1)));
+          unsigned short bh = rh;
+          if (a.gp) bh = aq_f2bf(aq_bf2f(rh) * s1 * (gpv[j][e] + a.wadd));
+          unsigned short v = aq_add(xh, bh);
+          if (a.scl) v = aq_f2bf(aq_bf2f(v) * scl_f);
+          sv[e] = v;
+        }
+        if (hr) {
+          unsigned short hv[4];
+#pragma unroll
+          for (int e = 0; e < 4; e++)
+            hv[e] = aq_f2bf(aq_bf2f(sv[e]) * sc * (gv[j][e] + a.wadd));
+          *(v2u*)(hr + 4 * q) = aq_pack4(hv);
+        }
+        *(v2u*)(xo + 4 * q) = aq_pack4(sv);
+      }
     }
     return;
   }
@@ -467,9 +553,12 @@ extern "C" int ktqi_aq_actq(const KtqiAqArgs* a, void* stream) {
   if (!a || a->M < 1 || a->K < 128 || a->K % 128 || a->planes < 1 || a->planes > KTQI_AQ_MAX_PLANES) return RAD_E_SHAPE;
   for (int i = 0; i < a->planes; i++)
     if (!a->s[i]) return RAD_E_INVAL;
-  if (a->form != KTQI_AQ_FORM_I8 && a->form != KTQI_AQ_FORM_XB) return RAD_E_INVAL;
-  if (a->out_ld < (a->form == KTQI_AQ_FORM_XB ? ktqi_aq_xb_row_bytes(a->K, a->planes) : ktqi_aq_row_bytes(a->K, a->planes)) ||
-      a->out_ld % (a->form == KTQI_AQ_FORM_XB ? 256 : 4))
+  if (a->form != KTQI_AQ_FORM_I8 && a->form != KTQI_AQ_FORM_XB && a->form != KTQI_AQ_FORM_F16) return RAD_E_INVAL;
+  const int64_t min_ld = a->form == KTQI_AQ_FORM_XB  ? ktqi_aq_xb_row_bytes(a->K, a->planes)
+                       : a->form == KTQI_AQ_FORM_F16 ? ktqi_aq_f16_row_bytes(a->K, a->planes)
+                                                     : ktqi_aq_row_bytes(a->K, a->planes);
+  const int64_t ld_align = a->form == KTQI_AQ_FORM_XB ? 256 : a->form == KTQI_AQ_FORM_F16 ? 16 : 4;
+  if (a->out_ld < min_ld || a->out_ld % ld_align)
     return RAD_E_SHAPE;
   if (a->pre != KTQI_AQ_PRE_NONE && !a->x_bf16) return RAD_E_DTYPE;
   const bool need_x2 = (a->pre == KTQI_AQ_PRE_MUL || a->pre == KTQI_AQ_PRE_SIGMOID_MUL);
@@ -556,18 +645,25 @@ static __device__ __forceinline__ void wdec8_super(const KtqiA8Args& a, const R&
   for (int t = 0; t < 4; t++) {
     const gu8 tb = codes + (((size_t)(4 * ks + t)) * ntiles + tn) * WORDS * 4;
     unsigned wd[2][NW];
+    if constexpr (R::K4) {
+      const unsigned m_ = *(gu32)(tb + 4u * (unsigned)plan.woff[0][0]);
+      const unsigned z_ = *(gu32)(tb + 4u * (unsigned)plan.woff[0][1]);
+      const unsigned q_ = *(gu32)(tb + 4u * (unsigned)plan.woff[1][NW - 1]);
+      wd[0][0] = m_; wd[0][1] = z_; wd[1][0] = z_; wd[1][1] = q_;
+    } else {
 #pragma unroll
-    for (int r = 0; r < 2; r++)
+      for (int r = 0; r < 2; r++)
 #pragma unroll
-      for (int x = 0; x < NW; x++) {
-        if constexpr (R::JOIN) {
-          if (r == 0 && x == 1) { wd[0][1] = 0u; continue; }
+        for (int x = 0; x < NW; x++) {
+          if constexpr (R::JOIN) {
+            if (r == 0 && x == 1) { wd[0][1] = 0u; continue; }
+          }
+          if constexpr (R::JOIN3) {
+            if (r == 0 && x == 2) { wd[0][2] = 0u; continue; }
+          }
+          wd[r][x] = *(gu32)(tb + 4u * (unsigned)plan.woff[r][x]);
         }
-        if constexpr (R::JOIN3) {
-          if (r == 0 && x == 2) { wd[0][2] = 0u; continue; }
-        }
-        wd[r][x] = *(gu32)(tb + 4u * (unsigned)plan.woff[r][x]);
-      }
+    }
     unsigned d[2];
     plan.decode8(wd, d);
     const int send = (int)ktqi_wdec8_send(lane, d[0], d[1]);
@@ -599,7 +695,8 @@ static int wdec8_go(const KtqiA8Args* a, void* stream) {
   KtqiA8Args q;
   std::memcpy(&q, a, sizeof q);
   void* args[] = {&q};
-  return hipLaunchKernel((const void*)ktqi_a8_wdec8_kernel<R>, dim3((unsigned)((st + 7) / 8)), dim3(256), args, 0,
+  const unsigned nb = ktqi_cliff_rows((unsigned)((st + 7) / 8), 1u, 8u);
+  return hipLaunchKernel((const void*)ktqi_a8_wdec8_kernel<R>, dim3(nb), dim3(256), args, 0,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -649,9 +746,10 @@ extern "C" int ktqi_a8_wdec8(const KtqiA8Args* a, void* stream) {
 // branches leave the compiler no thread-0 path to split off.
 template <class R, uint32_t PWA>
 static __device__ __forceinline__ void ktqi_a8_gemmd_body(ktqi_8a8::Tile p, KtqiA8Args a, unsigned* ctl) {
+  if (blockIdx.y >= p.gn) return;
   constexpr int kWaves = (int)(PWA * ktqi_8a8::kPWW);
   uint32_t bm, bn;
-  ktqi_8a8::raster(bm, bn);
+  ktqi_8a8::raster(bm, bn, p.gn);
   unsigned* const c = ctl + 3u * bn;
   __shared__ unsigned s_v;
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
@@ -748,15 +846,21 @@ static int gemmd_go(const KtqiA8Args* a, unsigned* ctl, void* stream) {
   const unsigned gm128 = (unsigned)((a->M + kPBM - 1) / kPBM);
   const unsigned gn = (unsigned)(a->nc / kPBN);
   if (gn > 65535u) return RAD_E_SHAPE;
+  p.gn = gn;
   KtqiA8Args q;
   std::memcpy(&q, a, sizeof q);
   void* args[] = {&p, &q, &ctl};
   if (gm128 * gn < 64u) {
-    const dim3 grid64((unsigned)((a->M + 63) / 64), gn);
+    const unsigned gm64 = (unsigned)((a->M + 63) / 64);
+    unsigned gn_pad = ktqi_cliff_rows(gn, gm64, kPWW);
+    if (gn_pad > 65535u) gn_pad = gn;
+    const dim3 grid64(gm64, gn_pad);
     return hipLaunchKernel((const void*)ktqi_a8_gemmd_64_kernel<R>, grid64, dim3(kPWW * kWave), args, 0,
                            (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
   }
-  const dim3 grid(gm128, gn);
+  unsigned gn_pad = ktqi_cliff_rows(gn, gm128, kPWaves);
+  if (gn_pad > 65535u) gn_pad = gn;
+  const dim3 grid(gm128, gn_pad);
   return hipLaunchKernel((const void*)ktqi_a8_gemmd_kernel<R>, grid, dim3(kPWaves * kWave), args, 0,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }

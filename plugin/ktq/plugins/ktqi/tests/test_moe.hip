@@ -588,7 +588,7 @@ static void test_edge_cases_suite(bool strict, const char* mode_label) {
         Case c512_up = make_custom_case(40, 128, 256, l512, 3, 4, {255, 511}, 0, true, true, 0.0, nullptr);
         run_case("E ne512 sparse up decode", c512_up, strict, mode_label, &st, "decode", true);
     }
-    // r4dchain ceiling: M = 64 (<= KTQI_CHAIN_MAX_M) vs M = 65 (> KTQI_CHAIN_MAX_M) with top_k = 2 and chain = true.
+    // r4dchain ceiling: M = 64 (<= KTQI_MOE_CHAIN_MAX_M) vs M = 65 (> KTQI_MOE_CHAIN_MAX_M) with top_k = 2 and chain = true.
     {
         run_case("E M64 k2 chain", make_case(64, 128, 256, 8, 2, 64, 0, 1, 2, 16, 2), strict, mode_label, &st, nullptr, true);
         run_case("E M65 k2 chain", make_case(48, 128, 256, 8, 2, 65, 0, 1, 2, 16, 2), strict, mode_label, &st, nullptr, true);
@@ -770,7 +770,11 @@ static void test_invariants_suite(bool strict, const char* mode_label) {
                 set_env_opt("KTQI_MOE_FORM", nullptr);
                 bool form_ok = of.rc == RAD_OK;
                 if (strict) {
-                    form_ok &= of.h == base.h && of.y == base.y;
+                    /* h is bit-exact across decode/prefill; down y uses nrows==1 DOT on singleton
+                     * decode tail units (within 2e-3 rel_rms of prefill WMMA, matching dense DOT). */
+                    const Err fy = cmp(of.y, base.y, c, c.D, true);
+                    form_ok &= of.h == base.h &&
+                               (of.y == base.y || (!fy.nbad && !fy.zbad && fy.rel_rms() < 2e-3));
                 } else {
                     const Err fh = cmp(of.h, base.h, c, c.W, false);
                     const Err fy = cmp(of.y, base.y, c, c.D, true);
@@ -2105,6 +2109,8 @@ static void test_down_gather_suite() {
     run_dng_case("DNG overflow replay M32",  64, 256, 512,   8, 4,  32, true,  true,  true,  4, true,  5e4f, 0);
     run_dng_case("DNG top_k9 no int32 wrap", 64, 256, 512,  18, 9,  24, true,  false, false, 0, true,  8e3f, 0);
     run_dng_case("DNG bm128 M256",           72, 1024, 512, 16, 4, 256, true,  true,  true,  4, true,  1.0f, 9);
+    // Finalize w32<8> 2048-wave cliff: M=2048, N=768 -> (2048+7)/8 = 256 WGs * 8 waves = 2048 waves -> padded to 257.
+    run_dng_case("DNG cliff fin w32 M2048",  48, 256, 768,   8, 2, 2048, true, false, false, 0, true,  1.0f, 5);
 
     set_env_opt("KTQI_MOE_MODE", nullptr);
     std::printf("D down_gather: %ld cases (incl. hc=4, shared, drops, overflow, bit-exact repeat); worst rel_rms y %.3g hc %.3g\n",
@@ -2186,6 +2192,15 @@ static void test_flash422b_suite() {
     check_flash_ws("F422B TP8 WS m48 tok4 auto", 48,  896, 1536, 512, 10, 4, nullptr, true);
     check_flash_ws("F422B TP8 WS m48 tok1 f16",  48,  896, 1536, 512, 10, 1, "f16",   true);
     check_flash_ws("F422B TP8 WS m48 tok4 i8",   48,  896, 1536, 512, 10, 4, "i8",    true);
+    // ne <= NTH find_unit fast path (ne=128 EP4, ne=64 EP8, ne=17 non-multiple of 32), kFuse1Chunk=16
+    // (K=1536 and K=2048 single-row FUSE_ROT up decode), MATS==1 moe_prep prefill (nrows>=8 and <8) +
+    // hoisted dn_suh, and moe_pass F16 DQ + nrows==1 DOT decode:
+    check_flash_ws("F422B EP4 ne128 tok1 auto",  48,  896, 1536, 128, 10, 1, nullptr, true);
+    check_flash_ws("F422B EP4 ne128 tok1 f16",   48,  896, 1536, 128, 10, 1, "f16",   true);
+    check_flash_ws("F422B EP4 ne128 tok4 f16",   48,  896, 1536, 128, 10, 4, "f16",   true);
+    check_flash_ws("F422B EP8 ne64 K2048 auto",  64,  512, 2048,  64,  8, 1, nullptr, true);
+    check_flash_ws("F422B ne17 non-mul32 auto",  48,  512, 1536,  17,  4, 2, nullptr, true);
+    check_flash_ws("F422B MATS1 prep pre i8",    48,  512, 1536,  16,  8, 40, "i8",   true);
 
     // TP8 WS K_down=896 BM=128 (rw=128) vs BM=64 bit-exact parity at T=1024 == 64*16.
     {

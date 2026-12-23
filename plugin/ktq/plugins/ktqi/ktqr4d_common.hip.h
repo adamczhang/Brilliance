@@ -538,7 +538,8 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
                                                       const v8h (*svp)[MATS] = nullptr, int yr16 = 0,
                                                       const void* ew = nullptr, int64_t ew_pitch = 0, int ew_f32 = 1,
                                                       int32_t* acc_i32 = nullptr, void* ovf = nullptr,
-                                                      uint32_t inv_k = 0u, int M_tok = 0, int slot = -1) {
+                                                      uint32_t inv_k = 0u, int M_tok = 0, int slot = -1,
+                                                      bool has_dn_sr = false, v2u dn_sr = (v2u)(0u)) {
   constexpr int WV = 8 * MATS / NPW;
   constexpr float RS = 0.08838834764831845f;  // 1 / sqrt(128)
   constexpr int OPW = epi_opw<NPW, MATS>();
@@ -817,7 +818,8 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
       const int nwv = (MATS == 2) ? (int)(KTQR4D_BDIM / WAVE32) : WV;
       const int wv = (MATS == 2) ? __builtin_amdgcn_readfirstlane((int)(threadIdx.x / WAVE32)) : col_local;
       const int rc = row - (lane & 15);
-      const v2u sr = *(gv2)((const unsigned char*)w.dn_suh + (size_t)(cb * 128 + 4 * lane) * 2);
+      const v2u sr = has_dn_sr ? dn_sr
+                               : *(gv2)((const unsigned char*)w.dn_suh + (size_t)(cb * 128 + 4 * lane) * 2);
       for (int i = wv; i < 16; i += nwv) {
         if (!__builtin_amdgcn_readlane((int)in_run, i)) continue;  // wave-uniform
         const bool li = __builtin_amdgcn_readlane((int)live, i);
