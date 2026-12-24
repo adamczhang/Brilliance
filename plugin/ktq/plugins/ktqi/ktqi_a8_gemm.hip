@@ -59,13 +59,19 @@ extern "C" int ktqi_a8_gemm(const KtqiA8Args* a, void* stream) {
   const unsigned gm128 = (unsigned)((a->M + kPBM - 1) / kPBM);
   const unsigned gn = (unsigned)(a->nc / kPBN);
   if (gn > 65535u) return RAD_E_SHAPE;
+  p.gn = gn;
   void* args[] = {&p};
   if (gm128 * gn < 64u) {
-    const dim3 grid64((unsigned)((a->M + 63) / 64), gn);
+    const unsigned gm64 = (unsigned)((a->M + 63) / 64);
+    unsigned gn_pad = cliff_rows(gn, gm64, kPWW);
+    if (gn_pad > 65535u) gn_pad = gn;
+    const dim3 grid64(gm64, gn_pad);
     return hipLaunchKernel((const void*)ktqi_a8_gemm_64_kernel, grid64, dim3(kPWW * kWave), args, 0,
                            (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
   }
-  const dim3 grid(gm128, gn);
+  unsigned gn_pad = cliff_rows(gn, gm128, kPWaves);
+  if (gn_pad > 65535u) gn_pad = gn;
+  const dim3 grid(gm128, gn_pad);
   return hipLaunchKernel((const void*)ktqi_a8_gemm_kernel, grid, dim3(kPWaves * kWave), args, 0, (hipStream_t)stream) ==
                  hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }

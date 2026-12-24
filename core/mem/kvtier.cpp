@@ -24,7 +24,9 @@ int IdleTiers::configure(const Config& c) {
     cfg_ = c;
 
     if (cfg_.host_cap_bytes > 0 && cfg_.entry_bytes > 0) {
-        const int st = arena_.open(cfg_.entry_bytes, cfg_.host_cap_bytes);
+        const int64_t slot = slot_bytes();
+        const int st = slot == 0 ? RAD_OK
+                                 : arena_.open(slot, cfg_.host_cap_bytes / cfg_.entry_bytes * slot);   /* capacity() */
         if (st != RAD_OK) {
             RAD_WARN("kv tiers: no pinned host memory for %s, the host tier is off",
                      humanb(cfg_.host_cap_bytes).c_str());
@@ -49,8 +51,8 @@ int IdleTiers::configure(const Config& c) {
                       "the expert loan or a request wants it; a full host tier drops its least "
                       "recently used entries, the end of a conversation before its start. One "
                       "entry is %s",
-                      humanb(arena_.cap_bytes()).c_str(), (long long)arena_.capacity(),
-                      (long long)(arena_.capacity() * cfg_.block_tokens),
+                      humanb(capacity() * cfg_.entry_bytes).c_str(), (long long)capacity(),
+                      (long long)(capacity() * cfg_.block_tokens),
                       humanb(cfg_.entry_bytes).c_str());
         report_ = buf;
         if (cfg_.ckpt_bytes > 0) {
@@ -418,8 +420,8 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
                  "pool; a larger --prefix-cache-mib holds more. "
                  "Counted in /sessions moved.held_back",
                  (long long)held, (long long)(held * cfg_.block_tokens),
-                 humanb(arena_.cap_bytes()).c_str(),
-                 (long long)(arena_.capacity() * cfg_.block_tokens));
+                 humanb(capacity() * cfg_.entry_bytes).c_str(),
+                 (long long)(capacity() * cfg_.block_tokens));
     }
 }
 

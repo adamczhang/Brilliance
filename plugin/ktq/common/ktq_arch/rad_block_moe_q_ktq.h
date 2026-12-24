@@ -485,8 +485,6 @@ struct MoeQKTQ {
         const char* shared_mlp_down = nullptr;
         const char* shared_gate = nullptr;   /* mlp.shared_expert_gate.weight, [1, n_embd] */
         const char* router_linear_bias = nullptr;
-        // NemoChonk can supply the unscoped name for newer draft checkpoints.
-        const char* glm_router_base = nullptr;
     };
 
     Geom   g{};
@@ -896,17 +894,23 @@ struct MoeQKTQ {
     void step(RadCtx* c, const RadBatch* batch, const Beside& beside,
               const SideOps* side = nullptr) const;
     void step(RadCtx* c, const RadBatch* batch, const Beside* beside,
-              const SideOps* side) const;
+              const SideOps* side, bool routed = false) const;
+    /* The router, top-k and scatter of a pass: its first launches, which read the router's input
+     * and write only the routing buffers (logits, ids, ew, sorted, eoff, ecnt, inv). A caller may
+     * issue them ahead of a one-pass step (T <= Config::rows), e.g. on the second lane beside
+     * other work, and then passes `routed` to step(). `vl_mask`: the batch's. */
+    void route(RadCtx* c, int64_t r0, int64_t rows, const int32_t* vl_mask) const;
     /* The block over the first `T` rows of its buffers, for passes that need fewer rows than the
      * batch (the MTP head's history pass reads its output only at drafting rows). */
     void step_rows(RadCtx* c, int64_t T, const Beside* beside = nullptr,
                    const int32_t* vl_mask = nullptr, const int32_t* split_tok = nullptr,
-                   const SideOps* side = nullptr) const;
+                   const SideOps* side = nullptr, bool routed = false) const;
     /* One pass of at most `c.rows` tokens. `own_ar` false: the caller issues the pass's
      * all-reduce itself (issue_ar), as GdnQ::step describes. `side`: as step(). */
     void pass(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar = true,
               const Beside* beside = nullptr, const int32_t* vl_mask = nullptr,
-              const int32_t* split_tok = nullptr, const SideOps* side = nullptr) const;
+              const int32_t* split_tok = nullptr, const SideOps* side = nullptr,
+              bool routed = false) const;
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
     bool ar_folded(int64_t T, int64_t /*rows*/) const {
@@ -1616,31 +1620,59 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const GlmRouter::Src rs{ src.router, src.router_bias, src.router_bias_vl };
         Geom rg = g;
         if (c.router_k) rg.n_embd = c.router_k;
-        const char* router_base = src.glm_router_base ? src.glm_router_base : nm.f("blk.%d.glm_router", l);
-        RAD_ARCH_TRY(glm_router.declare(b, nm, rg, l, router_base, rc, wire, rs));
+        /* GlmRouter::declare scopes `name` via `nm` itself: prefer clean unscoped stem on new
+         * containers while remaining compatible with legacy double-scoped `mtp.mtp.*` containers
+         * (upstream #1589). */
+        char grn[64];
+        std::snprintf(grn, sizeof grn, "blk.%d.glm_router", l);
+        const char* gr_stem = grn;
+        {
+            RadEncoding ge{};
+            if (!weight_enc(b, nm.f("%s.weight", grn), &ge)) {
+                const char* legacy = nm.f("%s", grn);
+                if (std::strcmp(legacy, grn) != 0 && weight_enc(b, nm.f("%s.weight", legacy), &ge))
+                    gr_stem = legacy;
+            }
+        }
+        RAD_ARCH_TRY(glm_router.declare(b, nm, rg, l, gr_stem, rc, wire, rs));
         if (c.no_router_row_split) glm_router.split.min_rows = 0;
         w_router = glm_router.projection;
         op_router = glm_router.op_project;
         op_topk = glm_router.op_select;
         if (c.router_bias_logit) {
-            if (!rad_op_declared(b, "nemo_router_sigmoid_topk")) {
+            if (rad_op_declared(b, "nemo_router_sigmoid_topk")) {
+                const rad_op hs = rw(b, RAD_OP(b, "nemo_router_sigmoid_topk",
+                                               RAD_PARAMS(RAD_RANGE("M", 1, c.rows),
+                                                          RAD_INT("n_expert", c.n_expert_all),
+                                                          RAD_INT("top_k", c.top_k),
+                                                          RAD_INT("norm", c.norm_topk),
+                                                          RAD_INT("bias_logit", 1),
+                                                          RAD_F64("route_scale", c.route_scale),
+                                                          RAD_STR("dtype", "f32")),
+                                               RAD_WEIGHTS(glm_router.correction)),
+                                     { w.logits }, { w.ids, w.ew });
+                if (!hs) return RAD_E_INVAL;
+                glm_router.op_select = hs;
+                op_topk = hs;
+            } else if (rad_op_declared(b, "router_sigmoid_topk")) {
+                const rad_op hs = rw(b, RAD_OP(b, "router_sigmoid_topk",
+                                               RAD_PARAMS(RAD_RANGE("M", 1, c.rows),
+                                                          RAD_INT("n_expert", c.n_expert_all),
+                                                          RAD_INT("top_k", c.top_k),
+                                                          RAD_INT("norm", c.norm_topk),
+                                                          RAD_F64("route_scale", c.route_scale),
+                                                          RAD_STR("dtype", "f32"),
+                                                          RAD_INT("logit_bias", 1)),
+                                               RAD_WEIGHTS(glm_router.correction)),
+                                     { w.logits }, { w.ids, w.ew });
+                if (!hs) return RAD_E_INVAL;
+                glm_router.op_select = hs;
+                op_topk = hs;
+            } else {
                 fprintf(stderr, "radiance: layer %d: router_bias_space=logit requires "
-                                "nemo_router_sigmoid_topk (load libr4d_nemochonk)\n", l);
+                                "nemo_router_sigmoid_topk or stock router_sigmoid_topk(logit_bias)\n", l);
                 return RAD_E_UNSUPPORTED;
             }
-            const rad_op hs = rw(b, RAD_OP(b, "nemo_router_sigmoid_topk",
-                                           RAD_PARAMS(RAD_RANGE("M", 1, c.rows),
-                                                      RAD_INT("n_expert", c.n_expert_all),
-                                                      RAD_INT("top_k", c.top_k),
-                                                      RAD_INT("norm", c.norm_topk),
-                                                      RAD_INT("bias_logit", 1),
-                                                      RAD_F64("route_scale", c.route_scale),
-                                                      RAD_STR("dtype", "f32")),
-                                           RAD_WEIGHTS(glm_router.correction)),
-                                 { w.logits }, { w.ids, w.ew });
-            if (!hs) return RAD_E_INVAL;
-            glm_router.op_select = hs;
-            op_topk = hs;
         }
     } else if (!c.ext_router && c.f32_router) {
         if (w_router_bias) {
@@ -2636,11 +2668,8 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                     ? src.shared_mlp_up
                                     : nm.ckpt("%s.up_proj.weight", src.shared);
         /* An architecture that sized the gate's code pair from this weight has probed it. */
-        /* qwen4exp_lora: mlp.shared_expert.down_proj is a LoRA module kind. The plain bf16
-         * view is taken only when a runtime adapter targets this source (see the gated attn
-         * block). Probing it as the view (reads_x, not probed_i8) makes the SwiGLU producer write
-         * the bf16 plane below; with no adapter the probe stays the int8 one. */
-        sh_down.plain_bf16_view = shared_down && rad_lora_source_targeted(b, shared_down);
+        /* mlp.shared_expert.down_proj is a LoRA module kind, carried on its own i8a8h GEMM (see
+         * the gated attention block). */
         Geom sh_dn_g = g;
         if (!w.sff.cq() && !w.sff.cs()) sh_dn_g.w_bf16 = true;
         const bool was_mapped = sh_down.mapped;
@@ -2658,17 +2687,13 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         } else if (!was_mapped) {
             const bool plain = sh_dn_known && rad_enc_is(&sh_dn_enc, "plain") &&
                                sh_dn_enc.n_planes == 1 && sh_dn_enc.plane[0].dtype == RAD_BF16;
-            const bool view = sh_down.plain_bf16_view && sh_dn_known && !plain &&
-                              lora_plain_view_enc(sh_dn_enc) &&
-                              lora_plain_view_src({ shared_down });
-            sh_down.viewed = view;
-            sh_down.probed_i8 = !view && sh_dn_known &&
+            sh_down.probed_i8 = sh_dn_known &&
                                 (linear_is_w8(sh_dn_enc) || linear_is_w8h(sh_dn_enc) ||
                                  linear_is_wnh(sh_dn_enc));
             sh_down.probed_g8 = sh_dn_known ? linear_w8h_group(sh_dn_enc)
                                             : (int64_t)RAD_SCALE_GROUP;
             const bool blocks = sh_dn_known && ggml_type_of(sh_dn_enc);
-            sh_down.reads_x = sh_dn_g.w_bf16 || plain || view || sh_down.probed_i8 || blocks ||
+            sh_down.reads_x = sh_dn_g.w_bf16 || plain || sh_down.probed_i8 || blocks ||
                               (sh_dn_known &&
                                (linear_is_w4(sh_dn_enc) || linear_is_row_i8(sh_dn_enc)));
         }
@@ -2744,7 +2769,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 &sh_gated_rows);
         else if (sh_limit <= 0 && !c.situ && !sh_gu_ktq && !sh_dn_ktq && sh_gate_up.i8 &&
                  sh_gate_up.i8_rot && !sh_gate_up.iqr && !sh_gate_up.w4 &&
-                 !sh_gate_up.plain_bf16_view && sh_gate_up.ws && w.h.q8_fed && w.h.q8_rot &&
+                 sh_gate_up.ws && w.h.q8_fed && w.h.q8_rot &&
                  w.h.g8 == RAD_SCALE_GROUP && w.sff.q8_fed && w.sff.q8_rot &&
                  w.sff.g8 == RAD_SCALE_GROUP)
             op_sh_gated = decl_gated_fold_i8(
@@ -2873,6 +2898,8 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const bool grouped = c.n_group > 1 && !c.router_score;
         const bool logit_fused = c.router_bias_logit && !grouped && !c.router_score &&
                                  rad_op_declared(b, "nemo_router_sigmoid_topk_scatter");
+        const bool stock_logit_fused = c.router_bias_logit && !grouped && !c.router_score &&
+                                       !logit_fused;
         const char* const fop = logit_fused    ? "nemo_router_sigmoid_topk_scatter"
                               : grouped        ? "router_sigmoid_group_topk_scatter"
                               : c.router_score ? "router_scored_topk_scatter"
@@ -2887,7 +2914,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             sigmoid_scatter_rows = 1;
         const bool gate = op_sgate != 0 && c.shared_ungated && !c.shared_fp32_combine &&
                           !c.shared_one_external;
-        if (!c.router_bias_logit || logit_fused) {
+        if (!c.router_bias_logit || logit_fused || stock_logit_fused) {
             if (!rad_op_declared(b, fop)) {
                 if (l == 0) rad_note(b, "no loaded library declares %s; the selection and the sort "
                                         "stay separate launches", fop);
@@ -2914,6 +2941,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 if (!grouped && c.router_score) sp[n_sp++] = RAD_STR("score", c.router_score);
                 if (prot_list) sp[n_sp++] = RAD_STR("protect", prot_list);
                 if (logit_fused) sp[n_sp++] = RAD_INT("bias_logit", 1);
+                else if (stock_logit_fused) sp[n_sp++] = RAD_INT("logit_bias", 1);
                 const rad_op hs = rad_decl_op_optional(b, fop, sp, n_sp,
                                                        &glm_router.correction, 1);
                 if (hs && rad_op_resolved(b, hs)) {
@@ -2934,7 +2962,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const bool has_nemo_sg = rad_op_declared(b, "nemo_router_sigmoid_gemm_topk_scatter") != 0;
         const char* sg_op = has_nemo_sg
                                 ? "nemo_router_sigmoid_gemm_topk_scatter"
-                                : (!c.router_bias_logit && glm_router.w_bf16 &&
+                                : (glm_router.w_bf16 &&
                                    rad_op_declared(b, "router_sigmoid_gemm_topk_scatter")
                                        ? "router_sigmoid_gemm_topk_scatter"
                                        : nullptr);
@@ -2954,6 +2982,8 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 int n_sgp = 9;
                 if (has_nemo_sg && c.router_bias_logit)
                     sgp[n_sgp++] = RAD_INT("bias_logit", 1);
+                else if (!has_nemo_sg && c.router_bias_logit)
+                    sgp[n_sgp++] = RAD_INT("logit_bias", 1);
                 const rad_weight sgw[2] = { glm_router.projection, glm_router.correction };
                 const rad_op hsg = rad_decl_op_optional(b, sg_op, sgp, n_sgp, sgw, 2);
                 if (hsg && rad_op_resolved(b, hsg)) {
@@ -3055,23 +3085,62 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         (separate_fp32_combine ? (!op_moe_ar || !op_shared_ar) : !op_ar))
         return RAD_E_INVAL;
 
-    /* The layer as the prefetch sees it, indexed by model expert number (what the router ranks). */
-    if (!c.sigmoid_router && !c.ext_router && !act_bf16() && c.n_expert_all > 0 && n_reg > 0) {
+    /* The layer as the prefetch sees it, indexed by what the router ranks (model expert number,
+     * or place + expert_base when experts were relabelled by rate). A plain sigmoid router
+     * (no named score, no groups, GlmRouter's f32 projection and correction) is ranked as
+     * sigmoid + correction. Supports both standard FP8/MXFP4 experts and KTQ-v1 experts. */
+    const bool xp_sig = c.sigmoid_router && !c.router_score && c.n_group <= 1 &&
+                        glm_router.projection && !glm_router.correction_vl_w;
+    const bool xp_ktq = c.expert_ktqi && ktq_bank.ncls > 0 &&
+                        ktq_bank.gu[0].size() == (size_t)n_reg &&
+                        ktq_bank.gu[1].size() == (size_t)n_reg &&
+                        ktq_bank.dn[0].size() == (size_t)n_reg &&
+                        ktq_bank.dn[1].size() == (size_t)n_reg;
+    const bool xp_std = !act_bf16() && !c.expert_ktqi &&
+                        w_gu.size() >= (size_t)n_reg && w_gus.size() >= (size_t)n_reg &&
+                        w_dn.size() >= (size_t)n_reg && w_dns.size() >= (size_t)n_reg;
+    if ((!c.sigmoid_router || xp_sig) && !c.ext_router && (xp_std || xp_ktq) &&
+        c.n_expert_all > 0 && n_reg > 0) {
         const int64_t na = c.n_expert_all;
         xp_parts.assign((size_t)(na * 4), 0);
         xp_count_at.assign((size_t)na, -1);
-        for (int64_t s = 0; s < n_reg; ++s) {
-            const int64_t e = label_ids.empty() ? c.expert_base + reg[(size_t)s]
-                                                : c.expert_base + s;
-            if (e < 0 || e >= na) continue;
-            xp_parts[(size_t)(e * 4 + 0)] = w_gu[(size_t)s];
-            xp_parts[(size_t)(e * 4 + 1)] = w_gus[(size_t)s];
-            xp_parts[(size_t)(e * 4 + 2)] = w_dn[(size_t)s];
-            xp_parts[(size_t)(e * 4 + 3)] = w_dns[(size_t)s];
-            xp_count_at[(size_t)e] = (int32_t)s;
+        if (xp_ktq) {
+            const int ncls = ktq_bank.ncls;
+            size_t pos = 0;
+            for (const KtqiMoeBank::Cohort& co : ktq_bank.cohorts) {
+                for (int q = 0; q < ncls; ++q) {
+                    for (int64_t j = q; j < co.len; j += ncls) {
+                        const int64_t s = co.base + j;
+                        const int64_t e = label_ids.empty() ? c.expert_base + reg[(size_t)s]
+                                                            : c.expert_base + s;
+                        if (e >= 0 && e < na && pos < (size_t)n_reg) {
+                            xp_parts[(size_t)(e * 4 + 0)] = ktq_bank.gu[0][pos];
+                            xp_parts[(size_t)(e * 4 + 1)] = ktq_bank.gu[1][pos];
+                            xp_parts[(size_t)(e * 4 + 2)] = ktq_bank.dn[0][pos];
+                            xp_parts[(size_t)(e * 4 + 3)] = ktq_bank.dn[1][pos];
+                            xp_count_at[(size_t)e] = (int32_t)s;
+                        }
+                        ++pos;
+                    }
+                }
+            }
+        } else {
+            for (int64_t s = 0; s < n_reg; ++s) {
+                const int64_t e = label_ids.empty() ? c.expert_base + reg[(size_t)s]
+                                                    : c.expert_base + s;
+                if (e < 0 || e >= na) continue;
+                xp_parts[(size_t)(e * 4 + 0)] = w_gu[(size_t)s];
+                xp_parts[(size_t)(e * 4 + 1)] = w_gus[(size_t)s];
+                xp_parts[(size_t)(e * 4 + 2)] = w_dn[(size_t)s];
+                xp_parts[(size_t)(e * 4 + 3)] = w_dns[(size_t)s];
+                xp_count_at[(size_t)e] = (int32_t)s;
+            }
         }
         xp.layer = layer;
         xp.router = w_router;
+        xp.sigmoid = xp_sig ? 1 : 0;
+        xp.router_f32 = xp_sig ? 1 : 0;
+        xp.score_bias = xp_sig ? glm_router.correction : 0;
         xp.n_expert = na;
         xp.top_k = c.top_k;
         xp.n_parts = 4;
@@ -3497,35 +3566,15 @@ inline void MoeQKTQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
         sh_gate_up.step(c_, w.h, w.sgu, T, r0, rows);
 }
 
-/* One pass of at most `c.rows` tokens. Every op is per row (norm and quantiser within a row,
- * router and top-k per row, per-sorted-row GEMM accumulation, the gather per token), so a pass
- * computes exactly its rows.
- *
- * The expert buffers are addressed from zero, not `r0`: they are a pass tall and `sorted_tok` is
- * pass-relative. Only step-tall operands (residual stream, normed input) carry the offset. */
-inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar,
-                           const Beside* beside, const int32_t* vl_mask,
-                           const int32_t* split_tok, const SideOps* side) const {
+inline void MoeQKTQ::route(RadCtx* c_, int64_t r0, int64_t rows, const int32_t* vl_mask) const {
     /* `ne` is this rank's expert count, `ne_all` the model's: logits and top-k are model-wide,
-     * everything after the scatter is this rank's slice. */
+     * the scatter's outputs are this rank's slice. */
     const int64_t ne = c.n_expert, ne_all = c.n_expert_all, k = c.top_k;
-    const bool shared = has_shared;
-
-    if (!ext_in) nq_h.step(c_, T, r0, rows);
-
-    /* The shared arm is interleaved with the routed arm on the same queue. It reads the same
-     * input and writes nothing the routed arm touches before the gather, so each of its stages
-     * (gate + gate_up, quantiser, down) is issued right behind the matching routed stage (its
-     * first stage behind the router instead where `sh_first` below says so). A recorded pass
-     * leaves each such pair unordered (Ctx::haz_mark), so they overlap without a second queue's
-     * fork/join cost. The arm's buffers are excluded from sharing (see declare), so
-     * issuing them ahead of their declared position is safe. */
-
-    /* The routed arm. */
     /* Predict the next routed layer's experts from this router's input, on the compute stream
      * (rad_expert_prefetch). A failure only loses the prediction. */
     if (xp_next && xp_next->xp.n_parts > 0)
-        (void)rad_expert_prefetch(c_, &xp_next->xp, w.h.x, r0, rows, g.n_embd);
+        (void)rad_expert_prefetch(c_, &xp_next->xp, c.router_k ? w.route : w.h.x, r0, rows,
+                                  c.router_k ? c.router_k : g.n_embd);
     /* Bind the block's own ecnt buffer, never the core's raw routing row: a raw-pointer operand
      * does not survive the step tape's replay (the decode path re-issues ops from the tape), so
      * the histogram the kernel writes there never lands, and a consumer reading the reported
@@ -3615,6 +3664,41 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
             RAD_ISSUE_N(c_, op_scatter, rows, brow_slice(w.ids, r0, rows, k),
                         brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt);
     }
+}
+
+/* One pass of at most `c.rows` tokens. Every op is per row (norm and quantiser within a row,
+ * router and top-k per row, per-sorted-row GEMM accumulation, the gather per token), so a pass
+ * computes exactly its rows.
+ *
+ * The expert buffers are addressed from zero, not `r0`: they are a pass tall and `sorted_tok` is
+ * pass-relative. Only step-tall operands (residual stream, normed input) carry the offset. */
+inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar,
+                           const Beside* beside, const int32_t* vl_mask,
+                           const int32_t* split_tok, const SideOps* side, bool routed) const {
+    const int64_t ne = c.n_expert, k = c.top_k;   /* this rank's experts */
+    const bool shared = has_shared;
+
+    if (!ext_in) nq_h.step(c_, T, r0, rows);
+
+    /* The shared arm is interleaved with the routed arm on the same queue. It reads the same
+     * input and writes nothing the routed arm touches before the gather, so each of its stages
+     * (gate + gate_up, quantiser, down) is issued right behind the matching routed stage (its
+     * first stage behind the router instead where `sh_first` below says so). A recorded pass
+     * leaves each such pair unordered (Ctx::haz_mark), so they overlap without a second queue's
+     * fork/join cost. The arm's buffers are excluded from sharing (see declare), so
+     * issuing them ahead of their declared position is safe. */
+
+    /* The routed arm. */
+    if (!routed) route(c_, r0, rows, vl_mask);
+    /* The shared gate, when route()'s fused launch wrote it. */
+    const bool gate_fused = [&] {
+        if (group_gemm_fused(rows, vl_mask)) return sigmoid_group_gemm_gate;
+        if (op_sigmoid_gemm_scatter && rows <= sigmoid_gemm_rows &&
+            !(glm_router.masked() && vl_mask))
+            return op_router_fused && rows <= router_fused_rows && router_fused_gate;
+        if (selection_fused(rows, vl_mask)) return sigmoid_scatter_gate;
+        return op_router_fused && rows <= router_fused_rows && router_fused_gate;
+    }();
 
     /* The rotated quantisation of the input, when the experts are rotated and the caller did not
      * write it. Unrotated, the GEMM reads `h`'s pair. */
@@ -3665,9 +3749,7 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
         }
     };
     if (sh_first)
-        shared_up(c_, T, r0, rows,
-                  (rfused && router_fused_gate) || (sggfused && sigmoid_group_gemm_gate) ||
-                  (sfused && sigmoid_scatter_gate));
+        shared_up(c_, T, r0, rows, gate_fused);
     if (side_first) side->at(0);
     /* Apply the previous layer's prefetch prediction: substitute the copied experts into the
      * tables. */
@@ -3728,9 +3810,7 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
         issue_cohorts(0, w_gu, w_gus, brow_slice(gin_q, r0, rows, g.n_embd),
                       brow_slice(gin_s, r0, rows, g.n_embd / gin_g), brows(w.egu, rows * k));
     if (shared && !sh_first)
-        shared_up(c_, T, r0, rows,
-                  (rfused && router_fused_gate) || (sggfused && sigmoid_group_gemm_gate) ||
-                  (sfused && sigmoid_scatter_gate));
+        shared_up(c_, T, r0, rows, gate_fused);
     if (side && !side_first) side->at(0);
     if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
     if (!c.expert_ktqi && !c.expert_ragged && !use_gu_gated && !use_mx_up && !use_up_relu2_fp8) {
@@ -3986,7 +4066,7 @@ inline void MoeQKTQ::calib_experts_pass(RadCtx* c_, int64_t slots) const {
 }
 
 inline void MoeQKTQ::step(RadCtx* c_, const RadBatch* batch, const Beside* beside,
-                           const SideOps* side) const {
+                           const SideOps* side, bool routed) const {
     const int32_t* const vl_mask = batch->vl_mask;
     const int64_t T = batch->n_tok, ck = batch->ckpt_cut;
     const bool cut = ck > 0 && ck < T && batch->ckpt_cu;
@@ -4015,7 +4095,7 @@ inline void MoeQKTQ::step(RadCtx* c_, const RadBatch* batch, const Beside* besid
     /* One pass over the whole step: `split` gives the rows before the checkpoint runs of their
      * own (split_tok). */
     const int32_t* const split_tok = cut ? batch->ckpt_cu + 1 : nullptr;
-    step_rows(c_, T, eff_beside, vl_mask, split_tok, side);
+    step_rows(c_, T, eff_beside, vl_mask, split_tok, side, routed);
 }
 
 inline void MoeQKTQ::step(RadCtx* c_, const RadBatch* batch, const SideOps* side) const {
@@ -4029,12 +4109,12 @@ inline void MoeQKTQ::step(RadCtx* c_, const RadBatch* batch, const Beside& besid
 
 inline void MoeQKTQ::step_rows(RadCtx* c_, int64_t T, const Beside* beside,
                                 const int32_t* vl_mask, const int32_t* split_tok,
-                                const SideOps* side) const {
+                                const SideOps* side, bool routed) const {
     /* `side` only where the step is one pass (step()). */
     const SideOps* one = T <= c.rows ? side : nullptr;
     for (int64_t r0 = 0; r0 < T; r0 += c.rows) {
         const int64_t n = (T - r0 < c.rows) ? (T - r0) : c.rows;
-        pass(c_, T, r0, n, true, beside, vl_mask, split_tok, one);
+        pass(c_, T, r0, n, true, beside, vl_mask, split_tok, one, routed);
     }
     route_report(c_);
 }

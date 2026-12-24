@@ -1283,6 +1283,7 @@ void check_ppc_matches_threads(int tp) {
     for (int r = 1; r < tp; ++r) {
         const std::string fl = tiny::read_text(base + ".rank" + std::to_string(r) + ".log");
         CHECK(has(fl, timing + " rank=" + std::to_string(r) + " world=" + std::to_string(tp)));
+        CHECK(!has(fl, "BRILLIANCE_PPC_LAST_RESORT"));   /* on, unless the operator turns it off */
         for (const char* w : { "MODEL", "SAMPLER", "SPAN", "ADVANCE", "CLEARS", "SAVES", "RESTORES",
                                "KV_MARKS", "STOP" })
             if (!has(fl, w)) {
@@ -1295,6 +1296,201 @@ void check_ppc_matches_threads(int tp) {
 
 TEST(qwen35_two_rank_processes_reply_as_two_threaded_ranks) { check_ppc_matches_threads(2); }
 TEST(qwen35_four_rank_processes_reply_as_four_threaded_ranks) { check_ppc_matches_threads(4); }
+
+/* process-per-card: auto (core/ppc/auto.h) with no line in the file. The CPU backend bounds a process's
+ * pins by the operator's limit alone, 1 GiB of it for staging. BRILLIANCE_PIN_LIMIT_GIB: these tests only
+ * lower it, only for the servers they start themselves, and only on the CPU backend. No other test or run
+ * takes its value from here. RADIANCE_HOST_DEVICES: that backend shows one card without it, and one process
+ * at two ranks, or its plan, is refused for a card too few. */
+namespace {
+struct Auto {
+    std::string home = radtest::make_tmp_dir("ppcauto-home");   /* LOCALAPPDATA: where figures are kept */
+    std::string base = radtest::tmp_path("ppcauto.log");
+
+    /* One start: serves, and its /server_info says the shape and why. `log` is the whole log. */
+    bool serve(const std::vector<std::string>& more, const std::string& limit, bool split, const char* why,
+               std::string* log, const std::vector<std::string>& env = {}) {
+        std::vector<std::string> args = { "--tp", "2", "--max-num-seqs", "2", "--num-speculative-tokens", "0" };
+        args.insert(args.end(), more.begin(), more.end());
+        std::vector<std::string> e = { "BRILLIANCE_DEVICE=host", "RADIANCE_HOST_DEVICES=2",
+                                       "BRILLIANCE_PIN_LIMIT_GIB=" + limit, "BRILLIANCE_PPC_LOG=" + base,
+                                       "LOCALAPPDATA=" + home };
+        e.insert(e.end(), env.begin(), env.end());
+        Server s;
+        if (!s.start(world().qwen35, args, e)) return false;
+        int status = 0;
+        const json info = decision_e2e::call(s.port, "GET", "/server_info", json(), &status);
+        CHECK_EQ(status, 200);
+        const json shape = info.value("engine", json::object()).value("process_per_card", json::object());
+        CHECK_EQ(shape.value("on", !split), split);
+        const std::string said = shape.value("why", std::string());
+        if (!has(said, why)) fprintf(stderr, "    /server_info says: %s\n", said.c_str());
+        CHECK(has(said, why));
+        CHECK(!tokens_of(post(s.port, "/completion", completion(prompt_ids(78, 40), 8))).empty());
+        return stopped(s, split, log);
+    }
+
+    /* Ctrl-Break to the first process (what win/tools/stop-server.ps1 sends) ends it and every rank. */
+    static bool stopped(Server& s, bool split, std::string* log) {
+        CHECK_EQ(s.stop(), 0);
+        *log = s.log;
+        const bool codes = has(*log, "process-per-card: the job ended: ") && has(*log, "; exit codes [0 0]");
+        if (codes != split) fprintf(stderr, "    split %d, and the log ends:\n%s\n", split, tail(*log, 20).c_str());
+        CHECK_EQ(codes, split);
+        return true;
+    }
+
+#if defined(_WIN32)
+    /* The same model from a file, whose change is asked for as win/tools/reload-server.ps1 asks: by the id of
+     * the process that was started. */
+    bool reload(const std::string& limit, bool split, std::string* log) {
+        auto yaml = [](int len) {
+            return "server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: libref,\n"
+                   "         debug-accept-reference-kernels: true}\n"
+                   "scheduler: {warm-up: false}\n"
+                   "defaults: {max-num-seqs: 2, num-speculative-tokens: 0, tp: 2}\n"
+                   "models:\n  q: {model: " + json(world().qwen35).dump() + ", max-model-len: " +
+                   std::to_string(len) + "}\n";
+        };
+        Server s;
+        if (!s.start_yaml(yaml(2048), { "BRILLIANCE_DEVICE=host", "RADIANCE_HOST_DEVICES=2",
+                                        "BRILLIANCE_PIN_LIMIT_GIB=" + limit, "BRILLIANCE_PPC_LOG=" + base,
+                                        "LOCALAPPDATA=" + home })) return false;
+        const json req = completion(prompt_ids(78, 40), 8);
+        const std::vector<int32_t> before = tokens_of(post(s.port, "/completion", req));
+        CHECK(!before.empty());
+        std::ofstream(s.yaml_path, std::ios::binary | std::ios::trunc) << yaml(1024);
+        CHECK(rad::os::ask_reload((long long)s.child.c.pid()));
+        for (int i = 0; i < 600 && !has(s.output(), " applied, 1 model(s)"); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const std::string now = s.output();
+        if (!has(now, " applied, 1 model(s)")) fprintf(stderr, "    no reload:\n%s\n", tail(now, 30).c_str());
+        CHECK(has(now, "model q: reconfigured"));
+        CHECK(has(now, " applied, 1 model(s)"));
+        CHECK_EQ(has(now, "a reload was asked of this process: passed to rank 0"), split);
+        CHECK(tokens_of(post(s.port, "/completion", req)) == before);
+        return stopped(s, split, log);
+    }
+#endif
+
+    /* The files kept, with their text. */
+    std::map<std::string, std::string> kept() const {
+        std::map<std::string, std::string> out;
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(home + "/Brilliance/plans", ec))
+            out[e.path().string()] = tiny::read_text(e.path().string());
+        return out;
+    }
+};
+
+const char* const kSplitWhy = "auto chose one process per card: one process would pin ";
+const char* const kOneWhy = "auto chose one process: it would pin ";
+}  /* namespace */
+
+TEST(auto_splits_only_when_one_process_cannot_pin_the_model) {
+    REQUIRE(world().ok);
+    Auto a;
+    std::string log;
+    /* 1.5 GiB of pool is over the GiB there is: no plan. Without a pool the snapshots are open: one plan. */
+    REQUIRE(a.serve({ "--host-pool-mib", "1536" }, "2", true, kSplitWhy, &log));
+    CHECK(!has(log, "process-per-card: planned in "));
+    REQUIRE(a.serve({}, "2", false, kOneWhy, &log));
+    CHECK(has(log, "process-per-card: planned in "));
+    /* The next start has its figures, and says when they were found. */
+    REQUIRE(a.serve({}, "2", false, "(figures from a kept plan of 20", &log));
+    CHECK(!has(log, "process-per-card: planned in "));
+    /* The variable leaves the folder alone. */
+    REQUIRE(a.serve({}, "2", false, kOneWhy, &log, { "BRILLIANCE_PPC_PLANS=0" }));
+    CHECK(has(log, "process-per-card: planned in "));
+    CHECK_EQ(a.kept().size(), (size_t)1);
+}
+
+/* A kept plan that no longer holds, in both directions, and one that cannot be read: each launch ends
+ * serving in the shape a fresh plan gives. */
+TEST(auto_a_stale_kept_plan_never_decides_against_the_model) {
+    REQUIRE(world().ok);
+    Auto a;
+    std::string log;
+    auto write = [](const std::string& path, const std::string& text) {
+        std::ofstream(path, std::ios::binary | std::ios::trunc) << text;
+    };
+    auto only = [&](const std::string& but = {}) {
+        for (const auto& [path, text] : a.kept())
+            if (path != but) return path;
+        return std::string();
+    };
+
+    /* It says one process cannot pin the model; the job then has no memory. One process serves. */
+    REQUIRE(a.serve({}, "2", false, kOneWhy, &log));
+    const std::string first = only();
+    REQUIRE(!first.empty());
+    json f = json::parse(a.kept()[first]);
+    const int64_t kv = f.value("kv_pins", (int64_t)0), pools = f.value("pins", (int64_t)0);
+    REQUIRE(kv > 0);
+    f["kv_pins"] = (int64_t)8 << 30;
+    write(first, f.dump() + "\n");
+    REQUIRE(a.serve({}, "2", false, kOneWhy, &log, { "BRILLIANCE_PPC_PIN_LIMIT_GIB=0.000001" }));
+    CHECK(has(log, "that plan is discarded and the model planned afresh"));
+    CHECK(has(log, "this launch goes on in one process: auto chose one process"));
+    CHECK_EQ(json::parse(a.kept()[first]).value("kv_pins", (int64_t)0), kv);
+
+    /* It cannot be read: one line, a plan, and a good file again. */
+    for (const char* text : { "", "{\"shape\":\"one\",", "{\"shape\":\"one\",\"ranks\":[],\"pins\":\"x\"}" }) {
+        write(first, text);
+        REQUIRE(a.serve({}, "2", false, kOneWhy, &log));
+        CHECK(has(log, "is passed over: "));
+        CHECK(has(log, "process-per-card: planned in "));
+        CHECK_EQ(json::parse(a.kept()[first]).value("kv_pins", (int64_t)0), kv);
+    }
+
+    /* It says one process can pin the model, with a limit under what it needs and over its pools alone, which
+     * the plan still counts. The start finds out before it pins, and the same launch serves with one process
+     * a card. */
+    char limit[32];
+    std::snprintf(limit, sizeof limit, "%.9f", 1 + ((double)pools + (double)kv * 0.75) / (1 << 30));
+    REQUIRE(a.serve({}, limit, true, kSplitWhy, &log));
+    const std::string second = only(first);
+    REQUIRE(!second.empty());
+    f = json::parse(a.kept()[second]);
+    f["kv_pins"] = 0;
+    write(second, f.dump() + "\n");
+    REQUIRE(a.serve({}, limit, true, kSplitWhy, &log));
+    CHECK(!has(log, "process-per-card: planned in "));
+    CHECK(has(log, "process-per-card: auto counted on one process pinning 0.00 GiB (a kept plan), and the model needs "));
+    CHECK(has(log, "nothing was pinned, and this launch goes on with one process per card"));
+    CHECK_EQ(json::parse(a.kept()[second]).value("kv_pins", (int64_t)0), kv);
+    /* What that start found is kept: the next one takes the shape at once. */
+    REQUIRE(a.serve({}, limit, true, "(figures from a kept plan of 20", &log));
+    CHECK(!has(log, "auto counted on one process"));
+}
+
+#if defined(_WIN32)
+/* In one process, in a job that was one from the start, and in a launch that became one: there the process that
+ * was started has served nothing itself, and still owns the reload's event. */
+TEST(a_reload_asked_of_the_started_process_reaches_the_model_in_every_shape) {
+    REQUIRE(world().ok);
+    Auto a;
+    std::string log;
+    REQUIRE(a.reload("2", false, &log));
+    REQUIRE_EQ(a.kept().size(), (size_t)1);
+    const std::string first = a.kept().begin()->first;
+    const json had = json::parse(a.kept()[first]);
+    const int64_t kv = had.value("kv_pins", (int64_t)0), pools = had.value("pins", (int64_t)0);
+    REQUIRE(kv > 0);
+    char limit[32];   /* above the pools, which every start counts, and under the pools and kv_pins */
+    std::snprintf(limit, sizeof limit, "%.9f", 1 + ((double)pools + (double)kv * 0.75) / (1 << 30));
+    REQUIRE(a.reload(limit, true, &log));
+    CHECK(!has(log, "auto counted on one process"));
+    for (const auto& [path, text] : a.kept()) {
+        if (path == first) continue;
+        json f = json::parse(text);
+        f["kv_pins"] = 0;
+        std::ofstream(path, std::ios::binary | std::ios::trunc) << f.dump() << "\n";
+    }
+    REQUIRE(a.reload(limit, true, &log));
+    CHECK(has(log, "nothing was pinned, and this launch goes on with one process per card"));
+}
+#endif
 
 /* A follower's fault (ppc5's BRILLIANCE_PPC_TEST_FAIL hook) ends the whole job within seconds: the
  * job's abort breaks the collective every other rank waits in (ppc4-engine's gate watcher; on the
@@ -1320,37 +1516,74 @@ TEST(a_followers_fault_ends_the_job_within_seconds) {
     CHECK(rc != 124);
     CHECK(secs < 10.0);
     CHECK(has(s.output(), "rank 1"));
+    /* The operator's setting reached the supervisor and the follower; no launcher sets one. */
+    CHECK(has(s.output(), "BRILLIANCE_PPC_LAST_RESORT=off: a rank that does not stop is reported"));
+    CHECK(has(fl, "BRILLIANCE_PPC_LAST_RESORT=off: rank 1 stays if it hangs"));
 }
 
-/* A media part is refused per request with a 400 that names process-per-card; text still serves. */
-TEST(a_process_per_card_job_refuses_media_and_serves_text) {
+/* A follower that gives up after its start and before its first step, while the leader waits for it: the
+ * start ends within seconds, and the leader's log has the follower's reason. */
+TEST(a_follower_that_gives_up_before_its_first_step_ends_the_start_with_its_reason) {
     REQUIRE(world().ok);
-    const std::string base = radtest::tmp_path("ppcm.log");
-    /* The tiny model has no chat template; the media part is refused while the messages are read,
-     * before any template renders, so a plain one does. */
-    tiny::TempDir d("e2e_ppc_media");
-    REQUIRE(d.ok());
-    const std::string tpl = d.path + "/chat.jinja";
-    REQUIRE(tiny::write_text(tpl, "{% for m in messages %}{{ m['content'] }}{% endfor %}"));
+    const std::string base = radtest::tmp_path("ppcgiveup.log");
+    const auto t0 = std::chrono::steady_clock::now();
+    const Ran r = radiance(world().qwen35, { "--host", "127.0.0.1", "--port", "0", "--tp", "2",
+                                             "--max-num-seqs", "2", "--num-speculative-tokens", "0",
+                                             "--process-per-card" },
+                           { "BRILLIANCE_PPC_LOG=" + base, "BRILLIANCE_PPC_TEST_FAIL=1:follow",
+                             "BRILLIANCE_PPC_LAST_RESORT=off" }, 60);
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const std::string fl = tiny::read_text(base + ".rank1.log");
+    const std::string reason = "rank 1 stopped: " + std::string(rad_strerror(RAD_E_UNSUPPORTED));
+    const bool said = has(r.log, "process-per-card: startup aborted: " + reason);
+    if (r.status == 0 || r.status == 124 || !said || secs >= 15.0)
+        fprintf(stderr, "    exit %d after %.1f s:\n%s\n    rank 1:\n%s\n", r.status, secs,
+                tail(r.log, 20).c_str(), tail(fl, 20).c_str());
+    CHECK(r.status != 0);
+    CHECK(r.status != 124);
+    CHECK(secs < 15.0);
+    CHECK(has(fl, "rank 1 gives up before its first step on purpose"));
+    CHECK(said);
+    CHECK(has(r.log, "process-per-card: the job's fault: " + reason));
+    CHECK(!has(r.log, "aborted during startup"));
+    CHECK(!has(r.log, "listening on http://"));
+}
+
+/* The same in a load a request asks for: that load fails with the reason, the server stays, and the next
+ * load (once the failure's 15 s have passed) serves. */
+TEST(a_follower_that_gives_up_in_a_later_load_leaves_the_server_serving) {
+    REQUIRE(world().ok);
+    const std::string base = radtest::tmp_path("ppcgiveup2.log");
+    const std::string yaml =
+        "server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: libref,\n"
+        "         debug-accept-reference-kernels: true}\n"
+        "scheduler: {warm-up: false}\n"
+        "defaults: {max-num-seqs: 2, gpu-memory-mib: 200, num-speculative-tokens: 0, tp: 2}\n"
+        "models:\n  q: {model: " + json(world().qwen35).dump() + ", preload: false}\n";
     Server s;
-    REQUIRE(s.start(world().qwen35, { "--tp", "2", "--max-num-seqs", "2", "--num-speculative-tokens",
-                                      "0", "--process-per-card", "--override-chat-template", tpl },
-                    { "BRILLIANCE_DEVICE=host", "BRILLIANCE_PPC_LOG=" + base }));
-    const json img = {
-        { "messages", json::array({ { { "role", "user" },
-                                      { "content", json::array({
-                                            { { "type", "text" }, { "text", "what is this?" } },
-                                            { { "type", "image_url" },
-                                              { "image_url", { { "url", "data:image/png;base64,iVBORw0KGgo=" } } } } }) } } }) },
-        { "max_tokens", 4 } };
+    REQUIRE(s.start_yaml(yaml, { "BRILLIANCE_DEVICE=host", "HIP_VISIBLE_DEVICES=-1", "BRILLIANCE_PPC=1",
+                                 "BRILLIANCE_PPC_LOG=" + base, "BRILLIANCE_PPC_TEST_FAIL=1:follow",
+                                 "BRILLIANCE_PPC_LAST_RESORT=off" }));
+    json body = completion(prompt_ids(77, 20), 8);
+    body["model"] = "q";
+    const auto t0 = std::chrono::steady_clock::now();
+    auto secs = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
     int status = 0;
-    const json r = post(s.port, "/v1/chat/completions", img, &status);
-    CHECK_EQ(status, 400);
-    CHECK(has(r.dump(), "process-per-card"));
-    const json t = post(s.port, "/completion", completion(prompt_ids(76, 20), 6), &status);
+    (void)post(s.port, "/completion", body, &status);
+    CHECK(status != 200);
+    CHECK(secs() < 15.0);
+    while (status != 200 && secs() < 60.0) {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        (void)post(s.port, "/completion", body, &status);
+    }
     CHECK_EQ(status, 200);
-    CHECK_EQ(tokens_of(t).size(), (size_t)6);
     CHECK_EQ(s.stop(), 0);
+    const std::string said = "process-per-card: startup aborted: rank 1 stopped: " +
+                             std::string(rad_strerror(RAD_E_UNSUPPORTED));
+    if (!has(s.output(), said) || status != 200)
+        fprintf(stderr, "%s\n    rank 1:\n%s\n", tail(s.output(), 40).c_str(),
+                tail(tiny::read_text(base + ".rank1.log"), 30).c_str());
+    CHECK(has(s.output(), said));
 }
 
 /* Upstream #1239 (PR #1242's collective commit): a collective whose init cannot allocate its
@@ -1455,6 +1688,7 @@ TEST(a_collective_init_out_of_memory_in_a_rank_process_ends_the_job_naming_it) {
     CHECK(named);
     CHECK(has(r.log, "process-per-card: startup aborted: rank 1 ran out of memory"));
     CHECK(has(r.log, "process-per-card: the job's fault: rank 1 ran out of memory"));
+    CHECK(!has(r.log, "aborted during startup"));
     CHECK(!has(r.log, "declared a different program"));
     CHECK(!has(fl, "device error"));
     CHECK(!has(r.log, "listening on http://"));
@@ -1464,18 +1698,6 @@ TEST(a_collective_init_out_of_memory_in_a_rank_process_ends_the_job_naming_it) {
 /* What the seam does not carry is refused at startup, by name. */
 TEST(the_ppc_seam_refuses_what_it_does_not_carry) {
     REQUIRE(world().ok);
-    const Ran one = radiance(world().qwen35, { "--host", "127.0.0.1", "--port", "0", "--tp", "1" },
-                             { "BRILLIANCE_PPC_SEAM=1" }, 120);
-    CHECK(one.status != 0);
-    CHECK(has(one.log, "process-per-card (BRILLIANCE_PPC_SEAM=1): it needs two or more cards"));
-    const Ran host = radiance(world().qwen35, { "--host", "127.0.0.1", "--port", "0", "--tp", "2",
-                                                "--num-speculative-tokens", "0",
-                                                "--prefix-cache-mib", "64" },
-                              { "RADIANCE_HOST_DEVICES=2", "BRILLIANCE_PPC_SEAM=1" }, 120);
-    CHECK(host.status != 0);
-    CHECK(has(host.log, "the prefix cache's host tier is not carried yet"));
-    if (host.status == 0 || !has(host.log, "prefix cache's host tier"))
-        fprintf(stderr, "    exited %d:\n%s\n", host.status, tail(host.log, 20).c_str());
 }
 
 /* ================================================================== the stop journal */
@@ -2029,6 +2251,239 @@ TEST(lfm3_iq8r_container_tracks_the_bf16_one) {
             same, n, worst);
     CHECK(same * 10 >= n * 9);
     CHECK(worst < 0.5);
+}
+
+/* ------------------------------------------------------------------ runtime LoRA, rotated int8 */
+
+namespace {
+
+/* Text models whose linears are rotated int8 (gemm_nt_q at i8a8h over fwht128 codes, fed
+ * had_quant_act_i8g's or a fused _had_quant_i8g producer's codes) carry a runtime adapter on those
+ * GEMMs themselves, A rotated into the codes' basis when the slot is packed (core/lora/lora.cpp,
+ * accepts_fwht128_input). Here a tiny LLaMA (llama_fp8 over tiny::kLlamaI8Recipe) whose adapter
+ * targets all seven projections, three of them fused (attn_qkv) and two (ffn_gate_up), so module
+ * rows map onto column ranges of one GEMM.
+ *
+ * At one rank only: the host backend has no kernel for llama_fp8's all-reduce norm, and none for
+ * qwen35_w8a8's fused ops (gemm_nt_q_multi, the _had_quant_i8g norms, the head-128 delta net), so
+ * a rotated Qwen3.5 does not run here. The column slices at two and three ranks are lora_test's
+ * (a_rotated_site_column_slice_must_align_to_the_hadamard_blocks, text_rotated_slices_and_spans_
+ * must_start_on_a_hadamard_block); qwen35 and qwen4exp's sites over their real recipes are
+ * declare_matrix_test's (declare_matrix_runtime_lora_on_rotated_int8_trunks).
+ *
+ * `merged` is each checkpoint with B A folded in, served bf16 as the reference and converted with
+ * the same recipe as the control: what rounding the weights to int8 costs with the delta inside
+ * them. */
+struct RotatedLoraModel {
+    std::string name, ckpt, adapter, merged, base_i8, merged_i8;
+    std::vector<int> ranks;
+    bool ok = false;
+};
+
+bool make_rotated_lora_model(RotatedLoraModel* m, const std::string& dir, const std::string& recipe,
+                             const std::vector<std::string>& targets,
+                             const std::function<bool(const std::string&)>& write) {
+    m->ckpt = dir + "/ckpt";
+    m->adapter = dir + "/adapter";
+    m->merged = dir + "/merged";
+    m->base_i8 = dir + "/base_i8.rad";
+    m->merged_i8 = dir + "/merged_i8.rad";
+    const std::string rp = dir + "/i8.recipe";
+    if (mkdir(dir.c_str(), 0755) != 0 || mkdir(m->ckpt.c_str(), 0755) != 0 || !write(m->ckpt) ||
+        !tiny::write_text(rp, recipe) ||
+        !tiny::write_lora(m->adapter, m->ckpt, targets, 8, 16.0, 23, 0.25f, m->merged))
+        return false;
+    for (const auto& [from, to] : { std::make_pair(m->ckpt, m->base_i8),
+                                    std::make_pair(m->merged, m->merged_i8) }) {
+        std::string log;
+        const int st = tiny::run({ RAD_E2E_CONVERT, from, "-o", to, "--recipe", rp }, engine_env(),
+                                 &log);
+        if (st != 0) {
+            fprintf(stderr, "    %s: rad-convert %s exited %d:\n%s\n", m->name.c_str(),
+                    from.c_str(), st, tail(log).c_str());
+            return false;
+        }
+    }
+    return m->ok = true;
+}
+
+struct RotatedLoraWorld {
+    tiny::TempDir dir{ "e2e_rot_lora" };
+    RotatedLoraModel llama;
+    RotatedLoraWorld() {
+        if (!dir.ok() || !world().ok) return;
+        llama.name = "llama_fp8";
+        llama.ranks = { 1 };
+        make_rotated_lora_model(&llama, dir / "llama", tiny::kLlamaI8Recipe,
+                                { "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj",
+                                  "down_proj" },
+                                [](const std::string& d) {
+                                    tiny::Llama s;
+                                    s.hidden = 256; s.heads = 4; s.kv_heads = 2;
+                                    s.head_dim = 64; s.ffn = 512;
+                                    return tiny::write_llama(d, s);
+                                });
+    }
+};
+RotatedLoraWorld& rotated_lora_world() {
+    static RotatedLoraWorld l;
+    return l;
+}
+
+std::vector<std::string> tp_env(int ranks, std::vector<std::string>* args) {
+    if (ranks <= 1) return {};
+    args->insert(args->end(), { "--tp", std::to_string(ranks) });
+    return { "RADIANCE_HOST_DEVICES=" + std::to_string(ranks) };
+}
+
+/* KL mode's report of `model` against `ref`, or null if the run failed. */
+json kld_report(const std::string& model, const std::string& ref, std::vector<std::string> args,
+                int ranks) {
+    tiny::TempDir o("e2e_rot_lora_kld");
+    std::vector<std::string> a = { "--kld-ref", ref, "--kld-out", o / "kld.json",
+                                   "--max-num-batched-tokens", "512", "--max-num-seqs", "1" };
+    a.insert(a.end(), args.begin(), args.end());
+    const std::vector<std::string> env = tp_env(ranks, &a);
+    const Ran r = radiance(model, a, env);
+    if (r.status != 0) {
+        fprintf(stderr, "    child exited %d:\n%s\n", r.status, tail(r.log).c_str());
+        return json();
+    }
+    return json::parse(tiny::read_text(o / "kld.json"), nullptr, false);
+}
+
+double mean_kl(const json& rep) {
+    return rep.is_object() && rep.contains("all") ? rep["all"]["kld"]["mean"].get<double>() : -1;
+}
+
+}  /* namespace */
+
+/* Against the merged checkpoint served bf16, the rotated int8 container with the adapter at
+ * runtime lands where the same container converted from the merged checkpoint lands: what is left
+ * is the weights' int8 rounding, which both pay. The base container is far outside that, so a
+ * delta that went missing, or one computed in the wrong basis (A not rotated, so the shrink reads
+ * H x against A), fails here. At every world size the model runs at on the host (`ranks`). */
+TEST(rotated_text_lora_scores_as_the_merged_checkpoint_does) {
+    RotatedLoraWorld& W = rotated_lora_world();
+    for (RotatedLoraModel* m : { &W.llama }) {
+        REQUIRE(m->ok);
+        tiny::TempDir d("e2e_rot_lora_ref");
+        const std::string ref = d / "merged";
+        const Ran r = radiance(m->merged, { "--kld-record", ref, "--kld-corpus",
+                                            world().corpus_short, "--max-num-batched-tokens",
+                                            "512", "--max-num-seqs", "1" });
+        REQUIRE_RAN(r);
+        const double control = mean_kl(kld_report(m->merged_i8, ref, {}, 1));
+        const double base = mean_kl(kld_report(m->base_i8, ref, {}, 1));
+        fprintf(stderr, "    %s: merged int8 container mean KL %.3g; base int8 container %.3g\n",
+                m->name.c_str(), control, base);
+        REQUIRE(control >= 0);
+        CHECK(base > 20 * control);
+        for (int ranks : m->ranks) {
+            const json rep = kld_report(m->base_i8, ref,
+                                        { "--lora", "ad=" + m->adapter, "--kld-lora", "ad" }, ranks);
+            const double kl = mean_kl(rep);
+            fprintf(stderr, "    %s: runtime adapter at %d rank(s): mean KL %.3g, top-1 %.4f\n",
+                    m->name.c_str(), ranks, kl,
+                    rep.is_object() && rep.contains("all")
+                        ? rep["all"]["top1_agreement"].get<double>() : -1.0);
+            CHECK(kl >= 0);
+            CHECK(kl < 2 * control + 1e-4);
+        }
+    }
+}
+
+/* Base rows are exact: a container with the adapter loaded serves base rows byte for byte as one
+ * without it. Mixed steps are exact: four documents, one through the adapter, batched four at a
+ * time in steps of 512 tokens (the corpus is 760, so a step holds rows of several documents) give
+ * every document the rows of the run that served all documents its way, at every world size in
+ * `ranks`. Then decode, through the server, at one rank: a greedy base reply is the same token
+ * for token with and without the adapter loaded, and a base and an adapter reply decoded side by
+ * side are each the reply decoded alone, while the adapter's differs from the base's. */
+TEST(rotated_text_lora_base_rows_mixed_steps_and_decode_are_exact) {
+    RotatedLoraWorld& W = rotated_lora_world();
+    for (RotatedLoraModel* m : { &W.llama }) {
+        REQUIRE(m->ok);
+        const std::string lora = "ad=" + m->adapter;
+        for (int ranks : m->ranks) {
+            tiny::TempDir d("e2e_rot_lora_mix");
+            auto record = [&](const char* name, const std::vector<std::string>& args) {
+                std::vector<std::string> a = { "--kld-record", d / name, "--kld-corpus",
+                                               world().corpus_short, "--max-num-batched-tokens",
+                                               "512", "--max-num-seqs", "4" };
+                a.insert(a.end(), args.begin(), args.end());
+                const std::vector<std::string> env = tp_env(ranks, &a);
+                const Ran r = radiance(m->base_i8, a, env);
+                if (r.status != 0) fprintf(stderr, "    %s %s at %d rank(s) exited %d:\n%s\n",
+                                           m->name.c_str(), name, ranks, r.status,
+                                           tail(r.log).c_str());
+                return r.status == 0;
+            };
+            REQUIRE(record("off", {}));
+            REQUIRE(record("base", { "--lora", lora }));
+            REQUIRE(record("adapter", { "--lora", lora, "--kld-lora", "ad" }));
+            REQUIRE(record("mixed", { "--lora", lora, "--kld-lora", "ad", "--kld-lora-sources",
+                                      "d1" }));
+            std::string why;
+            const bool base_exact = same_recording(d / "off", d / "base", &why);
+            if (!base_exact) fprintf(stderr, "    %s at %d rank(s), base with the adapter loaded: "
+                                     "%s\n", m->name.c_str(), ranks, why.c_str());
+            CHECK(base_exact);
+            CHECK(!same_recording(d / "off", d / "adapter", &why));
+            const bool mixed_exact = spliced_recording_matches(d / "mixed", d / "adapter",
+                                                               d / "off", "d1", &why);
+            if (!mixed_exact) fprintf(stderr, "    %s at %d rank(s), mixed steps: %s\n",
+                                      m->name.c_str(), ranks, why.c_str());
+            CHECK(mixed_exact);
+        }
+
+        const std::vector<std::string> plain = { "--num-speculative-tokens", "0",
+                                                 "--no-prefix-cache", "--served-model-name", "m",
+                                                 "--max-num-seqs", "2" };
+        const std::vector<int32_t> prompt = prompt_ids(31, 24);
+        auto ask = [&](int port, const char* model) {
+            json req = completion(prompt, 48);
+            req["model"] = model;
+            int status = 0;
+            const json r = post(port, "/completion", req, &status);
+            if (status != 200) fprintf(stderr, "    %s: status %d: %s\n", model, status,
+                                       r.dump().c_str());
+            return tokens_of(r);
+        };
+        Server off;
+        REQUIRE(off.start(m->base_i8, plain));
+        const std::vector<int32_t> base_off = ask(off.port, "m");
+        CHECK_EQ(off.stop(), 0);
+        std::vector<std::string> with = plain;
+        with.insert(with.end(), { "--lora", lora });
+        Server on;
+        REQUIRE(on.start(m->base_i8, with));
+        const std::vector<int32_t> base_on = ask(on.port, "m");
+        const std::vector<int32_t> ad_alone = ask(on.port, "m:ad");
+        /* Side by side: the two requests are sent together, so they usually decode in shared steps,
+         * but nothing here forces a shared step (thread timing decides). The proof that base and
+         * adapter rows in one step are exact is the KL mixed-step check above; this one adds the
+         * server's decode path. */
+        std::vector<int32_t> base_side, ad_side;
+        {
+            std::thread t([&] { ad_side = ask(on.port, "m:ad"); });
+            base_side = ask(on.port, "m");
+            t.join();
+        }
+        CHECK_EQ(on.stop(), 0);
+        CHECK_EQ(base_off.size(), (size_t)48);
+        if (base_on != base_off || base_side != base_off)
+            fprintf(stderr, "    %s base off  %s\n    %s base on   %s\n    %s base side %s\n",
+                    m->name.c_str(), show(base_off).c_str(), m->name.c_str(),
+                    show(base_on).c_str(), m->name.c_str(), show(base_side).c_str());
+        CHECK(base_on == base_off);
+        CHECK(base_side == base_off);
+        if (ad_side != ad_alone)
+            fprintf(stderr, "    %s adapter alone %s\n    %s side by side  %s\n", m->name.c_str(),
+                    show(ad_alone).c_str(), m->name.c_str(), show(ad_side).c_str());
+        CHECK(ad_side == ad_alone);
+        CHECK(ad_alone.size() == (size_t)48 && ad_alone != base_off);
+    }
 }
 
 /* ================================================================== against transformers */

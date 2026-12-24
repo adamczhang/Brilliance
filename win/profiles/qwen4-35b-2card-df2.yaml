@@ -29,3 +29,5 @@ models:
     checkpoint-draft-window: true
     weight-prefetch: off
     ngram-placement: disk
+    # Avoid stalls on uncached lookups. Skip the read if the table plus the RAM floor won't fit.
+    ngram-warm: true

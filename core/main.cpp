@@ -8,12 +8,17 @@
 #include "hf_model.h"
 #include "server/server.h"
 #include "ppc/job.h"         /* Brilliance, PPC-1: the process-per-card switch */
+#include "ppc/life.h"
 #include "ppc/supervise.h"
+#include "ppc/refusals.h"
 #include "ppc/advise.h"     /* Brilliance, PPC-1 ppc6: --ppc-advise */
+#include "ppc/auto.h"       /* Brilliance: process-per-card: auto */
+#include "mem/vram_others.h"
 #include "ppc/ctl.h"           /* Brilliance, PPC-1: a rank process joins its job first */
 #include "util/stallwatch.h"
 #include "util/stoplog.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -21,9 +26,11 @@
 
 #if defined(_WIN32)
 #include "device/device.h"   /* Brilliance: dev_host_only, for BRILLIANCE_DEVICE=host */
+#include "device/before_start.h"   /* Brilliance: Available RAM before the first model */
 #include "device/list_cards.h"   /* Brilliance (issue #7): radiance --list-cards */
 #include "os/os.h"
 #include "brt/brt.h"   /* Brilliance (BRT W1): the process's runtime host */
+#include <brl_gpu_cpu_defaults.h>   /* Brilliance: a GPU server's OpenMP defaults */
 
 #if !defined(BRL_BRT_CARD_CLI)
 #include "brt/ppc_rank_win32.h"
@@ -118,6 +125,7 @@ static int radiance_main(int argc, char** argv, rad::ppc::RankLink& rank_link) {
 #endif
     bool check = false;
     bool plan_only_flag = false;
+    bool plan_child = false;   /* Brilliance: the plan `process-per-card: auto` asks for (ppc/supervise.h) */
     bool machine_report = false, json = false;
     std::string advise_dir;   /* Brilliance, PPC-1 ppc6: --ppc-advise DIR (core/ppc/advise.h) */
     int ppc_rank = -1;   /* Brilliance, PPC-1: --ppc-rank r, a job's rank process (core/ppc/job.h) */
@@ -146,6 +154,7 @@ static int radiance_main(int argc, char** argv, rad::ppc::RankLink& rank_link) {
         }
         if (!std::strcmp(argv[i], "--check")) { check = true; continue; }
         if (!std::strcmp(argv[i], "--plan-only")) { plan_only_flag = true; continue; }
+        if (!std::strcmp(argv[i], "--ppc-plan")) { plan_child = true; continue; }
 #endif
         if (!std::strcmp(argv[i], "--config") && i + 1 < argc && path.empty()) { path = argv[++i]; continue; }
         return refuse_flags(argc, argv);
@@ -200,6 +209,11 @@ static int radiance_main(int argc, char** argv, rad::ppc::RankLink& rank_link) {
 #endif
     if (rad::fleet::load(path, &fleet) != RAD_OK) return 2;
     if (fleet.log_set) rad::log_set_level(fleet.log);
+    if (plan_child)
+        for (rad::fleet::ModelEntry& m : fleet.models) {
+            m.cfg.plan_only = true;
+            m.preload = rad::fleet::ModelEntry::Preload::Yes;
+        }
 
     /* Keys the file may set that this build does not act on yet are refused rather than
      * ignored. */
@@ -249,19 +263,80 @@ static int radiance_main(int argc, char** argv, rad::ppc::RankLink& rank_link) {
         }
         return rad::ppc::advise_main(advise_dir, fleet.models.front().cfg, path, json, stdout);
     }
+    /* An offline mode (KL scoring, calibration, the diagnose workload) or the graph dump runs one
+     * engine to its end and serves nothing; every other configuration is served by the fleet. */
+    bool offline = false;
+    for (const rad::fleet::ModelEntry& m : fleet.models)
+        offline |= m.cfg.kld() || m.cfg.calib() || m.cfg.diagnose_mode() || m.cfg.debug_graph;
+    if (offline && !check && fleet.models.size() != 1) {
+        RAD_ERR("%s: an offline mode or the graph dump runs one model; the file names %zu",
+                path.c_str(), fleet.models.size());
+        return 2;
+    }
+
+#if defined(_WIN32)
+    /* Brilliance: what `process-per-card: auto` chose here, for the launch that has to take the other shape. */
+    bool by_auto = false;
+    std::vector<rad::Config> jobs;
+    std::string plan_file;   /* named once, before the GPU runtime adds variables of its own (supervise.h) */
+    rad::ppc::StartFacts facts;
+    rad::ppc::StartChoice chosen;
+    const rad::ppc::PlanFn plan_afresh = [&](rad::ppc::PlanFigures* f, std::string* why) {
+        return rad::ppc::plan_afresh(path, plan_file, f, why);
+    };
+    /* The ranks, and a reload, read the shape as they read an operator's word. */
+    auto take_shape = [&](bool split, const std::string& why) {
+        _putenv_s(rad::ppc::kEnvPpc, split ? "1" : "0");
+        _putenv_s(rad::ppc::kEnvShape, why.c_str());
+    };
+#endif
     /* Brilliance, PPC-1: with process-per-card (or BRILLIANCE_PPC=1) this process is the job's
      * supervisor: it never loads HIP and starts one rank process a card (core/ppc/supervise.h). A
      * rank process (the supervisor set BRILLIANCE_PPC_RANK) runs on below as the engine's. */
     {
         const rad::Config& c0 = fleet.models.front().cfg;
         std::string said, bad;
-        const bool ppc = rad::ppc::ppc_wanted(c0.process_per_card, std::getenv(rad::ppc::kEnvPpc), &said, &bad);
+        bool ppc = rad::ppc::ppc_wanted(c0.process_per_card, std::getenv(rad::ppc::kEnvPpc), &said, &bad);
         if (!bad.empty()) RAD_WARN("%s", bad.c_str());
         const bool rank_process = std::getenv(rad::ppc::kEnvRank) != nullptr;
 #if defined(_WIN32)
-        if (ppc && !rank_process && fleet.models.size() == 1 &&
-            brl::brt::ppc_identity::detail::default_hybrid_off(fleet.models.front().cfg))
-            RAD_INFO("%s", brl::brt::ppc_identity::detail::kHybridOff);
+        std::string shape = "set by " + said;
+        if (c0.ppc_auto && said != rad::ppc::kEnvPpc && !rank_process && ppc_rank < 0) {
+            /* A plan or a graph dump is itself what a plan would run. */
+            const bool plans = std::any_of(fleet.models.begin(), fleet.models.end(), [](const auto& m) {
+                return m.cfg.plan_only || m.cfg.debug_graph; });
+            jobs = rad::fleet::job_configs(fleet);
+            facts = rad::ppc::start_facts();
+            const rad::ppc::PlanFn kept = [&](rad::ppc::PlanFigures* f, std::string*) {
+                return rad::ppc::plan_kept(plan_file, f);
+            };
+            const bool may_plan = !check && !plans;
+            if (may_plan && jobs.size() == 1) plan_file = rad::ppc::plan_file(path, jobs.front());
+            chosen = rad::ppc::choose_start(jobs, facts, may_plan ? plan_afresh : nullptr,
+                                            may_plan ? kept : nullptr);
+            by_auto = may_plan;
+            said = "auto";
+            shape = chosen.text();
+            ppc = chosen.choice.shape == rad::ppc::Shape::Split;
+            if (chosen.in.cards > 1) RAD_INFO("%s: process-per-card: %s", path.c_str(), shape.c_str());
+            take_shape(ppc, shape);
+        } else if (!rank_process) {
+            _putenv_s(rad::ppc::kEnvShape, shape.c_str());
+        }
+#endif
+        /* One card is one process already: it pins what a rank process would. */
+        if (ppc && !rank_process && ppc_rank < 0 &&
+            std::all_of(fleet.models.begin(), fleet.models.end(), [](const auto& m) { return m.cfg.tp < 2; })) {
+            RAD_INFO("%s: process-per-card (%s): one card is one process, so this one serves it",
+                     path.c_str(), said.c_str());
+            for (auto& m : fleet.models) m.cfg.process_per_card = false;
+#if defined(_WIN32)
+            _putenv_s(rad::ppc::kEnvPpc, "0");
+            _putenv_s(rad::ppc::kEnvShape, "one card is one process");
+#endif
+            ppc = false;
+        }
+#if defined(_WIN32)
         if (ppc_rank >= 0 && ppc && !check && !rank_process) {
             RAD_ERR("process-per-card: refusing supervisor dispatch for an incomplete rank invocation");
             return 2;
@@ -272,45 +347,101 @@ static int radiance_main(int argc, char** argv, rad::ppc::RankLink& rank_link) {
             return 2;
         }
 #endif
-#if defined(_WIN32) && !defined(BRL_BRT_CARD_CLI)
-        if (check && ppc && !rank_process && bad.empty() && fleet.models.size() == 1 &&
-            fleet.virtuals.empty()) {
-            auto effective = c0;
-            effective.process_per_card = true;
-            if (bound_rank::eligible(effective) &&
-                brl::brt::ppc_identity::detail::supports_binding(effective))
-                std::puts("brilliance-runtime: bound-ppc");
-        }
-#endif
         if (ppc && check)
             RAD_INFO("%s: process-per-card on (%s): a supervisor and %d rank processes; job pin limit %s",
                      path.c_str(), said.c_str(), c0.tp,
                      c0.ppc_pin_limit_gib > 0 ? (std::to_string(c0.ppc_pin_limit_gib) + " GiB (ppc-pin-limit-gib)").c_str()
                                               : "the job's default");
         if (ppc && !check && !rank_process) {
-            if (fleet.models.size() != 1) {
-                RAD_ERR("%s: process-per-card serves one model; the file names %zu", path.c_str(),
-                        fleet.models.size());
-                return 2;
-            }
             if (machine_report) (void)rad::ppc::machine_report_main(false, stderr);
-            return rad::ppc::supervise(argc, argv, c0, path);
+#if defined(_WIN32)
+            rad::ppc::Handover turn;
+            const int rc = rad::ppc::supervise(argc, argv, rad::fleet::job_configs(fleet), path, &turn);
+            if (!by_auto || chosen.kept_unix_s <= 0 || !turn.no_memory) return rc;
+            /* A kept plan gives figures, never a refusal: planned afresh, once, and that decides. A stop from
+             * here on is the fleet's to take. */
+            rad::os::on_terminate(rad::fleet::note_stop);
+            rad::ppc::shield_console_interrupt(false);
+            rad::os::on_reload(rad::fleet::note_reload);
+            if (rad::ppc::take_reload()) rad::fleet::note_reload(1);
+            RAD_WARN("process-per-card: the job found no memory, and its shape came from a kept plan: that plan is "
+                     "discarded and the model planned afresh");
+            rad::ppc::plan_forget(plan_file);
+            facts = rad::ppc::start_facts();
+            chosen = rad::ppc::choose_start(jobs, facts, plan_afresh);
+            if (rad::fleet::stop_requested()) return 0;
+            if (chosen.choice.shape != rad::ppc::Shape::One) {
+                RAD_ERR("process-per-card: a fresh plan chooses the same (%s): the refusal above stands",
+                        chosen.text().c_str());
+                return rc;
+            }
+            RAD_WARN("process-per-card: this launch goes on in one process: %s", chosen.text().c_str());
+            take_shape(false, chosen.text());
+#else
+            return rad::ppc::supervise(argc, argv, rad::fleet::job_configs(fleet), path);
+#endif
         }
     }
+#if defined(_WIN32)
+    /* Brilliance: Available RAM before this server takes any, for the first model's host check
+     * (device/before_start.h). A job's is its supervisor's. */
+    if (!check && ppc_rank < 0 && !std::getenv(rad::ppc::kEnvRank))
+        rad::process_before_start.set(rad::os::mem_info().avail, rad::rad_mono_ns());
+    /* Brilliance: this process serves every rank itself on GPUs. Before a kernel library can start
+     * the OpenMP runtime, give it what the process-per-card supervisor gives its rank processes
+     * (win/compat/include/brl_gpu_cpu_defaults.h): idle workers sleep instead of spinning, and
+     * with several ranks each rank thread's team is its part of the CPUs. A rank process has its
+     * supervisor's settings already, and a CPU-only server computes on those teams. */
+    if (!check && ppc_rank < 0 && !std::getenv(rad::ppc::kEnvRank) && !(host_only && *host_only)) {
+        int ranks = 1;
+        for (const auto& m : fleet.models) ranks = std::max(ranks, m.cfg.tp);
+        bool had_team = false;
+        const brl::GpuCpuDefaults d = brl::apply_gpu_cpu_defaults(ranks, &had_team);
+        RAD_INFO("server: OpenMP in this process (%d rank%s): team %s, wait %s", ranks,
+                 ranks == 1 ? "" : "s", brl::gpu_cpu_team_said(d, had_team).c_str(),
+                 brl::gpu_cpu_wait_said(d));
+    }
+#endif
     if (machine_report) (void)rad::ppc::machine_report_main(json, stdout);
     /* Brilliance, PPC-1 (ppc4-engine): a rank process holds rank `ppc_rank` of the job. The leader
      * (rank 0) serves through the fleet like any one-model start; a follower has no listener: it
      * starts its engine and follows the leader's steps (Engine::follow) until the job stops. */
     if (ppc_rank >= 0) {
-        if (fleet.models.size() != 1) {
-            RAD_ERR("%s: a process-per-card job serves one model; the file names %zu", path.c_str(),
-                    fleet.models.size());
-            return 2;
+        /* The supervisor says which card every process has; from that and the file each works out
+         * which rank of which model is its own (fleet::rank_view). Without it (a bound launch, a rank
+         * started by hand), and in an offline run, which has no fleet to open a session, the job is one
+         * model on the job's own link. */
+        const std::vector<int> cards = rad::ppc::parse_card_list(std::getenv(rad::ppc::kEnvCards));
+        int world = fleet.models[0].cfg.tp;
+        bool sessions = !cards.empty() && !offline;
+#if defined(_WIN32)
+        if (bound_rank::active) sessions = false;
+#endif
+        if (sessions) {
+            std::string why;
+            if (!rad::fleet::rank_view(&fleet, ppc_rank, cards,
+                                       rad::ppc::parse_card_list(std::getenv(rad::ppc::kEnvUsable)), &why)) {
+                RAD_ERR("%s: %s", path.c_str(), why.c_str());
+                return 2;
+            }
+            world = (int)cards.size();
+        } else {
+            if (fleet.models.size() != 1) {
+                RAD_ERR("%s: --ppc-rank %d: %s does not list the job's cards, and the file names %zu models",
+                        path.c_str(), ppc_rank, rad::ppc::kEnvCards, fleet.models.size());
+                return 2;
+            }
+            fleet.models[0].cfg.ppc_rank = ppc_rank;
+            /* The file's card numbers are the ones one process counts; this rank's is the supervisor's
+             * to say. */
+            if (const char* card = std::getenv(rad::ppc::kEnvRankCard); card && *card)
+                rad::fleet::keep_rank_card(&fleet, std::atoi(card));
         }
-        fleet.models[0].cfg.ppc_rank = ppc_rank;
-        /* The job link first (core/ppc/ctl.h), before the fleet builds the server: the server
-         * refuses media per request when a link is up (server.cpp), and the engine finds the link
-         * made. */
+        /* The models named by repository: the supervisor fetched them once for every rank. */
+        for (rad::fleet::ModelEntry& m : fleet.models)
+            rad::ppc::hand_model(&m.cfg, m.name, std::getenv(rad::ppc::kEnvModels));
+        /* The job link first (core/ppc/ctl.h), before the fleet builds the server: the fleet and the
+         * engine find it made. */
         if (!check) {
             const char* job = std::getenv(rad::ppc::kEnvJob);
             if (!job || !*job) {
@@ -318,7 +449,7 @@ static int radiance_main(int argc, char** argv, rad::ppc::RankLink& rank_link) {
                         rad::ppc::kEnvJob);
                 return 2;
             }
-            if (const int ls = rank_link.start(job, ppc_rank, fleet.models[0].cfg.tp); ls < 0) {
+            if (const int ls = rank_link.start(job, ppc_rank, world); ls < 0) {
                 RAD_ERR("process-per-card: rank %d could not join job %s: %s", ppc_rank, job,
                         rad_strerror(ls));
                 return 2;
@@ -338,8 +469,12 @@ static int radiance_main(int argc, char** argv, rad::ppc::RankLink& rank_link) {
             }
 #endif
         }
+        if (ppc_rank > 0 && !check && sessions) return rad::fleet::follow(fleet);
         if (ppc_rank > 0 && !check) {
             rad::Config fc = fleet.models[0].cfg;
+            /* What the leader's fleet gives its engine: the reserves, and the card they name. */
+            fc.card_headroom_mib = rad::fleet::card_headroom_for(fleet, fleet.models[0]);
+            if (!fc.card_headroom_mib.empty()) fc.devices.assign(1, 0);
             if (!rad::resolve_hf_model(fc)) return 1;
             rad::Engine follower(std::move(fc));
             auto watch = std::make_unique<rad::StallWatch>("startup", 120000);
@@ -414,13 +549,72 @@ static int radiance_main(int argc, char** argv, rad::ppc::RankLink& rank_link) {
         return 0;
     }
 
-    /* An offline mode (KL scoring, calibration, the diagnose workload) or the graph dump runs one
-     * engine to its end and serves nothing; every other configuration is served by the fleet. */
-    bool offline = false;
-    for (const rad::fleet::ModelEntry& m : fleet.models)
-        offline |= m.cfg.kld() || m.cfg.calib() || m.cfg.diagnose_mode() || m.cfg.debug_graph;
     if (!offline) {
+#if defined(_WIN32)
+        if (by_auto) rad::ppc::one_check.room = chosen.check_room;
+#endif
         const int rc = rad::fleet::run(fleet);
+#if defined(_WIN32)
+        if (rc != 0 && rad::ppc::one_check.over() && !rad::fleet::stop_requested()) {
+            /* The start had the exact figure and pinned nothing (ppc/auto.h, OneCheck). The figure is kept, so
+             * the next start takes the right shape at once. */
+            rad::ppc::PlanFigures exact;
+            exact.shape = "one";
+            exact.world = jobs.front().tp;
+            exact.admitted = true;
+            exact.pins = rad::ppc::one_check.pins;
+            exact.kv_pins = rad::ppc::one_check.kv;
+            exact.spare_pins = rad::ppc::one_check.spare;
+            const bool written = rad::ppc::plan_keep(plan_file, exact);
+            /* What the next start of this file will choose, with what was written. */
+            const bool next_splits = rad::ppc::choose_start(jobs, facts, {}, [&](rad::ppc::PlanFigures* f, std::string*) {
+                *f = exact;
+                return written;
+            }).choice.shape == rad::ppc::Shape::Split;
+            const rad::ppc::StartChoice now = rad::ppc::choose_planned(jobs.front(), facts, exact);
+            RAD_WARN("process-per-card: auto counted on one process pinning %s (%s), and the model needs %s of the %s "
+                     "it may pin: nothing was pinned, and this launch goes on with one process per card",
+                     rad::ppc::gib_text(chosen.choice.pins).c_str(),
+                     chosen.kept_unix_s > 0 ? "a kept plan" : chosen.in.planned ? "its plan" : "an estimate",
+                     rad::ppc::gib_text(now.choice.pins).c_str(), rad::ppc::gib_text(now.choice.room).c_str());
+            /* This process has the GPU runtime loaded and keeps it: each rank's plan counts what that holds. */
+            std::vector<rad::StayedCard> stayed;
+            std::vector<std::string> bdfs;
+            for (int d = 0; d < rad_dev_count(); ++d) bdfs.push_back(rad::dev_pci_address(d));
+            const std::vector<rad::VramHolders> held = rad::read_vram_holders(bdfs);
+            for (int d = 0; d < (int)bdfs.size(); ++d) {
+                RadDeviceProps p{};
+                if (rad::device_is_host() || rad::dev_integrated(d) || rad_dev_props(d, &p) < 0) continue;
+                if (!held[(size_t)d].known) {
+                    RAD_WARN("process-per-card: card %d (%s): what this first process still holds of it could not "
+                             "be read; the ranks' plans go by the free reading alone", d, bdfs[(size_t)d].c_str());
+                    continue;
+                }
+                const int64_t self = held[(size_t)d].self;
+                stayed.push_back({ bdfs[(size_t)d], self, std::max<int64_t>(p.vram_bytes - p.vram_free - self, 0) });
+                RAD_INFO("process-per-card: card %d (%s): this first process still holds %.1f MiB of it until it "
+                         "exits; the rank's plan counts that. %s", d, bdfs[(size_t)d].c_str(),
+                         (double)self / (1 << 20),
+                         next_splits ? "The next start holds none"
+                                     : "The next start cannot go by this one's figures and can hold as much again");
+            }
+            _putenv_s(rad::ppc::kEnvStayed, rad::stayed_text(stayed).c_str());
+            take_shape(true, now.text());
+            rad::ppc::Handover turn;
+            turn.stopped = rad::fleet::stop_requested;
+            turn.reload = rad::fleet::take_reload;
+            /* A journal named as one file is rank 0's from here on. */
+            rad::stoplog::finish("this launch goes on with one process per card; rank 0 keeps the journal");
+            return rad::ppc::supervise(argc, argv, jobs, path, &turn);
+        }
+#endif
+        /* Brilliance, PPC-1: every model has left; now the follower processes may. After a failure
+         * they leave on the supervisor's abort. */
+        if (rad::ppc::Ctl* job = ppc_rank == 0 ? rad::ppc::link_ctl() : nullptr;
+            job && std::getenv(rad::ppc::kEnvCards)) {
+            if (rc == 0 && !job->aborted()) rad::ppc::leader_stopped(*job);
+            rad::ppc::rank_leaving(*job, rc != 0);
+        }
         /* Brilliance: the stop journal's last record from the server's own code (util/stoplog.h);
          * its CLOSE at exit follows, then the runtime libraries unload. */
         rad::stoplog::note("process.main_return", "status %d", rc);
@@ -432,16 +626,12 @@ static int radiance_main(int argc, char** argv, rad::ppc::RankLink& rank_link) {
         std::_Exit(rc);
 #endif
     }
-    if (fleet.models.size() != 1) {
-        RAD_ERR("%s: an offline mode or the graph dump runs one model; the file names %zu",
-                path.c_str(), fleet.models.size());
-        return 2;
-    }
 
     rad::Config cfg = std::move(fleet.models[0].cfg);
     /* Brilliance: the per-card reserves the fleet's load gives a served model (memory. and the
      * model's own card-headroom-mib); an offline run has no fleet, and went without them. */
     cfg.card_headroom_mib = rad::fleet::card_headroom_for(fleet, fleet.models[0]);
+    if (ppc_rank >= 0 && !cfg.card_headroom_mib.empty()) cfg.devices.assign(1, 0);
     if (cfg.proceed_incompatible) rad::Engine::print_unsupported_banner();
 
     if (!rad::resolve_hf_model(cfg)) return 1;   /* a repo id: fetched, and `model` points at it */

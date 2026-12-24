@@ -13,6 +13,8 @@
 #include <hip/hip_runtime.h>
 #include "ktqi.h"
 #include "ktqi_decode.h"
+#include "ktqi_pin.h"
+#include "ktqr4d_dev.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +29,7 @@ static uint64_t RNG = 0x5DEECE66Dull;
 static uint32_t rnd() { RNG ^= RNG << 13; RNG ^= RNG >> 7; RNG ^= RNG << 17; return (uint32_t)(RNG >> 16); }
 
 static const RadKernelInfo *RF = nullptr, *RA = nullptr;
+static void (*PIN)(int, int64_t) = nullptr;
 static int FAILS = 0;
 
 static RadTensor tensor(void* d, uint32_t dt, int64_t r0, int64_t r1) {
@@ -47,6 +50,7 @@ int main(int argc, char** argv) {
         if (!std::strcmp(at(i)->name, "ktqi_gemm_nt_a8")) RA = at(i);
     }
     if (!RF) { std::fprintf(stderr, "no ktqi_gemm_nt\n"); return 2; }
+    PIN = (void (*)(int, int64_t))dlsym(h, "ktqi_test_pin");
     std::printf("ktqi %s -- test_r16\n", inf()->version);
     struct Case { int N, K; const char* rate; const char* cb; };
     // a head-shaped N (rows / 8 a multiple of 16), the trunk's K; mad at K4, K2.5, K7 (the head) and K6.5
@@ -127,13 +131,17 @@ int main(int argc, char** argv) {
         };
         const bool mad = cb == KTQI_CB_MAD;
         for (int ai = 0; ai < (mad && RA ? 2 : 1); ++ai)
-        for (int T : { 1, 3, 4, 8, 16, 17, 600 })
+        for (int T : { 1, 3, 4, 8, 16, 17, 96, 128, 600 })
             for (uint32_t ydt : { (uint32_t)RAD_F32, (uint32_t)RAD_BF16 }) {
                 if (!mad && (T == 3 || T == 8)) continue;
                 const char* act = ai ? "a8g128" : "f16";
                 int rc1, rc2;
-                // a8g128 at 600 rows: the natural record takes the A8 path, the R16 one the f16 path -> compare with f16's
+                // a8g128 at 600 rows: natural takes A8 while R16 takes f16 nt_pass (raw == 0), so pin T2 off on RF
+                // to compare nt_pass (DQ) byte-for-byte; f16 at 600 rows still verifies T2 natural vs R16 byte-exact.
+                const bool pin_t2 = ai != 0 && T >= KTQR4D_T2_MIN;
+                if (pin_t2 && PIN) PIN(KTQI_PIN_T2_OFF, 1);
                 const auto yn = run(ai && T <= 16 ? RA : RF, T, ydt, KTQI_DT_TILES, ai && T <= 16 ? act : "f16", &rc1);
+                if (pin_t2 && PIN) PIN(KTQI_PIN_T2_OFF, 0);
                 const auto yr = run(ai ? RA : RF, T, ydt, KTQI_DT_TILES_R16, act, &rc2);
                 const size_t es = ydt == RAD_F32 ? 4 : 2;
                 long bad = 0;

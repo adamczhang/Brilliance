@@ -1,0 +1,93 @@
+# The shape each shipped profile takes on the test machine: one process, or one process per card.
+# tests/ppc_choose_test.cpp holds every profile for two or more cards to its row; a new one needs a row.
+#
+# decided by  settings: the pools, or the most the settings can come to, say it without a plan
+#             plan: they do not, and a no-load plan's figure (next column) does. It holds for the pools and
+#             tier of the column after it: when those change, plan again (serve.ps1 <profile> -Advise)
+#             profile: the profile sets process-per-card itself
+#             file: one process per card would refuse the file, so it stays one process
+# source      printed: from `serve.ps1 <profile> -Advise`, 2026-12-23; worked out: the rule on the settings, or the
+#             figure of a profile with the same model size, pools and tier
+#
+# profile	shape	decided by	would pin, GiB	pools and tier, GiB	source
+deepseek41-2card-oneproc	one	plan	41.68	40	printed
+deepseek41-2card	split	profile	-	-	the profile
+deepseek41-4card-heat36	split	settings	-	-	worked out
+deepseek41-4card-wave4	split	settings	-	-	worked out
+ernie55-2card-iqr	one	plan	44.47	42	printed
+ernie55-4card-iq3rs-dspark	one	plan	20.35	20	printed
+ernie55-4card-iq3rs-ppc-dspark	split	profile	-	-	the profile
+ernie55-4card-ppc	split	settings	-	-	worked out
+ernie55-4card	one	plan	20.35	20	worked out
+ernie55-u21-2card-verify3	one	plan	41.83	40	worked out
+ernie55-u21-2card	one	plan	41.83	40	printed
+deepseek41-2card-pearcenator	split	profile	-	-	the profile
+deepseek41-2card-wave4	split	profile	-	-	the profile
+deepseek41-4card-bakon3	split	settings	-	-	worked out
+deepseek41-4card-pearcenator	split	settings	-	-	printed
+deepseek41-4card-pearcenator-v2	split	profile	-	-	the profile
+deepseek41-4card-pool36	split	settings	-	-	printed
+flashnext-pp2tp2	one	settings	-	-	worked out
+hy4-2card-m300-batch2048-legacy	one	settings	-	-	worked out
+nemochonk-flash-4card-mtp	one	profile	-	-	the profile
+nemochonk-flash-4card	one	profile	-	-	the profile
+nemochonk-flash-iq3r-4card	one	profile	-	-	the profile
+nemochonk-flash-pruned-iq3r-gptq-4card	split	profile	-	-	the profile
+nemochonk-nano-iq2r-xl-df2-2card	one	profile	-	-	the profile
+nemochonk-flash-pruned-4card	split	profile	-	-	the profile
+nemochonk-nano-ktq-2card-mtp	one	profile	-	-	the profile
+nemochonk-nano-ktq-2card	one	profile	-	-	the profile
+qwen4-35b-pp2tp2	one	settings	-	-	worked out
+flashnext-2card-512k	one	settings	-	-	worked out
+flashnext-2card-depth3	one	settings	-	-	worked out
+flashnext-2card-looper	one	settings	-	-	worked out
+flashnext-2card	one	settings	-	-	worked out
+flashnext-4card-looper	one	settings	-	-	worked out
+flashnext-4card	one	settings	-	-	worked out
+glm53-flash-4card-ppc-decode-mtp	split	settings	-	-	worked out
+glm53-flash-4card-ppc-decode	split	settings	-	-	worked out
+glm53-flash-4card-ppc	split	settings	-	-	worked out
+glm53-flash-4card	one	plan	21.16	20	worked out
+gpt-oss-120b-iq4r-v4-4card	one	settings	-	-	worked out
+hy4-2card-m300-batch2048-verify3	one	settings	-	-	worked out
+hy4-2card-m300-batch2048	one	settings	-	-	worked out
+hy4-2card-m300-verify3	one	settings	-	-	worked out
+hy4-2card-m300	one	settings	-	-	worked out
+hy4-2card	one	settings	-	-	worked out
+hy4-4card-dfly-u4	one	settings	-	-	worked out
+hy4-4card-m410	one	settings	-	-	worked out
+ling-sante-exl3-m300-2card-depth2	one	settings	-	-	worked out
+ling-sante-exl3-m300-2card	one	settings	-	-	worked out
+ling-sante-exl3-m300-4card	one	settings	-	-	worked out
+ling-sante-w4a8-2card-depth2	one	settings	-	-	worked out
+ling-sante-w4a8-2card	one	settings	-	-	worked out
+ling-sante-w4a8-4card	one	settings	-	-	worked out
+mistral-medium-35-4card-eagle	one	settings	-	-	worked out
+mistral-medium-35-4card-q4ks-eagle	one	settings	-	-	worked out
+mistral-medium-35-4card-vision	one	settings	-	-	worked out
+mistral-medium-35-4card	one	settings	-	-	worked out
+muse-glimmer-1.5-30b-2card	one	settings	-	-	worked out
+muse-glimmer-1.5-30b-ktq-2card-h700	one	settings	-	-	worked out
+muse-glimmer-1.5-30b-ktq-2card-m555	one	settings	-	-	worked out
+muse-glimmer-1.5-30b-ktq-2card	one	settings	-	-	worked out
+muse-glimmer-30b-2card	one	settings	-	-	worked out
+nemochonk-nano-2card	one	profile	-	-	the profile
+nemosand-nano-2card-long	one	profile	-	-	the profile
+nemosand-nano-2card-no-draft	one	profile	-	-	the profile
+nemosand-nano-2card	one	profile	-	-	the profile
+nemosand-nano-4card-no-draft	one	profile	-	-	the profile
+nemosand-nano-4card	one	profile	-	-	the profile
+nemotron-bolt-74b-2card-fixed	one	settings	-	-	worked out
+nemotron-bolt-74b-2card	one	settings	-	-	worked out
+ornith-1.5-122b-4card	one	settings	-	-	worked out
+qwen27-iq8r-2card	one	settings	-	-	worked out
+qwen36-35b-2card	one	settings	-	-	worked out
+qwen4-35b-2card-df2-fixed-ctl	one	settings	-	-	worked out
+qwen4-35b-2card-df2-fixed-q4p	one	settings	-	-	worked out
+qwen4-35b-2card-df2-fixed	one	settings	-	-	worked out
+qwen4-35b-2card-df2	one	settings	-	-	worked out
+qwen4-35b-iq4r-2card	one	settings	-	-	worked out
+qwen4-35b-iq6r-2card-mtp	one	settings	-	-	worked out
+qwen4-35b-iq8r-2card	one	settings	-	-	worked out
+qwen4-35b-iq8r-df2-2card	one	settings	-	-	worked out
+sandbox	one	file	-	-	worked out

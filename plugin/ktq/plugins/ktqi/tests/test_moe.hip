@@ -588,7 +588,7 @@ static void test_edge_cases_suite(bool strict, const char* mode_label) {
         Case c512_up = make_custom_case(40, 128, 256, l512, 3, 4, {255, 511}, 0, true, true, 0.0, nullptr);
         run_case("E ne512 sparse up decode", c512_up, strict, mode_label, &st, "decode", true);
     }
-    // r4dchain ceiling: M = 64 (<= KTQI_CHAIN_MAX_M) vs M = 65 (> KTQI_CHAIN_MAX_M) with top_k = 2 and chain = true.
+    // r4dchain ceiling: M = 64 (<= KTQI_MOE_CHAIN_MAX_M) vs M = 65 (> KTQI_MOE_CHAIN_MAX_M) with top_k = 2 and chain = true.
     {
         run_case("E M64 k2 chain", make_case(64, 128, 256, 8, 2, 64, 0, 1, 2, 16, 2), strict, mode_label, &st, nullptr, true);
         run_case("E M65 k2 chain", make_case(48, 128, 256, 8, 2, 65, 0, 1, 2, 16, 2), strict, mode_label, &st, nullptr, true);
@@ -747,7 +747,20 @@ static void test_edge_cases_suite(bool strict, const char* mode_label) {
     }
 }
 
-static void test_invariants_suite(bool strict, const char* mode_label) {
+// Brilliance: `fast_one_row` picks the sum of a one-row unit of down (BRILLIANCE_KTQI_FAST_ONE_ROW, moe.c). Off, the
+// default, decode and prefill agree bit for bit in f16 mode, as r0.7.4's test asked. On, upstream's 2e-3 bound.
+struct OneRowEnv {
+    std::string keep;
+    explicit OneRowEnv(bool fast) {
+        const char* e = std::getenv("BRILLIANCE_KTQI_FAST_ONE_ROW");
+        keep = e ? e : "";
+        set_env_opt("BRILLIANCE_KTQI_FAST_ONE_ROW", fast ? "1" : "0");
+    }
+    ~OneRowEnv() { set_env_opt("BRILLIANCE_KTQI_FAST_ONE_ROW", keep.c_str()); }
+};
+
+static void test_invariants_suite(bool strict, const char* mode_label, bool fast_one_row = false) {
+    const OneRowEnv one_row(fast_one_row);
     long n = 0;
     double worst_form_h = 0, worst_form_y = 0;
     for (int m : {64, 40, 8, 112}) {
@@ -770,7 +783,11 @@ static void test_invariants_suite(bool strict, const char* mode_label) {
                 set_env_opt("KTQI_MOE_FORM", nullptr);
                 bool form_ok = of.rc == RAD_OK;
                 if (strict) {
-                    form_ok &= of.h == base.h && of.y == base.y;
+                    /* h is bit-exact across decode/prefill. So is down's y with the default one-row sum; with
+                     * upstream's (fast_one_row) singleton decode units are within 2e-3 rel_rms of prefill WMMA. */
+                    const Err fy = cmp(of.y, base.y, c, c.D, true);
+                    form_ok &= of.h == base.h &&
+                               (of.y == base.y || (fast_one_row && !fy.nbad && !fy.zbad && fy.rel_rms() < 2e-3));
                 } else {
                     const Err fh = cmp(of.h, base.h, c, c.W, false);
                     const Err fy = cmp(of.y, base.y, c, c.D, true);
@@ -797,11 +814,76 @@ static void test_invariants_suite(bool strict, const char* mode_label) {
         }
     }
     if (strict) {
-        std::printf("B invariants [%s] (bit-exact): %ld checks over 4 rates x {3, 40} tokens x {gu, up}\n", mode_label, n);
+        std::printf("B invariants [%s] (%s): %ld checks over 4 rates x {3, 40} tokens x {gu, up}\n", mode_label,
+                    fast_one_row ? "fast one-row sum, decode y within 2e-3" : "bit-exact", n);
     } else {
         std::printf("B invariants [%s]: %ld checks (per-mode bit-exact; decode vs prefill worst rel_rms h %.3g, y %.3g)\n",
                     mode_label, n, worst_form_h, worst_form_y);
     }
+}
+
+// Brilliance: Hy4 m410's shapes on one of four cards (512 experts, top 16, a 384-column share, latent 1536). A token
+// alone and the same token as the first of a six-token pass (five drafts verified): with the default one-row sum its
+// expert rows are the same bits, which BRILLIANCE_EXACT_VERIFY's promise for hy4-4card-m410 rests on. With upstream's
+// sum they are only close; the rows that differ are counted, not failed.
+static void test_one_row_sum() {
+    const char* mode_raw = std::getenv("KTQI_MOE_MODE");
+    const std::string keep_mode = mode_raw ? mode_raw : "";
+    set_env_opt("KTQI_MOE_MODE", nullptr);   // auto, as served
+    set_env_opt("KTQI_MOE_FORM", nullptr);
+    for (int m : {64, 72}) {
+        RNG = 0x1E0410ull + (uint64_t)m;
+        const Case six = make_case(m, 384, 1536, 512, 16, 6, 1);
+        Case one = six;   // token 0's rows alone, by expert as the scatter sorts them
+        one.rt.n_tok = 1;
+        one.rt.sorted.clear();
+        std::vector<int64_t> at;
+        for (int64_t e = 0; e < six.rt.n_expert; ++e) {
+            one.rt.off[(size_t)e] = (int32_t)one.rt.sorted.size();
+            for (int32_t i = six.rt.off[(size_t)e]; i < six.rt.off[(size_t)e + 1]; ++i) {
+                const int32_t s = six.rt.sorted[(size_t)i];
+                if (s < 0 || s >= six.rt.top_k) continue;
+                one.rt.sorted.push_back(s);
+                at.push_back(i);
+            }
+        }
+        one.rt.off[(size_t)six.rt.n_expert] = (int32_t)one.rt.sorted.size();
+        one.rt.T = (int64_t)one.rt.sorted.size();
+        one.a.resize((size_t)one.D);
+        long shared = 0;
+        for (int64_t i : at)
+            for (int64_t e = 0; e < six.rt.n_expert; ++e)
+                if (i >= six.rt.off[(size_t)e] && i < six.rt.off[(size_t)e + 1])
+                    shared += six.rt.off[(size_t)e + 1] - six.rt.off[(size_t)e] > 1;
+        if (one.rt.T != six.rt.top_k || !shared) { fail("O one-row sum: the case shares no expert between tokens"); continue; }
+        DevRun r1[2], r6[2];
+        long rows_off[2] = {0, 0};
+        bool ran = true;
+        for (int fast = 0; fast < 2; ++fast) {
+            const OneRowEnv one_row(fast != 0);
+            r1[fast] = run_dev(one, false, false, nullptr, true);
+            r6[fast] = run_dev(six, false, false, nullptr, true);
+            ran &= r1[fast].rc == RAD_OK && r6[fast].rc == RAD_OK;
+            if (!ran) break;
+            for (size_t i = 0; i < at.size(); ++i) {
+                const size_t W = (size_t)six.W, D = (size_t)six.D, j = (size_t)at[i];
+                if (std::memcmp(&r1[fast].h[i * W], &r6[fast].h[j * W], W * 2) != 0)
+                    fail("O one-row sum: gate_up's row depends on its pass");
+                rows_off[fast] += std::memcmp(&r1[fast].y[i * D], &r6[fast].y[j * D], D * 2) != 0;
+            }
+        }
+        if (!ran) { fail("O one-row sum: launch"); continue; }
+        if (rows_off[0]) fail("O one-row sum: down's row depends on its pass with the default sum");
+        const Err e = cmp(r6[1].y, r6[0].y, six, six.D, true);
+        if (e.nbad || e.zbad || e.rel_rms() >= 2e-3) fail("O one-row sum: the fast sum is off by 2e-3 or more");
+        long vals = 0;
+        for (size_t i = 0; i < r6[0].y.size(); ++i) vals += r6[0].y[i] != r6[1].y[i];
+        std::printf("O one-row sum m%d: token alone vs in a pass of six, %ld of its %zu rows on a shared expert: default "
+                    "%ld rows differ, fast %ld; fast vs default: %ld of %zu values differ, rel_rms %.3g%s\n", m, shared,
+                    at.size(), rows_off[0], rows_off[1], vals, r6[0].y.size(), e.rel_rms(),
+                    vals ? "" : " (THE SWITCH SHOWED NO EFFECT)");
+    }
+    set_env_opt("KTQI_MOE_MODE", keep_mode.c_str());
 }
 
 // The int8 prefill form's wider units (ktqi_moe_rw_i8: gate_up 4 tiles a unit from a pass of 32 rows an expert on average)
@@ -2105,6 +2187,8 @@ static void test_down_gather_suite() {
     run_dng_case("DNG overflow replay M32",  64, 256, 512,   8, 4,  32, true,  true,  true,  4, true,  5e4f, 0);
     run_dng_case("DNG top_k9 no int32 wrap", 64, 256, 512,  18, 9,  24, true,  false, false, 0, true,  8e3f, 0);
     run_dng_case("DNG bm128 M256",           72, 1024, 512, 16, 4, 256, true,  true,  true,  4, true,  1.0f, 9);
+    // Finalize w32<8> 2048-wave cliff: M=2048, N=768 -> (2048+7)/8 = 256 WGs * 8 waves = 2048 waves -> padded to 257.
+    run_dng_case("DNG cliff fin w32 M2048",  48, 256, 768,   8, 2, 2048, true, false, false, 0, true,  1.0f, 5);
 
     set_env_opt("KTQI_MOE_MODE", nullptr);
     std::printf("D down_gather: %ld cases (incl. hc=4, shared, drops, overflow, bit-exact repeat); worst rel_rms y %.3g hc %.3g\n",
@@ -2186,6 +2270,15 @@ static void test_flash422b_suite() {
     check_flash_ws("F422B TP8 WS m48 tok4 auto", 48,  896, 1536, 512, 10, 4, nullptr, true);
     check_flash_ws("F422B TP8 WS m48 tok1 f16",  48,  896, 1536, 512, 10, 1, "f16",   true);
     check_flash_ws("F422B TP8 WS m48 tok4 i8",   48,  896, 1536, 512, 10, 4, "i8",    true);
+    // ne <= NTH find_unit fast path (ne=128 EP4, ne=64 EP8, ne=17 non-multiple of 32), kFuse1Chunk=16
+    // (K=1536 and K=2048 single-row FUSE_ROT up decode), MATS==1 moe_prep prefill (nrows>=8 and <8) +
+    // hoisted dn_suh, and moe_pass F16 DQ + nrows==1 DOT decode:
+    check_flash_ws("F422B EP4 ne128 tok1 auto",  48,  896, 1536, 128, 10, 1, nullptr, true);
+    check_flash_ws("F422B EP4 ne128 tok1 f16",   48,  896, 1536, 128, 10, 1, "f16",   true);
+    check_flash_ws("F422B EP4 ne128 tok4 f16",   48,  896, 1536, 128, 10, 4, "f16",   true);
+    check_flash_ws("F422B EP8 ne64 K2048 auto",  64,  512, 2048,  64,  8, 1, nullptr, true);
+    check_flash_ws("F422B ne17 non-mul32 auto",  48,  512, 1536,  17,  4, 2, nullptr, true);
+    check_flash_ws("F422B MATS1 prep pre i8",    48,  512, 1536,  16,  8, 40, "i8",   true);
 
     // TP8 WS K_down=896 BM=128 (rw=128) vs BM=64 bit-exact parity at T=1024 == 64*16.
     {
@@ -4499,6 +4592,10 @@ int main(int argc, char** argv) {
         test_values_suite(strict, active_mode.c_str());
         test_edge_cases_suite(strict, active_mode.c_str());
         test_invariants_suite(strict, active_mode.c_str());
+        if (strict) {
+            test_invariants_suite(true, active_mode.c_str(), true);
+            test_one_row_sum();
+        }
         test_refusals();
         if (active_mode == "i8") {
             test_i8_wide_units();
@@ -4511,6 +4608,8 @@ int main(int argc, char** argv) {
         test_values_suite(true, "f16");
         test_edge_cases_suite(true, "f16");
         test_invariants_suite(true, "f16");
+        test_invariants_suite(true, "f16", true);
+        test_one_row_sum();
         test_refusals();
         set_env_opt("KTQI_MOE_MODE", nullptr);
         test_multimode_suite();

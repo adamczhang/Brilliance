@@ -376,7 +376,15 @@ int Engine::run_encodes() {
             return RAD_E_STATE;
         }
         /* PPC followers replay this pass at its arena level and stage. */
-        if (seam_) RAD_TRY(seam_write(ppc::kCmdModel, b));
+        if (seam_) {
+            if (ppc_) {
+                ppc::SecEncoder e{};
+                RAD_TRY(rows_media());
+                RAD_TRY(sched_.encoder_record(&e));
+                for (size_t i = 1; i < seam_links_.size(); ++i) seam_links_[i]->pending.encoder(e);
+            }
+            RAD_TRY(seam_write(ppc::kCmdModel, b));
+        }
         /* kIssueModel: the pass only, with no sampler and no tiering tick. */
         issue_what_.store(kIssueModel, std::memory_order_release);
         step_batch_.store(b, std::memory_order_release);

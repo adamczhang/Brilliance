@@ -28,25 +28,23 @@
 # with the stager off.
 #
 # What the settings do (only those that differ from ernie55-4card are explained at length):
-#   process-per-card: true        a supervisor that never loads the GPU runtime, and four rank
+#   one process a card            chosen by the server (process-per-card: auto), as one process may not
+#                                 pin this pool: a supervisor that never loads the GPU runtime, and four rank
 #                                 processes (one a card, rank 0 serves HTTP and logs to -Log; rank r
 #                                 to <log without .log>.rank<r>.log). Stop it as any server:
 #                                 tools\stop-server.ps1 with the supervisor's process id.
 #   ppc-pin-limit-gib: 100        the most the job pins over its four processes (the limit set on
 #                                 the test machine). It only lowers: on a machine whose default (the
 #                                 ranks' caps, and Available RAM less the floor) is lower, that holds,
-#                                 with a warning. The job pins about 65.5 GiB.
+#                                 with a warning. The plan pins about 70.5 GiB.
 #   tp: 4                         attention and experts on every rank, the even default split.
 #   placement: expert_tiered      each rank's experts go to its card first (about 19.7 GiB a card),
 #   expert-profile:               hottest first, by ernie55-expert-profile.json (beside this file),
 #     ernie55-expert-profile.json as in ernie55-4card. Placement only: greedy output is
 #                                 bit-identical to index order.
-#   host-pool-mib: 65536          then to the pinned host pool, 16 GiB a rank. On the test machine
-#                                 each rank holds 13.82 GiB of experts in it, with nothing in RAM, on
-#                                 the drive or in the file's mapping. A smaller pool puts experts on
-#                                 the drive (or, with the file tier off, in the container's mapping):
-#                                 the startup report's tiers line names them, and win\serve.ps1
-#                                 ernie55-4card-ppc -Advise says what to set.
+#   host-pool-mib: 58368          14.25 GiB per rank. The plan put 12.9 GiB of experts
+#                                 per rank in the pool and none in the RAM store or on disk.
+#                                 Use -Advise to check the plan on your machine.
 #   expert-ram-mib: 0             no RAM store: nothing is copied from ordinary RAM at a step.
 #   weights-disk-tier: false      no file tier: with every expert on the card or pinned, its staging
 #                                 windows and its two VRAM layer buffers (about 0.84 GiB a card) are
@@ -55,8 +53,8 @@
 #                                 faster; see the known limit above.)
 #   max-model-len 16384 x 1       one request of up to 16,384 tokens, a bf16 KV cache.
 #   max-num-batched-tokens: 2048  prefill steps of up to 2,048 tokens.
-#   prefix-cache-mib: (unset)     the prefix cache's host tier is not carried between processes yet,
-#                                 so process-per-card refuses it; the prefix cache on the cards stays.
+#   prefix-cache-mib: (unset)     no host tier for the prefix cache: one process a card carries it, but this
+#                                 profile was not measured with it. The prefix cache on the cards stays.
 #   expert-split: (unset)         at TP4 ERNIE's port splits the routed experts by width here too (every rank
 #                                 attends and nothing is on the drive tier), which makes each rank read much
 #                                 more of the container at start; expert-split: 128,128,128,128 gives whole
@@ -67,12 +65,13 @@
 #   draft-window: adaptive        0.4.1), up to 7 drafts a step, each request's window following its
 #                                 acceptance and the measured step cost. Checked on the test machine
 #                                 (2026-12-06, four cards, these settings with
-#                                 gpu-headroom-mib: 1120, as ernie55-4card-ppc-b32): greedy text and
+#                                 gpu-headroom-mib: 1120): greedy text and
 #                                 log-probabilities identical to one process on the golden prompts
 #                                 (10 of 10); SUPPORT.md has the speeds. On since 0.4.2.
 #   shard-trunk: on               the drafter's trunk and attention split over the ranks, as in the
 #   shard-attn: on                checked run; with both off this layout is refused at plan.
-#   deterministic: true           placement is fixed at load (process-per-card requires it).
+#   deterministic: false          adjust expert placement to demand. Greedy text can change.
+#                                 Without it they move by use, as in one process; not measured here.
 #   prefill-stage: on             runs the prefill stager on this fixed placement: two layers' share
 #                                 of the pinned experts (643 MiB a card, out of the experts' VRAM:
 #                                 about 101 experts a rank move to the pool) is a ring a prompt step
@@ -80,8 +79,8 @@
 #                                 1,024 tokens, decode among them, read in place as before. Output is
 #                                 bit-identical with it off; off, prefill is about 3 times slower
 #                                 (about 347 tok/s at 2K) and decode about 2.6% faster (27.5).
-#   tp-wire: exact, p2p: off      the collectives carry exact bf16 through pinned host memory (the
-#                                 only wire process-per-card carries).
+#   tp-wire: exact, p2p: off      the collectives carry exact bf16 through pinned host memory (a one-card
+#                                 process cannot reach a peer card, so p2p: on is refused).
 #   override-chat-template        the container carries no chat template; the repository's
 #                                 ernie55-chat-template.jinja is required. Point it at where it is.
 #   kernels: libr4d               the card kernels.
@@ -89,13 +88,8 @@
 # Speeds: README's "Recommended models" (the others column) and SUPPORT.md, which name the
 # measurements. Listening about 33 s after the start from a warm file cache (2026-12-06).
 #
-# Host memory (measured on the test machine): the job pins about 65.5 GiB (four 16 GiB pools, each
-# rank's checkpoint shard and mailboxes) and its admission plans for about 79.5 GiB at its peak (the
-# pools, 8 GiB for the leader and 2 GiB for each follower); the job is refused before anything is
-# pinned if its peak would leave less than 6 GiB available, and each rank's own start keeps the same
-# 6 GiB.
-# Available host memory fell from about 107 GiB idle to about 29 GiB at its lowest while it served
-# with the drafter on (2026-12-06; about 32 GiB without it). The stager adds no pinned memory.
+# Allow 91 GiB of available host RAM. The measured plan pinned 70.54 GiB in all
+# and projected a peak of 84.59 GiB before the 6 GiB safety reserve.
 # Close other large programs first.
 #
 #   .\serve.ps1 ernie55-4card-ppc
@@ -115,7 +109,6 @@ server:
   host: 127.0.0.1
   port: 8000
   kernels: libr4d_ernie55,libr4d
-  process-per-card: true
   ppc-pin-limit-gib: 100
 scheduler:
   load-timeout: 1200s
@@ -126,7 +119,7 @@ models:
     tp-wire: exact
     p2p: off
     placement: expert_tiered
-    host-pool-mib: 65536
+    host-pool-mib: 58368
     weights-disk-tier: false
     expert-ram-mib: 0
     max-num-seqs: 1
@@ -136,7 +129,7 @@ models:
     # brilliance-fetch-template: gostar77/ernie-5.5-flash-iq8r-dspark-radiance fa3a97b1a3ee093a904118d3a0632a1bac165f2e ernie55-chat-template.jinja
     num-speculative-tokens: 7
     draft-window: adaptive
-    deterministic: true
+    deterministic: false
     shard-trunk: on
     shard-attn: on
     prefill-stage: on

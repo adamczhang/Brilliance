@@ -21,10 +21,10 @@
 #include <stdint.h>
 #include "rad_abi.h"
 
-/* Decode and verify row ceiling for chained kernel forms (matches stock libr4d m64 GEMM ceiling
- * and covers multi-user speculative verify batches up to 64 rows); prefill above this stays plain. */
+/* Decode and verify row ceiling for chained dense kernel forms (covers multi-user speculative
+ * verify batches up to 128 rows under unbounded chaining); prefill above this stays plain. */
 #ifndef KTQI_CHAIN_MAX_M
-#define KTQI_CHAIN_MAX_M 64
+#define KTQI_CHAIN_MAX_M 128
 #endif
 
 /* Kernel template chain tag: `r4dchain` puts "r4dchain" into the mangled kernel symbol name so the
@@ -33,6 +33,7 @@ struct r4dchain     { static constexpr bool on = true; };
 struct R4dUnchained { static constexpr bool on = false; };
 
 #if !defined(__HIP__)
+__device__ __forceinline__ void r4d_chain_flush_scalar() {}
 __device__ __forceinline__ void r4d_chain_wait() {}
 __device__ __forceinline__ void r4d_chain_wait_vec() {}
 __device__ __forceinline__ void r4d_chain_done() {}

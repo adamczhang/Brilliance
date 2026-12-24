@@ -135,6 +135,7 @@ private:
     struct StateGroup { int32_t g = 0; int64_t width = 1; };
 
     void fini_extra();
+    void host_arrays(std::vector<StagedArray>* out) const;
     int  admit_locked();
     void release_locked(Job& j);
     const RadBatch* pick_pass_locked(int step);

@@ -61,7 +61,7 @@ std::vector<PlanFigures> ernie_ppc(int64_t pool_rank, int64_t unpinned_rank, boo
         f.job_known = true;
         f.job_ok = job_ok;
         f.job_pins = 4 * pool_rank;
-        f.job_peak = 4 * pool_rank + kLeaderMisc + 3 * kFollowerMisc;
+        f.job_peak = 4 * pool_rank + job_misc(4);
         f.job_left = 100 * G - f.job_peak;
         f.job_limit = 100 * G;
         f.job_why = job_ok ? "" : "over the job limit";
@@ -103,6 +103,19 @@ TEST(advise_figures_round_trip) {
     CHECK_EQ(g.ranks[1].ram, f.ranks[1].ram);
     CHECK_EQ(g.ranks[2].mapped, 5 * M);
     CHECK(!g.ranks[3].planned);
+    CHECK_EQ(g.kv_pins, (int64_t)-1);   /* unsaid */
+    CHECK(!has(plan_figures_json(f), "kv_pins"));
+    f.kv_pins = 3 * G;
+    CHECK(plan_figures_parse(plan_figures_json(f), &g, &err));
+    CHECK_EQ(g.kv_pins, 3 * G);
+    CHECK_EQ(g.spare_pins, (int64_t)0);
+    CHECK(!has(plan_figures_json(f), "spare_pins"));
+    CHECK(!has(plan_figures_json(f), "made_unix_s"));
+    f.spare_pins = G;
+    f.made_unix_s = 1766480000;
+    CHECK(plan_figures_parse(plan_figures_json(f), &g, &err));
+    CHECK_EQ(g.spare_pins, G);
+    CHECK_EQ(g.made_unix_s, (int64_t)1766480000);
     CHECK(!plan_figures_parse("{\"x\":1}", &g, &err));
     CHECK(!plan_figures_parse("not json", &g, &err));
     CHECK(!plan_figures_parse("{\"shape\":\"two\",\"ranks\":[]}", &g, &err));
@@ -119,7 +132,7 @@ TEST(advise_ernie_one_process_profile) {
     CHECK(o.verdict == Verdict::PpcAfterChanges);
     CHECK_EQ(o.suggest_pool_mib, (int64_t)65536);
     CHECK_EQ(o.est_pins, 64 * G);
-    CHECK_EQ(o.est_peak, 64 * G + kLeaderMisc + 3 * kFollowerMisc);
+    CHECK_EQ(o.est_peak, 64 * G + job_misc(4));
     CHECK(has(o.verdict_text, "expert-ram-mib: 0"));
     CHECK(has(o.verdict_text, "prefix-cache-mib: 0"));
     bool saw_unpinned = false, saw_refused = false;
@@ -210,7 +223,31 @@ TEST(advise_fits_one_process) {
     }
     o = advise_profile(in);
     CHECK(o.verdict == Verdict::OneProcess);
-    CHECK(has(o.verdict_text, "no speed"));
+    CHECK(has(o.verdict_text, "No expert streaming needed"));
+    CHECK(!has(o.verdict_text, "speed"));
+}
+
+TEST(advise_compare_staging_and_file_reads) {
+    AdviseIn in = red("tiers.yaml");
+    in.have_one = in.have_ppc = true;
+    in.one = ernie_one();
+    in.ppc = ernie_ppc(12 * G, 2 * G, true);
+    for (auto& r : in.one.ranks) r.ram = 2 * G;
+    CHECK(advise_profile(in).verdict == Verdict::OneProcess);
+    // An equal total can still require reads from the model file.
+    in.one.ranks[1].ram -= G;
+    in.one.ranks[1].drive = G;
+    const auto from_ram = advise_profile(in);
+    CHECK(from_ram.verdict == Verdict::Ppc);
+    CHECK(has(from_ram.verdict_text, "file-backed"));
+    in.ppc[2].ranks[0].ram = 0;
+    in.ppc[2].ranks[0].mapped = 2 * G;
+    CHECK(advise_profile(in).verdict == Verdict::OneProcess);
+    // The only admitted shape must win even if the refused plan pinned more.
+    in.one.admitted = false;
+    CHECK(advise_profile(in).verdict == Verdict::Ppc);
+    in.ppc[0].job_ok = false;
+    CHECK(advise_profile(in).verdict == Verdict::Neither);
 }
 
 /* A suggested pool past the job limit: not process per card. */

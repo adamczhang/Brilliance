@@ -1,0 +1,55 @@
+# Brilliance profile: Muse Glimmer 1.5 30B, keptn's KTQ-v1 M555 for faster single chats on two R9700s.
+# M555 uses a different quantization from the H650 file. Answer quality may differ.
+# Both use DFlash2, exact host-memory exchange, BF16 KV and the BF16 vision tower on the cards.
+# Up to eight requests share the cache. Each can use up to 1,048,576 tokens. On the pair below
+# the server reported capacity for 2,446,656 tokens in total.
+#
+#   .\serve.ps1 muse-glimmer-1.5-30b-ktq-2card-m555 -Bus 3,9 -Advise
+#   .\serve.ps1 muse-glimmer-1.5-30b-ktq-2card-m555 -Bus 3,9
+#
+# The model reasons at high by default. Use reasoning_effort low for shorter reasoning and allow
+# a few thousand output tokens for pictures and video. Avoid thinking_token_budget 0 with tools
+# because it can prevent a tool call.
+#
+# Checked on Windows, 2026-12-23, two Radeon AI PRO R9700s on buses 3 and 9, -400 MHz core,
+# -25% board power, -25 mV and 2518 MHz VRAM. Eight 256-token stories, one at a time, decoded
+# at 106.8 tok/s on M555 and 98.6 on H650. Median client time to first token was 142.1 ms
+# and 157.3 ms respectively. These figures apply to single chats.
+# Both passed Chat Completions, Responses and Messages, streaming, tool round trips, reasoning,
+# red and blue pictures, both video colour orders and eight concurrent chats. Audio returns 501.
+#
+# The model file: keptn/muse-glimmer-1.5-30b-ktq on Hugging Face (revision 16fc920c6f)
+# muse-glimmer-1.5-30b-ktq-v1-m555-dflash2.rad, 25.58 GiB (27,466,985,472 bytes), SHA-256
+# f1aa65a85c112cdf4e6cb96471d64d0f67df573fca8f27509328ae00ec776230
+# Use -Fetch to download the pinned file or set model below to a local copy. Brilliance selects
+# museglimmer_ktq, ktqi and libr4d_museglimmer automatically. The a8g128 file needs radiance-ktq
+# r0.7.5 or newer. The check used ktq-2.13.0-r0.7.7.
+#
+# LICENCE: Apache 2.0 and Meta's Muse Glimmer Usage Policy. You must follow the policy and
+# prevent others from using the model for its prohibited uses. Read TERMS-OF-USE.md before
+# serving others. The server provides /terms/licenses/apache-2.0 and /terms/licenses/muse-glimmer-usage-policy.
+# brilliance-fetch: keptn/muse-glimmer-1.5-30b-ktq 16fc920c6f5c94c0a53bae26ee6de13d23841b5d muse-glimmer-1.5-30b-ktq-v1-m555-dflash2.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+models:
+  muse-glimmer-1.5:
+    model: D:/models/hf/keptn/muse-glimmer-1.5-30b-ktq/muse-glimmer-1.5-30b-ktq-v1-m555-dflash2.rad
+    tp: 2
+    p2p: off
+    tp-wire: exact
+    max-num-seqs: 8
+    max-model-len: 1048576
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: auto
+    vision-tower-placement: vram
+    prefix-cache-mib: 4096
+    checkpoint-slots: 32
+    temp: 1.0
+    top-p: 0.95
+    top-k: 64
+    reasoning-effort: high
+    reasoning-effort-map: max=xhigh
+    default-max-tokens: 16384
+    max-tokens-cap: 16384

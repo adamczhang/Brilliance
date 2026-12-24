@@ -15,12 +15,13 @@ extern "C" {
 #define R4D_PRIO_MUSEGLIMMER 600
 /* Priority just above stock libr4d R4D_PRIO_ATTN_DECODE (70) for chained stock-op overrides. */
 #define R4D_PRIO_MUSE_ATTN            75
-/* Full-context (window=0) stock attn_paged gqa=16 priority: matches R4D_PRIO_MUSE_ATTN on
- * v2.11.0; lower below stock R4D_PRIO_ATTN_DECODE (70) in one line for bump-time A/B against
- * upstream full-context gqa=16 decode without touching window >= 1 rows. */
-#define R4D_PRIO_MUSE_ATTN_GQA16_FULL R4D_PRIO_MUSE_ATTN
-/* Below stock R4D_PRIO_ATTN_DECODE (70), above R4D_PRIO_ATTN_PREFILL (60) and WINDOW (50):
- * serves TP4 verify q_len 9..32 without overriding tuned stock gqa=8 q_len <= 8 decode. */
+/* Full-context (window=0, causal=1) stock attn_paged gqa=16/gqa=8 priorities: below stock v2.12.0
+ * chained R4D_PRIO_ATTN_DECODE (70). Because Radiance's kernel selector applies plugin_order before
+ * priority (stopping at the first matching plugin), yielding q_len <= 16 (gqa=16) and q_len <= 8
+ * (gqa=8) to stock libr4d under RADIANCE_HOME=/oot:/stock auto-load is enforced via explicit
+ * C_GE("q_len", 17) / C_GE("q_len", 9) constraints in r4d_rows.cpp. Windowed gqa=16/gqa=8 use
+ * R4D_PRIO_MUSE_ATTN (75) so stock unchained windowed kernels never break chaining. */
+#define R4D_PRIO_MUSE_ATTN_GQA16_FULL 65
 #define R4D_PRIO_MUSE_ATTN_GQA8       65
 
 /* KFD topology check helper (also tested directly by libr4d_museglimmer_claim_test). */
@@ -32,16 +33,25 @@ int r4d_rad_muse_qk_norm_rope_kv(const RadArgs* a, RadStream s);
 int r4d_rad_muse_sigmoid_mul(const RadArgs* a, RadStream s);
 int r4d_rad_muse_post_norm_add(const RadArgs* a, RadStream s);
 int r4d_rad_muse_sandwich_norm(const RadArgs* a, RadStream s);
+int r4d_rad_muse_sandwich_norm_rot(const RadArgs* a, RadStream s);
 
 int64_t r4d_rad_muse_attn_paged_gate_scratch(const RadArgs* a);
 int r4d_rad_muse_attn_paged_gate_gqa16_bf16(const RadArgs* a, RadStream s);
 int r4d_rad_muse_attn_paged_gate_gqa16_i8(const RadArgs* a, RadStream s);
 int r4d_rad_muse_attn_paged_gate_gqa8_bf16(const RadArgs* a, RadStream s);
 int r4d_rad_muse_attn_paged_gate_gqa8_i8(const RadArgs* a, RadStream s);
+int r4d_rad_muse_attn_paged_gate_rot_gqa16_bf16(const RadArgs* a, RadStream s);
+int r4d_rad_muse_attn_paged_gate_rot_gqa16_i8(const RadArgs* a, RadStream s);
+int r4d_rad_muse_attn_paged_gate_rot_gqa8_bf16(const RadArgs* a, RadStream s);
+int r4d_rad_muse_attn_paged_gate_rot_gqa8_i8(const RadArgs* a, RadStream s);
 int r4d_rad_muse_attn_paged_gate_tree_gqa16_bf16(const RadArgs* a, RadStream s);
 int r4d_rad_muse_attn_paged_gate_tree_gqa16_i8(const RadArgs* a, RadStream s);
 int r4d_rad_muse_attn_paged_gate_tree_gqa8_bf16(const RadArgs* a, RadStream s);
 int r4d_rad_muse_attn_paged_gate_tree_gqa8_i8(const RadArgs* a, RadStream s);
+int r4d_rad_muse_attn_paged_gate_tree_rot_gqa16_bf16(const RadArgs* a, RadStream s);
+int r4d_rad_muse_attn_paged_gate_tree_rot_gqa16_i8(const RadArgs* a, RadStream s);
+int r4d_rad_muse_attn_paged_gate_tree_rot_gqa8_bf16(const RadArgs* a, RadStream s);
+int r4d_rad_muse_attn_paged_gate_tree_rot_gqa8_i8(const RadArgs* a, RadStream s);
 int r4d_rad_muse_attn_qrow_tree_gqa16_bf16(const RadArgs* a, RadStream s);
 int r4d_rad_muse_attn_qrow_tree_gqa16_i8(const RadArgs* a, RadStream s);
 int r4d_rad_muse_attn_qrow_tree_gqa8_bf16(const RadArgs* a, RadStream s);
@@ -59,25 +69,63 @@ int  r4d_rad_muse_ar_host_init(const RadParam* p, int n_p, int rank, int world_s
 void r4d_rad_muse_ar_fini(void* inst);
 int  r4d_rad_muse_ar_post_norm_add(const RadArgs* a, RadStream s);
 int  r4d_rad_muse_ar_sandwich_norm(const RadArgs* a, RadStream s);
+int  r4d_rad_muse_ar_sandwich_norm_rot(const RadArgs* a, RadStream s);
 
-/* Shape hooks (pure host). */
+/* Shape and layout hooks (pure host). */
 int r4d_shape_muse_rope_table(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_qk_norm_rope_kv(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_sigmoid_mul(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_post_norm_add(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_sandwich_norm(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_muse_sandwich_norm_rot(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_attn_paged_gate(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_muse_attn_paged_gate_rot(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_attn_paged_gate_tree(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_muse_attn_paged_gate_tree_rot(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_attn_qrow_tree(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_attn_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_ar_post_norm_add(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_ar_sandwich_norm(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_muse_ar_sandwich_norm_rot(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_logit_softcap(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_logits_gemm_softcap(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_logit_rerank_bf16(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_layout_muse_logit_rerank_bf16(const RadParam* p, int n_p, int operand,
                                       const RadEncoding* enc, const int* sel,
                                       const RadTensor* planes, int n_sel, RadLayout* out);
+int r4d_layout_muse_attn_gate_rot(const RadParam* p, int n_p, int operand,
+                                  const RadEncoding* enc, const int* sel,
+                                  const RadTensor* planes, int n_sel, RadLayout* out);
+int r4d_relayout_muse_attn_gate_rot(const RadParam* p, int n_p, int operand,
+                                    const RadEncoding* enc, const int* sel,
+                                    const RadTensor* planes, int n_sel,
+                                    void* dst, int64_t dst_bytes);
+int r4d_unrelayout_muse_attn_gate_rot(const RadParam* p, int n_p, int operand,
+                                      const RadEncoding* enc, const int* sel,
+                                      const void* src, int64_t src_bytes,
+                                      const RadTensor* planes, int n_sel);
+int r4d_layout_muse_attn_gate_tree_rot(const RadParam* p, int n_p, int operand,
+                                       const RadEncoding* enc, const int* sel,
+                                       const RadTensor* planes, int n_sel, RadLayout* out);
+int r4d_relayout_muse_attn_gate_tree_rot(const RadParam* p, int n_p, int operand,
+                                         const RadEncoding* enc, const int* sel,
+                                         const RadTensor* planes, int n_sel,
+                                         void* dst, int64_t dst_bytes);
+int r4d_unrelayout_muse_attn_gate_tree_rot(const RadParam* p, int n_p, int operand,
+                                           const RadEncoding* enc, const int* sel,
+                                           const void* src, int64_t src_bytes,
+                                           const RadTensor* planes, int n_sel);
+int r4d_layout_muse_ar_sandwich_norm_rot(const RadParam* p, int n_p, int operand,
+                                         const RadEncoding* enc, const int* sel,
+                                         const RadTensor* planes, int n_sel, RadLayout* out);
+int r4d_relayout_muse_ar_sandwich_norm_rot(const RadParam* p, int n_p, int operand,
+                                           const RadEncoding* enc, const int* sel,
+                                           const RadTensor* planes, int n_sel,
+                                           void* dst, int64_t dst_bytes);
+int r4d_unrelayout_muse_ar_sandwich_norm_rot(const RadParam* p, int n_p, int operand,
+                                             const RadEncoding* enc, const int* sel,
+                                             const void* src, int64_t src_bytes,
+                                             const RadTensor* planes, int n_sel);
 
 #ifdef __cplusplus
 }  /* extern "C" */

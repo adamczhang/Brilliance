@@ -49,8 +49,8 @@
   safetensors do not hold (a codec, say) and is fetched, as upstream's hfget.sh does.
 
   A LISTED NAME THAT WOULD LAND OUTSIDE THE DESTINATION -- absolute, carrying a .. segment, holding
-  a control character, a '#' or a '?' (where curl would end the path and fetch another object), or
-  naming hfget's own manifest -- refuses the whole listing (exit 1), as
+  a control character, a '#' or a '?' (where curl would end the path and fetch another object), a
+  double quote, or naming hfget's own manifest -- refuses the whole listing (exit 1), as
   hfget.sh does: skipping it would leave a directory that reads as complete and is not.
 
   EVERY LFS FILE IS HASHED once it has arrived and compared with the sha256 the listing claims; a
@@ -190,6 +190,14 @@ foreach ($a in $aliasEntries) {
   }
 }
 $aliasFrom = @($aliasEntries | Where-Object { [string]$_.to -ieq $Repo } | ForEach-Object { [string]$_.from })
+# The names go into a URL and a path, so both are held to the hub's own characters (hfget.sh's rule).
+# -cnotmatch on \A..\z: '$' would let a trailing newline by.
+if ($Repo -cnotmatch '\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\z' -or $Repo.Contains('..')) {
+  [Console]::Error.WriteLine("hfget: invalid repo-id '$Repo' (owner/name is expected)"); exit 2
+}
+if ($Rev -cnotmatch '\A[A-Za-z0-9._/-]+\z' -or $Rev -match '^/|/\z' -or $Rev -eq '.' -or $Rev.Contains('..')) {
+  [Console]::Error.WriteLine("hfget: invalid revision '$Rev'"); exit 2
+}
 if (-not $Dest) {
   # radiance's own store for a repo id (core\hf_model.cpp, hf_default_download_dir), so a file
   # fetched here and a profile naming the repo find the same copy.
@@ -235,14 +243,18 @@ if (-not (Test-Path -LiteralPath $curl)) { [Console]::Error.WriteLine('hfget: cu
 
 $hub = 'https://huggingface.co'
 if ($env:HF_ENDPOINT) { $hub = $env:HF_ENDPOINT.TrimEnd('/') }
-# A control character in the token would end the curl config line and start another.
+# A quote, a backslash or a control character in the token would end the curl config line and start
+# another option, and no hub token holds one: refused by name, never sent altered (hfget.sh's rule).
 $token = ''
-if ($env:HF_TOKEN) { $token = $env:HF_TOKEN -replace '[\x00-\x1f]', '' }
+if ($env:HF_TOKEN) {
+  $token = $env:HF_TOKEN
+  if ($token -match '["\\\x00-\x1f\x7f]') { [Console]::Error.WriteLine('hfget: HF_TOKEN contains invalid characters'); exit 2 }
+}
 $headers = @{}
 $curlCfg = ''
 if ($token) {
   $headers['Authorization'] = "Bearer $token"
-  $curlCfg = 'header = "Authorization: Bearer ' + ($token -replace '\\', '\\' -replace '"', '\"') + '"' + "`n"
+  $curlCfg = 'header = "Authorization: Bearer ' + $token + '"' + "`n"
   # A UTF-8 BOM ahead of the config's first option makes curl reject it. Windows PowerShell's
   # Process.Start writes the preamble of Console.InputEncoding into a redirected stdin as it starts
   # the child (before anything can be written past it), and under code page 65001 that encoding has
@@ -306,6 +318,11 @@ while ($api) {
   # without setting $Matches.
   $link = @($resp.Headers['Link']) -join ', '
   if ($link -match '<([^>]*)>;\s*rel="next"') { $api = $Matches[1] }
+  # The token goes with every page, so the next one is asked of the hub alone (hfget.sh's rule), or of
+  # the mirror HF_ENDPOINT names, whose pages may carry the hub's own links.
+  if ($api -and -not ($api.StartsWith("$hub/", [StringComparison]::Ordinal) -or $api.StartsWith('https://huggingface.co/', [StringComparison]::Ordinal))) {
+    [Console]::Error.WriteLine('hfget: refusing pagination Link to non-HuggingFace URL'); exit 1
+  }
   $page++
   if ($page -gt 200) { [Console]::Error.WriteLine('hfget: listing did not terminate after 200 pages'); exit 1 }
 }
@@ -320,7 +337,9 @@ $bad = @($files | Where-Object {
   # curl ends a URL path at '#' or '?' and fetches the stripped name, a real object a listing can
   # name with its size and oid, so the bytes would land under a name nobody asked for (upstream
   # 444b851, hfget.sh's screen).
-  $p -match '[#?]'
+  # A double quote would end curl's quoted argument (Start-Curl) and start another; no Windows file
+  # name holds one.
+  $p -match '[#?"]'
 } | ForEach-Object { $_.path })
 if ($bad.Count -gt 0) {
   [Console]::Error.WriteLine("hfget: the listing names '$($bad -join ', ')', which does not land inside the destination")
@@ -787,7 +806,10 @@ function Start-Curl($job) {
   if ($downloadGate) { Assert-DownloadContinues }
   # One command line, quoted here: ProcessStartInfo takes the arguments as a single string. The
   # token goes on stdin (-K -), never here.
-  $cargs = @('-sSL', '--fail', '-C', '-')
+  # HTTPS alone, redirects included, unless HF_ENDPOINT names a plain http stand-in; and no globbing,
+  # so a listed name with a bracket or a brace is asked for as it is (hfget.sh's hf_curl).
+  $cargs = @('-sSL', '--fail', '--globoff', '-C', '-')
+  if ($hub -match '^https://') { $cargs += @('--proto', '=https', '--proto-redir', '=https') }
   if ($curlCfg) { $cargs += @('-K', '-') }
   $cargs += @('-o', "`"$($job.Local)`"", "`"$($job.Url)`"")
   # Not Start-Process: it cannot hand the child a pipe for stdin. The console and the standard
@@ -875,6 +897,13 @@ foreach ($p in $work) {
   if ($p.Act -eq 'keep') {
     Write-Output "  = $($e.Path)"
     Add-Content -LiteralPath $manTmp -Value ("{0}`t{1}" -f $e.Key, $e.Path) -Encoding ASCII
+    continue
+  }
+  # curl would write through a symbolic link, into whatever file it names (a dangling one too).
+  $link = Get-Item -LiteralPath $p.Local -Force -ErrorAction SilentlyContinue
+  if ($link -and $link.LinkType -eq 'SymbolicLink') {
+    [Console]::Error.WriteLine("hfget: refusing to write through symlink '$($p.Local)'")
+    $failed = $true
     continue
   }
   if ($p.Act -eq 'fresh') { Write-Output "  ~ $($e.Path) ($($p.Why), fetching it whole)" }

@@ -264,22 +264,43 @@ try {
   $absolute = '    expert-profile: "' + $heat.Replace('\', '/') + '"'
   Check ($r.Rc -eq 0 -and (Has $r.Out $absolute)) "service copy keeps the routing file: $($r.Out)"
   $r = Serve ($heatArgs + @('-Ppc'))
-  Check ($r.Rc -ne 0 -and (Has $r.Out 'bound Brilliance Runtime supervisor')) "service cannot bypass the supervisor: $($r.Out)"
+  Check ($r.Rc -eq 0 -and (Has $r.Out $absolute) -and (Has $r.Out "'BRILLIANCE_PPC=1'")) "a service serves it with one process a card: $($r.Out)"
 
-  # The two 36 GiB profiles resolve by short name and flag the larger pool before launch.
+  # A service runs with a copy of the profile away from its relative expert recording.
+  foreach ($leaf in 'ernie55-expert-profile.json', 'glm53-expert-profile.json', 'hy4-expert-profile.json') {
+    $file = Join-Path $experimental.FullName $leaf
+    [IO.File]::WriteAllText($file, '{}')
+    $bare = Join-Path $experimental.FullName 'bare.yaml'
+    [IO.File]::WriteAllText($bare, [IO.File]::ReadAllText($profile) + "    expert-profile: $leaf" + [Environment]::NewLine)
+    $r = Serve @($bare, '-Install', '-WhatIf', '-Exe', $Exe, '-Device', '2')
+    $absolute = '    expert-profile: "' + $file.Replace('\', '/') + '"'
+    Check ($r.Rc -eq 0 -and (Has $r.Out $absolute)) "service resolves bare $leaf in the original folder"
+  }
+  $flash = Join-Path $tmp 'nemochonk-flash-expert-profile.json'
+  [IO.File]::WriteAllText($heatYaml, [IO.File]::ReadAllText($heatYaml).Replace(
+      'ds41-1214-live-expert-profile-43l.json', 'nemochonk-flash-expert-profile.json'))
+  $r = Serve $heatArgs
+  Check ($r.Rc -ne 0 -and (Has $r.Out 'Missing expert-profile')) "missing Flash recording refused: $($r.Out)"
+  [IO.File]::WriteAllText($flash, '{}')
+  $r = Serve ($heatArgs + @('-Ppc'))
+  $absolute = '    expert-profile: "' + $flash.Replace('\', '/') + '"'
+  Check ($r.Rc -eq 0 -and (Has $r.Out $absolute)) "Flash service keeps its expert recording: $($r.Out)"
+
+  # The two historical 36 GiB names resolve by short name and flag the larger pool before launch.
   foreach ($variant in 'pool36', 'heat36') {
     $r = Serve @("deepseek41-4card-$variant", '-WhatIf', '-Exe', $Exe, '-Bus', '3,6,9,32')
-    Check ($r.Rc -eq 0 -and (Has $r.Out 'DeepSeek TP4 36 GiB') -and
-           (Has $r.Out 'nothing was started')) "36 GiB $variant warning and dry run: $($r.Out)"
+    Check ($r.Rc -eq 0 -and (Has $r.Out 'DeepSeek TP4 42 GiB host pool. Allow 80 GiB available RAM.') -and
+           (Has $r.Out 'nothing was started')) "42 GiB $variant warning and dry run: $($r.Out)"
   }
 
   $r = Serve @('deepseek41-4card-wave4', '-WhatIf', '-Exe', $Exe, '-Bus', '3,6,9,32')
-  Check ($r.Rc -eq 0 -and (Has $r.Out 'DeepSeek TP4 44 GiB') -and
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'DeepSeek TP4 52 GiB host pool. Allow 90 GiB available RAM.') -and
          (Has $r.Out 'nothing was started')) "DSpark warning and dry run: $($r.Out)"
   foreach ($cards in 2,4) {
     $buses = if ($cards -eq 2) { '3,9' } else { '3,6,9,32' }
     $r = Serve @("deepseek41-$($cards)card-pearcenator", '-WhatIf', '-Exe', $Exe, '-Bus', $buses)
-    Check ($r.Rc -eq 0 -and (Has $r.Out 'pearce_r4d,libr4d,spechub,libref') -and
+    $stack = if ($cards -eq 4) { 'pearce_r4d,libr4d,spechub,libavx,libref' } else { 'pearce_r4d,libr4d,spechub,libref' }
+    Check ($r.Rc -eq 0 -and (Has $r.Out $stack) -and
            (Has $r.Out 'nothing was started')) "Pearcenator TP$cards dry run: $($r.Out)"
   }
   foreach ($old in 'deepseek41-4card', 'deepseek41-4card-heat') {

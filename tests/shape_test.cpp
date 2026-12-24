@@ -7,6 +7,7 @@
 using namespace sched_fake;
 
 #include "gen/shape_driver.h"
+#include "gen_replica_check.h"
 #include "rad_plugin.h"
 
 #include <array>
@@ -19,6 +20,8 @@ using namespace sched_fake;
 #include <vector>
 
 using namespace rad;
+
+using gen_replica_check::crossed;
 
 namespace {
 
@@ -349,7 +352,7 @@ TEST(a_request_runs_cond_steps_latent_and_the_grid_levels) {
     const std::vector<float> sig = gen::shape_sigmas(4);
     int steps = 0;
     for (int i = 0; i < 1000; ++i) {
-        const RadBatch* b = f.drv.next(i);
+        const RadBatch* b = crossed(f.drv, i);
         if (!b) break;
         const RadShapeGenBatch* S = b->sgen_b;
         REQUIRE(S != nullptr);
@@ -408,7 +411,7 @@ TEST(dense_sampling_queries_every_point_once) {
     std::string why;
     CHECK_OK(f.drv.submit(std::move(r), &why));
     for (int i = 0; i < 100; ++i) {
-        const RadBatch* b = f.drv.next(i);
+        const RadBatch* b = crossed(f.drv, i);
         if (!b) break;
         if (b->gen == RAD_GEN_PASS_SQUERY) f.answer(b, 0.5f);
         CHECK_OK(f.drv.done());
@@ -448,7 +451,7 @@ TEST(a_field_without_a_surface_ends_after_its_first_level) {
     CHECK_OK(f.drv.submit(std::move(r), &why));
     int queries = 0;
     for (int i = 0; i < 1000; ++i) {
-        const RadBatch* b = f.drv.next(i);
+        const RadBatch* b = crossed(f.drv, i);
         if (!b) break;
         if (b->gen == RAD_GEN_PASS_SQUERY) {
             f.answer(b, -5.0f);   /* a sphere of negative radius: outside everywhere */

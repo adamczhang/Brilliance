@@ -14,6 +14,9 @@
 namespace rad {
 namespace gen {
 
+struct StagedRange { int64_t off = 0, bytes = 0; };
+struct StagedArray { const void* p = nullptr; int64_t bytes = 0; };
+
 struct IPassDriver {
     /* A device buffer the staged pass leaves for the host: `bytes` from the start of `buf` on
      * rank 0, copied to `host` behind the pass. Every rank holds the same values. */
@@ -21,6 +24,17 @@ struct IPassDriver {
         rad_buf buf   = RAD_NULL_HANDLE;
         int64_t bytes = 0;
         void*   host  = nullptr;
+    };
+
+    /* Brilliance: what the staged pass's batches point at, for a rank in another process
+     * (core/gen/replica.h). The staging, `bytes` at `host` and rank 0's copy of it at `dev`; the
+     * parts of it this pass wrote; and the arrays outside it that the plugin reads on the host. */
+    struct Staged {
+        const char* host = nullptr;
+        const char* dev = nullptr;
+        int64_t     bytes = 0;
+        std::vector<StagedRange> used;
+        std::vector<StagedArray> arrays;
     };
 
     virtual ~IPassDriver() = default;
@@ -31,6 +45,9 @@ struct IPassDriver {
     virtual const RadBatch* batch_for(int rank) const = 0;
     /* The runtime LoRA slot every row of the staged pass runs with, -1 for none. */
     virtual int32_t lora_slot() const { return -1; }
+    /* The staged pass, after next() and until done(); before the first pass, the staging alone.
+     * False for a driver that serves one rank only. */
+    virtual bool staged(Staged*) const { return false; }
     /* What the staged pass's results are, valid until done(). */
     virtual const std::vector<Readback>& readbacks() const = 0;
     /* The pass has run on every rank, its streams are drained and the readbacks have landed. */

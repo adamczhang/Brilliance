@@ -66,11 +66,11 @@ add_link_options("LINKER:/PDBALTPATH:%_PDB%")
 
 # Brilliance's own release: what the package name carries. The project() version stays radiance's,
 # the release this tree was taken from.
-set(BRILLIANCE_VERSION "2026.12.22" CACHE INTERNAL "Brilliance's release")
+set(BRILLIANCE_VERSION "2026.12.24" CACHE INTERNAL "Brilliance's release")
 # The upstream revision the port is on, as `git describe --tags` names it, and its commit; an upstream
 # merge moves it. Since the merge of upstream's main at 855c1b07 (2026-11-28) it is past v2.3.0.
 # The upstream release and exact commit integrated by the Windows build.
-set(BRILLIANCE_UPSTREAM "v2.12.0 45bdf760b6269c60f172a84ff5cad84107717569" CACHE INTERNAL
+set(BRILLIANCE_UPSTREAM "v2.13.0 fdf733d9307ee462d1ac270973b7b7c18fde8609" CACHE INTERNAL
     "the upstream tag and commit Brilliance is pinned to")
 
 # An install goes to Program Files\Brilliance unless the configure named a prefix; CMake's own
@@ -603,6 +603,9 @@ function(brl_windows_finalize)
   # executables get the manifest and the runtime DLLs too.
   if(RAD_BUILD_TESTS AND TARGET radiance)
     add_subdirectory("${CMAKE_SOURCE_DIR}/win/tests" "${CMAKE_BINARY_DIR}/win/tests")
+  endif()
+  if(RAD_BUILD_TESTS)
+    brl_keep_tests_local("${CMAKE_SOURCE_DIR}")   # win/cmake/BrillianceTests.cmake
   endif()
 
   _brl_collect_targets("${CMAKE_SOURCE_DIR}" _all)

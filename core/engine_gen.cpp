@@ -71,6 +71,11 @@ int Engine::gen_loop() {
          * BEFORE acquiring tp_lock because AudioDriver::next() can grow flex KV via
          * broker_->flex_grow() + TpCardPause (which would self-deadlock under tp_lock). */
         if (memory_fence_status() < 0) return stop(memory_fence_status());
+        /* PPC-1: a follower that failed, or the job's abort, whether or not there is work. */
+        if (const int fe = ppc_leader_check(); fe < 0) {
+            drain_ranks();
+            return stop(fe);
+        }
         const RadBatch* b = gen_->next(step);
         if (!b) {
             step_batch_.store(nullptr, std::memory_order_release);
@@ -98,6 +103,14 @@ int Engine::gen_loop() {
             return stop(ps);
         }
         for (auto& rk : ranks_) rk->ctx.set_gen_lora_slot(gen_->lora_slot());
+        if (seam_) {
+            int ss = ppc_ ? gen_send(b) : RAD_OK;   /* in one process the driver staged every rank */
+            if (ss >= 0) ss = seam_write(ppc::kCmdModel, b);
+            if (ss < 0) {
+                drain_ranks();
+                return stop(ss);
+            }
+        }
         issue_what_.store(kIssueModel, std::memory_order_release);
         step_batch_.store(b, std::memory_order_release);
         barrier_->arrive_and_wait();      /* release the ranks */

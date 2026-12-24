@@ -404,15 +404,16 @@ inline int MuseTowerKTQ::declare(RadBuilder* b, const RadModelMeta* m, const Rad
         l.full = full[(size_t)i] != 0;
         l.max_seg = l.full ? ctx->max_enc_patches : win_seg;
     }
+    const RadWeightGroup grp_enc = grp_layer(first_group + (int)depth);
     lw_post = bw(nm.f("v.lnpost.weight"), nm.ckpt("model.vision_tower.ln_post.weight"), { width },
                  grp_model());
     lb_post = bw(nm.f("v.lnpost.bias"), nm.ckpt("model.vision_tower.ln_post.bias"), { width },
                  grp_model());
-    RAD_ARCH_TRY(a1.weights(b, nm, "v.mlp.fc1", proj_ff, out_hidden, grp_model(),
+    RAD_ARCH_TRY(a1.weights(b, nm, "v.mlp.fc1", proj_ff, out_hidden, grp_enc,
                             { nm.ckpt("model.vision_adapter.fc1.weight") }));
-    RAD_ARCH_TRY(a2.weights(b, nm, "v.mlp.fc2", proj_ff, proj_ff, grp_model(),
+    RAD_ARCH_TRY(a2.weights(b, nm, "v.mlp.fc2", proj_ff, proj_ff, grp_enc,
                             { nm.ckpt("model.vision_adapter.fc2.weight") }));
-    RAD_ARCH_TRY(proj.weights(b, nm, "v.proj", n_embd, proj_ff, grp_model(),
+    RAD_ARCH_TRY(proj.weights(b, nm, "v.proj", n_embd, proj_ff, grp_enc,
                               { nm.ckpt("model.vision_projection.weight") }));
     if (!w_patch || !w_pos || !lw_pre || !lb_pre || !lw_post || !lb_post) return RAD_E_INVAL;
 

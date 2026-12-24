@@ -25,7 +25,8 @@
 #                                 built on Windows.
 #   ngram-placement: disk         the 60.24 GiB Engram tables stay in the container's file mapping;
 #                                 each step reads the rows it needs on the host, prefetched.
-#   mm-max-patches: 0             text only: the vision tower is not served.
+#   mm-max-patches: 4096          pictures and video with the vision tower in pinned host RAM.
+#   ngram-warm: true              cache the 60.24 GiB table at startup if the host has room.
 #   kernels: libr4d,libavx,spechub  the card kernels, the host library, and the drafter's coupling.
 #
 # Pipelined prefill, on by default since 0.3.3 (the brilliance-env line below): each 4,096-row
@@ -80,5 +81,7 @@ models:
     draft-depth-load-from: 1
     draft-suffix: on
     ngram-placement: disk
-    mm-max-patches: 0
+    mm-max-patches: 4096
+    vision-tower-placement: ram
+    ngram-warm: true
     deterministic: true

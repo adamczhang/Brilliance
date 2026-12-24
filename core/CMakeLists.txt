@@ -74,9 +74,11 @@ target_link_libraries(rad_json PRIVATE rad_vendor_yyjson rad_simd)
 target_link_libraries(rad_core PUBLIC rad_json)
 target_compile_definitions(rad_core PUBLIC RAD_VERSION="${PROJECT_VERSION}")
 # Brilliance: the rank stop gate (Engine::rank_loop), for engine_e2e_test's stop-after-release
-# cases. Host test builds only: packages come from the HIP build (win/package.ps1), which never has it.
+# cases, and an arena level that will not bind (engine_bringup.cpp) and a device without virtual
+# memory (device/host.cpp), for ppc_parity_test.
+# Host test builds only: packages come from the HIP build (win/package.ps1), which never has it.
 if(RAD_BUILD_TESTS AND NOT RAD_HIP_FOUND)
-  set_property(SOURCE engine.cpp APPEND PROPERTY COMPILE_DEFINITIONS RAD_ENABLE_RANK_STOP_TEST_HOOK)
+  set_property(SOURCE engine.cpp engine_bringup.cpp device/host.cpp APPEND PROPERTY COMPILE_DEFINITIONS RAD_ENABLE_RANK_STOP_TEST_HOOK)
 endif()
 target_include_directories(rad_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}

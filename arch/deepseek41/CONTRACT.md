@@ -6,6 +6,9 @@ DSpark drafter). Brilliance's own adaptation of the earlier PR #266 tree, which 
 describe, was replaced by it in the merge of upstream's main at 855c1b07. What stays Brilliance's is how the model is placed on Windows cards and host memory.
 
 For current 1214 profiles, see [Windows placement and measurements](../../win/SUPPORT.md#deepseek-v41-flash-1214-iqr-v4-u2fast).
+The 1214 program is upstream 2.13.0's. At two and four cards, a file whose layers are all trellis experts with an even count at every
+rate also takes Brilliance's fused steps and its expert order, which deals each rate's experts to the cards in pairs by heat. Any other
+1214 file runs upstream's program.
 The 1017 layouts below are historical and predate the 1214 DSpark recommendation.
 
 ## Historical 1017 container

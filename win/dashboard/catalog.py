@@ -35,11 +35,12 @@ PIPELINE = re.compile(r"^[ \t]*#[ \t]*brilliance-env[ \t]*:.*\bRADIANCE_PIPE_REQ
 # tools/serve-pipe.ps1 starts a pipeline profile as two stages (RADIANCE_PIPE_STAGE=0/2 and 1/2), each on the
 # profile's own tp cards, so it uses stages x tp GPUs.
 PIPE_STAGES = 2
-PROCESS_PER_CARD = re.compile(r"^  process-per-card:\s*(true|yes|on|1)\b", re.M | re.I)
+PROCESS_PER_CARD = re.compile(r"^  process-per-card:\s*(true|false)\b", re.M | re.I)
 
 HOST_RAM_FLOOR_MIB = 6144  # core/place/host_admit.h kHostRamFloor; core/ppc/job.h kDefaultFloor
 HOST_MISC_MIB = 8192  # core/place/host_admit.h kHostMiscAllowance; core/ppc/job.h kLeaderMisc
 PPC_FOLLOWER_MISC_MIB = 2048  # core/ppc/job.h kFollowerMisc
+PPC_ROWS_MIB, PPC_FOLLOWER_ROWS_MIB = 32, 8  # core/ppc/job.h kRowsDownBytes, kRowsUpBytes
 
 
 # The engine's machine report schema (core/ppc/supervise.h kReportSchema, kReportMajor). A report without
@@ -223,7 +224,8 @@ def profile_gpus(tp, pipeline):
         cards = 1
     return cards * (PIPE_STAGES if pipeline else 1)
 NON_CHAT = {"embeddinggemma2": "Embeddings", "nemotron-rerank": "Reranking", "qwen3-asr": "Speech to text",
-            "qwen-image": "Images", "flux3-klein": "Images", "sdxl": "Images", "ltx-2.5": "Video"}
+            "qwen-image": "Images", "flux-3-klein": "Images", "ideogram-4.6-dev": "Images",
+            "krea-2": "Images", "sdxl": "Images", "ltx-2.5": "Video"}
 
 
 # A profile's first comment line names its model: "# Brilliance profile: Ornith 1.5 9B IQ8R on one ...".
@@ -254,9 +256,10 @@ VARIANT_WORDS = {
     "dfly": "DFly drafter", "dspark": "DSpark drafter", "vision": "pictures", "16g": "16 GB cards",
     "b32": "bus 32 trimmed", "ppc": "process per card", "decode": "decode split", "oneproc": "one process",
     "looper": "Looper", "ktq": "KTQ", "pp2tp2": "PP2xTP2 pipeline", "fixed": "fixed draft", "hc": "",
-    "wave4": "Experimental DSpark", "pearcenator": "Pearcenator prefill with DSpark",
-    "pool36": "Experimental 36 GiB host pool", "heat36": "36 GiB BF16, drafting off",
+    "wave4": "Wave 4 DSpark", "pearcenator": "Pearcenator prefill with DSpark",
+    "pool36": "42 GiB BF16, no recording", "heat36": "42 GiB BF16, recorded experts",
     "cascade": "HC-Cascade (Looper)", "nodraft": "no drafting", "preview": "preview",
+    "m555": "M555 for faster single chats",
 }
 CARD_WORD = re.compile(r"\d+card")
 # Words that name a feature: a variant carrying one says so even when its family's recommended profile does.
@@ -265,7 +268,7 @@ FEATURES = {"eagle", "mtp", "df2", "dflash2", "dfly", "dspark", "vision", "16g",
 
 
 def stem_words(name):
-    """A profile name's words without its folder (red/, experimental/, custom/)."""
+    """A profile name's words without its folder (red/, custom/)."""
     return name.rsplit("/", 1)[-1].split("-")
 
 
@@ -297,17 +300,26 @@ def variant_words(word):
 def family_and_variant(entries, recommendations):
     """Each catalog entry's family and a short variant label for Local Models' All list.
 
-    The family is README's family title when the entry's title starts with one (a "…, 16 GB cards" family
+    The family follows README by model stem or title prefix (a "…, 16 GB cards" family
     joins its model's family), else the entry's own title. The label says what sets the entry apart from
     the family's recommended profile (or its shortest-named one): the extra words of its name, plus the
     feature words it carries ("EAGLE drafter", "process per card"); else the rest of its title
     ("IQR-V4 u3"); else the features it lacks ("without MTP drafting"). The recommended one has none."""
     families = sorted({re.sub(r",\s*16 GB cards$", "", r["family"]) for r in recommendations.values()
                        if r.get("family")}, key=len, reverse=True)
+    # Variant headers can use a vendor prefix or a short name. Match the same
+    # model and parameter count by profile stem before falling back to its title.
+    stems = re.compile(r"^(muse-glimmer-1\.5-30b|nemotron-bolt-(?:74b|e4b)|hy4|ling-sante|"
+                       r"ernie55|qwen4-35b|nemochonk-(?:nano|flash))(?:-|$)")
+    by_stem = {m[1]: re.sub(r",\s*16 GB cards$", "", r["family"])
+               for name, r in recommendations.items() if r.get("family") and (m := stems.match(name))}
     members = {}
     for item in entries:
         title = item["title"]
         item["family"] = next((f for f in families if title.casefold().startswith(f.casefold())), title)
+        match = stems.match(item["profile"])
+        if match and match[1] in by_stem:
+            item["family"] = by_stem[match[1]]
         members.setdefault(item["family"], []).append(item)
     for family, group in members.items():
         bases = sorted((i["profile"] for i in group if i["recommended"]), key=lambda n: "16g" in stem_words(n)) or \
@@ -319,23 +331,39 @@ def family_and_variant(entries, recommendations):
             label = ""
             if item["recommended"]:
                 label = VARIANT_WORDS["16g"] if "16g" in words else ""
+            elif item["profile"].removeprefix("red/").startswith("nemochonk-flash-pruned-"):
+                quant = "IQ3R GPTQ" if "gptq" in words else "IQ3R-S"
+                label = f"Pruned {quant}" + (" · " + VARIANT_WORDS["b32"] if "b32" in words else "")
+            elif item["profile"] == "deepseek41-4card-pearcenator":
+                label = VARIANT_WORDS["pearcenator"]
             elif item["profile"] != base:
                 known = set(stem_words(base))
                 extra = [variant_words(w) for w in words
-                         if not CARD_WORD.fullmatch(w) and (w not in known or w.casefold() in FEATURES)]
+                         if not CARD_WORD.fullmatch(w) and (w not in known or w.casefold() in FEATURES or w.startswith("batch"))]
                 label = " · ".join(dict.fromkeys(w for w in extra if w))
-                if not label and item["title"] != family:
+                if not label and item["title"].casefold().startswith(family.casefold()):
                     label = item["title"][len(family):].strip(" ,+·-")
                 if not label:
                     lacks = [variant_words(w) for w in stem_words(base)
                              if w.casefold() in FEATURES and w not in words]
                     label = "without " + ", ".join(dict.fromkeys(w for w in lacks if w)) if lacks else ""
+            if item["profile"].startswith("red/") and any(
+                    other["profile"] == item["profile"][4:] for other in group):
+                label = " · ".join(filter(None, (label, "local test")))
             item["variant"] = label
 
 
-# These opt-in downloads have no setup recommendation from which to get a
-# size hint. Only apply the hint to the pinned revision and file.
-EXPERIMENTAL_BYTES = {
+# A profile can be present without a setup recommendation. Only apply the hint to the pinned revision and file.
+BUILTIN_BYTES = {
+    ("40b413d454d254c9ee8747bb3e6ec3e3d74af52f", "ornith-1.5-9b-iq8r.rad"): 11501137920,
+    ("56f4a30001c89cef3c8cda023dea960d8818c090", "ornith-1.5-35b-a3b-w4a8.rad"): 21203038208,
+    ("e1eca628d2c9b855d82e0e402a0f1e2d1c54f49e", "inkling-2-mini-iq4r-v4.rad"): 15496360448,
+    ("472a709314553e215275d34685f6848e42a4b6e3", "nemotron-3.5-bolt-e4b-i8g.rad"): 13797441536,
+    ("11bc838b60d36f8c5e60165e7e9f05cba9570017", "nemochonk-nano-iq2r-xl-df2.rad"): 36871710720,
+    ("6e0e1ad31e24051eb59482c971890188511fae0e", "nemochonk-flash-422b-pruned-iq3r-gptq.rad"): 177944342528,
+    ("16fc920c6f5c94c0a53bae26ee6de13d23841b5d", "muse-glimmer-1.5-30b-ktq-v1-m555-dflash2.rad"): 27466985472,
+    ("a9a26d7b790a1c94ff9f315a5e392419c22c1d29", "nemochonk-flash-422b-iq3r-s-pruned.rad"): 172288323584,
+    ("50f2f4ff3e0e54f6613e276d434c31243bd34371", "deepseek-v4.1-flash-1214-tp4-phaseb-b5-mxfp4.rad"): 253613703168,
     ("65e6540f35e0cd196385f21a917ae71ea6d92256", "nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad"): 54690541568,
     ("68675b76221ad90de109982d763fd0b489ea6e60", "nemochonk-flash-422b-a24b-preview-iq8r.rad"): 246696266440,
 }
@@ -580,7 +608,7 @@ class Profile:
                 filename = target.replace("\\", "/").rsplit("/", 1)[-1]
                 if primary is None and self.source == "Built-in":
                     documented = DOCUMENTED_MODEL.search(text)
-                    if documented:
+                    if documented and not re.search(r"(?im)^#.*\brepository is gated\b", text):
                         repo, rev = documented.groups()
                         rev = rev or "main"
                         primary = download_info("model", repo, rev, filename)
@@ -638,36 +666,54 @@ class Profile:
                 "placement": options.get("placement") or None,
             })
         download_gib = self.download_gib
-        if self.source == "Experimental" and primary:
-            size = EXPERIMENTAL_BYTES.get((primary["revision"], primary["file"]))
+        if primary and self.source == "Built-in":
+            size = BUILTIN_BYTES.get((primary["revision"], primary["file"]))
             if size:
                 download_gib = round(size / 2**30, 2)
         pool = None
+        prefix = 0
         try:
             host_bytes = self.switch_host_bytes(text) if len(entries) == 1 else None
             if len(entries) == 1:
                 pool = int(options.get("host-pool-mib", 0))
+                prefix = int(options.get("prefix-cache-mib", 0))
         except (ValueError, TypeError):
             host_bytes = None
         cap = GPU_MEMORY.search(text + "\n")
         pipeline = bool(PIPELINE.search(text))
         ranks = profile_gpus(entries[0]["defaults"].get("tp", 1) if entries else 1, False)
-        ppc = bool(PROCESS_PER_CARD.search(text))
+        try:
+            ppc = len(entries) == 1 and self.split(text, options)
+        except (ValueError, TypeError):
+            ppc = False
         visible = 1 if ppc else ranks
         room = self.budget["rooms"].get(visible) if self.budget else None
         note = NOTE.search(text)
         return {"title": self.title, "source": self.source, "entries": entries,
                 "note": {"url": note[1], "text": note[2]} if note else None, "host_bytes": host_bytes,
-                "host_estimated": self.budget is None, "host_pool_mib": pool,
+                "host_estimated": self.budget is None, "host_pool_mib": pool, "prefix_cache_mib": prefix,
                 "pin_room": room, "pin_ranks": ranks if ppc else 1,
                 "download_gib": download_gib,
                 "gpu_memory_mib": int(cap[1]) if cap else None,
+                "mesh": bool(re.search(r"(?m)^# brilliance-plugin: mesh\s*$", text)),
                 "pipeline": pipeline,
                 # Every card count the dashboard shows or checks (the GPU picker, Discover's fit) reads this.
                 "gpus": profile_gpus(ranks, pipeline),
                 "downloads": downloads if primary and len(entries) == 1 else [],
                 "missing_companions": [],
                 "generated_fetch": generated_fetch}
+
+    def split(self, source, options):
+        """Whether the engine serves this with one process a card. `process-per-card: auto`, the default,
+        does when the pinned pools alone are more than one process may pin (core/ppc/choose.cpp). What it
+        settles by a plan of the model reads as one process here."""
+        said = PROCESS_PER_CARD.search(source)
+        if said:
+            return said[1].lower() == "true"
+        ranks = int(options.get("tp", 1))
+        room = self.budget["rooms"].get(ranks) if self.budget else None
+        pinned = sum(int(options.get(key, 0)) for key in ("host-pool-mib", "prefix-cache-mib")) << 20
+        return ranks > 1 and room is not None and pinned > room
 
     def switch_host_bytes(self, source):
         """Estimate explicit host tiers and engine allowances, without touching a GPU."""
@@ -676,7 +722,7 @@ class Profile:
         options = {match[1]: scalar(match[2]) for line in lines[start + 1:end]
                    if (match := SETTING.fullmatch(line))}
         tiers = sum(int(options.get(key, 0)) for key in ("host-pool-mib", "expert-ram-mib", "prefix-cache-mib"))
-        ppc = PROCESS_PER_CARD.search(source)
+        ppc = self.split(source, options)
         followers = max(0, int(options.get("tp", 1)) - 1) if ppc else 0
         if self.budget is None:
             floor = HOST_RAM_FLOOR_MIB << 20
@@ -684,6 +730,8 @@ class Profile:
         else:
             floor = self.budget["ppc_floor" if ppc else "floor"]
             misc = self.budget["leader_misc" if ppc else "misc"] + followers * self.budget["follower_misc"]
+        if followers:
+            misc += (PPC_ROWS_MIB + followers * PPC_FOLLOWER_ROWS_MIB) << 20
         return max(floor, int(options.get("host-headroom-mib", 0)) << 20) + (tiers << 20) + misc
 
     def tuned(self, source, context, parallel):
@@ -715,6 +763,30 @@ def index_models(models):
     return by_name
 
 
+def canonical_profile(name):
+    """Accept saved names from before the built-in profiles shared a directory."""
+    if isinstance(name, str) and re.fullmatch(r"experimental[\\/][a-zA-Z0-9][a-zA-Z0-9._-]*", name):
+        stem = name[13:]
+        return stem + "-legacy" if stem == "hy4-2card-m300-batch2048" else stem
+    return name
+
+
+def canonical_profile_map(mapping):
+    """Rekey a profile-keyed mapping to canonical names; a canonical (new) key wins over legacy aliases."""
+    if not isinstance(mapping, dict):
+        return {}
+    direct = {key for key in mapping if isinstance(key, str) and canonical_profile(key) == key}
+    result = {}
+    for key, value in mapping.items():
+        if not isinstance(key, str):
+            continue
+        name = canonical_profile(key)
+        if key != name and name in direct:
+            continue
+        result[name] = value
+    return result
+
+
 class Catalog:
     def __init__(self, win, user, configured_dirs=(), desktop=False, exe=None):
         self.win = win
@@ -729,7 +801,7 @@ class Catalog:
         except (OSError, ValueError):
             pass
         profile = settings.get("profile_default")
-        self.default_profile = profile if isinstance(profile, str) else None
+        self.default_profile = canonical_profile(profile) if isinstance(profile, str) else None
         default = os.environ.get("LOCALAPPDATA")
         default = str(Path(default) / "radiance" / "hf") if default else ""
         xdg = os.environ.get("XDG_CACHE_HOME")
@@ -752,7 +824,7 @@ class Catalog:
     def store_for(self, name):
         # A reviewed destination belongs to one profile. Changing the configured
         # base (environment > settings > default) supersedes that choice.
-        saved = self.stores.get(name)
+        saved = self.stores.get(canonical_profile(name))
         if isinstance(saved, dict) and saved.get("base") == self.download_root:
             folder = saved.get("folder")
             if isinstance(folder, str) and folder:
@@ -872,7 +944,7 @@ class Catalog:
         entries = {item["profile"]: item for item in data.get("recommended", [])}
         first = data.get("first_test")
         if isinstance(first, dict) and isinstance(first.get("profile"), str):
-            entries.setdefault(first["profile"], first)
+            entries.setdefault(first["profile"], {**first, "first_test": True})
         if stamp is not None:
             self._checkout_recommendations = stamp, entries.copy()
         return entries
@@ -886,7 +958,6 @@ class Catalog:
         items = {}
         sources = (
             (self.win / "profiles", "", "Built-in"),
-            (self.win / "profiles" / "experimental", "experimental/", "Experimental"),
             (self.win / "profiles" / "red", "red/", "Local test"),
             (self.user / "profiles", "custom/", "Custom"),
         )
@@ -918,10 +989,18 @@ class Catalog:
             source = profile.path.read_text(encoding="utf-8-sig")
         info = profile.info(roots, self.win, source)
         pool = info["host_pool_mib"]
-        if (pool in (36864, 45056) and info["gpus"] == 4
+        u2fast_ram = {36864: 98, 45056: 90, 43008: 80, 53248: 90}
+        if (pool in u2fast_ram and info["gpus"] == 4
                 and info["entries"][0]["id"] == "deepseek-v4.1-flash"):
-            available = 90 if pool == 45056 else 98
+            available = u2fast_ram[pool]
             info["profile_warning"] = f"{pool // 1024} GiB host pool. Allow {available} GiB available RAM."
+        if (pool == 32768 and info["gpus"] == 4
+                and Path(info["entries"][0]["configured"]).name == "deepseek-v4.1-flash-1214-tp4-phaseb-b5-mxfp4.rad"):
+            info["profile_warning"] = "32 GiB host pool. Allow 78 GiB available RAM."
+        if (pool in (53248, 55296) and info["gpus"] == 4
+                and info["entries"][0]["id"] == "nemochonk-flash-iq3r"):
+            info["profile_warning"] = (f"{pool // 1024} GiB host pool. Allow "
+                                       f"{102 if pool == 55296 else 100} GiB available RAM.")
         if models_by_name is None:
             if local_models is None:
                 local_models = self.model_scan.catalog() if self.model_scan else []
@@ -961,7 +1040,7 @@ class Catalog:
                 continue
             if len(info["entries"]) == 1:
                 del info["generated_fetch"]
-                entries.append({"profile": name, "recommended": name in recommendations, **info})
+                entries.append({"profile": name, "recommended": name in recommendations and not recommendations[name].get("first_test"), **info})
         drives = []
         if os.name == "nt":
             import ctypes

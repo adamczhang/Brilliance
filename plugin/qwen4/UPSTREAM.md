@@ -4,12 +4,12 @@
 
 Source revision `7ccd5c4f8c1443404ada20cecf75f5e9c3b86052`. Updated the mapped hyper-connection kernel with Windows 64-bit indices. Regenerated the 23 private rows from the 2.10 stock table. Changes to the fork's engine and other stock libraries are outside this overlay.
 
-The current Windows SDK uses epoch 2 and Radiance ABI 52.
+The current Windows SDK uses epoch 2 and Radiance ABI 53.
 
 ## Prior port notes
 
 The source pin below describes upstream, not DLL compatibility. Rebuild Windows plugins with
-the matching [Brilliance SDK ABI 2](../../win/PLUGINS.md) on Radiance ABI 52.
+the matching [Brilliance SDK ABI 2](../../win/PLUGINS.md) on Radiance ABI 53.
 
 Brilliance's port of Code000-211's Qwen4-35B-A3B work for RDNA4, kept as the fork keeps it so the next
 commit of the fork can be taken as a near drop-in (`win/PLUGINS.md`, section 5, "Rules for a new port").

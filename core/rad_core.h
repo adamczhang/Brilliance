@@ -9,10 +9,12 @@
 #include "lora/config.h"
 #include "plugin/options.h"
 
+#include <cstddef>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -24,6 +26,7 @@ namespace rad {
 constexpr int MAX_OPERANDS = 32;
 
 namespace mm { struct Item; struct PromptMedia; }
+namespace ppc { class Session; }
 
 class Registry;
 class Builder;
@@ -400,6 +403,17 @@ struct LoraAlias {
     int64_t     from_lo = 0, from_hi = 0, to_lo = 0;
 };
 
+/* Every RadVideoGenBatch the core hands a plugin (RadBatch::vgen_b) is the first member of one of
+ * these, so rad_video_gen_cont finds the pass's continuation state beside it. */
+struct VideoGenPass {
+    RadVideoGenBatch v{};
+    RadVideoGenCont  cont{};
+    static const VideoGenPass* of(const RadVideoGenBatch* b) {
+        return reinterpret_cast<const VideoGenPass*>(b);
+    }
+};
+static_assert(std::is_standard_layout_v<VideoGenPass> && offsetof(VideoGenPass, v) == 0);
+
 /* Everything declare produced. The core owns it; the plugin only ever sees handles into it. */
 class Program {
 public:
@@ -512,10 +526,13 @@ public:
         /* "" for an absent template; tmpl_ref and ref_item RadAudioGenDecl's references */
         std::string name, tmpl, tmpl_plain, neg_tmpl, tmpl_ref, ref_item;
         std::string tmpl_ref_instruct, neg_tmpl_ref;
+        std::vector<std::string> voices;    /* rad_audio_voices */
     } agen_str;
     bool is_audio_generator() const { return audio_gen.max_lanes != 0; }
     /* What it makes (rad_audio_kind): RAD_AUDIO_SPEECH or RAD_AUDIO_MUSIC, 0 when not stated. */
     int32_t audio_kind = 0;
+    /* rad_audio_voices: 1 when names beyond agen_str.voices are taken too. */
+    int32_t audio_voice_free = 0;
     /* The declared video generator (rad_declare_video_generator); `max_lanes` 0 when none. */
     RadVideoGenDecl video_gen{};
     struct VideoGenStrings {
@@ -528,6 +545,12 @@ public:
         std::vector<int64_t>     decoder_max_area;
     } vgen_str;
     bool is_video_generator() const { return video_gen.max_lanes != 0; }
+    /* rad_video_long: all zero when not stated. */
+    struct VideoLong {
+        int64_t max_long_chunks = 0;
+        int32_t long_overlap_chunks = 0;
+        int32_t keyframes_with_refs = 0;
+    } video_long;
     /* The image or video generator's recommended ranges (rad_gen_recommend): min_steps 0 when
      * none were stated, the guidance pair negative when none was. */
     struct GenRecommended {
@@ -1558,6 +1581,8 @@ struct Config {
      * (prefill_stage_static_on, core/place/stager.h). Same bytes, same kernels: output is
      * bit-identical either way. */
     bool    prefill_stage_static = false;
+    int64_t place_shadow_slots = 0;     /* Per slab class. Zero uses the planner default. */
+    int64_t place_turnover_floor = -1;  /* -1 uses the mover default. */
     /* --control-vector off|on. Without the flag (`disabled`) no vector is loaded: the program
      * declares no projection op, an off request costs the stock model's launches, and a request
      * that asks for one is refused by name. `off` loads the vector found for this container -- the
@@ -1885,6 +1910,7 @@ struct Config {
     int32_t     calib_layer_hi = 0;
     bool calib() const { return !calib_corpus.empty(); }
     std::string kld_out;                /* --kld-out FILE: the report as JSON, rows beside it */
+    std::string kld_progress;           /* --kld-progress FILE: a line a document as it finishes */
     bool kld() const { return !kld_record.empty() || !kld_ref.empty(); }
 
     /* ---------------- DIAGNOSIS (core/diag/diagnose.h, core/engine_diagnose.cpp) ----------------
@@ -1971,10 +1997,29 @@ struct Config {
      * a card under a supervisor; server.ppc-pin-limit-gib lowers the job's pinned total (with
      * BRILLIANCE_PPC_PIN_LIMIT_GIB, the lower wins; <= 0 unset). `ppc_rank` is no key: main.cpp sets
      * it from --ppc-rank in a rank process (-1 everywhere else), and the job id comes from
-     * BRILLIANCE_PPC_JOB. */
+     * BRILLIANCE_PPC_JOB. `ppc_card` is the number the file knows this rank's card by, as one
+     * process would count it (BRILLIANCE_PPC_RANK_CARD); the process itself sees that card as 0
+     * (fleet::keep_rank_card). */
     bool        process_per_card = false;
+    /* server.process-per-card: auto, the default. main.cpp settles it before anything starts
+     * (ppc/auto.h) and hands the shape on as BRILLIANCE_PPC, so only main.cpp reads this. */
+    bool        ppc_auto = true;
     double      ppc_pin_limit_gib = -1;
     int         ppc_rank = -1;
+    int         ppc_card = -1;
+    /* Brilliance: this load as one session of the job (core/ppc/session.h). A follower's engine is
+     * given the session its process joined. The leader's opens one: `ppc_procs[r]` is the job process
+     * that holds rank r, `ppc_text` the configuration when a reload changed it. `ppc_sole`: the job
+     * exists for this load alone (a one-model file's preload), so its failed start ends the job. */
+    ppc::Session*    ppc_session = nullptr;
+    std::vector<int> ppc_procs;
+    std::string      ppc_text;
+    bool             ppc_sole = false;
+    uint64_t         ppc_settings = 0;   /* the model's whole flag list, hashed: every rank's must be equal */
+    /* Brilliance: `model` names a repository and another process of the job fetched it (hf_model.h): the
+     * path to serve, or empty when the fetch failed. The supervisor's answer is for the first load. */
+    std::optional<std::string> ppc_model;
+    bool             ppc_preload = false;   /* fleet::job_configs: the model loads before the listener opens */
     /* --served-model-name: the id /v1/models lists, a response names when its request named none,
      * and the metrics carry. Empty takes the container's own name. A request may still name any
      * model: one model is loaded and every request is served by it. */
@@ -2118,8 +2163,13 @@ struct Config {
      * container's profile. */
     std::string expert_profile;
     /* --expert-split LIST: the routed experts a layer each rank holds, in rank order
-     * (RadBuildCtx::expert_split, arch/common/rad_expert_split.h); empty is the even split. */
+     * (RadBuildCtx::expert_split, rad_expert_split.h); empty is the even split. */
     std::string expert_split;
+    /* --per-card-budget on|off: under an uneven --expert-split on cards of different capacity,
+     * `on` sizes each card by its own memory, moving a larger card's surplus to its weights pool
+     * (core/mem/vram_budget.h, VramBudget::per_card); `off` (the default) keeps the smallest card's
+     * budget for every rank. Equal cards are unaffected either way. */
+    std::string per_card_budget = "off";
     /* --weight-sidecar FILE: a container whose entries replace the model container's of the same
      * name and logical shape in another encoding (Engine::open_weight_sidecar); empty is none. */
     std::string weight_sidecar;
@@ -2164,7 +2214,7 @@ struct Config {
 /* Declared here because config.cpp is owned by the engine, and every tool parses the same flags,
  * so `rad-info --model X` and `radiance --model X` agree on what a flag means. */
 namespace rad {
-int  config_parse(int argc, char** argv, Config* c);
+int  config_parse(int argc, char** argv, Config* c, bool dry_run = false);
 void config_usage(const char* argv0);
 
 /* One entry of the option table: the flag with its dashes, the argument's placeholder (null for a
@@ -2175,6 +2225,7 @@ struct ConfigFlag {
     const char* arg;
     const char* help;
     const char* alias = nullptr;
+    const char* bare = nullptr;   /* Brilliance: what the option means on a command line without its value */
 };
 /* The table in order; *n is its length. */
 const ConfigFlag* config_flags(size_t* n);

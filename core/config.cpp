@@ -133,9 +133,13 @@ const char* const kTemplateOwnNames[] = {
 };
 
 /* --chat-template-kwargs: a JSON object, or @FILE holding one, merged key by key into `out`. */
-bool parse_template_kwargs(const char* v, std::map<std::string, std::string>* out) {
+bool parse_template_kwargs(const char* v, std::map<std::string, std::string>* out, bool dry_run) {
     std::string text = v, src = "--chat-template-kwargs";
     if (!text.empty() && text[0] == '@') {
+        if (dry_run) {
+            RAD_ERR("--chat-template-kwargs @FILE cannot be read during dry-run validation");
+            return false;
+        }
         const std::string path = text.substr(1);
         if (!read_file_bytes(path, &text)) {
             RAD_ERR("--chat-template-kwargs %s: cannot read %s", v, path.c_str());
@@ -143,7 +147,8 @@ bool parse_template_kwargs(const char* v, std::map<std::string, std::string>* ou
         }
         src += " " + path;
     }
-    const Json j = Json::parse(text, nullptr, false);
+    bool over = false, deep = false;
+    const Json j = Json::parse_container(text, &over, &deep);
     if (j.is_discarded() || !j.is_object()) {
         RAD_ERR("%s takes a JSON object, such as '{\"enable_thinking\": false}'", src.c_str());
         return false;
@@ -195,6 +200,7 @@ std::string joined_ints(const std::vector<int>& v) {
 struct ParseCtx {
     bool pool_all = false;   /* --host-pool-mib was given: split among the ranks at the end */
     bool ram_all = false;    /* Brilliance: --expert-ram-mib was given: a total, split likewise */
+    bool dry_run  = false;   /* untrusted validation: skip host @FILE reads, stat() and getenv() */
 };
 
 using ParseFn = std::function<bool(const char* flag, const char* v, Config* c, ParseCtx* ctx)>;
@@ -209,10 +215,16 @@ struct ConfigOpt {
     ParseFn     parse;
     ShowFn      show;    /* nullptr only for --help */
     const char* alias = nullptr;
+    const char* bare = nullptr;   /* Brilliance: ConfigFlag::bare */
 };
 
 ConfigOpt opt_custom(const char* n, const char* a, const char* h, ParseFn p, ShowFn s) {
     return { n, a, h, std::move(p), std::move(s), nullptr };
+}
+/* Brilliance: an option that was a switch and now takes a value too. */
+ConfigOpt opt_bare(const char* bare, ConfigOpt o) {
+    o.bare = bare;
+    return o;
 }
 ConfigOpt opt_str(const char* n, const char* a, const char* h,
                   std::string Config::*m, const char* empty = nullptr) {
@@ -525,8 +537,12 @@ bool parse_draft_verify(const char*, const char* v, Config* c, ParseCtx*) {
     return true;
 }
 
-bool parse_api_key_env(const char*, const char* v, Config* c, ParseCtx*) {
+bool parse_api_key_env(const char*, const char* v, Config* c, ParseCtx* ctx) {
     if (!*v) { RAD_ERR("--api-key-env takes the name of an environment variable"); return false; }
+    if (ctx && ctx->dry_run) {
+        c->api_key_env = v;
+        return true;
+    }
     const char* k = std::getenv(v);
     if (!k || !*k) {
         RAD_ERR("--api-key-env: %s is unset or empty; refusing to serve keyless under a "
@@ -539,8 +555,12 @@ bool parse_api_key_env(const char*, const char* v, Config* c, ParseCtx*) {
 
 /* Brilliance: the operator key travels by name only, so it is never on a command line, in a
  * config file or in the config report. */
-bool parse_operator_key_env(const char*, const char* v, Config* c, ParseCtx*) {
+bool parse_operator_key_env(const char*, const char* v, Config* c, ParseCtx* ctx) {
     if (!*v) { RAD_ERR("--operator-key-env takes the name of an environment variable"); return false; }
+    if (ctx && ctx->dry_run) {   /* as --api-key-env: a request's text names no variable to read */
+        c->operator_key_env = v;
+        return true;
+    }
     const char* k = std::getenv(v);
     if (!k || !*k) {
         RAD_ERR("--operator-key-env: %s is unset or empty; refusing to start without the key "
@@ -581,7 +601,8 @@ bool parse_reasoning_effort_map(const char*, const char* v, Config* c, ParseCtx*
 }
 
 bool parse_reasoning_effort_budgets(const char*, const char* v, Config* c, ParseCtx*) {
-    const Json j = Json::parse(v, nullptr, false);
+    bool over = false, deep = false;
+    const Json j = Json::parse_container(v, &over, &deep);
     if (j.is_discarded() || !j.is_object()) {
         RAD_ERR("--reasoning-effort-budgets takes a JSON object");
         return false;
@@ -638,7 +659,8 @@ std::string reasoning_effort_budgets_json(const Config& c) {
 }
 
 bool parse_dry_breakers(const char*, const char* v, Config* c, ParseCtx*) {
-    const Json j = Json::parse(v, nullptr, false);
+    bool over = false, deep = false;
+    const Json j = Json::parse_container(v, &over, &deep);
     bool strings = j.is_array();
     if (strings) for (const auto& e : j) strings = strings && e.is_string();
     if (!strings) {
@@ -1194,6 +1216,16 @@ const std::vector<ConfigOpt>& config_opts() {
                     return true;
                 },
                 [](const Config& c) { return std::string(c.prefill_stage_static ? "on" : "auto"); }),
+        opt_int_z("--place-shadow-slots", "N",
+                "maximum spare slots per slab class for promotions. Lower values leave\n"
+                "                                    more experts resident but can delay swaps",
+                &Config::place_shadow_slots, 0, 32, "0 (32)"),
+        opt_int("--place-turnover-floor", "N",
+                "minimum slots kept free for swaps when lending is quiet, limited by\n"
+                "                                    available turnover capacity",
+                &Config::place_turnover_floor, -1, 1 << 20,
+                [](const Config& c) { return c.place_turnover_floor < 0 ? std::string("-1 (32)")
+                                                                          : num_s(c.place_turnover_floor); }),
         opt_flag("--copyless-residents",
                 "keep a host copy of every movable expert for life (seeded\n"
                 "                                    at load), so a demotion is a copyless drop with no device-\n"
@@ -1764,7 +1796,9 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    A key the request's own chat_template_kwargs names is the request's, and a\n"
                 "                                    request that says anything about thinking replaces enable_thinking and\n"
                 "                                    reasoning_effort here",
-                [](const char*, const char* v, Config* c, ParseCtx*) { return parse_template_kwargs(v, &c->chat_template_kwargs); },
+                [](const char*, const char* v, Config* c, ParseCtx* ctx) {
+                    return parse_template_kwargs(v, &c->chat_template_kwargs, ctx && ctx->dry_run);
+                },
                 [](const Config& c) { return joined(c.chat_template_kwargs, "="); }),
         opt_custom("--keep-token", "TOKEN",
                 "a control token chat replies keep as text instead of dropping (as\n"
@@ -1803,12 +1837,27 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    pages. Clients that are no browser need none",
                 parse_cors_origin, [](const Config& c) {
                     return joined_vec(c.cors_origins, "the server's own pages only"); }),
-        opt_flag("--process-per-card",
-                "Brilliance: serve the model with one process a card under a supervisor\n"
-                "                                    that never loads HIP, so each process may pin up to its one card's\n"
-                "                                    shared-memory budget (PPC-1, win/MEMORY-MANAGEMENT.md); also\n"
-                "                                    BRILLIANCE_PPC=1, and BRILLIANCE_PPC=0 keeps one process",
-                &Config::process_per_card),
+        opt_bare("true", opt_custom("--process-per-card", "MODE",
+                "Brilliance: one process for all cards (false), or one a card under a\n"
+                "                                    supervisor that never loads HIP (true), so each may pin up to its\n"
+                "                                    one card's shared-memory budget. Without MODE it is true. auto,\n"
+                "                                    the default, takes one process when it can pin what the model\n"
+                "                                    asks for, else one a card, and plans the model first where the\n"
+                "                                    settings do not say (win/MEMORY-MANAGEMENT.md).\n"
+                "                                    BRILLIANCE_PPC=1 or 0 overrides it",
+                [](const char* f, const char* v, Config* c, ParseCtx*) {
+                    const std::string s = v;
+                    const bool on = s == "true" || s == "True" || s == "TRUE";
+                    const bool off = s == "false" || s == "False" || s == "FALSE";
+                    if (!on && !off && s != "auto") {
+                        RAD_ERR("%s takes auto, true or false, not '%s'", f, v);
+                        return false;
+                    }
+                    c->process_per_card = on;
+                    c->ppc_auto = !on && !off;
+                    return true;
+                },
+                [](const Config& c) { return c.ppc_auto ? std::string("auto") : onoff(c.process_per_card); })),
         opt_custom("--ppc-pin-limit-gib", "G",
                 "Brilliance: the most a process-per-card job pins over all its processes;\n"
                 "                                    with BRILLIANCE_PPC_PIN_LIMIT_GIB the lower wins, and it only lowers\n"
@@ -1938,6 +1987,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::kld_top, 0, kKldTopMax, "0 (the whole vocabulary)"),
         opt_str("--kld-out", "FILE", "the --kld-ref report as JSON, and every position's numbers in FILE.rows",
                 &Config::kld_out, "none"),
+        opt_str("--kld-progress", "FILE",
+                "--kld-ref starts FILE anew and writes a JSON line to it as each document's\n"
+                "                                    last position is scored (its KL sum, rows, top-1), and the document's\n"
+                "                                    per-position KL to FILE.kl: a watcher can stop a run early. The report\n"
+                "                                    is unchanged",
+                &Config::kld_progress, "none"),
         opt_str("--kld-lora", "NAME", "run --kld-record / --kld-ref through the --lora adapter NAME",
                 &Config::kld_lora, "none (the base)"),
         opt_str("--kld-lora-sources", "PREFIX",
@@ -2014,6 +2069,13 @@ const std::vector<ConfigOpt>& config_opts() {
                 "glm5next). A rank given few enough to hold them all in VRAM\n"
                 "streams none over its link. The ranks with the most take the\n"
                 "cards with the widest links. Empty (default): the even split", &Config::expert_split, "even"),
+        opt_str_enum("--per-card-budget", "MODE",
+                "under an uneven --expert-split on cards of different capacity,\n"
+                "                                    `on` sizes each card by its own memory: a larger card's surplus moves\n"
+                "                                    to its weights pool, so it keeps more experts resident. `off` (the\n"
+                "                                    default) keeps the smallest card's budget for every rank. Equal cards are\n"
+                "                                    unaffected either way",
+                &Config::per_card_budget, { "on", "off" }, "on or off"),
         opt_str("--weight-sidecar", "FILE",
                 "a second container whose entries replace the model container's\n"
                 "of the same name and logical shape, in another encoding\n"
@@ -2099,7 +2161,7 @@ const ConfigFlag* config_flags(size_t* n) {
         const auto& opts = config_opts();
         std::vector<ConfigFlag> out;
         out.reserve(opts.size());
-        for (const ConfigOpt& o : opts) out.push_back({ o.name, o.arg, o.help, o.alias });
+        for (const ConfigOpt& o : opts) out.push_back({ o.name, o.arg, o.help, o.alias, o.bare });
         return out;
     }();
     *n = kFlags.size();
@@ -2111,7 +2173,8 @@ void config_usage(const char* argv0) {
     /* Align help continuation lines under the first, whatever indentation the string carries. */
     for (const ConfigOpt& f : config_opts()) {
         char left[128];
-        snprintf(left, sizeof left, "%s%s%s", f.name, f.arg ? " " : "", f.arg ? f.arg : "");
+        snprintf(left, sizeof left, "%s%s%s%s", f.name, f.bare ? " [" : f.arg ? " " : "", f.arg ? f.arg : "",
+                 f.bare ? "]" : "");
         std::string help;
         for (const char* p = f.help; *p; ++p) {
             help += *p;
@@ -2128,8 +2191,9 @@ void config_usage(const char* argv0) {
 
 /* Returns 0 on success, 1 for --help (caller exits 0), negative on a bad argument. An unknown flag
  * is an error, not a warning, since a mistyped budget flag changes the plan. */
-int config_parse(int argc, char** argv, Config* c) {
+int config_parse(int argc, char** argv, Config* c, bool dry_run) {
     ParseCtx ctx;
+    ctx.dry_run = dry_run;
     /* --help wins from anywhere on the line, even after an otherwise fatal argument. */
     for (int i = 1; i < argc; ++i)
         if (!std::strcmp(argv[i], "--help") || !std::strcmp(argv[i], "-h")) return 1;
@@ -2142,7 +2206,9 @@ int config_parse(int argc, char** argv, Config* c) {
             return RAD_E_INVAL;
         }
         const char* v = nullptr;
-        if (o->arg) {
+        if (o->bare && (i + 1 >= argc || argv[i + 1][0] == '-')) {
+            v = o->bare;   /* nothing here is positional, so a word that follows is the value */
+        } else if (o->arg) {
             if (i + 1 >= argc) {
                 RAD_ERR("%s needs an argument", argv[i]);
                 return RAD_E_INVAL;
@@ -2209,7 +2275,7 @@ int config_parse(int argc, char** argv, Config* c) {
                 "sense with no API key; remove one of them", g_keyless_remote_flag);
         return RAD_E_INVAL;
     }
-    if (!c->operator_key.empty() && !c->api_key.empty()) {
+    if (!c->operator_key_env.empty() && !(c->api_key.empty() && c->api_key_env.empty())) {
         RAD_ERR("--operator-key-env and --api-key (server.api-key / server.api-key-env) are both "
                 "set: the API key already guards every route, the operator's included; remove one "
                 "of them");
@@ -2306,6 +2372,10 @@ int config_parse(int argc, char** argv, Config* c) {
         RAD_ERR("--kld-out is the --kld-ref report");
         return RAD_E_INVAL;
     }
+    if (!c->kld_progress.empty() && c->kld_ref.empty()) {
+        RAD_ERR("--kld-progress follows a --kld-ref run");
+        return RAD_E_INVAL;
+    }
 
     /* ONE MODE A RUN. Each replaces serving with its own driver, so two given together would have
      * to pick one silently; --debug-graph returns before either runs. */
@@ -2341,7 +2411,7 @@ int config_parse(int argc, char** argv, Config* c) {
                     rank_given ? "--max-lora-rank" : "--lora-target-modules");
             return RAD_E_INVAL;
         }
-        if (!L.dir.empty()) {
+        if (!L.dir.empty() && !dry_run) {
             struct stat sb{};
             if (stat(L.dir.c_str(), &sb) != 0 || !S_ISDIR(sb.st_mode)) {
                 RAD_ERR("--lora-dir '%s' is not a directory", L.dir.c_str());

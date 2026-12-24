@@ -10,23 +10,31 @@
  * the operator (termination after a timeout is ppc5's). The link-rate shard weights and card picking
  * are not carried (the cards come from serve.ps1 -Bus). */
 #include "ppc/supervise.h"
+#include "ppc/advise.h"
+#include "ppc/auto.h"
 #include "mem/vram_others.h"
 #include "ppc/ctl.h"
 #include "ppc/life.h"
+#include "ppc/refusals.h"
 #include "engine.h"
+#include "hf_model.h"
 #include "device/device.h"
 #include "rad_internal.h"
+#include "diag/diag.h"
 
 #include <algorithm>
 #include <bit>
 #include <chrono>
 #include <climits>
 #include <cstdio>
+#include <ctime>
 #include <map>
+#include <functional>
 #include <cwchar>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -45,6 +53,7 @@
 #include "brt/ppc_identity_win32.h"
 #include "brt/ppc_release.h"
 #include <windows.h>
+#include <brl_gpu_cpu_defaults.h>   /* Brilliance: every GPU rank's OpenMP defaults */
 #include "os/child_handles.h"
 #include "os/os.h"
 #include "util/json.h"
@@ -208,6 +217,187 @@ std::vector<int> physical_cards(const std::vector<int>& cards, int total, const 
         out.push_back(phys[(size_t)c]);
     }
     return out;
+}
+
+std::vector<int> physical_cards_by_address(const Probe& job, const Probe& whole, const char* hv,
+                                           std::string* why) {
+    bool ok = true;
+    const std::vector<int> list = int_list(hv ? hv : "", &ok);
+    if (job.bdfs.empty() || job.bdfs.size() != job.cards.size() || whole.bdfs.size() != whole.cards.size()) {
+        if (why) *why = "a card's PCI address is unknown";
+        return {};
+    }
+    std::vector<int> out;
+    for (const std::string& a : job.bdfs) {
+        const auto it = std::find(whole.bdfs.begin(), whole.bdfs.end(), a);
+        const int d = it == whole.bdfs.end() ? -1 : whole.cards[(size_t)(it - whole.bdfs.begin())];
+        if (d < 0 || std::count(whole.bdfs.begin(), whole.bdfs.end(), a) != 1 ||
+            std::find(out.begin(), out.end(), d) != out.end() ||
+            std::find(list.begin(), list.end(), d) == list.end()) {
+            if (why) *why = "the card at " + a + " is not one card of the list";
+            return {};
+        }
+        out.push_back(d);
+    }
+    return out;
+}
+
+std::vector<int> cards_by_one_probe(const Probe& job, const char* hv,
+                                    const std::function<int(const std::string& list, Probe* out,
+                                                            std::string* why)>& probe,
+                                    std::string* why) {
+    bool ok = true;
+    std::vector<int> list = int_list(hv ? hv : "", &ok);
+    if (!ok || list.empty()) {
+        if (why) *why = "there is no list of ordinals to match them against";
+        return {};
+    }
+    std::sort(list.begin(), list.end());
+    list.erase(std::unique(list.begin(), list.end()), list.end());
+    const std::string rising = card_list(list);
+    Probe whole;
+    if (probe(rising, &whole, why) < 0) return {};
+    whole.cards = physical_cards(whole.cards, whole.total, rising.c_str(), why);
+    if (whole.cards.empty()) return {};
+    return physical_cards_by_address(job, whole, hv, why);
+}
+
+bool mask_in_order(const char* hv) {
+    if (!hv || !*hv) return true;
+    bool ok = true;
+    const std::vector<int> v = int_list(hv, &ok);
+    return ok && std::is_sorted(v.begin(), v.end());
+}
+
+bool choose_job_cards(const std::vector<int>& usable, const std::vector<int>& listed,
+                      const std::map<int, int64_t>& headroom, int world, std::vector<size_t>* pick,
+                      std::string* why) {
+    pick->clear();
+    auto at = [&](int card) { return (size_t)(std::find(usable.begin(), usable.end(), card) - usable.begin()); };
+    for (const auto& [card, mib] : headroom)
+        if (at(card) == usable.size()) {
+            *why = "card-headroom-mib names card " + std::to_string(card) + ", which is not a usable card here";
+            return false;
+        }
+    for (int card : listed) {
+        if (at(card) == usable.size()) {
+            *why = "cards lists " + std::to_string(card) + ", which is not a usable card here";
+            return false;
+        }
+        if (std::find(pick->begin(), pick->end(), at(card)) == pick->end()) pick->push_back(at(card));
+    }
+    if (listed.empty())
+        for (size_t i = 0; i < usable.size(); ++i) pick->push_back(i);
+    if (pick->size() > (size_t)world) pick->resize((size_t)world);
+    return true;
+}
+
+std::string card_list(const std::vector<int>& cards) {
+    std::string s;
+    for (int c : cards) s += (s.empty() ? "" : ",") + std::to_string(c);
+    return s;
+}
+
+std::vector<int> parse_card_list(const char* s) {
+    std::vector<int> out;
+    while (s && *s) {
+        char* end = nullptr;
+        const long v = std::strtol(s, &end, 10);
+        if (end == s || v < 0 || v > 255 || (*end && *end != ',')) return {};
+        out.push_back((int)v);
+        s = *end ? end + 1 : end;
+    }
+    return out;
+}
+
+bool fetch_job_models(const std::vector<Config>& models, const std::function<bool(Config&)>& resolve,
+                      std::string* table) {
+    table->clear();
+    std::map<std::vector<std::string>, std::string> done;   /* repository, revision, folder: the path */
+    size_t wanted = 0, failed = 0;
+    for (const Config& m : models) {
+        if (!m.ppc_preload) continue;
+        ++wanted;
+        if (!hf_repo_id(m.model)) continue;
+        const auto [it, first] = done.try_emplace({ m.model, m.model_revision, m.download_dir });
+        if (first) {
+            Config c = m;
+            if (resolve(c)) it->second = c.model;
+        }
+        failed += it->second.empty();
+        *table += m.served_model_name + "\t" + m.model + "\t" + it->second + "\n";
+    }
+    return !failed || failed < wanted;
+}
+
+void hand_model(Config* c, const std::string& name, const char* table) {
+    const std::string key = "\n" + name + "\t" + c->model + "\t";
+    const std::string all = std::string("\n") + (table ? table : "");
+    const size_t at = all.find(key);
+    if (at == std::string::npos) return;
+    const size_t from = at + key.size();
+    c->ppc_model = all.substr(from, all.find('\n', from) - from);
+}
+
+bool plan_job(const std::vector<Config>& models, const std::vector<int>& usable,
+              const std::vector<int>& held, JobPlan* out, std::string* why) {
+    *out = JobPlan{};
+    std::vector<std::vector<int>> at;     /* each model's cards, in rank order */
+    for (const Config& c : models) {
+        const size_t tp = (size_t)std::max(c.tp, 1);
+        std::vector<size_t> pick;
+        if (!choose_job_cards(usable, c.devices, c.card_headroom_mib, (int)usable.size(), &pick, why))
+            return false;
+        if (pick.size() < tp) {
+            *why = "model " + c.served_model_name + ": tp " + std::to_string(tp) + " needs " +
+                   std::to_string(tp) + " cards; " + std::to_string(pick.size()) + " are available";
+            return false;
+        }
+        if (models.size() > 1 && pick.size() > tp) {
+            *why = refusal_text(Refuse::ModelCardsOpen, { c.served_model_name,
+                                std::to_string(pick.size()), std::to_string(tp) });
+            return false;
+        }
+        at.emplace_back();
+        for (size_t i = 0; i < tp; ++i) at.back().push_back(usable[pick[i]]);
+    }
+    if (at.empty()) { *why = "no model"; return false; }
+    auto in = [](const std::vector<int>& v, int card) { return std::find(v.begin(), v.end(), card) != v.end(); };
+    /* The serving process's card: the first model's first that every model uses. */
+    int lead = -1;
+    if (!held.empty()) lead = held[0];
+    else
+        for (int card : at[0])
+            if (std::all_of(at.begin(), at.end(), [&](const auto& v) { return in(v, card); })) {
+                lead = card;
+                break;
+            }
+    if (lead < 0) { *why = refusal_text(Refuse::ModelsApart); return false; }
+    out->cards = held;
+    if (held.empty()) {
+        out->cards.push_back(lead);
+        if (models.size() == 1) out->cards = at[0];
+        else
+            for (int card : usable)
+                if (card != lead && std::any_of(at.begin(), at.end(), [&](const auto& v) { return in(v, card); }))
+                    out->cards.push_back(card);
+    }
+    for (size_t m = 0; m < at.size(); ++m) {
+        std::vector<int>& v = at[m];
+        const auto l = std::find(v.begin(), v.end(), lead);
+        const auto gone = std::find_if(v.begin(), v.end(), [&](int card) { return !in(out->cards, card); });
+        if (l == v.end() || gone != v.end()) {
+            *why = refusal_text(Refuse::ModelCardsFixed, { models[m].served_model_name,
+                                std::to_string(gone != v.end() ? *gone : v[0]), std::to_string(lead) });
+            return false;
+        }
+        std::rotate(v.begin(), l, l + 1);     /* the leader's card first, the rest in their order */
+        out->procs.emplace_back();
+        for (int card : v)
+            out->procs.back().push_back((int)(std::find(out->cards.begin(), out->cards.end(), card) -
+                                              out->cards.begin()));
+    }
+    return true;
 }
 
 static uint32_t env_ms(const char* name, uint32_t dflt) {
@@ -510,36 +700,23 @@ std::string machine_report_json(const MachineInfo& m, const Advice& a, const hb:
     return s + report_facts(m, a, captured_unix_ms, budget_span) + "}\n";
 }
 
-/* What the configuration alone shows process-per-card does not carry (audit section 6); the
- * engine checks the rest once the model is declared. */
+/* What the configuration alone shows process-per-card does not carry (refusals.h); the engine
+ * checks the rest once the model is declared. */
 std::vector<std::string> config_refusals(const Config& c) {
     std::vector<std::string> no;
-    if (c.tp < 2 || c.tp > kMaxRanks) no.push_back("it needs tp 2 to 8 (this model has tp " + std::to_string(c.tp) + ")");
-    /* ppcdraft-041: the model's own drafter is carried (num-speculative-tokens); the engine
-     * refuses the drafter kinds it does not carry once the model is declared (a tree, history). */
-    if (c.spec_ngram > 0)
-        no.push_back("prompt lookup alone (--spec-ngram) is not carried; serve the model's own "
-                     "drafter (num-speculative-tokens) or set spec-ngram: 0");
-    bool coupled = false;
-#if defined(_WIN32)
-    // Config-only preflight. The bound launcher checks the model and
-    // hierarchy, and the engine must check the declared DSpark planes.
-    coupled = c.n_spec == 5 && c.draft_coupling && c.draft_verify_traversal &&
-              c.tp_wire_exact && (c.tp == 2 || c.tp == 4);
-#endif
-    if ((c.draft_coupling || c.draft_verify_traversal) && !coupled)
-        no.push_back("--draft-coupling (and --draft-verify traversal) is not carried; set "
-                     "draft-coupling: off");
-    if (c.prefix_cache_mib > 0)
-        no.push_back("the prefix cache's host tier is not carried yet; set prefix-cache-mib: 0 (the device "
-                     "prefix cache stays on)");
-    if (c.lora.max_loras > 0 || !c.lora.adapters.empty()) no.push_back("LoRA is not carried");
-    if (c.kld() || c.calib() || c.diagnose_mode())
-        no.push_back("KL, calibration and diagnose modes run one process");
-    if (c.p2p == RAD_P2P_ON) no.push_back("p2p: on cannot hold between processes");
-    if (!c.tp_wire_exact) no.push_back("only the exact wire is carried; set tp-wire: exact");
-    if (!c.expert_stats.empty()) no.push_back("--expert-stats is per process; not carried yet");
-    if (c.control_vector != "disabled") no.push_back("control vectors are not carried");
+    auto refuse = [&](Refuse r) { no.push_back(refusal_text(r)); };
+    if (c.p2p == RAD_P2P_ON) refuse(Refuse::P2pLauncher);
+    return no;
+}
+
+std::vector<std::string> config_refusals(const std::vector<Config>& models) {
+    if (models.size() == 1) return config_refusals(models.front());
+    std::vector<std::string> no;
+    const bool split = std::any_of(models.begin(), models.end(), [](const Config& c) { return c.tp > 1; });
+    for (const Config& c : models) {
+        if (split && c.tp == 1) continue;    /* an ordinary engine in the serving process */
+        for (std::string& w : config_refusals(c)) no.push_back("model " + c.served_model_name + ": " + w);
+    }
     return no;
 }
 
@@ -658,21 +835,24 @@ struct ChildEnvironment {
     }
 };
 
-// Each GPU process loads its own OpenMP runtime. A short host Engram gather
-// otherwise wakes a whole-machine team per rank, which can spin between layers.
-// Respect the caller's team and wait controls independently, including libomp's.
-static void ds_rank_workers(ChildEnvironment& child, int world) {
+// Each GPU process loads its own OpenMP runtime. A short host gather otherwise
+// wakes a whole-machine team per rank, which can spin between layers. Every
+// model gets the limits (they were DS1214's alone until 2026-12-22, and a
+// model outside that list ran four spinning whole-machine teams). Respect the
+// caller's team and wait controls independently, including libomp's.
+static void rank_workers(ChildEnvironment& child, int world) {
     auto& vars = child.vars;
-    const bool passive = !vars.count(L"KMP_BLOCKTIME") && !vars.count(L"KMP_LIBRARY") &&
-        vars.try_emplace(L"OMP_WAIT_POLICY", L"PASSIVE").second;
+    const bool has_team = vars.count(L"OMP_NUM_THREADS") != 0;
     DWORD_PTR allowed = 0, system = 0;
     const int cpus = GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system) && allowed
         ? std::popcount(allowed) : 1;
-    const int team = std::max(1, cpus / world);
-    const bool sized = vars.try_emplace(L"OMP_NUM_THREADS", std::to_wstring(team)).second;
-    RAD_INFO("process-per-card: DS1214 OpenMP per rank: team %s, wait %s",
-             sized ? std::to_string(team).c_str() : "inherited",
-             passive ? "PASSIVE" : "inherited");
+    const brl::GpuCpuDefaults d = brl::gpu_cpu_defaults(
+        vars.count(L"OMP_WAIT_POLICY") || vars.count(L"KMP_BLOCKTIME") || vars.count(L"KMP_LIBRARY"),
+        has_team, cpus, world);
+    if (d.passive) vars[L"OMP_WAIT_POLICY"] = L"PASSIVE";
+    if (d.team > 0) vars[L"OMP_NUM_THREADS"] = std::to_wstring(d.team);
+    RAD_INFO("process-per-card: OpenMP per rank: team %s, wait %s",
+             brl::gpu_cpu_team_said(d, has_team).c_str(), brl::gpu_cpu_wait_said(d));
 }
 
 namespace launch = brl::brt::ppc_launch;
@@ -788,8 +968,14 @@ static BOOL launch_child(const std::string& exe, bool staged, std::string& cmd, 
 }
 
 /* Run `cmd` with stdout on a pipe; the whole exchange bounded by `ms`. A probe that does not answer
- * is NOT ended (it holds HIP on the cards): it is reported and left. */
-static int run_probe(const std::string& exe, bool staged, uint32_t ms, Probe* out, const wchar_t* env) {
+ * is NOT ended (it holds HIP on the cards): it is reported and left. With `why`, a failure is the
+ * caller's to report: it goes there and is no error line. */
+static int run_probe(const std::string& exe, bool staged, uint32_t ms, Probe* out, const wchar_t* env,
+                     std::string* why = nullptr) {
+    auto failed_by = [&](const std::string& what) {
+        if (why) *why = what;
+        else RAD_ERR("process-per-card: %s", what.c_str());
+    };
     /* Neither end is inheritable: launch_child gives the probe a copy of the write end for that one
      * launch, so no other child started meanwhile can hold the pipe open past the probe's exit. */
     HANDLE rd = nullptr, wr = nullptr;
@@ -806,7 +992,7 @@ static int run_probe(const std::string& exe, bool staged, uint32_t ms, Probe* ou
     CloseHandle(wr);
     if (!ok) {
         CloseHandle(rd);
-        RAD_ERR("process-per-card: the device probe could not be started (error %lu)", GetLastError());
+        failed_by("the device probe could not be started (error " + std::to_string(GetLastError()) + ")");
         return RAD_E_STATE;
     }
     std::string text;
@@ -838,16 +1024,17 @@ static int run_probe(const std::string& exe, bool staged, uint32_t ms, Probe* ou
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     if (failed) {
-        RAD_ERR("process-per-card: staged probe did not exit successfully");
+        failed_by("staged probe did not exit successfully");
         return RAD_E_DEVICE;
     }
     const int s = staged ? parse_staged_probe(text, out) : parse_probe(text, out);
     if (s < 0 && staged) {
-        RAD_ERR("process-per-card: staged probe requires unique ordinals and complete domain-zero "
-                "PCI addresses from dev_pci_address matching distinct reported buses");
+        failed_by("staged probe requires unique ordinals and complete domain-zero "
+                  "PCI addresses from dev_pci_address matching distinct reported buses");
     } else if (s < 0) {
-        RAD_ERR("process-per-card: the device probe named no usable card (it printed: %s)",
-                text.empty() ? "nothing" : text.c_str());
+        failed_by(done ? "the device probe named no usable card (it printed: " +
+                             (text.empty() ? std::string("nothing") : text) + ")"
+                       : std::string("the device probe did not answer in time"));
     }
     return s;
 }
@@ -925,6 +1112,7 @@ JobResult watch_job(const std::vector<void*>& procs, Ctl* ctl, const Policy& p,
             break;   /* the grace has passed */
         }
     }
+    r.served = ctl && ctl->served();
     for (int k = 0; k < n; ++k)
         if (!gone[(size_t)k]) r.lingering.push_back(k);
     if (!r.lingering.empty()) r.end = JobEnd::Lingering;
@@ -946,6 +1134,21 @@ namespace {
  * tearing down (it was a bare pointer, read with no lock while ~Ctl closed the stop event). */
 StopSlot<Ctl> g_sup_stop;
 void on_service_stop(int) { (void)g_sup_stop.request_stop(); }
+
+/* A reload asked of this process: rank 0's to do, since its fleet holds the models. Kept until rank 0 can
+ * take it. */
+std::atomic<bool> g_sup_reload{ false };
+void on_supervisor_reload(int) { g_sup_reload.store(true); }
+
+/* Passes a kept one on, about once a second while the job runs (watch_job's tick). */
+void pass_reload(const char* phase, uint32_t leader_pid) {
+    if (std::strcmp(phase, "serving") != 0 || !g_sup_reload.exchange(false)) return;
+    if (os::ask_reload(leader_pid))
+        RAD_INFO("process-per-card: a reload was asked of this process: passed to rank 0 (pid %u), whose lines "
+                 "say what it did", (unsigned)leader_pid);
+    else
+        g_sup_reload.store(true);   /* rank 0 does not take one yet */
+}
 
 std::string self_exe() {
     char p[MAX_PATH * 2];
@@ -975,22 +1178,194 @@ std::string log_base(const std::string& job) {
 
 }  /* namespace */
 
-static int supervise_impl(int argc, char** argv, const Config& cfg, const std::string& config_path,
-                          bool staged, StagedBinding* binding = nullptr) {
-    const int world = cfg.tp;
-    const auto no = config_refusals(cfg);
+static std::string read_text_file(const std::string& path) {
+    std::string text;
+    if (FILE* f = std::fopen(path.c_str(), "rb")) {
+        char buf[4096];
+        for (size_t k; (k = std::fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, k);
+        std::fclose(f);
+    }
+    return text;
+}
+
+bool plan_one_process(const std::string& config_path, PlanFigures* out, std::string* why) {
+    char dir[MAX_PATH + 1] = {};
+    const DWORD n = GetTempPathA(sizeof dir, dir);
+    ChildEnvironment env;
+    if (!n || n >= sizeof dir || !env.capture()) {
+        *why = "no place for its figures";
+        return false;
+    }
+    const std::string base = std::string(dir) + "brilliance-plan-" + std::to_string(GetCurrentProcessId());
+    const std::string figures = base + ".rank0.json", log = base + ".log";
+    DeleteFileA(figures.c_str());
+    env.vars[L"BRILLIANCE_PPC"] = L"0";
+    env.vars[L"BRILLIANCE_PLAN_FIGURES"] = os::widen(base);
+    const HANDLE to = CreateFileA(log.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (to == INVALID_HANDLE_VALUE) {
+        *why = "its log could not be opened: " + log;
+        return false;
+    }
+    std::string cmd = quote_arg(self_exe()) + " --config " + quote_arg(config_path) + " --ppc-plan";
+    STARTUPINFOA si{};
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = si.hStdError = to;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION pi{};
+    const std::wstring block = env.block();
+    const BOOL ok = launch_child(self_exe(), false, cmd, 0, si, pi, block.data());
+    const DWORD err = GetLastError();
+    CloseHandle(to);
+    if (!ok) {
+        *why = "it could not be started (error " + std::to_string(err) + ")";
+        return false;
+    }
+    /* Never ended from here: it holds HIP. A model named by its repository may be downloading. */
+    const auto t0 = std::chrono::steady_clock::now();
+    while (WaitForSingleObject(pi.hProcess, 60000) == WAIT_TIMEOUT)
+        RAD_INFO("process-per-card: the plan (pid %lu) still runs; its log is %s", pi.dwProcessId, log.c_str());
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    const std::string text = read_text_file(figures);
+    DeleteFileA(figures.c_str());
+    if (text.empty() || !plan_figures_parse(text, out, why)) {
+        *why = "it wrote no figures; its log is " + log;
+        return false;
+    }
+    DeleteFileA(log.c_str());
+    RAD_INFO("process-per-card: planned in %.1f s",
+             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    return true;
+}
+
+/* A model's file, or every file of its folder. 0 when it is not on this disk. */
+static uint64_t model_stamp(const std::string& path) {
+    const uint64_t own = file_stamp(path);
+    std::error_code ec;
+    const std::filesystem::path dir(os::widen(path));
+    if (!own || !std::filesystem::is_directory(dir, ec)) return own;
+    std::vector<uint64_t> each;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec))
+        each.push_back(file_stamp(os::narrow(e.path().wstring())));
+    std::sort(each.begin(), each.end());
+    return fnv1a(each.data(), each.size() * sizeof(uint64_t), own);
+}
+
+std::string plan_file(const std::string& config_path, const Config& model) {
+    const char* home = std::getenv("LOCALAPPDATA");
+    const char* off = std::getenv(kEnvPlans);
+    if (!home || !*home || (off && !std::strcmp(off, "0"))) return {};
+    const uint64_t exe = file_stamp(self_exe()), file = model_stamp(model.model);
+    const std::string yaml = read_text_file(config_path);
+    ChildEnvironment now;
+    MachineInfo m;
+    if (!exe || !file || yaml.empty() || !now.capture() || machine_read(&m) < 0) return {};
+    std::vector<std::string> env;
+    for (const auto& [k, v] : now.vars) env.push_back(os::narrow(k) + "=" + os::narrow(v));
+    std::vector<uint64_t> facts = { exe, fnv1a(diag::build_commit(), std::strlen(diag::build_commit())), file,
+                                    model.draft_model.empty() ? 0 : model_stamp(model.draft_model),
+                                    (uint64_t)std::max<int64_t>(m.ram_total, 0) };
+    for (const CardInfo& c : m.cards)
+        facts.insert(facts.end(), { (uint64_t)(int64_t)c.bus, (uint64_t)c.vendor << 32 | c.device, (uint64_t)c.vram });
+    char name[32];
+    std::snprintf(name, sizeof name, "%016llx.json", (unsigned long long)plan_key(yaml, std::move(env), facts));
+    return std::string(home) + "\\Brilliance\\plans\\" + name;
+}
+
+bool plan_kept(const std::string& kept, PlanFigures* out) {
+    if (kept.empty() || !file_stamp(kept)) return false;
+    PlanFigures f;
+    std::string bad;
+    bool ok = false;
+    try {
+        ok = plan_figures_parse(read_text_file(kept), &f, &bad);
+    } catch (const std::exception&) {   /* JSON, with a member of another type */
+        bad = "not a plan-figures file";
+    }
+    if (ok && (f.shape != "one" || f.pins < 0 || f.kv_pins < 0 || f.spare_pins < 0 || f.made_unix_s <= 0)) {
+        ok = false;
+        bad = "its figures are not complete";
+    }
+    if (!ok) {
+        RAD_WARN("process-per-card: the kept plan %s is passed over: %s", kept.c_str(), bad.c_str());
+        return false;
+    }
+    RAD_INFO("process-per-card: figures from the plan kept in %s, made %sZ (%s=0, or the folder deleted, and this "
+             "start decides without it)", kept.c_str(), utc_text(f.made_unix_s * 1000).substr(0, 16).c_str(), kEnvPlans);
+    *out = f;
+    return true;
+}
+
+bool plan_keep(const std::string& kept, PlanFigures f) {
+    if (kept.empty() || f.kv_pins < 0) return false;
+    f.report.clear();
+    f.made_unix_s = (int64_t)std::time(nullptr);
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(os::widen(kept)).parent_path(), ec);
+    const std::string text = plan_figures_json(f), part = kept + "." + std::to_string(GetCurrentProcessId());
+    FILE* o = std::fopen(part.c_str(), "wb");
+    const bool wrote = o && std::fwrite(text.data(), 1, text.size(), o) == text.size();
+    if (!o) return false;
+    if (std::fclose(o) == 0 && wrote && MoveFileExA(part.c_str(), kept.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+    DeleteFileA(part.c_str());
+    return false;
+}
+
+void plan_forget(const std::string& kept) {
+    if (!kept.empty()) DeleteFileA(kept.c_str());
+}
+
+bool plan_afresh(const std::string& config_path, const std::string& kept, PlanFigures* out, std::string* why) {
+    RAD_INFO("process-per-card: auto: the settings do not say whether one process can pin what the model asks "
+             "for; planning it once, with no weight loaded");
+    if (!plan_one_process(config_path, out, why)) return false;
+    /* Only an admitted plan is kept: a refused one can come from what else ran at the time. */
+    if (out->admitted) (void)plan_keep(kept, *out);
+    return true;
+}
+
+static int supervise_impl(int argc, char** argv, const std::vector<Config>& models,
+                          const std::string& config_path, bool staged, StagedBinding* binding = nullptr,
+                          Handover* turn = nullptr) {
+    if (models.empty() || (binding && models.size() != 1)) return 2;
+    /* The server's own keys, which every model carries. */
+    const Config& cfg = models.front();
+    /* The processes: the model's ranks, or the cards several models use between them. */
+    int world = cfg.tp;
+    std::vector<int> usable;
+    if (models.size() == 1 && (world < 2 || world > kMaxRanks)) {
+        /* Not a gap: main.cpp serves one card in one process, and no collective, in one process
+         * either, joins more than eight cards. */
+        RAD_ERR("process-per-card: a job is tp 2 to 8, and %s has tp %d: %s", config_path.c_str(), world,
+                world < 2 ? "one card serves in one process" : "no kernel library joins that many cards");
+        return 2;
+    }
+    const auto no = config_refusals(models);
     if (!no.empty()) {
         for (const std::string& w : no) RAD_ERR("process-per-card: %s", w.c_str());
         RAD_ERR("process-per-card: %zu setting(s) in %s are refused; change them or set process-per-card: "
                 "false (or BRILLIANCE_PPC=0)", no.size(), config_path.c_str());
         return 2;
     }
-    if (!binding && (cfg.draft_coupling || cfg.draft_verify_traversal ||
-                     brl::brt::ppc_identity::detail::requires_binding(cfg))) {
-        RAD_ERR("process-per-card: DS1214 expert profile, drafting or FP8 requires the bound supervisor%s",
-                cfg.n_spec > 0 && cfg.draft_hybrid ? "; it takes a drafting profile only with draft-hybrid: off" : "");
-        return 2;
-    }
+    /* The job's cards, as positions in `all`; several models' come from their one plan. */
+    auto choose = [&](const std::vector<int>& all, std::vector<size_t>* pick, std::string* why) {
+        usable = all;
+        if (models.size() == 1)
+            return choose_job_cards(all, cfg.devices, cfg.card_headroom_mib, world, pick, why);
+        JobPlan plan;
+        if (!plan_job(models, all, {}, &plan, why)) return false;
+        if (plan.cards.size() < 2 || plan.cards.size() > (size_t)kMaxRanks) {
+            *why = "the models use " + std::to_string(plan.cards.size()) + " cards between them; a job holds 2 to " +
+                   std::to_string(kMaxRanks);
+            return false;
+        }
+        world = (int)plan.cards.size();
+        for (int card : plan.cards)
+            pick->push_back((size_t)(std::find(all.begin(), all.end(), card) - all.begin()));
+        return true;
+    };
     const char* dev = std::getenv("BRILLIANCE_DEVICE");
     const bool host = dev && !std::strcmp(dev, "host");
 
@@ -1025,15 +1400,15 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
 
     /* The cards, in rank order, as the unrestricted runtime numbers them. */
     std::vector<int> phys;
+    std::vector<int> numbers;   /* each rank's card as the configuration numbers it */
     Probe pr;
     const auto& buses = pr.buses;
     ChildEnvironment inherited;
-    namespace id = brl::brt::ppc_identity::detail;
-    const auto model_path = id::path(cfg.model, true);
-    const auto model_leaf = id::leaf(model_path);
-    const bool ds_workers = !host && (world == 2 || world == 4) &&
-        (id::equal(model_leaf, id::kModel) || id::equal(model_leaf, id::kBakonModel));
-    const bool private_env = staged || ds_workers;
+    /* GPU ranks of any model share the CPU: a passive OpenMP wait and a team sized to the
+     * rank's part of the affinity mask (rank_workers). A host-backend job computes on those
+     * teams and keeps the caller's environment. */
+    const bool gpu_workers = !host;
+    const bool private_env = staged || gpu_workers;
     if (private_env && !inherited.capture()) {
         RAD_ERR("process-per-card: could not freeze the launch environment");
         return 1;
@@ -1078,11 +1453,9 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
         descriptor.world = static_cast<uint32_t>(world);
         descriptor.generation = ctl.header()->generation;
         inherited.vars[L"BRL_BRT_PPC_GENERATION"] = std::to_wstring(ctl.header()->generation);
-        // Freeze the engine's mailbox default before IDENT. The rank watchdog
-        // also consults LAST_RESORT independently of the supervisor.
+        // Freeze the engine's mailbox default before IDENT.
         auto& sections = inherited.vars[L"BRILLIANCE_MAILBOX_SECTIONS"];
         if (sections.empty()) sections = L"1";
-        inherited.vars[L"BRILLIANCE_PPC_LAST_RESORT"] = L"off";
     }
     auto probe_env = inherited;
     if (binding) {
@@ -1098,22 +1471,63 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
     if (!host) {
         if (run_probe(staged ? sibling : self_exe(), staged,
                       env_ms("BRILLIANCE_PROBE_TIMEOUT_MS", 60000), &pr, staged ? group_env.data() : nullptr) < 0) return 1;
-        if ((int)pr.cards.size() < world) {
+        std::vector<size_t> pick;
+        std::string why;
+        if (!choose(pr.cards, &pick, &why)) {
+            RAD_ERR("process-per-card: %s: %s", config_path.c_str(), why.c_str());
+            return 2;
+        }
+        if ((int)pick.size() < world) {
             const char* hv = mask;
-            RAD_ERR("process-per-card: tp %d needs %d cards; %zu are usable%s%s%s", world, world, pr.cards.size(),
+            RAD_ERR("process-per-card: tp %d needs %d cards; %zu are %s%s%s%s", world, world, pick.size(),
+                    cfg.devices.empty() ? "usable" : "listed (cards)",
                     hv && *hv ? " (HIP_VISIBLE_DEVICES=" : "", hv && *hv ? hv : "", hv && *hv ? ")" : "");
             return 1;
         }
-        pr.cards.resize((size_t)world);
-        if (!pr.buses.empty()) pr.buses.resize(pr.cards.size());
-        if (!pr.bdfs.empty()) pr.bdfs.resize(pr.cards.size());
-        std::string why;
+        Probe job = pr;
+        job.cards.clear(); job.buses.clear(); job.bdfs.clear();
+        for (size_t i : pick) {
+            job.cards.push_back(pr.cards[i]);
+            if (!pr.buses.empty()) job.buses.push_back(pr.buses[i]);
+            if (!pr.bdfs.empty()) job.bdfs.push_back(pr.bdfs[i]);
+        }
+        pr = job;
+        numbers = pr.cards;
         phys = physical_cards(pr.cards, pr.total, mask, &why);
         if (phys.empty()) { RAD_ERR("process-per-card: %s", why.c_str()); return 1; }
+        /* The cards one process would give the same ranks (supervise.h). */
+        bool shuffled = !mask_in_order(mask);
+        if (shuffled) {
+            std::string miss;
+            const std::vector<int> matched = cards_by_one_probe(
+                pr, mask,
+                [&](const std::string& list, Probe* out, std::string* no) {
+                    auto env = probe_env;
+                    env.vars[L"HIP_VISIBLE_DEVICES"] = std::wstring(list.begin(), list.end());
+                    const auto block = env.block();
+                    return run_probe(staged ? sibling : self_exe(), staged,
+                                     env_ms("BRILLIANCE_PROBE_TIMEOUT_MS", 60000), out, block.data(), no);
+                },
+                &miss);
+            if (!matched.empty()) {
+                phys = matched;
+                shuffled = false;
+            } else {
+                RAD_WARN("process-per-card: HIP_VISIBLE_DEVICES=%s is not in rising order, and its cards could "
+                         "not be matched by PCI address: %s. The ranks take them in the list's order, so a rank "
+                         "can hold another card than in one process", mask, miss.c_str());
+            }
+        }
         // On Windows a masked HIP inventory can be in hardware order even when
         // the requested list is a permutation. Match each singleton view against
-        // the group exactly once before using a PCI address for a rank.
-        if (staged) {
+        // the group exactly once before using a PCI address for a rank. A list in order, or one matched
+        // above, needs no such probe, which starts the runtime once more for each card.
+        if (!staged && shuffled && pr.bdfs.empty()) {
+            RAD_WARN("process-per-card: the cards' PCI addresses are unknown, so the log names no bus for a "
+                     "rank%s", cfg.card_headroom_mib.empty() ? ""
+                         : ", and card-headroom-mib can keep room on another card than the one it numbers");
+            pr.buses.clear();   /* these are HIP's order, not the ranks' */
+        } else if (staged || shuffled) {
             bool seen[256]{};
             for (int d : phys) {
                 if (d < 0 || d > 255 || seen[d]) {
@@ -1128,19 +1542,52 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
                 one.vars[L"HIP_VISIBLE_DEVICES"] = std::to_wstring(phys[r]);
                 const auto block = one.block();
                 Probe rank;
-                if (run_probe(sibling, true, env_ms("BRILLIANCE_PROBE_TIMEOUT_MS", 60000),
-                              &rank, block.data()) < 0 || rank.total != 1 || rank.cards.size() != 1)
+                if (run_probe(staged ? sibling : self_exe(), staged,
+                              env_ms("BRILLIANCE_PROBE_TIMEOUT_MS", 60000), &rank, block.data()) < 0 || rank.total != 1 || rank.cards.size() != 1 ||
+                    rank.bdfs.size() != 1 || pr.bdfs.size() != (size_t)world || pr.buses.size() != (size_t)world) {
+                    RAD_ERR("process-per-card: rank %d's card could not be matched to the list in "
+                            "HIP_VISIBLE_DEVICES", r);
                     return 1;
+                }
                 auto it = std::find(pending.begin(), pending.end(), rank.bdfs[0]);
                 if (it == pending.end()) {
                     RAD_ERR("process-per-card: rank %d is missing or duplicated in the group probe", r);
                     return 1;
                 }
+                numbers[r] = pr.cards[(size_t)(it - pending.begin())];
                 it->clear();
                 pr.bdfs[r] = rank.bdfs[0];
                 pr.buses[r] = rank.buses[0];
             }
         }
+    }
+
+    if (host) {   /* no card is probed: the host backend has one device a rank, counted from 0 */
+        std::vector<int> all;
+        int n = world;
+        for (const Config& m : models) n = std::max(n, m.tp);
+        if (const char* e = std::getenv("RADIANCE_HOST_DEVICES"); e && *e) n = std::max(n, std::atoi(e));
+        for (int r = 0; r < n; ++r) all.push_back(r);
+        std::vector<size_t> pick;
+        std::string why;
+        if (!choose(all, &pick, &why) ||
+            (int)pick.size() < world) {
+            RAD_ERR("process-per-card: %s: %s", config_path.c_str(),
+                    why.empty() ? "cards lists fewer cards than tp needs" : why.c_str());
+            return 2;
+        }
+        for (size_t i : pick) numbers.push_back(all[i]);
+    }
+    for (int r = 0; r < world; ++r)
+        if (const auto it = cfg.card_headroom_mib.find(numbers[(size_t)r]); it != cfg.card_headroom_mib.end())
+            RAD_INFO("process-per-card: rank %d holds card %d, which keeps %lld MiB free "
+                     "(card-headroom-mib)", r, it->first, (long long)it->second);
+
+    /* One download check for the whole job, before the memory is read: it may take long. */
+    std::string fetched;
+    if (!binding && !fetch_job_models(models, resolve_hf_model, &fetched)) {
+        RAD_ERR("process-per-card: %s: no model could be fetched, so no rank was started", config_path.c_str());
+        return 1;
     }
 
     /* Memory: the floor, the cards' budgets and the job pin limit. */
@@ -1149,6 +1596,7 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
     if (!fs.empty()) RAD_INFO("process-per-card: %s", fs.c_str());
     MachineInfo mi;
     const int machine_status = machine_read(&mi);
+    const uint64_t ram_read_ns = rad_mono_ns();
     int64_t budget = -1;
     for (const CardInfo& c : mi.cards)
         if (!c.integrated && c.shared > 0 && (budget < 0 || c.shared < budget)) budget = c.shared;
@@ -1168,7 +1616,7 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
     pli.sum_caps = cap1 >= 0 ? (int64_t)world * cap1 : -1;
     pli.avail = mi.ram_avail;
     pli.floor = floor;
-    pli.pageable = kLeaderMisc + (int64_t)(world - 1) * kFollowerMisc;
+    pli.pageable = job_misc(world);
     const PinLimit pl = resolve_pin_limit(pli);
     if (pl.bytes < 0) {
         RAD_ERR("process-per-card: %s; cannot establish the job pin limit", pl.warn.c_str());
@@ -1211,6 +1659,7 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
     }
     ctl.ledger_set_limit(pl.bytes);   /* -1: none; never 0 here (refused above) */
     ctl.ledger()->floor.store(floor);
+    ctl.ledger_set_before(mi.ram_avail, ram_read_ns);
     g_sup_stop.set(&ctl);
     struct Detach {
         ~Detach() { g_sup_stop.clear(); }   /* before ~Ctl: declared after it, so destroyed first */
@@ -1222,6 +1671,9 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
      * answers Ctrl-C and Ctrl-Break, and on_terminate's sees only a close, log-off or shut-down. */
     os::on_terminate(on_service_stop);
     shield_console_interrupt();
+    if (turn && turn->stopped && turn->stopped()) return 0;   /* asked of the shape this one follows */
+    if (!binding) os::on_reload(on_supervisor_reload);
+    if (turn && turn->reload && turn->reload()) g_sup_reload.store(true);
 
     const auto vmm = inherited.vars.find(L"BRILLIANCE_VMM");
     const bool vmm_set = binding ? vmm != inherited.vars.end() && !vmm->second.empty()
@@ -1233,7 +1685,7 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
     std::string said;
     std::vector<std::wstring> prepared;
     if (private_env) {
-        if (ds_workers) ds_rank_workers(inherited, world);
+        if (gpu_workers) rank_workers(inherited, world);
         for (int r = 0; r < world; ++r) {
             auto child = inherited;
             child.vars[L"HIP_VISIBLE_DEVICES"] = std::to_wstring(phys[r]);
@@ -1242,6 +1694,12 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
             child.vars[os::widen(kEnvRank)] = std::to_wstring(r);
             child.vars[os::widen(kEnvWorld)] = std::to_wstring(world);
             child.vars[os::widen(kEnvSupervisor)] = std::to_wstring(GetCurrentProcessId());
+            child.vars[os::widen(kEnvRankCard)] = std::to_wstring(numbers[(size_t)r]);
+            if (!binding) {
+                child.vars[os::widen(kEnvCards)] = os::widen(card_list(numbers));
+                child.vars[os::widen(kEnvUsable)] = os::widen(card_list(usable));
+                child.vars[os::widen(kEnvModels)] = os::widen(fetched);
+            }
             prepared.push_back(child.block());
         }
     }
@@ -1282,6 +1740,10 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
             SetEnvironmentVariableA(kEnvRank, std::to_string(r).c_str());
             SetEnvironmentVariableA(kEnvWorld, std::to_string(world).c_str());
             SetEnvironmentVariableA(kEnvSupervisor, std::to_string(GetCurrentProcessId()).c_str());
+            SetEnvironmentVariableA(kEnvRankCard, std::to_string(numbers[(size_t)r]).c_str());
+            SetEnvironmentVariableA(kEnvCards, card_list(numbers).c_str());
+            SetEnvironmentVariableA(kEnvUsable, card_list(usable).c_str());
+            SetEnvironmentVariableA(kEnvModels, fetched.c_str());
         }
         STARTUPINFOA si{};
         si.cb = sizeof si;
@@ -1375,7 +1837,8 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
         }
     }
     if (!private_env) {
-        for (const char* v : { kEnvJob, kEnvRank, kEnvWorld, kEnvSupervisor }) SetEnvironmentVariableA(v, nullptr);
+        for (const char* v : { kEnvJob, kEnvRank, kEnvWorld, kEnvSupervisor, kEnvRankCard, kEnvCards, kEnvUsable,
+                               kEnvModels }) SetEnvironmentVariableA(v, nullptr);
         if (!vmm_set && !host) SetEnvironmentVariableA("BRILLIANCE_VMM", nullptr);
         if (!host) SetEnvironmentVariableA("HIP_VISIBLE_DEVICES", nullptr);
     }
@@ -1392,7 +1855,10 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
     lri.procs = procs;
     lri.jobs.assign(procs.size(), (void*)jobh);
     lri.ctl = &ctl;
-    lri.enabled = !binding && last_resort_enabled();
+    lri.enabled = last_resort_enabled();
+    if (!lri.enabled)
+        RAD_INFO("process-per-card: BRILLIANCE_PPC_LAST_RESORT=off: a rank that does not stop is reported "
+                 "and left running");
     lri.stacks_base = base;
     for (int r = 0; r < (int)procs.size(); ++r)
         lri.cards.push_back(host ? std::string("the host (rank ") + std::to_string(r) + ")"
@@ -1401,7 +1867,7 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
                                                                   : std::string()));
     JobResult jr;
     Policy pol = policy_from_env();
-    pol.plan_only = cfg.plan_only;
+    pol.plan_only = std::any_of(models.begin(), models.end(), [](const Config& m) { return m.plan_only; });
     if (failed_at >= 0) {
         /* The ranks already started leave by themselves on the abort; none is ended from here. */
         ctl.set_abort(-1, kAbortLaunch);
@@ -1411,10 +1877,14 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
         (void)after_watch(&jr, lri);
         if (jr.end != JobEnd::Lingering) { jr.end = JobEnd::LaunchFailed; jr.exit_code = 1; }
     } else {
-        jr = watch_job(procs, &ctl, pol);
+        jr = watch_job(procs, &ctl, pol, [&](const char* phase) {
+            pass_reload(phase, ctl.header()->rank[0].pid.load());
+        });
         (void)after_watch(&jr, lri);
     }
     if (jr.end != JobEnd::Clean) jr.plan_only = false;   /* after_watch may have changed the end */
+    if (turn && !jr.served && jr.end != JobEnd::Lingering)
+        for (int r = 0; r < world; ++r) turn->no_memory |= ctl.status(r)->err.load() == RAD_E_NOMEM;
     const bool bad = jr.end != JobEnd::Clean && jr.end != JobEnd::Stopped;
     if (bad) RAD_ERR("process-per-card: the job ended: %s", job_result_text(jr).c_str());
     else RAD_INFO("process-per-card: the job ended: %s", job_result_text(jr).c_str());
@@ -1426,14 +1896,17 @@ static int supervise_impl(int argc, char** argv, const Config& cfg, const std::s
     return jr.exit_code;
 }
 
-int supervise(int argc, char** argv, const Config& cfg, const std::string& config_path) {
-    return supervise_impl(argc, argv, cfg, config_path, false);
+bool take_reload() { return g_sup_reload.exchange(false); }
+
+int supervise(int argc, char** argv, const std::vector<Config>& models, const std::string& config_path,
+              Handover* turn) {
+    return supervise_impl(argc, argv, models, config_path, false, nullptr, turn);
 }
 
 #if !defined(RAD_HAVE_HIP)
-int supervise_staged(int argc, char** argv, const Config& cfg, const std::string& config_path,
+int supervise_staged(int argc, char** argv, const std::vector<Config>& models, const std::string& config_path,
                      StagedBinding* binding) {
-    return supervise_impl(argc, argv, cfg, config_path, true, binding);
+    return supervise_impl(argc, argv, models, config_path, true, binding);
 }
 #endif
 
@@ -1441,13 +1914,19 @@ int supervise_staged(int argc, char** argv, const Config& cfg, const std::string
 
 int machine_read(MachineInfo*) { return RAD_E_UNSUPPORTED; }
 int machine_report_main(bool, FILE*) { return 1; }
+bool plan_one_process(const std::string&, PlanFigures*, std::string*) { return false; }
+std::string plan_file(const std::string&, const Config&) { return {}; }
+bool plan_kept(const std::string&, PlanFigures*) { return false; }
+bool plan_afresh(const std::string&, const std::string&, PlanFigures*, std::string*) { return false; }
+bool plan_keep(const std::string&, PlanFigures) { return false; }
+void plan_forget(const std::string&) {}
 int probe_main() { return 1; }
 JobResult watch_job(const std::vector<void*>&, Ctl*, const Policy&, const std::function<void(const char*)>&) {
     JobResult r;
     r.end = JobEnd::LaunchFailed;
     return r;
 }
-int supervise(int, char**, const Config&, const std::string&) {
+int supervise(int, char**, const std::vector<Config>&, const std::string&, Handover*) {
     RAD_ERR("process-per-card is a Windows feature");
     return 2;
 }

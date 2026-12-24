@@ -1,10 +1,11 @@
 # Brilliance profile: Qwen3.8-Flash-Next IQR-V4 on two Radeon AI PRO R9700s, tensor parallel (TP2),
 # experts tiered between the cards and host memory (placement: expert_tiered, a 16 GiB host pool).
 # 256K tokens of context (262,144), eight requests at once, an int8 KV cache, a 4 GiB prefix cache,
-# adaptive MTP with a greedy depth cap of 2, prefill steps of up to 6,144 tokens and the exact wire.
+# adaptive MTP up to its five rounds, prefill steps of up to 6,144 tokens and the exact wire.
 # Upstream's two-card settings (deploy/compose/tp2.radiance.yaml: 200K, 2,048 batched tokens,
 # tp-wire: wht6, which runs on Windows with the same protection but is not qualified), tuned for
 # Windows. Supported (SUPPORT.md, known issue 1).
+# Adaptive depth favors one chat. At eight streams the difference was within run-to-run variation.
 #
 # What the tuned settings do:
 #   max-model-len: 262144         the model's full context. On the test machine the KV cache holds
@@ -15,8 +16,8 @@
 #                                 with experts in host memory this starts at 16,384-token prompts.
 #                                 Every other step is planned at 2,048 tokens.
 #   checkpoint-slots: 8           eight linear-state snapshots, in pinned host memory (0.9 GiB).
-#   vision-tower-placement: ram   the picture and audio encoders (857 MiB a card) pinned in host
-#                                 memory, their VRAM given to the KV cache.
+#   vision-tower-placement: ram   the vision encoder (857 MiB a card) pinned in host
+#                                 memory, leaving more VRAM for the KV cache.
 #   ngram-warm: false             no warm read at load: since 0.3.1 the gather prefetches its rows
 #                                 (BRILLIANCE_NGRAM_PREFETCH), and cold decode, 8-stream and prefill
 #                                 measured within ~1% with and without the warm on two cards
@@ -78,14 +79,13 @@ models:
     prefix-cache-mib: 4096
     checkpoint-slots: 8
     vision-tower-placement: ram
-    # The cap improved total throughput at four and eight streams, though one prompt slowed.
-    # Single-stream decode fell 7.08% and greedy text changed. For the original cap use
-    # flashnext-2card-depth3.
+    # No draft-depth-max. With a limit of 2 one request was 5.9% slower (182.7 against 193.6 tok/s) and
+    # eight at once no faster (618.8 against 613.4, repeats 6% apart): Radiance 2.13, 2026-12-23, greedy,
+    # one load, both orders.
     num-speculative-tokens: 5
     draft-coupling: on
     draft-verify: traversal
     draft-depth: adaptive
-    draft-depth-max: 2
     draft-depth-stop: 0.85
     draft-depth-load: on
     max-num-batched-tokens: 6144

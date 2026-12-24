@@ -8,6 +8,7 @@ docs\VALIDATE-RDNA4.md is a ten-minute check whose report you can file as a GitH
 Double-click Brilliance Desktop.exe for the desktop sandbox. Load a model, chat with Goose agents, run benchmarks and monitor your system.
 For the production API server, open Command Prompt here and run ".\Brilliance Server.cmd" <profile>.
 In PowerShell, run & ".\Brilliance Server.cmd" <profile>. Double-click Brilliance Server.cmd for recommended profiles.
+For multiple cards, add -Advise to compare memory plans. See docs\MEMORY.md for expert pinning and streaming.
 Connect Open WebUI, OpenCode or your own client on this PC or the LAN. For PowerShell scripts, setup and updates, use serve.ps1.
 
 Coming from LM Studio or llama.cpp? A .rad file is a Radiance container, not a GGUF. IQ4R and IQ8R are quant levels,

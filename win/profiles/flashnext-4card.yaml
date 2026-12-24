@@ -18,7 +18,7 @@
 #   prefill-span: 3               to 6,144 tokens a step, three 2,048-token checkpoint intervals.
 #                                 Every other step is planned at 2,048 tokens.
 #   checkpoint-slots: 8           eight linear-state snapshots, in pinned host memory (0.9 GiB).
-#   vision-tower-placement: ram   the picture and audio encoders (857 MiB a card) pinned in host
+#   vision-tower-placement: ram   the vision encoder (857 MiB a card) pinned in host
 #                                 memory, their VRAM given to the KV cache.
 #   ngram-warm: false             no warm read at load: since 0.3.1 the gather prefetches its rows
 #                                 (BRILLIANCE_NGRAM_PREFETCH), and cold decode, 8-stream and prefill

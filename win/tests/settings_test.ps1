@@ -94,6 +94,17 @@ try {
   $r = Run @()
   Check ($r.Rc -ne 0 -and (Has $r.Out 'name a profile')) "no profile and no default is refused:`n$($r.Out)"
 
+  WriteText $sf '{"schema":1,"profile_default":"experimental/alpha"}'
+  $r = Start-WhatIf @()
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'profile alpha (settings.json)')) "legacy default: $($r.Out)"
+  WriteText $sf '{"schema":1,"profile_default":"experimental\\hy4-2card-m300-batch2048"}'
+  $r = Run @('-Setup', '-Show')
+  Check ($r.Rc -eq 0 -and (Has $r.Out 'hy4-2card-m300-batch2048-legacy')) "legacy Hy4 default: $($r.Out)"
+  WriteText $sf '{"schema":1,"profile_default":"experimental/../alpha"}'
+  $r = Start-WhatIf @('alpha')
+  Check ($r.Rc -ne 0 -and (Has $r.Out 'profile_default')) 'legacy default still rejects traversal'
+  Remove-Item -LiteralPath $sf
+
   # ============================================================== -Setup -NoPrompt
   $md = Join-Path $tmp 'models dir'
   $r = Run @('-Setup', '-NoPrompt', '-ModelDir', $md, '-Bus', '3,9', '-Port', '8123', '-Listen', 'lan', '-ApiKey', 'env:MY_TEST_KEY', '-Channel', 'prerelease', '-UpdateCheck', 'off')

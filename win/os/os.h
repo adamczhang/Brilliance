@@ -50,6 +50,7 @@ public:
         DeleteOnClose = 1u << 7,
         Random   = 1u << 8,   /* FILE_FLAG_RANDOM_ACCESS: no read-ahead */
         Sequential = 1u << 9, /* FILE_FLAG_SEQUENTIAL_SCAN */
+        NoFollow = 1u << 10,  /* O_NOFOLLOW: a link at the last path component is ELOOP */
     };
 
     File() = default;
@@ -85,6 +86,11 @@ public:
     int64_t direct_alignment() const;
     /* Volume serial and 128-bit file id: equal for the same file under any path. */
     bool    same_file(const File& other) const;
+    /* Whether this is a regular file that owner_only_file() accepts, with its identity (volume
+     * serial and file id) in *device and *inode: radiance's fstat test of S_ISREG, st_uid, the group
+     * and world write bits, st_dev and st_ino. On a volume that keeps no access control lists
+     * (exFAT, FAT32) there is no owner to ask for, and the identity alone answers. */
+    bool    owned_regular(uint64_t* device, uint64_t* inode) const;
     void*   native() const { return h_; }
     /* A second, independent handle on the same file (DuplicateHandle). */
     File    dup() const;
@@ -253,12 +259,15 @@ std::vector<long> processes_using(const std::string& p);
 /* open(2) of a file that several processes hold and the last of them deletes: a descriptor over a
  * handle opened FILE_SHARE_READ | WRITE | DELETE -- the CRT's open() leaves DELETE out, and the
  * leaving holder could then not remove the file while a newcomer has it open -- not inherited by
- * children. `create` makes the file if it is missing, with FILE_ATTRIBUTE_TEMPORARY: the cache
+ * children, and never through a link at the last component (ELOOP). `create` makes the file if it is
+ * missing, with the owner-only DACL (open's 0600) and FILE_ATTRIBUTE_TEMPORARY: the cache
  * manager keeps a temporary file's pages in memory while memory allows rather than writing them
  * out, which is as near as a Windows directory comes to a tmpfs. A volume without POSIX delete
  * keeps a deleted file at its name, refusing every open, until its last handle closes; a create
  * waits up to two seconds for that. -1 with errno. */
 int  open_shared_fd(const std::string& path, bool write, bool create);
+/* File::owned_regular for a CRT descriptor. */
+bool owned_regular_fd(int fd);
 
 /* flock(2) on a descriptor from open_shared_fd: LockSh or LockEx, with LockNb not to wait, or
  * LockUn. A whole-file advisory lock held by the descriptor's open file -- every open is a holder
@@ -402,8 +411,11 @@ bool        request_terminate(int sig);
 /* SIGHUP's Windows counterpart: `fn` is called, on a watcher thread, each time the named event
  * reload_event_name(this pid) is set -- by win\tools\reload-server.ps1, or anything that can open
  * it. Global\ where the process may create it (a service), else Local\ (a console server in the
- * user's session); the reloader tries both. Once per process. */
+ * user's session); the reloader tries both. One event and one watcher a process; a later call replaces
+ * `fn`, so a process that goes on as another (a server that becomes its job's supervisor) keeps its event. */
 void        on_reload(void (*fn)(int sig));
+/* Sets that event of another process. False when it has none: not radiance, or not listening yet. */
+bool        ask_reload(long long pid);
 std::string reload_event_name(long long pid, bool global);
 
 /* How many CPUs were busy, on average, over the next `window_ms` (GetSystemTimes; it sleeps that

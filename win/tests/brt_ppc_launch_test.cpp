@@ -47,7 +47,7 @@ Descriptor ds1214(int world) {
     d.budget.available = 112 * GiB;
     d.budget.shared_min = 100 * GiB;
     d.budget.projected_cap = 98 * GiB;
-    d.budget.job_limit = (world == 2 ? 96 : 92) * GiB;
+    d.budget.job_limit = 106 * GiB - ppc::job_misc(world);  // 112 - 6 floor, less the job's allowances
     // Deliberately neither PCI order nor ordinal order.
     const char* bdfs[] = {"0000:03:00.0", "0000:09:00.0", "0000:06:00.0", "0000:20:00.0"};
     const unsigned physical[] = {2, 0, 3, 1};
@@ -145,7 +145,7 @@ struct Control {
     }
 };
 
-// The model and scalar portion of Engine::ppc_config_hash, with no environment.
+// The model and scalar part of what the ranks compare (ppc_config_seed), with no environment.
 // The TP4 case changes the tensor parallelism in this host fixture only.
 uint64_t ds_config_hash(int world, int tokens) {
     constexpr std::string_view model = "D:/models/hf/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/"
@@ -262,7 +262,8 @@ TEST(brt_ppc_lower_only) {
     b.job_limit = 64 * GiB + 1;
     CHECK(validate(d) == Error::Budget);
     b.available = 50 * GiB;
-    b.job_limit = 32 * GiB;  // 50 - 8 floor - 8 leader - 2 follower
+    const auto room = 42 * GiB - rad::ppc::job_misc(2);  // 50 - 8 floor, less the job's allowances
+    b.job_limit = room;
     REQUIRE(validate(d) == Error::Ok);
     auto refuse = [&](auto change) {
         auto x = d;
@@ -270,7 +271,7 @@ TEST(brt_ppc_lower_only) {
         CHECK(validate(x) == Error::Budget);
     };
     refuse([](auto& x) { x.budget.job_limit = 0; });
-    refuse([](auto& x) { x.budget.job_limit = 32 * GiB + 1; });
+    refuse([&](auto& x) { x.budget.job_limit = room + 1; });
     refuse([](auto& x) { x.budget.available = UINT64_MAX; });
     refuse([](auto& x) { x.budget.available = 18 * GiB; });
     refuse([](auto& x) { x.budget.guards.floor = 5 * GiB; });

@@ -1,5 +1,5 @@
 # Brilliance profile: Ling Sante W4A8 on two cards, two MTP draft tokens.
-# Throughput option for ling-sante-w4a8-2card. Changing draft verification can change generated text.
+# Compatibility name for ling-sante-w4a8-2card with the same two draft tokens.
 # brilliance-fetch: keptn/ling-3.0-flash-sante-w4a8 6bd26bf59df74389c47b48657397e662d76006e9 ling-3.0-flash-sante-w4a8.rad
 server:
   host: 127.0.0.1

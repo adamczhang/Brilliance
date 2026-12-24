@@ -2,7 +2,7 @@
 
 [Code000-211/RadianceOpenCast](https://github.com/Code000-211/RadianceOpenCast),
 tag `v6.5.0`, commit `4e0b5bf08c81cb739bd2f2f41e8be98f5fac87e9`. The Windows build
-uses Brilliance SDK epoch 2 and Radiance ABI 52. Rebuild against that SDK.
+uses Brilliance SDK epoch 2 and Radiance ABI 53. Rebuild against that SDK.
 The Apache-2.0 licence is in `win/licenses/RadianceOpenCast.LICENSE` and the
 attribution is in `NOTICE`. Upstream has no separate notice.
 

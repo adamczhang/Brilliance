@@ -110,8 +110,7 @@ try {
   Check ($r.Rc -ne 0 -and (Has $r.Out "no profile 'no-such-profile-x' (looked for a file") -and -not (Has $r.Out $see)) "an unknown name keeps the plain message:`n$($r.Out)"
 
   # ================================================================== the profiles removed in 0.4.1
-  # Each name is answered with its replacement (a profile that ships) and SUPPORT.md's table, which
-  # lists every one of them.
+  # Old commands still name a replacement. Only public profiles belong in SUPPORT.md.
   $support = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\SUPPORT.md'), [Text.Encoding]::UTF8)
   $removedTable = ($support -split '(?m)^### Profiles removed in 0\.4\.1')[1]
   $removedTable = if ($removedTable) { ($removedTable -split '(?m)^##')[0] } else { '' }
@@ -128,7 +127,11 @@ try {
     $use = $removed041[$n]
     Check (-not (Test-Path (Join-Path $profiles "$n.yaml"))) "0.4.1's removed $n is not shipped"
     Check (Test-Path (Join-Path $profiles "$use.yaml")) "$n's replacement $use ships"
-    Check ($removedTable.Contains("``$n``")) "SUPPORT.md's 'Profiles removed in 0.4.1' table lists $n"
+    if ($n -match '-b32(-|$)') {
+      Check (-not $support.Contains($n)) "SUPPORT.md excludes the private variant $n"
+    } else {
+      Check ($removedTable.Contains("``$n``")) "SUPPORT.md's 'Profiles removed in 0.4.1' table lists $n"
+    }
     $r = Serve @($n, '-WhatIf', '-Cpu', '-Exe', $Exe)
     Check ($r.Rc -ne 0 -and (Has $r.Out "no profile '$n'") -and (Has $r.Out 'removed in Brilliance 0.4.1') -and
            (Has $r.Out "Use instead: $use") -and (Has $r.Out $see041) -and -not (Has $r.Out $see)) "0.4.1's removed ${n}:`n$($r.Out)"

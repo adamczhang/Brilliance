@@ -1,4 +1,4 @@
-# NemoChonk Nano and Flash text plugin
+# NemoChonk Nano and Flash plugin
 
 Source [hazyumps/radiance](https://codeberg.org/hazyumps/radiance/src/branch/mistrallarge5)
 on branch `mistrallarge5`, Apache-2.0. Reviewed 2026-12-17 at
@@ -11,6 +11,30 @@ See [upstream discussion](https://codeberg.org/StillDeadcode/radiance/issues/138
 `bbf93b222d9ca589f8c5242030ef29cf65c3dfa1`. Nano H385 uses the separate
 [keptn KTQ architecture](../ktq/UPSTREAM.md). Both use this project's device kernels.
 
+## Native Nano vision, 2026-12-23
+
+The Windows plugin uses [Radiance 2.13.0](https://codeberg.org/StillDeadcode/radiance/commit/fdf733d9307ee462d1ac270973b7b7c18fde8609)
+under Apache-2.0 for the vision path. Keep the native BF16 and IQ8R claims, serial MTP
+and `RAD_CHAIN_NONE`. The KTQ architecture has its own draft head and input contract.
+
+* [Stock rad_block_vision.h](../../arch/mistrallarge5/rad_block_vision.h) supplies
+  `PixtralNative` and `ImageRows` directly. The plugin's `mistrallarge5.cpp` follows stock's
+  probe, declaration and encoder pass. Each 2 × 2 patch block makes one row. The tower starts
+  at layer group `n_sub + 1` so that turning drafting off leaves its groups unchanged.
+  A zero patch budget leaves the tower and both image scatters out of the graph.
+* Both the trunk and `rad_block_ml5_mtp.h` scatter the rows of their own pass between
+  embedding lookup and exact reduction. The shared MTP header defaults to no images
+  for callers that do not declare a tower, including TP4-Lab.
+* The 1337Hero Nano file at `a917529abc` names `radiance.encoder=vision` and contains
+  186 plain BF16 vision weights, including groups 73 through 102. The builder reads
+  the contiguous patch kernel as 2048 × 588. Tekken maps `[IMG]`, `[IMG_BREAK]` and
+  `[IMG_END]` to 10, 12 and 13. These are directory and vocabulary checks only.
+* `tests/mistrallarge5_vision_test.cpp` uses this plugin with the recording builder,
+  the native image processor and the tiny tower fixture on libref. It covers the IQ8R
+  draft history, zero patch budget, refusals and tower maps. The release checkpoint
+  comparison remains opt-in. `tests/mistrallarge5_chat_test.cpp` checks the server's
+  media markers in user messages and tool results alongside the existing text renders.
+
 ## Radiance 2.11.0, 2026-12-19
 
 Radiance 2.11.0 brought NemoChonk into stock as `arch/mistrallarge5`, with its kernels and
@@ -19,8 +43,8 @@ of the build. Under `BRL_NEMOCHONK_PLUGIN` (set in `libr4d/CMakeLists.txt`), lib
 `ref_sdsa` and `ref_wres` and libr4d's `r4d_gdp`, `r4d_attn_mqa_sparse_h256` and
 `r4d_quant_pow2_e4m3` units stay out, and so do the libr4d rows of every op this plugin claims.
 libr4d keeps stock's fused rows: `relu2_clamped_quant_fp8`, which stock's MoeQ declares for the
-routed experts, and the fused IQ8R `had_quant_i8g` forms. The stock version also has Pixtral
-vision, which this plugin lacks. Before this folder is retired, the stock version needs Windows
+routed experts, and the fused IQ8R `had_quant_i8g` forms. At this revision only stock had Pixtral
+vision. Before this folder is retired, the stock version needs Windows
 qualification on Nano IQ8R, on Flash with logit-bias routing and on KTQ H385.
 
 Stock's `tests/declare_matrix_test.cpp` follows this plugin where `nano_r4d` is built: its NemoChonk
@@ -47,7 +71,9 @@ This plugin looked up eight of the MTP head's linears as `mtp.mtp.blk.N.*` (`att
   same name. It takes stock's name first and the doubled one where the container holds only that,
   as the shipped Nano container does. Windows conversions now write stock's names. Earlier
   Brilliance releases cannot draft from such a file.
-* Stock stores the head's router as `mtp.mtp.blk.N.glm_router.*`, as this plugin does. Leave it.
+* The head's router: Radiance 2.13.0's shared MoE block takes `mtp.blk.N.glm_router.*`, and the doubled
+  `mtp.mtp.blk.N.glm_router.*` where the container holds only that, as every file made before it does. This
+  plugin follows, so a new conversion writes the first name and an earlier Brilliance cannot draft from it.
 * No block was taken from stock for an int8 draft head. On an int8 trunk `ActQ::declare_qs`
   already gives the shared expert's product its int8 pair, and the down projection quantises its
   own input, so `ffn_down_shexp` may be IQ8R or BF16, in the head and in the trunk. Stock's
@@ -79,8 +105,8 @@ This plugin looked up eight of the MTP head's linears as `mtp.mtp.blk.N.*` (`att
 
 Windows port of the supplied [hazyumps/radiance update](https://codeberg.org/hazyumps/radiance/commit/8883f39bbb5f961594788899ed03bab6a591af1f)
 from `7b321246` through `8883f39bbb5f961594788899ed03bab6a591af1f`.
-Keep the Flash changes below when refreshing the Nano branch. Windows serves text only
-and sets `RAD_CHAIN_NONE` with or without MTP. Upstream chained timings do not qualify this port.
+Keep the Flash changes below when refreshing the Nano branch. This revision served text only
+and set `RAD_CHAIN_NONE` with or without MTP. Upstream chained timings do not qualify this port.
 
 * `dsa_token_score_fp8_h4` packs four heads per query and shares key tiles across
   queries only for a single sequence. Flash uses `dsa_token_score_fp8_padded` at eight heads.
@@ -132,8 +158,8 @@ The optional MTP preset uses two serial passes. Rotated sparse KV and vision rem
 ## File map and Windows changes
 
 * `arch/mistrallarge5/` follows the architecture, chat format and text blocks.
-  The native MTP head reuses sparse attention and the shortcut MoE. Encoder passes
-  and image rows are refused. The optional GDP state_form parameter selects anchor
+  The native MTP head reuses sparse attention and the shortcut MoE. The vision path
+  uses the stock header listed above. The optional GDP state_form parameter selects anchor
   replay so rejected proposals never become the committed recurrent state.
   Windows uses 64-bit strides and a separate scratch query in nano_r4d.
   The DLL claims its own ID. No stock architecture is shadowed.
@@ -155,7 +181,7 @@ The optional MTP preset uses two serial passes. Rotated sparse KV and vision rem
   digit grouping. The converter helper, reference encoder, roundtrip tool and chat
   checker are in `tools/`. Keep the template, golden vectors and regression tests
   with the corresponding upstream changes. Native conversion helpers stay in source.
-* Windows packages include the plugin DLLs and text template. The
+* Windows packages include the plugin DLLs and chat template. The
   [plugin status](../../docs/NEMOCHONK.md) describes the pending KTQ qualification.
 
 On update compare against the Nano and Flash revisions above, review the two existing private

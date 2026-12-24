@@ -1,0 +1,43 @@
+# Brilliance profile: DeepSeek-V4-Pro-Qwen3.5-9B heretic IQ4R-L-V4 on ONE 20 GB RDNA3 card, a Radeon
+# RX 7900 XT (gfx1100) that also drives the desktop. One request at a time, up to 131,072
+# tokens, an i6r KV cache, and the model's own MTP block proposing draft tokens. The vision tower stays
+# in host RAM; pictures were not tested with this container.
+# The model: xtools-at/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic (fbccdc6), an uncensored variant
+# of Jackrong/DeepSeek-V4-Pro-Qwen3.5-9B. Apache 2.0, as its repository states.
+# The container was converted with data/recipes/ornith-1.5-9b-iq4r-l-v4.recipe. Its model card gives the
+# conversion steps and the calibration data.
+# Measured 2026-12-21 on an RX 7900 XT with a Windows build of 2026.12.18-r2: ready in 37.1 s, with
+# 5.02 GiB of weights, 1.80 GiB of i6r KV and 1.02 GiB of arena on the card. Over 299 opencode requests
+# with prompts of up to 78,621 tokens, prefill ran at 2,695 to 3,283 tok/s and generation at a median
+# of 149.6 tok/s (80.1 to 232.3).
+# Hub: murillojndem/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-rad (8c5e163f), 6.36 GiB,
+# SHA-256 bbcd6a86d60529cbe50b116ca1ed2d45d3ce3c2685942353a552fd760c7b3114.
+# brilliance-fetch: murillojndem/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-rad 8c5e163f3fa6f58138305a4c23d062520cca5087 ds-v4-pro-qwen35-9b-heretic-iq4r-l-v4.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr3d,spechub,libgeneric,libavx,libref
+memory:
+  gpu-headroom-mib: 2048
+  queue-reserve: 4
+scheduler:
+  load-timeout: 600s
+models:
+  ds-v4-pro-qwen35-9b-heretic:
+    model: D:/models/hf/murillojndem/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-rad/ds-v4-pro-qwen35-9b-heretic-iq4r-l-v4.rad
+    tp: 1
+    kv-cache-dtype: i6r
+    max-num-seqs: 1
+    max-model-len: 131072
+    num-speculative-tokens: auto
+    draft-window: adaptive
+    vision-tower-placement: ram
+    checkpoint-slots: 32
+    max-num-batched-tokens: 4096
+    checkpoint-interval: 4096
+    # The sampling the measurements ran with, from the .generation.json beside the container on the
+    # hub. The container's own generation metadata has none, and brilliance-fetch takes only the .rad.
+    temp: 0.6
+    top-p: 0.95
+    top-k: 20
+    min-p: 0

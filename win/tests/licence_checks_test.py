@@ -125,19 +125,26 @@ class LicenceChecksTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "fail")
         self.assertIn("duplicate JSON key 'profiles'", result["reason"])
 
-    def test_experimental_route_uses_licence_checks_without_a_support_label(self):
+    def test_profile_in_retired_subfolder_fails(self):
+        self.source["win/profiles/experimental/other.yaml"] = self.source[PROFILE]
+        package = package_fixture(self.source, hip=False)
+        for result in (self.checks(), self.checks(package)):
+            self.assert_failure(result, "profile-scope", "move the profile into")
+
+    def test_flat_preview_profile_is_checked(self):
         scope = json.loads(self.source[SCOPE])
-        scope["experimental"] = {"opt-in": {"models": {"tiny-route": "tiny-model"}}}
+        scope["profiles"]["second"] = {"support": "Preview", "models": {"tiny-route": "tiny-model"}}
         self.source[SCOPE] = json.dumps(scope).encode()
-        path = "win/profiles/experimental/opt-in.yaml"
+        self.source[SUPPORT] += b"| Second model | **Preview**. Profile: `second` |\n"
+        path = "win/profiles/second.yaml"
         self.source[path] = self.source[PROFILE]
         package = package_fixture(self.source, hip=False)
         self.assertEqual(self.checks()["profile-scope"]["verdict"], "pass")
         self.assertEqual(self.checks(package)["profile-scope"]["verdict"], "pass")
         self.source[path] = self.source[path].replace(b"tiny.rad", b"wrong.rad")
         self.assert_failure(self.checks(), "profile-scope", "expected model routes")
-        del package[path.removeprefix("win/")]
-        self.assert_failure(self.checks(package), "profile-scope", "experimental/opt-in.yaml is missing")
+        del package["profiles/second.yaml"]
+        self.assert_failure(self.checks(package), "profile-scope", "missing from shipped profiles")
 
     def test_missing_model_licence(self):
         del self.source[MODEL_LICENCE]
@@ -368,12 +375,14 @@ class PluginAuditTest(unittest.TestCase):
         if copy_stock:
             stock = root / "share/radiance/architectures/qwen4exp_fp8.dll"
             (root / "share/radiance-looper/architectures/qwen4exp_fp8.dll").write_bytes(stock.read_bytes())
-        (root / "profiles/experimental").mkdir(parents=True)
+        (root / "profiles").mkdir(parents=True)
+        (root / "profiles/ds-v4-pro-qwen35-9b-heretic-1card.yaml").write_text(
+            "server:\n  kernels: libr3d,libavx\n", encoding="utf-8")
         (root / "profiles/ling.yaml").write_text("server:\n  kernels: libr4d,libavx,ktqi  # ranked\nmodels:\n  a:\n"
                                                  "    model: x.rad\n", encoding="utf-8")
         (root / "profiles/ernie.yaml").write_text("server:\n  kernels: libr4d_ernie55,libr4d\nmodels:\n  a:\n"
                                                   "    model: x.rad\n", encoding="utf-8")
-        (root / "profiles/experimental/loop.yaml").write_text(
+        (root / "profiles/loop.yaml").write_text(
             "models:\n  a:\n    model: x.rad\n    plugin-options:\n      qwen4exp_fp8:\n        looper-mode: hc-cascade\n",
             encoding="utf-8")
         rep = Report()

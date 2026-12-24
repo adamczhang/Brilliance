@@ -1,14 +1,13 @@
 # Brilliance profile: DeepSeek-V4.1-Flash-1214, TP4 DSpark with expert heat
-# Recommended for four 32 GB cards. Allow 90 GiB of available host RAM.
+# Wave 4 for four 32 GB cards. Allow 90 GiB of available host RAM.
 # Use the matching 1214 template. Earlier 1017 weights are incompatible with this profile.
-# DSpark adds routed experts. A 44 GiB pool kept them out of ordinary RAM on four R9700s.
-# The file tier serves experts that do not fit in the host pool. N-grams stay on disk.
+# DSpark stays in VRAM. A 52 GiB pinned pool holds every routed expert outside VRAM.
+# Only the n-gram table stays on disk. The expert file tier is off.
 # brilliance-fetch: Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD cd73f9f5c06d1c2306aa2d1e39595fd897af76db
 server:
   host: 127.0.0.1
   port: 8000
-  kernels: libr4d,spechub,libref
-  process-per-card: true
+  kernels: libr4d,spechub,libavx,libref
 scheduler:
   load-timeout: 1200s
 models:
@@ -20,9 +19,9 @@ models:
     tp-wire: exact
     p2p: off
     placement: expert_tiered
-    host-pool-mib: 45056
-    weights-disk-tier: true
-    expert-ram-mib: 8192
+    host-pool-mib: 53248
+    weights-disk-tier: false
+    expert-ram-mib: 0
     expert-profile: ./ds41-1214-live-expert-profile-43l.json
     expert-pin-top: 0.0245
     max-model-len: 32768
@@ -36,7 +35,8 @@ models:
     draft-hybrid: off    # Radiance 2.12.0 turns it on by default; these proofs ran without it
     checkpoint-draft-window: true
     ngram-placement: disk
-    deterministic: true
+    deterministic: false
+    draft-expert-placement: vram
     override-add-bos: true
     temp: 1.0
     top-p: 0.95

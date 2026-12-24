@@ -2287,11 +2287,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                     ? src.shared_mlp_up
                                     : nm.ckpt("%s.up_proj.weight", src.shared);
         /* An architecture that sized the gate's code pair from this weight has probed it. */
-        /* qwen4exp_lora: mlp.shared_expert.down_proj is a LoRA module kind. The plain bf16
-         * view is taken only when a runtime adapter targets this source (see the gated attn
-         * block). Probing it as the view (reads_x, not probed_i8) makes the SwiGLU producer write
-         * the bf16 plane below; with no adapter the probe stays the int8 one. */
-        sh_down.plain_bf16_view = shared_down && rad_lora_source_targeted(b, shared_down);
+        /* mlp.shared_expert.down_proj is a LoRA module kind, carried on its own i8a8h GEMM (see
+         * the gated attention block). */
         if (!sh_down.mapped) RAD_ARCH_TRY(sh_down.probe(b, nm, g, down_base, { shared_down }));
         /* The code pair the gate writes, E4M3 or int8 (ActQ::q8_fed); an int8 down projection
          * that quantises for itself also writes the int8 pair on this lane. */
@@ -2377,7 +2374,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         {
             const char* const fe = std::getenv("Q4G_FOLD_SHACT");
             const bool fold = fe && std::atoi(fe) == 1;
-            if (fold && c.split_shared && op_sh_act && !sh_down.plain_bf16_view && !sh_down.viewed && sh_down.w &&
+            if (fold && c.split_shared && op_sh_act && sh_down.w &&
                 g.world == 1 && c.shared_lo == 0 && c.shared_hi == 0 &&
                 rad_op_declared(b, "q4g_gemm_nt_ggml_act")) {
                 RadEncoding ed{};
@@ -2402,10 +2399,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
         {
             /* B13: the gate and up as one launch, where both are plain decode GEMMs over the bf16 normed input (no
-             * int8 pair, IQR, LoRA view or split) of one plugin-served type. */
+             * int8 pair, IQR or split) of one plugin-served type. */
             const char* const fe = std::getenv("Q4G_FOLD_SHGU");
             const bool fold = fe && std::atoi(fe) == 1;
-            auto plain = [](const LinearQ& q) { return q.w && !q.plain_bf16_view && !q.viewed && !q.iqr && !q.op_q &&
+            auto plain = [](const LinearQ& q) { return q.w && !q.iqr && !q.op_q &&
                                                        !q.i8_rot; };
             if (fold && c.split_shared && plain(sh_gate_up) && plain(sh_up) && !op_sh_gated && g.world == 1 &&
                 c.shared_lo == 0 && c.shared_hi == 0 && rad_op_declared(b, "q4g_gemm_nt_ggml_pair")) {

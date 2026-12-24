@@ -134,23 +134,23 @@ try {
     row.querySelector("strong").textContent === (row.dataset.profile || "").split("/").pop()).map((row) => row.dataset.profile)`);
   assert.deepEqual(raw.filter((name) => name !== "sandbox"), []);
   for (const variant of ["pool36", "heat36"]) {
-    assert(await clickRow((variant === "heat36" ? "" : "experimental/") + "deepseek41-4card-" + variant));
+    assert(await clickRow("deepseek41-4card-" + variant));
     assert(await visible("#profile-summary strong"));
-    assert.match(await text("#profile-summary"), /36 GiB.*98 GiB/);
+    assert.match(await text("#profile-summary"), /42 GiB.*80 GiB/);
   }
   assert(await clickRow("deepseek41-4card-wave4"));
-  assert.match(await text("#profile-summary"), /44 GiB.*90 GiB/);
+  assert.match(await text("#profile-summary"), /52 GiB.*90 GiB/);
   pass("family-groups", `${mistral.length} Mistral rows: ${mistral.map((row) => row.label).join(", ")}`);
 
   // 2. A pipeline profile shows its serve-pipe command with Copy, not load controls it can't use. Its model is
   // marked on this PC at a path with a quote in it.
-  await open({ "/api/catalog": `(c) => { for (const p of c.profiles) if (p.profile === "experimental/qwen4-35b-pp2tp2")
+  await open({ "/api/catalog": `(c) => { for (const p of c.profiles) if (p.profile === "qwen4-35b-pp2tp2")
     p.entries[0].detected = "C:\\\\Bob's models\\\\q.rad"; return c; }` });
   await evalPage(`${$('[data-filter="all"]')}.click()`);
-  assert(await clickRow("experimental/qwen4-35b-pp2tp2"), "the pipeline profile lists in All");
+  assert(await clickRow("qwen4-35b-pp2tp2"), "the pipeline profile lists in All");
   await wait(() => visible("#pipeline-command"), "pipeline command");
   const command = await text("#pipeline-command-text");
-  assert.match(command, /^\.\\tools\\serve-pipe\.ps1 -Profile experimental\\qwen4-35b-pp2tp2 -First 3,6 -Last 9,32 -Model /, command);
+  assert.match(command, /^\.\\tools\\serve-pipe\.ps1 -Profile qwen4-35b-pp2tp2 -First 3,6 -Last 9,32 -Model /, command);
   assert(command.endsWith(" -Model 'C:\\Bob''s models\\q.rad'"), "the detected file, quoted for PowerShell");
   assert(!(await visible("#start")) && !(await visible("#review-download")) && !(await visible("#launch .load-options")));
   assert.match(await text("#load-blocked"), /^This pipeline profile runs on two GPU pairs/);
@@ -239,7 +239,7 @@ try {
   }, "#benchmarks");
   await wait(() => evalPage(`${$("#bench-plugin")}.required`), "benchmark ambiguity");
   assert.equal(await evalPage(`${$("#bench-profile")}.value`), "minicpm5-2b-1card");
-  assert.equal(await evalPage(`Boolean(${$('#bench-profile option[value="experimental/qwen4-35b-pp2tp2"]')})`), false);
+  assert.equal(await evalPage(`Boolean(${$('#bench-profile option[value="qwen4-35b-pp2tp2"]')})`), false);
   assert(await evalPage(`${$("#bench-launch")}.disabled`));
   assert.match(await text('#bench-profile option[value="custom/my-local"]'), /Custom.*my-local/);
   assert(!(await evalPage(`[...${$("#bench-plugin")}.options].some(o => o.value === "auto")`)));

@@ -46,7 +46,7 @@
 #   num-speculative-tokens: 0     the bundled DSpark drafter is off. Its own routed experts add about
 #                                 8 GiB, which would push experts back onto the drive within the RAM
 #                                 floor.
-#   deterministic: true           placement is fixed at load.
+#   deterministic: false          experts move according to usage. Greedy text can change.
 #   prefill-stage: on             runs the prefill stager on this fixed placement: a 679 MiB ring a
 #                                 card (two layers' share of the pooled experts, taken from the
 #                                 experts' VRAM), into which a prompt step of more than 1,024
@@ -112,7 +112,7 @@ models:
     override-chat-template: D:/models/hf/gostar77/ernie-5.5-flash-iq8r-dspark-radiance/ernie55-chat-template.jinja
     # brilliance-fetch-template: gostar77/ernie-5.5-flash-iq8r-dspark-radiance fa3a97b1a3ee093a904118d3a0632a1bac165f2e ernie55-chat-template.jinja
     num-speculative-tokens: 0
-    deterministic: true
+    deterministic: false
     prefill-stage: on
     expert-profile: ernie55-expert-profile.json
     # weight-prefetch off: the setting this profile was checked with, as the other host-tiered profiles; not measured for this model.

@@ -20,7 +20,9 @@ namespace rad {
  * be reported as missing, not looked up on the hub. */
 bool hf_repo_id(const std::string& s);
 
-/* $XDG_CACHE_HOME/radiance/hf, else $HOME/.cache/radiance/hf; empty if neither is set. */
+/* $XDG_CACHE_HOME/radiance/hf, else $HOME/.cache/radiance/hf (falling back to
+ * ${TMPDIR:-/tmp}/radiance/hf when $HOME is not writable, e.g. non-root containers with HOME=/);
+ * empty if neither XDG_CACHE_HOME nor HOME is set. */
 std::string hf_default_download_dir();
 
 /* What to serve from a fetched repo directory: its one top-level .rad, or the directory itself (a
@@ -28,7 +30,8 @@ std::string hf_default_download_dir();
 std::string hf_served_path(const std::string& dir, std::string* why);
 
 /* If c.model is a repo id, fetch it and point c.model at what to serve. False after an error has
- * been logged. */
+ * been logged. Brilliance: in a process-per-card job one process fetches, and the others are handed
+ * its answer (Config::ppc_model), which is used here; a follower rank never fetches. */
 bool resolve_hf_model(Config& c);
 
 /* Default Hugging Face repository holding published control vectors. */

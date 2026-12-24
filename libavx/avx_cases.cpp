@@ -196,6 +196,13 @@ std::vector<Case> build_cases() {
             add("router_sigmoid_topk",
                 { HI("M", 5), HI("n_expert", 288), HI("top_k", 8), HI("norm", norm),
                   HF("route_scale", 2.5), HS("dtype", dt) });
+        /* Brilliance: ranking on the logit, by upstream's name and by ours. */
+        add("router_sigmoid_topk",
+            { HI("M", 5), HI("n_expert", 288), HI("top_k", 8), HI("norm", 1),
+              HF("route_scale", 2.5), HI("logit_bias", 1), HS("dtype", dt) });
+        add("router_sigmoid_topk",
+            { HI("M", 5), HI("n_expert", 288), HI("top_k", 8), HI("norm", 1),
+              HF("route_scale", 2.5), HS("bias_space", "logit"), HS("dtype", dt) });
         add("mhc_pre", { HI("M", 3), HI("n", 129), HI("hc", 4), HI("iterations", 20),
                          HF("eps", 1e-5), HF("hc_eps", 1e-6), HS("dtype", dt) });
         add("mhc_pre_partial", { HI("M", 3), HI("n", 129), HI("hc", 4), HI("chunk", 129),

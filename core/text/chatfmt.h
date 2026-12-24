@@ -121,6 +121,9 @@ struct ChatFormat {
      * reasoning_anywhere set, since that close is the one the answer is scanned for. Empty: the
      * answer has no close of its own, and a reasoning close in it leaves the format. */
     std::string content_close;
+    /* A call's own message header around the tool's name (RadChatFormat::call_channel_open). */
+    std::string call_channel_open;
+    std::string call_channel_close;
     /* A header every message of the reply starts with. Before reasoning_open or content_open it
      * is punctuation and dropped; anywhere else it is read as written, and with tool calls it is
      * the call's name_prefix. Empty: none. */
@@ -184,6 +187,12 @@ struct ChatFormat {
     bool harmony() const { return args_form == ChatArgs::Harmony; }
     bool args_envelope() const { return object_args() && !object_args_key.empty(); }
     bool json_envelope_only() const { return args_envelope() && name_suffix.empty(); }
+    /* Muse Glimmer's channels: every message is headed `to=NAME<|message|>`, reasoning `to=self`,
+     * the answer `to=user`, and a call its tool's name. Known by the two headers a format declares,
+     * so every plugin of the family (museglimmer, museglimmer_ktq) is read and constrained alike. */
+    bool muse_channels() const {
+        return reasoning_open == "to=self<|message|>" && content_open == "to=user<|message|>";
+    }
 };
 
 /* Can the streaming parser run this format? RAD_OK, or RAD_E_UNSUPPORTED with *why naming the

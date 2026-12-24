@@ -23,6 +23,11 @@ namespace rad {
 struct Config;
 namespace diag {
 
+#if defined(_WIN32)
+/* Brilliance: the source commit this engine was built from. */
+const char* build_commit();
+#endif
+
 /* ------------------------------------------------------------------ decisions */
 /* One value startup resolved, and why. `key` is the option it resolves (`--placement`), shown on
  * that option's row, or a topic of its own (`vram split`). Recording a key again replaces the

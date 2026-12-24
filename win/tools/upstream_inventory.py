@@ -28,7 +28,7 @@ CLASSES = ('exact sweep', 'portable carry', 'native seam', 'project adaptation',
 # EXCLUDE): private like them, so the shipped ledger names none (win/tests/public_tree_test.py).
 INTERNAL_PATHS = 'win/investigations/upstream-paths-internal.tsv'
 SOURCES = {'radiance', 'brilliance', 'third-party', 'hy4flash', 'generated', 'ktq', 'ernie55', 'qwen4',
-           'looper', 'pp2xtp2', 'opencast', 'nemochonk', 'pearcenator', 'gguf-on-radiance'}
+           'looper', 'pp2xtp2', 'opencast', 'nemochonk', 'pearcenator', 'gguf-on-radiance', 'radiance-mesh'}
 
 
 def git(*args, data=None):

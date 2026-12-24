@@ -90,7 +90,7 @@ class BenchmarksTests(unittest.TestCase):
                 with self.subTest(override=override), self.assertRaisesRegex(ValueError, "plugin"):
                     self.app.queue_benchmark({**self.body, **override})
             with self.assertRaisesRegex(ValueError, "pipeline"):
-                self.app.queue_benchmark({**self.body, "profile": "experimental/qwen4-35b-pp2tp2"})
+                self.app.queue_benchmark({**self.body, "profile": "qwen4-35b-pp2tp2"})
             command.assert_not_called()
         self.assertFalse(self.app.benchmarks.runs())
 

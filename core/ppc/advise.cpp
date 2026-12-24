@@ -3,6 +3,7 @@
 #if defined(_WIN32)
 #include "os/host_budget.h"
 #endif
+#include "ppc/auto.h"
 #include "ppc/job.h"
 #include "ppc/supervise.h"
 #include "rad_core.h"
@@ -66,6 +67,9 @@ std::string plan_figures_json(const PlanFigures& f) {
         }
         s += "]}";
     }
+    if (f.kv_pins >= 0) s += ",\"kv_pins\":" + jnum(f.kv_pins);
+    if (f.spare_pins > 0) s += ",\"spare_pins\":" + jnum(f.spare_pins);
+    if (f.made_unix_s > 0) s += ",\"made_unix_s\":" + jnum(f.made_unix_s);
     if (plan_figures_keeps_report(f))
         s += ",\"" + std::string(kPlanReportKey) + "\":" + f.report;
     return s + "}\n";
@@ -94,6 +98,9 @@ bool plan_figures_parse(const std::string& text, PlanFigures* out, std::string* 
     f.avail = j.value("avail", (int64_t)-1);
     f.pins = j.value("pins", (int64_t)0);
     f.prefix_tier = j.value("prefix_tier", (int64_t)0);
+    f.kv_pins = j.value("kv_pins", (int64_t)-1);
+    f.spare_pins = j.value("spare_pins", (int64_t)0);
+    f.made_unix_s = j.value("made_unix_s", (int64_t)0);
     f.ram_store = j.value("ram_store", (int64_t)0);
     f.job_known = j.value("job_known", false);
     f.job_ok = j.value("job_ok", false);
@@ -162,7 +169,7 @@ AdviseOut advise_profile(const AdviseIn& in) {
                 gib_text(in.avail) + ", floor " + gib_text(in.floor) + "; " + kVisibility);
 
     /* One process. */
-    int64_t one_unpinned = -1, one_max_off = -1;
+    int64_t one_unpinned = -1, one_max_off = -1, one_file = 0;
     bool one_planned = false;
     if (!in.have_one) {
         L.push_back("one process: not planned");
@@ -179,6 +186,7 @@ AdviseOut advise_profile(const AdviseIn& in) {
             L.push_back(rank_line(r));
             if (!r.planned) { all = false; continue; }
             un += unpinned(r);
+            one_file += r.drive + r.mapped;
             mx = std::max(mx, r.off_card());
         }
         if (all) { one_planned = true; one_unpinned = un; one_max_off = mx; }
@@ -189,9 +197,11 @@ AdviseOut advise_profile(const AdviseIn& in) {
 
     /* Process per card. */
     bool ppc_planned = false, ppc_ok = false;
-    int64_t ppc_unpinned = 0, ppc_max_off = 0, ppc_pool = 0;
+    int64_t ppc_unpinned = 0, ppc_max_off = 0, ppc_pool = 0, ppc_file = 0;
     const PlanFigures* job = nullptr;
-    if (!in.ppc_refusals.empty()) {
+    if (in.world == 1) {
+        L.push_back("process per card: one card is one process either way");
+    } else if (!in.ppc_refusals.empty()) {
         std::string w;
         for (const std::string& r : in.ppc_refusals) w += (w.empty() ? "" : "; ") + r;
         L.push_back("process per card: refused as written: " + w);
@@ -210,9 +220,11 @@ AdviseOut advise_profile(const AdviseIn& in) {
         for (const PlanFigures* f : fs) {
             if (!f->admitted) { ppc_ok = false; if (why.empty()) why = f->refusal; }
             if (f->job_known && !job) job = f;
+            if (f->job_known && !f->job_ok) { ppc_ok = false; if (why.empty()) why = f->job_why; }
             for (const RankFigures& r : f->ranks) {
                 if (!r.planned) { ppc_ok = false; continue; }
                 ppc_unpinned += unpinned(r);
+                ppc_file += r.drive + r.mapped;
                 ppc_max_off = std::max(ppc_max_off, r.off_card());
                 ppc_pool += r.pool_budget;
             }
@@ -237,7 +249,7 @@ AdviseOut advise_profile(const AdviseIn& in) {
                         (job->job_ok ? "" : "; refused: " + job->job_why));
         } else {
             o.est_pins = ppc_pool;
-            o.est_peak = ppc_pool + kLeaderMisc + (int64_t)(world - 1) * kFollowerMisc;
+            o.est_peak = ppc_pool + job_misc(world);
         }
         if (ppc_ok && ppc_unpinned > 0)
             L.push_back("  " + gib_text(ppc_unpinned) + " of experts are still not pinned: a larger host-pool-mib "
@@ -255,20 +267,28 @@ AdviseOut advise_profile(const AdviseIn& in) {
 
     /* The verdict. */
     if (ppc_planned && ppc_ok) {
-        if (one_planned && in.one.admitted && one_unpinned == 0) {
+        const bool one_ok = one_planned && in.one.admitted;
+        if (one_ok && one_unpinned == 0) {
             o.verdict = Verdict::OneProcess;
-            o.verdict_text = "one process: its plan already pins or holds on the cards every expert; process per "
-                             "card adds processes and no speed";
+            o.verdict_text = "one process: every expert is on the cards or pinned. No expert streaming needed";
         } else if (ppc_unpinned == 0) {
             o.verdict = Verdict::Ppc;
             o.verdict_text = "process per card: every off-card expert pinned (" + gib_text(ppc_max_off) +
                              " at most a rank), the job pins " + gib_text(o.est_pins) + ", host peak " +
                              gib_text(o.est_peak);
-        } else if (one_unpinned < 0 || ppc_unpinned < one_unpinned) {
+        } else if (one_ok && one_file != ppc_file) {
+            /* Equal unpinned totals can hide a move from file reads to the RAM store.
+             * Prefer fewer file-backed bytes before comparing the total staged bytes. */
+            const bool prefer_ppc = ppc_file < one_file;
+            o.verdict = prefer_ppc ? Verdict::Ppc : Verdict::OneProcess;
+            o.verdict_text = std::string(prefer_ppc ? "process per card" : "one process") +
+                             ": fewer file-backed experts (" + gib_text(std::min(one_file, ppc_file)) +
+                             " vs " + gib_text(std::max(one_file, ppc_file)) + ")";
+        } else if (!one_ok || ppc_unpinned < one_unpinned) {
             o.verdict = Verdict::Ppc;
             o.suggest_pool_mib = (int64_t)world * pool_for(ppc_max_off);
             o.verdict_text = "process per card, with host-pool-mib " + std::to_string((long long)o.suggest_pool_mib) +
-                             " to pin the " + gib_text(ppc_unpinned) + " still unpinned";
+                             " to pin the " + gib_text(ppc_unpinned) + " still unpinned. Run -Advise again to check the larger pool";
         } else {
             o.verdict = Verdict::OneProcess;
             o.verdict_text = "one process: process per card pins no more of the experts";
@@ -281,11 +301,11 @@ AdviseOut advise_profile(const AdviseIn& in) {
     } else if (one_planned && in.one.admitted && one_unpinned == 0) {
         o.verdict = Verdict::OneProcess;
         o.verdict_text = "one process: every expert is on the cards or pinned";
-    } else if (one_planned && one_max_off > 0) {
+    } else if (one_planned && one_max_off > 0 && in.world != 1) {
         const int64_t rank_mib = pool_for(one_max_off);
         o.suggest_pool_mib = (int64_t)world * rank_mib;
         o.est_pins = o.suggest_pool_mib * MiB;
-        o.est_peak = o.est_pins + kLeaderMisc + (int64_t)(world - 1) * kFollowerMisc;
+        o.est_peak = o.est_pins + job_misc(world);
         std::string no;
 #if defined(_WIN32)
         if (in.card_cap < 0) no = "a rank's pin cap could not be read";
@@ -372,7 +392,7 @@ int advise_main(const std::string& dir, const Config& cfg, const std::string& co
     pi.sum_caps = in.card_cap >= 0 ? in.card_cap * cfg.tp : -1;
     pi.avail = in.avail;
     pi.floor = in.floor;
-    pi.pageable = kLeaderMisc + (int64_t)std::max(cfg.tp - 1, 0) * kFollowerMisc;
+    pi.pageable = job_misc(cfg.tp);
     const PinLimit pl = resolve_pin_limit(pi);
     in.job_limit = pl.bytes;
     in.job_limit_source = pl.source;
@@ -396,7 +416,8 @@ int advise_main(const std::string& dir, const Config& cfg, const std::string& co
         if (one) { in.one = f; in.have_one = true; }
         else     { in.ppc.push_back(f); in.have_ppc = true; }
     }
-    const AdviseOut o = advise_profile(in);
+    AdviseOut o = advise_profile(in);
+    if (in.have_one) o.lines.push_back("process-per-card: " + advised_text(cfg, choose_planned(cfg, start_facts(), in.one)));
     if (json) {
         std::fputs(advise_json(in, o).c_str(), out);
     } else {

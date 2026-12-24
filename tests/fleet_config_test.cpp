@@ -51,6 +51,39 @@ std::string yaml_of(std::vector<std::string> args) {
 
 /* ------------------------------------------------------------------ taken */
 
+TEST(fleet_process_per_card_is_auto_unless_the_file_says) {
+    const std::string models = "models:\n  a: {model: /m/a.rad, tp: 2}\n";
+    fleet::FleetConfig c;
+    REQUIRE_EQ(yload(models, &c), RAD_OK);
+    CHECK(c.models[0].cfg.ppc_auto && !c.models[0].cfg.process_per_card);
+    for (const char* v : { "true", "false", "auto" }) {
+        fleet::FleetConfig f;
+        REQUIRE_EQ(yload("server: {process-per-card: " + std::string(v) + "}\n" + models, &f), RAD_OK);
+        CHECK_EQ(f.models[0].cfg.process_per_card, std::string(v) == "true");
+        CHECK_EQ(f.models[0].cfg.ppc_auto, std::string(v) == "auto");
+    }
+    CHECK(refused("server: {process-per-card: 2}\n" + models));
+}
+
+/* The command line's bare flag, and each value, in the file it turns into. */
+TEST(fleet_a_bare_process_per_card_migrates_to_true) {
+    for (const std::vector<std::string>& ppc : std::vector<std::vector<std::string>>{
+             { "--process-per-card" }, { "--process-per-card", "true" }, { "--process-per-card", "false" },
+             { "--process-per-card", "auto" } })
+        for (const bool last : { false, true }) {
+            std::vector<std::string> args = { "radiance", "--model", "/m/a.rad", "--tp", "2" };
+            args.insert(last ? args.end() : args.begin() + 1, ppc.begin(), ppc.end());
+            const std::string y = yaml_of(args);
+            fleet::FleetConfig f;
+            REQUIRE_EQ(yload(y, &f), RAD_OK);
+            const Config& c = f.models[0].cfg;
+            CHECK_EQ(c.tp, 2);
+            CHECK_EQ(c.process_per_card, ppc.back() != "false" && ppc.back() != "auto");
+            CHECK_EQ(c.ppc_auto, ppc.back() == "auto");
+            if (ppc.size() == 1) CHECK(y.find("  process-per-card: true\n") != std::string::npos);
+        }
+}
+
 #if defined(_WIN32)
 TEST(fleet_configured_memory_cannot_bypass_the_pin_cap_or_park_reserve) {
     fleet::FleetConfig config;
@@ -175,6 +208,17 @@ TEST(a_card_keeps_its_own_headroom) {
 /* Brilliance (2026-12-06): a model's own card-headroom-mib, over the memory level's for that model
  * alone, so a fleet of profiles (the Sandbox) keeps each one's reserve: a -b32 entry keeps bus 32
  * lighter and the others do not. It is not an engine flag, so `args` do not carry it. */
+TEST(a_load_counts_every_ranks_host_pool) {
+    rad::Config c;
+    c.tp = 4;
+    c.host_pool_mib = 100;
+    CHECK_EQ(rad::fleet::pool_bytes(c), (int64_t)400 << 20);
+    c.ppc_rank = 0;   /* the leader of a process-per-card job counts for all of its processes */
+    CHECK_EQ(rad::fleet::pool_bytes(c), (int64_t)400 << 20);
+    c.tp = 0;
+    CHECK_EQ(rad::fleet::pool_bytes(c), (int64_t)100 << 20);
+}
+
 TEST(a_model_keeps_its_own_card_headroom) {
     fleet::FleetConfig fc;
     CHECK_EQ(yload("memory:\n  gpu-headroom-mib: 160\n  card-headroom-mib: {0: 512}\n"
@@ -213,6 +257,37 @@ TEST(a_model_keeps_its_own_card_headroom) {
     CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
     CHECK(fleet::card_headroom_for(fc, fc.models.front()).empty());
     CHECK(refused("models:\n  a: {model: /m/a.rad, card-headroom-mib: {0: -1}}\n"));
+}
+
+/* Brilliance, PPC-1: a rank process sees one card and calls it card 0; the file's numbers are one
+ * process's. Each setting keyed by a card number keeps this rank's entry, as card 0's, and nothing
+ * of the other ranks'. */
+TEST(a_rank_process_keeps_its_own_cards_settings) {
+    const std::string yaml = "server: {}\n"
+                             "memory:\n  card-headroom-mib: {0: 512, 3: 64}\n"
+                             "models:\n  a: {model: /m/a.rad, card-headroom-mib: {3: 1120}, cards: [3, 1, 0, 2]}\n";
+    for (int card = 0; card < 4; ++card) {
+        fleet::FleetConfig fc;
+        REQUIRE_EQ(yload(yaml, &fc), RAD_OK);
+        CHECK(fleet::cards_for(fc, fc.models[0]) == std::vector<int>({ 3, 1, 0, 2 }));
+        /* The supervisor's view of the same file: every card, in the file's own numbers. */
+        const Config job = fleet::job_configs(fc).at(0);
+        CHECK(job.devices == std::vector<int>({ 3, 1, 0, 2 }));
+        CHECK(job.card_headroom_mib == (std::map<int, int64_t>{ { 0, 512 }, { 3, 1120 } }));
+        CHECK_EQ(job.model, "/m/a.rad");
+        fleet::keep_rank_card(&fc, card);
+        const std::map<int, int64_t> h = fleet::card_headroom_for(fc, fc.models[0]);
+        const int64_t want = card == 3 ? 1120 : card == 0 ? 512 : -1;
+        CHECK_EQ(h.size(), want < 0 ? 0u : 1u);
+        CHECK_EQ(h.count(0) ? h.at(0) : -1, want);
+        CHECK(fleet::cards_for(fc, fc.models[0]) == std::vector<int>({ 0 }));
+        CHECK_EQ(fc.models[0].cfg.ppc_card, card);
+    }
+    fleet::FleetConfig none;
+    REQUIRE_EQ(yload("models:\n  a: {model: /m/a.rad}\n", &none), RAD_OK);
+    fleet::keep_rank_card(&none, 3);
+    CHECK(fleet::card_headroom_for(none, none.models[0]).empty());
+    CHECK(fleet::cards_for(none, none.models[0]).empty());
 }
 
 /* memory.pinned-numa-node: the node pinned host memory prefers, -1 (unset) for each card's own. */
@@ -661,6 +736,20 @@ TEST(control_vector_file_is_per_model) {
     CHECK_EQ(fc.models[0].cfg.control_vector, "off");
     CHECK(fc.models[1].cfg.control_vector_file.empty());
     CHECK_EQ(fc.models[1].cfg.control_vector, "disabled");
+}
+
+/* A per-model key under defaults reaches every model, and one model overrides it: per-card-budget
+ * is a plain string option on the config table, so the YAML loader's key of the same name carries
+ * `off` into that model and an explicit `on` overrides it. */
+TEST(per_card_budget_is_a_model_key) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("defaults:\n  per-card-budget: off\n"
+                   "models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n    per-card-budget: on\n",
+                   &fc), RAD_OK);
+    CHECK_EQ(fc.models[0].cfg.per_card_budget, "off");
+    CHECK_EQ(fc.models[0].cfg.given.at("--per-card-budget"), "defaults.per-card-budget");
+    CHECK_EQ(fc.models[1].cfg.per_card_budget, "on");
+    CHECK_EQ(fc.models[1].cfg.given.at("--per-card-budget"), "models.b.per-card-budget");
 }
 
 TEST(anchors_and_merge_keys) {

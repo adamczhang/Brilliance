@@ -36,7 +36,7 @@ namespace ppc {
 
 const char* rank_state_name(int s) {
     static const char* const n[] = { "none", "starting", "agreeing", "loaded", "serving",
-                                     "stopping", "done", "failed" };
+                                     "stopping", "done", "failed", "closed" };
     return s >= 0 && s < (int)(sizeof n / sizeof n[0]) ? n[s] : "?";
 }
 
@@ -126,7 +126,10 @@ bool link_leaving_requested() { return g_leaving.load(std::memory_order_acquire)
 Ctl::~Ctl() { close(); }
 
 CtlHeader*  Ctl::header() const { return base_ ? reinterpret_cast<CtlHeader*>(base_ + lay_.header) : nullptr; }
-JobLedger*  Ctl::ledger() const { return base_ ? reinterpret_cast<JobLedger*>(base_ + lay_.ledger) : nullptr; }
+JobLedger*  Ctl::ledger() const {
+    if (home_) return home_->ledger();
+    return base_ ? reinterpret_cast<JobLedger*>(base_ + lay_.ledger) : nullptr;
+}
 RankStatus* Ctl::status(int r) const {
     return base_ && r >= 0 && r < world_ ? reinterpret_cast<RankStatus*>(base_ + lay_.status + (int64_t)r * 4096)
                                          : nullptr;
@@ -209,6 +212,7 @@ int Ctl::create(const std::string& job, int world, int64_t ring_bytes, uint64_t 
     ledger()->floor.store(kDefaultFloor);
     /* No job limit until the supervisor sets one: -1. A zeroed limit would be no room. */
     ledger()->limit.store(-1);
+    ledger()->before.avail.store(-1);
     if (open_events(true) < 0) { close(); return RAD_E_STATE; }
     std::atomic_thread_fence(std::memory_order_release);
     hd->magic = kCtlMagic;
@@ -312,6 +316,8 @@ void Ctl::close() {
     rank_ = -1;
     world_ = 0;
     owner_ = false;
+    home_ = nullptr;
+    held_ = 0;
     k_ = 0;
     read_seq_ = read_off_ = next_off_ = 0;
 }
@@ -546,6 +552,11 @@ int Ctl::follower_error(int* who, int* step) const {
 /* ------------------------------------------------------------------ RPC */
 
 int Ctl::rpc_call(int f, int32_t verb, const int64_t args[4], int64_t values[2], uint32_t timeout_ms) {
+    RAD_TRY(rpc_post(f, verb, args));
+    return rpc_wait(f, values, timeout_ms);
+}
+
+int Ctl::rpc_post(int f, int32_t verb, const int64_t args[4]) {
     if (!base_) return RAD_E_STATE;
     if (f < 1 || f >= world_) return RAD_E_INVAL;
     RpcSlot* s = rpc(f);
@@ -555,12 +566,20 @@ int Ctl::rpc_call(int f, int32_t verb, const int64_t args[4], int64_t values[2],
     for (int i = 0; i < 4; ++i) s->args[i] = args ? args[i] : 0;
     s->req.store(seq, std::memory_order_seq_cst);
     SetEvent((HANDLE)ev_cmd_[(size_t)f]);
+    return RAD_OK;
+}
+
+int Ctl::rpc_wait(int f, int64_t values[2], uint32_t timeout_ms) {
+    if (!base_) return RAD_E_STATE;
+    if (f < 1 || f >= world_) return RAD_E_INVAL;
+    RpcSlot* s = rpc(f);
+    const uint64_t seq = s->req.load(std::memory_order_relaxed);
     const auto t0 = std::chrono::steady_clock::now();
     Pace pace;
     while (s->rep.load(std::memory_order_acquire) != seq) {
         if (aborted()) return RAD_E_CANCELLED;
         if (timeout_ms && std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(timeout_ms)) {
-            RAD_ERR("process-per-card: rank %d did not answer request %d in %u ms", f, (int)verb, timeout_ms);
+            RAD_ERR("process-per-card: rank %d did not answer request %d in %u ms", f, (int)s->verb, timeout_ms);
             return RAD_E_STATE;
         }
         pace.step();
@@ -574,6 +593,8 @@ int Ctl::rpc_serve(const std::function<int(int32_t, const int64_t*, int64_t*)>& 
     RpcSlot* s = rpc(rank_);
     const uint64_t req = s->req.load(std::memory_order_acquire);
     if (req == s->rep.load(std::memory_order_relaxed)) return 0;
+    /* The request was read first, so a frame published before it is seen here. */
+    if (ring_of(base_, lay_, rank_).head->write_seq.load(std::memory_order_acquire) > read_seq_) return 0;
     int64_t v[2] = { 0, 0 };
     s->status = fn ? fn(s->verb, s->args, v) : RAD_E_UNSUPPORTED;
     s->values[0] = v[0];
@@ -617,7 +638,7 @@ int Ctl::agree_round(const char* tag, uint64_t th, int part, const void* mine, i
             RAD_INFO("process-per-card: the job was asked to stop during startup (agreement %d, '%s')", k, tag);
             return RAD_E_CANCELLED;
         }
-        if (std::chrono::steady_clock::now() - t0 > std::chrono::minutes(15)) {
+        if (agree_bounded_ && std::chrono::steady_clock::now() - t0 > std::chrono::minutes(15)) {
             RAD_ERR("process-per-card: agreement %d ('%s'): %d of %d ranks arrived in 15 minutes", k, tag,
                     (int)h->arrived.load(), world_);
             set_abort(rank_, kAbortStartup);
@@ -700,7 +721,7 @@ int Ctl::agree_equal(const char* tag, uint64_t hash, int* who) {
 int Ctl::agree_pins(const RankPlan& mine, int64_t mailbox_bytes, JobAdmitOut* out) {
     if (!base_ || rank_ < 0 || !out) return RAD_E_STATE;
     RankPlan p = mine;
-    p.pinned_now += std::max<int64_t>(0, mailbox_bytes);
+    p.pinned_now += std::max<int64_t>(0, mailbox_bytes) + (home_ ? held_ : 0);
     p.avail = os::mem_info().avail;
     std::vector<RankPlan> all((size_t)world_);
     RAD_TRY(agree_all("ppc.pins", &p, sizeof p, all.data()));
@@ -708,7 +729,20 @@ int Ctl::agree_pins(const RankPlan& mine, int64_t mailbox_bytes, JobAdmitOut* ou
     in.ranks = all;
     in.shared = 0;
     in.limit = ledger_limit();
+    if (home_) {
+        /* What processes outside this session have pinned comes off the job's limit, not onto the
+         * new host peak: it is resident already. Rank 0's total, so every rank reaches one verdict. */
+        const JobLedger* L = ledger();
+        struct Held { int64_t mine, total; } held{ L->row[home_->rank_].pinned.load(),
+                                                   L->total.load(std::memory_order_acquire) };
+        std::vector<Held> seen((size_t)world_);
+        RAD_TRY(agree_all("ppc.pins.others", &held, sizeof held, seen.data()));
+        int64_t others = seen[0].total;
+        for (const Held& h : seen) others -= h.mine;
+        if (others > 0 && in.limit > 0) in.limit = std::max<int64_t>(in.limit - others, 0);
+    }
     in.avail = all[0].avail;
+    in.before = all[0].before;
     in.floor = ledger()->floor.load();
     if (in.floor <= 0) in.floor = kDefaultFloor;
     *out = admit_job(in);
@@ -730,12 +764,18 @@ int Ctl::agree_pins(const RankPlan& mine, int64_t mailbox_bytes, JobAdmitOut* ou
                  "the %s floor", gib_text(out->pins).c_str(),
                  in.limit >= 0 ? gib_text(in.limit).c_str() : "none", gib_text(out->peak).c_str(),
                  gib_text(out->left - in.floor).c_str(), gib_text(in.floor).c_str());
+    if (rank_ == 0 && in.before >= 0)
+        RAD_INFO("process-per-card: %s available now, %s before the ranks started; they have taken %s of "
+                 "their %s allowance, which is not subtracted twice", gib_text(in.avail).c_str(),
+                 gib_text(in.before).c_str(), gib_text(out->taken).c_str(),
+                 gib_text(kLeaderMisc + (world_ - 1) * kFollowerMisc).c_str());
     return RAD_OK;
 }
 
 /* ------------------------------------------------------------------ the ledger */
 
 int Ctl::ledger_reserve(int64_t bytes, std::string* why) {
+    if (home_) return home_->ledger_reserve(bytes, why);
     if (!base_ || rank_ < 0) return RAD_E_STATE;
     if (bytes <= 0) return RAD_OK;
     JobLedger* L = ledger();
@@ -760,6 +800,7 @@ int Ctl::ledger_reserve(int64_t bytes, std::string* why) {
 }
 
 void Ctl::ledger_release(int64_t bytes) {
+    if (home_) return home_->ledger_release(bytes);
     if (!base_ || rank_ < 0 || bytes <= 0) return;
     JobLedger* L = ledger();
     L->total.fetch_sub(bytes, std::memory_order_acq_rel);
@@ -767,9 +808,10 @@ void Ctl::ledger_release(int64_t bytes) {
 }
 
 void Ctl::ledger_plan(int64_t planned) {
+    if (home_) return home_->ledger_plan(planned);
     if (base_ && rank_ >= 0) ledger()->row[rank_].planned.store(planned, std::memory_order_release);
 }
-int64_t Ctl::ledger_limit() const { return base_ ? ledger()->limit.load(std::memory_order_acquire) : -1; }
+int64_t Ctl::ledger_limit() const { return ledger() ? ledger()->limit.load(std::memory_order_acquire) : -1; }
 bool Ctl::ledger_read(int64_t* limit, int64_t* total) const {
     if (!base_ || !limit || !total) return false;
     const JobLedger* L = ledger();
@@ -780,6 +822,12 @@ bool Ctl::ledger_read(int64_t* limit, int64_t* total) const {
     return true;
 }
 void Ctl::ledger_set_limit(int64_t limit) { if (base_) ledger()->limit.store(limit, std::memory_order_release); }
+void Ctl::ledger_set_before(int64_t avail, uint64_t now_ns) {
+    if (base_) ledger()->before.set(avail, now_ns);
+}
+BeforeStart Ctl::ledger_take_before() { return base_ ? ledger()->before.take() : BeforeStart{}; }
+void Ctl::set_served() { if (base_) ledger()->served.store(1, std::memory_order_release); }
+bool Ctl::served() const { return base_ && ledger()->served.load(std::memory_order_acquire) != 0; }
 void Ctl::ledger_set_shared(int64_t bytes) {
     if (!base_) return;
     const int64_t was = ledger()->shared.exchange(bytes);
@@ -832,7 +880,7 @@ LinkState& link_state() {
 BOOL WINAPI shield_handler(DWORD t) { return t == CTRL_C_EVENT || t == CTRL_BREAK_EVENT; }
 }  /* namespace */
 
-void shield_console_interrupt() { SetConsoleCtrlHandler(shield_handler, TRUE); }
+void shield_console_interrupt(bool on) { SetConsoleCtrlHandler(shield_handler, on); }
 
 int LinkState::start_watch(const std::string& job, int rank) {
     stop = OpenEventA(SYNCHRONIZE, FALSE, object_name(job, "stop").c_str());
@@ -961,6 +1009,8 @@ void Ctl::ring_done() {}
 void Ctl::post_error(int, int) {}
 int  Ctl::follower_error(int*, int*) const { return RAD_E_UNSUPPORTED; }
 int  Ctl::rpc_call(int, int32_t, const int64_t*, int64_t*, uint32_t) { return RAD_E_UNSUPPORTED; }
+int  Ctl::rpc_post(int, int32_t, const int64_t*) { return RAD_E_UNSUPPORTED; }
+int  Ctl::rpc_wait(int, int64_t*, uint32_t) { return RAD_E_UNSUPPORTED; }
 int  Ctl::rpc_serve(const std::function<int(int32_t, const int64_t*, int64_t*)>&) { return RAD_E_UNSUPPORTED; }
 int  Ctl::agree_all(const char*, const void*, int64_t, void*) { return RAD_E_UNSUPPORTED; }
 int  Ctl::agree_min(const char*, int64_t, int64_t*) { return RAD_E_UNSUPPORTED; }
@@ -976,6 +1026,10 @@ int64_t Ctl::ledger_limit() const { return RAD_E_UNSUPPORTED; }
 bool Ctl::ledger_read(int64_t*, int64_t*) const { return false; }   /* no section: unavailable */
 void Ctl::ledger_set_limit(int64_t) {}
 void Ctl::ledger_set_shared(int64_t) {}
+void Ctl::ledger_set_before(int64_t, uint64_t) {}
+BeforeStart Ctl::ledger_take_before() { return {}; }
+void Ctl::set_served() {}
+bool Ctl::served() const { return false; }
 void Ctl::ledger_clear_rank(int) {}
 int  Ctl::open_events(bool) { return RAD_E_UNSUPPORTED; }
 int  Ctl::agree_round(const char*, uint64_t, int, const void*, int64_t, int64_t, void*) { return RAD_E_UNSUPPORTED; }
@@ -986,7 +1040,7 @@ bool link_abort_requested() { return false; }
 bool link_leaving_requested() { return false; }
 void link_leaving() {}
 void link_stop() {}
-void shield_console_interrupt() {}
+void shield_console_interrupt(bool) {}
 int  job_pin_reserve(int64_t, std::string*) { return RAD_OK; }
 void job_pin_release(int64_t) {}
 

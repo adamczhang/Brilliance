@@ -1604,6 +1604,10 @@ static const RadConstraint cWresHadQuantI8g[] = {
     C_GE("M", 1), C_DIV("n", R4D_I8_GROUP), C_GE("streams", 1), C_LE("streams", 8),
     C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cWresHadQuantIq8r[] = {
+    C_GE("M", 1), C_DIV("n", 2 * R4D_I8_GROUP), C_GE("streams", 1), C_LE("streams", 8),
+    C_EQ("group", 2 * R4D_I8_GROUP), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cGdpGateNormHadQuantI8g[] = {
     C_GE("M", 1), C_DIV("n", R4D_I8_GROUP), C_EQ("head_dim", 64),
     C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"),
@@ -5074,6 +5078,12 @@ ROW_DEV_NOTUNE("hc_project_bf16", "hc_project", "norm",
     "bf16 stream, f32 direction, i32 switch",
     R4D_PRIO_ONLY, cHcProject, r4d_rad_hc_project, nullptr, nullptr, nullptr, r4d_shape_hc_project, nullptr, nullptr, RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD),
 
+ROW_DEV_NOTUNE("hc_project_mean_bf16", "hc_project_mean", "norm",
+    "GLP fold-site control vector: project the streams' mean, subtract from every stream",
+    "any M, any n, hc 1..8",
+    "bf16 stream, f32 direction, i32 switch",
+    R4D_PRIO_ONLY, cHcProject, r4d_rad_hc_project_mean, nullptr, nullptr, nullptr, r4d_shape_hc_project),
+
 ROW_DEV_NOTUNE("hc_cast_route_bf16", "hc_cast_route", "norm",
     "sequence-latched CAST activation router with optional OOD abstention",
     "any M, any n, hc 1..8, n_routes 1..16",
@@ -5644,6 +5654,18 @@ ROW_DEV_NOTUNE("wres_read_had_quant_i8g_dual", "wres_read_had_quant_i8g_dual", "
     "bf16 streams, f32/bf16 logits and gains, two sets of int8 codes + f32 scales + optional unrotated bf16 out; byte-identical to two wres_read_had_quant_i8g ops",
     R4D_PRIO_ONLY, cWresHadQuantI8g, r4d_rad_wres_read_had_quant_i8g_dual, nullptr, nullptr, nullptr, r4d_shape_wres_read_had_quant_i8g_dual),
 
+ROW_DEV_NOTUNE("wres_read_had_quant_iq8r", "wres_read_had_quant_i8g", "quant",
+    "wres_read_had_quant_i8g at IQ8R's 256-column scale group (each 128-column half rotated independently, one int8 scale per pair)",
+    "n a multiple of 256, streams 1..8, group 256; register-cached single read of streams for n <= 6144 with 32B LDS",
+    "bf16 streams, f32/bf16 logits and gain, int8 codes + f32 scale per (row, 256 columns), optional unrotated bf16 out",
+    R4D_PRIO_ONLY, cWresHadQuantIq8r, r4d_rad_wres_read_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_wres_read_had_quant_i8g),
+
+ROW_DEV_NOTUNE("wres_read_had_quant_iq8r_dual", "wres_read_had_quant_i8g_dual", "quant",
+    "wres_read_had_quant_i8g_dual at IQ8R's 256-column scale group (each 128-column half rotated independently, one int8 scale per pair)",
+    "n a multiple of 256, streams 1..8, group 256; single read of streams for both ports with 64B LDS",
+    "bf16 streams, f32/bf16 logits and gains, two sets of int8 codes + f32 scales + optional unrotated bf16 out; byte-identical to two wres_read_had_quant_iq8r ops",
+    R4D_PRIO_ONLY, cWresHadQuantIq8r, r4d_rad_wres_read_had_quant_i8g_dual, nullptr, nullptr, nullptr, r4d_shape_wres_read_had_quant_i8g_dual),
+
 ROW_DEV_NOTUNE("gdp_gate_norm_had_quant_i8g", "gdp_gate_norm_had_quant_i8g", "quant",
     "fused GDP output tail: silu(z)*o in f32, per-64-dim head RMSNorm, per-channel gain, single bf16 round, FWHT128, and per-128 int8 quantiser",
     "n a multiple of 128, head_dim 64, group 128; one wave32 per 2 heads (128 cols), zero LDS",
@@ -5738,7 +5760,7 @@ ROW_DEV_NOTUNE("moe_gemm_i8a8_mod4", "moe_gemm_q_mod4", "moe",
 
 ROW_DEV_NOTUNE("moe_gemm_iqr", "moe_gemm_q", "moe",
     "moe_gemm_q over experts stored as IQR weights, each at its codes' width in VRAM: a block serves one run of up to sixteen sorted rows against a group of the expert's 16-row tiles, a wave decoding each 128-K unit of its tile into int8 fragments through its own LDS just before the unit's WMMA steps against the run's activation rows; the (tile, run) grid inside the decode band, the run map in the op's scratch above it",
-    "N a multiple of 16 a part and of the trellis's run, K a multiple of 128, group 128, at most 512 experts; a computed trellis (tcq_code=mad) of two to six bits under one f32 scale a row",
+    "N a multiple of 16 per part with whole trellis runs across the weight, K a multiple of 128, group 128, at most 512 experts; a computed trellis (tcq_code=mad) of one to six bits under one f32 scale a row",
     "i8 activation with an f32 scale per (row, 128 or 256 of K), each expert an IQR weight (codes, the code's constants) and its scales (f32 a row, f32 a 128-K block), /fwht128 against had_quant_act_i8g's activation; bf16 out, the product within f32 rounding",
     R4D_PRIO_ONLY, cMoeGemmIqr, r4d_rad_moe_gemm_iqr, r4d_rad_moe_gemm_iqr_scratch, r4d_rad_layout_moe_iqr, r4d_rad_relayout_moe_iqr, nullptr, r4d_rad_unrelayout_moe_iqr),
 
@@ -6231,6 +6253,7 @@ ROW_DEV("ar_rmsnorm_had_quant_iq8r", "ar_rmsnorm_had_quant_i8g", "quant",
 /* Brilliance: Radiance 2.11's ar_gather_rmsnorm_had_quant_i8g / _iq8r and ar_wres_write,
  * ar_wres_write_read_had_quant_i8g / _iq8r rows are left out: they need 2.11's two-rank all-reduce
  * rewrite, and Windows keeps its own (host-mailbox exchange, kept at the v2.11.0 merge).
+ * Radiance 2.13's four-rank ar_wres_write_4rank is left out too: it writes into its peers' memory.
  * NemoChonk's blocks fall back to the unfused ops when these are undeclared. */
 
 /* Brilliance: Radiance 2.12.0's post-norm all-reduce forms push into peer scratch outside the
@@ -7181,7 +7204,9 @@ extern "C" int rad_kernel_chain(int i) {
         "hc_enter_bf16", "rope_table_f32",
         "add_bf16", "mul_bf16",
         "relu2_clamped_bf16", "relu2_clamped_quant_fp8_g32", "relu2_clamped_had_quant_i8g",
-        "wres_read_bf16", "wres_read_had_quant_i8g", "wres_read_had_quant_i8g_dual", "gdp_gate_norm_had_quant_i8g", "wres_write_bf16",
+        "wres_read_bf16", "wres_read_had_quant_i8g", "wres_read_had_quant_i8g_dual",
+        "wres_read_had_quant_iq8r", "wres_read_had_quant_iq8r_dual",
+        "gdp_gate_norm_had_quant_i8g", "wres_write_bf16",
         "gdp_update_k128_bf16",
         "mqa_attn_sparse_h256_bf16", "mqa_attn_sparse_h256_fp8ds",
         "dsa_index_store_fp8", "dsa_token_score_fp8_h4", "dsa_token_select_nemo_i32",

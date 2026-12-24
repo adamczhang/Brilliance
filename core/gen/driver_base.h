@@ -56,6 +56,19 @@ public:
 
     const std::vector<Readback>& readbacks() const override { return rb_; }
 
+    bool staged(IPassDriver::Staged* s) const override {
+        std::lock_guard<std::mutex> lk(mu_);
+        *s = {};
+        s->host = slab_.host;
+        s->dev = slab_.dev.empty() ? nullptr : static_cast<const char*>(slab_.dev[0]);
+        s->bytes = slab_.bytes;
+        if (pass_.kind == 0) return true;
+        for (const Region& g : reg_)
+            if (g.used > 0) s->used.push_back({ g.off, g.used });
+        self().host_arrays(&s->arrays);
+        return true;
+    }
+
     int done() override {
         std::lock_guard<std::mutex> lk(mu_);
         self().finish_pass_locked((int64_t)rad_mono_ns());
@@ -139,6 +152,12 @@ protected:
         j.failed = true;
         j.req->ticket->finish(status, why);
     }
+
+    /* Every array outside the slab that a batch of the staged pass names. */
+    template <class T> static void add_array(std::vector<StagedArray>* out, const std::vector<T>& v) {
+        out->push_back({ v.data(), (int64_t)(v.size() * sizeof(T)) });
+    }
+    void host_arrays(std::vector<StagedArray>*) const {}
 
     /* Default hooks for single-lane drivers; multi-lane or KV-owning drivers override as needed. */
     void on_next_reset() {}

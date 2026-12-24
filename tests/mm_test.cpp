@@ -412,6 +412,22 @@ TEST(hy4_pictures_patchify_as_the_reference_does) {
         }
 }
 
+/* Exercise the encoded upload path, before video_from dispatches decoded frames. */
+TEST(hy4_accepts_encoded_video) {
+    if (!decoder_available()) SKIP("no media decoder in this build");
+    const auto mp4 = media_file("red-h264.mp4");
+    REQUIRE(!mp4.empty());
+    std::string why;
+    const VisionConfig c = hy_cfg();
+    Processor p;
+    REQUIRE_EQ(p.init(c, [](const std::string&) { return std::vector<int32_t>{ 1 }; }), (int)RAD_OK);
+    std::shared_ptr<Item> it;
+    REQUIRE_EQ(p.video(mp4.data(), mp4.size(), &it, &why), RAD_OK);
+    CHECK_EQ(it->n_seg, 2);
+    CHECK_EQ(it->expand.front(), c.tok_video_start);
+    CHECK_EQ(it->expand.back(), c.tok_video_end);
+}
+
 TEST(hy4_rotary_layout_is_get_rope_index_newlines_included) {
     VisionConfig c = hy_cfg();
     Processor p;

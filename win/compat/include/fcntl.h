@@ -15,6 +15,10 @@
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0
 #endif
+/* No path names a FIFO here (a pipe is \\.\pipe\NAME), so there is no open to keep from waiting. */
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
 #ifndef O_NOATIME
 #define O_NOATIME 0
 #endif

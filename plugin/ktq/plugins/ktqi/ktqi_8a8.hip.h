@@ -82,14 +82,25 @@ __device__ __forceinline__ i2v frag_of(const Stage8& s, uint32_t t) {
     return f;
 }
 
+typedef uint32_t u4v __attribute__((ext_vector_type(4)));
+typedef const __attribute__((address_space(1))) u4v* gu4v;
+
 __device__ __forceinline__ Stage8 stage8_load(const uint8_t* __restrict__ src, bool live) {
     Stage8 r;
     r.v = make_uint4(0, 0, 0, 0);
     r.w = make_uint4(0, 0, 0, 0);
+#ifdef __HIP_DEVICE_COMPILE__
     if (live) {
-        r.v = *(const uint4*)src;
-        r.w = *(const uint4*)(src + 16);
+        const gu4v p = (gu4v)src;
+        const u4v a = p[0];
+        const u4v b = p[1];
+        r.v = make_uint4(a[0], a[1], a[2], a[3]);
+        r.w = make_uint4(b[0], b[1], b[2], b[3]);
     }
+#else
+    (void)src;
+    (void)live;
+#endif
     return r;
 }
 
@@ -129,6 +140,18 @@ constexpr int kRbBias = 0x4B400000;
 constexpr float kRbBiasF = 12582912.0f;
 constexpr uint32_t kRbFlush = 8;
 
+constexpr uint32_t kCliffWaves = 2048u;
+constexpr uint32_t kCliffWindow = 32u;
+static __host__ __device__ __forceinline__ uint32_t cliff_rows(uint32_t rows, uint32_t per_row, uint32_t waves) {
+    if (rows == 0u || (uint64_t)per_row * waves % kCliffWaves == 0u) return rows;
+    uint32_t r = rows;
+    for (int i = 0; i < 64; ++i, ++r) {
+        const uint64_t w = (uint64_t)r * per_row * waves % kCliffWaves;
+        if (w != 0u && w <= kCliffWaves - kCliffWindow) return r;
+    }
+    return rows;
+}
+
 // What one launch covers: one column chunk of the weight (its int8 plane), every row.
 struct Tile {
     const uint8_t* A;    // int8 [mats][M][K]
@@ -138,6 +161,7 @@ struct Tile {
     void* y;             // [M][y_pitch]
     uint32_t M, K, N;    // N: the whole weight's (the seam, svh)
     uint32_t c0;         // the chunk's first column
+    uint32_t gn;         // live weight blocks (nc / kPBN); gridDim.y may exceed gn for cliff padding
     uint32_t mats;
     uint32_t y_pitch;    // elements
     uint32_t y_dt;       // 0 bf16, 1 f32, 2 f16
@@ -180,11 +204,12 @@ __device__ __forceinline__ void ktq_store(const TileT& p, uint32_t m, uint32_t n
 }
 
 // The block's (activation tile bm, weight tile bn) under the raster grouping (kGroupM activation tiles a group).
-__device__ __forceinline__ void raster(uint32_t& bm, uint32_t& bn) {
+// Callers return early on blockIdx.y >= gn before calling raster so [0, gridDim.x) x [0, gn) maps bijectively.
+__device__ __forceinline__ void raster(uint32_t& bm, uint32_t& bn, uint32_t gn) {
     bm = blockIdx.x;
     bn = blockIdx.y;
     if (gridDim.x > kGroupM) {
-        const uint32_t per = kGroupM * gridDim.y;
+        const uint32_t per = kGroupM * gn;
         const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
         const uint32_t first = (lin / per) * kGroupM, r = lin % per;
         const uint32_t gm = min(gridDim.x - first, kGroupM);
@@ -221,7 +246,7 @@ __device__ __forceinline__ void ktq_8a8_body_at(const Tile& p, uint32_t bm, uint
 
     const uint32_t sr = tid / 2u, sc = (tid % 2u) * 32u;
     const uint8_t* const asrc = A + (size_t)min(m0 + sr, M - 1u) * a_ld + sc;
-    const float* const ssrc = Sa + (size_t)min(m0 + tid % kPBM_, M - 1u) * sa_ld;
+    const float* const ssrc = Sa + (size_t)min(m0 + (tid < kPBM_ ? tid : 0u), M - 1u) * sa_ld;
     const uint32_t wt0 = n0 / 16u + ww * kPTW;
     const uint8_t* const wsrc = p.W + (size_t)wt0 * ksuper * kTileBytes + lane * kLaneBytes;
     const uint32_t arow = wa * kPTA * 16u;
@@ -242,19 +267,22 @@ __device__ __forceinline__ void ktq_8a8_body_at(const Tile& p, uint32_t bm, uint
     Stage8 w0[kPTW], w1[kPTW];
 #pragma unroll
     for (uint32_t i = 0; i < kPTW; ++i) w0[i] = stage8_load(wsrc + (size_t)i * ksuper * kTileBytes, true);
-    s_as[0][tid % kPBM_] = ssrc[0];
-    float scn = ssrc[min(1u, nkb - 1u)];
+    float scn = 0.0f;
+    if (tid < kPBM_) {
+        s_as[0][tid] = ssrc[0];
+        scn = ssrc[min(1u, nkb - 1u)];
+    }
 
     auto tile = [&](uint32_t kb, uint32_t half, Stage8 (&cur)[kPTW], Stage8 (&nxt)[kPTW]) {
         stage8_store<kPFK>(s_a[half], sr, sc, pa);
-        if (half == 1u) s_as[(kb + 1u) % 2u][tid % kPBM_] = scn;
+        if (half == 1u && tid < kPBM_) s_as[(kb + 1u) % 2u][tid] = scn;
         lds_barrier();
         const uint32_t c1 = min(kb * kBlock + (half + 1u) * kPFK, K - kPFK);
         pa = stage8_load(asrc + c1, true);
 #pragma unroll
         for (uint32_t i = 0; i < kPTW; ++i)
             nxt[i] = stage8_load(wsrc + ((size_t)i * ksuper + c1 / kSuperK) * kTileBytes, true);
-        if (half == 1u) scn = ssrc[min(kb + 2u, nkb - 1u)];
+        if (half == 1u && tid < kPBM_) scn = ssrc[min(kb + 2u, nkb - 1u)];
 #pragma unroll
         for (uint32_t ks = 0; ks < kPFK / kK; ++ks) {
             i2v bf[kPTA];
@@ -355,14 +383,15 @@ __device__ __forceinline__ void ktq_8a8_body_at(const Tile& p, uint32_t bm, uint
             }
             if (m < M) ktq_store(p, m, nabs + (ww * kPTW + i) * 16u + acc_row(e_lane, 0), r);
         }
-        lds_barrier();   // the exchange is rewritten for the next j
+        if (j + 1u < kPTA) lds_barrier();   // the exchange is rewritten for the next j
     }
 }
 
 template <uint32_t PWA = kPWA>
 __device__ __forceinline__ void ktq_8a8_body(const Tile& p) {
+    if (blockIdx.y >= p.gn) return;
     uint32_t bm, bn;
-    raster(bm, bn);
+    raster(bm, bn, p.gn);
     ktq_8a8_body_at<PWA>(p, bm, bn);
 }
 

@@ -274,6 +274,23 @@ TEST(admission_refuses_a_rank_past_its_own_cap) {
     CHECK_EQ(o.max_pool, 18 * G + G / 2);
 }
 
+/* An uneven world can put most of a job's pool on one rank. One process with N cards may pin
+ * budget / N - 2 GiB, a rank that sees one card budget - 2 GiB, so a total one process admits fits
+ * on a single rank: the split alone never refuses it. */
+TEST(a_split_never_refuses_what_one_process_admits) {
+    for (int64_t budget : { 16 * G, 64 * G, (int64_t)(99.67 * (double)G), 153 * G })
+        for (int n = 2; n <= 8; ++n) {
+            const int64_t total = one_process_cap(budget, n);
+            if (total <= 0) continue;
+            JobAdmitIn in;
+            for (int r = 0; r < n; ++r)
+                in.ranks.push_back(plan(r ? 0 : total, 0, r ? kFollowerMisc : kLeaderMisc, one_process_cap(budget, 1)));
+            in.limit = total;
+            in.avail = 400 * G;
+            CHECK(admit_job(in).ok);
+        }
+}
+
 TEST(admission_counts_each_ranks_mailboxes_in_the_pins_not_the_peak) {
     /* ppc3: a mailbox section is charged once to every process that registers it, so four ranks
      * holding 1 GiB of sections each put 4 GiB against the job limit; it is resident already, so
@@ -324,6 +341,118 @@ TEST(rank_zero_reading_sets_the_exact_equal_pool_boundary) {
 #endif
 }
 
-TEST(rank_plan_is_a_fixed_layout) { CHECK_EQ(sizeof(RankPlan), (size_t)64); }
+/* device/before_start.h: the two readings as one subtraction. Over a grid of readings, pins, peaks and
+ * allowances, a plan is admitted exactly when `now` alone admits it or both readings keep the floor,
+ * and never with less than the floor left by either. */
+TEST(the_two_readings_admit_only_what_both_keep_above_the_floor) {
+    const int64_t floor = kDefaultFloor;
+    int by_both = 0;
+    for (int64_t before : { (int64_t)-1, 20 * G, 60 * G, 61 * G, 70 * G, 100 * G })
+        for (int64_t now : { 0 * G, 20 * G, 55 * G, 60 * G, 65 * G })
+            for (int64_t held : { 0 * G, G, 9 * G })
+                for (int64_t allowance : { 0 * G, 8 * G, 14 * G })
+                    for (int64_t rest = 0; rest <= 60 * G; rest += G) {
+                        const int64_t peak = rest + allowance;
+                        const int64_t taken = rad::allowance_taken(before, now, held, allowance);
+                        CHECK(taken >= 0 && taken <= allowance);
+                        const bool alone = now - peak >= floor;
+                        const bool both = before >= 0 && before - held - peak >= floor &&
+                                          now - (peak - allowance) >= floor;
+                        CHECK_EQ(now + taken - peak >= floor, alone || both);
+                        by_both += both && !alone;
+                    }
+    CHECK(by_both > 0);
+    /* A reading that is missing or impossible takes nothing. */
+    CHECK_EQ(rad::allowance_taken(100 * G, -1, 0, 8 * G), (int64_t)0);
+    CHECK_EQ(rad::allowance_taken(100 * G, 90 * G, -1, 8 * G), (int64_t)0);
+    CHECK_EQ(rad::allowance_taken(INT64_MAX, 0, INT64_MAX, 8 * G), (int64_t)0);
+}
+
+/* Four ranks of a job the double count refused: 5.5 GiB gone when the ranks agree. */
+TEST(admission_does_not_subtract_an_allowance_twice) {
+    JobAdmitIn in;
+    for (int r = 0; r < 4; ++r) in.ranks.push_back(plan(17 * G, 3 * G, r ? kFollowerMisc : kLeaderMisc, 97 * G));
+    in.avail = 98 * G;                      /* the peak is 94 GiB: the floor needs 100 */
+    JobAdmitOut o = admit_job(in);
+    CHECK_EQ(o.peak, 94 * G);
+    CHECK(!o.ok);
+    CHECK_EQ(o.what, std::string("host-floor"));
+    CHECK(!has(o.why, "already taken"));
+
+    in.before = 103 * G + G / 2;
+    o = admit_job(in);
+    CHECK(o.ok);
+    CHECK_EQ(o.taken, 5 * G + G / 2);
+    CHECK_EQ(o.left, 9 * G + G / 2);        /* 103.5 - 94: what the job really leaves */
+    CHECK_EQ(o.peak, 94 * G);
+
+    /* The floor by the first reading, to the byte. */
+    in.before = 100 * G;
+    CHECK(admit_job(in).ok);
+    --in.before;
+    o = admit_job(in);
+    CHECK_EQ(o.what, std::string("host-floor"));
+    CHECK(has(o.why, "of the 98.00 GiB available and the 2.00 GiB the ranks have already taken"));
+
+    /* And by the second: another program took what the pools need, however much there was before. */
+    in.before = 400 * G;
+    in.avail = 94 * G - 14 * G + 6 * G;
+    CHECK(admit_job(in).ok);
+    CHECK_EQ(admit_job(in).taken, 14 * G);
+    --in.avail;
+    CHECK_EQ(admit_job(in).what, std::string("host-floor"));
+
+    /* What the ranks hold pinned is in no peak, so it comes off the first reading. */
+    in.before = 101 * G;
+    in.avail = 98 * G;
+    in.ranks[2].held = G;
+    CHECK(admit_job(in).ok);
+    in.ranks[3].held = 1;
+    CHECK(!admit_job(in).ok);
+    in.ranks[2].held = in.ranks[3].held = 0;
+
+    /* A plan that names more under `misc` than the processes' allowances: only those are credited. */
+    in.ranks[0].misc += 20 * G;
+    in.before = 400 * G;
+    in.avail = 98 * G;
+    CHECK_EQ(admit_job(in).taken, 14 * G);
+    /* Memory that came free since: the later reading holds, as without the first one. */
+    in.ranks[0].misc = kLeaderMisc;
+    in.avail = 100 * G;
+    in.before = 50 * G;
+    CHECK(admit_job(in).ok);
+    CHECK_EQ(admit_job(in).taken, (int64_t)0);
+}
+
+TEST(the_first_reading_serves_one_start_and_not_for_long) {
+    rad::BeforeStartSlot slot;
+    CHECK_EQ(slot.take().avail, (int64_t)-1);
+    slot.set(50 * G, 1000);
+    const rad::BeforeStart b = slot.take();
+    CHECK_EQ(b.avail, 50 * G);
+    CHECK_EQ(b.at_ns, (uint64_t)1000);
+    CHECK_EQ(slot.take().avail, (int64_t)-1);          /* once */
+    CHECK_EQ(b.fresh(1000 + rad::kBeforeStartNs), 50 * G);
+    CHECK_EQ(b.fresh(1001 + rad::kBeforeStartNs), (int64_t)-1);
+    CHECK_EQ(b.fresh(999), (int64_t)-1);               /* a clock that ran backwards */
+
+    /* The later checks of one start: the credit stands after the reading has aged, and only falls. */
+    rad::StartAllowance a;
+    a.before = b;
+    CHECK_EQ(a.at_check(47 * G, 0, 8 * G, 2000), 3 * G);
+    const uint64_t late = 1000 + 10 * rad::kBeforeStartNs;
+    CHECK_EQ(a.at_check(20 * G, 20 * G, 8 * G, late), 3 * G);   /* the pools are pinned: 7 more gone */
+    CHECK_EQ(a.at_check(29 * G, 20 * G, 8 * G, late), G);
+    CHECK_EQ(a.at_check(20 * G, 20 * G, 8 * G, late), G);
+    /* A first check that came too late credits nothing, then or after. */
+    rad::StartAllowance old;
+    old.before = b;
+    CHECK_EQ(old.at_check(47 * G, 0, 8 * G, late), (int64_t)0);
+    CHECK_EQ(old.at_check(40 * G, 0, 8 * G, 2000), (int64_t)0);
+    rad::StartAllowance none;
+    CHECK_EQ(none.at_check(47 * G, 0, 8 * G, 2000), (int64_t)0);
+}
+
+TEST(rank_plan_is_a_fixed_layout) { CHECK_EQ(sizeof(RankPlan), (size_t)80); }
 
 RAD_TEST_MAIN()

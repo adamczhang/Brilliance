@@ -158,20 +158,48 @@ once for the largest card in the process rather than once per card.
 
 ## 4. One process a card
 
-Because the budget is per process, one process for each card gives each card the whole budget.
-Brilliance serves a model that way on named profiles (`ernie55-4card-ppc`, `glm53-flash-4card-ppc`,
-`deepseek41-2card`). `SUPPORT.md`'s "One process a card" section has what it carries, what it
-refuses and how it stops.
+One process per card (PPC) can raise the Windows pin budget. Both process layouts
+can stream experts. The model's pools control placement. `server.process-per-card: auto`
+chooses a layout using the pin budget and leaves pool sizes unchanged.
 
-- **Turning it on:** `server.process-per-card: true` in a profile, or `serve.ps1 <profile> -Ppc`.
-  `BRILLIANCE_PPC=0` keeps one process whatever the profile says.
+For `placement: expert_tiered`, set `host-pool-mib` under the model to the total
+pinned pool across all ranks. Choose how to handle routed experts outside VRAM and that pool.
+
+| Overflow policy | Model settings | What to check |
+|---|---|---|
+| Require pinned memory | `weights-disk-tier: false`, `expert-ram-mib: 0` | A shortfall stops the load. |
+| Stage from ordinary RAM | `weights-disk-tier: true`, positive `expert-ram-mib` | Size the store for the overflow. Any remainder can still come from the drive. |
+| Read from the model file | `weights-disk-tier: true`, `expert-ram-mib: 0` | The drive serves overflow directly. |
+
+Run `serve.ps1 <profile> -Advise` after any change. It compares plans that fit,
+preferring fewer file-backed expert bytes, then fewer total unpinned expert bytes.
+It loads no weights and measures no speed. After startup, check the actual bytes in
+each rank's `routed experts` line. A configured limit can exceed actual use.
+`expert-pin-top` protects hot experts in VRAM. `deterministic: true` fixes expert
+placement. Lookup tables and vision towers have separate budgets.
+
+The four-card DeepSeek 1214 V2 and pruned NemoChonk Flash profiles use PPC
+with dynamic placement and 32 GiB and 52 GiB pinned pools respectively.
+Neither streams routed experts from ordinary RAM or disk. DeepSeek's lookup table
+still reads from disk. The two-card DeepSeek 1214 profile also uses PPC, with a
+40 GiB pinned pool, up to 24 GiB of ordinary RAM and file fallback.
+
+
+Because the budget is per process, one process for each card gives each card the whole budget.
+Brilliance serves a model that way when one process may not pin what the model asks for. `SUPPORT.md`'s
+"One process a card" section has how it chooses, what it refuses and how it stops.
+
+- **Choosing it:** `server.process-per-card: auto` is the default. `true` or `false` in a profile decides it,
+  and `serve.ps1 <profile> -Ppc`, `BRILLIANCE_PPC=1` or `BRILLIANCE_PPC=0` decides it for one start.
 - **Each rank's limit** is its one card's budget less 2 GiB (97.67 GiB on the test machine).
 - **The job's limit:** `server.ppc-pin-limit-gib` or `BRILLIANCE_PPC_PIN_LIMIT_GIB`, the lower
   wins. It only lowers the default: the ranks' limits added up, and Available less the floor and
   the processes' own allowances. It is checked before any pool is pinned, and again at every pin.
 - **One verdict for every rank:** the job is refused when a rank passes its own limit, the job
   passes its limit, or the job's combined peak (every rank's pools and other pins, the RAM store,
-  loading, and 8 GiB for the leader and 2 GiB a follower) passes Available less 6 GiB. A refusal
+  loading, and 8 GiB for the leader and 2 GiB a follower) passes Available less 6 GiB. What the
+  processes have taken of those allowances by then is not counted again, for the first model a
+  server loads; a later one can be refused a little sooner. A refusal
   names the largest equal `host-pool-mib` that fits.
 - **Which to use:** `serve.ps1 <profile> -Advise` plans both ways on your cards, loads no weight,
   and recommends one process, one a card, or one a card after named changes.
@@ -193,7 +221,8 @@ and 8K; each layout measured twice after one boot:
 - The one-a-card job pins 65.54 GiB; its peak is 79.54 GiB; the lowest Available seen while it
   served was 36.2 GiB.
 
-DeepSeek-V4.1 at two cards (ROCm 10.2, after a fresh boot, before 0.4.1's decode switches; with them `deepseek41-2card` decodes about 34.1 tok/s):
+Historical DeepSeek 1017 measurements on two cards with ROCm 10.2. The former
+64 GiB pinned layout below predates the 1214 profiles in section 4.
 
 | Layout | Profile | Decode tok/s | Prefill 2K / 3.5K tok/s |
 |---|---|---|---|

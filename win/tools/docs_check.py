@@ -122,6 +122,8 @@ PACKAGE_FILES = {
     "share/radiance-opencast": None,
     # RadianceTP4-Lab's plugin home (plugin/tp4lab): its mistrallarge5, from the build.
     "share/radiance-tp4lab": None,
+    # radiance-mesh's plugin home (plugin/radiance-mesh): its mistrallarge5 and libr4d_mesh, from the build.
+    "share/radiance-mesh": None,
     "profiles": "win/profiles",
     "bin": None,
     "tools": None,
@@ -281,7 +283,7 @@ def check_tick(root, doc, n, tok, rep):
     if t.startswith("share/radiance/") and not t.startswith("share/radiance/recipes"):
         return
     if t.startswith(("share/radiance-q4g/", "share/radiance-looper/", "share/radiance-ernie55/", "share/radiance-qwen4/", "share/radiance-opencast/",
-                     "share/radiance-tp4lab/")):
+                     "share/radiance-tp4lab/", "share/radiance-mesh/")):
         return
     if t.startswith("share/radiance/recipes/"):
         # The build installs data/recipes as share/radiance/recipes (win/cmake/RadWindows.cmake),
@@ -823,6 +825,25 @@ def check_release_version(root, rep):
             rep.err(rel, "%s names %s, not the release %s (BRILLIANCE_VERSION)" % (what, found or "no version", ver))
 
 
+# Working documents that every agent reads whole. Each stays a short index and its detail lives in the files
+# it links to. They are not in the public tree, so a missing file is skipped.
+SIZE_CAPS = (
+    ("win/investigations/RELEASE-TRACKER.md", 8000, "move the dated record to win/investigations/tracker/open/"),
+    ("win/investigations/RUNBOOK-TESTS.md", 10000, "move the detail to win/investigations/runbook/"),
+)
+
+
+def check_size_caps(root, rep):
+    for rel, cap, where in SIZE_CAPS:
+        path = os.path.join(root, rel)
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8", errors="replace") as f:
+            n = len(f.read())
+        if n > cap:
+            rep.err(rel, "%d characters, over its cap of %d: %s" % (n, cap, where))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--root", default=".", help="the repository root (default: .)")
@@ -842,9 +863,6 @@ def main():
 
     profiles = sorted(f for f in os.listdir(os.path.join(root, PROFILE_DIR)) if f.endswith(".yaml"))
     profile_names = {f[:-5] for f in profiles}
-    opt_in = os.path.join(root, PROFILE_DIR, "experimental")
-    if os.path.isdir(opt_in):
-        profile_names.update("experimental/" + f[:-5] for f in os.listdir(opt_in) if f.endswith(".yaml"))
     # Every variable the code names, and those the settings scan finds read (the test trees too).
     vars_in_code = code_vars(root) | set(settings_in_code(root).get("env", {}))
     docs = [(d, False) for d, _ in RELEASE_DOCS] + \
@@ -892,6 +910,7 @@ def main():
     if os.path.isfile(os.path.join(root, KNOWN_ISSUES_DOC)):
         check_known_issues(lines_of(root, KNOWN_ISSUES_DOC), rep)
     check_reference(root, rep, fix_lines=a.fix_reference_lines)
+    check_size_caps(root, rep)
     if a.release:
         check_release_version(root, rep)
 

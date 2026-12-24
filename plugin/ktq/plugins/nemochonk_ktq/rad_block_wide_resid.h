@@ -70,15 +70,16 @@ struct WideResid {
                             RAD_NOWEIGHTS),
                   { x }, { x });
     }
-    /* 8-rank one-shot P2P AR crosses over to stock two-shot AR + local single-pass wres_write_read
-     * around 24K elements on 8x RDNA 4 PCIe hosts; override via RADIANCE_NEMO_TP8_ONESHOT_MAX_ELEMS. */
+    /* 8-rank one-shot P2P AR crosses over to two-shot WHT6 / stock AR around 36K elements on
+     * 8x RDNA 4 PCIe hosts (covers M=5 of 7168 = 35840 and M=6 of 5632 = 33792); override via
+     * RADIANCE_NEMO_TP8_ONESHOT_MAX_ELEMS. */
     static int64_t tp8_oneshot_max_elems() {
         const char* e = std::getenv("RADIANCE_NEMO_TP8_ONESHOT_MAX_ELEMS");
         if (e && *e) {
             const long long v = std::strtoll(e, nullptr, 10);
             if (v > 0) return (int64_t)v;
         }
-        return 24576;
+        return 36864;
     }
     static int64_t ar_oneshot_row_cap(int world, int64_t width, int64_t hard_cap) {
         int64_t cap = hard_cap;
@@ -157,7 +158,7 @@ struct WideRead {
         write_x = want_x;
         op_read = 0;
         op_fused_i8 = 0;
-        if (!S || !rd || !out.x) return RAD_E_INVAL;
+        if (!S || !rd || (want_x && !out.x)) return RAD_E_INVAL;
         RAD_ARCH_TRY(declare_weights(b, nm, g, c, layer, name, src));
         if (!decl_ops) return RAD_OK;
 
@@ -173,14 +174,16 @@ struct WideRead {
                                                    RAD_STR("dtype", "bf16")),
                                         RAD_WEIGHTS(logit, gain));
             if (h && rad_op_resolved(b, h)) {
-                if (want_x) op_fused_i8 = rw(b, h, { S }, { out.q8, out.s8, out.x });
-                else        op_fused_i8 = rw(b, h, { S }, { out.q8, out.s8 });
+                if (want_x && out.x) op_fused_i8 = rw(b, h, { S }, { out.q8, out.s8, out.x });
+                else                 op_fused_i8 = rw(b, h, { S }, { out.q8, out.s8 });
                 return op_fused_i8 ? RAD_OK : RAD_E_INVAL;
             }
         }
-        /* Stock v2.11.0 fallback when OOT wres_read_norm_had_quant_i8g is unavailable and g8==128. */
-        if (out.q8_fed && out.q8_rot && out.q8 && out.s8 && out.g8 == 128 &&
-            (g.n_embd % 128) == 0 && rad_op_declared(b, "wres_read_had_quant_i8g")) {
+        /* Stock v2.13.0 fallback when OOT wres_read_norm_had_quant_i8g is unavailable
+         * (supports both group=128 and group=256 with REG_CACHE and optional BF16 output). */
+        if (out.q8_fed && out.q8_rot && out.q8 && out.s8 &&
+            (out.g8 == 128 || out.g8 == 256) && (g.n_embd % out.g8) == 0 &&
+            rad_op_declared(b, "wres_read_had_quant_i8g")) {
             const rad_op h = RAD_OP_OPT(b, "wres_read_had_quant_i8g",
                                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
                                                    RAD_INT("n", g.n_embd),
@@ -191,11 +194,12 @@ struct WideRead {
                                                    RAD_STR("dtype", "bf16")),
                                         RAD_WEIGHTS(logit, gain));
             if (h && rad_op_resolved(b, h)) {
-                if (want_x) op_fused_i8 = rw(b, h, { S }, { out.q8, out.s8, out.x });
-                else        op_fused_i8 = rw(b, h, { S }, { out.q8, out.s8 });
+                if (want_x && out.x) op_fused_i8 = rw(b, h, { S }, { out.q8, out.s8, out.x });
+                else                 op_fused_i8 = rw(b, h, { S }, { out.q8, out.s8 });
                 return op_fused_i8 ? RAD_OK : RAD_E_INVAL;
             }
         }
+        if (!out.x) return RAD_E_INVAL;
         op_read = rw(b, RAD_OP(b, "wres_read",
                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                                           RAD_INT("streams", c.streams),
@@ -209,7 +213,7 @@ struct WideRead {
         if (op_fused_i8) {
             RAD_ISSUE_N(c, op_fused_i8, T, brows(S, T), RAD_W(logit), RAD_W(gain),
                         brows(out_act.q8, T), brows(out_act.s8, T),
-                        write_x ? brows(out_act.x, T) : RAD_NONE);
+                        (write_x && out_act.x) ? brows(out_act.x, T) : RAD_NONE);
             return;
         }
         RAD_ISSUE_N(c, op_read, T, brows(S, T), RAD_W(logit), brows(rd, T));
@@ -223,17 +227,35 @@ struct WideRead2 {
     rad_buf    S = 0;
     rad_weight r1 = 0, w1 = 0, r2 = 0, w2 = 0;
     ActQ       out1{}, out2{};
+    bool       write_x1 = true, write_x2 = true;
 
     int declare(RadBuilder* b, const Geom& g, const WideResid::Config& c, rad_buf streams,
-                const WideRead& a, const WideRead& r, const ActQ& oa, const ActQ& or_) {
+                const WideRead& a, const WideRead& r, const ActQ& oa, const ActQ& or_,
+                bool want_x1 = true, bool want_x2 = true) {
         op = 0;
         S = streams;
         r1 = a.logit; w1 = a.gain;
         r2 = r.logit; w2 = r.gain;
         out1 = oa; out2 = or_;
-        if (!S || !r1 || !w1 || !r2 || !w2 || !oa.q8 || !oa.s8 || !oa.x ||
-            !or_.q8 || !or_.s8 || !or_.x || oa.g8 != or_.g8)
+        write_x1 = want_x1 && oa.x != 0;
+        write_x2 = want_x2 && or_.x != 0;
+        if (!S || !r1 || !w1 || !r2 || !w2 || !oa.q8 || !oa.s8 || (want_x1 && !oa.x) ||
+            !or_.q8 || !or_.s8 || (want_x2 && !or_.x) || oa.g8 != or_.g8)
             return RAD_E_INVAL;
+        auto bind_wr = [&](rad_op h) -> rad_op {
+            rad_buf wrs[6];
+            int nwrs = 0;
+            wrs[nwrs++] = oa.q8;
+            wrs[nwrs++] = oa.s8;
+            if (write_x1) wrs[nwrs++] = oa.x;
+            wrs[nwrs++] = or_.q8;
+            wrs[nwrs++] = or_.s8;
+            if (write_x2) wrs[nwrs++] = or_.x;
+            const rad_buf rds[1] = { S };
+            rad_op_reads(b, h, rds, 1);
+            rad_op_writes(b, h, wrs, nwrs);
+            return h;
+        };
         if (WideResid::n_ok(g.n_embd) && rad_op_declared(b, "wres_read2_norm_had_quant_i8g")) {
             const rad_op h = RAD_OP_OPT(b, "wres_read2_norm_had_quant_i8g",
                                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
@@ -244,11 +266,11 @@ struct WideRead2 {
                                                    RAD_STR("dtype", "bf16")),
                                         RAD_WEIGHTS(r1, w1, r2, w2));
             if (h && rad_op_resolved(b, h)) {
-                op = rw(b, h, { S }, { oa.q8, oa.s8, oa.x, or_.q8, or_.s8, or_.x });
+                op = bind_wr(h);
                 if (op) return RAD_OK;
             }
         }
-        if (oa.g8 == 128 && (g.n_embd % 128) == 0 &&
+        if ((oa.g8 == 128 || oa.g8 == 256) && (g.n_embd % oa.g8) == 0 &&
             rad_op_declared(b, "wres_read_had_quant_i8g_dual")) {
             const rad_op h = RAD_OP_OPT(b, "wres_read_had_quant_i8g_dual",
                                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
@@ -260,7 +282,7 @@ struct WideRead2 {
                                                    RAD_STR("dtype", "bf16")),
                                         RAD_WEIGHTS(r1, w1, r2, w2));
             if (h && rad_op_resolved(b, h)) {
-                op = rw(b, h, { S }, { oa.q8, oa.s8, oa.x, or_.q8, or_.s8, or_.x });
+                op = bind_wr(h);
                 if (op) return RAD_OK;
             }
         }
@@ -268,8 +290,10 @@ struct WideRead2 {
     }
     void step(RadCtx* c, int64_t T, bool lane1_ov = false) const {
         RAD_ISSUE_N(c, op, T, brows(S, T), RAD_W(r1), RAD_W(w1), RAD_W(r2), RAD_W(w2),
-                    brows(out1.q8, T), brows(out1.s8, T), brows(out1.x, T),
-                    brows(out2.q8, T), brows(out2.s8, T), brows(out2.x, T));
+                    brows(out1.q8, T), brows(out1.s8, T),
+                    write_x1 ? brows(out1.x, T) : RAD_NONE,
+                    brows(out2.q8, T), brows(out2.s8, T),
+                    write_x2 ? brows(out2.x, T) : RAD_NONE);
     }
 };
 
@@ -293,9 +317,9 @@ struct WideWrite {
     };
     WideResid::Config cfg{};
     rad_weight wl = 0, rl = 0;
-    rad_op     op = 0, op_ar_write = 0, op_ar_write_read = 0, op_ar_write_read_pf = 0,
-               op_ar_write_read_wht6_pf = 0, op_ar_write_read_wht6_ov = 0, op_write_read = 0,
-               op_ar_fallback = 0, op_ar_fallback_ov = 0, op_pre_add_u2 = 0;
+    rad_op     op = 0, op_ar_write = 0, op_ar_write_pf = 0, op_ar_write_read = 0,
+               op_ar_write_read_pf = 0, op_ar_write_read_wht6_pf = 0, op_ar_write_read_wht6_ov = 0,
+               op_write_read = 0, op_ar_fallback = 0, op_ar_fallback_ov = 0, op_pre_add_u2 = 0;
     rad_buf    S = 0, u = 0, u2 = 0;
     int64_t    n_embd = 0, max_tok = 0, ar_write_max_rows = 0, wht6_pf_min_rows = 0;
     NextRead   nr{};
@@ -303,10 +327,13 @@ struct WideWrite {
     bool all_rows_fused_read() const {
         const bool wht6_all = (op_ar_write_read_wht6_pf != 0 &&
                                (op_write_read != 0 ||
+                                (ar_write_max_rows == 0 && wht6_pf_min_rows <= 1) ||
                                 (op_ar_write_read != 0 &&
                                  ar_write_max_rows + 1 >= wht6_pf_min_rows)));
         const bool lo_ok = (ar_write_max_rows == 0)
-            ? (op_ar_write_read_pf != 0 || (op_write_read != 0 && !op_ar_write))
+            ? (op_ar_write_read_pf != 0 ||
+               (op_ar_write_read_wht6_pf != 0 && wht6_pf_min_rows <= 1) ||
+               (op_write_read != 0 && !op_ar_write))
             : (op_ar_write_read != 0);
         return lo_ok && (op_ar_write_read_pf != 0 || wht6_all || op_write_read != 0);
     }
@@ -314,10 +341,13 @@ struct WideWrite {
     int64_t fused_read_rows() const {
         const bool wht6_all = (op_ar_write_read_wht6_pf != 0 &&
                                (op_write_read != 0 ||
+                                (ar_write_max_rows == 0 && wht6_pf_min_rows <= 1) ||
                                 (op_ar_write_read != 0 &&
                                  ar_write_max_rows + 1 >= wht6_pf_min_rows)));
         const bool lo_ok = (ar_write_max_rows == 0)
-            ? (op_ar_write_read_pf != 0 || (op_write_read != 0 && !op_ar_write))
+            ? (op_ar_write_read_pf != 0 ||
+               (op_ar_write_read_wht6_pf != 0 && wht6_pf_min_rows <= 1) ||
+               (op_write_read != 0 && !op_ar_write))
             : (op_ar_write_read != 0);
         if (!lo_ok) return 0;
         if (max_tok <= ar_write_max_rows) return max_tok;
@@ -351,7 +381,7 @@ struct WideWrite {
         u2 = branch2;
         n_embd = g.n_embd;
         max_tok = g.max_tok;
-        op = op_ar_write = op_ar_write_read = op_ar_write_read_pf =
+        op = op_ar_write = op_ar_write_pf = op_ar_write_read = op_ar_write_read_pf =
             op_ar_write_read_wht6_pf = op_ar_write_read_wht6_ov = op_write_read =
             op_ar_fallback = op_ar_fallback_ov = op_pre_add_u2 = 0;
         ar_write_max_rows = 0;
@@ -508,7 +538,9 @@ struct WideWrite {
         if (fuse_ar && WideResid::world_ok(g.world) && !g.wire_exact &&
             WideResid::n_ok(g.n_embd) && want_fuse_ar_read() && want_wht6_wres_fuse() &&
             (p1_shape_ok || p2_shape_ok || p3_shape_ok)) {
-            const int64_t pf_lo = std::max<int64_t>(65, ar_write_max_rows + 1);
+            const int64_t pf_lo = (g.world >= 4)
+                                      ? (ar_write_max_rows > 0 ? (ar_write_max_rows + 1) : 1)
+                                      : std::max<int64_t>(65, ar_write_max_rows + 1);
             const int64_t pf_hi = std::max<int64_t>(g.max_tok, pf_lo);
             const char* wht_op = p3_shape_ok
                 ? "ar_wres_write_readout_wht6_rmsnorm"
@@ -594,6 +626,25 @@ struct WideWrite {
                     else    op_ar_write = rw(b, h, { u, S }, { S });
                     if (!op_ar_write) return RAD_E_INVAL;
                     ar_write_max_rows = cap;
+                }
+                /* Stock v2.13.0 windowed 16 MiB coded two-shot ar_wres_write_4rank covers prefill
+                 * rows above the oneshot decode/verify cap on TP4 exact wire (n % 64 == 0). */
+                if (g.world == 4 && g.wire_exact && (g.n_embd & 63) == 0 &&
+                    g.max_tok > ar_write_max_rows) {
+                    const int64_t pf_lo = ar_write_max_rows > 0 ? (ar_write_max_rows + 1) : 1;
+                    const RadParam pfps[] = {
+                        RAD_RANGE("M", pf_lo, g.max_tok), RAD_INT("n", g.n_embd),
+                        RAD_INT("streams", c.streams), RAD_F64("max_forget", c.max_forget),
+                        RAD_INT("world_size", g.world), RAD_STR("dtype", "bf16"),
+                    };
+                    const rad_op hp = rad_decl_op_optional(b, "ar_wres_write",
+                                                           pfps, (int)(sizeof pfps / sizeof pfps[0]),
+                                                           ws, 2);
+                    if (hp && rad_op_resolved(b, hp)) {
+                        if (u2) op_ar_write_pf = rw(b, hp, { u, u2, S }, { S });
+                        else    op_ar_write_pf = rw(b, hp, { u, S }, { S });
+                        if (!op_ar_write_pf) return RAD_E_INVAL;
+                    }
                 }
             }
             op_ar_fallback = WideResid::decl_stock_ar(b, g, u);
@@ -754,6 +805,11 @@ struct WideWrite {
         }
         if (op_ar_write && T <= ar_write_max_rows) {
             RAD_ISSUE_N(c, op_ar_write, T, brows(u, T), u2 ? brows(u2, T) : RAD_NONE,
+                        RAD_W(wl), RAD_W(rl), brows(S, T));
+            return;
+        }
+        if (op_ar_write_pf && T > ar_write_max_rows) {
+            RAD_ISSUE_N(c, op_ar_write_pf, T, brows(u, T), u2 ? brows(u2, T) : RAD_NONE,
                         RAD_W(wl), RAD_W(rl), brows(S, T));
             return;
         }

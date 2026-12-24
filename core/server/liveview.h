@@ -101,6 +101,18 @@ struct ExpertPlane {
      * `flex_capacity` what the cache lends right now. A gap between them is lent VRAM holding
      * nothing. */
     int64_t flex_bytes = 0, flex_capacity = 0;
+    /* Brilliance: each rank's own moves and loan. Every rank decides them from its own state, so
+     * they differ, and the figures above are rank 0's. Under one process per card a rank that has
+     * never answered has no row, and `fresh` is false on figures it gave for an earlier read. */
+    struct RankMoves {
+        int     rank = 0;
+        bool    fresh = true;
+        int64_t promotions = 0, demotions = 0, starved_slab = 0, starved_pool = 0;
+        int64_t loan_changes = 0, loan_recalls_kv = 0, loan_recalls_arena = 0, recalled_slots = 0;
+        int64_t lent_bytes = 0, lent_capacity = 0;
+        int64_t lent_copies_given = 0, lent_moved = 0, lent_stranded = 0;
+    };
+    std::vector<RankMoves> per_rank;
     bool    heat_enabled = false;  /* false = the plan is static and none of the above will move */
 };
 
@@ -161,8 +173,11 @@ struct LinkStat {
     /* The same counters rank by rank, in rank order: on a machine whose cards sit on unequal links,
      * and under an uneven expert split, the sum hides which link carries the traffic.
      * `units`, `units_vram` and `units_pinned` are the rank's routed-expert units and where they are
-     * now; `ar_bytes` is the rank's own all-reduce payload (Ctx::ar_bytes). */
+     * now; `ar_bytes` is the rank's own all-reduce payload (Ctx::ar_bytes). Under one process per
+     * card, `answered` is false for a rank that has given no figures yet (the row keeps the order),
+     * and `fresh` for figures it gave for an earlier read. */
     struct Rank {
+        bool    answered = true, fresh = true;
         int64_t ar_calls = 0, ar_bytes = 0;
         int64_t h2d_bytes = 0, d2h_bytes = 0, stream_bytes = 0, prefetch_bytes = 0, staged_bytes = 0;
         int64_t promotions = 0, demotions = 0, routed = 0, routed_resident = 0;

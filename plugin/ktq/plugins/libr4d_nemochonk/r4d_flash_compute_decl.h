@@ -14,15 +14,7 @@
 extern "C" {
 #endif
 
-/* 1. In-place BF16 upper clamp of GDP decay logits `a` for bounded softplus decay.
- * Op schema: "nemo_gdp_clamp_a"
- *   Params:   M (int), heads (int), decay_lower_bound (f64, finite < 0), dtype (str "bf16")
- *   Operands: [0] a (INOUT bf16 [M, heads]), [1] A_log (WEIGHT f32 [heads]),
- *             [2] dt_bias (WEIGHT f32 [heads])
- *   Note:     Also add optional P_F64O("decay_lower_bound") to schema "nemo_gdp_update_rsplit". */
-int r4d_rad_nemo_gdp_clamp_a(const RadArgs* a, RadStream s);
-
-/* 2. Standalone chained 1-wave/row sigmoid router top-k (score- or logit-space bias).
+/* 1. Standalone chained 1-wave/row sigmoid router top-k (score- or logit-space bias).
  * Op schema: "nemo_router_sigmoid_topk"
  *   Params:   M (int), n_expert (int 1..512), top_k (int 1..32), norm (opt int, def 1),
  *             bias_logit (opt int 0|1, def 0), route_scale (f64), dtype (str "f32")

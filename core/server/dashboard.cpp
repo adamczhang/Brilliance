@@ -325,7 +325,8 @@ HttpResponse Server::handle_control_vectors(const HttpRequest& req) {
  * A separate route, not a /stats field: /stats is polled every second, while a stored session
  * changes on the scale of its idle thresholds (tens of seconds at the fastest), and the view that
  * reads this is usually off screen. */
-HttpResponse Server::handle_sessions(const HttpRequest&) {
+HttpResponse Server::handle_sessions(const HttpRequest& req) {
+    const bool privileged = !opt_.api_key.empty() || local_operator(req);
     json o;
     std::vector<SessionStat> v;
     SessionOccupancy occ;
@@ -334,11 +335,13 @@ HttpResponse Server::handle_sessions(const HttpRequest&) {
     int64_t dev = 0, host = 0, bytes = 0;
     int64_t snaps = 0;
     json a = json::array();
+    size_t idx = 0;
     for (const SessionStat& s : v) {
         json e;
-        e["id"]        = s.id;
+        if (privileged) e["id"] = s.id;
+        else            e["id"] = "session-" + std::to_string(++idx);
         e["model"]     = s.model;
-        if (!s.label.empty()) e["label"] = s.label;
+        if (privileged && !s.label.empty()) e["label"] = s.label;
         if (!s.lora.empty()) e["lora"] = s.lora;
         e["tokens"]    = s.n_tokens;
         e["bytes"]     = s.bytes;
@@ -499,7 +502,8 @@ HttpResponse Server::handle_session_release(const HttpRequest& req) {
     return HttpResponse::json_body(200, json_dump(o));
 }
 
-HttpResponse Server::handle_stats(const HttpRequest&) {
+HttpResponse Server::handle_stats(const HttpRequest& req) {
+    const bool privileged = !opt_.api_key.empty() || local_operator(req);
     json o;
     o["model"]     = opt_.model_id;
     o["version"]   = opt_.version;
@@ -508,7 +512,20 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
      * dashboard's own control asks /admin/control-vector, which also reports this. */
     if (deps_.control_vector.json) {
         try {
-            o["control_vector"] = json::parse(deps_.control_vector.json());
+            json cv = json::parse(deps_.control_vector.json());
+            if (!privileged && cv.is_object()) {
+                cv.erase("file");
+                cv.erase("source");
+                if (cv.contains("slots") && cv["slots"].is_array()) {
+                    for (json& sl : cv["slots"]) {
+                        if (sl.is_object()) {
+                            sl.erase("file");
+                            sl.erase("source");
+                        }
+                    }
+                }
+            }
+            o["control_vector"] = std::move(cv);
         } catch (const std::exception&) {
             /* A malformed snapshot is not worth failing /stats over; the field is omitted. */
         }
@@ -865,6 +882,27 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             e["staged_bytes"]   = (double)s.experts.staged_bytes;
             e["stage_overflow"] = s.experts.stage_overflow;
             e["stage_copies"]   = s.experts.stage_copies;
+            json per_rank = json::array();
+            for (const ExpertPlane::RankMoves& m : s.experts.per_rank) {
+                json r;
+                r["rank"]               = m.rank;
+                r["fresh"]              = m.fresh;
+                r["promotions"]         = m.promotions;
+                r["demotions"]          = m.demotions;
+                r["starved_slab"]       = m.starved_slab;
+                r["starved_pool"]       = m.starved_pool;
+                r["loan_changes"]       = m.loan_changes;
+                r["loan_recalls_kv"]    = m.loan_recalls_kv;
+                r["loan_recalls_arena"] = m.loan_recalls_arena;
+                r["recalled_slots"]     = m.recalled_slots;
+                r["lent_bytes"]         = m.lent_bytes;
+                r["lent_capacity"]      = m.lent_capacity;
+                r["lent_copies_given"]  = m.lent_copies_given;
+                r["lent_moved"]         = m.lent_moved;
+                r["lent_stranded"]      = m.lent_stranded;
+                per_rank.push_back(std::move(r));
+            }
+            e["per_rank"] = std::move(per_rank);
             o["experts"] = std::move(e);
         }
 
@@ -895,7 +933,11 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             l["kv_stream_active"] = s.link.kv_stream_active;
             json lr = json::array();
             for (const auto& r : s.link.ranks) {
-                json jr = { { "ar_calls", r.ar_calls }, { "ar_bytes", r.ar_bytes }, { "h2d_bytes", r.h2d_bytes },
+                if (!r.answered) {   /* its place, without figures */
+                    lr.push_back({ { "answered", false }, { "fresh", false } });
+                    continue;
+                }
+                json jr = { { "answered", true }, { "fresh", r.fresh }, { "ar_calls", r.ar_calls }, { "ar_bytes", r.ar_bytes }, { "h2d_bytes", r.h2d_bytes },
                             { "d2h_bytes", r.d2h_bytes }, { "stream_bytes", r.stream_bytes },
                             { "prefetch_bytes", r.prefetch_bytes }, { "staged_bytes", r.staged_bytes },
                             { "promotions", r.promotions }, { "demotions", r.demotions },

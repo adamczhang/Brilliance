@@ -1,7 +1,7 @@
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(gguf_on_radiance LANGUAGES CXX)
-  find_package(radiance 52 CONFIG REQUIRED)
+  find_package(radiance 53 CONFIG REQUIRED)
   rad_plugin_defaults()
   if(RAD_HIP_FOUND)
     enable_language(HIP)

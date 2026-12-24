@@ -204,6 +204,19 @@ int64_t host_reserve_for_floor(int64_t need_bytes, int64_t room_bytes, int64_t m
 
 /* ------------------------------------------------------------------ configure */
 
+/* Every paged group but a windowed one, once for each of its blocks in an entry (configure). */
+std::vector<int32_t> prefix_entry_groups(const KVManager& kv) {
+    auto cached = [](const KVGroupPlan& p) {
+        return p.paged() && p.kind != RAD_KV_WINDOW && p.block_size > 0;
+    };
+    int64_t entry = 1;
+    for (const auto& p : kv.plans()) if (cached(p)) entry = std::lcm(entry, (int64_t)p.block_size);
+    std::vector<int32_t> out;
+    for (const auto& p : kv.plans())
+        if (cached(p)) out.insert(out.end(), (size_t)(entry / p.block_size), p.index);
+    return out;
+}
+
 int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_interval) {
     kv_ = kv;
     enabled_ = false;
@@ -245,6 +258,7 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
         RAD_WARN("%s", report_.c_str());
         return RAD_OK;
     }
+    entry_groups_ = prefix_entry_groups(*kv);
     std::string skipped, split;
     for (const auto& p : kv->plans()) {
         if (!p.paged()) continue;
@@ -260,7 +274,6 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
         }
         groups_.push_back(p.index);
         per_.push_back((int32_t)(block_size_ / p.block_size));
-        for (int64_t k = 0; k < block_size_ / p.block_size; ++k) entry_groups_.push_back(p.index);
         if (p.block_size != block_size_)
             split += fmt("  group '%s' block %lld: %lld blocks an entry\n", p.name.c_str(),
                          (long long)p.block_size, (long long)(block_size_ / p.block_size));

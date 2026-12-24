@@ -737,7 +737,7 @@ server:
 ```
 
 Those origins get CORS headers naming them, never `*`. A listed origin may infer and read the open
-telemetry; it is not the operator. With an API key the key decides, and only listed origins get the
+telemetry; it is not the operator. A WebSocket from its pages also needs an API key. With an API key the key decides, and only listed origins get the
 headers a browser needs to show a page the answer. A WebSocket from an unlisted origin is refused with a
 key or without. Programs that are no browser send no `Origin` and need no setting. `null`, which a
 sandboxed frame or a `file://` page sends, cannot be listed.

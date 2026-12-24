@@ -28,6 +28,8 @@ extern "C" int r4d_rad_relayout_iqr(const RadParam*, int, int, const RadEncoding
                                     const RadTensor*, int, void*, int64_t);
 extern "C" int r4d_rad_unrelayout_iqr(const RadParam*, int, int, const RadEncoding*, const int*,
                                       const void*, int64_t, const RadTensor*, int);
+extern "C" int r4d_rad_layout_moe_iqr(const RadParam*, int, int, const RadEncoding*, const int*,
+                                      const RadTensor*, int, RadLayout*);
 
 namespace {
 
@@ -295,6 +297,59 @@ TEST(iqr_moe_fused_gate_preserves_the_continuous_trellis) {
     check_form({ kTrellisMad, 2, 1, 15, true, 512 }, 4608, 5120);
     check_form({ kTrellisMad, 2, 1, 15, true, 1024 }, 5120, 2304);
     check_form({ kTrellisMad, 3, 1, 16, true, 1024 }, 5120, 2304);
+}
+
+/* Brilliance: moe_gemm_iqr used to ask for whole trellis runs in every part. Every shape that rule
+ * took is still taken, and DeepSeek-V4.1-Flash's gate/up over 512-row runs is the one shape added.
+ * The rule only decides; it changes no operand, grid or map of a shape both take. */
+TEST(iqr_moe_shape_rule_adds_one_shape_and_drops_none) {
+    int64_t both = 0, dropped = 0, added = 0, strangers = 0;
+    for (long long n = 16; n <= 8192; n += 16)
+        for (long long k : { 128LL, 512LL, 1280LL, 1536LL, 2048LL, 2304LL, 2560LL, 5120LL, 7168LL })
+            for (long long parts : { 1LL, 2LL, 3LL, 4LL })
+                for (long long run = 16; run <= 8192; run *= 2)
+                    for (long long top_k : { 1LL, 3LL, 4LL, 6LL, 8LL, 10LL, 16LL })
+                        for (long long e : { 1LL, 24LL, 96LL, 128LL, 129LL, 192LL, 384LL, 385LL, 512LL }) {
+                            const bool before = n % (16 * parts) == 0 && (n / parts) % run == 0;
+                            const bool now = r4d_iqr::moe_parts_fit(n, k, parts, run, e, top_k);
+                            both += before && now;
+                            dropped += before && !now;
+                            if (before || !now) continue;
+                            ++added;
+                            strangers += !(n == 4608 && k == 5120 && parts == 2 && run == 512 &&
+                                           ((top_k == 6 && e <= 384) || (top_k == 3 && e <= 128)));
+                        }
+    CHECK(both > 0);
+    CHECK_EQ(dropped, 0);
+    CHECK_EQ(strangers, 0);
+    CHECK_EQ(added, 7 + 4);   /* the counts above: seven up to 384 at top 6, four up to 128 at top 3 */
+}
+
+/* The same rule where a model meets it first, as its experts load: moe_gemm_iqr's layout hook, for
+ * both classes of experts. The four rates are DeepSeek-V4.1-Flash 1214 V2's gate/up. */
+TEST(iqr_moe_layout_takes_the_fused_gate_and_refuses_its_neighbours) {
+    const auto layout = [](const Case& c, int64_t n, int64_t k, int parts, int operand) {
+        W w = make(c, n, k);
+        Sel s = select(w, c);
+        std::vector<RadParam> lp = params(n, k, true);
+        lp.push_back(pint("N_odd", n));
+        lp.push_back(pint("K_odd", k));
+        lp.push_back(pint("parts", parts));
+        RadLayout L;
+        std::memset(&L, 0, sizeof L);
+        return r4d_rad_layout_moe_iqr(lp.data(), (int)lp.size(), operand, &w.enc, s.sel.data(),
+                                      s.t.data(), (int)s.t.size(), &L);
+    };
+    for (const int operand : { 2, 6 }) {
+        for (const Case& c : { Case{ kTrellisMad, 1, 1, 15, true, 512 }, Case{ kTrellisMad, 2, 1, 15, true, 512 },
+                               Case{ kTrellisMad, 3, 1, 16, true, 512 }, Case{ kTrellisMad, 4, 1, 16, true, 512 } })
+            CHECK_EQ(layout(c, 4608, 5120, 2, operand), RAD_OK);
+        const Case one{ kTrellisMad, 1, 1, 15, true, 512 };
+        CHECK_EQ(layout(one, 4096, 2048, 2, operand), RAD_OK);         /* whole runs a part */
+        CHECK_EQ(layout(one, 4608, 2048, 2, operand), RAD_E_SHAPE);    /* another K */
+        CHECK_EQ(layout(one, 3584, 5120, 2, operand), RAD_E_SHAPE);    /* seven runs */
+        CHECK_EQ(layout({ kTrellisMad, 1, 1, 15, true, 1024 }, 4608, 5120, 2, operand), RAD_E_SHAPE);
+    }
 }
 
 TEST(iqr_moe_low_rate_packed_map_scope) {

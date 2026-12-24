@@ -2634,6 +2634,7 @@ struct StageRing {
         group.stream = &view;
         f.batch.kv = &group;
         f.batch.n_kv_groups = 1;
+        f.batch.n_out = 1;   /* the pass answers, so its blocks are decoded next */
         for (int i = 0; i < 8; ++i) std::memset(host + i * bb, 0x40 + i, bb);
         for (int i = 0; i < 4; ++i)
             std::memcpy(pool + i * bb, host + (4 * (i / 2) + owner[i]) * bb, bb);
@@ -2763,6 +2764,41 @@ TEST(stage_copy_alone_invalidates_and_the_last_writer_selects_the_refill) {
     CHECK_OK(s.f.step(1, 2, [](Ctx&) {}));
     s.sync();
     s.only_block(3, 0);
+}
+
+/* Radiance 2.13.0: a piece of a prompt that outputs nothing is not decoded next, so the ring comes back
+ * empty instead of filled with its blocks. */
+TEST(a_piece_of_a_prompt_that_outputs_nothing_leaves_the_ring_empty) {
+    if (!rad::device_is_host()) SKIP("uses host arrays for KV maps and pool");
+    StageRing s;
+    REQUIRE_OK(s.f.start());
+    s.f.batch.n_out = 0;
+    CHECK_OK(s.f.step(2, 0, [&](Ctx& c) {
+        CHECK_EQ(rad_kv_stage_layer(&c, 1, &s.group, 0), 1);
+    }));
+    CHECK(s.binding().stage_dirty);
+    CHECK_OK(s.f.step(1, 1, [](Ctx&) {}));
+    s.sync();
+    s.empty_maps();
+    CHECK(!s.binding().stage_dirty);
+    CHECK(s.binding().handoff_runs.empty());
+}
+
+/* A drafter's pass after it, with no output of its own, does not take back that the prompt answered. */
+TEST(a_drafters_pass_without_output_keeps_the_prompts_refill) {
+    if (!rad::device_is_host()) SKIP("uses host arrays for KV maps and pool");
+    StageRing s;
+    REQUIRE_OK(s.f.start());
+    const auto stage = [&](Ctx& c) { CHECK_EQ(rad_kv_stage_layer(&c, 1, &s.group, 0), 1); };
+    s.binding().copy_runs = s.binding().stage_runs;
+    CHECK_OK(s.f.step(2, 0, stage));
+    s.f.batch.draft_pass = -1;
+    s.f.batch.n_out = 0;
+    CHECK_OK(s.f.step(2, 1, stage));
+    s.f.batch.draft_pass = 0;
+    CHECK_OK(s.f.step(1, 2, [](Ctx&) {}));
+    s.sync();
+    s.only_block(0, 0);
 }
 
 TEST(mtp_store_only_clears_resident_aliases_without_copying_history) {

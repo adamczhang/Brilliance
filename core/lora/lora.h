@@ -159,7 +159,8 @@ bool source_targeted(const Program& prog, const TargetSet& targets, const std::s
  * gemm_nt and gemm_nt_bias without `act` read plain activations, including when the kernel's
  * layout presents transformed stored weights in the plain basis. gemm_nt_q without pb1/pb2,
  * with K == the weight's K, and gemm_nt_q_bias require an untransformed weight, except that a
- * generator's supported fwht128 INT8/asymmetric U4 path adapts in the rotated input basis. */
+ * supported fwht128 INT8 / IQR (i8a8h) or asymmetric U4 (w4a8i8_asym) path adapts in the rotated
+ * input basis, on a text model's token steps as on a generator's passes. */
 bool op_is_site(const Program& prog, const OpInfo& op, rad_weight* b_out, std::string* why);
 
 /* Every op that reads a targeted weight (any view of it) and is not a capable site over it. */
@@ -179,6 +180,10 @@ int build_sites(const Program& prog, const TargetSet& targets, int max_rank,
  * q/k/v/o -- it is listed in info->absent; check_placed() refuses one no rank took. */
 int load_adapter(const std::string& dir, const std::vector<Site>& sites, int max_rank,
                  AdapterInfo* info, std::vector<PackedSite>* packed, std::string* err);
+
+/* The names the base may know an adapter's module by: its own, and the one a multimodal base gives
+ * it (the text model under model.language_model.) or drops. */
+std::vector<std::string> base_spellings(const std::string& module);
 
 /* One module's factors as the packer reads them: lora_A [rank, K] and lora_B [rows, rank] in any
  * dtype a safetensors tensor carries (BF16, F16, F32), and the scale its rows run at. `name` is the

@@ -21,6 +21,8 @@
 
 #include "r4d_mbsec.h"
 
+#include <algorithm>
+#include <cstdio>
 #include <atomic>
 #include <cmath>
 #include <set>
@@ -137,6 +139,8 @@ struct FakeCard {
     int launches = 0;
     std::vector<int> passes;          /* each launch's passes */
     int fail_n = -1;                  /* this launch reports a HIP error */
+    std::vector<double> stall = {};   /* per launch: what the host waited beyond the launch, else 0.1 ms */
+    std::vector<int> blocks = {};     /* per launch: the blocks that left their mark, else all */
     bool operator()(int p, ChkReading* r, std::string* err) {
         const int k = launches++;
         passes.push_back(p);
@@ -144,8 +148,11 @@ struct FakeCard {
         const double ms = (double)kChkWindow * p / (gbs * 1e9) * 1e3;
         const double s = k < (int)script.size() ? script[(size_t)k] : -1.0;
         r->dev_ms = s < 0 ? ms : s;
-        r->host_ms = ms + 0.1;
+        r->host_ms = ms + (k < (int)stall.size() ? stall[(size_t)k] : 0.1);
+        r->t0 = 0x1000;
+        r->t1 = 0x1000 + (unsigned long long)(r->dev_ms > 0 ? r->dev_ms * 1e5 : 0);
         r->ev_ms = 0.0;               /* the old timer: events that timed nothing */
+        if (k < (int)blocks.size()) r->blocks = blocks[(size_t)k];
         return true;
     }
 };
@@ -235,6 +242,219 @@ TEST(mbsec_chk_launch_error_stops) {
     CHECK(r.gbs < 0.0);
     CHECK_EQ(r.err, std::string("hipErrorLaunchFailure"));
     CHECK_EQ(c.launches, 2);
+}
+
+/* The whole check (chk_decide): the first attempt, the same on a fresh stream, the host's clock. */
+namespace {
+
+const std::vector<double> kNoClock(64, 0.0);
+
+ChkResult decide(FakeCard& first, FakeCard& again, FakeCard& host, std::vector<int>* pauses = nullptr) {
+    return chk_decide([&] { return chk_measure(first); }, [&] { return chk_measure(again); },
+                      [&] { return chk_by_host(host); }, [&](int ms) { if (pauses) pauses->push_back(ms); });
+}
+
+constexpr int kTryLaunches = (int)(sizeof kChkHostPasses / sizeof kChkHostPasses[0]);
+
+int count_of(const std::string& s, const char* what) {
+    int n = 0;
+    for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + 1)) ++n;
+    return n;
+}
+
+}  // namespace
+
+TEST(mbsec_decide_one_attempt_is_enough) {
+    for (double g : { 3000.0, 13.0 }) {   /* accepted, and refused */
+        FakeCard a{ g, {} }, b{ g, {} }, c{ g, {} };
+        const ChkResult r = decide(a, b, c);
+        CHECK_EQ(r.gbs >= kChkCachedGbs, g > 100.0);
+        CHECK(r.fail == ChkFail::None);
+        CHECK(!r.by_host);
+        CHECK(r.first.empty());
+        CHECK_EQ(b.launches + c.launches, 0);
+    }
+}
+
+TEST(mbsec_decide_no_reading_is_measured_on_a_fresh_stream) {
+    /* Bus 6, 2026-12-23: five launches in a row read 0 on one stream. It ended a valid start. */
+    FakeCard a{ 4400.0, kNoClock }, b{ 4400.0, {} }, c{ 4400.0, {} };
+    const ChkResult r = decide(a, b, c);
+    CHECK_EQ(a.launches, kChkMaxBad + 1);
+    CHECK_EQ(r.err, std::string());
+    CHECK(r.fail == ChkFail::None);
+    CHECK(!r.by_host);
+    CHECK(r.gbs > 4300.0 && r.gbs < 4500.0);
+    CHECK(r.first.find("no time on the card, stamps 0x1000..0x1000") != std::string::npos);
+    CHECK_EQ(c.launches, 0);
+    /* The fresh stream still refuses coherent pages. */
+    FakeCard d{ 27.0, kNoClock }, e{ 27.0, {} }, f{ 27.0, {} };
+    const ChkResult q = decide(d, e, f);
+    CHECK(q.gbs > 0.0 && q.gbs < kChkCachedGbs);
+}
+
+TEST(mbsec_decide_the_hosts_clock_accepts_cached_pages) {
+    for (double g : { 400.0, 1040.0, 4400.0, 40000.0 }) {
+        FakeCard a{ g, kNoClock }, b{ g, kNoClock }, c{ g, {} };
+        const ChkResult r = decide(a, b, c);
+        CHECK(r.fail == ChkFail::None);
+        CHECK(r.by_host);
+        CHECK(r.gbs >= kChkCachedGbs);
+        CHECK(r.gbs <= g);              /* never more than the card did */
+        CHECK_EQ(c.launches, 1);
+        CHECK(r.first.find("again on a fresh stream") != std::string::npos);
+    }
+    /* The host is late three times (a busy machine), and a later launch still proves it. */
+    FakeCard a{ 4400.0, kNoClock }, b{ 4400.0, kNoClock }, c{ 4400.0, {} };
+    c.stall = { 60.0, 60.0, 60.0 };
+    const ChkResult r = decide(a, b, c);
+    CHECK_EQ(c.launches, 4);
+    CHECK(r.by_host && r.gbs >= kChkCachedGbs);
+}
+
+/* A machine busy for whole tries is not refused while a later try proves the pages cached. */
+TEST(mbsec_decide_a_busy_machine_is_tried_again) {
+    for (int busy = 1; busy <= kChkHostTries; ++busy) {
+        FakeCard a{ 4400.0, kNoClock }, b{ 4400.0, kNoClock }, c{ 4400.0, {} };
+        c.stall.assign((size_t)(busy * kTryLaunches), 60.0);
+        std::vector<int> pauses;
+        const ChkResult r = decide(a, b, c, &pauses);
+        CHECK(r.fail == ChkFail::None && r.by_host);
+        CHECK_EQ(r.gbs >= kChkCachedGbs, busy < kChkHostTries);
+        CHECK_EQ((int)pauses.size(), std::min(busy, kChkHostTries - 1));
+        CHECK_EQ(count_of(r.trail, " of 5: "), std::min(busy + 1, kChkHostTries));
+    }
+    /* A card fault in a later try is still a card fault. */
+    FakeCard a{ 4400.0, kNoClock }, b{ 4400.0, kNoClock }, c{ 4400.0, {} };
+    c.stall.assign(64, 60.0);
+    c.fail_n = kTryLaunches + 1;
+    const ChkResult r = decide(a, b, c);
+    CHECK(r.fail == ChkFail::Card);
+    CHECK(r.gbs < 0.0);
+    CHECK_EQ(c.launches, kTryLaunches + 2);
+}
+
+TEST(mbsec_decide_the_hosts_clock_refuses_coherent_pages) {
+    for (double g : { 3.0, 13.0, 27.0, 90.0, 99.0 }) {
+        FakeCard a{ g, kNoClock }, b{ g, kNoClock }, c{ g, {} };
+        std::vector<int> pauses;
+        const ChkResult r = decide(a, b, c, &pauses);
+        CHECK(r.fail == ChkFail::None);
+        CHECK(r.by_host);
+        CHECK(r.gbs > 0.0 && r.gbs < kChkCachedGbs);
+        CHECK(r.gbs <= g);              /* however often it is tried */
+        CHECK_EQ(c.launches, kChkHostTries * kTryLaunches);
+        CHECK_EQ(r.launches, c.launches);
+        CHECK(pauses == std::vector<int>({ 100, 200, 400, 800 }));
+        /* What the start then says: its own name, the figure, every try, and no fault of the card. */
+        const std::string why = chk_slow_text(0xa, r);
+        char rate[32];
+        std::snprintf(rate, sizeof rate, "at %.1f GB/s at best", r.gbs);
+        CHECK(why.find("REFUSED: slow coherence reading") == 0);
+        CHECK(why.find(rate) != std::string::npos);
+        CHECK(why.find("The card reported no error") != std::string::npos);
+        CHECK(why.find("BRILLIANCE_MAILBOX_SECTIONS unset [try 1 of 5: ") != std::string::npos);
+        CHECK_EQ(count_of(why, " of 5: "), kChkHostTries);
+        CHECK(why.find("device error") == std::string::npos);
+        for (int p : c.passes) CHECK(kChkWindow * (double)p / (g * 1e9) < 1.0);   /* seconds, a launch */
+    }
+}
+
+TEST(mbsec_decide_a_card_fault_ends_it) {
+    /* In each attempt: never taken for a missing reading, and nothing is tried after it. */
+    for (int at = 0; at < 3; ++at) {
+        FakeCard a{ 3000.0, kNoClock }, b{ 3000.0, kNoClock }, c{ 3000.0, {} };
+        (at == 0 ? a : at == 1 ? b : c).fail_n = 0;
+        const ChkResult r = decide(a, b, c);
+        CHECK(r.fail == ChkFail::Card);
+        CHECK(r.gbs < 0.0);
+        CHECK_EQ(r.err, std::string("hipErrorLaunchFailure"));
+        CHECK_EQ(b.launches > 0, at >= 1);
+        CHECK_EQ(c.launches, at == 2 ? 1 : 0);
+    }
+}
+
+/* A block without its mark: no verdict from that launch, however good its time looks, and a launch by
+ * the host's clock that leaves one out is a card fault. */
+TEST(mbsec_decide_a_missing_mark_is_no_reading) {
+    FakeCard one{ 4400.0, {} };
+    one.blocks = { kChkBlocks - 1 };
+    const ChkResult m = chk_measure(one);
+    CHECK_EQ(m.bad, 1);
+    CHECK(m.gbs > 4300.0 && m.gbs < 4500.0);
+    CHECK(m.trail.find("bad: only 255 of 256 blocks left a mark, stamps ") != std::string::npos);
+
+    const std::vector<int> none(64, 0);
+    FakeCard a{ 4400.0, {} }, b{ 4400.0, {} }, c{ 4400.0, {} };
+    a.blocks = none;
+    const ChkResult r = decide(a, b, c);
+    CHECK(r.fail == ChkFail::None && !r.by_host);
+    CHECK_EQ(a.launches, kChkMaxBad + 1);
+    CHECK_EQ(c.launches, 0);
+
+    FakeCard d{ 4400.0, {} }, e{ 4400.0, {} }, f{ 4400.0, {} };
+    d.blocks = e.blocks = f.blocks = none;
+    const ChkResult q = decide(d, e, f);
+    CHECK(q.fail == ChkFail::Card);
+    CHECK(q.gbs < 0.0);
+    CHECK_EQ(q.err, std::string("the coherence check's launch returned, but only 0 of its 256 blocks ran to "
+                                "their end on the card"));
+    CHECK_EQ(f.launches, 1);
+}
+
+/* What the log says when the old stamps are lost, by what the probe of their buffer finds. */
+TEST(mbsec_witness_names_the_part_that_lost_them) {
+    const unsigned long long a = kWitPlain[0], b = kWitPlain[1];
+    const unsigned long long kept[2] = { 1000, 1100 }, reset[2] = { ~0ull, 0 }, zero[2] = { 0, 0 };
+    const unsigned long long unread[2] = { kWitUnread, kWitUnread }, same[2] = { 1000, 1000 };
+    CHECK(chk_witness_kept(kept));
+    for (const auto* t : { reset, zero, unread, same }) CHECK(!chk_witness_kept(t));
+
+    auto put = [](unsigned long long* t, unsigned long long x, unsigned long long y) { t[0] = x; t[1] = y; };
+    ChkWitness w;
+    for (auto* t : { &w.copy, &w.look }) {
+        put((*t)[0], ~0ull, 0);
+        put((*t)[1], a, b);
+        put((*t)[2], a - 1, b + 1);
+    }
+    CHECK(chk_witness_text(w).find("the loss did not last [launch: copied 0xffffffffffffffff 0x0, ") != std::string::npos);
+    ChkWitness c = w;
+    put(c.look[0], 1000, 1100);
+    CHECK(chk_witness_text(c).find("the copy to the host lost them") != std::string::npos);
+    c = w;
+    put(c.look[2], a, b);
+    CHECK(chk_witness_text(c).find("64-bit atomics are lost") != std::string::npos);
+    put(c.look[1], 0, 0);
+    CHECK(chk_witness_text(c).find("plain stores to the buffer are lost too") != std::string::npos);
+    c = w;
+    put(c.copy[1], kWitUnread, kWitUnread);
+    CHECK(chk_witness_text(c).find("the copy to the host does not show them") != std::string::npos);
+
+    /* It never decides, and a later attempt keeps the first one's line. */
+    const ChkResult r = chk_decide([] { ChkResult x; x.gbs = 3000.0; x.witness = "lost"; return x; },
+                                   [] { return ChkResult(); }, [] { return ChkResult(); }, [](int) {});
+    CHECK(r.gbs == 3000.0 && r.fail == ChkFail::None && r.witness == "lost");
+    const ChkResult q = chk_decide([] { ChkResult x; x.fail = ChkFail::NoReading; x.witness = "lost"; return x; },
+                                   [] { ChkResult x; x.gbs = 3000.0; return x; }, [] { return ChkResult(); }, [](int) {});
+    CHECK(q.gbs == 3000.0 && q.witness == "lost");
+}
+
+TEST(mbsec_chk_marks_count_this_launchs_blocks) {
+    std::vector<unsigned long long> m((size_t)(kChkBlocks * kChkMarkWords), 0ull);
+    unsigned long long t0 = 0, t1 = 0;
+    CHECK_EQ(chk_marks(m.data(), 1, &t0, &t1), 0);      /* nothing ran */
+    CHECK(t1 < t0);
+    for (int b = 0; b < kChkBlocks; ++b) {
+        m[(size_t)b * kChkMarkWords] = 500ull + (unsigned long long)((b * 7) % 50);
+        m[(size_t)b * kChkMarkWords + 1] = 900ull - (unsigned long long)((b * 3) % 50);
+        m[(size_t)b * kChkMarkWords + 2] = 7;
+    }
+    CHECK_EQ(chk_marks(m.data(), 7, &t0, &t1), kChkBlocks);
+    CHECK_EQ(t0, 500ull);
+    CHECK_EQ(t1, 900ull);
+    CHECK_EQ(chk_marks(m.data(), 8, &t0, &t1), 0);      /* the launch before's */
+    m[2] = 6;                                           /* one block did not finish */
+    CHECK_EQ(chk_marks(m.data(), 7, &t0, &t1), kChkBlocks - 1);
 }
 
 #if defined(_WIN32)

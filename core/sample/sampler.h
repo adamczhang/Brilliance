@@ -317,6 +317,11 @@ public:
         int64_t rows = 0;    /* bound rows */
         /* The distinct sequences among them, with their bound rows. */
         std::vector<std::pair<uint64_t, int64_t>> seqs;
+        void add(uint64_t seq) {
+            for (auto& q : seqs)
+                if (q.first == seq) { ++q.second; return; }
+            seqs.emplace_back(seq, 1);
+        }
     };
     const CoupleBuild& couple_build() const { return couple_build_; }
     /* The engine step whose build run() last issued the verify op for, or -1. */
@@ -427,7 +432,7 @@ private:
     rad_buf buf_trav_    = RAD_NULL_HANDLE;   /* [rows, 2] i32: parent row (-1 root), draft token */
     int32_t* trav_stage_ = nullptr;           /* pinned, 2 words a sampled row */
     bool    trav_        = false;
-    RadEvent packet_copy_ = nullptr;  /* follower's last traversal packet upload */
+    RadEvent packet_copy_ = nullptr;  /* follower's last coupled step's packet upload */
     bool packet_copy_armed_ = false;
     rad_op op_logprobs_  = RAD_NULL_HANDLE;   /* summary of the raw distribution */
     rad_op op_lp_gather_ = RAD_NULL_HANDLE;   /* every rank's summary, under a split vocabulary */

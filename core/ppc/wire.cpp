@@ -37,6 +37,17 @@ const char* sec_tag_name(int tag) {
     case kSecSaves:     return "SAVES";
     case kSecStageRuns: return "STAGE_RUNS";
     case kSecSpan:      return "SPAN";
+    case kSecDraws:     return "DRAWS";
+    case kSecCompact:   return "COMPACT";
+    case kSecTierCopy:    return "TIER_COPY";
+    case kSecTierRestore: return "TIER_RESTORE";
+    case kSecTierWait:    return "TIER_WAIT";
+    case kSecPrefixFile:  return "PREFIX_FILE";
+    case kSecRows:      return "ROWS";
+    case kSecKeep:      return "KEEP";
+    case kSecEncoder:   return "ENCODER";
+    case kSecLora:      return "LORA";
+    case kSecGenPass:   return "GENPASS";
     default:            return "?";
     }
 }
@@ -72,11 +83,7 @@ void CmdWriter::upload(uint64_t build) {
 
 void CmdWriter::arena(const SecArena& a) { section(kSecArena, &a, sizeof a); }
 
-void CmdWriter::kv_marks(int64_t loan) {
-    SecKvMarks m{};
-    m.loan = loan;
-    section(kSecKvMarks, &m, sizeof m);
-}
+void CmdWriter::kv_marks(const SecKvMarks& m) { section(kSecKvMarks, &m, sizeof m); }
 
 void CmdWriter::clears(const SecClear* c, size_t n) {
     if (n) section(kSecClears, c, n * sizeof(SecClear));
@@ -119,10 +126,10 @@ int64_t CmdWriter::encode(uint8_t* dst, int64_t cap, uint16_t kind, uint64_t seq
     return need;
 }
 
-bool CmdWriter::coupled_advance(const SecAdvance& a, const RadMtpCoupleDraw* draws) {
-    if (!draws || a.rows <= 0 || (size_t)a.rows > (UINT32_MAX - sizeof a) / sizeof(*draws))
-        return false;
-    section(kSecAdvance, &a, sizeof a, draws, (size_t)a.rows * sizeof(*draws));
+bool CmdWriter::draws(int32_t step, const RadMtpCoupleDraw* d, int n) {
+    SecDraws h{ step, n };
+    if (!d || n <= 0 || (size_t)n > (UINT32_MAX - sizeof h) / sizeof(*d)) return false;
+    section(kSecDraws, &h, sizeof h, d, (size_t)n * sizeof(*d));
     return true;
 }
 
@@ -163,12 +170,34 @@ int decode_cmd(const uint8_t* src, int64_t cap, uint64_t want_seq, CmdView* out,
     return RAD_OK;
 }
 
-bool read_advance(const CmdSection& s, int64_t draws, SecAdvance* out, const uint8_t** data) {
-    if (s.tag != kSecAdvance || !s.data || !out || !data || draws < 0 || draws > INT32_MAX ||
-        s.bytes != sizeof(*out) + (uint64_t)draws * sizeof(RadMtpCoupleDraw)) return false;
+bool read_draws(const CmdSection& s, SecDraws* out, const uint8_t** data) {
+    if (s.tag != kSecDraws || !s.data || !out || !data || s.bytes < sizeof(*out)) return false;
     std::memcpy(out, s.data, sizeof(*out));
-    if (draws && out->rows != draws) return false;
-    *data = draws ? s.data + sizeof(*out) : nullptr;
+    if (out->n <= 0 || s.bytes != sizeof(*out) + (uint64_t)out->n * sizeof(RadMtpCoupleDraw))
+        return false;
+    *data = s.data + sizeof(*out);
+    return true;
+}
+
+bool read_keep(const CmdSection& s, int32_t* step, std::vector<SecRange>* out) {
+    SecKeep h{};
+    if (s.tag != kSecKeep || s.bytes < sizeof h) return false;
+    std::memcpy(&h, s.data, sizeof h);
+    if (h.n <= 0 || s.bytes != sizeof h + (uint64_t)h.n * sizeof(SecRange)) return false;
+    out->resize((size_t)h.n);
+    std::memcpy(out->data(), s.data + sizeof h, (size_t)h.n * sizeof(SecRange));
+    for (const SecRange& r : *out)
+        if (r.first < 0 || r.count <= 0 || r.first > INT32_MAX - r.count) return false;
+    *step = h.step;
+    return true;
+}
+
+bool read_lora(const CmdSection& s, SecLora* out, std::string* dir) {
+    if (s.tag != kSecLora || s.bytes < sizeof *out) return false;
+    std::memcpy(out, s.data, sizeof *out);
+    if (out->slot < 0 || out->dir_bytes <= 0 || s.bytes != sizeof *out + (uint64_t)out->dir_bytes)
+        return false;
+    dir->assign(reinterpret_cast<const char*>(s.data) + sizeof *out, (size_t)out->dir_bytes);
     return true;
 }
 
@@ -208,6 +237,35 @@ bool read_ckpt_snap(const CmdSection& s, bool* armed, std::vector<int32_t>* slot
     return true;
 }
 
+bool read_stage_runs(const CmdSection& s, std::vector<SecStageRun>* out) {
+    if (s.tag != kSecStageRuns || s.bytes % sizeof(SecStageRun)) return false;
+    out->resize(s.bytes / sizeof(SecStageRun));
+    if (s.bytes) std::memcpy(out->data(), s.data, s.bytes);
+    for (const SecStageRun& r : *out)
+        if (r.group < 0 || r.first < 0 || r.n <= 0) return false;
+    return true;
+}
+
+bool read_tier(const CmdSection& s, SecTier* out, std::vector<int32_t>* rows) {
+    if ((s.tag != kSecTierCopy && s.tag != kSecTierRestore) || s.bytes < sizeof(SecTier)) return false;
+    std::memcpy(out, s.data, sizeof *out);
+    const uint64_t n = (uint64_t)out->n_jobs * (1 + (uint64_t)out->n_blocks);
+    if (out->n_blocks > s.bytes || s.bytes != sizeof *out + 4 * n) return false;
+    rows->resize((size_t)n);
+    if (n) std::memcpy(rows->data(), s.data + sizeof *out, (size_t)n * 4);
+    return true;
+}
+
+bool read_prefix_file(const CmdSection& s, SecPrefixFile* out, std::vector<int32_t>* slots) {
+    if (s.tag != kSecPrefixFile || s.bytes < sizeof(SecPrefixFile)) return false;
+    std::memcpy(out, s.data, sizeof *out);
+    if (s.bytes != sizeof *out + 4 * (uint64_t)out->n || out->load > 1) return false;
+    const size_t at = slots->size();
+    slots->resize(at + out->n);
+    if (out->n) std::memcpy(slots->data() + at, s.data + sizeof *out, (size_t)out->n * 4);
+    return out->more || slots->size() >= out->ents;
+}
+
 int check_samp(const uint8_t* src, int64_t cap, uint64_t want_seq, SampHdr* out,
                const char** why) {
     if (!src || !out || cap < (int64_t)sizeof(SampHdr)) { set_why(why, "short packet"); return RAD_E_STATE; }
@@ -216,8 +274,9 @@ int check_samp(const uint8_t* src, int64_t cap, uint64_t want_seq, SampHdr* out,
     if (h.magic != kSampMagic)      { set_why(why, "bad magic");      return RAD_E_STATE; }
     if (h.version != kWireVersion)  { set_why(why, "wrong version");  return RAD_E_STATE; }
     if (want_seq && h.seq != want_seq) { set_why(why, "out of sequence"); return RAD_E_STATE; }
-    if (h.traversal > 1 || (h.traversal && (h.greedy || h.status || h.n_seq <= 0))) {
-        set_why(why, "invalid traversal packet"); return RAD_E_STATE;
+    if (h.coupled > (kCoupledStates | kCoupledTree) || h.coupled == kCoupledTree ||
+        (h.coupled && (h.greedy || h.status || h.n_seq <= 0))) {
+        set_why(why, "invalid coupled packet"); return RAD_E_STATE;
     }
     if ((int64_t)h.payload_bytes > cap - (int64_t)sizeof h) { set_why(why, "payload past the section"); return RAD_E_STATE; }
     if (fnv1a(src + sizeof h, h.payload_bytes) != h.checksum) { set_why(why, "checksum mismatch"); return RAD_E_STATE; }

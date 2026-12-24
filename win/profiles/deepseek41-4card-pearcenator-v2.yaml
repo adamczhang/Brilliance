@@ -1,0 +1,54 @@
+# Brilliance profile: DeepSeek-V4.1-Flash-1214 V2, 1.83 bpw with native MXFP4 DSpark
+# Four 32 GiB RDNA4 cards, 32K session, still images, one process per card.
+# Allow 78 GiB of available host RAM. Use the V2 template beside this model.
+# SHA-256 74bc19845a50c344f7bf1986024e7af53ec766e95415918075057564e26af281
+# brilliance-fetch: Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD 50f2f4ff3e0e54f6613e276d434c31243bd34371 deepseek-v4.1-flash-1214-tp4-phaseb-b5-mxfp4.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: pearce_r4d,libr4d,spechub,libavx,libref
+  process-per-card: true
+memory:
+  gpu-headroom-mib: 768
+scheduler:
+  load-timeout: 1200s
+models:
+  deepseek-v4.1-flash:
+    model: D:/models/hf/Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD/deepseek-v4.1-flash-1214-tp4-phaseb-b5-mxfp4.rad
+    # brilliance-fetch-template: Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD 50f2f4ff3e0e54f6613e276d434c31243bd34371 deepseek41-1214-minja.jinja
+    override-chat-template: D:/models/hf/Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD/deepseek41-1214-minja.jinja
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    place-shadow-slots: 4
+    place-turnover-floor: 8
+    host-pool-mib: 32768
+    weights-disk-tier: false
+    expert-ram-mib: 0
+    expert-profile: ./ds41-1214-live-expert-profile-43l.json
+    expert-pin-top: 0.0245
+    max-model-len: 32768
+    max-num-seqs: 1
+    max-num-batched-tokens: 1024
+    kv-cache-dtype: fp8
+    num-speculative-tokens: 5
+    draft-coupling: on
+    # DSpark proposes five. Verify three per step.
+    draft-depth: adaptive
+    draft-depth-stop: 0
+    draft-depth-min: 3
+    draft-depth-max: 3
+    draft-verify: traversal
+    draft-hybrid: on
+    draft-suffix: on
+    checkpoint-draft-window: true
+    ngram-placement: disk
+    # Keep DSpark resident. The other experts can move as the request changes.
+    deterministic: false
+    override-add-bos: true
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    weight-prefetch: off
+    draft-expert-placement: vram

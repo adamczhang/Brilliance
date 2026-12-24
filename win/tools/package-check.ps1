@@ -113,7 +113,7 @@ $want = 'bin\brl-stacks.exe', 'bin\radiance.map', 'bin\rad-convert.exe', 'bin\ra
         'bin\tekken-to-hf.cmd', 'libexec\brilliance\tekken_to_hf.py',
         'libexec\brilliance\hfget.ps1', 'libexec\brilliance\resolve-stacks.py', 'serve.ps1',
         'tools\serve-bg.ps1', 'tools\stop-server.ps1', 'tools\reload-server.ps1', 'tools\STACKS.md',
-        'tools\serve-pipe.ps1', 'tools\pipe_proxy.py', 'profiles\experimental\flashnext-pp2tp2.yaml',
+        'tools\serve-pipe.ps1', 'tools\pipe_proxy.py', 'profiles\flashnext-pp2tp2.yaml',
         'libexec\brilliance\package.tsv', 'libexec\brilliance\activation.ps1',
         'share\radiance\architectures\qwen4exp_fp8.dll', 'share\radiance-looper\architectures\qwen4exp_fp8.dll',
         'share\radiance-looper\kernels\loopk.dll', 'docs\LOOP.md', 'docs\HC-CASCADE.md',
@@ -123,24 +123,31 @@ $want = 'bin\brl-stacks.exe', 'bin\radiance.map', 'bin\rad-convert.exe', 'bin\ra
         'share\radiance\architectures\nemosand.dll', 'share\doc\radiance\third_party\NemoSand.LICENSE',
         'share\doc\radiance\model-licenses\nemosand.txt',
         'profiles\nemosand-nano-2card.yaml', 'profiles\nemosand-nano-2card-no-draft.yaml',
+        'profiles\nemosand-nano-2card-long.yaml',
+        'profiles\nemosand-nano-4card.yaml', 'profiles\nemosand-nano-4card-no-draft.yaml',
         'share\radiance\architectures\nemochonk_ktq.dll', 'share\radiance\architectures\nemotronnano.dll',
         'share\radiance\architectures\qwen4exp_gguf.dll', 'share\radiance\quantizers\ggufimport.dll',
-        'profiles\experimental\flashnext-coder-gguf-1card.yaml', 'docs\GGUF-CODER.md',
+        'profiles\flashnext-coder-gguf-1card.yaml', 'docs\GGUF-CODER.md',
         'tools\gguf-coder\q4g_stub.dll', 'tools\gguf-coder\pack_windows.py',
         'tools\gguf-coder\drafter.py', 'tools\gguf-coder\gguflib.py', 'tools\gguf-coder\skeleton.py',
         'tools\gguf-coder\tokenizer.py', 'tools\gguf-coder\vision.py', 'tools\gguf-coder\check_pack.py',
-        'profiles\experimental\nemochonk-nano-ktq-2card.yaml', 'profiles\experimental\nemochonk-flash-4card.yaml',
-        'profiles\experimental\nemochonk-nano-ktq-2card-mtp.yaml', 'profiles\experimental\nemochonk-flash-4card-mtp.yaml',
+        'profiles\nemochonk-nano-ktq-2card.yaml', 'profiles\nemochonk-flash-4card.yaml',
+        'profiles\nemochonk-nano-ktq-2card-mtp.yaml', 'profiles\nemochonk-flash-4card-mtp.yaml',
         'share\radiance\chat-templates\mistrallarge5.jinja', 'profiles\nemochonk-nano-2card.yaml',
         'share\doc\radiance\model-licenses\mistral-5-ecosystem.txt',
         'profiles\flashnext-2card-looper.yaml', 'profiles\flashnext-4card-looper.yaml',
         'profiles\qwen4-35b-1card-df2-hc-cascade.yaml',
-        'profiles\experimental\deepseek41-4card-pool36.yaml', 'profiles\deepseek41-4card-heat36.yaml',
-        'profiles\deepseek41-4card-wave4.yaml',
-        'profiles\experimental\deepseek41-2card-pearcenator.yaml',
-        'profiles\experimental\deepseek41-4card-bakon3.yaml',
-        'profiles\experimental\deepseek41-4card-pearcenator.yaml', 'docs\DEEPSEEK-COMPUTER-USE.md',
-        'profiles\DeepSeek-1214-NOTICE.txt', 'profiles\experimental\deepseek41-2card-wave4.yaml', 'profiles\ds41-1214-live-expert-profile-43l.json',
+        'profiles\deepseek41-4card-pool36.yaml', 'profiles\deepseek41-4card-heat36.yaml',
+        'profiles\deepseek41-4card-wave4.yaml', 'profiles\deepseek41-4card-pearcenator-v2.yaml',
+        'profiles\nemochonk-nano-iq2r-xl-df2-1card.yaml',
+        'profiles\nemochonk-nano-iq2r-xl-df2-2card.yaml',
+        'profiles\nemochonk-flash-pruned-iq3r-gptq-4card.yaml',
+        'profiles\nemochonk-flash-pruned-4card.yaml', 'profiles\nemochonk-flash-expert-profile.json',
+        'profiles\muse-glimmer-1.5-30b-ktq-2card-m555.yaml',
+        'profiles\deepseek41-2card-pearcenator.yaml',
+        'profiles\deepseek41-4card-bakon3.yaml',
+        'profiles\deepseek41-4card-pearcenator.yaml', 'docs\DEEPSEEK-COMPUTER-USE.md',
+        'profiles\DeepSeek-1214-NOTICE.txt', 'profiles\deepseek41-2card-wave4.yaml', 'profiles\ds41-1214-live-expert-profile-43l.json',
         'tools\support-report.ps1', 'libexec\brilliance\support-v1.json',
         'docs\DASHBOARD.md', 'docs\AGENT-INSTRUCTIONS.md', 'docs\SERVER.md',
         'tools\dashboard.ps1', 'dashboard\dashboard.py', 'dashboard\catalog.py', 'dashboard\model_scan.py',
@@ -198,7 +205,7 @@ if (Test-Path -LiteralPath (Join-Path $root 'MANIFEST.json')) {
 }
 Result (-not (Compare-Object $expectedRoot $rootFiles)) "package root files ($($rootFiles -join ', '))"
 $nanoNative = @('tools\tekken_to_hf.py',
-                'profiles\experimental\nemochonk-nano-2card.yaml', 'profiles\experimental\nemochonk-nano-4card.yaml')
+                'profiles\nemochonk-nano-4card.yaml')
 $unwanted = @($nanoNative | Where-Object { Test-Path -LiteralPath (Join-Path $root $_) })
 Result ($unwanted.Count -eq 0) "Nano excludes conversion tools and retired native profiles$(if ($unwanted.Count) { ', unexpected files ' + ($unwanted -join ', ') })"
 $recommendations = Join-Path $root 'libexec\brilliance\recommended.json'
@@ -206,9 +213,10 @@ if (Test-Path -LiteralPath $recommendations -PathType Leaf) {
   $setup = [IO.File]::ReadAllText($recommendations) | ConvertFrom-Json
   $relic = @($setup.recommended | Where-Object profile -eq 'relic-y2k-20b-iq8r-v4-1card')
   Result ($relic.Count -eq 1 -and $relic[0].tp -eq 1 -and $relic[0].download_gib -eq 19.80) 'Setup lists Relic IQ8R-V4 for one card'
-  $nano = @($setup.recommended | Where-Object profile -match '^(experimental/)?nemochonk-')
-  Result ($nano.Count -eq 1 -and $nano[0].profile -eq 'nemochonk-nano-2card') 'Only the original Nano profile is recommended'
-  Result ($nano.Count -eq 1 -and $nano[0].tp -eq 2 -and $nano[0].download_gib -eq 55.15) 'Setup lists Nano IQ8R for two cards'
+  foreach ($name in 'nemochonk-nano-iq2r-xl-df2-1card','nemochonk-nano-ktq-2card-mtp','nemochonk-flash-pruned-4card','deepseek41-4card-pearcenator-v2') {
+    $pick = @($setup.recommended | Where-Object profile -eq $name)
+    Result ($pick.Count -eq 1 -and $pick[0].download_gib -gt 0 -and $pick[0].total_tok_s -gt 0) "Setup lists $name with size and decode speed"
+  }
 }
 $quickStart = Join-Path $root 'README.txt'
 if (Test-Path -LiteralPath $quickStart) {

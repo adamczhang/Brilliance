@@ -746,6 +746,67 @@ TEST(a_listed_origin_is_served_and_its_near_misses_are_not) {
     CHECK_EQ(ask(s, diag + "Origin: https://app.test\r\n\r\n").status, 403);
 }
 
+/* Brilliance: which pages may open a socket. Each case is checked against Radiance 2.12.1's own rule
+ * (refuse when CORS is off or no key is set, and the Origin is not the Host): whatever upstream refuses
+ * is refused here, and an unlisted origin is refused with a key too, where upstream admits it. The
+ * route closes at once, so an admitted upgrade is the 101 alone. */
+TEST(a_socket_is_refused_wherever_radiance_refuses_it) {
+    struct Setup { bool cors, listed, key; };
+    const Setup setups[] = {
+        { true, false, false }, { true, true, false },   /* no key: no origin listed, one listed */
+        { true, false, true },  { true, true, true },    /* the same with a key */
+        { false, false, false }, { false, false, true }, /* --no-cors */
+    };
+    const char* const hosts[] = { "127.0.0.1:8000", "localhost:8000", "192.168.1.20:8000" };
+    for (const Setup& c : setups) {
+        Router router;
+        router.socket("/s", [](const HttpRequest&, WsConn& ws) { ws.close(1000, "done"); });
+        TransportOptions opt;
+        opt.host = "127.0.0.1";
+        opt.port = 0;
+        opt.n_threads = 2;
+        opt.cors = c.cors;
+        if (c.listed) opt.cors_origins = { "https://app.test" };
+        if (c.key) opt.api_key = "k";
+        HttpTransport tr;
+        std::thread th([&] { tr.serve(router, opt); });
+        for (int i = 0; i < 400 && tr.port() == 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK(tr.port() > 0);
+        for (const char* host : hosts) {
+            const std::string own = std::string("http://") + host;
+            /* nullptr: no Origin, a client that is no browser. */
+            const char* const origins[] = { nullptr, own.c_str(), "https://app.test", "http://evil.test",
+                                            "null", "", "http://127.0.0.1:3000" };
+            for (const char* origin : origins) {
+                if (tr.port() <= 0) break;
+                const int fd = dial(tr.port(), 2);
+                CHECK(fd >= 0);
+                if (fd < 0) continue;
+                CHECK(send_all(fd, std::string("GET /s HTTP/1.1\r\nHost: ") + host +
+                                       "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                       "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                                       "Sec-WebSocket-Version: 13\r\n" +
+                                       (c.key ? "X-Api-Key: k\r\n" : "") +
+                                       (origin ? std::string("Origin: ") + origin + "\r\n" : std::string()) +
+                                       "\r\n"));
+                const bool open = has(response_head(fd), " 101 ");
+                sock_close(fd);
+                const bool foreign = origin && own != origin;
+                const bool upstream_refuses = (!c.cors || !c.key) && foreign;
+                const bool unlisted = foreign && *origin &&
+                                      !(c.listed && std::string(origin) == "https://app.test");
+                CHECK_EQ(open, !upstream_refuses && !unlisted);
+                if (open == (upstream_refuses || unlisted))
+                    fprintf(stderr, "    cors=%d listed=%d key=%d host=%s origin=%s: open=%d\n", c.cors,
+                            c.listed, c.key, host, origin ? origin : "(none)", open);
+            }
+        }
+        tr.stop();
+        th.join();
+    }
+}
+
 /* With an API key the key decides, as it did: its holder is served whatever page it is on. Only a
  * listed origin gets the headers a browser asks for, so another site's page still reads nothing. */
 TEST(an_api_key_holder_is_served_whatever_its_origin) {
@@ -961,7 +1022,10 @@ TEST(a_client_closing_its_socket_cancels_its_request) {
 
     const int bf = s.open(post("/v1/completions", R"({"prompt":"hi"})"));
     REQUIRE(bf >= 0);
-    CHECK(eventually([&] { return s.srv->in_flight() == 1; }));
+    CHECK(eventually([&] {
+        std::lock_guard<std::mutex> lk(s.sched.mu);
+        return s.sched.submitted.size() == 2;
+    }));
     sock_close(bf);
     s.fds.erase(std::find(s.fds.begin(), s.fds.end(), bf));
     CHECK(eventually([&] { return s.srv->in_flight() == 0; }));
@@ -1396,6 +1460,79 @@ TEST(api_key_gate_sets_authenticated_on_exempt_routes_only_with_valid_key) {
 
     tr.stop();
     th.join();
+}
+
+/* A port another server listens on is refused at the bind, and the TIME_WAIT connections a
+ * stopped server leaves on its port do not hold the port. httplib's default socket option,
+ * SO_REUSEPORT, has both the other way round: a second server binds the port and the kernel
+ * splits the connections between the two, and a program that binds with SO_REUSEADDR alone (as
+ * llama.cpp's server and Python's http.server do) is refused until the TIME_WAIT expires. */
+TEST(a_port_in_use_is_refused_and_a_stopped_servers_time_wait_is_not) {
+    Router router;
+    router.add("GET", "/health", [](const HttpRequest&) {
+        return HttpResponse::json_body(200, R"({"ok":true})");
+    });
+    TransportOptions opt;
+    opt.host = "127.0.0.1";
+    opt.port = 0;
+    opt.n_threads = 2;
+    auto first = std::make_unique<HttpTransport>();
+    std::thread th([&] { first->serve(router, opt); });
+    for (int i = 0; i < 200 && first->port() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE(first->port() > 0);
+    opt.port = first->port();
+
+    /* A refused bind returns from serve() at once; a second server that listens is stopped. */
+    {
+        HttpTransport second;
+        std::atomic<bool> done{false};
+        int rc = 0;
+        std::thread t([&] { rc = second.serve(router, opt); done.store(true); });
+        for (int i = 0; i < 200 && !done.load() && second.port() == 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const bool listened = !done.load();
+        if (listened) second.stop();
+        t.join();
+        CHECK(!listened);
+        CHECK(rc < 0);
+    }
+
+    /* The server closes a `Connection: close` exchange first, so its end of it waits in
+     * TIME_WAIT on the port once it has stopped. */
+    const int fd = dial(opt.port, 2);
+    REQUIRE(fd >= 0);
+    CHECK(send_all(fd, "GET /health HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"));
+    CHECK_EQ(read_reply(fd).status, 200);
+    char c;
+    CHECK_EQ(::recv(fd, &c, 1, 0), (ssize_t)0);
+    sock_close(fd);
+    first->stop();
+    th.join();
+    first.reset();
+
+    /* Both a program that binds with SO_REUSEADDR alone and this server's restart get it. */
+#if !defined(_WIN32)   /* Brilliance: there the option takes any port, so it would prove nothing */
+    {
+        const int s = ::socket(AF_INET, SOCK_STREAM, 0);
+        REQUIRE(s >= 0);
+        const int one = 1;
+        ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons((uint16_t)opt.port);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK_EQ(::bind(s, (const sockaddr*)&a, sizeof a), 0);
+        ::close(s);
+    }
+#endif
+    HttpTransport again;
+    std::thread t([&] { again.serve(router, opt); });
+    for (int i = 0; i < 200 && again.port() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK_EQ(again.port(), opt.port);
+    again.stop();
+    t.join();
 }
 
 RAD_TEST_MAIN()

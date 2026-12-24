@@ -99,7 +99,7 @@ enum { KTQI_AQ_X = 0, KTQI_AQ_S0 = 1, KTQI_AQ_OUT = 7, KTQI_AQ_X2 = 8, KTQI_AQ_G
 enum { KTQI_AQ_PRE_NONE = 0, KTQI_AQ_PRE_RMSNORM = 1, KTQI_AQ_PRE_SILU_MUL = 2, KTQI_AQ_PRE_MUL = 3,
        KTQI_AQ_PRE_GELU_MUL = 4, KTQI_AQ_PRE_SIGMOID_MUL = 5, KTQI_AQ_PRE_SWIGLU_CLAMPED = 6 };
 /* the fewest real rows a dense launch reads aq at: the A8 path's threshold (ktqi_a8.h KTQI_A8_MIN_ROWS, 129 since the A8
- * path took the 129..511-row launches; a ktqi whose threshold is higher refuses aq below it) */
+ * path took the 129..511-row launches and BM=128 nt_pass_i8 beats two-pass at 65..128; a ktqi whose threshold is higher refuses aq below it) */
 #define KTQI_AQ_MIN_ROWS 129
 
 /* AQ's row: [planes][K] int8, then [planes][K / 128] f32 */
@@ -117,13 +117,18 @@ static inline int64_t ktqi_aq_row_bytes(int64_t K, int planes) { return (int64_t
  * AQ from KTQI_AQ_I8V_MIN_ROWS rows. The architecture chooses the value for the whole model (its kernel options) and
  * gives the producer site and every consumer the one choice; ktqi itself reads no environment for it. */
 #define KTQI_AQ_I8V_MIN_ROWS 17
-enum { KTQI_AQ_FORM_I8 = 0, KTQI_AQ_FORM_XB = 1 };
+enum { KTQI_AQ_FORM_I8 = 0, KTQI_AQ_FORM_XB = 1, KTQI_AQ_FORM_F16 = 2 };
+#define KTQI_AQ_HAS_FORM_F16 1
 #define KTQI_AQ_XB_PLANE_BYTES(K) ((4 * (int64_t)(K) + 12 * ((int64_t)(K) / 128) + 255) / 256 * 256)   /* device code too */
 static inline int64_t ktqi_aq_xb_plane_bytes(int64_t K) { return KTQI_AQ_XB_PLANE_BYTES(K); }
 static inline int64_t ktqi_aq_xb_row_bytes(int64_t K, int planes) { return (int64_t)planes * ktqi_aq_xb_plane_bytes(K); }
+/* form f16: pre-rotated f16 planes [planes][K] (2 * planes * K bytes, ktqi_nt_prep's layout). */
+static inline int64_t ktqi_aq_f16_row_elems(int64_t K, int planes) { return (int64_t)planes * K; }
+static inline int64_t ktqi_aq_f16_row_bytes(int64_t K, int planes) { return (int64_t)planes * K * 2; }
 static inline int ktqi_aq_form_parse(const char* s) {
     if (!s || !strcmp(s, "int8")) return KTQI_AQ_FORM_I8;
     if (!strcmp(s, "xb")) return KTQI_AQ_FORM_XB;
+    if (!strcmp(s, "f16")) return KTQI_AQ_FORM_F16;
     return -1;
 }
 

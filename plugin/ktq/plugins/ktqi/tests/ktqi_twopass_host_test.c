@@ -437,12 +437,12 @@ static void test_plan(void) {
         ktqi_a8_plan(512, 5120, 40960, 0, 128, KTQI_A8_CHUNK_BYTES, KTQI_A8_MIN_ROWS, &p);
         bad += p.chunk != 5120;
     }
-    {   /* the f16 row's answer is unchanged (the region + T2's chunk) */
+    {   /* the f16 row's answer is the region + T2's configured chunk (32 MiB default) */
         RadArgs a;
         memset(&a, 0, sizeof a);
         a.p = params(2048, 5120, 17408, "4", "mad", "f16");
         a.n_p = 6;
-        bad += ktqi_nt_scratch(&a) != (2048LL * 2 * 17408 * 2 + 255) / 256 * 256 + KTQR4D_T2_CHUNK_BYTES;
+        bad += ktqi_nt_scratch(&a) != (2048LL * 2 * 17408 * 2 + 255) / 256 * 256 + ktqi_t2_chunk_bytes();
     }
     check(bad == 0, "F: the arena plan");
     printf("F arena: %d trunk shapes x %d M points (1..4096 incl. 64/65/128/129/130), %d wrong; max scratch %.1f MB\n",
@@ -645,7 +645,8 @@ static void test_dispatch(void) {
             a.t = or16.t; a.n_t = 6; a.scratch = or16.scratch; a.world_size = 1;
             reset_calls();
             rc = ra->launch(&a, 0);
-            check(rc == RAD_OK && n_actq == 0 && n_nt[3] == 2 && last_nt.r16 == 1,
+            const int expect_slices = (int)((T + (KTQI_A8_MIN_ROWS - 1) - 1) / (KTQI_A8_MIN_ROWS - 1));
+            check(rc == RAD_OK && n_actq == 0 && n_nt[3] == expect_slices && last_nt.r16 == 1,
                   "G: R16 + a8g128 with 1 MB chunk pin at T = 256 row-slices cleanly");
             free_ops(&or16);
         }
@@ -3057,9 +3058,10 @@ static void test_issue_306_audit_fixes(void) {
         or16.scratch = amalloc((size_t)a.scratch_bytes);
         a.t = or16.t; a.n_t = 6; a.scratch = or16.scratch; a.world_size = 1;
         reset_calls();
+        const int64_t exp_tail = T - (KTQI_A8_MIN_ROWS - 1);
         check(ra->launch(&a, NULL) == RAD_OK && n_nt[3] == 2, "U: R16 total_T=160 launches 2 slices");
-        check(last_nt.g.T == 32 && last_nt.chain == 0 && last_nt.kctr_key == or16.t[5].data,
-              "U: R16 tail slice tc=32 forces chain=0 and shares base kctr_key");
+        check(last_nt.g.T == exp_tail && last_nt.chain == 0 && last_nt.kctr_key == or16.t[5].data,
+              "U: R16 tail slice forces chain=0 and shares base kctr_key");
         free_ops(&or16);
         ktqi_test_pin(KTQI_PIN_A8_CHUNK_MB, 0);
     }
@@ -3078,15 +3080,25 @@ static void test_narrow_ks_and_nt_prep(void) {
         const char* p_nar = getenv("KTQI_NARROW_MIN_BLOCKS");
         const char* p_dec = getenv("KTQI_DEC_MIN_BLOCKS");
         const char* p_ov  = getenv("KTQI_KS_OVERRIDE");
-        char sv_nar[64] = "", sv_dec[64] = "", sv_ov[64] = "";
+        const char* p_t2c = getenv("KTQI_T2_CHUNK_MB");
+        const char* p_t2g = getenv("KTQI_T2_GROUP");
+        const char* p_bm  = getenv("KTQI_F16_BM128");
+        char sv_nar[64] = "", sv_dec[64] = "", sv_ov[64] = "", sv_t2c[64] = "", sv_t2g[64] = "", sv_bm[64] = "";
         const int h_nar = p_nar != NULL, h_dec = p_dec != NULL, h_ov = p_ov != NULL;
+        const int h_t2c = p_t2c != NULL, h_t2g = p_t2g != NULL, h_bm = p_bm != NULL;
         if (h_nar) snprintf(sv_nar, sizeof sv_nar, "%s", p_nar);
         if (h_dec) snprintf(sv_dec, sizeof sv_dec, "%s", p_dec);
         if (h_ov)  snprintf(sv_ov, sizeof sv_ov, "%s", p_ov);
+        if (h_t2c) snprintf(sv_t2c, sizeof sv_t2c, "%s", p_t2c);
+        if (h_t2g) snprintf(sv_t2g, sizeof sv_t2g, "%s", p_t2g);
+        if (h_bm)  snprintf(sv_bm, sizeof sv_bm, "%s", p_bm);
 
         unsetenv("KTQI_NARROW_MIN_BLOCKS");
         unsetenv("KTQI_DEC_MIN_BLOCKS");
         unsetenv("KTQI_KS_OVERRIDE");
+        unsetenv("KTQI_T2_CHUNK_MB");
+        unsetenv("KTQI_T2_GROUP");
+        unsetenv("KTQI_F16_BM128");
         ktqi_ks_env_reload_for_test();
 
         /* Muse-Glimmer narrow attn_k/v: TP1 (256x6656) and TP2/TP4 (128x6656) lift 13 -> 26 slices. */
@@ -3108,7 +3120,12 @@ static void test_narrow_ks_and_nt_prep(void) {
         check(ktqi_ks_slices_for_test(1, 5120, 6144) == 8, "V: Qwen3.8 attn_o (5120x6144, cb=40) unchanged ks=8");
         check(ktqi_ks_slices_for_test(1, 34816, 5120) == 2, "V: Qwen3.8 gate_up unchanged ks=2");
         check(ktqi_ks_slices_for_test(1, 6656, 2048) == 2, "V: Muse TP2 o_proj (6656x2048) default ks=2");
+        check(ktqi_ks_slices_for_test(1, 6656, 1024) == 1, "V: Muse TP4 o_proj (6656x1024) default ks=1");
         check(ktqi_ks_slices_for_test(1, 128, 128) == 1, "V: tiny K=128 (nkb=1) -> ks=1");
+        /* Cliff-safe ks_slices: Gemma 4 12B down_proj (cbs=30, K=15360): s=17 -> 2040 waves (cliff), steps to s=16 (1920 waves). */
+        check(ktqi_ks_slices_for_test(1, 3840, 15360) == 16, "V: Gemma4-12B down_proj (3840x15360) escapes 2040-wave cliff -> ks=16");
+        check(ktqi_ks_slices_for_test(1, 5376, 21504) == 12, "V: Gemma4-31B down_proj (5376x21504, cbs=42) -> ks=12 (2016 waves)");
+        check(ktqi_ks_slices_for_test(1, 4096, 16384) == 15, "V: N=4096 K=16384 (cbs=32) escapes 2048-wave cliff -> ks=15");
 
         /* Env overrides: KTQI_NARROW_MIN_BLOCKS, KTQI_DEC_MIN_BLOCKS, KTQI_KS_OVERRIDE, KTQI_PIN_KSPLIT. */
         setenv("KTQI_NARROW_MIN_BLOCKS", "4", 1);
@@ -3116,12 +3133,91 @@ static void test_narrow_ks_and_nt_prep(void) {
         check(ktqi_ks_slices_for_test(1, 128, 6656) == 13, "V: KTQI_NARROW_MIN_BLOCKS=4 restores legacy ks=13");
         unsetenv("KTQI_NARROW_MIN_BLOCKS");
 
+        setenv("KTQI_DEC_MIN_BLOCKS", "6", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_ks_slices_for_test(1, 6656, 2048) == 2, "V: KTQI_DEC_MIN_BLOCKS=6 restores legacy ks=2 on o_proj");
         setenv("KTQI_DEC_MIN_BLOCKS", "4", 1);
         ktqi_ks_env_reload_for_test();
-        check(ktqi_ks_slices_for_test(1, 6656, 2048) == 4, "V: KTQI_DEC_MIN_BLOCKS=4 lifts Muse TP2 o_proj ks 2 -> 4");
+        check(ktqi_ks_slices_for_test(1, 6656, 2048) == 4, "V: KTQI_DEC_MIN_BLOCKS=4 keeps Muse TP1 o_proj ks=4");
         check(ktqi_ks_slices_for_test(16, 6656, 2048) == 4, "V: KTQI_DEC_MIN_BLOCKS=4 applies through T=16");
         check(ktqi_ks_slices_for_test(17, 6656, 2048) == 3, "V: T=17 slab keeps KTQI_KS_MT_BLOCKS=5 (ks=3)");
+        /* Clamped [2, 16] bounds for KTQI_DEC_MIN_BLOCKS */
+        setenv("KTQI_DEC_MIN_BLOCKS", "1", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_ks_slices_for_test(1, 6656, 2048) == 8, "V: KTQI_DEC_MIN_BLOCKS=1 clamps to 2 (nkb=16 -> ks=8)");
+        setenv("KTQI_DEC_MIN_BLOCKS", "32", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_ks_slices_for_test(1, 6656, 2048) == 1, "V: KTQI_DEC_MIN_BLOCKS=32 clamps to 16 (nkb=16 -> ks=1)");
+        check(ktqi_ks_slices_for_test(1, 2048, 4096) == 2, "V: KTQI_DEC_MIN_BLOCKS=32 clamps to 16 (nkb=32 -> ks=2)");
+        setenv("KTQI_DEC_MIN_BLOCKS", "bad", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_ks_slices_for_test(1, 6656, 2048) == 2, "V: KTQI_DEC_MIN_BLOCKS=bad falls back to default 6");
+        check(ktqi_ks_slices_for_test(1, 5120, 6144) == 8, "V: KTQI_DEC_MIN_BLOCKS=bad keeps default 6 for nkb=48");
         unsetenv("KTQI_DEC_MIN_BLOCKS");
+
+        /* KTQI_T2_CHUNK_MB clamping [16, 192] MiB (default 192 MiB) + scratch sizing. */
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_chunk_bytes() == KTQR4D_T2_CHUNK_BYTES, "V: KTQI_T2_CHUNK_MB default 192 MiB");
+        setenv("KTQI_T2_CHUNK_MB", "48", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_chunk_bytes() == (48LL << 20), "V: KTQI_T2_CHUNK_MB=48 sets 48 MiB");
+        setenv("KTQI_T2_CHUNK_MB", "4", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_chunk_bytes() == (16LL << 20), "V: KTQI_T2_CHUNK_MB=4 clamps to 16 MiB");
+        setenv("KTQI_T2_CHUNK_MB", "512", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_chunk_bytes() == KTQR4D_T2_CHUNK_BYTES, "V: KTQI_T2_CHUNK_MB=512 clamps to 192 MiB");
+        setenv("KTQI_T2_CHUNK_MB", "nope", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_chunk_bytes() == KTQR4D_T2_CHUNK_BYTES, "V: KTQI_T2_CHUNK_MB invalid falls back to 192 MiB");
+        {
+            const RadKernelInfo* rf_t2 = row_named("ktqi_gemm_nt");
+            RadArgs a_t2;
+            memset(&a_t2, 0, sizeof a_t2);
+            a_t2.p = params(1024, 34816, 6656, "4", "mad", "f16");
+            a_t2.n_p = 6;
+            unsetenv("KTQI_T2_CHUNK_MB");
+            ktqi_ks_env_reload_for_test();
+            const int64_t sb192 = rf_t2->scratch(&a_t2);
+            setenv("KTQI_T2_CHUNK_MB", "32", 1);
+            ktqi_ks_env_reload_for_test();
+            const int64_t sb32 = rf_t2->scratch(&a_t2);
+            check(sb32 < sb192 && (sb192 - sb32) == (160LL << 20),
+                  "V: ktqi_nt_scratch reflects KTQI_T2_CHUNK_MB=32 vs 192 default");
+        }
+        unsetenv("KTQI_T2_CHUNK_MB");
+
+        /* KTQI_T2_GROUP auto default (8) and explicit clamping [0, 128]. */
+        unsetenv("KTQI_T2_GROUP");
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_group_for(32, 6656) == 8, "V: auto T2_GROUP nmb=32 K=6656 -> 8");
+        check(ktqi_t2_group_for(64, 6656) == 8, "V: auto T2_GROUP nmb=64 K=6656 -> 8");
+        check(ktqi_t2_group_for(4, 6656) == 4, "V: auto T2_GROUP nmb=4 -> 4 (clamped to nmb)");
+        setenv("KTQI_T2_GROUP", "16", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_group_for(32, 6656) == 16, "V: KTQI_T2_GROUP=16 overrides auto");
+        setenv("KTQI_T2_GROUP", "200", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_group_for(32, 6656) == 32, "V: KTQI_T2_GROUP=200 clamps to nmb");
+        setenv("KTQI_T2_GROUP", "bad", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_t2_group_for(32, 6656) == 8, "V: KTQI_T2_GROUP=bad falls back to auto 8");
+        unsetenv("KTQI_T2_GROUP");
+
+        /* KTQI_F16_BM128 toggle (0/1, default 0). */
+        unsetenv("KTQI_F16_BM128");
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_f16_bm128_on() == 0, "V: KTQI_F16_BM128 default disabled (0)");
+        setenv("KTQI_F16_BM128", "1", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_f16_bm128_on() == 1, "V: KTQI_F16_BM128=1 enables BM128");
+        setenv("KTQI_F16_BM128", "0", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_f16_bm128_on() == 0, "V: KTQI_F16_BM128=0 disables BM128");
+        setenv("KTQI_F16_BM128", "2", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_f16_bm128_on() == 0, "V: KTQI_F16_BM128 out-of-range falls back to 0");
+        unsetenv("KTQI_F16_BM128");
 
         setenv("KTQI_KS_OVERRIDE", "4", 1);
         ktqi_ks_env_reload_for_test();
@@ -3163,6 +3259,9 @@ static void test_narrow_ks_and_nt_prep(void) {
         if (h_nar) setenv("KTQI_NARROW_MIN_BLOCKS", sv_nar, 1); else unsetenv("KTQI_NARROW_MIN_BLOCKS");
         if (h_dec) setenv("KTQI_DEC_MIN_BLOCKS", sv_dec, 1); else unsetenv("KTQI_DEC_MIN_BLOCKS");
         if (h_ov)  setenv("KTQI_KS_OVERRIDE", sv_ov, 1); else unsetenv("KTQI_KS_OVERRIDE");
+        if (h_t2c) setenv("KTQI_T2_CHUNK_MB", sv_t2c, 1); else unsetenv("KTQI_T2_CHUNK_MB");
+        if (h_t2g) setenv("KTQI_T2_GROUP", sv_t2g, 1); else unsetenv("KTQI_T2_GROUP");
+        if (h_bm)  setenv("KTQI_F16_BM128", sv_bm, 1); else unsetenv("KTQI_F16_BM128");
         ktqi_ks_env_reload_for_test();
     }
 
@@ -3336,7 +3435,7 @@ static void test_narrow_ks_and_nt_prep(void) {
                 free_ops(&o);
             }
 
-            /* act=a8g128: aq_f16 accepted at T=2,16 (and T=32 when int8_verify=0), refused at T=32 int8_verify=1 and T=129. */
+            /* act=a8g128: aq_f16 accepted at T=2,16 (and T=32,128 when int8_verify=0), refused at T=32 int8_verify=1 and T=129. */
             {
                 const int64_t ld = 4 * K;
                 const int64_t cases[][3] = {
@@ -3344,10 +3443,12 @@ static void test_narrow_ks_and_nt_prep(void) {
                     { 16,  1, 1 },
                     { 32,  0, 1 },
                     { 32,  1, 0 },
+                    { 128, 0, 1 },
+                    { 128, 1, 0 },
                     { 129, 0, 0 },
                     { 129, 1, 0 },
                 };
-                for (int ci = 0; ci < 6; ++ci) {
+                for (int ci = 0; ci < (int)(sizeof cases / sizeof cases[0]); ++ci) {
                     const int64_t curT = cases[ci][0];
                     const int i8v = (int)cases[ci][1];
                     const int want_ok = (int)cases[ci][2];
@@ -3383,6 +3484,48 @@ static void test_narrow_ks_and_nt_prep(void) {
                     free(pbuf);
                     free_ops(&o);
                 }
+            }
+        }
+
+        /* 4. ktqi_actq form="f16": shape returns RAD_F16 [M, planes*K], launch sets out_ld = stride*2 and refuses RAD_U8. */
+        {
+            const RadKernelInfo* rq = row_named("ktqi_actq");
+            check(rq != NULL, "V: found ktqi_actq for form=f16 check");
+            if (rq) {
+                RadParam paq[5] = { RAD_INT("M", 16), RAD_INT("K", K), RAD_INT("planes", 3),
+                                    RAD_STR("pre", "none"), RAD_STR("form", "f16") };
+                RadOpdDesc od;
+                check(rq->opd_shape(paq, 5, KTQI_AQ_OUT, &od) == RAD_OK && od.dtype == RAD_F16 &&
+                      od.rank == 2 && od.shape[0] == 16 && od.shape[1] == ktqi_aq_f16_row_elems(K, 3),
+                      "V: ktqi_actq form=f16 opd_shape returns RAD_F16 [M, planes*K]");
+                void* xbuf = amalloc((size_t)(14 * K * 2));
+                void* obuf = amalloc((size_t)(14 * (3 * K + 8) * 2));
+                void* sbuf = amalloc((size_t)(K * 2));
+                RadTensor ta[KTQI_AQ_N_OPD];
+                memset(ta, 0, sizeof ta);
+                ta[KTQI_AQ_X].data = xbuf; ta[KTQI_AQ_X].dtype = RAD_BF16; ta[KTQI_AQ_X].rank = 2;
+                ta[KTQI_AQ_X].shape[0] = 14; ta[KTQI_AQ_X].shape[1] = K; ta[KTQI_AQ_X].stride[0] = K; ta[KTQI_AQ_X].stride[1] = 1;
+                for (int i = 0; i < 3; ++i) {
+                    ta[KTQI_AQ_S0 + i].data = sbuf; ta[KTQI_AQ_S0 + i].dtype = RAD_F16;
+                    ta[KTQI_AQ_S0 + i].rank = 1; ta[KTQI_AQ_S0 + i].shape[0] = K; ta[KTQI_AQ_S0 + i].stride[0] = 1;
+                }
+                ta[KTQI_AQ_OUT].data = obuf; ta[KTQI_AQ_OUT].dtype = RAD_F16; ta[KTQI_AQ_OUT].rank = 2;
+                ta[KTQI_AQ_OUT].shape[0] = 14; ta[KTQI_AQ_OUT].shape[1] = 3 * K;
+                ta[KTQI_AQ_OUT].stride[0] = 3 * K + 8; ta[KTQI_AQ_OUT].stride[1] = 1;
+                RadArgs aa;
+                memset(&aa, 0, sizeof aa);
+                aa.p = paq; aa.n_p = 5; aa.t = ta; aa.n_t = KTQI_AQ_N_OPD; aa.world_size = 1;
+                reset_calls();
+                n_aq = 0;
+                check(rq->launch(&aa, 0) == RAD_OK && n_aq == 1 && last_aq.form == KTQI_AQ_FORM_F16 &&
+                      last_aq.out_ld == (3 * K + 8) * 2 && last_aq.M == 14 && last_aq.planes == 3,
+                      "V: ktqi_actq form=f16 launches with out_ld = stride * 2");
+                ta[KTQI_AQ_OUT].dtype = RAD_U8;
+                check(rq->launch(&aa, 0) == RAD_E_DTYPE, "V: ktqi_actq form=f16 refuses RAD_U8 out");
+                ta[KTQI_AQ_OUT].dtype = RAD_F16;
+                ta[KTQI_AQ_OUT].stride[0] = 3 * K + 4;
+                check(rq->launch(&aa, 0) == RAD_E_SHAPE, "V: ktqi_actq form=f16 refuses unaligned stride");
+                free(xbuf); free(obuf); free(sbuf);
             }
         }
 
@@ -3913,11 +4056,11 @@ static void test_replay_stability_across_model_unload(void) {
         }
     }
 
-    /* 3. Large prefill (M > KTQI_CHAIN_MAX_M): SSUH activates and invalidates cleanly on rad_plugin_freed(). */
+    /* 3. Large prefill (M > KTQI_MOE_CHAIN_MAX_M): SSUH activates and invalidates cleanly on rad_plugin_freed(). */
     if (rgu && rur) {
-        /* 3a. gate_up ne=64 M=65 (first row count past KTQI_CHAIN_MAX_M): SSUH active + gen bumps on unload. */
+        /* 3a. gate_up ne=64 M=65 (first row count past KTQI_MOE_CHAIN_MAX_M): SSUH active + gen bumps on unload. */
         const KtqiMoePos* at = ktqi_moe_positions(KTQI_MOE_GATE_UP);
-        const int64_t E = 64, top_k = 8, D = 2048, W = 512, N = 2 * W, M = KTQI_CHAIN_MAX_M + 1, T = M * top_k;
+        const int64_t E = 64, top_k = 8, D = 2048, W = 512, N = 2 * W, M = KTQI_MOE_CHAIN_MAX_M + 1, T = M * top_k;
         const int64_t rw_w = ktqi_row_words(D, 48);
         RadTensor t[16];
         memset(t, 0, sizeof t);
@@ -3960,7 +4103,7 @@ static void test_replay_stability_across_model_unload(void) {
         n_moe = 0;
         check(rgu->launch(&a, NULL) == RAD_OK && n_moe == 1 &&
               last_moe.ew_f32 == 1 && last_moe.ew_pitch != 0,
-              "X: gate_up M=65 (> KTQI_CHAIN_MAX_M) enables SSUH and sets ssuh_gen");
+              "X: gate_up M=65 (> KTQI_MOE_CHAIN_MAX_M) enables SSUH and sets ssuh_gen");
         const uint32_t gen0 = (uint32_t)last_moe.ew_pitch;
         rad_plugin_freed(other_m1, 4096);
         n_moe = 0;
@@ -4021,7 +4164,7 @@ static void test_replay_stability_across_model_unload(void) {
         n_moe = 0;
         check(rur->launch(&aur, NULL) == RAD_OK && n_moe == 1 &&
               last_moe.ew_f32 == 1 && last_moe.ew_pitch != 0,
-              "X: up_ragged M=65 (> KTQI_CHAIN_MAX_M) enables SSUH and sets ssuh_gen");
+              "X: up_ragged M=65 (> KTQI_MOE_CHAIN_MAX_M) enables SSUH and sets ssuh_gen");
         const uint32_t rgen0 = (uint32_t)last_moe.ew_pitch;
         rad_plugin_freed(other_m1, 4096);
         n_moe = 0;
@@ -4239,6 +4382,85 @@ static void test_replay_stability_across_model_unload(void) {
     printf("X replay stability across model unload: %d checks\n", CHECKS - n0);
 }
 
+/* Y (Brilliance): BRILLIANCE_KTQI_FAST_ONE_ROW reaches the argument block of down's f16 decode form and nothing else, and
+ * unset it is the f16 WMMA sum r0.7.4 made. Shapes: Hy4 m410 on one of four cards, and a wider share. */
+static int one_row_launch(int op, int64_t N, int64_t K, int64_t M, int rc_want) {
+    static uint64_t mem[4096 / 8 + 64];
+    const RadKernelInfo* r = row_named(op == KTQI_MOE_DOWN ? "ktqi_moe_down" : "ktqi_moe_gate_up");
+    const KtqiMoePos* at = ktqi_moe_positions(op);
+    const int64_t E = 512, top_k = 16, T = M * top_k, m = 64, rw = ktqi_row_words(K, (int)m);
+    const int dn = op == KTQI_MOE_DOWN;
+    const int64_t yc = dn ? N : N / 2, xr = dn ? T : M;
+    void* p = (void*)(((uintptr_t)mem + 255) & ~(uintptr_t)255);   /* never read: the launcher is a stub */
+    RadTensor t[16];
+    memset(t, 0, sizeof t);
+#define ONE_ROW_T(i, dt, r0, r1) do { RadTensor* q_ = &t[i]; q_->data = p; q_->dtype = (dt); q_->rank = 2; \
+        q_->shape[0] = (r0); q_->shape[1] = (r1); q_->stride[0] = (r1); q_->stride[1] = 1; } while (0)
+    ONE_ROW_T(at->x, dn ? RAD_F16 : RAD_BF16, xr, K);
+    ONE_ROW_T(at->y, dn ? RAD_BF16 : RAD_F16, T, yc);
+    for (int i = 0; i < 2; ++i) {
+        RadTensor* q = &t[i ? at->offset : at->sorted];
+        q->data = p; q->dtype = RAD_I32; q->rank = 1; q->shape[0] = i ? E + 1 : T; q->stride[0] = 1;
+    }
+    RadTensor* rec = &t[at->plane[0][KTQI_MP_RECORD]];
+    rec->data = p; rec->dtype = KTQI_DT_TILES; rec->rank = 3;
+    rec->shape[0] = E; rec->shape[1] = N / 16; rec->shape[2] = rw;
+    rec->stride[0] = N / 16 * rw; rec->stride[1] = rw; rec->stride[2] = 1;
+    ONE_ROW_T(at->plane[0][KTQI_MP_SUH], RAD_F16, E, K);
+    ONE_ROW_T(at->plane[0][KTQI_MP_SVH], RAD_F16, E, N);
+    if (!dn) {
+        ONE_ROW_T(at->plane[0][KTQI_MP_SUH1], RAD_F16, E, K);
+        ONE_ROW_T(at->plane[0][KTQI_MP_DN_SUH], RAD_F16, E, N / 2);
+    }
+#undef ONE_ROW_T
+    RadParam pr[] = {
+        RAD_RANGE("M", 1, M), RAD_INT("N", N), RAD_INT("K", K), RAD_INT("n_expert", E), RAD_INT("top_k", top_k),
+        RAD_STR("dtype", "4"), RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1), RAD_INT("chain", 1),
+        RAD_INT("a_rot", 0),   /* gate_up's alone, and required there */
+    };
+    RadArgs a;
+    memset(&a, 0, sizeof a);
+    a.p = pr; a.n_p = (int)(sizeof pr / sizeof pr[0]) - dn; a.t = t; a.n_t = at->n_opd; a.world_size = 1;
+    a.scratch_bytes = r->scratch(&a);
+    a.scratch = p;
+    n_moe = 0;
+    memset(&last_moe, 0xFF, sizeof last_moe);
+    return r->launch(&a, NULL) == rc_want && n_moe == 1;
+}
+
+static void test_one_row_switch(void) {
+    static const char* const names[] = { "KTQI_MOE_MODE", "EXL3I_MOE_MODE", "KTQI_MOE_FORM", "EXL3I_MOE_FORM",
+                                         "KTQI_MOE_KSN" };
+    const char* const sw = "BRILLIANCE_KTQI_FAST_ONE_ROW";
+    const struct { const char* v; int fast; const char* msg; } vals[] = {
+        { NULL,    0, "Y: unset: down's one-row units take the f16 WMMA sum" },
+        { "0",     0, "Y: 0: the f16 WMMA sum" },
+        { "off",   0, "Y: off: the f16 WMMA sum" },
+        { "1",     1, "Y: 1: upstream's dot2 sum" },
+        { "on",    1, "Y: on: upstream's dot2 sum" },
+        { "maybe", 0, "Y: an unknown value keeps the f16 WMMA sum" },
+    };
+    const int n0 = CHECKS;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i) unsetenv(names[i]);
+    _Static_assert(offsetof(KtqiMoe, moe_mode) == offsetof(KtqiMoe, rot) + 2, "the two flags share chain's byte");
+    for (size_t i = 0; i < sizeof vals / sizeof vals[0]; ++i) {
+        if (vals[i].v) setenv(sw, vals[i].v, 1); else unsetenv(sw);
+        ktqi_moe_env_reload();
+        check(one_row_launch(KTQI_MOE_DOWN, 1536, 384, 1, RAD_OK) && last_moe.moe_mode == KTQI_MOE_MODE_F16 &&
+              last_moe.rw == 16 && last_moe.chain == 1 && last_moe.one_row_dot2 == vals[i].fast, vals[i].msg);
+        check(one_row_launch(KTQI_MOE_DOWN, 1536, 384, 6, RAD_OK) && last_moe.moe_mode == KTQI_MOE_MODE_F16 &&
+              last_moe.one_row_dot2 == vals[i].fast, "Y: a six-token verify pass takes the same setting");
+        check(one_row_launch(KTQI_MOE_GATE_UP, 768, 1536, 1, RAD_OK), "Y: gate_up's launch is accepted");
+        check(last_moe.moe_mode == KTQI_MOE_MODE_F16 && last_moe.rw == 16 && last_moe.chain == 1 &&
+              last_moe.one_row_dot2 == 0, "Y: gate_up never carries the flag");
+        check(one_row_launch(KTQI_MOE_DOWN, 1536, 384, 512, RAD_OK) && last_moe.moe_mode == KTQI_MOE_MODE_I8 &&
+              last_moe.one_row_dot2 == 0, "Y: the int8 prefill form never carries the flag");
+    }
+    unsetenv(sw);
+    ktqi_moe_env_reload();
+    printf("Y one-row sum switch: %d checks\n", CHECKS - n0);
+}
+
 int main(void) {
     test_codebook();
     test_i8plane();
@@ -4261,6 +4483,7 @@ int main(void) {
     test_narrow_ks_and_nt_prep();
     test_nano_p0_1_ha8_prefill_only_and_w4096();
     test_replay_stability_across_model_unload();
+    test_one_row_switch();
     if (CHECKS == 0) { printf("KTQI TWOPASS HOST TEST FAIL (0 checks)\n"); return 1; }
     printf("KTQI TWOPASS HOST TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKS);
     if (FAILS) printf(", %d failed", FAILS);

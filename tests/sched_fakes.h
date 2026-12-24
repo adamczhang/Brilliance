@@ -27,15 +27,18 @@
 extern bool g_fake_device;
 extern const void* g_fake_copy_fail_dst;
 extern int g_fake_stream_syncs;
+extern int (*g_fake_event_query_fn)(RadEvent);
 #else
 #ifdef SCHED_FAKES_IMPL
 bool g_fake_device = false;
 const void* g_fake_copy_fail_dst = nullptr;
 int g_fake_stream_syncs = 0;
+int (*g_fake_event_query_fn)(RadEvent) = nullptr;
 #else
 static bool g_fake_device = false;
 static const void* g_fake_copy_fail_dst = nullptr;
 static int g_fake_stream_syncs = 0;
+static int (*g_fake_event_query_fn)(RadEvent) = nullptr;
 #endif
 
 /* ================================================================== the device fakes */
@@ -119,6 +122,9 @@ __attribute__((weak)) int  rad_event_create_local(RadEvent* e) { *e = &g_fake_ev
 __attribute__((weak)) int  rad_event_create_as(RadEvent* e, unsigned) { *e = &g_fake_event; return RAD_OK; }
 __attribute__((weak)) void rad_event_destroy(RadEvent) {}
 __attribute__((weak)) int  rad_event_record(RadEvent, RadStream) { return RAD_OK; }
+__attribute__((weak)) int  rad_event_query(RadEvent e) {
+    return g_fake_event_query_fn ? g_fake_event_query_fn(e) : 1;
+}
 __attribute__((weak)) int  rad_event_sync(RadEvent) { return RAD_OK; }
 /* Brilliance (0.4.0): calls the 0.4.0 code added in objects this binary links -- the step upload's
  * error report (batch.cpp: rad_dev_last_error), the idle lent-slot fill's gate (mover.cpp:

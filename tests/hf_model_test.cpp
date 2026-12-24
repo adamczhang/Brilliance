@@ -69,6 +69,28 @@ TEST(a_path_that_exists_is_never_a_repo) {
     CHECK_EQ(chdir(cwd.c_str()), 0);
 }
 
+/* Brilliance: of a process-per-card job one process fetches. The others take its answer, and a
+ * follower without one is refused rather than fetching beside it. */
+TEST(a_follower_rank_never_fetches) {
+    TempDir t;
+    Config c;
+    c.model = "radiance-test-owner/radiance-test-model";
+    c.download_dir = t.path;
+    c.ppc_rank = 1;
+    Config told = c, failed = c;
+    CHECK(!resolve_hf_model(c));
+    std::string dir;
+    CHECK(!hf_fetch_vectors(c, &dir));
+    CHECK(fs::is_empty(t.path));
+    told.ppc_model = "C:/cache/m.rad";
+    CHECK(resolve_hf_model(told));
+    CHECK_EQ(told.model, std::string("C:/cache/m.rad"));
+    CHECK(!told.ppc_model);
+    failed.ppc_model = "";
+    CHECK(!resolve_hf_model(failed));
+    CHECK(fs::is_empty(t.path));
+}
+
 TEST(the_one_container_in_a_repo_is_what_is_served) {
     TempDir t;
     t.touch("README.md");
@@ -134,6 +156,8 @@ TEST(the_download_dir_defaults_to_the_xdg_cache) {
     CHECK_EQ(hf_default_download_dir(), std::string("D:/store"));
     _putenv_s("BRILLIANCE_HF_CACHE", "");
     CHECK_EQ(hf_default_download_dir(), std::string("/c/radiance/hf"));
+    _putenv_s("XDG_CACHE_HOME", "/c/");
+    CHECK_EQ(hf_default_download_dir(), std::string("/c/radiance/hf"));
     _putenv_s("XDG_CACHE_HOME", "");
     const std::string per_user = hf_default_download_dir();
     CHECK(has(per_user, "radiance/hf"));
@@ -147,10 +171,45 @@ TEST(the_download_dir_defaults_to_the_xdg_cache) {
     const std::string saved = x ? x : "";
     setenv("XDG_CACHE_HOME", "/c", 1);
     CHECK_EQ(hf_default_download_dir(), std::string("/c/radiance/hf"));
+    setenv("XDG_CACHE_HOME", "/c/", 1);
+    CHECK_EQ(hf_default_download_dir(), std::string("/c/radiance/hf"));
     unsetenv("XDG_CACHE_HOME");
-    if (const char* h = std::getenv("HOME"); h && *h)
-        CHECK_EQ(hf_default_download_dir(), std::string(h) + "/.cache/radiance/hf");
+    if (const char* h = std::getenv("HOME"); h && *h) {
+        std::string expected(h);
+        while (expected.size() > 1 && expected.back() == '/') expected.pop_back();
+        if (expected == "/") expected.clear();
+        expected += "/.cache/radiance/hf";
+        if (::access(h, W_OK | X_OK) == 0)
+            CHECK_EQ(hf_default_download_dir(), expected);
+    }
     if (x) setenv("XDG_CACHE_HOME", saved.c_str(), 1);
+}
+
+TEST(unwritable_home_falls_back_to_tmpdir) {
+    if (::geteuid() == 0) return;  /* root bypasses directory mode bits in access(2) */
+    const char* x = std::getenv("XDG_CACHE_HOME");
+    const char* h = std::getenv("HOME");
+    const char* t = std::getenv("TMPDIR");
+    const std::string sx = x ? x : "", sh = h ? h : "", st = t ? t : "";
+
+    TempDir ro_home;
+    TempDir wr_tmp;
+    CHECK_EQ(::chmod(ro_home.path.c_str(), 0555), 0);
+    unsetenv("XDG_CACHE_HOME");
+    setenv("HOME", ro_home.path.c_str(), 1);
+    setenv("TMPDIR", wr_tmp.path.c_str(), 1);
+    CHECK_EQ(hf_default_download_dir(), wr_tmp.path + "/radiance/hf");
+
+    setenv("HOME", "/", 1);
+    CHECK_EQ(hf_default_download_dir(), wr_tmp.path + "/radiance/hf");
+
+    ::chmod(ro_home.path.c_str(), 0755);
+    if (x) setenv("XDG_CACHE_HOME", sx.c_str(), 1);
+    else unsetenv("XDG_CACHE_HOME");
+    if (h) setenv("HOME", sh.c_str(), 1);
+    else unsetenv("HOME");
+    if (t) setenv("TMPDIR", st.c_str(), 1);
+    else unsetenv("TMPDIR");
 }
 #endif
 
@@ -509,11 +568,22 @@ TEST(a_repo_id_with_nowhere_to_fetch_to_is_refused) {
  * questions, asked of the script Windows runs. Each case starts its own hub on a free port. */
 #include "httplib.h"
 #include <functional>
+#include <optional>
 #include <thread>
 #include <windows.h>
 namespace {
 
 using Handler = std::function<void(const httplib::Request&, httplib::Response&)>;
+
+/* HF_ENDPOINT for as long as this lives, then as it was: ctest gives a test an address nothing answers. */
+struct HubAddress {
+    std::string was;
+    explicit HubAddress(int port) {
+        if (const char* e = std::getenv("HF_ENDPOINT")) was = e;
+        _putenv_s("HF_ENDPOINT", ("http://127.0.0.1:" + std::to_string(port)).c_str());
+    }
+    ~HubAddress() { _putenv_s("HF_ENDPOINT", was.c_str()); }
+};
 
 /* A hub on 127.0.0.1: `api` answers /api/models/..., `file` answers /<repo>/resolve/<rev>/<path>.
  * HF_ENDPOINT points at it for as long as it lives. */
@@ -521,18 +591,18 @@ struct StandInHub {
     httplib::Server srv;
     std::thread th;
     int port = 0;
+    std::optional<HubAddress> address;
     StandInHub(Handler api, Handler file) {
         srv.Get(R"(/api/models/.*)", api);
         srv.Get(R"(/[^/]+/[^/]+/resolve/.*)", file);
         port = srv.bind_to_any_port("127.0.0.1");
         th = std::thread([this] { srv.listen_after_bind(); });
         srv.wait_until_ready();
-        _putenv_s("HF_ENDPOINT", ("http://127.0.0.1:" + std::to_string(port)).c_str());
+        address.emplace(port);
     }
     ~StandInHub() {
         srv.stop();
         if (th.joinable()) th.join();
-        _putenv_s("HF_ENDPOINT", "");
     }
 };
 
@@ -609,7 +679,7 @@ TEST(win_a_restart_serves_the_complete_copy_when_the_hub_cannot_be_reached) {
         return ok;
     };
     std::string model, log;
-    _putenv_s("HF_ENDPOINT", ("http://127.0.0.1:" + std::to_string(closed_port())).c_str());
+    std::optional<HubAddress> closed(closed_port());
     CHECK(!resolve(&model, &log));                          /* no manifest: refused */
     CHECK(has(log, "exit 3"));
     if (FILE* f = std::fopen((dest + "/.hfget-manifest").c_str(), "w")) {
@@ -619,7 +689,7 @@ TEST(win_a_restart_serves_the_complete_copy_when_the_hub_cannot_be_reached) {
     CHECK(resolve(&model, &log));
     CHECK_EQ(fs::path(model).lexically_normal().string(), fs::path(dest + "/m.rad").lexically_normal().string());
     CHECK(has(log, "serving the copy fetched before"));
-    _putenv_s("HF_ENDPOINT", "");
+    closed.reset();
     {
         /* A hub that lists a file and then fails to send it: a file may be partial (exit 1). curl
          * retries five times five seconds apart first. */

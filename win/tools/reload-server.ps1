@@ -9,6 +9,9 @@
   POST /admin/reload does over HTTP. Changed models reload, removed ones unload, new ones are added;
   what the server refuses (server: and cards: changes need a restart) is said in its log.
 
+  A server with one process per card: give the id serve.ps1 gave, the first process's. It passes the
+  reload to rank 0, which holds the models, within about a second.
+
   The file reread is the one radiance was started on, its --config, which this prints first: the
   profile itself for a server serve.ps1 started, %ProgramData%\Brilliance\<Name>\<Name>.yaml for a
   service. serve.ps1's -Listen, -Port and -ApiKey (BRILLIANCE_SERVER_*) apply again over it. A
@@ -17,7 +20,8 @@
 .EXAMPLE
   powershell -File win\tools\reload-server.ps1 -ProcessId 1234
 .NOTES
-  Exit status: 0 the event was set; 2 no such event (not radiance, or a build without on_reload).
+  Exit status: 0 the event was set; 2 no such event (not radiance, or a process that takes no reload),
+  and the last line names POST /admin/reload.
   A service's Global\ event is opened, and its command line read, from an elevated shell.
 #>
 param([Parameter(Mandatory)][int]$ProcessId)
@@ -49,5 +53,5 @@ foreach ($scope in 'Global', 'Local') {
     exit 0
   }
 }
-Write-Host "reload: process $ProcessId has no Brilliance-Reload event (is it radiance?)"
+Write-Host "reload: nothing was reloaded: process $ProcessId takes no reload by its process id; if it is a radiance server, use POST /admin/reload on its port"
 exit 2

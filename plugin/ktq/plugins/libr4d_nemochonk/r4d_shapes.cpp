@@ -139,22 +139,6 @@ extern "C" int r4d_shape_nemo_relu2_clamped_had_quant_i8g(const RadParam* p, int
     return pick(out, operand, l, 4);
 }
 
-extern "C" int r4d_shape_nemo_relu2_clamped_quant_fp8(const RadParam* p, int n_p, int operand,
-                                                      RadOpdDesc* out) {
-    const int64_t M   = pi(p, n_p, "M", 1);
-    const int64_t n   = pi(p, n_p, "n", 0);
-    const int64_t grp = pi(p, n_p, "group", 32);
-    if (M <= 0 || n <= 0 || grp <= 0 || (n % grp) != 0) return RAD_E_UNSUPPORTED;
-    const RadOpdDesc l[5] = {
-        opd((uint32_t)RAD_BF16,   M, n),
-        opd((uint32_t)RAD_F8E4M3, M, n),
-        opd((uint32_t)RAD_F32,    M, n / grp),
-        opd((uint32_t)RAD_BF16,   M, n),
-        opd_idx(1, 0, M + 1),
-    };
-    return pick(out, operand, l, 5);
-}
-
 extern "C" int r4d_shape_nemo_wres_read_norm_had_quant_i8g(const RadParam* p, int n_p, int operand,
                                                            RadOpdDesc* out) {
     const int64_t M   = pi(p, n_p, "M", 1);
@@ -666,38 +650,6 @@ extern "C" int r4d_shape_nemo_verify_had_quant_i8g(const RadParam* p, int n_p,
     return pick(out, operand, l, 3);
 }
 
-extern "C" int r4d_shape_nemo_dsp8_merge(const RadParam* p, int n_p,
-                                         int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M", 1);
-    const int64_t R = pi(p, n_p, "R", 8);
-    const int64_t W = pi(p, n_p, "world_size", 2);
-    if (M != 1 || R != 8 || W < 1 || W > 8) return RAD_E_UNSUPPORTED;
-    const RadOpdDesc l[3] = {
-        opd((uint32_t)RAD_F32, M, W * R, 2),
-        opd((uint32_t)RAD_I32, M, R),
-        opd((uint32_t)RAD_F32, M, R),
-    };
-    return pick(out, operand, l, 3);
-}
-
-extern "C" int r4d_shape_nemo_proposal_wave(const RadParam* p, int n_p,
-                                            int operand, RadOpdDesc* out) {
-    const int64_t M  = pi(p, n_p, "M", 1);
-    const int64_t v  = pi(p, n_p, "n_vocab", 262144);
-    const int64_t mr = pi(p, n_p, "max_rounds", 5);
-    if (M != 1 || v < 1 || mr < 1 || mr > 15) return RAD_E_UNSUPPORTED;
-    const RadOpdDesc l[7] = {
-        opd_idx(M, 8, v),
-        opd((uint32_t)RAD_F32, M, 8),
-        opd_idx(M, 0, 8),
-        opd((uint32_t)RAD_U32, M, 8),
-        opd((uint32_t)RAD_U32, mr, M, 42),
-        opd((uint32_t)RAD_I32, M),
-        opd((uint32_t)RAD_I32, M),
-    };
-    return pick(out, operand, l, 7);
-}
-
 extern "C" int r4d_shape_nemo_rmsnorm_had_quant_i8g(const RadParam* p, int n_p,
                                                     int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M", 1);
@@ -1042,19 +994,6 @@ extern "C" int r4d_unrelayout_nemo_i8h_block(const RadParam* p, int n_p, int ope
     nemo_i8_frag_walk(pl[0].shape[0], pl[0].shape[1],
                       [&](int64_t at, int64_t from) { std::memcpy(d + from, s + at, 8); });
     return RAD_OK;
-}
-
-extern "C" int r4d_shape_nemo_gdp_clamp_a(const RadParam* p, int n_p,
-                                          int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M", 1);
-    const int64_t H = pi(p, n_p, "heads", 10);
-    if (M < 1 || H < 1) return RAD_E_UNSUPPORTED;
-    const RadOpdDesc l[3] = {
-        opd((uint32_t)RAD_BF16, M, H),
-        opd((uint32_t)RAD_F32,  H),
-        opd((uint32_t)RAD_F32,  H),
-    };
-    return pick(out, operand, l, 3);
 }
 
 extern "C" int r4d_shape_nemo_router_sigmoid_topk(const RadParam* p, int n_p,

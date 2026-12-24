@@ -259,6 +259,8 @@ TEST(the_kl_mode_records_or_scores_and_says_which_input_it_lacks) {
     CHECK_EQ(parse({ "--kld-record", "/r" }, &f), RAD_E_INVAL);              /* no corpus */
     CHECK_EQ(parse({ "--kld-ref", "/r", "--kld-corpus", "/c" }, &f), RAD_E_INVAL);
     CHECK_EQ(parse({ "--kld-out", "/o.json" }, &f), RAD_E_INVAL);            /* nothing to report */
+    CHECK_EQ(parse({ "--kld-progress", "/p.jsonl" }, &f), RAD_E_INVAL);      /* nothing to follow */
+    CHECK_EQ(parse({ "--kld-record", "/r", "--kld-corpus", "/c.jsonl", "--kld-progress", "/p.jsonl" }, &f), RAD_E_INVAL);
     CHECK_EQ(parse({ "--kld-ref" }, &f), RAD_E_INVAL);
 
     /* --kld-top is the recording's form; a scoring run reads it from the reference. */
@@ -535,6 +537,33 @@ TEST(the_boolean_flags_are_off_until_they_are_given) {
     CHECK(c.live_view);
 }
 
+/* It was a switch: without a value it still means true, wherever it stands on the line. */
+TEST(a_bare_process_per_card_is_true) {
+    LogGuard guard;
+    Config first, middle, last;
+    CHECK_EQ(parse({ "--process-per-card", "-v" }, &first), RAD_OK);
+    CHECK_EQ(parse({ "--process-per-card", "--tp", "2" }, &middle), RAD_OK);
+    CHECK_EQ(parse({ "--tp", "2", "--process-per-card" }, &last), RAD_OK);
+    CHECK_EQ(middle.tp, 2);
+    for (const Config* c : { &first, &middle, &last }) {
+        CHECK(!c->ppc_auto && c->process_per_card);
+        CHECK_EQ(c->given.at("--process-per-card"), std::string("command line"));
+    }
+}
+
+TEST(process_per_card_takes_auto_true_or_false) {
+    Config c;
+    CHECK_EQ(parse({}, &c), RAD_OK);
+    CHECK(c.ppc_auto && !c.process_per_card);
+    CHECK_EQ(parse({ "--process-per-card", "true" }, &c), RAD_OK);
+    CHECK(!c.ppc_auto && c.process_per_card);
+    CHECK_EQ(parse({ "--process-per-card", "false" }, &c), RAD_OK);
+    CHECK(!c.ppc_auto && !c.process_per_card);
+    CHECK_EQ(parse({ "--process-per-card", "auto" }, &c), RAD_OK);
+    CHECK(c.ppc_auto && !c.process_per_card);
+    CHECK(parse({ "--process-per-card", "maybe" }, &c) != RAD_OK);
+}
+
 /* The graph dump implies the selection table: without the kernel chosen for each node, the graph
  * does not show what will run. */
 TEST(debug_graph_turns_the_selection_table_on_too) {
@@ -578,6 +607,19 @@ TEST(a_prefill_span_below_one_interval_is_refused) {
     CHECK_EQ(parse({ "--prefill-span", "2x" }, &c), RAD_E_INVAL);
     CHECK_EQ(parse({ "--prefill-span", "4" }, &c), RAD_OK);
     CHECK_EQ(c.prefill_span, 4);
+}
+
+TEST(expert_swap_reserves_have_independent_bounds) {
+    LogGuard lg;
+    Config c;
+    CHECK_EQ(c.place_shadow_slots, 0);
+    CHECK_EQ(c.place_turnover_floor, -1);
+    CHECK_EQ(parse({ "--place-shadow-slots", "4", "--place-turnover-floor", "8" }, &c), RAD_OK);
+    CHECK_EQ(c.place_shadow_slots, 4);
+    CHECK_EQ(c.place_turnover_floor, 8);
+    CHECK_EQ(parse_fresh({ "--place-shadow-slots", "33" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--place-shadow-slots", "-1" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--place-turnover-floor", "-2" }), RAD_E_INVAL);
 }
 
 /* Brilliance (ppc-stager): --prefill-stage auto|on. auto is the default and stages only on a
@@ -797,6 +839,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--prefill-span-pass", { "step", "--prefill-span", "2" } },
         { "--prefill-tail-snapshot", { "off" } },
         { "--prefill-stage", { "on" } },
+        { "--place-shadow-slots", { "4" } }, { "--place-turnover-floor", { "8" } },
         { "--prefill-span-first", { "on" } },
         { "--prefill-span-min", { "4096", "--prefill-span", "2" } },
         { "--checkpoint-slots", { "4" } },
@@ -881,10 +924,12 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--expert-stats", { "/s/experts.json" } },
         { "--expert-profile", { "/p.json" } }, { "--expert-pin-top", { "0.2" } },
         { "--expert-split", { "104,88,104,88" } }, { "--weight-sidecar", { "/s.rad" } }, { "--draft-model", { "/d.rad" } },
+        { "--per-card-budget", { "on" } },
         { "--draft-expert-placement", { "host" } },
         { "--kld-record", { "/r", "--kld-corpus", "/c.jsonl" } }, { "--kld-ref", { "/r" } },
         { "--kld-corpus", { "/c.jsonl", "--kld-record", "/r" } },
         { "--kld-out", { "/o.json", "--kld-ref", "/r" } },
+        { "--kld-progress", { "/p.jsonl", "--kld-ref", "/r" } },
         { "--kld-top", { "512", "--kld-record", "/r", "--kld-corpus", "/c.jsonl" } },
         { "--calib-corpus", { "/c.jsonl", "--calib-dir", "/d" } },
         { "--calib-dir", { "/d", "--calib-corpus", "/c.jsonl" } },
@@ -1771,6 +1816,37 @@ TEST(the_checkpoint_slots_are_auto_or_a_count) {
         if (st != RAD_E_INVAL) std::fprintf(stderr, "    '%s' was not refused\n", bad);
         CHECK_EQ(st, (int)RAD_E_INVAL);
         CHECK(has(log, "--checkpoint-slots"));
+    }
+}
+
+/* --per-card-budget takes on (opt in: size each card by its own memory under an uneven
+ * --expert-split) or off (the default: the smallest card's budget for every rank); another value is
+ * refused. */
+TEST(the_per_card_budget_flag_accepts_on_or_off_and_refuses_others) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.per_card_budget, std::string("off"));
+    auto row = [](const Config& c) {
+        for (const diag::ConfigRow& r : diag::config_rows(c))
+            if (r.flag == "--per-card-budget") return r;
+        return diag::ConfigRow{};
+    };
+    CHECK_EQ(row(d).value, std::string("off"));
+    CHECK_EQ(row(d).source, std::string("default"));
+
+    for (const char* ok : { "on", "off" }) {
+        Config c;
+        CHECK_EQ(parse({ "--per-card-budget", ok }, &c), RAD_OK);
+        CHECK_EQ(c.per_card_budget, std::string(ok));
+        CHECK_EQ(row(c).value, std::string(ok));
+        CHECK_EQ(row(c).source, std::string("command line"));
+    }
+    for (const char* bad : { "auto", "ON", "smallest", "" }) {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--per-card-budget", bad }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--per-card-budget"));
     }
 }
 

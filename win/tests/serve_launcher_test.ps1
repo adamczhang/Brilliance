@@ -153,7 +153,7 @@ try {
   $stubDir = Join-Path $tmp 'stub bin'
   New-Item -ItemType Directory $stubDir | Out-Null
   $stub = Join-Path $stubDir 'radiance.cmd'
-  [IO.File]::WriteAllText($stub, "@echo args=%*`r`n@set BRILLIANCE_SERVER_`r`n@echo mask=%HIP_VISIBLE_DEVICES%`r`n@exit /b 0`r`n")
+  [IO.File]::WriteAllText($stub, "@echo args=%*`r`n@set BRILLIANCE_SERVER_`r`n@echo mask=%HIP_VISIBLE_DEVICES%`r`n@echo resort=%BRILLIANCE_PPC_LAST_RESORT%`r`n@exit /b 0`r`n")
   $p1 = Join-Path $tmp 'layout 1.yaml'
   $r = Serve @($p1, '-Exe', $stub, '-Listen', '0.0.0.0', '-Bus', '3')
   $o = $r.Out
@@ -267,6 +267,12 @@ try {
   # radiance only warns when a kernels: name matches no library, and loads on without it. serve.ps1
   # stops a start first, naming the plugin; -WhatIf and -Check warn. A search path with a home that is
   # not there is not judged. A RADIANCE_HOME outside this Brilliance is warned about.
+  $rxProfile = Join-Path $tmp 'rx7900.yaml'
+  [IO.File]::WriteAllText($rxProfile, "server:`n  kernels: libr3d`nmodels:`n  a:`n    model: $model`n")
+  $r = Serve @($rxProfile, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -ne 0 -and (HasW $r.Out 'gfx1100 source build') -and (HasW $r.Out 'libr3d.dll') -and
+         -not (HasW $r.Out 'Extract the whole Brilliance ZIP again')) "RX 7900 on an RDNA4 package explains the source build:`n$($r.Out)"
+
   $pk = Join-Path $tmp 'ktq named.yaml'
   [IO.File]::WriteAllText($pk, "server:`n  host: 127.0.0.1`n  port: 18373`n  kernels: libr4d,ktqi`nmodels:`n  a:`n    model: $model`n")
   $r = Serve @($pk, '-Exe', $estub, '-Bus', '3') @{ RADIANCE_HOME = $null }
@@ -321,6 +327,22 @@ try {
     $r = Serve $nemoArgs @{ RADIANCE_HOME = $null }
     Check ($r.Rc -eq 0 -and (Has $r.Out 'home=unset')) "$($case.Name) uses the stock home:`n$($r.Out)"
   }
+
+  # No fetch directive, so reaching its diagnostic proves preflight passed without a transfer.
+  $mesh = Join-Path $etree 'radiance_home_mesh'
+  foreach ($sub in 'architectures', 'kernels') {
+    [void][IO.Directory]::CreateDirectory((Join-Path $mesh $sub))
+  }
+  [IO.File]::WriteAllBytes((Join-Path $mesh 'architectures\mistrallarge5.dll'), [byte[]]@(0))
+  $meshYaml = Join-Path $tmp 'mesh.yaml'
+  [IO.File]::WriteAllText($meshYaml, "# brilliance-plugin: mesh" + [Environment]::NewLine +
+      [IO.File]::ReadAllText($pe).Replace('libr4d_ernie55,libr4d,spechub', 'libr4d_mesh,nano_r4d,libr4d'))
+  $meshArgs = @($meshYaml, '-Exe', $estub, '-Bus', '3', '-Fetch')
+  $r = Serve $meshArgs @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -ne 0 -and (HasW $r.Out 'needs the kernel plugin libr4d_mesh')) "missing mesh kernel blocks fetch: $($r.Out)"
+  [IO.File]::WriteAllBytes((Join-Path $mesh 'kernels\libr4d_mesh.dll'), [byte[]]@(0))
+  $r = Serve $meshArgs @{ RADIANCE_HOME = $null }
+  Check ($r.Rc -ne 0 -and (HasW $r.Out "has no '# brilliance-fetch:")) "mesh and stock kernels found before fetch: $($r.Out)"
 
   # ======================================================================= a caller's 2>&1 (5.1)
   # serve.ps1 ... -Check 2>&1 at a 5.1 prompt: radiance writes its lines to stderr, which used to
@@ -445,6 +467,18 @@ try {
   Check ($r.Rc -eq 0 -and (Has $r.Out 'device host: the CPU only') -and (Has $r.Out 'kernels libavx,libref (environment (BRILLIANCE_SERVER_KERNELS))')) "-Cpu -Check:`n$($r.Out)"
   $r = Serve @($p1, '-Install', '-WhatIf', '-Exe', $Exe, '-Name', 'Brl-LaunchTest', '-Cpu') @{ BRILLIANCE_HF_CACHE = $null }
   Check ($r.Rc -eq 0 -and (Has $r.Out "-Value @('HIP_VISIBLE_DEVICES=-1', 'BRILLIANCE_DEVICE=host', 'BRILLIANCE_SERVER_KERNELS=libavx,libref', 'BRILLIANCE_MODEL_SPECULATION=off')")) "-Install -Cpu puts -Cpu in the service environment:`n$($r.Out)"
+  # the job's last resort is the user's to set: the launcher passes it on and sets none itself
+  foreach ($v in 'off', 'on', $null) {
+    $r = Serve @($p1, '-Exe', $stub, '-Bus', '3', '-Ppc') @{ BRILLIANCE_PPC_LAST_RESORT = $v }
+    Check ($r.Rc -eq 0 -and $r.Out -match "(?m)^resort=$v\s*$") "BRILLIANCE_PPC_LAST_RESORT=$v reaches radiance:`n$($r.Out)"
+  }
+  # process per card divides cards' pinned memory: on the CPU it is nothing, asked for or in the profile
+  $split = Join-Path $tmp 'split.yaml'
+  [IO.File]::WriteAllText($split, "server:`n  port: 18377`n  process-per-card: true`nmodels:`n  a:`n    model: $model`n")
+  foreach ($a in @(@($p1, '-Ppc'), @(,$split))) {
+    $r = Serve ($a + @('-Cpu', '-WhatIf', '-Exe', $Exe))
+    Check ($r.Rc -eq 0 -and (Has $r.Out 'BRILLIANCE_PPC=0') -and (Has $r.Out '-Cpu serves in one process')) "-Cpu serves in one process:`n$($r.Out)"
+  }
   # refusals
   $r = Serve @($p1, '-Cpu', '-Bus', '3', '-WhatIf', '-Exe', $Exe)
   Check ($r.Rc -ne 0 -and (Has $r.Out 'takes neither -Bus nor -Device')) "-Cpu with -Bus:`n$($r.Out)"
@@ -476,6 +510,11 @@ try {
   # ======================================================================= -Background -Log NAME
   # A bare file name, against the caller's location. radiance (-Cpu: no card) fails on the missing
   # model and exits; the log has the launcher's lines, radiance's, and its exit status.
+  # It is read while cmd still writes it: ReadAllText shares with no writer, and threw when a poll met one.
+  function Read-GrowingLog([string]$path) {
+    $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try { return (New-Object IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
+  }
   $work = Join-Path $tmp 'work dir'
   New-Item -ItemType Directory $work | Out-Null
   $bgProfile = Join-Path $tmp 'bg.yaml'
@@ -485,7 +524,7 @@ try {
   Check (-not (Has $r.Out 'Cannot bind argument') -and -not (Has $r.Out 'empty string')) "-Log NAME is accepted:`n$($r.Out)"
   $deadline = (Get-Date).AddSeconds(60); $text = ''
   while ((Get-Date) -lt $deadline) {
-    if (Test-Path -LiteralPath $log) { $text = [IO.File]::ReadAllText($log); if ($text -match 'radiance exit status') { break } }
+    if (Test-Path -LiteralPath $log) { $text = Read-GrowingLog $log; if ($text -match 'radiance exit status') { break } }
     Start-Sleep -Milliseconds 500
   }
   Check (Test-Path -LiteralPath $log) "the log is in the caller's folder ($log):`n$($r.Out)"
@@ -510,7 +549,7 @@ try {
   $stateLog = Join-Path $work 'state.log'
   $deadline = (Get-Date).AddSeconds(60)
   while ((Get-Date) -lt $deadline) {
-    if ((Test-Path -LiteralPath $stateLog) -and ([IO.File]::ReadAllText($stateLog) -match 'radiance exit status')) { break }
+    if ((Test-Path -LiteralPath $stateLog) -and ((Read-GrowingLog $stateLog) -match 'radiance exit status')) { break }
     Start-Sleep -Milliseconds 500
   }
   $d = $null
@@ -534,6 +573,8 @@ try {
     $rc = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     Check ((Has $o "reload: process $($fake.Id) rereads $($c[0])") -and $rc -eq 2) "reload-server names the file it rereads:`n$o"
+    Check (Has $o 'nothing was reloaded: process') "reload-server says that nothing was reloaded:`n$o"
+    Check (Has $o 'use POST /admin/reload on its port') "reload-server names the other way to reload:`n$o"
     Check ((Has $o 'temporary copy an older serve.ps1 made') -eq $c[1]) "reload-server flags a temporary copy only when it is one:`n$o"
     if (-not $fake.HasExited) {
       $ErrorActionPreference = 'Continue'

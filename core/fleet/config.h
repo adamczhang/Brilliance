@@ -113,6 +113,11 @@ struct ModelEntry {
      * configure identical engines, which is what hot reload compares (§10). */
     std::vector<std::string> args;
     Config                   cfg;
+    /* Brilliance: in a process of a process-per-card job, `cards` and `card_headroom_mib` as the
+     * file has them, before keep_rank_card turned them into this process's numbers: what a reload
+     * compares. Empty elsewhere. */
+    std::vector<int>         file_cards;
+    std::map<int, int64_t>   file_headroom;
 };
 
 struct Group {
@@ -193,6 +198,13 @@ struct FleetConfig {
     /* Virtual names (VirtualEntry); the post-pass validates each pool member against the models. */
     std::vector<VirtualEntry> virtuals;
 
+    /* Brilliance: a process of a process-per-card job (rank_view fills them, a reload carries them
+     * over): which one it is (-1: none), every process's card and every card the job could use, and
+     * the file's own card settings before they became this process's. */
+    int                    ppc_process = -1;
+    std::vector<int>       ppc_cards, ppc_usable, file_cards;
+    std::map<int, int64_t> file_headroom;
+
     /* The model a name or alias resolves to, or null. */
     const ModelEntry* find(const std::string& name_or_alias) const;
 };
@@ -204,8 +216,10 @@ int load(const std::string& path, FleetConfig* out);
  * configuration file's folder (`path`'s), in each model's Config and flag list. */
 void resolve_beside(const std::string& path, FleetConfig* fc);
 
-/* The same from text already in memory; `origin` names it in messages. */
-int parse(const std::string& text, const std::string& origin, FleetConfig* out);
+/* The same from text already in memory; `origin` names it in messages. With `dry_run`, host
+ * side effects (@FILE reads, lora-dir stat, api-key-env getenv) are skipped. */
+int parse(const std::string& text, const std::string& origin, FleetConfig* out,
+          bool dry_run = false);
 
 /* The YAML equivalent of a command line, for the message that refuses the removed flags: the
  * flags as one model named after the container, server and memory keys at their levels. A word
@@ -253,5 +267,30 @@ std::map<int, int64_t> card_headroom_for(const FleetConfig& fc, const ModelEntry
 /* The same over a level map the caller already holds: the fleet's startup-immutable copy, which
  * a reload's `fc_ = std::move(nf)` cannot race (upstream #946). */
 std::map<int, int64_t> card_headroom_for(const std::map<int, int64_t>& level, const ModelEntry& m);
+
+/* The cards a model may use, in the file's order: its own `cards`, else the file's. Empty: any. */
+const std::vector<int>& cards_for(const FleetConfig& fc, const ModelEntry& m);
+
+/* What a process-per-card supervisor is given of the file: each model's settings, with the cards it
+ * may use and their reserves in the file's own numbers (Config::devices and card_headroom_mib),
+ * which the fleet otherwise fills in at the load. */
+std::vector<Config> job_configs(const FleetConfig& fc);
+
+/* Brilliance: what a model's host pools pin over all its ranks (Config::host_pool_mib is one rank's share).
+ * The same in a process-per-card job, whose processes pin a share each up to the job's one limit. */
+int64_t pool_bytes(const Config& cfg);
+
+/* Brilliance, PPC-1: the file as process `process` of a job serves it: every model's rank here and the
+ * process of each of its ranks (Config::ppc_rank, ppc_procs), then keep_rank_card. A model of one card
+ * is an ordinary engine in process 0. False with `why` when the job cannot place a model. Defined in
+ * fleet.cpp. */
+bool rank_view(FleetConfig* fc, int process, const std::vector<int>& cards,
+               const std::vector<int>& usable, std::string* why);
+
+/* Brilliance, PPC-1: a rank process sees one card, as card 0, while the file numbers the cards as one
+ * process counts them. Turns every setting keyed by card number (memory.card-headroom-mib, `cards`,
+ * and each model's own) into this process's numbering: `card`'s entry becomes card 0's, and the other
+ * ranks' cards are theirs to apply. Config::ppc_card keeps the file's number for messages. */
+void keep_rank_card(FleetConfig* fc, int card);
 
 }  // namespace rad::fleet

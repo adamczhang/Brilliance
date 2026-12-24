@@ -39,11 +39,13 @@
 #include "r4d_emit.h"
 #include "r4d_q8.h"
 #include "r4d_plugin.h"
+#include "../../common/r4d/r4d_ppc_section.h"  /* Brilliance: the meeting under one process per card */
 
 namespace {
 
 constexpr int  kMaxStreams   = 8;
 constexpr int  kArMaxBlocks  = 64;     /* covers M <= 128 on P2P reg path (2 rows/block) */
+constexpr int  kArFlagBlocks = 256;    /* block capacity of the flag and counter arrays (WHT6 prefill grids) */
 constexpr int64_t kWakeBytes    = 64;
 constexpr uint32_t kRegThreads = 768;  /* 2 rows x 384 words (n = 3072) */
 constexpr uint32_t kLoopThreads = 256;
@@ -95,10 +97,14 @@ struct NemoArInst {
     int64_t      slot_bytes  = 0;
     int64_t      slot16      = 0;
     int       max_blocks  = kArMaxBlocks;
+    int       flag_blocks = kArFlagBlocks;
     int64_t      my_scratch  = 0;
     int64_t      my_flags    = 0;
     int64_t      my_seq      = 0;
     int64_t      my_stage    = 0;
+#if defined(KTQ_PPC_SECTIONS)
+    ktq_ppc::Meeting* sec    = nullptr;   /* owns my_scratch and my_flags when set */
+#endif
     int64_t      peer_scratch = 0;
     int64_t      peer_flags  = 0;
     int64_t      wht6_loc    = 0;
@@ -155,6 +161,13 @@ int rv_barrier(Rendezvous& rv) {
 
 void free_inst(NemoArInst* in) {
     if (!in) return;
+#if defined(KTQ_PPC_SECTIONS)
+    if (in->sec) {
+        ktq_ppc::leave(in->sec);
+        in->sec = nullptr;
+        in->my_scratch = in->my_flags = 0;
+    }
+#endif
     if (in->host) {
         nemo_host_free(in->my_scratch);
         nemo_host_free(in->my_flags);
@@ -179,10 +192,38 @@ int build_inst(NemoArInst* in, long long group, int rank, long long max_numel, i
     in->slot16     = in->slot_bytes / 16L;
     in->max_blocks = kArMaxBlocks;
 
+#if defined(KTQ_PPC_SECTIONS)
+    /* Brilliance: one process per card. The peers are other processes, so the ranks meet in a named
+     * section (r4d_ppc_section.h) in place of the table of pointers below. */
+    if (ktq_ppc::on()) {
+        if (!host) {
+            std::fprintf(stderr, "[libr4d_nemochonk] process-per-card: a two-rank collective over peer access cannot hold "
+                         "between processes; set p2p: off or auto\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        const int64_t fl = (int64_t)(3 * in->flag_blocks) * 4L + kWakeBytes;
+        try {
+            in->my_stage = nemo_ipc_alloc(2L * in->slot_bytes, 0);
+            in->my_seq   = nemo_ipc_alloc(seq_words(in->flag_blocks) * 4L, 0);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[libr4d_nemochonk] ar_wres_write init failed: %s\n", e.what());
+            return RAD_E_DEVICE;
+        }
+        const int jrc = ktq_ppc::join(&in->sec, "libr4d_nemochonk", "wres", group, in->world, rank, max_numel,
+                                      2L * in->slot_bytes, fl, in->flag_blocks, ktq_ppc::hip_registrar());
+        if (jrc != RAD_OK) return jrc;
+        in->my_scratch   = in->sec->scratch(rank);
+        in->my_flags     = in->sec->flags(rank);
+        in->peer_scratch = in->sec->scratch(1 - rank);
+        in->peer_flags   = in->sec->flags(1 - rank);
+        return RAD_OK;
+    }
+#endif
+
     int dev = 0;
     try {
         if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
-        const int64_t flag_bytes = (int64_t)(3 * in->max_blocks) * 4L + kWakeBytes;
+        const int64_t flag_bytes = (int64_t)(3 * in->flag_blocks) * 4L + kWakeBytes;
         if (host) {
             in->my_scratch = nemo_host_alloc(2L * in->slot_bytes);
             in->my_flags   = nemo_host_alloc(flag_bytes);
@@ -191,7 +232,7 @@ int build_inst(NemoArInst* in, long long group, int rank, long long max_numel, i
             in->my_scratch = nemo_ipc_alloc(2L * in->slot_bytes, 1);
             in->my_flags   = nemo_ipc_alloc(flag_bytes, 1);
         }
-        in->my_seq = nemo_ipc_alloc(seq_words(in->max_blocks) * 4L, 0);
+        in->my_seq = nemo_ipc_alloc(seq_words(in->flag_blocks) * 4L, 0);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[libr4d_nemochonk] ar_wres_write init failed: %s\n", e.what());
         return RAD_E_DEVICE;
@@ -2279,6 +2320,12 @@ int init_ar_wres_write(const RadParam* p, int n_p, int rank, int world_size,
 
 }  /* namespace */
 
+#if defined(KTQ_PPC_SECTIONS)
+/* Brilliance: the job's abort ends this library's waits, the n-rank ones included
+ * (win/device/transport.cpp). */
+extern "C" int rad_ppc_open_gates(void) { return ktq_ppc::open_gates(); }
+#endif
+
 extern "C" int r4d_rad_nemo_ar_wres_write_init(const RadParam* p, int n_p,
                                                int rank, int world_size, void** out_inst) {
     const int host = (pgeti_hi(p, n_p, "p2p", 1) == 0) ? 1 : 0;
@@ -2323,7 +2370,7 @@ extern "C" int r4d_nemo_ar_wht6_access(void* inst, NemoArWht6Handles* out) {
     out->max_numel       = in->max_numel;
     out->slot_bytes      = wht6_slot;
     out->scale_off_bytes = scale_off;
-    out->max_blocks      = in->max_blocks;
+    out->max_blocks      = in->flag_blocks;
     out->host            = in->host;
     return RAD_OK;
 }
@@ -2387,8 +2434,8 @@ extern "C" int r4d_rad_nemo_ar_wres_write(const RadArgs* a, RadStream s) {
     const uint32_t wpr = (uint32_t)(n >> 3);
     const uint32_t rpb = (wpr > 0 && wpr <= kRegThreads) ? (kRegThreads / wpr) : 0u;
     const uint32_t reg_blocks = (rpb > 0u) ? (((uint32_t)M + rpb - 1u) / rpb) : 0u;
-    const uint32_t cap_nbw = (uint32_t)in->max_blocks;
-    if (!in->host && rpb > 0u && reg_blocks >= 1u && reg_blocks <= cap_nbw) {
+    const uint32_t cap_nbw = (uint32_t)in->flag_blocks;
+    if (!in->host && rpb > 0u && reg_blocks >= 1u && reg_blocks <= (uint32_t)in->max_blocks) {
         const uint32_t blk_t = rpb * wpr;
         if (ch)
             return R4D_EMIT(st, (ar_wres_write_2rank_reg_kernel<r4dchain>),
@@ -2408,7 +2455,7 @@ extern "C" int r4d_rad_nemo_ar_wres_write(const RadArgs* a, RadStream s) {
     const uint32_t total_w = (uint32_t)(M * wpr);
     uint32_t nbw = (total_w + kLoopThreads - 1u) / kLoopThreads;
     if (nbw < 1u) nbw = 1u;
-    if (nbw > cap_nbw) nbw = cap_nbw;
+    if (nbw > (uint32_t)in->max_blocks) nbw = (uint32_t)in->max_blocks;
     if (ch)
         return R4D_EMIT(st, (ar_wres_write_2rank_loop_kernel<r4dchain>),
                         dim3(nbw), dim3(kLoopThreads), 0,
@@ -2528,7 +2575,7 @@ static int ar_wres_write_read_impl(const RadArgs* a, RadStream s, int ports) {
     unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
     unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
     const uint32_t nblk = (uint32_t)M;
-    const uint32_t cap_nbw = (uint32_t)in->max_blocks;
+    const uint32_t cap_nbw = (uint32_t)in->flag_blocks;
     const int64_t gate = nemo_link_gate(a);
     const int64_t early = in->host ? 0L : gate;
     long long* const lg_ptr = early ? reinterpret_cast<long long*>(early) : nullptr;
@@ -2642,7 +2689,7 @@ extern "C" int r4d_rad_nemo_ar_wres_write_readout_rmsnorm(const RadArgs* a, RadS
     unsigned int* const pf  = reinterpret_cast<unsigned int*>(in->peer_flags);
     unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
     unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
-    const uint32_t cap_nbw  = (uint32_t)in->max_blocks;
+    const uint32_t cap_nbw  = (uint32_t)in->flag_blocks;
     const int64_t gate = nemo_link_gate(a);
     const int64_t early = in->host ? 0L : gate;
     long long* const lg_ptr = early ? reinterpret_cast<long long*>(early) : nullptr;
@@ -2725,7 +2772,7 @@ extern "C" int r4d_rad_nemo_ar_moe_gather_rmsnorm_had_quant_i8g(const RadArgs* a
     unsigned int* const pf  = reinterpret_cast<unsigned int*>(in->peer_flags);
     unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
     unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
-    const uint32_t cap_nbw  = (uint32_t)in->max_blocks;
+    const uint32_t cap_nbw  = (uint32_t)in->flag_blocks;
     const int64_t gate  = nemo_link_gate(a);
     const int64_t early = in->host ? 0L : gate;
     long long* const lg_ptr    = early ? reinterpret_cast<long long*>(early) : nullptr;
@@ -2734,7 +2781,7 @@ extern "C" int r4d_rad_nemo_ar_moe_gather_rmsnorm_had_quant_i8g(const RadArgs* a
     const bool use_rpb8 = (M >= 5);
     const uint32_t rpb  = use_rpb8 ? 8u : 4u;
     const uint32_t nblk = (uint32_t)((M + (int64_t)rpb - 1L) / (int64_t)rpb);
-    if (nblk < 1u || nblk > cap_nbw) return R4D_NO(RAD_E_SHAPE);
+    if (nblk < 1u || nblk > (uint32_t)in->max_blocks) return R4D_NO(RAD_E_SHAPE);
 
     int rc = RAD_OK;
 #define LAT_EMIT(RPB_, SUB_, CH_)                                                                 \
@@ -2826,8 +2873,8 @@ extern "C" int r4d_rad_nemo_ar_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream
     if (max_chunk_rows < 1L) return R4D_NO(RAD_E_SCRATCH);
 
     const int overlap      = (r4d_geti_or(a, "overlap", 0) != 0) ? 1 : 0;
-    const uint32_t cap_nbw = (uint32_t)in->max_blocks;
-    uint32_t max_nb        = cap_nbw;
+    const uint32_t cap_nbw = (uint32_t)in->flag_blocks;
+    uint32_t max_nb        = (uint32_t)in->max_blocks;
     if (overlap && max_nb > nemo_overlap_blocks()) max_nb = nemo_overlap_blocks();
     const uint32_t first_c = (uint32_t)std::min<int64_t>(M, max_chunk_rows);
     const uint32_t nblk    = std::min<uint32_t>(first_c, std::max<uint32_t>(1u, max_nb));
@@ -2917,7 +2964,7 @@ extern "C" int r4d_rad_nemo_mtp_ar_enorm_hnorm_had_quant_i8g(const RadArgs* a, R
     unsigned int* const pf  = reinterpret_cast<unsigned int*>(in->peer_flags);
     unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
     unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
-    const uint32_t cap_nbw  = (uint32_t)in->max_blocks;
+    const uint32_t cap_nbw  = (uint32_t)in->flag_blocks;
     const dim3 grid((unsigned)M, (shard_rank >= 0) ? 1u : 2u);
 
 #define MTP_AR_EH_EMIT(SUB_, CH_) \
@@ -2978,7 +3025,7 @@ extern "C" int r4d_rad_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g(const RadArgs* a, Ra
     unsigned int* const pf  = reinterpret_cast<unsigned int*>(in->peer_flags);
     unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
     unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
-    const uint32_t cap_nbw  = (uint32_t)in->max_blocks;
+    const uint32_t cap_nbw  = (uint32_t)in->flag_blocks;
 
 #define MTP_AR_X0_EMIT(SUB_, CH_) \
     R4D_EMIT(st, (mtp_ar_x0_rmsnorm_had_quant_i8g_kernel<SUB_, CH_>), dim3((unsigned)M), \
@@ -3069,7 +3116,7 @@ extern "C" int r4d_rad_nemo_mtp_ar_join_dual_norm_had_quant_i8g(const RadArgs* a
     unsigned int* const pf  = reinterpret_cast<unsigned int*>(in->peer_flags);
     unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
     unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
-    const uint32_t cap_nbw  = (uint32_t)in->max_blocks;
+    const uint32_t cap_nbw  = (uint32_t)in->flag_blocks;
 
 #define MTP_AR_JN_EMIT(SUB_, CH_) \
     R4D_EMIT(st, (mtp_ar_join_dual_norm_had_quant_i8g_kernel<SUB_, CH_>), dim3((unsigned)M), \
@@ -3149,7 +3196,7 @@ extern "C" int r4d_rad_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadArgs* a, RadSt
     unsigned int* const pf  = reinterpret_cast<unsigned int*>(in->peer_flags);
     unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
     unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
-    const uint32_t cap_nbw  = (uint32_t)in->max_blocks;
+    const uint32_t cap_nbw  = (uint32_t)in->flag_blocks;
 
 #define MTP_AR_HD_EMIT(CH_) \
     R4D_EMIT(st, (mtp_ar_add2_rmsnorm_quant_i8_kernel<CH_>), dim3((unsigned)M), \
@@ -3269,7 +3316,7 @@ extern "C" int r4d_rad_nemo_ar_wres_write_read_moe_gather_i8g(const RadArgs* a, 
     unsigned int* const pf  = reinterpret_cast<unsigned int*>(in->peer_flags);
     unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
     unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
-    const uint32_t cap_nbw  = (uint32_t)in->max_blocks;
+    const uint32_t cap_nbw  = (uint32_t)in->flag_blocks;
     const int64_t gate = nemo_link_gate(a);
     const int64_t early = in->host ? 0L : gate;
     long long* const lg_ptr = early ? reinterpret_cast<long long*>(early) : nullptr;
@@ -3341,8 +3388,8 @@ extern "C" int r4d_rad_nemo_sdsa_tp2_q_exchange(const RadArgs* a, RadStream s) {
     unsigned int* const pf  = reinterpret_cast<unsigned int*>(in->peer_flags);
     unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
     unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
-    const uint32_t cap_nbw  = (uint32_t)in->max_blocks;
-    const uint32_t nb       = std::min<uint32_t>(cap_nbw, (uint32_t)mid);
+    const uint32_t cap_nbw  = (uint32_t)in->flag_blocks;
+    const uint32_t nb       = std::min<uint32_t>((uint32_t)in->max_blocks, (uint32_t)mid);
 
 #define SDSA_QEX_EMIT(CH_)                                                                         \
     R4D_EMIT(st, (sdsa_tp2_q_exchange_kernel<CH_>), dim3(nb), dim3(kLoopThreads), 0,               \
@@ -3405,8 +3452,8 @@ extern "C" int r4d_rad_nemo_sdsa_tp2_o_exchange_i8g(const RadArgs* a, RadStream 
     unsigned int* const pf  = reinterpret_cast<unsigned int*>(in->peer_flags);
     unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
     unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
-    const uint32_t cap_nbw  = (uint32_t)in->max_blocks;
-    const uint32_t nb       = std::min<uint32_t>(cap_nbw, (uint32_t)mid);
+    const uint32_t cap_nbw  = (uint32_t)in->flag_blocks;
+    const uint32_t nb       = std::min<uint32_t>((uint32_t)in->max_blocks, (uint32_t)mid);
 
 #define SDSA_OEX_EMIT(CH_)                                                                         \
     R4D_EMIT(st, (sdsa_tp2_o_exchange_i8g_kernel<CH_>), dim3(nb), dim3(kLoopThreads), 0,           \

@@ -1,5 +1,5 @@
 # Brilliance profile: Ling Sante EXL3 M300 on two cards, two MTP draft tokens.
-# Throughput option for ling-sante-exl3-m300-2card. Changing draft verification can change generated text.
+# Compatibility name for ling-sante-exl3-m300-2card with the same two draft tokens.
 # brilliance-fetch: keptn/ling-3.0-flash-sante-exl3 c9dea325a01067f48c0dfb976fccee93a09f2fb2 ling-3.0-flash-sante-exl3-v3-m300.rad
 server:
   host: 127.0.0.1

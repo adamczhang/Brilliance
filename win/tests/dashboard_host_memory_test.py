@@ -17,6 +17,7 @@ from discover import GIB, describe, normalize, profile_fit
 HOST = "core/place/host_admit.h"
 PPC = "core/ppc/job.h"
 CARDS = [{"bytes": 32 * GIB}] * 4
+ROWS = 40 << 20  # a job of two's rows section: 32 MiB down and one follower's 8 MiB up
 SOURCE = ("server:\n  process-per-card: false\nmodels:\n  sample:\n    model: sample.rad\n"
           "    tp: 2\n    placement: expert_tiered\n    host-pool-mib: 4096\n    expert-ram-mib: 1024\n")
 
@@ -40,9 +41,9 @@ def engine_bytes(header, name):
     shift = re.fullmatch(r"\(int64_t\)\s*(\d+)\s*<<\s*(\d+)", expression)
     if shift:
         return int(shift[1]) << int(shift[2])
-    multiple = re.fullmatch(r"(\d+)\s*\*\s*kGiB", expression)
-    if multiple and name != "kGiB":
-        return int(multiple[1]) * engine_bytes(header, "kGiB")
+    multiple = re.fullmatch(r"(\d+)\s*\*\s*(kGiB|kMiB)", expression)
+    if multiple and name != multiple[2]:
+        return int(multiple[1]) * engine_bytes(header, multiple[2])
     raise AssertionError(f"{header}: cannot parse {name} = {expression}; update the drift test")
 
 
@@ -70,7 +71,7 @@ class HostMemoryTests(unittest.TestCase):
         profile = self.profile(block())
         self.assertEqual(profile.switch_host_bytes(SOURCE), 21 * GIB)
         self.assertEqual(profile.switch_host_bytes(SOURCE + "    host-headroom-mib: 12288\n"), 26 * GIB)
-        self.assertEqual(profile.switch_host_bytes(SOURCE.replace("false", "true")), 29 * GIB)
+        self.assertEqual(profile.switch_host_bytes(SOURCE.replace("false", "true")), 29 * GIB + ROWS)
         item = profile.info([], self.win)
         self.assertEqual(item["host_bytes"], 21 * GIB)
         self.assertEqual(profile_fit(item, CARDS, 20 * GIB)["state"], "short")
@@ -88,6 +89,20 @@ class HostMemoryTests(unittest.TestCase):
         ppc = four.replace("false", "true")
         self.assertEqual(fit(ppc.replace("4096", "45056"))["state"], "fits")
         self.assertIn("per rank", fit(ppc.replace("4096", "45060"))["reason"])
+
+    def test_without_the_line_the_pools_decide_the_processes(self):
+        profile = self.profile(block())
+        auto = SOURCE.replace("  process-per-card: false\n", "  port: 8000\n")
+        self.assertEqual(profile.info([], self.win, auto)["pin_ranks"], 1)          # 4 GiB, all the room there is
+        self.assertEqual(profile.switch_host_bytes(auto), 21 * GIB)
+        for more in (auto.replace("4096", "4097"), auto + "    prefix-cache-mib: 1\n"):
+            item = profile.info([], self.win, more)
+            self.assertEqual(item["pin_ranks"], 2)
+            self.assertEqual(item["pin_room"], 11 * GIB)
+            self.assertEqual(item["host_bytes"], 29 * GIB + ROWS + (1 << 20))
+        one = auto.replace("tp: 2", "tp: 1").replace("4096", "20480")
+        self.assertEqual(profile.info([], self.win, one)["pin_ranks"], 1)
+        self.assertEqual(self.profile(None).info([], self.win, auto.replace("4096", "65536"))["pin_ranks"], 1)
 
     def test_unknown_cap_stays_unknown_even_in_discover(self):
         budget = block()
@@ -110,7 +125,7 @@ class HostMemoryTests(unittest.TestCase):
         for budget in (None, {}, {**block(), "floor": False}, {**block(), "caps": [{"visible": 1}]}):
             with self.subTest(budget=budget):
                 profile = self.profile(budget)
-                self.assertEqual(profile.switch_host_bytes(SOURCE.replace("false", "true")), 21 * GIB)
+                self.assertEqual(profile.switch_host_bytes(SOURCE.replace("false", "true")), 21 * GIB + ROWS)
                 item = profile.info([], self.win)
                 self.assertTrue(item["host_estimated"])
                 self.assertIn("estimated", profile_fit(item, CARDS)["reason"])
@@ -125,6 +140,8 @@ class HostMemoryTests(unittest.TestCase):
             ("HOST_MISC_MIB", "core/device/host_policy.h", "kHostMiscAllowance"),
             ("HOST_MISC_MIB", PPC, "kLeaderMisc"),
             ("PPC_FOLLOWER_MISC_MIB", PPC, "kFollowerMisc"),
+            ("PPC_ROWS_MIB", PPC, "kRowsDownBytes"),
+            ("PPC_FOLLOWER_ROWS_MIB", PPC, "kRowsUpBytes"),
         ):
             with self.subTest(engine=name):
                 mib = getattr(catalog, desktop)

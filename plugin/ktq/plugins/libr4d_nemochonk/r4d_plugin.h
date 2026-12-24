@@ -34,9 +34,6 @@ int r4d_shape_nemo_gdp_post_had_quant_i8g(const RadParam* p, int n_p, int operan
 int r4d_rad_nemo_relu2_clamped_had_quant_i8g(const RadArgs* a, RadStream s);
 int r4d_shape_nemo_relu2_clamped_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
-int r4d_rad_nemo_relu2_clamped_quant_fp8(const RadArgs* a, RadStream s);
-int r4d_shape_nemo_relu2_clamped_quant_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
-
 int r4d_rad_nemo_wres_read_norm_had_quant_i8g(const RadArgs* a, RadStream s);
 int r4d_shape_nemo_wres_read_norm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
@@ -150,13 +147,9 @@ int  r4d_rad_nemo_mtp_ar_join_dual_norm_had_quant_i8g(const RadArgs* a, RadStrea
 int  r4d_rad_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
-/* Upstream StillDeadcode/radiance PR #1455 and #1456 ports (C_Tamas). */
+/* Upstream StillDeadcode/radiance PR #1455 port (C_Tamas). */
 int  r4d_rad_nemo_verify_had_quant_i8g(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_verify_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
-int  r4d_rad_nemo_dsp8_merge(const RadArgs* a, RadStream s);
-int  r4d_shape_nemo_dsp8_merge(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
-int  r4d_rad_nemo_proposal_wave(const RadArgs* a, RadStream s);
-int  r4d_shape_nemo_proposal_wave(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 /* Chained paired K-parallel i8a8h (g=128) and IQ8R (g=256) decode GEMMs. */
 static inline int r4d_nemo_i8_kpar2_pick_ex(long long N, long long K, long long group,
@@ -245,7 +238,6 @@ int  r4d_unrelayout_nemo_i8h_block(const RadParam* p, int n_p, int operand, cons
 int r4d_nemochonk_check_kfd_topology(const char* root);
 
 /* Flash-422B shape descriptors for new compute, N-rank collective, and sequential MTP ops. */
-int r4d_shape_nemo_gdp_clamp_a(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_nemo_router_sigmoid_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_nemo_router_sigmoid_topk_scatter(const RadParam* p, int n_p, int operand,
                                                RadOpdDesc* out);

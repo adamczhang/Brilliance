@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 C_Tamas
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# Brilliance Windows port of radiance-ktq ktq-2.12.0-r0.7.4. Build independently with
-# the installed ABI 52 SDK or as a subdirectory of plugin/ktq.
+# Brilliance Windows port of radiance-ktq ktq-2.13.0-r0.7.7. Build independently with
+# the installed ABI 53 SDK or as a subdirectory of plugin/ktq.
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(libr4d_nemochonk LANGUAGES CXX)
-  find_package(radiance 52 CONFIG REQUIRED)
+  find_package(radiance 53 CONFIG REQUIRED)
   rad_plugin_defaults()
   option(KTQ_BUILD_TESTS "Build NemoChonk DLL and device correctness tests" OFF)
   if(KTQ_BUILD_TESTS)

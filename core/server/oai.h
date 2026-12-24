@@ -237,10 +237,6 @@ struct OaiLimits {
     bool        allow_image = false;
     bool        allow_video = false;
     bool        allow_audio = false;
-    /* Brilliance, PPC-1: non-empty refuses every image, video and audio part with this reason
-     * (400), while text is served: a process-per-card job does not carry encoder rows to its
-     * followers yet (core/ppc/job.h). */
-    std::string media_refusal;
     /* Brilliance: true while the admission queue is full. Asked before a media or file part is
      * decoded, so a request that would be refused after the parse is refused before the work.
      * Empty: never full (a parse that queues nothing, a test). */

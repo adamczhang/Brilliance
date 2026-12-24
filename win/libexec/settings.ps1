@@ -78,6 +78,10 @@ function Assert-BrlSettingValues($d, [string]$path) {
   }
   if ((& $has 'update_channel') -and $d.update_channel -notin 'stable', 'prerelease') { & $bad 'update_channel' 'stable or prerelease' }
   if ((& $has 'update_check') -and $d.update_check -isnot [bool]) { & $bad 'update_check' 'true or false' }
+  if ((& $has 'profile_default') -and $d.profile_default -match '^experimental[\\/]([a-z0-9][a-z0-9._-]*)$') {
+    $d.profile_default = $Matches[1]
+    if ($d.profile_default -eq 'hy4-2card-m300-batch2048') { $d.profile_default += '-legacy' }
+  }
   if ((& $has 'profile_default') -and $d.profile_default -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { & $bad 'profile_default' "a profile's name" }
   if (& $has 'cards') {
     if ($d.cards -isnot [Management.Automation.PSCustomObject]) { & $bad 'cards' '{"order": [buses], "1": [bus], "2": [bus, bus], ...}' }

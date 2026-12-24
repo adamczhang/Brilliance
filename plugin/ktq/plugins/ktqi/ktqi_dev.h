@@ -14,9 +14,9 @@
 extern "C" {
 #endif
 
-/* Decode and verify row ceiling for chained and graph-captured kernel forms (matches ktqi_chain.hip.h). */
+/* Decode and verify row ceiling for chained and graph-captured dense kernel forms (matches ktqi_chain.hip.h). */
 #ifndef KTQI_CHAIN_MAX_M
-#define KTQI_CHAIN_MAX_M 64
+#define KTQI_CHAIN_MAX_M 128
 #endif
 
 /* KS's rows: the decode form's (T <= 16, one 16-row tile a workgroup) and the staged-slab form's past it (workgroup rows
@@ -84,6 +84,9 @@ int ktqi_launch_nt_mad(const KtqiGemm* a, int npw, void* stream);
 static inline int64_t ktqi_mad_row_bytes(int64_t K) { return KTQI_MAD_ROW_BYTES(K); }
 int ktqi_launch_mad_gemv(const KtqiGemm* a, int npw, void* stream);
 void ktqi_nt_freed(const void* base, int64_t bytes);
+int64_t ktqi_t2_chunk_bytes(void);
+int ktqi_t2_group_for(int nmb, int K);
+int ktqi_f16_bm128_on(void);
 
 #ifdef __cplusplus
 }  /* extern "C" */

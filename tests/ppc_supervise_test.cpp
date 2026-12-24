@@ -8,15 +8,20 @@
  * abort, every rank leaves), a leader that fails, and a rank that does not leave within its grace,
  * which is REPORTED and left running, never ended. CPU only; no device. */
 #include "rad_test.h"
+#include "ppc/advise.h"
 #include "ppc/ctl.h"
+#include "ppc/refusals.h"
 #include "ppc/supervise.h"
 #include "ppc/life.h"
 #include "rad_types.h"
 #include "rad_core.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <fstream>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -30,6 +35,7 @@
 #endif
 #include <windows.h>
 #include "os/host_budget.h"
+#include "os/os.h"
 #include "util/json.h"
 #endif
 
@@ -114,35 +120,145 @@ TEST(a_childs_command_line_is_the_supervisors_plus_its_rank) {
     CHECK_EQ(rank_log_path("D:\\logs\\srv", 3), std::string("D:\\logs\\srv.rank3.log"));
 }
 
-/* ppcdraft-041: the model's own drafter is admitted (num-speculative-tokens); prompt lookup alone
- * and draft coupling are still refused, each naming its setting. */
-TEST(the_supervisor_admits_a_drafter_and_refuses_coupling_and_prompt_lookup_alone) {
+/* Drafting is a setting like any other: the model's own drafter, prompt lookup beside it or alone,
+ * and coupled drafting with every verify. None is refused before the model is read. */
+TEST(the_supervisor_admits_every_way_to_draft) {
     Config base;
     base.tp = 4;
     const size_t n0 = config_refusals(base).size();
-    auto has = [](const std::vector<std::string>& v, const char* w) {
-        for (const std::string& s : v)
-            if (s.find(w) != std::string::npos) return true;
-        return false;
+    Config own = base;
+    own.n_spec = 7;
+    CHECK_EQ(config_refusals(own).size(), n0);
+    Config lookup = base;
+    lookup.spec_ngram = 3;
+    CHECK_EQ(config_refusals(lookup).size(), n0);
+    lookup.n_spec = 7;
+    CHECK_EQ(config_refusals(lookup).size(), n0);
+    for (int tp : { 2, 3, 4 })
+        for (int verify = 0; verify < 3; ++verify) {
+            Config c = own;
+            c.tp = tp;
+            c.draft_coupling = true;
+            c.draft_verify_block = verify == 1;
+            c.draft_verify_traversal = verify == 2;
+            CHECK_EQ(config_refusals(c).size(), n0);
+        }
+}
+
+/* The cards by the numbers the configuration has for them, as one process counts them: `cards` in
+ * its order, else every usable card. A card number that means nothing here is refused, and a
+ * reserve on a usable card the job does not run on is not. */
+TEST(the_job_takes_the_cards_the_configuration_names) {
+    std::vector<size_t> pick;
+    std::string why;
+    const std::vector<int> usable = { 1, 2, 3, 5 };
+    REQUIRE(choose_job_cards(usable, {}, {}, 2, &pick, &why));
+    CHECK(pick == std::vector<size_t>({ 0, 1 }));
+    REQUIRE(choose_job_cards(usable, { 5, 2, 5 }, {}, 4, &pick, &why));
+    CHECK(pick == std::vector<size_t>({ 3, 1 }));
+    /* A reserve on the last card of four: card 3 is rank 3's. */
+    REQUIRE(choose_job_cards({ 0, 1, 2, 3 }, {}, { { 3, 1120 } }, 4, &pick, &why));
+    CHECK(pick == std::vector<size_t>({ 0, 1, 2, 3 }));
+    REQUIRE(choose_job_cards({ 0, 1, 2, 3 }, {}, { { 3, 1120 } }, 2, &pick, &why));
+    CHECK_EQ(pick.size(), (size_t)2);
+    CHECK(!choose_job_cards(usable, {}, { { 4, 64 } }, 4, &pick, &why));
+    CHECK(has(why, "card-headroom-mib names card 4"));
+    CHECK(!choose_job_cards(usable, { 1, 7 }, {}, 2, &pick, &why));
+    CHECK(has(why, "cards lists 7"));
+}
+
+/* Several models: one plan, the same in every process. */
+TEST(several_models_are_placed_only_where_nothing_is_left_to_choose) {
+    auto model = [](const char* name, int tp, std::vector<int> cards) {
+        Config c;
+        c.served_model_name = name;
+        c.tp = tp;
+        c.devices = std::move(cards);
+        return c;
     };
-    Config d = base;
-    d.n_spec = 7;
-    const std::vector<std::string> rd = config_refusals(d);
-    CHECK_EQ(rd.size(), n0);
-    CHECK(!has(rd, "drafter"));
-    Config g = d;
-    g.spec_ngram = 3;
-    const std::vector<std::string> rg = config_refusals(g);
-    CHECK_EQ(rg.size(), n0 + 1);
-    CHECK(has(rg, "--spec-ngram"));
-    Config c = d;
-    c.draft_coupling = true;
-    const std::vector<std::string> rc = config_refusals(c);
-    CHECK_EQ(rc.size(), n0 + 1);
-    CHECK(has(rc, "--draft-coupling"));
-    Config t = d;
-    t.draft_verify_traversal = true;
-    CHECK(has(config_refusals(t), "--draft-coupling"));
+    const std::vector<int> four = { 0, 1, 2, 3 };
+    JobPlan p;
+    std::string why;
+    REQUIRE(plan_job({ model("a", 2, {}) }, four, {}, &p, &why));     /* one: as one process takes them */
+    CHECK(p.cards == std::vector<int>({ 0, 1 }));
+    CHECK(p.procs[0] == std::vector<int>({ 0, 1 }));
+    REQUIRE(plan_job({ model("a", 4, {}), model("b", 4, {}) }, four, {}, &p, &why));
+    CHECK(p.cards == four);
+    CHECK(p.procs[1] == four);
+    /* Card 2 is common, so its process serves; ranks follow it in their own order. */
+    const std::vector<Config> mixed = { model("a", 2, { 1, 2 }), model("b", 3, { 3, 2, 0 }), model("c", 1, { 2 }) };
+    REQUIRE(plan_job(mixed, four, {}, &p, &why));
+    CHECK(p.cards == std::vector<int>({ 2, 0, 1, 3 }));
+    CHECK(p.procs[0] == std::vector<int>({ 0, 2 }));
+    CHECK(p.procs[1] == std::vector<int>({ 0, 3, 1 }));
+    CHECK(p.procs[2] == std::vector<int>({ 0 }));
+    JobPlan again;
+    REQUIRE(plan_job(mixed, four, p.cards, &again, &why));            /* what every process computes */
+    CHECK(again.procs == p.procs);
+    CHECK(!plan_job({ model("a", 2, {}), model("b", 4, {}) }, four, {}, &p, &why));
+    CHECK_EQ(why, refusal_text(Refuse::ModelCardsOpen, { "a", "4", "2" }));
+    CHECK(!plan_job({ model("a", 2, { 0, 1 }), model("b", 2, { 2, 3 }) }, four, {}, &p, &why));
+    CHECK_EQ(why, refusal_text(Refuse::ModelsApart));
+    /* A reload that needs another card than the processes hold, or leaves the serving one. */
+    CHECK(!plan_job({ model("a", 2, { 0, 2 }) }, four, { 0, 1 }, &p, &why));
+    CHECK_EQ(why, refusal_text(Refuse::ModelCardsFixed, { "a", "2", "0" }));
+    CHECK(!plan_job({ model("a", 2, { 1, 2 }) }, four, { 0, 1, 2 }, &p, &why));
+    CHECK(parse_card_list("0,3,1") == std::vector<int>({ 0, 3, 1 }));
+    CHECK(parse_card_list("0,x").empty());
+    CHECK_EQ(card_list({ 0, 3, 1 }), std::string("0,3,1"));
+    /* One card is refused nowhere; a setting that is, is named for each model it is set for. */
+    CHECK(config_refusals(std::vector<Config>{ model("a", 2, {}), model("c", 1, {}) }).empty());
+    CHECK(config_refusals(std::vector<Config>{ model("c", 1, {}), model("d", 1, {}) }).empty());
+    Config a = model("a", 2, {}), b = model("b", 2, {}), c = model("c", 1, {});
+    a.p2p = b.p2p = c.p2p = RAD_P2P_ON;
+    const auto no = config_refusals(std::vector<Config>{ a, b, c });    /* c stays in the serving process */
+    REQUIRE(no.size() == 2);
+    CHECK_EQ(no[0], "model a: " + refusal_text(Refuse::P2pLauncher));
+    CHECK_EQ(no[1], "model b: " + refusal_text(Refuse::P2pLauncher));
+}
+
+/* One download check a repository for the whole job, whatever the ranks and the models. */
+TEST(a_repository_is_fetched_once_for_the_job) {
+    auto model = [](const char* name, const char* path, bool preload) {
+        Config c;
+        c.served_model_name = name;
+        c.model = path;
+        c.ppc_preload = preload;
+        return c;
+    };
+    int calls = 0;
+    auto fetch = [&](Config& c) {
+        ++calls;
+        if (c.model == "owner/gone") return false;
+        c.model = "C:/cache/" + c.model + "/m.rad";
+        return true;
+    };
+    const std::vector<Config> models = { model("a", "owner/one", true), model("b", "owner/one", true),
+                                         model("c", "owner/lazy", false), model("d", "no-such-file.rad", true),
+                                         model("e", "owner/gone", true) };
+    std::string table;
+    CHECK(fetch_job_models(models, fetch, &table));      /* the others still load, as in one process */
+    CHECK_EQ(calls, 2);
+    auto handed = [&](size_t i, const char* name, const char* repo = nullptr) {
+        Config c = models[i];
+        if (repo) c.model = repo;
+        hand_model(&c, name, table.c_str());
+        return c.ppc_model;
+    };
+    CHECK(handed(0, "a") == std::optional<std::string>("C:/cache/owner/one/m.rad"));
+    CHECK(handed(1, "b") == handed(0, "a"));
+    CHECK(!handed(2, "c"));                              /* loads on demand: the leader's to fetch */
+    CHECK(!handed(3, "d"));
+    CHECK(handed(4, "e") == std::optional<std::string>(""));
+    CHECK(!handed(0, "a", "owner/other"));               /* the file changed since */
+    Config c = models[0];
+    hand_model(&c, "a", nullptr);
+    CHECK(!c.ppc_model);
+    calls = 0;
+    CHECK(!fetch_job_models({ models[4], models[2] }, fetch, &table));
+    CHECK_EQ(calls, 1);
+    CHECK(fetch_job_models({ models[2] }, fetch, &table));
+    CHECK(table.empty());
 }
 
 TEST(the_probe_line_is_read) {
@@ -166,9 +282,219 @@ TEST(cards_map_back_through_hip_visible_devices) {
     CHECK(physical_cards({ 0, 1 }, 5, "2,4", &why) == std::vector<int>({ 2, 4 }));
     CHECK(physical_cards({ 1, 3 }, 5, nullptr, &why) == std::vector<int>({ 1, 3 }));
     CHECK(physical_cards({ 2 }, 5, "2,4", &why).empty());
+    for (const char* in : { "", "3", "0,1", "2,4,9" }) CHECK(mask_in_order(in));
+    CHECK(mask_in_order(nullptr));
+    CHECK(!mask_in_order("5,2"));
+    CHECK(!mask_in_order("0,2,1"));
     CHECK(has(why, "not in HIP_VISIBLE_DEVICES"));
     CHECK(physical_cards({ 0 }, 5, "a,b", &why).empty());
 }
+
+/* HIP numbers the listed cards in its own order, so one process's rank r holds the r-th of them in that
+ * order. This machine: ordinal 0 is integrated, and 1 to 4 are buses 6, 3, 9 and 32. */
+TEST(a_rank_holds_the_card_one_process_would_give_it) {
+    Probe whole;
+    REQUIRE_OK(parse_probe("ppc-probe total=5 cards=1,2,3,4 buses=6,3,9,32 "
+                           "bdfs=0000:06:00.0,0000:03:00.0,0000:09:00.0,0000:20:00.0\n", &whole));
+    /* What HIP shows of a list, as job_cards picks it: in ascending ordinals, numbered from 0. */
+    auto masked = [&](std::vector<int> list) {
+        std::sort(list.begin(), list.end());
+        Probe p;
+        for (int d : list) {
+            p.cards.push_back((int)p.cards.size());
+            p.buses.push_back(whole.buses[(size_t)d - 1]);
+            p.bdfs.push_back(whole.bdfs[(size_t)d - 1]);
+        }
+        p.total = (int)p.cards.size();
+        return p;
+    };
+    /* The bus each rank's process sees, given its one ordinal. */
+    auto buses = [&](const std::vector<int>& phys) {
+        std::vector<int> b;
+        for (int d : phys) b.push_back(whole.buses[(size_t)d - 1]);
+        return b;
+    };
+    std::string why;
+
+    CHECK(!mask_in_order("2,1,3,4"));
+    Probe job = masked({ 2, 1, 3, 4 });
+    std::vector<int> phys = physical_cards_by_address(job, whole, "2,1,3,4", &why);
+    CHECK(phys == std::vector<int>({ 1, 2, 3, 4 }));
+    CHECK(buses(phys) == std::vector<int>({ 6, 3, 9, 32 }));
+    CHECK(buses(phys) == job.buses);
+
+    /* Two cards, bus 32 listed first. One process counts bus 3 as card 0 and bus 32 as card 1, so a
+     * reserve on card 1 is bus 32's, and the rank that holds card 1 must hold bus 32. */
+    CHECK(!mask_in_order("4,2"));
+    job = masked({ 4, 2 });
+    phys = physical_cards_by_address(job, whole, "4,2", &why);
+    CHECK(buses(phys) == std::vector<int>({ 3, 32 }));
+    const std::map<int, int64_t> reserve = { { 1, 1024 } };
+    for (size_t r = 0; r < phys.size(); ++r)
+        CHECK_EQ(reserve.count(job.cards[r]) != 0, buses(phys)[r] == 32);
+    /* The list's order, which was taken before, put that reserve on bus 3. */
+    CHECK(buses(physical_cards(job.cards, job.total, "4,2", &why)) == std::vector<int>({ 32, 3 }));
+
+    /* The configuration's own order of the cards (`cards: [1, 0]`) stays the ranks' order. */
+    std::swap(job.cards[0], job.cards[1]);
+    std::swap(job.buses[0], job.buses[1]);
+    std::swap(job.bdfs[0], job.bdfs[1]);
+    CHECK(buses(physical_cards_by_address(job, whole, "4,2", &why)) == std::vector<int>({ 32, 3 }));
+
+    /* An ascending list and none need no matching, and matching them changes nothing. */
+    for (const char* hv : { "1,2,3,4", "2,4" }) {
+        CHECK(mask_in_order(hv));
+        job = masked(std::string(hv) == "2,4" ? std::vector<int>{ 2, 4 } : std::vector<int>{ 1, 2, 3, 4 });
+        CHECK(physical_cards(job.cards, job.total, hv, &why) == physical_cards_by_address(job, whole, hv, &why));
+    }
+    CHECK(mask_in_order(nullptr) && mask_in_order("") && mask_in_order("3"));
+    CHECK(physical_cards(whole.cards, whole.total, nullptr, &why) == whole.cards);
+
+    /* Nothing is guessed: an address not known, not found, found twice or not listed. */
+    job = masked({ 4, 2 });
+    Probe odd = job;
+    odd.bdfs.clear();
+    CHECK(physical_cards_by_address(odd, whole, "4,2", &why).empty());
+    CHECK(has(why, "PCI address is unknown"));
+    odd = job;
+    odd.bdfs[1] = "0000:21:00.0";
+    CHECK(physical_cards_by_address(odd, whole, "4,2", &why).empty());
+    CHECK(has(why, "0000:21:00.0"));
+    Probe twice = whole;
+    twice.bdfs[0] = whole.bdfs[1];
+    CHECK(physical_cards_by_address(job, twice, "4,2", &why).empty());
+    CHECK(physical_cards_by_address(job, whole, "4,3", &why).empty());
+}
+
+/* The probe that finds the ranks' cards runs under the operator's own list, in rising order. Without a list
+ * it started the runtime on cards that were left out and on the integrated GPU, and warned about that one. */
+TEST(the_card_probe_never_sees_a_card_left_out_of_the_list) {
+    /* This machine, as HIP shows it under a list: the listed cards in rising ordinals, counted from 0. */
+    const std::vector<std::string> bdfs = { "0000:21:00.0", "0000:06:00.0", "0000:03:00.0", "0000:09:00.0",
+                                            "0000:20:00.0" };   /* ordinal 0 is the integrated GPU */
+    auto shown = [&](std::vector<int> list) {
+        std::sort(list.begin(), list.end());
+        Probe p;
+        for (int d : list) {
+            p.cards.push_back((int)p.cards.size());
+            p.bdfs.push_back(bdfs[(size_t)d]);
+        }
+        p.total = (int)list.size();
+        return p;
+    };
+    struct Row { const char* hv; std::vector<int> list; const char* rising; std::vector<int> ranks; };
+    const Row rows[] = {
+        { "2,1,3,4", { 2, 1, 3, 4 }, "1,2,3,4", { 1, 2, 3, 4 } },   /* buses 3, 6, 9 and 32 */
+        { "4,2", { 4, 2 }, "2,4", { 2, 4 } },                       /* buses 32 and 3: 6 and 9 are left out */
+        { "3,1", { 3, 1 }, "1,3", { 1, 3 } },
+    };
+    std::string why;
+    for (const Row& row : rows) {
+        int probes = 0;
+        std::string given;
+        const std::vector<int> phys = cards_by_one_probe(
+            shown(row.list), row.hv,
+            [&](const std::string& list, Probe* out, std::string*) {
+                ++probes;
+                given = list;
+                *out = shown(parse_card_list(list.c_str()));
+                return (int)RAD_OK;
+            },
+            &why);
+        CHECK_EQ(probes, 1);
+        CHECK(given == row.rising);   /* so neither ordinal 0 nor a card left out */
+        CHECK(phys == row.ranks);
+        for (int d : phys) CHECK(std::count(row.list.begin(), row.list.end(), d) == 1);
+    }
+
+    /* A card named twice is asked for once, and the job's own order of the cards stays the ranks' order. */
+    Probe job = shown({ 2, 4 });
+    std::swap(job.cards[0], job.cards[1]);
+    std::swap(job.bdfs[0], job.bdfs[1]);
+    std::string given;
+    CHECK(cards_by_one_probe(job, "4,2,4",
+                             [&](const std::string& list, Probe* out, std::string*) {
+                                 given = list;
+                                 *out = shown(parse_card_list(list.c_str()));
+                                 return (int)RAD_OK;
+                             },
+                             &why) == std::vector<int>({ 4, 2 }));
+    CHECK(given == "2,4");
+
+    /* No list, or a list of something else, starts no probe at all; a probe that fails says why. */
+    int probes = 0;
+    auto fails = [&](const std::string&, Probe*, std::string* no) {
+        ++probes;
+        *no = "the device probe did not answer in time";
+        return (int)RAD_E_DEVICE;
+    };
+    for (const char* hv : { "", "a,b" }) CHECK(cards_by_one_probe(shown({ 2, 4 }), hv, fails, &why).empty());
+    CHECK(cards_by_one_probe(shown({ 2, 4 }), nullptr, fails, &why).empty());
+    CHECK_EQ(probes, 0);
+    CHECK(has(why, "no list of ordinals"));
+    CHECK(cards_by_one_probe(shown({ 2, 4 }), "4,2", fails, &why).empty());
+    CHECK_EQ(probes, 1);
+    CHECK(has(why, "did not answer in time"));
+}
+
+#if defined(_WIN32)
+/* What a start finds out after the GPU runtime is up is kept where the next start looks. The runtime's setup
+ * (win/brt/hip_device.cpp, runtime_defaults) adds these variables in between, and the file's name counts
+ * every GPU_ variable: a start that named the file again at the write kept it where nothing looked. */
+TEST(figures_kept_after_the_gpu_runtime_starts_are_found_by_the_next_start) {
+    struct Variable {   /* set here, and as it was afterwards */
+        std::string name, was;
+        bool had;
+        explicit Variable(const char* n) : name(n), had(std::getenv(n) != nullptr) { if (had) was = std::getenv(n); }
+        ~Variable() { set(had ? was.c_str() : ""); }
+        void set(const char* v) const { _putenv_s(name.c_str(), v); }
+    };
+    const std::string dir = radtest::make_tmp_dir("kept-plan");
+    const Variable home("LOCALAPPDATA"), off(kEnvPlans);
+    const Variable gpu[] = { Variable("GPU_MAX_ALLOC_PERCENT"), Variable("GPU_SINGLE_ALLOC_PERCENT"),
+                             Variable("GPU_MAX_HEAP_SIZE"), Variable("GPU_RESOURCE_CACHE_SIZE") };
+    home.set(dir.c_str());
+    off.set("");
+    for (const Variable& v : gpu) v.set("");
+    const std::string yaml = dir + "/start.yaml";
+    Config model;
+    model.model = dir + "/model.rad";
+    std::ofstream(yaml, std::ios::binary) << "models: {m: {tp: 2}}\n";
+    std::ofstream(model.model, std::ios::binary) << "a model";
+
+    /* The first start: it names the file, finds nothing, and learns its figures with the runtime up. */
+    const std::string file = plan_file(yaml, model);
+    REQUIRE(!file.empty());
+    PlanFigures f;
+    CHECK(!plan_kept(file, &f));
+    for (const Variable& v : gpu) v.set("100");
+    CHECK(plan_file(yaml, model) != file);   /* the name made now is another */
+    PlanFigures exact;
+    exact.shape = "one";
+    exact.world = 2;
+    exact.admitted = true;
+    exact.pins = 0;
+    exact.kv_pins = (int64_t)59 << 30;
+    CHECK(plan_keep(file, exact));
+
+    /* The next start is a new process, with none of those variables. */
+    for (const Variable& v : gpu) v.set("");
+    REQUIRE(plan_file(yaml, model) == file);
+    REQUIRE(plan_kept(file, &f));
+    CHECK_EQ(f.kv_pins, exact.kv_pins);
+    CHECK(f.made_unix_s > 0);
+
+    /* What was not kept is not claimed: no name, no figure, a folder that cannot be made. */
+    CHECK(!plan_keep("", exact));
+    CHECK(!plan_keep(model.model + "/no/x.json", exact));
+    exact.kv_pins = -1;
+    CHECK(!plan_keep(file, exact));
+    plan_forget(file);
+    CHECK(!plan_kept(file, &f));
+    off.set("0");
+    CHECK(plan_file(yaml, model).empty());
+}
+#endif
 
 TEST(the_advisor_recommends_by_card_count) {
     const int64_t G = kGiB;
@@ -520,6 +846,7 @@ int standin(const std::string& job, int rank, int world, const std::string& how)
         const auto t0 = std::chrono::steady_clock::now();
         while (!c.aborted() && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(serve)) Sleep(10);
         if (c.aborted()) return 0;
+        if (how.back() == 's') c.set_served();   /* "leader:300s": its server listened */
         c.set_stop();
         const char stop[] = "STOP";
         for (int f = 1; f < world; ++f)
@@ -585,6 +912,24 @@ TEST(a_stop_slot_is_not_cleared_under_a_stop_in_progress) {
     CHECK_EQ(target.calls.load(), 1);
 }
 
+/* A server that becomes its job's supervisor keeps its one event, and the later function answers it. */
+TEST(a_reload_event_calls_the_function_given_last) {
+    static std::atomic<int> first{ 0 }, second{ 0 };
+    auto until = [](const std::atomic<int>& n, int want) {
+        for (int i = 0; i < 500 && n.load() < want; ++i) Sleep(10);
+        return n.load();
+    };
+    const long long me = (long long)GetCurrentProcessId();
+    CHECK(!rad::os::ask_reload(me));
+    rad::os::on_reload([](int) { ++first; });
+    CHECK(rad::os::ask_reload(me));
+    CHECK_EQ(until(first, 1), 1);
+    rad::os::on_reload([](int) { ++second; });
+    CHECK(rad::os::ask_reload(me));
+    CHECK_EQ(until(second, 1), 1);
+    CHECK_EQ(first.load(), 1);
+}
+
 TEST(a_missing_leader_is_a_launch_failure) {
     const JobResult r = watch_job({}, nullptr, quick());
     CHECK(r.end == JobEnd::LaunchFailed);
@@ -597,7 +942,7 @@ TEST(a_clean_stop_ends_every_rank) {
     const std::string job = fresh_job();
     Ctl sup;
     REQUIRE_OK(sup.create(job, 4, 128 << 10, 1));
-    const auto procs = start_ranks(job, { "leader:300", "follow", "follow", "follow" });
+    const auto procs = start_ranks(job, { "leader:300s", "follow", "follow", "follow" });
     REQUIRE_EQ(procs.size(), (size_t)4);
     const JobResult r = watch_job(procs, &sup, quick());
     CHECK(r.end == JobEnd::Clean);
@@ -606,6 +951,7 @@ TEST(a_clean_stop_ends_every_rank) {
     for (uint32_t c : r.codes) CHECK_EQ(c, 0u);
     CHECK(!sup.aborted());
     CHECK(sup.stopped());
+    CHECK(r.served);
     /* Any rank may be reaped first: the followers leave as soon as they read STOP. */
     CHECK(r.first >= 0 && r.first < 4);
     for (void* h : procs) CloseHandle((HANDLE)h);
@@ -643,6 +989,7 @@ TEST(a_failing_leader_ends_the_job_with_its_code) {
     const JobResult r = watch_job(procs, &sup, quick());
     CHECK(r.end == JobEnd::LeaderFailed);
     CHECK_EQ(r.exit_code, 7);
+    CHECK(!r.served);
     CHECK(r.lingering.empty());
     CHECK_EQ(r.codes[1], 0u);   /* the follower left on the abort */
     for (void* h : procs) CloseHandle((HANDLE)h);

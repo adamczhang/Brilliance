@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 C_Tamas
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-// Modified for Brilliance on Windows (LoadLibraryA, no KFD sysfs, serialized init rows, 50 schemas,
+// Modified for Brilliance on Windows (LoadLibraryA, no KFD sysfs, serialized init rows,
 // the IQ8R child spawned rather than forked).
 /* libr4d_nemochonk_claim_test.cpp: Verify ABI 52 kernel plugin exports and KFD topology check. */
 #include <rad_abi.h>
@@ -170,7 +170,7 @@ int iq8r_child(const std::string& so) {
     const auto kc2 = reinterpret_cast<int (*)()>(dlsym(h2, "rad_kernel_count"));
     const auto ka2 = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(h2, "rad_kernel_at"));
     const auto ch2 = reinterpret_cast<int (*)(int)>(dlsym(h2, "rad_kernel_chain"));
-    if (!kc2 || !ka2 || !ch2 || kc2() != 289) return 11;
+    if (!kc2 || !ka2 || !ch2 || kc2() != 285) return 11;
     const int nk2 = kc2();
     const int i768 = select_kernel_idx(
         nk2, ka2, "gemm_nt_q",
@@ -231,7 +231,7 @@ void test_claims_iq8r(const std::string& so) {
         int st = 0;
         waitpid(pid, &st, 0);
         check(WIFEXITED(st) && WEXITSTATUS(st) == 0,
-              "IQ8R=1 child check (289 kernels + kpar2_iq8r_n768/n512/p2/n1536 claims)");
+              "IQ8R=1 child check (285 kernels + kpar2_iq8r_n768/n512/p2/n1536 claims)");
     }
 }
 
@@ -263,9 +263,8 @@ void test_claims(const std::string& so) {
     check(info && info->name && std::strcmp(info->name, "libr4d_nemochonk") == 0,
           "name == libr4d_nemochonk");
     check(opn_fn != nullptr, "rad_plugin_open present");
-    /* Brilliance: 50, upstream's 49 plus mtp_couple_propose, which upstream's libr4d declares. */
-    check(sc_fn && sc_fn() == 50, "rad_kernel_schema_count == 50");
-    check(kc_fn && kc_fn() == 280, "rad_kernel_count == 280 (187 base + 93 host twins)");
+    check(sc_fn && sc_fn() == 48, "rad_kernel_schema_count == 48");
+    check(kc_fn && kc_fn() == 276, "rad_kernel_count == 276 (183 base + 93 host twins)");
 
     if (sc_fn && sa_fn) {
         for (int i = 0; i < sc_fn(); ++i) {
@@ -317,7 +316,7 @@ void test_claims(const std::string& so) {
                 check(p2p == nullptr, "non-AR kernel omits RAD_FACT_P2P");
             }
         }
-        check(n_chained == 208, "208 chained kernels");
+        check(n_chained == 204, "204 chained kernels");
         check(n_unchained == 72, "72 unchained prefill kernels");
         check(n_coll == 186, "186 collective kernels (93 P2P + 93 host twins)");
         check(n_coll_early == 132, "132 early-releasing collective kernels (rad_kernel_collective == 2)");
@@ -534,8 +533,8 @@ void test_claims(const std::string& so) {
                          1, "nemo_gemm_i8a8_relu2_had_i8g_n12288", 0, 0, 2);
         }
 
-        /* 4. nemo_gdp_update_rsplit claims Nano TP2 (heads=12) and TP4 (heads=6) without decay_lower_bound. */
-        for (int heads : {12, 6}) {
+        /* 4. nemo_gdp_update_rsplit claims Nano TP2 (heads=12), Nano TP4 (heads=6), and Flash TP8 (heads=5, BF16-out). */
+        for (int heads : {12, 6, 5}) {
             std::vector<RadParam> gdp_p = {
                 RAD_INT("M", 4), RAD_INT("heads", heads), RAD_INT("head_k", 128),
                 RAD_INT("head_v", 64), RAD_INT("householder", 3),
@@ -547,22 +546,73 @@ void test_claims(const std::string& so) {
             if (idx >= 0 && ka_fn(idx)->opd_shape) {
                 std::vector<RadParam> gdp_f = gdp_p;
                 gdp_f.push_back(RAD_F64("norm_eps", 1e-5));
-                RadOpdDesc d21{};
-                check(ka_fn(idx)->opd_shape(gdp_f.data(), (int)gdp_f.size(), 21, &d21) == RAD_OK &&
-                      d21.shape[0] == 4 && d21.shape[1] == (heads * 64) / 128,
-                      "gdp_update_rsplit opd_shape(21) default g=128");
-                if (heads == 12) {
-                    std::vector<RadParam> gdp_256 = gdp_f;
-                    gdp_256.push_back(RAD_INT("group", 256));
-                    RadOpdDesc d21_256{};
-                    check(ka_fn(idx)->opd_shape(gdp_256.data(), (int)gdp_256.size(), 21, &d21_256) == RAD_OK &&
-                          d21_256.shape[0] == 4 && d21_256.shape[1] == (heads * 64) / 256,
-                          "gdp_update_rsplit opd_shape(21) g=256");
+                RadOpdDesc d12{}, d20{}, d21{};
+                check(ka_fn(idx)->opd_shape(gdp_f.data(), (int)gdp_f.size(), 12, &d12) == RAD_OK &&
+                      d12.shape[0] == 4 && d12.shape[1] == heads * 64,
+                      "gdp_update_rsplit opd_shape(12) bf16 out");
+                if (heads == 5) {
+                    /* Odd H=5 (zd=320, not divisible by 128): BF16-out only, oq/os absent. */
+                    check(ka_fn(idx)->opd_shape(gdp_f.data(), (int)gdp_f.size(), 20, &d20) == RAD_OK &&
+                          (d20.flags & RAD_OPD_F_ABSENT) != 0,
+                          "gdp_update_rsplit H=5 opd_shape(20) absent");
+                    check(ka_fn(idx)->opd_shape(gdp_f.data(), (int)gdp_f.size(), 21, &d21) == RAD_OK &&
+                          (d21.flags & RAD_OPD_F_ABSENT) != 0,
+                          "gdp_update_rsplit H=5 opd_shape(21) absent");
+                } else {
+                    check(ka_fn(idx)->opd_shape(gdp_f.data(), (int)gdp_f.size(), 21, &d21) == RAD_OK &&
+                          d21.shape[0] == 4 && d21.shape[1] == (heads * 64) / 128,
+                          "gdp_update_rsplit opd_shape(21) default g=128");
+                    if (heads == 12) {
+                        std::vector<RadParam> gdp_256 = gdp_f;
+                        gdp_256.push_back(RAD_INT("group", 256));
+                        RadOpdDesc d21_256{};
+                        check(ka_fn(idx)->opd_shape(gdp_256.data(), (int)gdp_256.size(), 21, &d21_256) == RAD_OK &&
+                              d21_256.shape[0] == 4 && d21_256.shape[1] == (heads * 64) / 256,
+                              "gdp_update_rsplit opd_shape(21) g=256");
+                    }
                 }
             }
         }
 
-        /* 5. Flash-422B H=32 sparse MQA prefill claims (BQ=1 default / BQ=2 fallback). */
+        /* 5. Wave 4 Flash n=5632 WHT6 N-rank small-M (M=7, 16) + TP8 wire=0 latent AR claims. */
+        for (int p2p : {1, 0}) {
+            const std::string sfx = p2p ? "" : "_host";
+            for (int ws : {4, 8}) {
+                for (int m : {7, 16}) {
+                    assert_claim("ar_wres_write_read_wht6_had_quant_i8g",
+                                 { RAD_INT("world_size", ws), RAD_INT("M", m), RAD_INT("n", 5632),
+                                   RAD_INT("streams", 3), RAD_INT("group", 256), RAD_INT("overlap", 0),
+                                   RAD_STR("dtype", "bf16") },
+                                 p2p, ("nemo_ar_wres_write_read_wht6_nrank_i8g256" + sfx).c_str(), 2, 0, 0);
+                    assert_claim("ar_wres_write_read_wht6_had_quant_i8g",
+                                 { RAD_INT("world_size", ws), RAD_INT("M", m), RAD_INT("n", 5632),
+                                   RAD_INT("streams", 3), RAD_INT("group", 128), RAD_INT("overlap", 1),
+                                   RAD_STR("dtype", "bf16") },
+                                 p2p, ("nemo_ar_wres_write_read_wht6_nrank_i8g128_ov" + sfx).c_str(), 2, 1, 0);
+                    assert_claim("ar_wres_write_read2_wht6_had_quant_i8g",
+                                 { RAD_INT("world_size", ws), RAD_INT("M", m), RAD_INT("n", 5632),
+                                   RAD_INT("streams", 3), RAD_INT("group", 256), RAD_INT("overlap", 0),
+                                   RAD_STR("dtype", "bf16") },
+                                 p2p, ("nemo_ar_wres_write_read2_wht6_nrank_i8g256" + sfx).c_str(), 2, 0, 0);
+                    assert_claim("ar_wres_write_readout_wht6_rmsnorm",
+                                 { RAD_INT("world_size", ws), RAD_INT("M", m), RAD_INT("n", 5632),
+                                   RAD_INT("streams", 3), RAD_INT("overlap", 1), RAD_STR("dtype", "bf16") },
+                                 p2p, ("nemo_ar_wres_write_readout_wht6_nrank_rmsnorm_ov" + sfx).c_str(), 2, 1, 0);
+                }
+            }
+            assert_claim("ar_rmsnorm_had_quant_i8g",
+                         { RAD_INT("world_size", 8), RAD_INT("M", 16), RAD_INT("n", 1536),
+                           RAD_INT("group", 128), RAD_INT("wire", 0), RAD_INT("overlap", 0),
+                           RAD_STR("dtype", "bf16") },
+                         p2p, ("nemo_ar_rmsnorm_had_quant_i8g128_4rank_n1536" + sfx).c_str(), 2, 0, 2);
+            assert_claim("ar_rmsnorm_had_quant_i8g",
+                         { RAD_INT("world_size", 8), RAD_INT("M", 16), RAD_INT("n", 1536),
+                           RAD_INT("group", 128), RAD_INT("wire", 0), RAD_INT("overlap", 1),
+                           RAD_STR("dtype", "bf16") },
+                         p2p, ("nemo_ar_rmsnorm_had_quant_i8g128_4rank_n1536_ov" + sfx).c_str(), 2, 1, 2);
+        }
+
+        /* 6. Flash-422B H=32 sparse MQA prefill claims (BQ=1 default / BQ=2 fallback). */
         const std::vector<RadParam> mqa32_p = {
             RAD_INT("M", 1024), RAD_INT("heads", 32), RAD_INT("head_dim", 256),
             RAD_INT("block_size", 16), RAD_STR("dtype", "bf16"), RAD_STR("kv_dtype", "fp8_ds"),
@@ -620,7 +670,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "libr4d_nemochonk_claim_test: %d failure(s)\n", g_fails);
         return 1;
     }
-    std::printf("libr4d_nemochonk_claim_test: PASS (50 schemas, 280 kernels [187+93 host], 289 IQ8R, ABI %u)\n",
+    std::printf("libr4d_nemochonk_claim_test: PASS (48 schemas, 276 kernels [183+93 host], 285 IQ8R, ABI %u)\n",
                 RAD_ABI_VERSION);
     return 0;
 }

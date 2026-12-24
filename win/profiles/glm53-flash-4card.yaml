@@ -2,8 +2,8 @@
 # trunk, the vision tower) on FOUR Radeon AI PRO R9700s, tensor parallel (TP4), one process: every
 # rank runs attention and holds 72 whole experts of each layer's 288. The 158.94 GiB container does
 # not fit four cards: the routed experts that do not fit sit in a pinned host pool and then in
-# ordinary RAM; none is read from the file while serving. The profile for pictures and the
-# Sandbox; for text, glm53-flash-4card-ppc (one process a card) decodes about 1.7 times as fast.
+# ordinary RAM; none is read from the file while serving. Use this layout for the Sandbox.
+# The profiles with one process per card also accept pictures.
 #
 # Preview: it loads, serves chat (thinking at each effort), raw completions, tools, streaming and a
 # picture, gives the same greedy text twice, and stops cleanly on Ctrl-Break; no soak,

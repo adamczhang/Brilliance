@@ -81,10 +81,11 @@ bool parse_test_fail(const char* s, TestFail* out, std::string* why) {
     const char* colon = std::strchr(s, ':');
     TestFail t;
     bool ok;
-    if (colon) ok = num(s, colon, &t.rank) && num(colon + 1, end, &t.step);
+    if (colon && !std::strcmp(colon, ":follow")) { t.step = kFollowStep; ok = num(s, colon, &t.rank); }
+    else if (colon) ok = num(s, colon, &t.rank) && num(colon + 1, end, &t.step);
     else { t.rank = 1; ok = num(s, end, &t.step); }
     if (!ok) {
-        if (why) *why = fmt("BRILLIANCE_PPC_TEST_FAIL='%s' is not <rank>:<step>", s);
+        if (why) *why = fmt("BRILLIANCE_PPC_TEST_FAIL='%s' is not <rank>:<step> or <rank>:follow", s);
         return false;
     }
     if (t.rank < 1 || t.rank >= kMaxRanks) {
@@ -131,6 +132,16 @@ Fault read_fault(const Ctl& c) {
         f.any = true;
         return true;
     };
+    if (const Ctl* job = c.home(); !f.any && job && job->on() &&
+                                   job->header()->abort.load(std::memory_order_acquire) != 0) {
+        for (int r = 0; r < c.world(); ++r)
+            if (take(r)) {
+                f.rank = r;
+                f.reason = kAbortRankError;
+                return f;
+            }
+        return read_fault(*job);
+    }
     /* The rank the word names first; else the first rank with an error posted. */
     if (f.rank >= 0 && take(f.rank)) return f;
     for (int r = 0; r < c.world(); ++r)
@@ -149,6 +160,18 @@ int rank_fault(Ctl& c, int err, int step, uint32_t reason) {
     if (!was)
         RAD_ERR("process-per-card: rank %d failed at step %d (%s); the job is aborted and every rank "
                 "leaves", c.rank(), step, rad_strerror(err));
+    return err;
+}
+
+int session_fault(Ctl& s, bool job, int err, int step) {
+    Ctl* const home = job ? s.home() : nullptr;
+    if (!home || !home->on() || !s.on() || s.rank() < 0) return rank_fault(s, err, step);
+    if (err >= 0) err = RAD_E_STATE;
+    /* The job's abort also wakes the session's ranks: the reason is there before it. */
+    s.post_error(err, step);
+    (void)rank_fault(*home, err, step);
+    s.set_state(kRankFailed);
+    s.set_abort(s.rank(), kAbortRankError);
     return err;
 }
 
@@ -276,6 +299,8 @@ void rank_life_start(int rank, uint32_t exit_grace_ms, const std::string& stacks
     g_rank_leaving.store(false, std::memory_order_release);
     if (rank > 0) shield_console_interrupt();
     const bool may_end = last_resort_enabled();
+    if (!may_end)
+        RAD_INFO("process-per-card: BRILLIANCE_PPC_LAST_RESORT=off: rank %d stays if it hangs", rank);
     const std::string stacks = own_stacks_path(rank, c->job());
     ls.thread = std::thread([rank, may_end, stacks] {
         LifeState& st = life_state();
@@ -370,13 +395,17 @@ int test_fail_check(int rank, int step) {
             if (got && got < sizeof buf) {
                 std::string why;
                 if (!parse_test_fail(buf, &g_tf, &why)) RAD_WARN("process-per-card: %s; ignored", why.c_str());
-                else if (rank == g_tf.rank)
+                else if (rank == g_tf.rank && g_tf.step != kFollowStep)
                     RAD_WARN("process-per-card: TEST HOOK: rank %d will fail its step %d on purpose "
                              "(BRILLIANCE_PPC_TEST_FAIL)", g_tf.rank, g_tf.step);
             }
         }
         if (g_tf_fired || g_tf.rank != rank || g_tf.step != step || rank < 1) return RAD_OK;
         g_tf_fired = true;
+    }
+    if (step == kFollowStep) {
+        RAD_ERR("process-per-card: TEST HOOK: rank %d gives up before its first step on purpose", rank);
+        return RAD_E_UNSUPPORTED;
     }
     RAD_ERR("process-per-card: TEST HOOK: rank %d fails step %d on purpose", rank, step);
     return rank_fault(RAD_E_CANCELLED, step, kAbortTest);
@@ -588,6 +617,7 @@ LifeEnd after_watch(JobResult* jr, const LastResortIn& in) {
 Fault read_fault(const Ctl&) { return Fault{}; }
 int  rank_fault(Ctl&, int err, int, uint32_t) { return err >= 0 ? RAD_E_STATE : err; }
 int  rank_fault(int err, int, uint32_t) { return err >= 0 ? RAD_E_STATE : err; }
+int  session_fault(Ctl&, bool, int err, int) { return err >= 0 ? RAD_E_STATE : err; }
 int  abort_check() { return RAD_OK; }
 int  leader_check(Ctl&, Fault*) { return RAD_OK; }
 void leader_stopped(Ctl&) {}

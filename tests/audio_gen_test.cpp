@@ -8,12 +8,15 @@
 using namespace sched_fake;
 
 #include "gen/audio_driver.h"
+#include "gen_replica_check.h"
 
 #include <limits>
 #include <string>
 #include <vector>
 
 using namespace rad;
+
+using gen_replica_check::crossed;
 
 namespace {
 
@@ -104,7 +107,7 @@ TEST(a_chunked_request_vocodes_each_chunk_as_its_frames_are_made) {
     float next_sample = 0.0f;
     /* Until nothing is left to run: the ticket's samples are read after the loop. */
     for (int i = 0; i < 20; ++i) {
-        const RadBatch* b = f.drv.next(i);
+        const RadBatch* b = crossed(f.drv, i);
         if (!b) break;
         const RadAudioGenBatch* A = b->agen_b;
         REQUIRE(A != nullptr);
@@ -171,7 +174,7 @@ TEST(a_chunk_reads_its_lookahead_frames_and_the_last_has_none) {
         float next_sample = 0.0f;
         int frames = 0;
         for (int i = 0; i < 20; ++i) {
-            const RadBatch* b = f.drv.next(i);
+            const RadBatch* b = crossed(f.drv, i);
             if (!b) break;
             const RadAudioGenBatch* A = b->agen_b;
             REQUIRE(A != nullptr);
@@ -227,7 +230,7 @@ TEST(a_chunked_request_ends_with_the_model_and_fails_before_its_first_frame) {
     CHECK_OK(f.drv.submit(std::move(r), &why));
     std::string kinds;
     for (int i = 0; i < 20; ++i) {
-        const RadBatch* b = f.drv.next(i);
+        const RadBatch* b = crossed(f.drv, i);
         if (!b) break;
         kinds += b->gen == RAD_GEN_PASS_PROMPT ? 'P' : b->gen == RAD_GEN_PASS_FRAME ? 'F' : 'V';
         /* The third frame pass reports the model's end. */
@@ -244,7 +247,7 @@ TEST(a_chunked_request_ends_with_the_model_and_fails_before_its_first_frame) {
     auto te = e->ticket;
     CHECK_OK(f.drv.submit(std::move(e), &why));
     for (int i = 0; i < 4 && !te->finished(); ++i) {
-        const RadBatch* b = f.drv.next(100 + i);
+        const RadBatch* b = crossed(f.drv, 100 + i);
         REQUIRE(b != nullptr);
         f.answer(b, b->gen == RAD_GEN_PASS_FRAME ? -1 : 0, 0.0f);
         CHECK_OK(f.drv.done());
@@ -263,12 +266,12 @@ TEST(the_unconditional_branch_is_the_conditional_prompt_at_guidance_one) {
         CHECK_OK(f.start());
         std::string why;
         CHECK_OK(f.drv.submit(f.req(cfg), &why));
-        const RadBatch* b = f.drv.next(0);
+        const RadBatch* b = crossed(f.drv, 0);
         REQUIRE(b != nullptr && b->gen == RAD_GEN_PASS_PROMPT);
         CHECK_EQ(b->n_tok, (int64_t)(cfg == 1.0f ? 8 : 6));
         f.answer(b, 0, 0.0f);
         CHECK_OK(f.drv.done());
-        b = f.drv.next(1);
+        b = crossed(f.drv, 1);
         REQUIRE(b != nullptr && b->gen == RAD_GEN_PASS_FRAME);
     }
 }
@@ -293,7 +296,7 @@ TEST(breeze_reference_rows_are_repeated_with_the_guidance_one_prompt) {
             continue;
         }
         CHECK_OK(f.drv.submit(std::move(r), &why));
-        const RadBatch* b = f.drv.next(0);
+        const RadBatch* b = crossed(f.drv, 0);
         REQUIRE(b != nullptr && b->gen == RAD_GEN_PASS_PROMPT);
         const auto* A = b->agen_b;
         REQUIRE(A->ref_frame_h != nullptr && A->ref_frame != nullptr);
@@ -333,7 +336,7 @@ TEST(a_reference_clips_own_length_reaches_the_plugin) {
             continue;
         }
         CHECK_OK(f.drv.submit(std::move(r), &why));
-        const RadBatch* b = f.drv.next(0);
+        const RadBatch* b = crossed(f.drv, 0);
         REQUIRE(b != nullptr && b->gen == RAD_GEN_PASS_PROMPT && b->agen_b->ref_len_h);
         CHECK_EQ(b->agen_b->ref_len_h[0], 5);
         /* A hop of zeros follows the clips. */
@@ -357,7 +360,7 @@ TEST(reference_direction_keeps_each_guidance_branchs_reference_map) {
         r->ref_frame = {-1, 0, -1, -1}; r->neg_ref_frame = {-1, 0};
         std::string why;
         CHECK_OK(f.drv.submit(std::move(r), &why));
-        const RadBatch* b = f.drv.next(0);
+        const RadBatch* b = crossed(f.drv, 0);
         REQUIRE(b && b->agen_b && b->agen_b->prompt_cu_h);
         CHECK_EQ(b->n_tok, (int64_t)(cfg == 1.0f ? 8 : 6));
         CHECK_EQ(b->agen_b->prompt_cu_h[1], 4);
@@ -406,7 +409,7 @@ TEST(a_hybrid_model_of_one_branch_stages_its_state_groups) {
             (k.group == 2 ? *st : *cv) = k.state_index[0];
         }
     };
-    const RadBatch* b = f.drv.next(0);
+    const RadBatch* b = crossed(f.drv, 0);
     REQUIRE(b != nullptr && b->gen == RAD_GEN_PASS_PROMPT);
     CHECK_EQ(b->n_seq, (int64_t)1);
     CHECK_EQ(b->n_tok, (int64_t)4);
@@ -421,7 +424,7 @@ TEST(a_hybrid_model_of_one_branch_stages_its_state_groups) {
     f.answer(b, 0, 0.0f);
     CHECK_OK(f.drv.done());
 
-    b = f.drv.next(1);
+    b = crossed(f.drv, 1);
     REQUIRE(b != nullptr && b->gen == RAD_GEN_PASS_FRAME);
     CHECK_EQ(b->n_seq, (int64_t)1);
     CHECK_EQ(b->n_tok, (int64_t)1);
@@ -456,7 +459,7 @@ TEST(a_request_reserves_no_more_kv_than_the_context_holds) {
     const auto t1 = r1->ticket, t2 = r2->ticket;
     CHECK_OK(f.drv.submit(std::move(r1), &why));
     CHECK_OK(f.drv.submit(std::move(r2), &why));
-    const RadBatch* b = f.drv.next(0);
+    const RadBatch* b = crossed(f.drv, 0);
     REQUIRE(b != nullptr && b->gen == RAD_GEN_PASS_PROMPT);
     /* Both admitted at once: admission stamps a ticket's prompt length. */
     CHECK_EQ(t1->in_tokens, (int64_t)4);

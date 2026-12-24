@@ -1,0 +1,34 @@
+# Brilliance profile: NemoChonk Nano IQ2R-XL with DFlash2 and Pixtral, TP1.
+# Mistral 5 Ecosystem Open-Weight License. See docs/NEMOCHONK.md for terms and limits.
+# SHA-256 8f6952dbfafec97a24c6fe79a34307a5b5120efba73b177df61cd173d738e141
+# brilliance-fetch: danielcherubini/NemoChonk-Nano-95B-A7B-Preview-Radiance 11bc838b60d36f8c5e60165e7e9f05cba9570017 nemochonk-nano-iq2r-xl-df2.rad
+# brilliance-plugin: mesh
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d_mesh,nano_r4d,libr4d,libgeneric,libavx,libref
+  process-per-card: false
+memory:
+  gpu-headroom-mib: 768
+scheduler:
+  load-timeout: 600s
+models:
+  nemochonk-nano-iq2r-xl-df2:
+    model: D:/models/hf/danielcherubini/NemoChonk-Nano-95B-A7B-Preview-Radiance/nemochonk-nano-iq2r-xl-df2.rad
+    tp: 1
+    tp-wire: exact
+    p2p: off
+    placement: all_vram
+    embedding-placement: ram
+    max-model-len: 32768
+    max-num-seqs: 1
+    max-num-batched-tokens: 512
+    kv-cache-dtype: fp8
+    num-speculative-tokens: 3
+    draft-window: fixed
+    mm-max-patches: 12100
+    vision-tower-placement: ram
+    temp: 0.7
+    top-p: 0.95
+    reasoning-effort: low
+    reasoning-effort-budgets: {"low":{"max-tokens":128}}

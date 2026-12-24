@@ -46,6 +46,9 @@ enum {
 
     /* Open directly without O_DIRECT (intentionally using the Linux page cache, no warning). */
     RAD_DIO_BUFFERED = 32,
+
+    /* Refuse to follow a symlink at the final path component (for private spill/park files). */
+    RAD_DIO_NOFOLLOW = 64,
 };
 
 class DirectFile {
@@ -75,6 +78,9 @@ public:
     [[nodiscard]] bool close_sweep() noexcept { return !backing_ && close_mover(); }
 #endif
     int64_t size() const;
+    /* True when the open descriptor refers to a regular file owned by the current effective UID
+     * with no group or world write permissions. Optionally returns its (st_dev, st_ino). */
+    bool    is_owned_regular(uint64_t* dev = nullptr, uint64_t* ino = nullptr) const;
 
     /* Exact reads and writes: a short transfer is RAD_E_IO, never a partial success, so callers
      * need no byte-count check.

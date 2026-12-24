@@ -165,6 +165,7 @@ public:
                       std::shared_ptr<const ReplyParser>* out, std::string* why);
     std::unique_ptr<ReplyStream> open() const;
     const ChatFormat& format() const;
+    bool parallel_tool_calls() const;   /* ReplyOptions::parallel_tool_calls */
     /* Upper bound on ReplyHeld::delimiter for this request: a delimiter or terminator prefix in
      * each place one can be pending at once, a value's undecided head, and an unfinished UTF-8
      * sequence per output. Depends on the format, not the reply. */

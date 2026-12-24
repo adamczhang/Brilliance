@@ -66,7 +66,8 @@ struct Fault {
 uint64_t abort_word(int rank, uint32_t reason);   /* as Ctl::set_abort encodes it */
 Fault    decode_abort(uint64_t word);
 /* The job's fault as every process sees it in the section: the abort word, then the named rank's
- * STATUS, or the first rank with an error posted when the word names the supervisor. */
+ * STATUS, or the first rank with an error posted when the word names the supervisor. A session not
+ * aborted itself whose job was gives its own posted error, else the job's fault. */
 Fault    read_fault(const Ctl& c);
 /* "rank 2 failed at step 17: cancelled (a rank's error)", "the supervisor is gone", "no fault". */
 std::string fault_text(const Fault& f);
@@ -76,6 +77,9 @@ std::string fault_text(const Fault& f);
  * where a step fails, including when its poll finds a W1/C1 fault record. */
 int  rank_fault(int err, int step, uint32_t reason = kAbortRankError);
 int  rank_fault(Ctl& c, int err, int step, uint32_t reason = kAbortRankError);
+/* The same in a model's session (session.h), and with `job` in its server's job too. The model's other
+ * ranks read this reason in the session whichever of the two aborts they see first. */
+int  session_fault(Ctl& s, bool job, int err, int step);
 
 /* The job's word for any wait: RAD_E_CANCELLED once the job is aborted, RAD_OK otherwise (and
  * outside a PPC rank). Cheap: one atomic load. For the engine's host waits beside a collective. */
@@ -115,7 +119,8 @@ uint32_t exit_grace_ms_from_env();   /* BRILLIANCE_PPC_EXIT_GRACE_MS, default 45
 
 /* BRILLIANCE_PPC_TEST_FAIL=<rank>:<step> (a bare <step> means rank 1): that follower fails its
  * step `step` cooperatively, as a step error would (no kill), for the card test. Rank 0 is refused
- * (the hook is a follower's). */
+ * (the hook is a follower's). `<rank>:follow`: that follower gives up between its start and its first
+ * step, and only returns its error: nothing is posted for it. */
 struct TestFail {
     int rank = -1;
     int step = -1;

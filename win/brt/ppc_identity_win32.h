@@ -301,7 +301,7 @@ struct Environment {
 };
 
 inline bool common(wstring_view key) {
-    if (key == L"BRILLIANCE_PPC_RANK" || key == L"BRILLIANCE_PPC_LOG" ||
+    if (key == L"BRILLIANCE_PPC_RANK" || key == L"BRILLIANCE_PPC_RANK_CARD" || key == L"BRILLIANCE_PPC_LOG" ||
         key == L"BRILLIANCE_STOP_LOG" || key == L"HIP_VISIBLE_DEVICES") return false;
     for (auto prefix : {L"RADIANCE_", L"R4D_", L"BRILLIANCE_", L"BRL_", L"HIP_", L"HSA_",
                         L"ROCR_", L"AMD_", L"GPU_", L"CUDA_", L"ROCM_"})
@@ -423,34 +423,6 @@ inline const Layout* layout(const rad::Config& c) {
     }
     return nullptr;
 }
-
-// Refuse a downgrade even when another input (template, hierarchy, TP)
-// fails the binding checks. The recording's TP is independent of serving TP.
-inline bool requires_binding(const rad::Config& c) {
-    auto named = [](std::string_view s, wstring_view name) {
-        s.remove_prefix(s.find_last_of("/\\") + 1);
-        while (!s.empty() && (s.back() == '.' || s.back() == ' ')) s.remove_suffix(1);
-        // The reserved leaves are ASCII. Match even if the directory
-        // spelling would be refused by the local-only bound reader.
-        return s.size() == name.size() && equal(wstring(s.begin(), s.end()), name);
-    };
-    return named(c.expert_profile, kExpert) ||
-        ((named(c.model, kModel) || named(c.model, kBakonModel)) &&
-         (!c.expert_profile.empty() || c.n_spec != 0 || c.draft_coupling ||
-          c.draft_verify_traversal || c.kv_cache_dtype == "fp8"));
-}
-
-// Radiance 2.12.0 turned --draft-hybrid on by default. A drafting launch that only the bound path
-// can serve was proved with it off, so a profile that does not name it keeps it off. An explicit
-// on stays, and ds1214() refuses it. Call after every parse, before the binding checks.
-inline bool default_hybrid_off(rad::Config& c) {
-    if (c.n_spec <= 0 || !c.draft_hybrid || c.given.count("--draft-hybrid") || !requires_binding(c))
-        return false;
-    c.draft_hybrid = false;
-    return true;
-}
-inline constexpr char kHybridOff[] =
-    "process-per-card: the profile does not set draft-hybrid; DS1214 drafting runs with it off";
 
 inline const Layout* dspark_layout(const rad::Config& c) {
     static const Layout coupled{kModel, L"deepseek41.dll", kModelBytes,

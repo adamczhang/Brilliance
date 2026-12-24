@@ -1197,6 +1197,7 @@ struct ReplyParser::Impl {
 ReplyParser::ReplyParser() : impl_(std::make_unique<Impl>()) {}
 ReplyParser::~ReplyParser() = default;
 const ChatFormat& ReplyParser::format() const { return impl_->fmt->format(); }
+bool ReplyParser::parallel_tool_calls() const { return impl_->opt.parallel_tool_calls; }
 
 size_t ReplyParser::hold_bound() const {
     size_t term = 0;
@@ -3191,6 +3192,8 @@ struct ReplyStream::Impl {
             if (name.size() >= k && name.compare(name.size() - k, k, F.ns_core) == 0) {
                 const std::string nm = name.substr(0, name.size() - k);
                 auto it = P.by_name.find(nm);
+                /* Brilliance: a doubled name (`tool.tool`) is read in begin_call, with any other
+                 * namespace, which keeps the written name for the log (issue #49). */
                 tool = it == P.by_name.end() ? -1 : (int)it->second;
                 if (tool < 0 && (nm.empty() || nm.find('<') != std::string::npos)) {
                     fail_attempt();
@@ -4829,9 +4832,7 @@ struct ReplyStream::Impl {
     std::string mhold;
 
     void muse_init() {
-        muse_on = !P.pure && P.opt.extract_reasoning &&
-                  F.f.reasoning_open == "to=self<|message|>" &&
-                  F.f.content_open == "to=user<|message|>";
+        muse_on = !P.pure && P.opt.extract_reasoning && F.f.muse_channels();
         if (!muse_on) return;
         think_hold_on = false;
         st = P.opt.response_format ? after_think() : St::Text;
@@ -4990,16 +4991,19 @@ struct ReplyStream::Impl {
         if (m == 0) return 0;
         if (m < 0) {
             /* Glimmer #49: only a real assistant boundary (including the generation
-             * prompt) can introduce a damaged header. Never repair quoted prose.
+             * prompt) can introduce a damaged header. Never repair quoted prose. A spaced
+             * marker that leads straight into a section needs no `<|start|>assistant`: a
+             * message end before it is enough (Radiance 2.13.0).
              * A missing message marker must lead straight into an ATEM section.
              * A spaced marker may also have lost both wrapper tags. In that case
              * require a complete parameter opener belonging to the declared tool. */
-            if (!orphan || !allow_any || !had_start || name == "user" || name == "self" ||
+            if (!orphan || !allow_any || name == "user" || name == "self" ||
                 name == "commentary" || F.section_open_core != "<atem:function_calls>") return -1;
             const auto found = P.by_name.find(std::string(name));
             if (found == P.by_name.end()) return -1;
             const int spaced = lit(k, "< |message|>");
             if (spaced == 0) return 0;
+            if (spaced < 0 && !had_start) return -1;
             size_t ws = 0;
             while (k < s.size() && is_ws((unsigned char)s[k])) {
                 if (++ws > kMaxHeaderWs) return -1;
@@ -5009,7 +5013,7 @@ struct ReplyStream::Impl {
             const int sec = lit(a, F.section_open_core);
             if (sec == 0) return 0;
             if (sec < 0) {
-                if (spaced < 0) return -1;
+                if (spaced < 0 || !had_start) return -1;
                 const int param = lit(a, F.f.arg_prefix);
                 if (param <= 0) return param;
                 const size_t begin = a;

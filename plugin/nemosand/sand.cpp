@@ -1,4 +1,4 @@
-// NemoSand shares the table and eight sequence histories within one TP2 group.
+// NemoSand shares the table within one TP2 or TP4 group, and between processes through its file mapping. The token windows are the engine's (history.h).
 #include "memory.h"
 #include "rad_abi_layout.h"
 #include <algorithm>
@@ -8,9 +8,10 @@
 #include "history.h"
 #ifndef SAND_CHECK
 #include "fast.h"
+#include "ppc/ctl.h"
 extern "C" __declspec(dllexport) int brl_sand_open(const RadParam* p,int n,int rank,int world,void** out,int prepare) {
     try {
-        sand::require(world==2 && rank>=0 && rank<2 && out,"TP2 only");
+        sand::require(sand::world_ok(world) && rank>=0 && rank<world && out,"TP2 or TP4 only");
         long long group_id=-1;
         const char* path=nullptr;
         for(int i=0;i<n;i++) {
@@ -27,9 +28,10 @@ extern "C" __declspec(dllexport) int brl_sand_open(const RadParam* p,int n,int r
             std::erase_if(groups,[](const auto& entry){return entry.second.expired();});
             group=groups[group_id].lock();
             if(!group) {
-                group=std::make_shared<sand::Group>(path);
+                group=std::make_shared<sand::Group>(path,world,rad::ppc::link_ctl() ? rank : -1);
                 groups[group_id]=group;
             }
+            sand::require(group->dispatch.world==world,"mixed TP group");
         }
         *out=new sand::Instance(group,rank,prepare!=0);
         return RAD_OK;
@@ -43,12 +45,12 @@ extern "C" __declspec(dllexport) int brl_sand_launch(const RadArgs* a,RadStream 
     auto& state=*static_cast<sand::Instance*>(a->instance);
     try {
         if(state.prepare_op) {
-            if(!state.rank) state.group->prepare(a,stream);
+            if(state.group->leads(state.rank)) state.group->prepare(a,stream);
         } else state.inject(a,stream,launch);
         return RAD_OK;
     } catch(const std::exception& e) {
         state.group->fail(e.what());
-        // Both ranks must pass block zero before reporting a failed gather.
+        // Every rank must pass block zero before reporting a failed gather.
         return state.prepare_op?RAD_OK:RAD_E_INVAL;
     }
 }
@@ -57,22 +59,6 @@ extern "C" __declspec(dllexport) int brl_sand_launch(const RadArgs* a,RadStream 
 int main(int argc,char** argv) {
     if(argc!=2) return 2;
     try {
-        Histories test;
-        int32_t b[]={0,2,3}, id[]={7,0}, pos[]={0,1,0}, tok[]={10,11,20};
-        auto ignore=[](int,const auto&){};
-        test.visit(3,2,b,id,pos,tok,ignore);
-        int32_t rev[]={0,7}, next[]={1,2,1}, vals[]={21,22,12};
-        test.visit(3,2,b,rev,next,vals,ignore);
-        sand::require(test.slots[0]==std::vector<int32_t>({20,21,22}) &&
-                      test.slots[7]==std::vector<int32_t>({10,12}),"reorder or rollback");
-        test.visit(3,2,b,rev,pos,tok,ignore);
-        sand::require(test.slots[7]==std::vector<int32_t>({20}),"slot reuse");
-        for(int bad:{0,8,-1}) {
-            int32_t badids[]={0,bad};
-            bool refused=false;
-            try {test.visit(3,2,b,badids,pos,tok,ignore);} catch(const std::runtime_error&){refused=true;}
-            sand::require(refused,"invalid slot accepted");
-        }
         sand::Lookup lookup(argv[1]);
         auto& m=lookup.memory;
         for(int i=0;i<262144;i++)

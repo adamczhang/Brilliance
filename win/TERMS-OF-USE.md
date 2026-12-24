@@ -64,6 +64,7 @@ The full text of each licence is at `/terms/licenses` on this server.
 | NemoChonk Flash 422B-A24B Preview | Mistral 5 Ecosystem Open-Weight License | See below for commercial licensing and notice requirements |
 | Mistral Medium 3.5 | Modified MIT License (Mistral AI) | Yes, below: no rights for a company whose monthly revenue exceeds US$20 million; the attribution and permission notice kept with copies |
 | Ministral 3 3B | Apache 2.0 | None |
+| DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic | Apache 2.0 | None |
 
 Relic-Y2K-20B-Chat is copyright 2026 General Reasoning. Keep the source LICENSE and NOTICE with redistributed copies and identify modifications.
 

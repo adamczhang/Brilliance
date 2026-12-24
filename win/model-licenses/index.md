@@ -42,6 +42,7 @@ operator has replaced them).
 | Ministral 3 3B | Apache 2.0 | `/terms/licenses/apache-2.0` |
 | Ideogram 4.6 Dev (pictures) | Ideogram Non-Commercial Model Agreement, Ideogram, Inc. | `/terms/licenses/ideogram-4.6-non-commercial`. The quantized container's notice is at `/terms/licenses/ideogram-4.6-iq8r-v4-notice`. |
 | Qwen-Image 2.1 (pictures) | Qwen RESEARCH LICENSE AGREEMENT, Hangzhou Tongyi Laboratory Technology Co., Ltd. (non-commercial) | `/terms/licenses/qwen-research`. Its notice: "Qwen is licensed under the Qwen RESEARCH LICENSE AGREEMENT, Copyright (c) 2026 Hangzhou Tongyi Laboratory Technology Co., Ltd. All Rights Reserved." The container is a modified copy: its linear weights are re-encoded as rotated int8 |
+| DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic | Apache 2.0 | `/terms/licenses/apache-2.0` |
 
 The texts are copied from each model's repository on Hugging Face. Apache 2.0 is the Apache
 Software Foundation's text, the same for each model that uses it; Qwen3.8-27B's repository adds

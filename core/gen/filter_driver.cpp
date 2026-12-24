@@ -352,6 +352,16 @@ const RadBatch* FilterDriver::batch_for(int rank) const {
     return &out_[(size_t)rank];
 }
 
+bool FilterDriver::staged(Staged* s) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    *s = {};
+    s->host = reinterpret_cast<const char*>(in_host_);
+    s->dev = dev_.empty() ? nullptr : static_cast<const char*>(dev_[0]);
+    s->bytes = in_bytes_;
+    if (pass_.tile >= 0) s->used.push_back({ 0, in_bytes_ });
+    return true;
+}
+
 /* Tile `j.next_tile` of the picture: its in_t x in_t pixels from the tile's origin, the picture's
  * edge repeated past its bounds, as 0..1 RGB; for a PRESCALED filter resized up to `tile` (bicubic,
  * clamped to 0..1 after, as the pipeline clamps its prepared tiles); for a RESIZE filter the whole

@@ -6,6 +6,10 @@ Double-click `Brilliance Server.cmd` to see recommended profile names. Choose on
 cards using the [model table](SUPPORT.md#at-a-glance). To choose particular cards, find their PCI bus
 numbers in Device Manager and pass `-Bus`, such as `-Bus 3` or `-Bus 3,9`.
 
+For multi-card profiles, add `-Advise` to compare process layouts without
+loading weights. Check each rank after startup to see whether experts use
+pinned memory, ordinary RAM or disk. See [pinning and streaming](MEMORY.md#4-one-process-a-card).
+
 From the extracted folder, run `"Brilliance Server.cmd" <profile>` in Command Prompt.
 In PowerShell, for example:
 

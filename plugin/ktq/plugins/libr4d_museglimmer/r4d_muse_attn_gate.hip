@@ -118,10 +118,6 @@ __device__ __forceinline__ uint4 wmma_ld_u4(const void* p) {
 
 __device__ __forceinline__ int lane_id() { return (int)(threadIdx.x & 31u); }
 
-__device__ __forceinline__ float shfl_xor(float v, int m) {
-    return __int_as_float(__builtin_amdgcn_ds_bpermute((lane_id() ^ m) << 2, __float_as_int(v)));
-}
-
 __device__ __forceinline__ int shfl_up(int v, int d) {
     const int l = lane_id();
     return __builtin_amdgcn_ds_bpermute((l >= d ? l - d : l) << 2, v);
@@ -129,18 +125,6 @@ __device__ __forceinline__ int shfl_up(int v, int d) {
 
 __device__ __forceinline__ float readlane(float v, int l) {
     return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), l));
-}
-
-__device__ __forceinline__ float wave_max(float v) {
-#pragma unroll
-    for (int d = 16; d >= 1; d >>= 1) v = __builtin_fmaxf(v, shfl_xor(v, d));
-    return v;
-}
-
-__device__ __forceinline__ float wave_sum(float v) {
-#pragma unroll
-    for (int d = 16; d >= 1; d >>= 1) v += shfl_xor(v, d);
-    return v;
 }
 
 __device__ __forceinline__ float ex2(float x) {
@@ -215,7 +199,7 @@ __device__ __forceinline__ void reduce_scatter(float (&v)[N], int lane) {
             const float lo = v[i], hi = v[i + H];
             const float keep = up ? hi : lo;
             const float send = up ? lo : hi;
-            v[i] = keep + shfl_xor(send, H);
+            v[i] = keep + r4d_xor_lane<H>(send);
         }
         reduce_scatter<H / 2, N>(v, lane);
     }
@@ -230,6 +214,7 @@ struct MuseAttnArgs {
     const float*         kdes;
     const float*         vdes;
     const uint16_t*      gate;   long long g_rs, g_hs;
+    const uint16_t*      suh;
     uint16_t*            out;    long long o_rs, o_hs;
     const int*           tpar;
     float*               part;
@@ -245,7 +230,7 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
                           int& s_out, int& lt_out) {
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     if (tid == 0) { s_res[0] = -1; s_res[1] = 0; }
-    __syncthreads();
+    lds_barrier();
     int base = 0;
     for (int c0 = 0; c0 < n_seq; c0 += kThreads) {
         const int s = c0 + tid;
@@ -260,7 +245,7 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
             if (lane >= d) x += y;
         }
         if (lane == 31) s_scan[wave] = x;
-        __syncthreads();
+        lds_barrier();
         int before = 0, total = 0;
         for (int w = 0; w < kWaves; ++w) {
             const int v = s_scan[w];
@@ -273,14 +258,14 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
             s_res[1] = tile - (incl - nt);
         }
         base += total;
-        __syncthreads();
+        lds_barrier();
         if (s_res[0] >= 0 || base > tile) break;
     }
     s_out = s_res[0];
     lt_out = s_res[1];
 }
 
-template <int GQA, int KV8, bool TREE, bool GATED>
+template <int GQA, int KV8, bool TREE, bool GATED, bool ROT = false>
 __device__ __forceinline__ void attn_body(MuseAttnArgs A) {
     constexpr int BQ        = kR / GQA;               /* 2 (gqa16), 4 (gqa8) */
     constexpr int ESZ       = KV8 ? 1 : 2;
@@ -325,7 +310,7 @@ __device__ __forceinline__ void attn_body(MuseAttnArgs A) {
         if (A.tpar) {
             const int nst = imin(qlen, 64);
             for (int r = tid; r < nst; r += kThreads) s_tpar[r] = A.tpar[tokb + r];
-            __syncthreads();
+            lds_barrier();
         }
     }
 
@@ -426,11 +411,11 @@ __device__ __forceinline__ void attn_body(MuseAttnArgs A) {
     const unsigned char* sb = (const unsigned char*)s_kv;
     if (kt_lo < kt_hi) fetch(kt_lo);
     for (int kt = kt_lo; kt < kt_hi; ++kt) {
-        __syncthreads();
+        lds_barrier();
 #pragma unroll
         for (int i = 0; i < NPT; ++i) s_kv[tid + i * kThreads] = pre[i];
         const bool ok0 = pre_ok[0], ok1 = pre_ok[NB - 1];
-        __syncthreads();
+        lds_barrier();
         const int k0 = lo_a + kt * kBK;
         if (kt + 1 < kt_hi) fetch(kt + 1);
 
@@ -462,11 +447,11 @@ __device__ __forceinline__ void attn_body(MuseAttnArgs A) {
             if (window > 0)
                 vis = vis && (wpq - kk < window) && (causal || kk - wpq < window);
             const float sv = vis ? sc[0] : -__builtin_inff();
-            const float mn = __builtin_fmaxf(m[i], wave_max(sv));
+            const float mn = __builtin_fmaxf(m[i], r4d_wave_max(sv));
             if (mn == -__builtin_inff()) return;
             const float corr = ex2(m[i] - mn);
             const float p    = vis ? ex2(sv - mn) : 0.0f;
-            l[i] = l[i] * corr + wave_sum(p);
+            l[i] = l[i] * corr + r4d_wave_sum(p);
 #pragma unroll
             for (int e = 0; e < kEL; ++e) o[i][e] *= corr;
 #pragma unroll
@@ -500,7 +485,13 @@ __device__ __forceinline__ void attn_body(MuseAttnArgs A) {
                 const uint16_t* gp = A.gate + (long long)(tok0 + p) * A.g_rs +
                                      (long long)(kh * GQA + g) * A.g_hs;
                 const uint2 gw = *(const uint2*)(gp + lane * 4);
-                *(uint2*)(op + lane * 4) = gate_pack4(aout, gw);
+                const uint2 gh = gate_pack4(aout, gw);
+                if constexpr (ROT) {
+                    const uint2 sr = *(const uint2*)(A.suh + (long long)(kh * GQA + g) * kHD + lane * 4);
+                    *(uint2*)(op + lane * 4) = r4d_rotate128_bf16_x4(gh, sr, lane);
+                } else {
+                    *(uint2*)(op + lane * 4) = gh;
+                }
             } else {
                 *(uint2*)(op + lane * 4) = pack4(aout);
             }
@@ -516,7 +507,7 @@ __device__ __forceinline__ void attn_body(MuseAttnArgs A) {
 }
 
 /* ---- Chained split-KV WMMA fast path (GQA in {16, 8}, head_dim=128, block_size=16, NS=1) ---- */
-template <int GQA, int KV8, bool TREE, bool GATED>
+template <int GQA, int KV8, bool TREE, bool GATED, bool ROT = false>
 __device__ __forceinline__ void attn_wmma_body(MuseAttnArgs A) {
     static_assert(GQA == 16 || GQA == 8, "WMMA path supports GQA 16 and 8");
     constexpr int kWBQ = kWR / GQA;                     /* 8 (GQA=16) or 16 (GQA=8) positions/WG */
@@ -857,33 +848,113 @@ __device__ __forceinline__ void attn_wmma_body(MuseAttnArgs A) {
         }
     }
 
-    if (!rval) return;
     const float lt2 = l + r4d_xor_lane<16>(l);
     if (A.n_split == 1) {
-        const float inv = lt2 > 0.0f ? vds / lt2 : 0.0f;
-        uint16_t* op = A.out + (long long)(tok0 + p) * A.o_rs +
+        const float inv = (rval && lt2 > 0.0f) ? vds / lt2 : 0.0f;
+        uint16_t* op = A.out + (long long)(tok0 + (rval ? p : 0)) * A.o_rs +
                        (long long)(kh * GQA + g) * A.o_hs + 8 * h;
         const uint16_t* gp = GATED
-            ? (A.gate + (long long)(tok0 + p) * A.g_rs + (long long)(kh * GQA + g) * A.g_hs + 8 * h)
+            ? (A.gate + (long long)(tok0 + (rval ? p : 0)) * A.g_rs +
+               (long long)(kh * GQA + g) * A.g_hs + 8 * h)
             : nullptr;
+        if constexpr (ROT) {
+            static_assert(GATED, "ROT requires GATED");
+            const uint16_t* sp = A.suh + (long long)(kh * GQA + g) * kHD + 8 * h;
 #pragma unroll
-        for (int mc = 0; mc < kHD / 16; ++mc) {
-            float a0[4] = { oacc[mc][0] * inv, oacc[mc][1] * inv,
-                            oacc[mc][2] * inv, oacc[mc][3] * inv };
-            float a1[4] = { oacc[mc][4] * inv, oacc[mc][5] * inv,
-                            oacc[mc][6] * inv, oacc[mc][7] * inv };
-            if constexpr (GATED) {
-                const uint4 gw = *reinterpret_cast<const uint4*>(gp + mc * 16);
-                const uint2 lo2 = gate_pack4(a0, make_uint2(gw.x, gw.y));
-                const uint2 hi2 = gate_pack4(a1, make_uint2(gw.z, gw.w));
-                *reinterpret_cast<uint4*>(op + mc * 16) = make_uint4(lo2.x, lo2.y, hi2.x, hi2.y);
-            } else {
-                const uint2 lo2 = pack4(a0);
-                const uint2 hi2 = pack4(a1);
-                *reinterpret_cast<uint4*>(op + mc * 16) = make_uint4(lo2.x, lo2.y, hi2.x, hi2.y);
+            for (int mc = 0; mc < kHD / 16; ++mc) {
+                if (rval) {
+                    float a0[4] = { oacc[mc][0] * inv, oacc[mc][1] * inv,
+                                    oacc[mc][2] * inv, oacc[mc][3] * inv };
+                    float a1[4] = { oacc[mc][4] * inv, oacc[mc][5] * inv,
+                                    oacc[mc][6] * inv, oacc[mc][7] * inv };
+                    const uint4 gw = *reinterpret_cast<const uint4*>(gp + mc * 16);
+                    const uint4 sw = *reinterpret_cast<const uint4*>(sp + mc * 16);
+                    const uint2 lo2 = gate_pack4(a0, make_uint2(gw.x, gw.y));
+                    const uint2 hi2 = gate_pack4(a1, make_uint2(gw.z, gw.w));
+                    const uint32_t gx[4] = { lo2.x, lo2.y, hi2.x, hi2.y };
+                    const uint32_t sx[4] = { sw.x, sw.y, sw.z, sw.w };
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const uint16_t xb = (uint16_t)(gx[e >> 1] >> (16 * (e & 1)));
+                        const uint16_t sb = (uint16_t)(sx[e >> 1] >> (16 * (e & 1)));
+                        oacc[mc][e] = (float)(_Float16)(bf16_to_f32(xb) *
+                                                        (float)__builtin_bit_cast(_Float16, sb));
+                    }
+                } else {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) oacc[mc][e] = 0.0f;
+                }
+                /* In-register FWHT stages 0..2 (strides 1, 2, 4 across e = 0..7). */
+                {
+                    const float t0 = oacc[mc][0] + oacc[mc][1], t1 = oacc[mc][0] - oacc[mc][1];
+                    const float t2 = oacc[mc][2] + oacc[mc][3], t3 = oacc[mc][2] - oacc[mc][3];
+                    const float t4 = oacc[mc][4] + oacc[mc][5], t5 = oacc[mc][4] - oacc[mc][5];
+                    const float t6 = oacc[mc][6] + oacc[mc][7], t7 = oacc[mc][6] - oacc[mc][7];
+                    const float u0 = t0 + t2, u1 = t1 + t3, u2 = t0 - t2, u3 = t1 - t3;
+                    const float u4 = t4 + t6, u5 = t5 + t7, u6 = t4 - t6, u7 = t5 - t7;
+                    oacc[mc][0] = u0 + u4; oacc[mc][1] = u1 + u5;
+                    oacc[mc][2] = u2 + u6; oacc[mc][3] = u3 + u7;
+                    oacc[mc][4] = u0 - u4; oacc[mc][5] = u1 - u5;
+                    oacc[mc][6] = u2 - u6; oacc[mc][7] = u3 - u7;
+                }
+            }
+            /* Cross-lane FWHT stage 3 (stride 8 across h = lane >> 4 via v_permlanex16). */
+            const float hsgn = h ? -1.0f : 1.0f;
+#pragma unroll
+            for (int mc = 0; mc < kHD / 16; ++mc) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e)
+                    oacc[mc][e] = fmaf(oacc[mc][e], hsgn, r4d_xor_lane<16>(oacc[mc][e]));
+            }
+            /* In-register FWHT stages 4..6 (strides 16, 32, 64 across mc = 0..7). */
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float t0 = oacc[0][e] + oacc[1][e], t1 = oacc[0][e] - oacc[1][e];
+                const float t2 = oacc[2][e] + oacc[3][e], t3 = oacc[2][e] - oacc[3][e];
+                const float t4 = oacc[4][e] + oacc[5][e], t5 = oacc[4][e] - oacc[5][e];
+                const float t6 = oacc[6][e] + oacc[7][e], t7 = oacc[6][e] - oacc[7][e];
+                const float u0 = t0 + t2, u1 = t1 + t3, u2 = t0 - t2, u3 = t1 - t3;
+                const float u4 = t4 + t6, u5 = t5 + t7, u6 = t4 - t6, u7 = t5 - t7;
+                oacc[0][e] = u0 + u4; oacc[1][e] = u1 + u5;
+                oacc[2][e] = u2 + u6; oacc[3][e] = u3 + u7;
+                oacc[4][e] = u0 - u4; oacc[5][e] = u1 - u5;
+                oacc[6][e] = u2 - u6; oacc[7][e] = u3 - u7;
+            }
+            if (rval) {
+                constexpr float kInvSqrt128 = 0.08838834764831845f;
+#pragma unroll
+                for (int mc = 0; mc < kHD / 16; ++mc) {
+                    _Float16 oh[8];
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) oh[e] = (_Float16)(oacc[mc][e] * kInvSqrt128);
+                    uint4 out4;
+                    static_assert(sizeof(oh) == sizeof(out4), "8x fp16 == uint4");
+                    __builtin_memcpy(&out4, oh, sizeof(out4));
+                    *reinterpret_cast<uint4*>(op + mc * 16) = out4;
+                }
+            }
+        } else {
+            if (!rval) return;
+#pragma unroll
+            for (int mc = 0; mc < kHD / 16; ++mc) {
+                float a0[4] = { oacc[mc][0] * inv, oacc[mc][1] * inv,
+                                oacc[mc][2] * inv, oacc[mc][3] * inv };
+                float a1[4] = { oacc[mc][4] * inv, oacc[mc][5] * inv,
+                                oacc[mc][6] * inv, oacc[mc][7] * inv };
+                if constexpr (GATED) {
+                    const uint4 gw = *reinterpret_cast<const uint4*>(gp + mc * 16);
+                    const uint2 lo2 = gate_pack4(a0, make_uint2(gw.x, gw.y));
+                    const uint2 hi2 = gate_pack4(a1, make_uint2(gw.z, gw.w));
+                    *reinterpret_cast<uint4*>(op + mc * 16) = make_uint4(lo2.x, lo2.y, hi2.x, hi2.y);
+                } else {
+                    const uint2 lo2 = pack4(a0);
+                    const uint2 hi2 = pack4(a1);
+                    *reinterpret_cast<uint4*>(op + mc * 16) = make_uint4(lo2.x, lo2.y, hi2.x, hi2.y);
+                }
             }
         }
     } else {
+        if (!rval) return;
         const long long slot = (((long long)tile * A.kv_heads + kh) * A.n_split + z) * kWR + r;
         float* pp = A.part + slot * (kHD + 4);
         if (h == 0) { pp[kHD] = m; pp[kHD + 1] = lt2; }
@@ -899,7 +970,7 @@ __device__ __forceinline__ void attn_wmma_body(MuseAttnArgs A) {
     }
 }
 
-template <int GQA, bool GATED, int R_TILE = kR>
+template <int GQA, bool GATED, int R_TILE = kR, bool ROT = false>
 __device__ __forceinline__ void merge_body(MuseAttnArgs A) {
     const int tile = (int)blockIdx.x, kh = (int)blockIdx.y;
     const int lane = lane_id(), wave = (int)(threadIdx.x >> 5);
@@ -921,13 +992,13 @@ __device__ __forceinline__ void merge_body(MuseAttnArgs A) {
             const float* pp = A.part + (base + (long long)(lane + 32) * R_TILE) * (kHD + 4);
             m1 = pp[kHD]; l1 = pp[kHD + 1];
         }
-        const float mt = wave_max(__builtin_fmaxf(m0, m1));
+        const float mt = r4d_wave_max(__builtin_fmaxf(m0, m1));
         if (mt == ninf) {
             *(uint2*)(op + lane * 4) = make_uint2(0u, 0u);
             continue;
         }
         const float w0  = ex2(m0 - mt), w1 = ex2(m1 - mt);
-        const float lt  = wave_sum(__builtin_fmaf(l0, w0, l1 * w1));
+        const float lt  = r4d_wave_sum(__builtin_fmaf(l0, w0, l1 * w1));
         const float inv = lt > 0.0f ? 1.0f / lt : 0.0f;
 
         float acc[kEL] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -985,43 +1056,49 @@ __device__ __forceinline__ void merge_body(MuseAttnArgs A) {
             const uint16_t* gp = A.gate + (long long)(tok0 + p) * A.g_rs +
                                  (long long)(kh * GQA + g) * A.g_hs;
             const uint2 gw = *(const uint2*)(gp + lane * 4);
-            *(uint2*)(op + lane * 4) = gate_pack4(aout, gw);
+            const uint2 gh = gate_pack4(aout, gw);
+            if constexpr (ROT) {
+                const uint2 sr = *(const uint2*)(A.suh + (long long)(kh * GQA + g) * kHD + lane * 4);
+                *(uint2*)(op + lane * 4) = r4d_rotate128_bf16_x4(gh, sr, lane);
+            } else {
+                *(uint2*)(op + lane * 4) = gh;
+            }
         } else {
             *(uint2*)(op + lane * 4) = pack4(aout);
         }
     }
 }
 
-template <int GQA, int KV8, bool TREE, bool GATED>
+template <int GQA, int KV8, bool TREE, bool GATED, bool ROT = false>
 __global__ __launch_bounds__(kThreads) void muse_attn_kernel(MuseAttnArgs A) {
-    attn_body<GQA, KV8, TREE, GATED>(A);
+    attn_body<GQA, KV8, TREE, GATED, ROT>(A);
 }
-template <int GQA, int KV8, bool TREE, bool GATED>
+template <int GQA, int KV8, bool TREE, bool GATED, bool ROT = false>
 __global__ __launch_bounds__(kThreads) void r4dchain_muse_attn(MuseAttnArgs A) {
     r4d_chain_wait();
-    attn_body<GQA, KV8, TREE, GATED>(A);
+    attn_body<GQA, KV8, TREE, GATED, ROT>(A);
     r4d_chain_done();
 }
 
-template <int GQA, int KV8, bool TREE, bool GATED>
+template <int GQA, int KV8, bool TREE, bool GATED, bool ROT = false>
 __global__ __launch_bounds__(kThreads) void muse_attn_wmma_kernel(MuseAttnArgs A) {
-    attn_wmma_body<GQA, KV8, TREE, GATED>(A);
+    attn_wmma_body<GQA, KV8, TREE, GATED, ROT>(A);
 }
-template <int GQA, int KV8, bool TREE, bool GATED>
+template <int GQA, int KV8, bool TREE, bool GATED, bool ROT = false>
 __global__ __launch_bounds__(kThreads) void r4dchain_muse_attn_wmma(MuseAttnArgs A) {
     r4d_chain_wait();
-    attn_wmma_body<GQA, KV8, TREE, GATED>(A);
+    attn_wmma_body<GQA, KV8, TREE, GATED, ROT>(A);
     r4d_chain_done();
 }
 
-template <int GQA, bool GATED, int R_TILE = kR>
+template <int GQA, bool GATED, int R_TILE = kR, bool ROT = false>
 __global__ __launch_bounds__(kThreads) void muse_merge_kernel(MuseAttnArgs A) {
-    merge_body<GQA, GATED, R_TILE>(A);
+    merge_body<GQA, GATED, R_TILE, ROT>(A);
 }
-template <int GQA, bool GATED, int R_TILE = kR>
+template <int GQA, bool GATED, int R_TILE = kR, bool ROT = false>
 __global__ __launch_bounds__(kThreads) void r4dchain_muse_merge(MuseAttnArgs A) {
     r4d_chain_wait();
-    merge_body<GQA, GATED, R_TILE>(A);
+    merge_body<GQA, GATED, R_TILE, ROT>(A);
     r4d_chain_done();
 }
 
@@ -1087,27 +1164,30 @@ static int env_attn_wmma() {
     return 1;
 }
 
-template <int GQA, int KV8, bool TREE, bool GATED>
+template <int GQA, int KV8, bool TREE, bool GATED, bool ROT = false>
 static int launch_muse_attn(const RadArgs* a, RadStream stream) {
+    static_assert(!ROT || GATED, "ROT requires GATED");
     constexpr int BQ     = kR / GQA;
     constexpr int ESZ    = KV8 ? 1 : 2;
     constexpr int SLOT_E = 2 * kHD + (KV8 ? 4 : 0);
-    constexpr int kMinOpds = 8 + (GATED ? 1 : 0) + (TREE ? 1 : 0);
+    constexpr int kMinOpds = 8 + (GATED ? 1 : 0) + (TREE ? 1 : 0) + (ROT ? 1 : 0);
     if (!a || a->n_t < kMinOpds) return R4D_NO(RAD_E_INVAL);
 
-    const RadTensor* q  = r4d_opt(a, 0);
-    const RadTensor* kv = r4d_opt(a, 1);
-    const RadTensor* bt = r4d_opt(a, 2);
-    const RadTensor* su = r4d_opt(a, 3);
-    const RadTensor* kd = r4d_opt(a, 4);
-    const RadTensor* vd = r4d_opt(a, 5);
-    const RadTensor* cu = r4d_opt(a, 6);
-    const RadTensor* gt = GATED ? r4d_opt(a, 7) : nullptr;
-    const RadTensor* o  = r4d_opt(a, GATED ? 8 : 7);
-    const RadTensor* tp = TREE ? r4d_opt(a, GATED ? 9 : 8) : nullptr;
+    const RadTensor* q   = r4d_opt(a, 0);
+    const RadTensor* kv  = r4d_opt(a, 1);
+    const RadTensor* bt  = r4d_opt(a, 2);
+    const RadTensor* su  = r4d_opt(a, 3);
+    const RadTensor* kd  = r4d_opt(a, 4);
+    const RadTensor* vd  = r4d_opt(a, 5);
+    const RadTensor* cu  = r4d_opt(a, 6);
+    const RadTensor* gt  = GATED ? r4d_opt(a, 7) : nullptr;
+    const RadTensor* o   = r4d_opt(a, GATED ? 8 : 7);
+    const RadTensor* tp  = TREE ? r4d_opt(a, GATED ? 9 : 8) : nullptr;
+    const RadTensor* suh = ROT ? r4d_opt(a, TREE ? 10 : 9) : nullptr;
     if (!q || !kv || !bt || !su || !o) return R4D_NO(RAD_E_INVAL);
     if (GATED && (!gt || !gt->data)) return R4D_NO(RAD_E_INVAL);
     if (TREE && (!tp || !tp->data)) return R4D_NO(RAD_E_INVAL);
+    if (ROT && (!suh || !suh->data)) return R4D_NO(RAD_E_INVAL);
 
     const long long causal = r4d_geti_or(a, "causal", 1);
     if (r4d_geti_or(a, "head_dim", kHD) != kHD || r4d_geti_or(a, "gqa", GQA) != GQA ||
@@ -1118,8 +1198,10 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
     const long long window = r4d_geti_or(a, "window", 0);
     if (window < 0 || window > (1ll << 30)) return R4D_NO(RAD_E_SHAPE);
 
-    if (q->dtype != RAD_BF16 || o->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (q->dtype != RAD_BF16 || o->dtype != (uint32_t)(ROT ? RAD_F16 : RAD_BF16))
+        return R4D_NO(RAD_E_DTYPE);
     if (GATED && gt->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (ROT && (suh->dtype != RAD_F16 || !r4d_contig(suh))) return R4D_NO(RAD_E_DTYPE);
     if (kv->dtype != (uint32_t)(KV8 ? RAD_I8 : RAD_BF16)) return R4D_NO(RAD_E_DTYPE);
     if (bt->dtype != RAD_I32 || su->dtype != RAD_I32 || (cu && cu->dtype != RAD_I32))
         return R4D_NO(RAD_E_DTYPE);
@@ -1136,9 +1218,22 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
     int64_t rows = 0, q_rs = 0, q_hs = 0;
     int64_t grows = 0, g_rs = 0, g_hs = 0;
     int64_t orows = 0, o_rs = 0, o_hs = 0;
-    if (!head_view(q, qh, kHD, &rows, &q_rs, &q_hs) ||
-        !head_view(o, qh, kHD, &orows, &o_rs, &o_hs))
+    if (!head_view(q, qh, kHD, &rows, &q_rs, &q_hs))
         return R4D_NO(RAD_E_SHAPE);
+    if constexpr (ROT) {
+        /* aq_f16 may have row stride wider than q_dim (shared multi-plane buffer). */
+        if (o->rank == 2 && o->stride[1] == 1 && o->shape[1] >= qh * kHD && o->stride[0] >= qh * kHD) {
+            orows = o->shape[0];
+            o_rs  = o->stride[0];
+            o_hs  = kHD;
+        } else if (!head_view(o, qh, kHD, &orows, &o_rs, &o_hs)) {
+            return R4D_NO(RAD_E_SHAPE);
+        }
+        if (r4d_numel(suh) != qh * kHD) return R4D_NO(RAD_E_SHAPE);
+    } else {
+        if (!head_view(o, qh, kHD, &orows, &o_rs, &o_hs))
+            return R4D_NO(RAD_E_SHAPE);
+    }
     if (GATED && !head_view(gt, qh, kHD, &grows, &g_rs, &g_hs))
         return R4D_NO(RAD_E_SHAPE);
     if ((GATED && grows < rows) || orows < rows) return R4D_NO(RAD_E_SHAPE);
@@ -1167,6 +1262,8 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
         return R4D_NO(RAD_E_ALIGN);
     if (GATED && (!rad_ptr_aligned(gt->data, 8) || ((g_rs | g_hs) & 3) != 0))
         return R4D_NO(RAD_E_ALIGN);
+    if (ROT && (!rad_ptr_aligned(suh->data, 8) || !rad_ptr_aligned(o->data, 16) || (o_rs & 7) != 0))
+        return R4D_NO(RAD_E_ALIGN);
     if (!rad_ptr_aligned(kv->data, 16) ||
         ((kv->stride[0] * ESZ) & 15) != 0 || ((kv->stride[1] * ESZ) & 15) != 0)
         return R4D_NO(RAD_E_ALIGN);
@@ -1187,7 +1284,8 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
     const bool wmma_aligned =
         rad_ptr_aligned(q->data, 16) && rad_ptr_aligned(o->data, 16) &&
         ((q_rs | q_hs | o_rs | o_hs) & 7) == 0 &&
-        (!GATED || (rad_ptr_aligned(gt->data, 16) && ((g_rs | g_hs) & 7) == 0));
+        (!GATED || (rad_ptr_aligned(gt->data, 16) && ((g_rs | g_hs) & 7) == 0)) &&
+        (!ROT || rad_ptr_aligned(suh->data, 16));
     const int64_t span_est = window > 0 ? window + kWBQ_G
                                         : r4d_geti_or(a, "max_ctx", max_blocks * 16);
     const bool use_wmma =
@@ -1252,6 +1350,7 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
     A.gate    = GATED ? (const uint16_t*)gt->data : nullptr;
     A.g_rs    = GATED ? g_rs : 0;
     A.g_hs    = GATED ? g_hs : 0;
+    A.suh     = ROT ? (const uint16_t*)suh->data : nullptr;
     A.out     = (uint16_t*)o->data;              A.o_rs  = o_rs;  A.o_hs  = o_hs;
     A.tpar    = TREE ? (const int*)tp->data : nullptr;
     A.part    = ns > 1 ? (float*)a->scratch : nullptr;
@@ -1271,28 +1370,28 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
     if constexpr (GQA == 16 || GQA == 8) {
         if (use_wmma) {
             int rc = chain
-                ? R4D_EMIT(stream, (r4dchain_muse_attn_wmma<GQA, KV8, TREE, GATED>), grid, dim3(kThreads), 0, A)
-                : R4D_EMIT(stream, (muse_attn_wmma_kernel<GQA, KV8, TREE, GATED>),   grid, dim3(kThreads), 0, A);
+                ? R4D_EMIT(stream, (r4dchain_muse_attn_wmma<GQA, KV8, TREE, GATED, ROT>), grid, dim3(kThreads), 0, A)
+                : R4D_EMIT(stream, (muse_attn_wmma_kernel<GQA, KV8, TREE, GATED, ROT>),   grid, dim3(kThreads), 0, A);
             if (rc != RAD_OK) return rc;
             if (ns > 1) {
                 const dim3 mgrid((uint32_t)nt, (uint32_t)kvh);
                 rc = chain
-                    ? R4D_EMIT(stream, (r4dchain_muse_merge<GQA, GATED, kWR>), mgrid, dim3(kThreads), 0, A)
-                    : R4D_EMIT(stream, (muse_merge_kernel<GQA, GATED, kWR>),   mgrid, dim3(kThreads), 0, A);
+                    ? R4D_EMIT(stream, (r4dchain_muse_merge<GQA, GATED, kWR, ROT>), mgrid, dim3(kThreads), 0, A)
+                    : R4D_EMIT(stream, (muse_merge_kernel<GQA, GATED, kWR, ROT>),   mgrid, dim3(kThreads), 0, A);
             }
             return rc;
         }
     }
 
     int rc = chain
-        ? R4D_EMIT(stream, (r4dchain_muse_attn<GQA, KV8, TREE, GATED>), grid, dim3(kThreads), 0, A)
-        : R4D_EMIT(stream, (muse_attn_kernel<GQA, KV8, TREE, GATED>),   grid, dim3(kThreads), 0, A);
+        ? R4D_EMIT(stream, (r4dchain_muse_attn<GQA, KV8, TREE, GATED, ROT>), grid, dim3(kThreads), 0, A)
+        : R4D_EMIT(stream, (muse_attn_kernel<GQA, KV8, TREE, GATED, ROT>),   grid, dim3(kThreads), 0, A);
     if (rc != RAD_OK) return rc;
     if (ns > 1) {
         const dim3 mgrid((uint32_t)nt, (uint32_t)kvh);
         rc = chain
-            ? R4D_EMIT(stream, (r4dchain_muse_merge<GQA, GATED, kR>), mgrid, dim3(kThreads), 0, A)
-            : R4D_EMIT(stream, (muse_merge_kernel<GQA, GATED, kR>),   mgrid, dim3(kThreads), 0, A);
+            ? R4D_EMIT(stream, (r4dchain_muse_merge<GQA, GATED, kR, ROT>), mgrid, dim3(kThreads), 0, A)
+            : R4D_EMIT(stream, (muse_merge_kernel<GQA, GATED, kR, ROT>),   mgrid, dim3(kThreads), 0, A);
     }
     return rc;
 }
@@ -1317,6 +1416,20 @@ extern "C" int r4d_rad_muse_attn_paged_gate_gqa8_i8(const RadArgs* a, RadStream 
     return muse_attn::launch_muse_attn<8, 1, false, true>(a, s);
 }
 
+/* Trunk fused sigmoid-gate + suh + FWHT128 -> aq_f16 attention (gqa=16 TP1/TP2, gqa=8 TP4). */
+extern "C" int r4d_rad_muse_attn_paged_gate_rot_gqa16_bf16(const RadArgs* a, RadStream s) {
+    return muse_attn::launch_muse_attn<16, 0, false, true, true>(a, s);
+}
+extern "C" int r4d_rad_muse_attn_paged_gate_rot_gqa16_i8(const RadArgs* a, RadStream s) {
+    return muse_attn::launch_muse_attn<16, 1, false, true, true>(a, s);
+}
+extern "C" int r4d_rad_muse_attn_paged_gate_rot_gqa8_bf16(const RadArgs* a, RadStream s) {
+    return muse_attn::launch_muse_attn<8, 0, false, true, true>(a, s);
+}
+extern "C" int r4d_rad_muse_attn_paged_gate_rot_gqa8_i8(const RadArgs* a, RadStream s) {
+    return muse_attn::launch_muse_attn<8, 1, false, true, true>(a, s);
+}
+
 /* Trunk fused sigmoid-gate DFlash-2 tree verify attention (gqa=16 TP1/TP2, gqa=8 TP4). */
 extern "C" int r4d_rad_muse_attn_paged_gate_tree_gqa16_bf16(const RadArgs* a, RadStream s) {
     return muse_attn::launch_muse_attn<16, 0, true, true>(a, s);
@@ -1329,6 +1442,20 @@ extern "C" int r4d_rad_muse_attn_paged_gate_tree_gqa8_bf16(const RadArgs* a, Rad
 }
 extern "C" int r4d_rad_muse_attn_paged_gate_tree_gqa8_i8(const RadArgs* a, RadStream s) {
     return muse_attn::launch_muse_attn<8, 1, true, true>(a, s);
+}
+
+/* Trunk fused sigmoid-gate + suh + FWHT128 -> aq_f16 tree verify attention (gqa=16/8). */
+extern "C" int r4d_rad_muse_attn_paged_gate_tree_rot_gqa16_bf16(const RadArgs* a, RadStream s) {
+    return muse_attn::launch_muse_attn<16, 0, true, true, true>(a, s);
+}
+extern "C" int r4d_rad_muse_attn_paged_gate_tree_rot_gqa16_i8(const RadArgs* a, RadStream s) {
+    return muse_attn::launch_muse_attn<16, 1, true, true, true>(a, s);
+}
+extern "C" int r4d_rad_muse_attn_paged_gate_tree_rot_gqa8_bf16(const RadArgs* a, RadStream s) {
+    return muse_attn::launch_muse_attn<8, 0, true, true, true>(a, s);
+}
+extern "C" int r4d_rad_muse_attn_paged_gate_tree_rot_gqa8_i8(const RadArgs* a, RadStream s) {
+    return muse_attn::launch_muse_attn<8, 1, true, true, true>(a, s);
 }
 
 /* Stock-schema attn_paged_qrow_tree (non-gated fallback for --draft-tree, gqa=16 and gqa=8). */

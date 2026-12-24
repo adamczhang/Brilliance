@@ -78,6 +78,54 @@ struct FleetConfigCheckTestAccess {
     }
 };
 
+/* A runtime adapter's pageable copy asks its broker for room under its own margin. */
+struct FleetHostFloorTestAccess {
+    static void reclaim_host_room_evicts_parked_without_reserving() {
+        const std::string yaml =
+            "models:\n"
+            "  primary:\n    model: /m/primary.rad\n"
+            "  secondary:\n    model: /m/secondary.rad\n"
+            "  pinned:\n    model: /m/pinned.rad\n    pin: true\n";
+        FleetConfig cfg;
+        REQUIRE_EQ(parse(yaml, "reclaim-host-room.yaml", &cfg), RAD_OK);
+        Fleet fleet(cfg);
+        for (const auto& e : cfg.models)
+            fleet.front_.add(e.name, {}, cfg.load_timeout_ms, false);
+
+        Fleet::Model* primary = fleet.find("primary");
+        Fleet::Model* secondary = fleet.find("secondary");
+        Fleet::Model* pinned = fleet.find("pinned");
+        REQUIRE(primary != nullptr && secondary != nullptr && pinned != nullptr);
+        primary->engine = std::make_shared<Engine>(primary->entry.cfg);
+        primary->resident = true;
+        secondary->engine = std::make_shared<Engine>(secondary->entry.cfg);
+        secondary->parked = true;
+        secondary->parked_ns = 10;
+        pinned->engine = std::make_shared<Engine>(pinned->entry.cfg);
+        pinned->parked = true;
+        pinned->parked_ns = 20;
+        pinned->pinned.store(true, std::memory_order_release);
+
+        Fleet::LoadBroker broker;
+        broker.f = &fleet;
+        broker.m = primary;
+
+        /* Already fits with zero margin: returns true without touching parked models. */
+        CHECK(broker.reclaim_host_room(1, 0));
+        CHECK(secondary->engine != nullptr);
+
+        /* Room past what the host has forces eviction of expendable parked models, while keeping
+         * the caller, pinned models and load reservations untouched. */
+        const int64_t huge = (int64_t)1 << 48;
+        CHECK(!broker.reclaim_host_room(huge, (int64_t)4 << 30));
+        CHECK(primary->engine != nullptr);
+        CHECK(pinned->engine != nullptr);
+        CHECK(secondary->engine == nullptr);
+        CHECK_EQ(fleet.host_reserve_.load(), 0);
+        CHECK_EQ(primary->pools_held.load(), 0);
+    }
+};
+
 struct FleetHostFillTestAccess {
     static void fill_waits_for_serving() {
         if (!device_is_host() || !VMem::supported()) {
@@ -253,6 +301,79 @@ struct FleetMemoryTestAccess {
         CHECK_EQ(fleet.host_held(), baseline);
     }
 #endif
+    static void passive_card_status() {
+        if (!device_is_host()) SKIP("needs deterministic host VRAM accounting");
+        FleetConfig config;
+        REQUIRE_EQ(parse("models:\n  a: {model: /m/a.rad}\n", "idle.yaml", &config), RAD_OK);
+        Fleet fleet(config);
+        const std::string dev = radtest::make_tmp_dir("idle-card");
+        std::filesystem::create_directory(dev + "/power");
+        ::write_file(dev + "/gpu_busy_percent", "75\n");
+        RadDeviceProps p{};
+        CHECK_OK(rad_dev_set(0));
+        CHECK_OK(rad_dev_props(0, &p));
+        fleet.cards_ = {0};
+        fleet.inventory_[0] = {p.arch, p.name, dev, p.vram_bytes, "", false};
+
+        /* Even with no model, a different user of the device changes history's free bytes. */
+        const auto before = fleet.status(false)["cards"][0]["free_bytes"].get<int64_t>();
+        constexpr int64_t bytes = 1 << 20;
+        void* page = rad_dev_alloc(bytes, RAD_MEM_DEVICE);
+        REQUIRE(page);
+        const json sample = fleet.status(false)["cards"][0];
+        const auto after = sample["free_bytes"].get<int64_t>();
+        rad_dev_free(page, RAD_MEM_DEVICE);
+        CHECK_EQ(before - after, bytes);
+        CHECK_EQ(sample["used_bytes"].get<int64_t>(), p.vram_bytes - after);
+        CHECK(!sample.contains("process_bytes"));  /* no KFD attribution on the host backend */
+
+        for (const char* state : {"suspending", "suspended"}) {
+            ::write_file(dev + "/power/runtime_status", state);
+            const json card = fleet.status()["cards"][0];
+            CHECK(card["suspended"].get<bool>());
+            CHECK_EQ(card["busy"].get<double>(), 0.0);
+            CHECK_EQ(card["free_bytes"].get<int64_t>(), before);
+        }
+        ::write_file(dev + "/power/runtime_status", "active");
+#if !defined(_WIN32)   /* Brilliance: Windows reads the busy share through ADL, not sysfs */
+        CHECK_EQ(fleet.status()["cards"][0]["busy"].get<double>(), 0.75);
+#endif
+    }
+
+    /* A load on another card can temporarily prevent the last unload from trimming. Its
+     * eventual placement must not cause a retry to tear down a new resident's card. */
+    static void deferred_reclaim() {
+        FleetConfig config;
+        REQUIRE_EQ(parse("models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n",
+                         "reclaim.yaml", &config), RAD_OK);
+        Fleet fleet(config);
+        auto* a = fleet.find("a");
+        auto* b = fleet.find("b");
+        REQUIRE(a && b);
+        b->op.store(Fleet::kLoad);
+        a->engine = std::make_shared<Engine>(a->entry.cfg);
+        a->cards = {0};
+        REQUIRE(fleet.unload(*a, 0, "last engine leaves during another load"));
+        fleet.reclaim_tick();
+        CHECK(fleet.pending_reclaim_.count(0));
+        b->engine = std::make_shared<Engine>(b->entry.cfg);
+        b->cards = {0};
+        b->op.store(Fleet::kIdle);
+        CHECK(!fleet.card_quiet(0, nullptr));
+        fleet.reclaim_tick();
+        CHECK(fleet.pending_reclaim_.empty());
+        b->parked = true;
+        CHECK(fleet.card_quiet(0, nullptr));
+        CHECK(!fleet.card_empty(0, nullptr));
+        a->op.store(Fleet::kUnload);
+        REQUIRE(fleet.unload(*b, 0, "concurrent unload"));
+        CHECK(fleet.pending_reclaim_.count(0));
+        a->op.store(Fleet::kIdle);
+        fleet.reclaim_tick();
+        CHECK(fleet.pending_reclaim_.empty());
+        CHECK(fleet.card_empty(0, nullptr));
+    }
+
     static void exercise() {
         const std::string original = "models:\n  primary:\n    model: /m/primary.rad\n  secondary:\n    model: /m/secondary.rad\n";
         FleetConfig config;
@@ -838,6 +959,9 @@ TEST(fleet_host_reservations_restore_room_in_either_load_order) {
 }
 #endif
 
+TEST(reclaim_host_room_evicts_parked_without_reserving) {
+    rad::fleet::FleetHostFloorTestAccess::reclaim_host_room_evicts_parked_without_reserving();
+}
 TEST(automatic_host_fill_waits_for_active_responses_then_resumes_when_idle) {
     rad::fleet::FleetHostFillTestAccess::fill_waits_for_serving();
 }
@@ -849,6 +973,12 @@ TEST(load_cancel_drops_queue_respects_demand_and_suppresses_retry_on_shutdown) {
 }
 TEST(orphan_keeps_busy_exclusive_partner_and_abandoned_restore_stays_parked) {
     rad::fleet::FleetSwapHoldTestAccess::orphan_keeps_busy();
+}
+TEST(idle_history_tracks_vram_and_skips_sensors_during_suspend) {
+    rad::fleet::FleetMemoryTestAccess::passive_card_status();
+}
+TEST(deferred_card_reclaim_rechecks_ownership_after_concurrent_operations) {
+    rad::fleet::FleetMemoryTestAccess::deferred_reclaim();
 }
 TEST(refused_unload_preserves_fleet_ownership_and_reload_configuration) {
     rad::fleet::FleetMemoryTestAccess::exercise();

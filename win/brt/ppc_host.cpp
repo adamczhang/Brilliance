@@ -172,7 +172,7 @@ int run(int argc, char** argv) {
         return 2;
     }
     for (const char* key : {rad::ppc::kEnvJob, rad::ppc::kEnvRank, rad::ppc::kEnvWorld,
-                            rad::ppc::kEnvSupervisor, "RADIANCE_PIPE_STAGE", "RADIANCE_PIPE_REQUIRED"}) {
+                            rad::ppc::kEnvSupervisor, rad::ppc::kEnvRankCard, "RADIANCE_PIPE_STAGE", "RADIANCE_PIPE_REQUIRED"}) {
         if (std::getenv(key)) {
             RAD_ERR("brt-ppc-host refuses an inherited rank or pipeline role (%s)", key);
             return 2;
@@ -208,8 +208,8 @@ int run(int argc, char** argv) {
         RAD_ERR("%s: this build does not act on %s yet", path.c_str(), unsupported.c_str());
         return 2;
     }
-    if (fleet.models.size() != 1 || !fleet.virtuals.empty()) {
-        RAD_ERR("brt-ppc-host requires one real model and no virtual models");
+    if (bound && (fleet.models.size() != 1 || !fleet.virtuals.empty())) {
+        RAD_ERR("brt-ppc-host's bound launch requires one real model and no virtual models");
         return 2;
     }
     const auto& entry = fleet.models.front();
@@ -223,31 +223,28 @@ int run(int argc, char** argv) {
     // The launcher can enable PPC on an otherwise threaded YAML profile.
     // Freeze the effective value on both sides before computing identities.
     if (bound) cfg.process_per_card = true;
-    if (id::default_hybrid_off(cfg)) RAD_INFO("%s", id::kHybridOff);
     const bool matrix = bound && id::layout(cfg);
     if (bound && !id::supports_binding(cfg)) {
         RAD_ERR("brt-ppc-host bound launch requires DS1214 with its template or a supported TP4 profile");
         return 2;
     }
     // Attribute check here. Bound launches later guard model metadata without reading weights.
-    if (!entry.preloads(1) || cfg.ppc_rank != -1 || cfg.debug_graph || !cfg.prefill_model.empty() ||
-        !rad::os::is_file(cfg.model)) {
-        RAD_ERR("brt-ppc-host requires a preloaded local model file without graph dump or prefill handoff");
+    if (bound && (!entry.preloads(1) || cfg.ppc_rank != -1 || cfg.debug_graph ||
+                  !cfg.prefill_model.empty() || !rad::os::is_file(cfg.model))) {
+        RAD_ERR("brt-ppc-host's bound launch requires a preloaded local model file without graph dump or "
+                "prefill handoff");
         return 2;
     }
-    // Registry::scan_options goes through dlopen even for declarations. Never
-    // load a rank plugin in this process or silently ignore its settings.
-    if (!matrix && !cfg.plugin_options.empty()) {
-        RAD_ERR("brt-ppc-host cannot validate plugin-options without loading rank plugins");
+    // The plugin options are checked against what the plugins declare, which means loading them. This
+    // process stays free of device libraries, so each rank checks them before it loads its model.
+    if (bound && !matrix && !cfg.plugin_options.empty()) {
+        RAD_ERR("brt-ppc-host's bound launch cannot validate plugin-options without loading rank plugins");
         return 2;
     }
-    // The reviewed Looper settings are validated against the pinned
-    // plugins by each child. Keep the host free of device libraries.
-    if (!matrix && rad::fleet::check_plugin_options(fleet, false) != RAD_OK) return 2;
     if (!hip_absent("prelaunch")) return 2;
     // supervise_impl performs config_refusals before probing and owns the entire job.
     char* child_argv[] = {argv[0], argv[1], path.data(), nullptr};
-    return rad::ppc::supervise_staged(argc, child_argv, cfg, path, bound ? &files : nullptr);
+    return rad::ppc::supervise_staged(argc, child_argv, rad::fleet::job_configs(fleet), path, bound ? &files : nullptr);
 }
 
 }  // namespace

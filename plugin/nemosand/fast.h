@@ -1,8 +1,10 @@
-// TP2 runtime. Two prepare instances and two injection instances share one group.
-// The gather worker reads device-produced metadata only after the rank-zero event completes.
+// TP2 and TP4 runtime. A prepare and an injection instance per rank share one group; under one process
+// per card a group holds its process's own rank alone (dispatch.h).
+// The gather worker reads device-produced metadata only after the leading rank's event completes.
 #pragma once
 #include "lookup.h"
 #include "history.h"
+#include "dispatch.h"
 #include <mutex>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +12,7 @@
 #include <condition_variable>
 #include <thread>
 #include <map>
+#include <string>
 #include "device/device.h"
 
 namespace sand {
@@ -35,12 +38,23 @@ struct Event {
     ~Event() { if(ev) rad_event_destroy(ev); }
 };
 struct Stage {
-    int tokens[batch_limit], pos[batch_limit], bounds[9], ids[8];
+    int tokens[batch_limit], pos[batch_limit], bounds[9], past[8*sand_past];
 };
 struct Bench {
     int64_t calls=0,rows=0,active=0,masked=0;
     double meta=0,tokenize=0,lookup=0,wait=0,enqueue=0;
 };
+// FNV-1a over 64-bit words. Used only by the validation mode.
+inline uint64_t digest(const std::vector<uint16_t>& v) {
+    uint64_t h=14695981039346656037ull;
+    for(size_t i=0;i+4<=v.size();i+=4) {
+        uint64_t w;
+        std::memcpy(&w,v.data()+i,8);
+        h=(h^w)*1099511628211ull;
+        h^=h>>32;
+    }
+    return h|1;
+}
 inline int band(int n) { return n==1?0:n<=4?1:n<=8?2:n<=32?3:n<=63?4:5; }
 inline void copy(void* dst,const void* src,size_t bytes,RadStream q) {
     require(rad_memcpy_async(dst,src,bytes,q)==RAD_OK,"async transfer");
@@ -57,9 +71,11 @@ struct Group {
     std::condition_variable wake;
     std::thread worker;
     bool stop=false, failed=false;
-    int submitted=0,ready=0,finished=0,arrivals=0,n=0,count=0;
+    int submitted=0,ready=0,n=0,count=0;
+    Dispatch dispatch;
     int device=-1;
-    explicit Group(const char* file):lookup(file),packed_rows(batch_limit*(packed+1)) {}
+    Group(const char* file,int world,int only=-1):lookup(file),packed_rows(batch_limit*(packed+1)),dispatch(world,only) {}
+    bool leads(int rank) const { return rank==dispatch.leader(); }
     void fail(const char* why) {
         std::lock_guard lock(mutex);
         if(!failed) std::fprintf(stderr,"NemoSand refused: %s\n",why);
@@ -78,6 +94,11 @@ struct Group {
     ~Group() {
         { std::lock_guard lk(mutex); stop=true; wake.notify_all(); }
         if(worker.joinable()) worker.join();
+        if(validate)
+            std::fprintf(stderr,"Sand ranks world=%d held=%s compared=%llu different=%llu chain=%016llx\n",
+                dispatch.world,dispatch.only<0?"all":std::to_string(dispatch.only).c_str(),
+                (unsigned long long)dispatch.compared,(unsigned long long)dispatch.different,
+                (unsigned long long)dispatch.chain);
         if(profile) {
             std::fprintf(stderr,"Sand cache hits=%llu/%llu suffix_hits=%llu/%llu\n",
                 (unsigned long long)lookup.hits,(unsigned long long)lookup.visits,
@@ -105,7 +126,7 @@ struct Group {
             require(rad_event_sync(available.ev)==RAD_OK,"metadata event");
             if(profile) s.meta+=usec(t);
             t=Clock::now();
-            history.visit(rows,seqs,m->bounds,m->ids,m->pos,m->tokens,[&](int i,const auto& h){
+            history.visit(rows,seqs,m->bounds,m->past,m->pos,m->tokens,[&](int i,const auto& h){
                 lookup.identify(i,h);
                 bool valid=lookup.batch[i][0]!=UINT32_MAX;
                 packed_rows[rows*packed+i]=valid;
@@ -124,17 +145,17 @@ struct Group {
     void prepare(const RadArgs* a,RadStream q) {
         require(a->n_t==4,"prepare operands");
         for(int i=0;i<4;i++) require(a->t[i].dtype==RAD_I32 && a->t[i].data,"metadata type");
-        auto rows=rad_tensor_numel(a->t),seqs=rad_tensor_numel(a->t+3);
+        auto rows=rad_tensor_numel(a->t),seqs=rad_tensor_numel(a->t+2)-1;
         require(rows>0 && rows<=batch_limit && seqs>0 && seqs<=8 &&
-            rad_tensor_numel(a->t+1)==rows && rad_tensor_numel(a->t+2)==seqs+1,"metadata size");
+            rad_tensor_numel(a->t+1)==rows && rad_tensor_numel(a->t+3)==seqs*sand_past,"metadata size");
         auto* m=static_cast<Stage*>(metadata.ptr);
         copy(m->tokens,a->t[0].data,rows*4,q);
         copy(m->pos,a->t[1].data,rows*4,q);
         copy(m->bounds,a->t[2].data,(seqs+1)*4,q);
-        copy(m->ids,a->t[3].data,seqs*4,q);
+        copy(m->past,a->t[3].data,seqs*sand_past*4,q);
         require(rad_event_record(available.ev,q)==RAD_OK,"record metadata");
         std::lock_guard lk(mutex);
-        require(submitted==finished,"overlapping gather");
+        require(submitted==dispatch.finished,"overlapping gather");
         n=int(rows);count=int(seqs);++submitted;wake.notify_all();
     }
     void await(int step,int rows) {
@@ -142,11 +163,9 @@ struct Group {
         require(wake.wait_for(lk,std::chrono::seconds(30),[&]{return ready>=step || failed;}) &&
                 !failed && ready==step && n==rows,"gather rendezvous");
     }
-    void commit(int step) {
+    void commit(int rank,int step,uint64_t digest) {
         std::unique_lock lk(mutex);
-        if(++arrivals==2) { arrivals=0;finished=step;wake.notify_all(); }
-        require(wake.wait_for(lk,std::chrono::seconds(30),[&]{return finished>=step || failed;}) &&
-                !failed,"TP2 dispatch rendezvous");
+        dispatch.commit(lk,wake,failed,rank,step,digest);
     }
 };
 struct Instance {
@@ -157,7 +176,7 @@ struct Instance {
     Event done;
     static constexpr size_t matrix_bytes=size_t(width)*2*input*2;
     Instance(std::shared_ptr<Group> g,int r,bool pre):group(std::move(g)),rank(r),prepare_op(pre) {
-        if(pre) { if(!rank) group->start(); return; }
+        if(pre) { if(group && group->leads(rank)) group->start(); return; }
         weights.allocate(matrix_bytes+width*4,RAD_MEM_DEVICE);
         work.allocate(batch_limit*(packed+4+(input+width+1)*4),RAD_MEM_DEVICE);
         staging.allocate(batch_limit*(packed+1),RAD_MEM_HOST_PINNED);
@@ -176,13 +195,17 @@ struct Instance {
     void consume() {
         if(!previous) return;
         require(rad_event_sync(done.ev)==RAD_OK,"injection event");
+        settle();
+    }
+    void settle() {
+        if(!previous) return;
         auto* factors=static_cast<float*>(report.ptr);
         float peak=0; int active=0;
         for(int i=0;i<previous;i++) {
             require(std::isfinite(factors[i]) && factors[i]>=0,"nonfinite injection");
             peak=std::max(peak,factors[i]); active+=factors[i]>0;
         }
-        if(!rank) group->stats[band(previous)].active+=active;
+        if(group && group->leads(rank)) group->stats[band(previous)].active+=active;
         if(step<=4 || previous>=64 || last_count>highwater || (active && step<=32))
             std::fprintf(stderr,"NemoSand rank=%d pos=%d rows=%d active=%d max_factor=%.8g seqs=%d\n",
                 rank,last_pos,previous,active,peak,last_count);
@@ -190,7 +213,9 @@ struct Instance {
         previous=0;
     }
     ~Instance() {
-        try { consume(); } catch(const std::exception& e) { group->fail(e.what()); }
+        // The engine drains its streams and destroys them before it closes instances. The last report
+        // is complete, and `done` names a stream that is gone: waiting on it is a use after free.
+        try { settle(); } catch(const std::exception& e) { group->fail(e.what()); }
     }
     void inject(const RadArgs* a,RadStream q,Launch launch) {
         require(a->n_t==1 && a->t[0].data && a->t[0].dtype==RAD_BF16 && a->t[0].rank==2 &&
@@ -201,7 +226,7 @@ struct Instance {
         consume();
         group->await(++step,n);
         auto& stats=group->stats[band(n)];
-        if(!rank) { ++stats.calls; stats.rows+=n; if(group->profile) stats.wait+=usec(t); }
+        if(group->leads(rank)) { ++stats.calls; stats.rows+=n; if(group->profile) stats.wait+=usec(t); }
         t=Clock::now();
         last_pos=static_cast<Stage*>(group->metadata.ptr)->pos[0];
         last_count=group->count;
@@ -215,6 +240,7 @@ struct Instance {
         std::memcpy(staging.ptr,group->packed_rows.data(),size);
         copy(raw,staging.ptr,size,q);
         std::vector<uint16_t> ref;
+        uint64_t seen=0;
         if(group->validate) {
             ref.resize(n*3*width);
             copy(ref.data(),streams,ref.size()*2,q);
@@ -223,7 +249,7 @@ struct Instance {
         copy(report.ptr,factors,n*4,q);
         require(rad_event_record(done.ev,q)==RAD_OK,"injection record");
         previous=n;
-        if(!rank && group->profile) stats.enqueue+=usec(t);
+        if(group->leads(rank) && group->profile) stats.enqueue+=usec(t);
         if(group->validate) {
             std::vector<uint16_t> actual(ref.size());
             copy(actual.data(),streams,actual.size()*2,q);
@@ -247,8 +273,9 @@ struct Instance {
             }
             if(step<4 || n>=64 || diff) std::fprintf(stderr,"Sand oracle rank=%d rows=%d different=%d ulp=%d gate=%.9g\n",rank,n,diff,ulp,delta);
             require(ulp<=1,"BF16 oracle mismatch");
+            seen=digest(actual);
         }
-        group->commit(step);
+        group->commit(rank,step,seen);
     }
 };
 } // namespace sand

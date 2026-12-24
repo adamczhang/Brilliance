@@ -977,6 +977,9 @@ TEST(a_value_holds_its_own_suffix_where_what_follows_does_not_fit_the_call) {
         if (!b) continue;
         const ChatGrammar g = make_grammar(b->format(), agent_tools(),
                                            b->prompt().generation_prompt);
+        /* Brilliance: a required call reads the value as widely (upstream narrows it there). */
+        const std::string gp = b->prompt().generation_prompt;
+        const ChatGrammar forced = make_grammar(b->format(), agent_tools(), gp, true, true);
         for (const std::string& file : files) {
             const std::string reply = T + C(m, "write", { { "path", "/a" }, { "content", file } });
             run(b, reply, "a value holding its suffix");
@@ -989,6 +992,7 @@ TEST(a_value_holds_its_own_suffix_where_what_follows_does_not_fit_the_call) {
             CHECK_EQ(a.at("content").get<std::string>(), file);
             CHECK_EQ(r.content, std::string());
             CHECK_EQ(gbnf_admits(g.text, reply.substr(reply.find("<tool_call>"))), 1);
+            CHECK_EQ(gbnf_admits(forced.text, reply, gp), 1);
             ++checked;
         }
         /* The vendored grammar refuses the first two: its value ends at the first suffix. */
@@ -1306,6 +1310,17 @@ TEST(a_required_call_grammar_is_the_whole_reply) {
         CHECK_EQ(admits(one, T + bash + "\n" + rd), 0);
         CHECK_EQ(admits(read, T + rd), 1);
         CHECK_EQ(admits(read, T + bash), 0);
+        /* A named function is one call to it: nothing after, not even inside a value that runs on
+         * over its own closer into another tool's call. */
+        CHECK_EQ(admits(read, T + rd + "\n" + bash), 0);
+        CHECK_EQ(admits(read, T + rd + "\n" + rd), 0);
+
+        /* A format that declares no trigger is unconstrained under "auto" and still held to a
+         * forced call, by the same grammar. */
+        ChatFormat bare = b->format();
+        bare.triggers.clear();
+        CHECK(make_grammar(bare, agent_tools(), gp).text.empty());
+        CHECK_EQ(make_grammar(bare, agent_tools(), gp, true, true).text, any);
 
         ChatGrammarRequest gq;
         gq.tools = &agent_tools();
@@ -3624,6 +3639,66 @@ static void muse_reads(const std::shared_ptr<const ReplyParser>& rp, const std::
     ++::radtest::checks();
 }
 
+TEST(muse_spaced_ascii_tool_message_delimiter_is_not_content) {
+    json tools = agent_tools();
+    for (auto& tool : tools)
+        if (tool["function"]["name"] == "read") tool["function"]["name"] = "terminal";
+    ChatFormat f;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(museglimmer::muse_chat_format(), &f, &why));
+    ReplyOptions ro;
+    ro.extract_reasoning = true;
+    ro.terminators = { "<|eot|>" };
+    ro.tools = &tools;
+    const auto rp = parser_of(f, ro);
+    REQUIRE(rp);
+    const std::string header = "to=terminal< |message|>";
+    const std::string section = "<atem:function_calls>\n<atem:invoke name=\"terminal\">\n"
+        "<atem:parameter name=\"path\">fixture</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls><|eot|>";
+    for (const auto& lead : {std::string(" "), std::string(" to=user<|message|>Checking."
+                                      "<|eom|><|start|>assistant ")}) {
+        const std::string reply = lead + header + "\n" + section;
+        const ReplyMessage m = reply_parse(*rp, reply);
+        CHECK_EQ(m.content, lead == " " ? std::string() : std::string("Checking."));
+        REQUIRE_EQ(m.calls.size(), (size_t)1);
+        CHECK_EQ(m.calls[0].name, std::string("terminal"));
+        CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"fixture\"}"));
+        CHECK(m.calls[0].closed);
+        CHECK_EQ(stream_all(*rp, reply), std::string());
+    }
+    const std::string literal = header + " is documented here.";
+    muse_reads(rp, literal + "<|eot|>", literal);
+    muse_reads(rp, header + "<|eot|>", header);
+    const auto disabled = muse_parser(false);
+    muse_reads(disabled, literal + "<|eot|>", literal);
+}
+
+TEST(muse_doubled_tool_name_normalizes_to_declared_tool) {
+    json tools = agent_tools();
+    for (auto& tool : tools)
+        if (tool["function"]["name"] == "read") tool["function"]["name"] = "shell";
+    ChatFormat f;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(museglimmer::muse_chat_format(), &f, &why));
+    ReplyOptions ro;
+    ro.extract_reasoning = true;
+    ro.terminators = { "<|eot|>" };
+    ro.tools = &tools;
+    const auto rp = parser_of(f, ro);
+    REQUIRE(rp);
+    const std::string reply =
+        "to=shell<|message|><atem:function_calls>\n"
+        "<atem:invoke name=\"shell.shell\">\n"
+        "<atem:parameter name=\"path\">git status</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls><|eot|>";
+    const ReplyMessage m = reply_parse(*rp, reply);
+    REQUIRE_EQ(m.calls.size(), (size_t)1);
+    CHECK_EQ(m.calls[0].name, std::string("shell"));
+    CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"git status\"}"));
+    CHECK_EQ(stream_all(*rp, reply), std::string(""));
+}
+
 /* A reply with no reasoning opens on the user channel, and the header is not content. */
 TEST(a_muse_reply_that_opens_on_the_content_channel_drops_its_header) {
     for (bool tools : { false, true }) {
@@ -4578,6 +4653,313 @@ TEST(muse_quoted_atem_inside_code_fence_stays_content) {
         CHECK(m3.content.find("```") != std::string::npos);
         CHECK_EQ(stream_all(*rp, then_real), std::string());
     }
+}
+
+/* tool_choice "required" or a named tool on Muse's channels. The plugin declares no grammar
+ * triggers (no lazy grammar: see rad_museglimmer_chat.h), but a required or named call is a
+ * grammar over the whole reply, active from the first token, so it is built anyway. Each call is
+ * a message on the tool's channel (call_channel_open/close), so the grammar runs the reply onto a
+ * declared tool's channel: reasoning, if any, to the message boundary, then the tool's header and
+ * its section, one message per call. It refuses an answer, commentary, and a section on the
+ * answer's channel (read as text there). */
+TEST(muse_tool_choice_required_and_named_constrain_the_whole_reply) {
+    ChatFormat f;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(museglimmer::muse_chat_format(), &f, &why));
+    CHECK_OK(chat_format_check(f, &why));
+    CHECK_EQ(f.call_channel_open, std::string("to="));
+    const json& tools = agent_tools();
+    const std::string gp = "<|start|>assistant";
+
+    /* "auto" stays unconstrained. */
+    CHECK(make_grammar(f, tools, gp).text.empty());
+
+    const ChatGrammar g = make_grammar(f, tools, gp, true, true);
+    REQUIRE(!g.text.empty());
+    CHECK(!g.lazy);
+    CHECK(g.trigger_words.empty());
+
+    const std::string read_a =
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const std::string read_b =
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">b.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const std::string write_c =
+        "<atem:function_calls>\n<atem:invoke name=\"write\">\n"
+        "<atem:parameter name=\"path\">c.txt</atem:parameter>\n"
+        "<atem:parameter name=\"content\">x < y && \"q\"</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const std::vector<std::string> admitted = {
+        /* reasoning, then the tool's channel */
+        " to=self<|message|>Look at it.<|eom|><|start|>assistant to=read<|message|>" + read_a,
+        /* no reasoning: the reply opens on the tool's channel, with or without a newline */
+        " to=read<|message|>" + read_a,
+        " to=read<|message|>\n" + read_a,
+        /* parallel calls, one message each */
+        " to=self<|message|>Both.<|eom|><|start|>assistant to=read<|message|>" + read_a +
+            "\n<|eom|><|start|>assistant to=read<|message|>" + read_b,
+        " to=read<|message|>" + read_a + "<|eom|><|start|>assistant to=write<|message|>\n" +
+            write_c,
+    };
+    for (const std::string& r : admitted)
+        if (gbnf_admits(g.text, r, gp) != 1)
+            ::radtest::fail(__FILE__, __LINE__, "required grammar refused " + quote(r));
+
+    const std::vector<std::string> refused = {
+        /* an answer, with or without reasoning first */
+        " to=user<|message|>Hi there!",
+        " to=self<|message|>Just greet.<|eom|><|start|>assistant to=user<|message|>Hi there!",
+        /* reasoning closed into the answer's channel: a section there is text, not a call */
+        " to=self<|message|>Greet.<|eom|><|start|>assistant to=user<|message|>" + read_a,
+        /* commentary is content */
+        " to=self<|message|>Plan.<|eom|><|start|>assistant to=commentary<|message|>Reading."
+        "<|eom|><|start|>assistant to=read<|message|>" + read_a,
+        /* a section with no channel header */
+        " " + read_a,
+        /* a header naming a tool that was not declared, or a section's tool that differs */
+        " to=nope<|message|><atem:function_calls>\n<atem:invoke name=\"nope\">\n"
+        "</atem:invoke>\n</atem:function_calls>",
+        /* an answer after the call */
+        " to=read<|message|>" + read_a + "<|eom|><|start|>assistant to=user<|message|>Done.",
+        /* the same, ending at a later call's closer, as a value read on over its own would */
+        " to=read<|message|>" + read_a + "<|eom|><|start|>assistant to=user<|message|>Done." +
+            "<|eom|><|start|>assistant to=read<|message|>" + read_b,
+    };
+    for (const std::string& r : refused)
+        if (gbnf_admits(g.text, r, gp) == 1)
+            ::radtest::fail(__FILE__, __LINE__, "required grammar admitted " + quote(r));
+    ++::radtest::checks();
+
+    /* A named tool: only its channel and its call. */
+    const ChatGrammar n = make_grammar(f, tools, gp, true, true, "write");
+    REQUIRE(!n.text.empty());
+    CHECK(!n.lazy);
+    CHECK_EQ(gbnf_admits(n.text, " to=write<|message|>" + write_c, gp), 1);
+    CHECK_EQ(gbnf_admits(n.text, " to=read<|message|>" + read_a, gp), 0);
+    CHECK_EQ(gbnf_admits(n.text, " to=write<|message|>" + read_a, gp), 0);
+    /* nor a second message after it on another tool's channel, which a value read on over its
+     * closer would take in (the model wrote this, named get_time, asked for the weather) */
+    CHECK_EQ(gbnf_admits(n.text, " to=write<|message|>" + write_c +
+                                     "\n<|eom|><|start|>assistant to=read<|message|>" + read_a, gp),
+             0);
+    /* and a named function is one call */
+    CHECK_EQ(gbnf_admits(n.text, " to=write<|message|>" + write_c +
+                                     "<|eom|><|start|>assistant to=write<|message|>" + write_c, gp),
+             0);
+
+    /* parallel_tool_calls off: one message. */
+    const ChatGrammar one = make_grammar(f, tools, gp, false, true);
+    CHECK_EQ(gbnf_admits(one.text, " to=read<|message|>" + read_a, gp), 1);
+    CHECK_EQ(gbnf_admits(one.text, " to=read<|message|>" + read_a +
+                                       "<|eom|><|start|>assistant to=read<|message|>" + read_b, gp),
+             0);
+
+    /* Half a channel declaration is refused. */
+    ChatFormat half = f;
+    half.call_channel_close.clear();
+    CHECK(chat_format_check(half, &why) < 0);
+}
+
+/* parallel_tool_calls false on a format with no grammar (Muse: no triggers) cannot stop the model
+ * writing a second call, so the server passes on only the first, in the stream and the message. */
+TEST(muse_parallel_tool_calls_false_passes_on_only_the_first_call) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string reply =
+        " to=self<|message|>Both.<|eom|><|start|>assistant to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>\n<|eom|><|start|>assistant to=read<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">b.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls><|eot|>";
+    for (const bool one : { true, false }) {
+        const server::ReplyParserBridge bridge(rp, one);
+        for (const size_t step : { reply.size(), (size_t)1, (size_t)7 }) {
+            std::unique_ptr<server::IReplyReader> rd = bridge.open();
+            std::vector<server::ReplyDelta> d;
+            for (size_t i = 0; i < reply.size(); i += step)
+                rd->feed(std::string_view(reply).substr(i, step), &d);
+            rd->finish(&d);
+            const server::ParsedMessage m = rd->message();
+            REQUIRE_EQ(m.tool_calls.size(), (size_t)(one ? 1 : 2));
+            CHECK(!m.open_call);
+            size_t begins = 0;
+            for (const server::ReplyDelta& x : d) {
+                if (x.kind == server::ReplyDelta::CallBegin) ++begins;
+                if (one && x.call > 0 &&
+                    (x.kind == server::ReplyDelta::CallBegin || x.kind == server::ReplyDelta::CallArgs ||
+                     x.kind == server::ReplyDelta::CallEnd))
+                    ::radtest::fail(__FILE__, __LINE__, "a second call was streamed");
+            }
+            CHECK_EQ(begins, (size_t)(one ? 1 : 2));
+        }
+    }
+}
+
+/* tool_choice "required" or a named tool on Muse's channels (upstream #1588, eniga). The format
+ * declares no triggers, so "auto" has no grammar; a forced call is a grammar over the whole reply,
+ * active from the first token, and needs none. It runs the reply onto a declared tool's channel:
+ * reasoning, if any, to the message boundary, then the tool's header and its section. An answer,
+ * commentary, and a section on the answer's channel (read as text there) are refused. */
+TEST(muse_a_required_or_named_tool_choice_constrains_the_whole_reply) {
+    ChatFormat f;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(museglimmer::muse_chat_format(), &f, &why));
+    const json& tools = agent_tools();
+    const std::string gp = "<|start|>assistant";
+    const std::string next = "<|eom|><|start|>assistant ";
+    CHECK(make_grammar(f, tools, gp).text.empty());
+
+    auto section = [](const std::string& name, const std::string& args) {
+        return "<atem:function_calls>\n<atem:invoke name=\"" + name + "\">\n" + args +
+               "</atem:invoke>\n</atem:function_calls>";
+    };
+    auto arg = [](const std::string& k, const std::string& v) {
+        return "<atem:parameter name=\"" + k + "\">" + v + "</atem:parameter>\n";
+    };
+    const std::string read_a = section("read", arg("path", "a.txt"));
+    const std::string read_b = section("read", arg("path", "b.txt"));
+    const std::string write_c = section("write", arg("path", "c.txt") + arg("content", "x < y && \"q\""));
+    const std::string think = " to=self<|message|>Look at it." + next;
+
+    const ChatGrammar any = make_grammar(f, tools, gp, true, true);
+    REQUIRE(!any.text.empty());
+    CHECK(!any.lazy);
+    CHECK(any.trigger_words.empty());
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::vector<std::pair<std::string, std::vector<std::string>>> admitted = {
+        { think + "to=read<|message|>" + read_a, { "read" } },
+        { " to=read<|message|>" + read_a, { "read" } },
+        { " to=read<|message|>\n" + read_a, { "read" } },
+        { think + "to=read<|message|>" + read_a + "\n" + next + "to=read<|message|>" + read_b,
+          { "read", "read" } },
+        { " to=read<|message|>" + read_a + next + "to=write<|message|>\n" + write_c, { "read", "write" } },
+    };
+    for (const auto& [reply, names] : admitted) {
+        if (gbnf_admits(any.text, reply, gp) != 1)
+            ::radtest::fail(__FILE__, __LINE__, "the required grammar refused " + quote(reply));
+        /* What the grammar admits, the parser reads back as those calls and nothing else. */
+        const ReplyMessage m = reply_parse(*rp, reply);
+        CHECK_EQ(m.content, std::string());
+        REQUIRE_EQ(m.calls.size(), names.size());
+        for (size_t i = 0; i < names.size(); ++i) {
+            CHECK_EQ(m.calls[i].name, names[i]);
+            CHECK(m.calls[i].closed);
+        }
+    }
+    for (const std::string& reply : std::vector<std::string>{
+             " to=user<|message|>Hi there!",
+             think + "to=user<|message|>Hi there!",
+             think + "to=user<|message|>" + read_a,
+             think + "to=commentary<|message|>Reading." + next + "to=read<|message|>" + read_a,
+             " " + read_a,
+             " to=nope<|message|>" + section("nope", ""),
+             " to=read.read<|message|>" + section("read.read", arg("path", "a.txt")),
+             " to=read<|message|>" + read_a + next + "to=user<|message|>Done.",
+             /* the same up to a later call's closer, as a value read on over its own would admit */
+             " to=read<|message|>" + read_a + next + "to=user<|message|>Done." + next +
+                 "to=read<|message|>" + read_b })
+        if (gbnf_admits(any.text, reply, gp) == 1)
+            ::radtest::fail(__FILE__, __LINE__, "the required grammar admitted " + quote(reply));
+
+    /* A named tool: its channel, its call, once. */
+    const ChatGrammar named = make_grammar(f, tools, gp, true, true, "write");
+    CHECK_EQ(gbnf_admits(named.text, " to=write<|message|>" + write_c, gp), 1);
+    CHECK_EQ(gbnf_admits(named.text, think + "to=write<|message|>" + write_c, gp), 1);
+    CHECK_EQ(gbnf_admits(named.text, " to=read<|message|>" + read_a, gp), 0);
+    CHECK_EQ(gbnf_admits(named.text, " to=write<|message|>" + read_a, gp), 0);
+    CHECK_EQ(gbnf_admits(named.text, " to=write<|message|>" + write_c + "\n" + next +
+                                         "to=read<|message|>" + read_a, gp), 0);
+    CHECK_EQ(gbnf_admits(named.text, " to=write<|message|>" + write_c + next +
+                                         "to=write<|message|>" + write_c, gp), 0);
+
+    /* parallel_tool_calls off: one message. */
+    const ChatGrammar one = make_grammar(f, tools, gp, false, true);
+    CHECK_EQ(gbnf_admits(one.text, " to=read<|message|>" + read_a, gp), 1);
+    CHECK_EQ(gbnf_admits(one.text, " to=read<|message|>" + read_a + next + "to=read<|message|>" + read_b,
+                         gp), 0);
+
+    /* Read from the channel headers, not the plugin's name: KTQ's Glimmer declares the same ones. */
+    ChatFormat ktq = f;
+    ktq.name = "plugin:museglimmer_ktq";
+    CHECK_EQ(make_grammar(ktq, tools, gp, true, true).text, any.text);
+    CHECK(make_grammar(ktq, tools, gp).text.empty());
+}
+
+/* parallel_tool_calls false where no grammar stops the model at its first call (Muse under "auto"):
+ * the server passes on only the first, streamed and whole (upstream #1588, eniga). */
+TEST(muse_one_call_bridge_pairs_begin_and_end_and_drops_a_cut_second_call) {
+    const json tools = agent_tools();
+    ChatFormat f;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(museglimmer::muse_chat_format(), &f, &why));
+    auto message = [](const std::string& path) {
+        return "to=read<|message|><atem:function_calls>\n<atem:invoke name=\"read\">\n"
+               "<atem:parameter name=\"path\">" + path + "</atem:parameter>\n</atem:invoke>\n"
+               "</atem:function_calls>";
+    };
+    const std::string next = "<|eom|><|start|>assistant ";
+    const std::string reply = " to=self<|message|>Both." + next + message("a.txt") + "\n" + next +
+                              message("b.txt") + "<|eot|>";
+    for (const bool parallel : { true, false }) {
+        const size_t want = parallel ? 2 : 1;
+        ReplyOptions ro;
+        ro.terminators = { "<|eot|>" };
+        ro.tools = &tools;
+        ro.parallel_tool_calls = parallel;
+        const auto rp = parser_of(f, ro);
+        REQUIRE(rp);
+        const server::ReplyParserBridge bridge(rp, !parallel);
+        for (const size_t step : { reply.size(), (size_t)1, (size_t)7 }) {
+            std::unique_ptr<server::IReplyReader> rd = bridge.open();
+            std::vector<server::ReplyDelta> d;
+            for (size_t i = 0; i < reply.size(); i += step)
+                rd->feed(std::string_view(reply).substr(i, step), &d);
+            rd->finish(&d);
+            const server::ParsedMessage m = rd->message();
+            REQUIRE_EQ(m.tool_calls.size(), want);
+            CHECK_EQ(m.tool_calls[0].arguments, std::string("{\"path\":\"a.txt\"}"));
+            CHECK_EQ(m.reasoning, std::string("Both."));
+            CHECK(!m.open_call);
+            size_t begins = 0, ends = 0;
+            for (const server::ReplyDelta& x : d) {
+                begins += x.kind == server::ReplyDelta::CallBegin;
+                ends += x.kind == server::ReplyDelta::CallEnd;
+            }
+            CHECK_EQ(begins, want);
+            CHECK_EQ(ends, want);
+        }
+        /* A second call the token limit cut off is not an open call of a one-call reply. */
+        std::unique_ptr<server::IReplyReader> cut = bridge.open();
+        cut->feed(std::string_view(reply).substr(0, reply.rfind("b.txt")), nullptr);
+        cut->finish(nullptr);
+        CHECK_EQ(cut->message().open_call, parallel);
+    }
+}
+
+/* Upstream #1597 (arnebenjamin): `to=NAME< |message|>` before a section is a tool's header, alone or
+ * after another message; the same bytes in prose, or with no tools in the request, are text. */
+TEST(muse_a_spaced_message_marker_before_a_section_is_a_tool_header) {
+    const auto rp = muse_parser(true);
+    const std::string header = "to=read< |message|>";
+    const std::string section = "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+    muse_call(rp, " " + header + "\n" + section, "read", R"({"path":"a.txt"})", "");
+    const std::string after = " to=user<|message|>Checking.<|eom|><|start|>assistant " + header + "\n" + section;
+    const ReplyMessage m = reply_parse(*rp, after);
+    CHECK_EQ(m.content, std::string("Checking."));
+    REQUIRE_EQ(m.calls.size(), (size_t)1);
+    CHECK_EQ(m.calls[0].name, std::string("read"));
+    CHECK_EQ(stream_all(*rp, after), std::string());
+    const std::string prose = header + " is documented here.";
+    muse_reads(rp, prose + "<|eot|>", prose);
+    muse_reads(rp, header + "<|eot|>", header);
+    muse_reads(muse_parser(false), prose + "<|eot|>", prose);
 }
 
 /* The header is a declared literal like any other: it travels in the ABI struct, reads as absent

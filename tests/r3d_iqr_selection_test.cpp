@@ -109,12 +109,16 @@ TEST(r3d_dflash2_window_resolves_for_dense_and_strided_queries) {
     ctx.max_tok = 4096;
     rad::Builder builder(registry, RadModelMeta{}, ctx);
     builder.set_instances(false);
+    /* n_head, max_seqs and max_ctx are what a model's declaration carries: the q_len <= 16 qrow
+     * band goes to attn_qrow_h128_gqa8_rep2_i8, whose scratch is sized from them at declare. */
     const RadParam params[] = { RAD_RANGE("q_len", 1, 4096), RAD_INT("head_dim", 128),
                                 RAD_INT("gqa", 8), RAD_INT("block_size", 16),
                                 RAD_INT("causal", 1), RAD_INT("window", 0),
-                                RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", "i8") };
+                                RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", "i8"),
+                                RAD_INT("n_head", 32), RAD_INT("max_seqs", 1),
+                                RAD_INT("max_ctx", 4096) };
     for (bool strided : {false, true}) {
-        const auto op = builder.decl_op(strided ? "attn_paged_qrow" : "attn_paged", params, 8, nullptr, 0);
+        const auto op = builder.decl_op(strided ? "attn_paged_qrow" : "attn_paged", params, 11, nullptr, 0);
         REQUIRE(op);
         const auto& bands = builder.program().op(op)->bands;
         REQUIRE(!bands.empty());
@@ -123,11 +127,40 @@ TEST(r3d_dflash2_window_resolves_for_dense_and_strided_queries) {
             const auto& resolved = band.dom[RAD_DOMAIN_DEVICE];
             REQUIRE(resolved);
             const auto* row = resolved.row->info;
-            CHECK_EQ(std::string(row->name), strided ? "attn_qrow_h128_gqa8_i8kv" : "attn_window_h128_gqa8_i8kv");
+            const char* want = !strided ? "attn_window_h128_gqa8_i8kv"
+                             : band.hi <= 16 ? "attn_qrow_h128_gqa8_rep2_i8" : "attn_qrow_h128_gqa8_i8kv";
+            CHECK_EQ(std::string(row->name), want);
             REQUIRE(row->opd_shape);
         }
     }
     CHECK_EQ(builder.finish(), RAD_OK);
+}
+
+/* attn_paged_fp8_decode and attn_paged_fp8_prefill run attn_shim, which takes gqa 1, 2, 4 and 8
+ * only. Past 8 they must not resolve at declare, or the plan is admitted and the first step is
+ * refused at issue. */
+TEST(r3d_attn_paged_fp8_rows_do_not_resolve_past_gqa_8) {
+    rad::Registry registry;
+    REQUIRE_EQ(registry.load_plugin(R3D_IQR_FIXTURE, 0), RAD_OK);
+    REQUIRE_EQ(registry.check_complete(), RAD_OK);
+    RadBuildCtx ctx{};
+    ctx.world_size = 1;
+    ctx.max_tok = 4096;
+    rad::Builder builder(registry, RadModelMeta{}, ctx);
+    builder.set_instances(false);
+    const RadParam params[] = { RAD_RANGE("q_len", 1, 4096), RAD_INT("head_dim", 128),
+                                RAD_INT("gqa", 16), RAD_INT("block_size", 16),
+                                RAD_INT("causal", 1), RAD_INT("window", 0),
+                                RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", "fp8_e4m3"),
+                                RAD_INT("n_head", 32), RAD_INT("max_seqs", 1),
+                                RAD_INT("max_ctx", 4096) };
+    const auto op = builder.decl_op("attn_paged", params, 11, nullptr, 0);
+    if (!op) return;
+    for (const auto& band : builder.program().op(op)->bands) {
+        const auto& resolved = band.dom[RAD_DOMAIN_DEVICE];
+        if (!resolved) continue;
+        CHECK(std::string(resolved.row->info->name).rfind("attn_paged_fp8_", 0) != 0);
+    }
 }
 #endif
 RAD_TEST_MAIN()

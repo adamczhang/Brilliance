@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -54,9 +55,58 @@ int parse_staged_probe(const std::string& text, Probe* out);
  * HIP_VISIBLE_DEVICES (`hv`, may be null). Empty with `why` when one is not in it. */
 std::vector<int> physical_cards(const std::vector<int>& cards, int total, const char* hv,
                                 std::string* why);
+/* That mapping takes the list in its own order. HIP on Windows does not: the list chooses the cards, and
+ * they keep the runtime's order. So it holds only of a list in rising order (or none: mask_in_order), and any other is
+ * matched by PCI address, or a rank would hold another card than the same rank of one process: `job` is
+ * the job's cards in rank order as the masked probe saw them, `whole` the cards by the runtime's own
+ * numbers. Empty with `why` when a card is not found exactly once, or is not in the list. */
+std::vector<int> physical_cards_by_address(const Probe& job, const Probe& whole, const char* hv,
+                                           std::string* why);
+/* The same for a list in any order, with one more probe: `probe` runs it under the list it is given, which
+ * is `hv` in rising order. Never without a list: the probe would start the runtime on cards the operator
+ * left out, and on an integrated GPU, and warn about that one although no rank sees it. */
+std::vector<int> cards_by_one_probe(const Probe& job, const char* hv,
+                                    const std::function<int(const std::string& list, Probe* out,
+                                                            std::string* why)>& probe,
+                                    std::string* why);
+/* Whether the list numbers the cards in rising order (none does). Otherwise the runtime may show them in
+ * the hardware's order, and each rank's card is found by starting one more probe a card, alone on it. */
+bool mask_in_order(const char* hv);
 
 /* ------------------------------------------------------------------ the supervisor */
 
+/* The cards the job runs on, in rank order, as positions in `usable` (Probe::cards): the ones the
+ * configuration lists (`cards`, in its order), else every usable card; the first `world` of them, or
+ * all when there are fewer. False with `why` when a listed card, or one card-headroom-mib names, is
+ * not usable here, which one process refuses too. */
+bool choose_job_cards(const std::vector<int>& usable, const std::vector<int>& listed,
+                      const std::map<int, int64_t>& headroom, int world, std::vector<size_t>* pick,
+                      std::string* why);
+/* Where a job's models run. One process per card used: cards[p] is process p's card, in the
+ * configuration's numbers, and process 0 serves. procs[m][r] is the process of model m's rank r; a
+ * model of one card is an ordinary engine in process 0. */
+struct JobPlan {
+    std::vector<int>              cards;
+    std::vector<std::vector<int>> procs;
+};
+/* A pure function, so the supervisor and every process reach the same plan. `models`: each one's
+ * settings with the cards it may use (Config::devices) and their reserves (fleet::job_configs).
+ * `held` empty: choose the job's cards. Otherwise the processes that exist, which every model must
+ * use. One model takes its cards as one process does. Several must leave no choice of card and share
+ * one, or the plan is refused by name: one process would place them by the room each load finds. */
+bool plan_job(const std::vector<Config>& models, const std::vector<int>& usable,
+              const std::vector<int>& held, JobPlan* out, std::string* why);
+/* "0,1,3" and back. */
+std::string card_list(const std::vector<int>& cards);
+std::vector<int> parse_card_list(const char* s);
+/* Fetches each repository that a model loading at the start names (Config::ppc_preload), once however
+ * many models name it, and writes kEnvModels' value. A model that loads on demand is the leader's to
+ * fetch when it loads, as one process does. False when nothing that loads at the start could be
+ * fetched; `resolve` (resolve_hf_model) has logged each failure by name. */
+bool fetch_job_models(const std::vector<Config>& models, const std::function<bool(Config&)>& resolve,
+                      std::string* table);
+/* A rank process: what the table (may be null) says of the model `name`, into c->ppc_model. */
+void hand_model(Config* c, const std::string& name, const char* table);
 /* One argument quoted for CreateProcess (the MSVC runtime's rules). */
 std::string quote_arg(const std::string& a);
 /* A child's command line: `exe` and the supervisor's argv without anything PPC-only, plus
@@ -90,6 +140,7 @@ struct JobResult {
     std::vector<int> lingering;        /* ranks alive after the grace: reported, never ended */
     int      exit_code = 1;
     bool     plan_only = false;        /* a --plan-only job that ended clean: "plan-only" in the text */
+    bool     served = false;           /* the leader's server listened (Ctl::served) */
 };
 std::string job_result_text(const JobResult& r);
 
@@ -123,9 +174,18 @@ public:
     }
 };
 
+/* For a launch that `auto` may still turn into the other shape (main.cpp). */
+struct Handover {
+    bool (*stopped)() = nullptr;       /* a stop asked for before the job could take one: nothing starts */
+    bool (*reload)() = nullptr;        /* a reload asked for before then, taken: rank 0 gets it */
+    bool no_memory = false;            /* out: the job ended before it served, and a rank had no memory */
+};
 /* main.cpp's entry: run the job for this configuration. Returns the process exit code. */
-int supervise(int argc, char** argv, const Config& cfg, const std::string& config_path);
+int supervise(int argc, char** argv, const std::vector<Config>& models, const std::string& config_path,
+              Handover* turn = nullptr);
 #if defined(_WIN32)
+/* A reload asked of the supervisor's process (os::on_reload) that no rank 0 took, once. */
+bool take_reload();
 // The private entry owns the file guards for the entire synchronous call.
 // Keep the SDK and crypto dependencies out of the engine's launch code.
 struct StagedBinding {
@@ -137,7 +197,7 @@ protected:
 };
 #if !defined(RAD_HAVE_HIP)
 /* Private host entry only. Both child roles use ranks/radiance.exe beside this image. */
-int supervise_staged(int argc, char** argv, const Config& cfg, const std::string& config_path,
+int supervise_staged(int argc, char** argv, const std::vector<Config>& models, const std::string& config_path,
                      StagedBinding* binding = nullptr);
 #endif
 #endif
@@ -178,10 +238,34 @@ std::string utc_text(int64_t unix_ms);
 /* `radiance --machine-report [--json]`. */
 int machine_report_main(bool json, FILE* out);
 
+/* `radiance --config FILE --ppc-plan` in a child, waited for: the file's model planned in one process, with
+ * no weight loaded, and its figures (advise.h). It writes to a log of its own, which is kept and named in
+ * `why` when there are no figures. */
+struct PlanFigures;
+bool plan_one_process(const std::string& config_path, PlanFigures* out, std::string* why);
+/* What one process was found to pin at an earlier start, kept as %LOCALAPPDATA%\\Brilliance\\plans\\<key>.json.
+ * The key (auto.h, plan_key) has everything the figures depend on: the file, the engine and its commit, the
+ * model and drafter on disk, the variables that change a server (the pin limit's too), the installed RAM and
+ * every card with its memory. A model that is not on this disk has none. The figures alone are kept: what
+ * may be pinned, and what RAM is free, is read at each start. BRILLIANCE_PPC_PLANS=0, or the folder deleted,
+ * and there are none. A file that cannot be read is said once and passed over.
+ * plan_file: that name, empty when none is kept. A start asks for it once, before the GPU runtime starts,
+ * and goes by it to the end: the runtime's setup adds GPU_ variables to this process, and a name made after
+ * that is one no next start looks for.
+ * plan_kept: false when there is none. plan_afresh: plan_one_process, kept when the plan was admitted.
+ * plan_keep: whether the figures were written. */
+std::string plan_file(const std::string& config_path, const Config& model);
+bool plan_kept(const std::string& file, PlanFigures* out);
+bool plan_afresh(const std::string& config_path, const std::string& file, PlanFigures* out, std::string* why);
+bool plan_keep(const std::string& file, PlanFigures figures);
+void plan_forget(const std::string& file);
+
 /* What the configuration alone shows process-per-card does not carry (audit section 6), one text a
  * refused setting; empty when the supervisor would start the job. The engine checks the rest once
  * the model is declared. The advisor (advise.h) lists them too. */
 std::vector<std::string> config_refusals(const Config& c);
+/* Every model's, each line naming its model; a model of one card is fine beside one of several. */
+std::vector<std::string> config_refusals(const std::vector<Config>& models);
 
 }  /* namespace ppc */
 }  /* namespace rad */

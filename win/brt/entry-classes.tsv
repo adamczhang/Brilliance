@@ -80,6 +80,7 @@ ar_bytes_test	*	gate	build-tree	brilliance	tests/ar_bytes_test.cpp	-	Test linkin
 deepseek41_hip_test	*	gate	build-tree	brilliance	tests/deepseek41_hip_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
 filter_edits_test	*	gate	build-tree	radiance	tests/filter_edits_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
 fleet_guard_test	*	gate	build-tree	radiance	tests/fleet_guard_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+gen_replica_test	*	gate	build-tree	brilliance	tests/gen_replica_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
 generator_lora_engine_test	*	gate	build-tree	radiance	tests/generator_lora_engine_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
 glm_device_test	*	gate	build-tree	radiance	tests/glm_device_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
 host_container_fill_test	*	gate	build-tree	radiance	tests/host_container_fill_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
@@ -89,11 +90,14 @@ loader_transfer_test	*	gate	build-tree	radiance	tests/loader_transfer_test.cpp	-
 mem_test	*	gate	build-tree	radiance	tests/mem_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
 mistral3_rope_test	*	gate	build-tree	brilliance	tests/mistral3_rope_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
 mistral3_vision_test	*	gate	build-tree	brilliance	tests/mistral3_vision_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+nemosand_test	*	gate	build-tree	brilliance	plugin/nemosand/tests/nemosand_test.cpp	-	NemoSand's host test links the dispatch gate through rad_core for its shutdown-order check (host streams and events). It uses host fixtures.
 nemotron35_device_test	*	gate	build-tree	radiance	tests/nemotron35_device_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
 ngram_warm_test	*	gate	build-tree	brilliance	tests/ngram_warm_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
 paging_fence_test	*	gate	build-tree	radiance	tests/paging_fence_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
 ppc_advise_test	*	gate	build-tree	brilliance	tests/ppc_advise_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+ppc_choose_test	*	gate	build-tree	brilliance	tests/ppc_choose_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
 ppc_lifecycle_test	*	gate	build-tree	brilliance	tests/ppc_lifecycle_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
+ppc_load_share_test	*	gate	build-tree	brilliance	tests/ppc_load_share_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
 ppc_supervise_test	*	gate	build-tree	brilliance	tests/ppc_supervise_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
 quant_ggml_gpu_test	*	gate	build-tree	radiance	tests/quant_ggml_gpu_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
 quant_tcq_gpu_test	*	gate	build-tree	radiance	tests/quant_tcq_gpu_test.cpp	-	Test linking rad_core with dispatch; its first device call passes the gate.
@@ -118,6 +122,7 @@ gdp_device_test	*	exempt-hip	build-tree	radiance	tests/gdp_device_test.cpp	hipDe
 sdsa_device_test	*	exempt-hip	build-tree	radiance	tests/sdsa_device_test.cpp	hipMalloc(	Nano comparison loads kernel plugins and invokes HIP directly without dispatch.
 dsa_indexer_bench	*	exempt-hip	build-tree	radiance	tests/dsa_indexer_bench.cpp	hipMalloc(	Upstream NemoChonk indexer microbenchmark from Radiance v2.11.0: times libr4d's dsa_token_score and dsa_token_select with HIP straight from the program, no backend table (links rad_core without dispatch). gpu-labelled, not in the default run.
 l2clip_device_test	*	exempt-hip	build-tree	radiance	tests/l2clip_device_test.cpp	hipDeviceSynchronize(	Upstream plugin card driver, unchanged from Radiance: HIP straight from the test, no backend table.
+rowtopk_ids_device_test	*	exempt-hip	build-tree	brilliance	tests/rowtopk_ids_device_test.cpp	hipDeviceSynchronize(	Card check of libgeneric's row_topk with a shortlist's ids: HIP straight from the test, no backend table.
 posemb_device_test	*	exempt-hip	build-tree	radiance	tests/posemb_device_test.cpp	hipDeviceSynchronize(	Upstream plugin card driver, unchanged from Radiance: HIP straight from the test, no backend table.
 sconv_device_test	*	exempt-hip	build-tree	radiance	tests/sconv_device_test.cpp	hipDeviceSynchronize(	Upstream plugin card driver, unchanged from Radiance: HIP straight from the test, no backend table.
 ktqi_gpu_test	*	exempt-hip	build-tree	radiance-ktq	plugin/ktq/plugins/ktqi/tests/ktqi_gpu_test.hip	hipMalloc(	radiance-ktq's own HIP kernel test (KTQ_BUILD_TESTS): HIP straight from the test, no backend table. Kept as the plugin project ships it (keep plugins separate).

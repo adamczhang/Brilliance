@@ -1,0 +1,43 @@
+# Brilliance profile: DeepSeek-V4.1-Flash-1214, TP4 Pearcenator prefill with DSpark
+# RDNA4 only. Uses pearce_r4d and one process per card. DSpark stays in VRAM.
+# Same model, 32K context, expert recording and memory budgets as TP4 Wave 4.
+# Allow 90 GiB of available host RAM for four 32 GB cards.
+# brilliance-fetch: Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD cd73f9f5c06d1c2306aa2d1e39595fd897af76db
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: pearce_r4d,libr4d,spechub,libavx,libref
+scheduler:
+  load-timeout: 1200s
+models:
+  deepseek-v4.1-flash:
+    model: D:/models/hf/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad
+    # brilliance-fetch-template: Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD cd73f9f5c06d1c2306aa2d1e39595fd897af76db deepseek41-1214-minja.jinja
+    override-chat-template: D:/models/hf/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/deepseek41-1214-minja.jinja
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 53248
+    weights-disk-tier: false
+    expert-ram-mib: 0
+    expert-profile: ./ds41-1214-live-expert-profile-43l.json
+    expert-pin-top: 0.0245
+    max-model-len: 32768
+    max-num-seqs: 1
+    max-num-batched-tokens: 512
+    kv-cache-dtype: fp8
+    num-speculative-tokens: 5
+    draft-coupling: on
+    draft-depth: fixed
+    draft-verify: traversal
+    draft-hybrid: off    # Radiance 2.12.0 turns it on by default; these proofs ran without it
+    checkpoint-draft-window: true
+    ngram-placement: disk
+    deterministic: false
+    draft-expert-placement: vram
+    override-add-bos: true
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    weight-prefetch: off

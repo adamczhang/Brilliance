@@ -84,11 +84,14 @@ static bool w6n_chain_unbounded() {
 }
 
 static uint32_t w6n_max_blocks_cfg(uint32_t dflt) {
-    if (const char* e = std::getenv("RADIANCE_NEMO_WHT6_MAX_BLKS")) {
-        const int n = std::atoi(e);
-        if (n >= 1 && n <= kArMaxBlocks) return (uint32_t)n;
-    }
-    return dflt;
+    static const uint32_t env_blks = []() -> uint32_t {
+        if (const char* e = std::getenv("RADIANCE_NEMO_WHT6_MAX_BLKS")) {
+            const int n = std::atoi(e);
+            if (n >= 1 && n <= kArMaxBlocks) return (uint32_t)n;
+        }
+        return 0u;
+    }();
+    return env_blks ? env_blks : dflt;
 }
 
 /* Query exact GPU co-resident block capacity so cooperative w6n_handshake never deadlocks

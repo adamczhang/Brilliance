@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# Build the NemoChonk (Mistral Large 5) KTQ architecture plugin (ABI 52).
+# Build the NemoChonk (Mistral Large 5) KTQ architecture plugin (ABI 53).
 
 rad_add_plugin(nemochonk_ktq architectures
   SOURCES nemochonk_ktq.cpp

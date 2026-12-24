@@ -65,16 +65,21 @@ static int64_t w6_link_gate(const RadArgs* a) {
     return rad_args_geti(a, "link_gate", &g) ? (int64_t)g : 0L;
 }
 
-uint32_t w6_overlap_blocks() {
-    static const uint32_t v = []() -> uint32_t {
+constexpr uint32_t kLatWht6MaxBlks     = 64;
+/* Workgroups of an all-reduce that runs beside other work (overlap = 1). The env overrides both. */
+constexpr uint32_t kWht6OverlapBlks    = 8;
+constexpr uint32_t kLatWht6OverlapBlks = 32; /* 3 waves each: at 8 it outlived the shared expert */
+
+uint32_t w6_overlap_blocks(uint32_t dflt) {
+    static const uint32_t env = []() -> uint32_t {
         const char* s = std::getenv("RADIANCE_NEMO_WHT6_OVERLAP_BLOCKS");
-        if (!s || !*s) return 8u;
+        if (!s || !*s) return 0u;
         const int64_t x = std::strtol(s, nullptr, 10);
         if (x < 1L) return 1u;
         if (x > 32L) return 32u;
         return (uint32_t)x;
     }();
-    return v;
+    return env ? env : dflt;
 }
 
 bool w6_chain_unbounded() {
@@ -1125,7 +1130,7 @@ int ar_wres_write_read_wht6_impl(const RadArgs* a, RadStream s, int ports) {
     const int use_nt_s = ((int64_t)M * (int64_t)ns * (int64_t)kN * 2L >= kNtSBytes) ? 1 : 0;
     const uint32_t cap_nbw = (uint32_t)h.max_blocks;
     uint32_t max_nb = cap_nbw;
-    if (overlap && max_nb > w6_overlap_blocks()) max_nb = w6_overlap_blocks();
+    if (overlap) max_nb = std::min(max_nb, w6_overlap_blocks(kWht6OverlapBlks));
     if (ch && !w6_chain_unbounded() && max_nb > 384u / (uint32_t)kWht6Waves)
         max_nb = 384u / (uint32_t)kWht6Waves;
     const uint32_t nblk = (uint32_t)std::min<int64_t>((int64_t)max_nb, n_pairs);
@@ -1251,7 +1256,7 @@ extern "C" int r4d_rad_nemo_ar_wres_write_readout_wht6_rmsnorm(const RadArgs* a,
     const int use_nt_s = ((int64_t)M * (int64_t)ns * (int64_t)kN * 2L >= kNtSBytes) ? 1 : 0;
     const uint32_t cap_nbw = (uint32_t)h.max_blocks;
     uint32_t max_nb = cap_nbw;
-    if (overlap && max_nb > w6_overlap_blocks()) max_nb = w6_overlap_blocks();
+    if (overlap) max_nb = std::min(max_nb, w6_overlap_blocks(kWht6OverlapBlks));
     if (ch && !w6_chain_unbounded() && max_nb > 384u / (uint32_t)kWht6Waves)
         max_nb = 384u / (uint32_t)kWht6Waves;
     const uint32_t nblk = (uint32_t)std::min<int64_t>((int64_t)max_nb, n_pairs);
@@ -1350,8 +1355,8 @@ extern "C" int r4d_rad_nemo_ar_rmsnorm_had_quant_wht6_i8g(const RadArgs* a, RadS
     const bool ch          = r4d_geti_or(a, "chain", 0) != 0;
     const int overlap      = (r4d_geti_or(a, "overlap", 0) != 0) ? 1 : 0;
     const uint32_t cap_nbw = (uint32_t)h.max_blocks;
-    uint32_t max_nb        = cap_nbw;
-    if (overlap && max_nb > w6_overlap_blocks()) max_nb = w6_overlap_blocks();
+    uint32_t max_nb        = std::min(cap_nbw, kLatWht6MaxBlks);
+    if (overlap) max_nb = std::min(max_nb, w6_overlap_blocks(kLatWht6OverlapBlks));
     if (ch && !w6_chain_unbounded() && max_nb > 384u / (uint32_t)kLatWht6Waves)
         max_nb = 384u / (uint32_t)kLatWht6Waves;
     const uint32_t nblk = (uint32_t)std::min<int64_t>((int64_t)max_nb, n_pairs);

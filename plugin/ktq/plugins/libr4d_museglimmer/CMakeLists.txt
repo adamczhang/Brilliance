@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
 # Modified for Brilliance on Windows: the schema probe module is not built on Windows; the GPU test has no timeout.
-# libr4d_museglimmer -- RDNA4 (gfx12xx) OOT delta kernel library for Meta Muse Glimmer 1.0 / 1.5 (ABI 52).
+# libr4d_museglimmer -- RDNA4 (gfx12xx) OOT delta kernel library for Meta Muse Glimmer 1.0 / 1.5 (ABI 53).
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
 
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(libr4d_museglimmer LANGUAGES CXX)
-  find_package(radiance 52 REQUIRED)
+  find_package(radiance 53 REQUIRED)
   rad_plugin_defaults()
   option(KTQ_BUILD_TESTS "Build host and device unit tests" ON)
   if(KTQ_BUILD_TESTS)

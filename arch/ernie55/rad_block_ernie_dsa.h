@@ -442,8 +442,8 @@ struct ErnieDsa {
             return !(e && e[0] == '0');
         }();
         if (multi_ok && w.in.q8_fed && w.in.q8_rot && w.in.g8 == RAD_I8_GROUP_WIDE &&
-            q_a.i8_rot && !q_a.iqr && !q_a.op_q && !q_a.viewed &&
-            kv_a_lat.i8_rot && !kv_a_lat.iqr && !kv_a_lat.op_q && !kv_a_lat.viewed &&
+            q_a.i8_rot && !q_a.iqr && !q_a.op_q &&
+            kv_a_lat.i8_rot && !kv_a_lat.iqr && !kv_a_lat.op_q &&
             rad_op_declared(b, "gemm_nt_q_multi")) {
             const int64_t m_hi = std::min<int64_t>(T, multi_max_m());
             const rad_op o = RAD_OP_OPT(
@@ -652,7 +652,7 @@ struct ErnieDsa {
                 rw(b,
                    RAD_OP(b, "dsa_token_select",
                           RAD_PARAMS(RAD_RANGE("M", 1, part_sc), RAD_INT("topk", kTopk),
-                                     RAD_INT("window", kWin), RAD_INT("block_size", kKvBlock),
+                                     RAD_INT("window", kWin), RAD_INT("block_size", kLatentBlock),
                                      RAD_INT("seqs", g.max_seqs)),
                           RAD_NOWEIGHTS),
                    { w.scores, w.cu_split }, { w.slots_part, w.len_part });

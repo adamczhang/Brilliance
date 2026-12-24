@@ -74,7 +74,7 @@ struct Protocol {
     U32 control, step_and_sampler, mailbox, radiance, sdk;
     bool operator==(const Protocol&) const = default;
 };
-inline constexpr Protocol kProtocol{ppc::kCtlVersion, ppc::kWireVersion, 1, 52, 2};
+inline constexpr Protocol kProtocol{ppc::kCtlVersion, ppc::kWireVersion, 1, 53, 2};
 inline constexpr uint32_t kMailboxMagic = 0x424d4252u;  // r4d_mbsec::kMagic
 inline constexpr uint32_t kMagic = 0x4c505242u;  // BRPL
 inline constexpr uint32_t kVersion = 1;
@@ -183,7 +183,7 @@ inline bool budget_ok(const Budget& b, uint32_t world) {
         request > INT64_MAX || request % ppc::kGiB ||
         g.yaml_limit.get() > INT64_MAX || g.env_limit.get() > INT64_MAX ||
         !cap_ok(b.shared_min.get(), request, cap) || cap > uint64_t{INT64_MAX} / world) return false;
-    const uint64_t misc = ppc::kLeaderMisc + (world - 1) * ppc::kFollowerMisc;
+    const uint64_t misc = (uint64_t)ppc::job_misc((int)world);
     if (available - floor <= misc) return false;
     // supervise -> resolve_pin_limit. Tighten both bounds, then apply both operator limits.
     const auto room = available - floor - misc;

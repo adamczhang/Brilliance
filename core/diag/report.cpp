@@ -21,6 +21,10 @@
 namespace rad {
 namespace diag {
 
+#if defined(_WIN32)
+const char* build_commit() { return BRILLIANCE_COMMIT; }
+#endif
+
 void decide(std::vector<Decision>* list, const std::string& key, const std::string& value,
             const std::string& why) {
     for (Decision& d : *list)

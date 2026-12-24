@@ -341,6 +341,7 @@ int RadFile::open_checked(const char* path, void* owner, MainCheck check,
 
     struct stat st{};
     if (::fstat(fd_, &st) != 0) { RAD_ERR("%s: %s", path, std::strerror(errno)); close(); return RAD_E_IO; }
+    if (!S_ISREG(st.st_mode)) { RAD_ERR("%s: not a regular file", path); close(); return RAD_E_FORMAT; }
     size_ = (int64_t)st.st_size;
     if (size_ < (int64_t)sizeof(RadFileHeader)) {
         RAD_ERR("%s: %lld bytes is shorter than a .rad header (%zu)", path,
@@ -489,6 +490,12 @@ int RadFile::validate() {
         if (!std::isfinite(prof_[i].share) || prof_[i].share < 0.0f) {
             RAD_ERR("%s: profile entry #%llu has an invalid share", path_.c_str(),
                     (unsigned long long)i);
+            return RAD_E_FORMAT;
+        }
+        if (prof_[i].layer < 0 || prof_[i].layer >= (1 << 20) ||
+            prof_[i].expert < 0 || prof_[i].expert >= (1 << 20)) {
+            RAD_ERR("%s: profile entry #%llu has out-of-range layer/expert (%d, %d)",
+                    path_.c_str(), (unsigned long long)i, prof_[i].layer, prof_[i].expert);
             return RAD_E_FORMAT;
         }
     }

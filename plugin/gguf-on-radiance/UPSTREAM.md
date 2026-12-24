@@ -2,7 +2,7 @@
 
 [zzpanic/gguf-on-radiance](https://github.com/zzpanic/gguf-on-radiance/tree/5c1c150f6d1cac50ea624f7ad30ebc045aac07ab)
 v0.1.4, commit `5c1c150f6d1cac50ea624f7ad30ebc045aac07ab`, Radiance 2.10.1,
-ABI 51 upstream. Windows uses Radiance 2.12.0, ABI 52 and SDK epoch 2. Apache-2.0. The included LICENSE, NOTICE,
+ABI 51 upstream. Windows uses Radiance 2.13.0, ABI 53 and SDK epoch 2. Apache-2.0. The included LICENSE, NOTICE,
 NOTICE.radiance, LICENSE.llama-cpp and THIRD_PARTY.md document the sources,
 including MIT-licensed ggml code. The upstream module version strings can differ
 from the tag.

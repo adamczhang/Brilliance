@@ -1,6 +1,6 @@
 # Flash-Next Coder IQ1_M on Windows
 
-This experimental profile targets [ISTA-DASLab Qwen3.8-Flash-Next GSQ-RCO Coder](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF/tree/bba88856f8c3c0c9e40e45f82d05e228b814ac43)
+This profile targets [ISTA-DASLab Qwen3.8-Flash-Next GSQ-RCO Coder](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF/tree/bba88856f8c3c0c9e40e45f82d05e228b814ac43)
 on one 32 GiB RDNA4 card. It uses [zzpanic's plugin](https://github.com/zzpanic/gguf-on-radiance/releases/tag/v0.1.4).
 It accepts a specially packed `.rad` file. Other GGUF models have different layouts.
 Review the Flash-Next terms at `/terms` and the terms for each input before use.
@@ -58,7 +58,7 @@ only during conversion.
 
 ~~~powershell
 $out = 'D:\Coder\qwen3.8-flash-next-coder-iq1_m.rad'
-.\serve.ps1 experimental/flashnext-coder-gguf-1card -Model $out -Bus 3
+.\serve.ps1 flashnext-coder-gguf-1card -Model $out -Bus 3
 ~~~
 
 Replace the example bus with the PCI bus of your card. The preset starts

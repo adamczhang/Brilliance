@@ -50,9 +50,16 @@ struct PlanFigures {
     bool        admitted = false;
     std::string refusal;        /* why the plan was refused, when it was */
     int64_t     proc_cap = -1;  /* this process's own pin cap; < 0 unknown, 0 no room */
-    int64_t     avail = -1;     /* Available RAM when the process planned */
+    int64_t     avail = -1;     /* Available RAM when the process planned, as its host check used it */
     int64_t     pins = 0;       /* the pools this process pins (every rank it holds) */
     int64_t     prefix_tier = 0;/* the prefix cache's host tier (prefix-cache-mib) */
+    /* What one process still pins after its pools, checkpoint snapshots as many as wanted: with `pins`,
+     * what `process-per-card: auto` decides from (choose.h). -1, and not written: not known, or one card. */
+    int64_t     kv_pins = -1;
+    /* The part of `pins` the start took because there was room (an n-gram table under `auto`): it is no
+     * reason to split. Written when above 0. */
+    int64_t     spare_pins = 0;
+    int64_t     made_unix_s = 0;   /* when a kept plan was made (supervise.h, plan_kept); written when set */
     int64_t     ram_store = 0;  /* the expert RAM store's budget, every rank it holds */
     /* process-per-card only: the PINS agreement's verdict over every rank (job.h, admit_job) */
     bool        job_known = false, job_ok = false;
@@ -72,9 +79,9 @@ struct PlanFigures {
 /* The member that carries PlanFigures::report. */
 constexpr const char* kPlanReportKey = "plan_report";
 
-/* The figures as one line of compact JSON and a newline. Every member before kPlanReportKey, and
- * device_budgets version 1, are written exactly as they always were; the report follows them only
- * when plan_figures_keeps_report(f). */
+/* The figures as one line of compact JSON and a newline. Every member before kv_pins, and
+ * device_budgets version 1, are written exactly as they always were; kv_pins follows them when known,
+ * and the report comes last, only when plan_figures_keeps_report(f). */
 std::string plan_figures_json(const PlanFigures& f);
 /* True when f.report is non-empty and plan_figures_json writes it: exactly one JSON object, from
  * its first byte to its last, with no CR or LF, that leaves every other member's key, position and

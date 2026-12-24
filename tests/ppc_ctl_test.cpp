@@ -9,12 +9,15 @@
 #include "rad_test.h"
 #include "ppc/ctl.h"
 #include "ppc/life.h"
+#include "ppc/session.h"
+#include "ppc/stats.h"
 #include "ppc/wire.h"
 #include "rad_types.h"
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <cstring>
 #include <stdexcept>
@@ -100,6 +103,19 @@ DWORD wait_exit(HANDLE h, DWORD ms) {
 #endif
 
 }  /* namespace */
+
+/* A follower's answer about a host-tier batch: of an earlier batch it says nothing. */
+TEST(a_host_tier_answer_is_of_one_batch) {
+    for (uint64_t batch : { (uint64_t)1, (uint64_t)0xffffff, (uint64_t)0x1000000, (uint64_t)0x1000001 })
+        for (int state : { -1, 0, 1 }) {
+            const TierWord t = TierWord::of(TierWord::pack(batch, state, 4096));
+            CHECK_EQ(t.state, state);
+            CHECK_EQ(t.jobs, 4096u);
+            CHECK_EQ(t.about(batch), state);
+            CHECK_EQ(t.about(batch + 1), 0);
+        }
+    CHECK_EQ(TierWord::of(0).about(1), 0);   /* nothing said yet */
+}
 
 TEST(the_layout_is_aligned_and_signed) {
     const CtlLayout a = ctl_layout(4, 4 << 20);
@@ -461,6 +477,61 @@ TEST(rpc_is_answered_by_a_parked_follower) {
     CHECK_EQ(lead.rpc_call(2, kRpcPing, a, v, 200), (int)RAD_E_STATE);
 }
 
+/* What lets the leader wait for an answer at all: it comes after every frame published before the
+ * request, however the two arrive, and several followers can be asked at once. */
+TEST(an_answer_follows_every_frame_published_before_the_request) {
+    const std::string job = fresh_job();
+    Ctl sup;
+    REQUIRE_OK(sup.create(job, 3, 128 << 10, 6));
+    Ctl lead;
+    REQUIRE_OK(lead.open(job, 0, 3));
+    std::atomic<bool> quit{ false };
+    std::vector<std::thread> ts;
+    for (int r = 1; r < 3; ++r)
+        ts.emplace_back([&, r] {
+            Ctl f;
+            if (f.open(job, r, 3) < 0) return;
+            int64_t taken = 0;
+            const uint8_t* p;
+            uint16_t ty;
+            int64_t n;
+            while (!quit.load()) {
+                const int st = f.ring_next(&p, &ty, &n, 200, [&] {
+                    f.rpc_serve([&](int32_t, const int64_t*, int64_t* v) { v[0] = taken; return (int)RAD_OK; });
+                });
+                if (st == RAD_OK) { ++taken; f.ring_done(); }
+            }
+        });
+    int64_t sent = 0;
+    for (int round = 0; round < 400; ++round) {
+        for (int k = 0; k < round % 4; ++k, ++sent)
+            for (int r = 1; r < 3; ++r) CHECK_OK(lead.ring_write(r, kFrameRaw, &round, sizeof round, 5000));
+        /* Let the followers park now and then: both the parked and the busy path are taken. */
+        if (round % 50 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const int64_t a[4] = {};
+        for (int r = 1; r < 3; ++r) CHECK_OK(lead.rpc_post(r, kRpcReclaimKv, a));
+        for (int r = 1; r < 3; ++r) {
+            int64_t v[2] = { -1, -1 };
+            CHECK_OK(lead.rpc_wait(r, v, 5000));
+            CHECK_EQ(v[0], sent);
+        }
+    }
+    /* Nobody answers any more. The wait ends at its limit, and the job is not aborted by that: whoever
+     * asked says what follows. */
+    quit = true;
+    for (auto& t : ts) t.join();
+    const int64_t a[4] = {};
+    CHECK_OK(lead.rpc_post(2, kRpcReclaimKv, a));
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK_EQ(lead.rpc_wait(2, nullptr, 50), (int)RAD_E_STATE);
+    CHECK(std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(50));
+    CHECK(!lead.aborted());
+    /* The job's abort ends a wait at once. */
+    CHECK_OK(lead.rpc_post(1, kRpcReclaimKv, a));
+    sup.set_abort(2, kAbortRankDied);
+    CHECK_EQ(lead.rpc_wait(1, nullptr, 0), (int)RAD_E_CANCELLED);
+}
+
 TEST(agreements_fold_every_ranks_values_at_2_4_and_8) {
     for (int world : { 2, 4, 8 }) {
         const std::string job = fresh_job();
@@ -665,6 +736,43 @@ TEST(the_pins_agreement_gives_every_rank_one_verdict) {
             CHECK_EQ(sup.ledger()->row[2].pinned.load(), 64 * kMiB);
             CHECK_EQ(sup.ledger()->total.load(), 4 * 64 * kMiB);
         }
+    }
+}
+
+/* The supervisor's reading of Available from before the ranks started: the leader takes it once, posts
+ * it with its plan, and every rank reaches the verdict it gives. */
+TEST(the_pins_agreement_counts_an_allowance_once) {
+    const int64_t G = kGiB;
+    const std::string job = fresh_job();
+    Ctl sup, r0, r1;
+    REQUIRE_OK(sup.create(job, 2, 128 << 10, 13));
+    REQUIRE_OK(r0.open(job, 0, 2));
+    REQUIRE_OK(r1.open(job, 1, 2));
+    CHECK_EQ(r0.ledger_take_before().avail, (int64_t)-1);      /* nobody set it */
+    sup.ledger_set_before(77 * G, 5000);
+    const BeforeStart b = r0.ledger_take_before();
+    CHECK_EQ(b.avail, 77 * G);
+    CHECK_EQ(b.at_ns, (uint64_t)5000);
+    CHECK_EQ(r1.ledger_take_before().avail, (int64_t)-1);      /* once a job */
+
+    /* Real readings: `before` far above what this machine has free, so the whole allowance counts. */
+    JobAdmitOut out[2];
+    int st[2] = { 1, 1 };
+    std::vector<std::thread> ts;
+    Ctl* rk[2] = { &r0, &r1 };
+    for (int r = 0; r < 2; ++r)
+        ts.emplace_back([&, r] {
+            RankPlan p;
+            p.misc = r ? kFollowerMisc : kLeaderMisc;
+            p.before = r ? 1 : (int64_t)1 << 50;               /* a follower's is not read */
+            st[r] = rk[r]->agree_pins(p, 0, &out[r]);
+        });
+    for (auto& t : ts) t.join();
+    CHECK_EQ(st[0], st[1]);
+    for (const JobAdmitOut& o : out) {
+        CHECK_EQ(o.taken, kLeaderMisc + kFollowerMisc);
+        CHECK_EQ(o.left, out[0].left);
+        CHECK_EQ(o.why, out[0].why);
     }
 }
 
@@ -916,6 +1024,279 @@ TEST(rank_entry_rejected_second_open_preserves_the_owner) {
     CHECK(!reported);
     CHECK(link_ctl() == nullptr);
     CHECK_EQ(sup.header()->abort.load(), uint64_t{0});
+}
+
+/* ------------------------------------------------------------------ sessions (session.h) */
+
+namespace {
+/* A job of `n` processes, all in this one: the supervisor's section and each process's view. */
+struct OneJob {
+    Ctl sup;
+    std::vector<std::unique_ptr<Ctl>> at;
+    explicit OneJob(int n) {
+        const std::string j = fresh_job();
+        CHECK_EQ(sup.create(j, n, 1 << 20, 7), RAD_OK);
+        for (int r = 0; r < n; ++r) {
+            at.push_back(std::make_unique<Ctl>());
+            CHECK_EQ(at.back()->open(j, r, n), RAD_OK);
+        }
+    }
+};
+}  /* namespace */
+
+TEST(a_session_open_record_round_trips_and_refuses_damage) {
+    SessionOpen o;
+    o.id = 3; o.rank = 2; o.world = 4; o.name = "j1-2.s3"; o.model = "a model"; o.text = "x: 1\n";
+    o.path = "C:/models/a/m.rad";
+    std::vector<uint8_t> b = encode_session_open(o);
+    SessionOpen g;
+    std::string why;
+    CHECK(decode_session_open(b.data(), (int64_t)b.size(), &g, &why));
+    CHECK_EQ(g.id, 3u);
+    CHECK_EQ(g.rank, 2);
+    CHECK_EQ(g.world, 4);
+    CHECK_EQ(g.name, o.name);
+    CHECK_EQ(g.model, o.model);
+    CHECK_EQ(g.text, o.text);
+    CHECK_EQ(g.path, o.path);
+    CHECK(!decode_session_open(b.data(), (int64_t)b.size() - 1, &g, &why));
+    CHECK(!decode_session_open(b.data(), 8, &g, &why));
+    o.rank = 0;                                 /* the leader is never told */
+    b = encode_session_open(o);
+    CHECK(!decode_session_open(b.data(), (int64_t)b.size(), &g, &why));
+    o.rank = 1; o.name = "../x";
+    b = encode_session_open(o);
+    CHECK(!decode_session_open(b.data(), (int64_t)b.size(), &g, &why));
+    CHECK_EQ(session_name("j1-2", 9), std::string("j1-2.s9"));
+    CHECK(session_name(std::string(64, 'a'), 9).empty());
+}
+
+TEST(a_job_opens_a_session_again_after_it_closed_and_holds_two_at_once) {
+    OneJob j(3);
+    std::atomic<int> ran{ 0 }, wrong{ 0 };
+    auto body = [&](const SessionOpen& o, Session& s) {
+        Ctl* c = s.ctl();
+        int64_t sum = 0;
+        if (!c || c->rank() != o.rank || c->agree_sum("t.sum", o.rank, &sum) < 0 ||
+            sum != o.world * (o.world - 1) / 2) ++wrong;
+        const uint8_t* p = nullptr;
+        uint16_t type = 0;
+        int64_t n = 0;
+        if (c && (c->ring_next(&p, &type, &n, 20000) != RAD_E_CANCELLED || c->aborted())) ++wrong;
+        ++ran;
+    };
+    int rc[3] = {};
+    std::vector<std::thread> hosts;
+    for (int r = 1; r < 3; ++r)
+        hosts.emplace_back([&, r] { SessionHost h; rc[r] = h.run(*j.at[(size_t)r], body); });
+    auto load = [&](Session& s, const char* model, std::vector<int> procs) {
+        CHECK_EQ(s.open(*j.at[0], model, "", procs, 1 << 20), RAD_OK);
+        int64_t sum = 0;
+        CHECK_EQ(s.ctl()->agree_sum("t.sum", 0, &sum), RAD_OK);
+        CHECK_EQ(sum, (int64_t)(procs.size() * (procs.size() - 1) / 2));
+    };
+    uint32_t first = 0;
+    for (int k = 0; k < 3; ++k) {               /* load, unload, load again */
+        Session s;
+        load(s, "a", { 0, 1, 2 });
+        CHECK(s.id() > first);
+        first = s.id();
+        leader_stopped(*s.ctl());
+        CHECK_EQ(s.close(20000), RAD_OK);
+        CHECK(!j.at[0]->aborted());
+        CHECK_EQ(ran.load(), 2 * (k + 1));
+    }
+    {
+        Session a, b;                           /* b is rank 1 on process 2: ranks are not processes */
+        load(a, "a", { 0, 1, 2 });
+        load(b, "b", { 0, 2 });
+        leader_stopped(*a.ctl());
+        CHECK_EQ(a.close(20000), RAD_OK);
+        CHECK(!b.ctl()->aborted());
+        leader_stopped(*b.ctl());
+        CHECK_EQ(b.close(20000), RAD_OK);
+    }
+    leader_stopped(*j.at[0]);
+    for (auto& t : hosts) t.join();
+    CHECK_EQ(rc[1], RAD_OK);
+    CHECK_EQ(rc[2], RAD_OK);
+    CHECK_EQ(wrong.load(), 0);
+    CHECK_EQ(ran.load(), 9);
+    CHECK_EQ(SessionHost::live(), 0);
+}
+
+TEST(a_failed_session_ends_alone_and_a_rank_that_keeps_its_card_ends_the_job) {
+    OneJob j(2);
+    std::atomic<bool> keep{ false }, release{ false };
+    std::thread host([&] {
+        SessionHost h;
+        (void)h.run(*j.at[1], [&](const SessionOpen&, Session& s) {
+            (void)rank_fault(*s.ctl(), RAD_E_NOMEM, kStartStep);
+            while (keep.load() && !release.load())
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        });
+    });
+    {
+        Session s;
+        CHECK_EQ(s.open(*j.at[0], "a", "", { 0, 1 }, 1 << 20), RAD_OK);
+        int64_t v = 0;
+        CHECK_EQ(s.ctl()->agree_min("t.min", 1, &v), RAD_E_CANCELLED);
+        int who = -1, step = 0;
+        CHECK_EQ(s.ctl()->follower_error(&who, &step), RAD_E_NOMEM);
+        CHECK_EQ(who, 1);
+        CHECK_EQ(s.close(20000), RAD_OK);
+        CHECK(!j.at[0]->aborted());             /* the server goes on */
+    }
+    keep.store(true);
+    {
+        Session s;
+        CHECK_EQ(s.open(*j.at[0], "a", "", { 0, 1 }, 1 << 20), RAD_OK);
+        CHECK_EQ(s.close(300), RAD_E_STATE);
+        CHECK(j.at[0]->aborted());
+    }
+    release.store(true);
+    host.join();
+}
+
+/* A rank's fault that ends the job: the leader reads the reason in its session, whichever abort it saw. */
+TEST(a_fault_that_ends_the_job_keeps_its_reason_in_the_session) {
+    for (bool half : { false, true }) {   /* half: read between the job's abort and the session's */
+        OneJob j(2);
+        std::thread host([&] {
+            SessionHost h;
+            (void)h.run(*j.at[1], [&](const SessionOpen&, Session& s) {
+                if (!half) {
+                    CHECK_EQ(session_fault(*s.ctl(), true, RAD_E_NOMEM, kStartStep), (int)RAD_E_NOMEM);
+                    return;
+                }
+                s.ctl()->post_error(RAD_E_NOMEM, kStartStep);
+                (void)rank_fault(*j.at[1], RAD_E_NOMEM, kStartStep);
+            });
+        });
+        Session s;
+        CHECK_EQ(s.open(*j.at[0], "a", "", { 0, 1 }, 1 << 20), RAD_OK);
+        while (!j.at[0]->aborted()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK_EQ(fault_text(read_fault(*s.ctl())), std::string("rank 1 ran out of memory"));
+        CHECK_EQ(fault_text(read_fault(*j.at[0])), std::string("rank 1 ran out of memory"));
+        (void)s.close(20000);
+        host.join();
+    }
+    OneJob j(2);                          /* no rank said why: the job's own fault */
+    std::thread host([&] {
+        SessionHost h;
+        (void)h.run(*j.at[1], [&](const SessionOpen&, Session& s) {
+            while (!s.ctl()->aborted() && !j.at[1]->aborted())
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        });
+    });
+    Session s;
+    CHECK_EQ(s.open(*j.at[0], "a", "", { 0, 1 }, 1 << 20), RAD_OK);
+    j.at[0]->set_abort(-1, kAbortStopTimeout);
+    CHECK_EQ(read_fault(*s.ctl()).reason, (uint32_t)kAbortStopTimeout);
+    (void)s.close(20000);
+    host.join();
+}
+
+TEST(a_followers_figures_answer_the_leaders_ask) {
+    OneJob j(3);
+    CardRow one;
+    one.card = 7; one.vram = 1ll << 35; one.free = 5; one.used = 6; one.queues = 4; one.queues_idle = 3;
+    one.integrated = true; one.busy = 12.5; one.power_w = 225; one.name = std::string(80, 'n');
+    one.arch = "gfx1201"; one.bdf = "0000:03:00.0";
+    int64_t raw[kStatFigures] = { 0 };
+    card_pack(one, raw);
+    CardRow got;
+    card_unpack(raw, &got);
+    CHECK_EQ(got.card, one.card);
+    CHECK_EQ(got.vram, one.vram);
+    CHECK_EQ(got.used, one.used);
+    CHECK_EQ(got.queues_idle, one.queues_idle);
+    CHECK(got.integrated);
+    CHECK_EQ(got.busy, 12.5);
+    CHECK_EQ(got.power_w, 225.0);
+    CHECK_EQ(got.temp_c, -1.0);                 /* not known stays not known */
+    CHECK_EQ(got.name, std::string(63, 'n'));   /* cut, never run on */
+    CHECK_EQ(got.arch, one.arch);
+    CHECK_EQ(got.bdf, one.bdf);
+
+    std::atomic<int64_t> asked{ 0 }, in_full{ 0 };
+    int64_t v[kStatFigures] = { 0 };
+    bool fresh = true;
+    CHECK(!stat_read(*j.at[0], 1, stat_ask(*j.at[0], false), false, v, 2, 20, &fresh));   /* nobody answers */
+    CHECK(!fresh);
+    {
+        StatPoster p;
+        p.start(j.at[1].get(), [&](int64_t* o, bool full) {
+            if (full) in_full.fetch_add(1);
+            o[0] = asked.fetch_add(1) + 1;
+            o[kStatFigures - 1] = -o[0];
+        });
+        for (int k = 0; k < 50; ++k) {
+            const int64_t before = asked.load();
+            const bool full = k % 10 == 9;
+            const uint64_t n = stat_ask(*j.at[0], full);
+            REQUIRE(stat_read(*j.at[0], 1, n, full, v, kStatFigures, 20000, &fresh));
+            CHECK(fresh);
+            CHECK(v[0] > before || k == 0);     /* a fresh answer, not the last one */
+            CHECK_EQ(v[kStatFigures - 1], -v[0]);
+        }
+        CHECK(in_full.load() >= 5);
+        const uint64_t n = stat_ask(*j.at[0], false);
+        CHECK(!stat_read(*j.at[0], 2, n, false, v, 2, 20));                       /* the third has none */
+    }
+    /* Its process is gone or busy: the last figures it gave, within the bound, and marked as old. */
+    const int64_t last = asked.load();
+    CHECK(stat_read(*j.at[0], 1, stat_ask(*j.at[0], false), false, v, 1, 20, &fresh));
+    CHECK_EQ(v[0], last);
+    CHECK(!fresh);
+}
+
+TEST(a_session_pins_in_the_jobs_one_ledger_and_admission_counts_the_other_models) {
+    OneJob j(3);
+    j.sup.ledger_set_limit(100);
+    Ctl own, a, b;
+    const std::string n = session_name(j.sup.job(), 77);
+    CHECK_EQ(own.create(n, 2, 1 << 20, 7), RAD_OK);
+    CHECK_EQ(a.open(n, 0, 2), RAD_OK);
+    CHECK_EQ(b.open(n, 1, 2), RAD_OK);
+    a.set_home(j.at[0].get());
+    b.set_home(j.at[1].get());
+    CHECK_EQ(a.ledger_limit(), (int64_t)100);
+    CHECK_EQ(j.at[0]->ledger_reserve(30), RAD_OK);      /* another model's */
+    CHECK_EQ(a.ledger_reserve(40), RAD_OK);
+    CHECK_EQ(b.ledger_reserve(20), RAD_OK);
+    CHECK_EQ(j.sup.ledger()->total.load(), (int64_t)90);
+    CHECK_EQ(j.sup.ledger()->row[0].pinned.load(), (int64_t)70);
+    CHECK_EQ(j.sup.ledger()->row[1].pinned.load(), (int64_t)20);
+    std::string why;
+    CHECK_EQ(b.ledger_reserve(11, &why), RAD_E_NOMEM);
+    b.ledger_release(20);
+    a.ledger_release(40);
+    CHECK_EQ(j.sup.ledger()->total.load(), (int64_t)30);
+    /* 6 GiB held outside this session's ranks' own plans: 2 x 0.5 GiB fit under 8, 2 x 2 do not. */
+    j.at[0]->ledger_release(30);
+    j.sup.ledger_set_limit(8 * kGiB);
+    j.sup.ledger()->floor.store(0);
+    CHECK_EQ(j.at[2]->ledger_reserve(6 * kGiB), RAD_OK);
+    auto admit = [&](int64_t pool) {
+        RankPlan p{};
+        p.pool = pool;
+        JobAdmitOut o0, o1;
+        int s1 = 0;
+        std::thread t([&] { s1 = b.agree_pins(p, 0, &o1); });
+        const int s0 = a.agree_pins(p, 0, &o0);
+        t.join();
+        CHECK_EQ(s0, s1);
+        return s0;
+    };
+    CHECK_EQ(admit(kGiB / 2), RAD_OK);
+    CHECK_EQ(admit(2 * kGiB), RAD_E_NOMEM);
+    /* The same 6 GiB in rank 1's own process count once, through its row. */
+    j.at[2]->ledger_release(6 * kGiB);
+    CHECK_EQ(j.at[1]->ledger_reserve(6 * kGiB), RAD_OK);
+    b.set_home(j.at[1].get(), 6 * kGiB);
+    CHECK_EQ(admit(kGiB / 2), RAD_OK);
+    CHECK_EQ(admit(2 * kGiB), RAD_E_NOMEM);
 }
 
 /* ------------------------------------------------------------------ the stand-in child */

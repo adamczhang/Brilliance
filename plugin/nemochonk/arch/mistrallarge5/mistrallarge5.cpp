@@ -1,4 +1,4 @@
-/* mistrallarge5 -- Mistral Large 5, NemoChonk Nano and Flash, text only.
+/* mistrallarge5 -- Mistral Large 5, NemoChonk Nano and Flash.
  * Both use Mistral consolidated checkpoints (params.json, consolidated-*.safetensors).
  * The schedule and dimensions below describe Nano. Flash uses the same block types.
  *
@@ -40,7 +40,8 @@
  * (rad_block_ml5_mtp.h, Ml5Mtp) around one more Sdsa and NemoChonkMoe at layer index n_sub (72),
  * declared when the deployment speculates (rad_ctx_draft_head) and by rad-convert, which declares
  * at max_spec 4 and so keeps the head's tensors. Speculation runs the GDP trunk's verify in the
- * anchor form (rad_block_gdp.h). This port serves text only.
+ * anchor form (rad_block_gdp.h). PixtralNative projects images into [IMG] rows. Both the trunk
+ * and the draft head scatter their own batch's rows before the exact embedding reduction.
  *
  * ============================== THE METADATA CONTRACT ==============================
  *
@@ -401,6 +402,8 @@ struct Model {
     ActQ    act{}, route{};
     rad_weight token = 0, head = 0;
     rad_op  embed = 0, embed_ar = 0, gather = 0, head_op = 0;
+    PixtralNative vision{};
+    ImageRows inject{};
     WideEnter   enter{};
     WideReadout readout{};
     /* The draft head and its layer (index n_sub), declared only when the deployment speculates. */
@@ -573,6 +576,7 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     (void)ctx;
     m.mtp.shortcut = m.s.mtp_shortcut_moe;
     Ml5Mtp::Wire w;
+    w.images = m.vision.on;
     w.final_hidden = m.final_hidden;
     w.logits = m.logits;
     w.branch = m.y;
@@ -640,7 +644,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.gdp_cfg.n_head = s.gdp.n_head_all / world;
     m.moe_shape = s.moe;
     m.sdsa_cfg.idx_heads = s.dsa_heads;
-    // The Windows text plugin serves BF16 core KV. The FP8 index is independent.
+    // The Windows plugin serves BF16 core KV. The FP8 index is independent.
     if (ctx->kv_dtype != RAD_DT_INVALID && ctx->kv_dtype != RAD_BF16) {
         fprintf(stderr, "radiance: mistrallarge5: this plugin serves a BF16 KV cache only; set "
                         "--kv-cache-dtype bf16 (kv-cache-dtype: bf16 in a profile)\n");
@@ -702,6 +706,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                    RAD_INT("vocab_offset", g.vocab_off)),
                         RAD_WEIGHTS(m.token)),
                  {}, { m.embd });
+    /* Reserve group n_sub for the MTP layer even with speculation disabled. */
+    RAD_ARCH_TRY(m.vision.declare(b, meta, ctx, nm, g.n_embd, (int)s.n_sub + 1));
+    if (m.vision.on) RAD_ARCH_TRY(m.inject.declare(b, g.max_tok, g.n_embd, m.embd));
     m.embed_ar = reduce(b, g, m.embd, true);
     if (!m.embed || (g.world > 1 && !m.embed_ar)) return RAD_E_INVAL;
     RAD_ARCH_TRY(m.enter.declare(b, g, s.wr, m.embd, m.S));
@@ -772,10 +779,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     rad_note(b,
              "NemoChonk (mistrallarge5): TP%d, %zu blocks over %lld sublayers: %d GDP, %d "
              "sparse attention, %d dense FFN, %d shortcut MoE; a %lld-stream wide residual; %s trunk; "
-             "MTP draft head %s (text only)",
+             "MTP draft head %s; Pixtral tower %s",
              world, s.blocks.size(), (long long)s.n_sub, s.n_gdp, s.n_sdsa, s.n_dense, s.n_moe,
              (long long)s.wr.streams, g.w_bf16 ? "bf16" : "int8",
-             m.have_mtp ? "enabled" : "disabled");
+             m.have_mtp ? "enabled" : "disabled", m.vision.on ? "on" : "off");
     return RAD_OK;
 }
 
@@ -785,6 +792,10 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
     if (!m.have_mtp || batch->draft_pass == 1) {
         rad_step_fail(c, "mistrallarge5: no MTP draft head is declared, or a draft round 1 pass "
                          "(the history pass carries round 1)");
+        return;
+    }
+    if (!m.mtp.images.ok(batch, batch->n_tok)) {
+        rad_step_fail(c, "mistrallarge5: image rows need a declared vision tower and row data");
         return;
     }
     m.mtp.step_inputs(c, batch);
@@ -799,16 +810,25 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
 static void step(RadCtx* c, const RadBatch* batch) {
     auto& m = *models[rad_slot(c)];
     const int64_t T = batch->n_tok, E = m.g.n_embd;
-    if (batch->enc || batch->n_mm_rows) {
-        rad_step_fail(c, "mistrallarge5: this plugin serves text only");
+    if (batch->enc) {
+        if (!m.vision.on) {
+            rad_step_fail(c, "mistrallarge5: an encoder pass, and no vision tower is declared");
+            return;
+        }
+        m.vision.step(c, batch);
         return;
     }
     if (batch->draft_pass) {
         draft_pass(c, m, batch);
         return;
     }
+    if (!m.inject.ok(batch, T)) {
+        rad_step_fail(c, "mistrallarge5: image rows need a declared vision tower and row data");
+        return;
+    }
     RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token),
                 brows(m.embd, T));
+    m.inject.step(c, batch, T, E);
     if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.embd, T), RAD_NONE);
     m.enter.step(c, m.embd, m.S, T);
     for (const Layer& l : m.layers) {
@@ -843,6 +863,11 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->chain_pays = RAD_CHAIN_NONE;  /* Windows uses ordinary launches, including MTP. */
     if (rad_meta_geti(meta, "mtp.n_layers", 0) == 1)
         out->draft_depth = rad_meta_geti(meta, "mtp.depth", 3);
+    if (PixtralNative::present(meta)) {
+        if (rad_meta_geti(meta, "vision_encoder.spatial_merge_size", 0) != 2)
+            return RAD_E_UNSUPPORTED;
+        out->enc_merge = 4;
+    }
     return RAD_OK;
 }
 }  // namespace mistrallarge5

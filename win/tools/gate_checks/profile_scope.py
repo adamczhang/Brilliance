@@ -145,6 +145,8 @@ def run(ctx):
             relative = path.relative_to("profiles")
             if "-b32" in path.name.lower() or "red" in (part.lower() for part in relative.parts):
                 errors.append(f"{path}: keep the test machine's bus-32 variants out of the package")
+        if path.as_posix().startswith(profile_dir + "experimental/") and path.suffix in (".yaml", ".yml"):
+            errors.append(f"{path}: move the profile into {profile_dir}")
         if path.parent.as_posix() + "/" == profile_dir and path.suffix in (".yaml", ".yml"):
             if path.stem in files:
                 errors.append(f"{path}: duplicate shipped profile name {path.stem}")
@@ -155,19 +157,10 @@ def run(ctx):
             errors.append(f"{name}: in {kind}, missing from {SCOPE}")
         for name in sorted(profiles.keys() - set(actual)):
             errors.append(f"{name}: in {SCOPE}, missing from {kind}")
-    # Opt-in profiles have no support-matrix row. Check the declared subset
-    # against the same routes, gating, notices and licence text in source and ZIP.
-    experimental = {}
-    for stem, profile in scope.get("experimental", {}).items():
-        if not re.fullmatch(PROFILE_ID, stem) or stem in profiles:
-            errors.append(f"{SCOPE}: invalid or conflicting experimental profile {stem!r}")
-            continue
-        name = "experimental/" + stem
-        experimental[name] = profile
-        files[name] = profile_dir + name + ".yaml"
-
+    if "experimental" in scope:
+        errors.append(f"{SCOPE}: all entries belong in profiles")
     used = set()
-    for name, profile in {**profiles, **experimental}.items():
+    for name, profile in profiles.items():
         if name in labels and labels[name] != profile["support"]:
             errors.append(f"{name}: support label {profile['support']!r} differs from SUPPORT.md ({labels[name]!r})")
         expected = {}
@@ -217,4 +210,4 @@ def run(ctx):
     if errors:
         return {"verdict": "fail", "reason": f"{len(errors)} profile scope issue(s)", "details": errors}
     return {"verdict": "pass",
-            "reason": f"{len(profiles)} profiles, {len(experimental)} opt-ins and {len(models)} model containers checked"}
+            "reason": f"{len(profiles)} profiles and {len(models)} model containers checked"}

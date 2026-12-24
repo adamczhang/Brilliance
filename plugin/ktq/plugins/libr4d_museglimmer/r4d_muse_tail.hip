@@ -593,6 +593,8 @@ extern "C" int r4d_rad_muse_logit_rerank_bf16(const RadArgs* a, RadStream stream
     uint32_t       nblk = (uint32_t)M;
     if (chain && !unbounded && nblk > muse_tail::kRerankChainMaxB)
         nblk = muse_tail::kRerankChainMaxB;
+    else
+        nblk = r4d_cliff_rows(nblk, 1u, wpb);
 
 #define EMIT_RR(V8_, CH_)                                                                      \
     R4D_EMIT(stream, (muse_tail::muse_logit_rerank_bf16_kernel<V8_, CH_>),                     \

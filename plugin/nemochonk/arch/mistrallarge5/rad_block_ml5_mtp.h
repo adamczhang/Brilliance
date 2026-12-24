@@ -38,6 +38,7 @@
 #define RAD_BLOCK_ML5_MTP_H
 
 #include <arch/rad_linear.h>
+#include "../../../../arch/mistrallarge5/rad_block_vision.h"
 
 #include <cstdio>
 #include <string>
@@ -53,6 +54,7 @@ struct Ml5Mtp {
         rad_buf    final_hidden = 0, logits = 0, branch = 0;
         rad_weight token = 0, head = 0;
         ActQ       act{}, route{};
+        bool       images = false;
     };
     static constexpr int kDepth = 3;   /* params.json mtp.depth; --num-speculative-tokens auto */
     static constexpr const char* kPre = "mtp_layers.0";
@@ -74,6 +76,7 @@ struct Ml5Mtp {
     rad_op op_resid = 0, op_sel_x = 0, op_back_x = 0, op_sel_r = 0, op_back_r = 0;
     rad_op op_final = 0, op_norm = 0, op_copy = 0, op_head = 0;
     NormQuantPair attn_nq{}, ffn_nq{}, route_nq{};
+    mistrallarge5::ImageRows images{};
 
     /* The scope the head's declared names take: "mtp", under the model's own scope if any. */
     void scope(const char* model_scope) {
@@ -141,6 +144,7 @@ struct Ml5Mtp {
                                            RAD_INT("vocab_offset", g.vocab_off)),
                                 RAD_WEIGHTS(w.token)),
                       {}, { embedding });
+        if (w.images) RAD_ARCH_TRY(images.declare(b, T, E, embedding));
         if (g.world > 1) {
             /* Vocab-split lookup: each token's row comes from one rank, so the sum is exact. */
             op_embed_ar = rw(b, RAD_OP(b, "all_reduce",
@@ -224,6 +228,7 @@ struct Ml5Mtp {
                         praw(batch->out_ids, RAD_I32, batch->n_out), brows(hidden, batch->n_out));
         RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w.token),
                     brows(embedding, T));
+        images.step(c, batch, T, E);
         if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * E, brows(embedding, T), RAD_NONE);
         RAD_ISSUE_N(c, op_en, T, brows(embedding, T), RAD_W(en), bcol(concat, 0, E, T));
         RAD_ISSUE_N(c, op_hn, T, brows(hidden, T), RAD_W(hn), bcol(concat, E, E, T));

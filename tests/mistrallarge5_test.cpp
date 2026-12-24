@@ -122,8 +122,10 @@ void exact_encs(RadBuilder& b, const std::string& head_prefix, bool i8_head, boo
 }
 
 /* The head's linears are declared under `prefix` and only there, at their stored dtype; the names
- * beside them (router, norms, experts) and the trunk's are the same whatever `prefix` is. */
-void check_head_names(const RadBuilder& b, const std::string& prefix, bool i8_head) {
+ * beside them (norms, experts) and the trunk's are the same whatever `prefix` is. The router keeps the
+ * doubled scope of a file made before Radiance 2.13.0; with no container to ask it takes the bare one. */
+void check_head_names(const RadBuilder& b, const std::string& prefix, bool i8_head,
+                      const std::string& router = "mtp.mtp.blk.9.glm_router") {
     const std::string other = prefix == "mtp.blk.9." ? "mtp.mtp.blk.9." : "mtp.blk.9.";
     for (const HeadLinear& h : kHeadLinears) {
         const RecWeight* w = find_w(b, prefix + h.leaf + ".weight");
@@ -132,8 +134,9 @@ void check_head_names(const RadBuilder& b, const std::string& prefix, bool i8_he
         CHECK_EQ(w->d.dtype, (uint32_t)(i8_head && h.int8 ? RAD_I8 : RAD_BF16));
         CHECK(!find_w(b, other + h.leaf + ".weight"));
     }
-    for (const char* n : { "mtp.mtp.blk.9.glm_router.weight", "mtp.mtp.blk.9.glm_router.correction",
-                           "mtp.blk.9.attn_norm.weight", "mtp.blk.9.ffn_norm.weight",
+    for (const char* leaf : { ".weight", ".correction" }) CHECK(find_w(b, router + leaf));
+    CHECK(!find_w(b, router[4] == 'm' ? "mtp.blk.9.glm_router.weight" : "mtp.mtp.blk.9.glm_router.weight"));
+    for (const char* n : { "mtp.blk.9.attn_norm.weight", "mtp.blk.9.ffn_norm.weight",
                            "mtp.blk.9.route_norm.weight", "mtp.blk.9.attn_idx_qnorm.weight",
                            "mtp.blk.9.attn_idx_knorm.weight", "mtp.blk.9.ffn_latent_norm.weight",
                            "mtp.eh_proj.weight", "blk.0.gdp_in.weight",
@@ -866,7 +869,8 @@ TEST(mistrallarge5_names_new_mtp_linears_as_stock_does) {
         RadBuildCtx ctx = build_ctx(0, 1);
         ctx.max_spec = 3;
         REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
-        check_head_names(b, "mtp.blk.9.", false);
+        if (known) check_head_names(b, "mtp.blk.9.", false, "mtp.blk.9.glm_router");
+        else check_head_names(b, "mtp.blk.9.", false);
     }
 }
 

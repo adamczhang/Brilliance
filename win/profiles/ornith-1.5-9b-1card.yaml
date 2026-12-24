@@ -1,4 +1,4 @@
-# Ornith 1.5 9B IQ8R on one Radeon AI PRO R9700. Text and pictures.
+# Ornith 1.5 9B IQ8R on one Radeon AI PRO R9700. Text, pictures and video.
 # The built-in MTP head proposes up to three tokens at a fixed depth. Eight requests
 # share an int8 KV cache, with a 131,072-token limit per request.
 # Windows speed card (2026-12-07, a Brilliance 0.4.2 development build): 98.9 tok/s for one request,

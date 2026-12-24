@@ -81,9 +81,9 @@ struct Inputs {
         return it == values.end() ? std::string_view{} : it->second;
     }
     bool read() {
-        const char* keys[] = {kBound, kGeneration, kRankRuntime, job::kEnvRank, job::kEnvWorld,
-            job::kEnvJob, job::kEnvSupervisor, job::kEnvPpc, job::kEnvPinLimit, job::kEnvRamFloor,
-            job::kEnvRingMib, "BRILLIANCE_PIN_LIMIT_GIB", "BRILLIANCE_MAILBOX_SECTIONS",
+        const char* keys[] = {kBound, kGeneration, kRankRuntime, job::kEnvRank, job::kEnvRankCard,
+            job::kEnvWorld, job::kEnvJob, job::kEnvSupervisor, job::kEnvPpc, job::kEnvPinLimit,
+            job::kEnvRamFloor, job::kEnvRingMib, "BRILLIANCE_PIN_LIMIT_GIB", "BRILLIANCE_MAILBOX_SECTIONS",
             "HIP_VISIBLE_DEVICES", "BRILLIANCE_DEVICE", "RADIANCE_PIPE_STAGE",
             "RADIANCE_PIPE_REQUIRED", "BRILLIANCE_PPC_SEAM", "ROCR_VISIBLE_DEVICES",
             "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"};
@@ -196,13 +196,14 @@ struct Launch {
         facts.implementation = wire::kBrilliance;
         facts.protocol = wire::kProtocol;
         DWORD pid{};
-        unsigned physical{};
+        unsigned physical{}, card{};
         if (!decimal(inputs.get(job::kEnvRank), facts.rank) ||
             !decimal(inputs.get(job::kEnvWorld), facts.world) ||
             (facts.world != 2 && facts.world != 4) || facts.rank >= facts.world ||
             !decimal(inputs.get(kGeneration), facts.generation) || !facts.generation ||
             !facts.job.set(inputs.get(job::kEnvJob)) || !wire::detail::job_ok(facts.job.view()) ||
             !decimal(inputs.get("HIP_VISIBLE_DEVICES"), physical) || physical > 255 ||
+            !decimal(inputs.get(job::kEnvRankCard), card) || card > 255 ||
             !decimal(inputs.get(job::kEnvSupervisor), pid) || !pid || !parent_is(pid)) return false;
         facts.self.physical = physical;
         supervisor.reset(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
@@ -256,7 +257,6 @@ struct Launch {
             !job::ppc_wanted(c.process_per_card, std::getenv(job::kEnvPpc), nullptr, &bad) ||
             !bad.empty()) return false;
         c.process_per_card = true;  // match the supervisor's validated effective override
-        id::detail::default_hybrid_off(c);  // and its default
         if (!eligible(c)) return false;
         const bool no_limit = !c.given.count("--ppc-pin-limit-gib") &&
                               (c.ppc_pin_limit_gib == -1 || c.ppc_pin_limit_gib == 0);
@@ -344,7 +344,6 @@ inline int load_expert(const rad::Config& c, std::vector<RadFileProfile>* out, i
             return RAD_OK;
         }
     }
-    if ((active || c.ppc_rank >= 0) && id::detail::requires_binding(c)) return RAD_E_STATE;
     return rad::xs_profile_load(c.expert_profile, out, trunk);
 }
 

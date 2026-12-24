@@ -1,0 +1,36 @@
+# Brilliance profile: DeepSeek-V4.1-Flash-1214, TP4 42 GiB pinned pool
+# Use -Profile deepseek41-4card-pool36. Intended for 192 GB hosts.
+# Allow 80 GiB of available host RAM.
+# Use the matching 1214 template. Earlier 1017 weights are incompatible with this profile.
+# The name retains the old pool size. Experts move between VRAM and pinned RAM. N-grams stay on disk.
+# brilliance-fetch: Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD cd73f9f5c06d1c2306aa2d1e39595fd897af76db
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,libavx,libref
+scheduler:
+  load-timeout: 1200s
+models:
+  deepseek-v4.1-flash:
+    model: D:/models/hf/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad
+    # brilliance-fetch-template: Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD cd73f9f5c06d1c2306aa2d1e39595fd897af76db deepseek41-1214-minja.jinja
+    override-chat-template: D:/models/hf/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/deepseek41-1214-minja.jinja
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 43008
+    weights-disk-tier: false
+    expert-ram-mib: 0
+    max-model-len: 32768
+    max-num-seqs: 1
+    max-num-batched-tokens: 512
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 0
+    ngram-placement: disk
+    deterministic: false
+    override-add-bos: true
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20
+    weight-prefetch: off

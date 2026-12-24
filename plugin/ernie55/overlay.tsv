@@ -54,6 +54,7 @@ base	libr4d/r4d_model_bf16.hip	Shared device unit
 base	libr4d/r4d_moe.hip	Shared device unit
 base	libr4d/r4d_moe_gather.h	Transitive header
 base	libr4d/r4d_moe_iqr.hip	Shared device unit
+base	libr4d/r4d_moe_iqr_shape.h	Transitive header
 base	libr4d/r4d_moe_mxfp4.hip	Shared device unit
 base	libr4d/r4d_moe_sort.h	Transitive header
 base	libr4d/r4d_mxfp4.h	Transitive header

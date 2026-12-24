@@ -48,19 +48,45 @@ check(data["first_test"]["family"] == "MiniCPM5-2B", "the first test has a displ
 check(data["recommended"], "there are recommended profiles")
 check([(e["tp"], e["download_gib"]) for e in data["recommended"] if e["profile"] == "relic-y2k-20b-iq8r-v4-1card"] == [(1, 19.80)],
       "Setup lists the single-card Relic conversion exactly once with its download size")
-check([(e["tp"], e["download_gib"]) for e in data["recommended"] if e["profile"] == "nemochonk-nano-2card"] == [(2, 55.15)],
-      "Setup lists the two-card Nano IQ8R profile exactly once with its download size")
-# A container the user joins from parts by hand, following its repository's instructions: no fetch
-# line downloads it, and README gives its speed under the table because the workload differs, so it
-# has no total and can never be a card count's suggestion.
-JOINED_BY_HAND = {"nemosand-nano-2card"}
-check(JOINED_BY_HAND <= {e["profile"] for e in data["recommended"]}, "the hand-joined profiles are recommended")
+picks = {e["profile"]: (e["tp"], e["download_gib"]) for e in data["recommended"]}
+# The package smoke test also names some profiles explicitly. Catch stale
+# selections here, before compiling or unpacking the release ZIP.
+with open(os.path.join(REPO, "win", "tools", "package-check.ps1"), encoding="utf-8") as f:
+    setup_check = f.read().split("$recommendations = Join-Path", 1)[1].split("$quickStart =", 1)[0]
+checked_picks = set(re.findall(r"'([a-z0-9][a-z0-9.-]*-[124]card[a-z0-9.-]*)'", setup_check))
+check(bool(checked_picks) and checked_picks <= picks.keys(),
+      "package-check must use current Setup picks, stale: %s" % sorted(checked_picks - picks.keys()))
+for name, expected in {"nemochonk-nano-iq2r-xl-df2-1card": (1, 34.34),
+                       "nemochonk-nano-ktq-2card-mtp": (2, 50.93),
+                       "nemochonk-flash-pruned-4card": (4, 160.46),
+                       "deepseek41-4card-pearcenator-v2": (4, 236.20)}.items():
+    check(picks.get(name) == expected, "Setup uses the verified model size for " + name)
+check("nemosand-nano-2card" not in picks, "An unmeasured file stays available without a recommendation")
+keys = {(e["family"], e["tp"]) for e in data["recommended"]}
+# The support table and Setup must agree on every current recommendation.
+with open(os.path.join(REPO, "win", "SUPPORT.md"), encoding="utf-8") as f:
+    recommendations = f.read().split("### Recommended quant (one per model family)", 1)[1].split("### Speed card", 1)[0]
+support_rates = {}
+for line in recommendations.splitlines():
+    if not line.startswith("| "):
+        continue
+    cells = [v.strip() for v in line.strip("|").split("|")]
+    rates = {int(tp): float(value) for tp, value in re.findall(r"(\d+) cards? — ([\d.]+)", cells[3])}
+    for name in re.findall(r"`([\w.-]+)`", cells[1]):
+        support_rates[name] = rates.get(picks.get(name, (0,))[0])
+check(support_rates == {e["profile"]: e["total_tok_s"] for e in data["recommended"]},
+      "README, Setup and SUPPORT use the same profiles and 5,000-token rates")
+with open(os.path.join(REPO, "win", "PREVIEW.md"), encoding="utf-8") as f:
+    badges = {line.split("`")[1] for line in f if line.startswith("| `") and "**recommended**" in line.lower()}
+check(badges == set(picks), "PREVIEW recommendation labels agree with Setup: %s" % sorted(badges ^ set(picks)))
+with open(os.path.join(REPO, "README.md"), encoding="utf-8") as f:
+    supported = f.read().split("## Supported models\n", 1)[1].split("\n## ", 1)[0]
+labels = set(re.findall(r"`([\w.-]+)` \(\d+[^()\n]*\brecommended\b[^()\n]*\)", supported))
+check(labels == set(picks), "README support labels agree with Setup: %s" % sorted(labels ^ set(picks)))
+check(len(keys) == len(data["recommended"]), "One recommendation per family and card count")
 for e in data["recommended"]:
     check(e["download_gib"] and e["download_gib"] > 0, "%s has a download size" % e["profile"])
-    if e["profile"] in JOINED_BY_HAND:
-        check(e["total_tok_s"] is None, "%s has no total in the speed table" % e["profile"])
-    else:
-        check((e["total_tok_s"] or 0) > 0, "%s has a measured speed" % e["profile"])
+    check((e["total_tok_s"] or 0) > 0, "%s has a measured speed" % e["profile"])
     check(os.path.isfile(os.path.join(REPO, "win", "profiles", e["profile"] + ".yaml")), "%s is a profile" % e["profile"])
 for k, prof in data["suggested"].items():
     same = [e for e in data["recommended"] if str(e["tp"]) == k]
@@ -79,9 +105,6 @@ check(not smoke_problems and smokes, "README's recommended list reads: %s" % smo
 for prof in sorted({r["recommended"] for r in smokes} | {data["first_test"]["profile"]}):
     with open(os.path.join(REPO, "win", "profiles", prof + ".yaml"), encoding="utf-8-sig") as f:
         lines = FETCH_LINE.findall(f.read())
-    if prof in JOINED_BY_HAND:
-        check(not lines, "%s, joined by hand, has no brilliance-fetch line: %s" % (prof, lines))
-        continue
     check(len(lines) == 1, "%s has one brilliance-fetch line: %s" % (prof, lines))
     check(all(re.fullmatch(r"[0-9a-f]{40}", rev) for _, rev in lines),
           "%s fetches at a full commit id, not a branch: %s" % (prof, lines))
@@ -98,7 +121,8 @@ def settings(name):
 
 def check_pair(default, suffix, key, value, previous):
     control = default + suffix
-    check(default in recommended and control not in recommended, "setup selects " + default)
+    alternate = default in {"qwen4-35b-2card-df2", "hy4-2card-m300", "ling-sante-w4a8-2card", "ernie55-u21-2card"}
+    check((default in recommended) != alternate and control not in recommended, "Setup status for " + default)
     current, old = settings(default), settings(control)
     field = "    " + key + ": "
     after = [] if value is None else [field + value]
@@ -113,10 +137,14 @@ def check_pair(default, suffix, key, value, previous):
 for default in ("nemotron-bolt-e4b-i8g-1card", "nemotron-bolt-74b-2card", "qwen4-35b-2card-df2"):
     check_pair(default, "-fixed", "draft-window", "adaptive", "fixed")
 check_pair("ornith-1.5-35b-1card", "-depth3", "num-speculative-tokens", "2", "3")
-check_pair("flashnext-2card", "-depth3", "draft-depth-max", "2", None)
-
-check_pair("ling-sante-exl3-m300-2card", "-depth2", "num-speculative-tokens", "3", "2")
-check_pair("ling-sante-w4a8-2card", "-depth2", "num-speculative-tokens", "3", "2")
+# These names predate the promotion of the faster settings to the defaults.
+check_pair("flashnext-2card", "-depth3", "draft-depth-max", None, None)
+check_pair("ling-sante-exl3-m300-2card", "-depth2", "num-speculative-tokens", "2", "2")
+check_pair("ling-sante-w4a8-2card", "-depth2", "num-speculative-tokens", "2", "2")
+for profile in ("hy4-4card-m410", "hy4-2card-m300", "hy4-2card-m300-batch2048"):
+    lines = settings(profile)
+    check("    vision-tower-placement: ram" in lines and "    mm-max-patches: 4096" in lines,
+          profile + " serves the native vision tower from RAM")
 check_pair("hy4-2card-m300", "-verify3", "draft-depth-lawless", None, "3")
 check_pair("hy4-2card-m300-batch2048", "-verify3", "draft-depth-lawless", None, "3")
 check_pair("ernie55-u21-2card", "-verify3", "draft-depth-lawless", None, "3")

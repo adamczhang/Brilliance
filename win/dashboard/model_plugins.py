@@ -17,11 +17,11 @@ ENC_SIZE = 2 * 24 + 8 + 8 * 64
 IDENT = re.compile(r"[a-z][a-z0-9_-]{0,47}")
 # These names cannot be claimed by a developer manifest. Looper activation
 # comes exclusively from the profile's qwen4exp_fp8 options.
-RESERVED = {"opencast", "looper", "loopk", "hc-cascade", "hc_cascade", "tp4lab"}
+RESERVED = {"opencast", "looper", "loopk", "hc-cascade", "hc_cascade", "tp4lab", "mesh"}
 LOOPER_OPTIONS = re.compile(r"(?im)^[ \t]*looper-(?:mode|adapter|passes)[ \t]*:")
 STANDARD = ("libr4d", "libavx", "libgeneric", "libref", "spechub")
 # KTQ architectures whose kernels ship in a separate delta library beside ktqi (radiance-ktq
-# ktq-2.12.0-r0.7.4). The NemoChonk Nano KTQ presets also name libr4d_nemochonk themselves, and
+# ktq-2.13.0-r0.7.7). The NemoChonk Nano KTQ presets also name libr4d_nemochonk themselves, and
 # Ling's exl3 presets name libr4d_bailing in their own kernel lists. The engine's automatic
 # discovery skips libr4d_nemochonk and libr4d_museglimmer (core/plugin/loader.cpp), so this list
 # is what loads them.
@@ -78,6 +78,8 @@ def identity(path):
         layer_alias = False
         for key, kind, _, value in KV.iter_unpack(block(h[10], h[11] * KV.size) if h[11] else b""):
             name = string(key)
+            if name == "draft.architectures" and result["arch"] == "mistrallarge5" and kind == 2:
+                result["dflash2"] = "DFlash2" in string(value)
             if name in {"model_type", "n_layers", "n_embd"}:
                 if name in result:
                     # The native Mistral params.json repeats the typed layer
@@ -187,19 +189,19 @@ def resolve(path, source, root, plugin="", *, homes=None):
         return dict(choices=[dict(id="q4g", label="zzpanic / GGUF Coder")], selected="q4g",
                     required=False, fixed=True, reason="Using the Flash-Next Coder GGUF kernels."), None, ""
     if coder:
-        raise ValueError("Use the experimental Flash-Next Coder GGUF profile for this container.")
+        raise ValueError("Use the Flash-Next Coder GGUF profile for this container.")
     if "sand_mem" in kernels:
         if rdna3 or choice not in ("", "auto", "nemosand") or LOOPER_OPTIONS.search(source):
             raise ValueError("NemoSand requires RDNA4 and its own adapter kernels.")
         if not {"ktqi", "nano_r4d", "libr4d_nemochonk"}.issubset(kernels):
-            raise ValueError("Use the complete NemoSand two-card preset.")
+            raise ValueError("Use a complete NemoSand preset.")
         if model and (model["arch"] != "nemosand" or model["quant"] != "ktq"
                       or model.get("n_layers", 40) != 40 or model.get("n_embd", 3072) != 3072):
             raise ValueError("Select the joined NemoSand H385 Q8_0 container.")
         return dict(choices=[dict(id="nemosand", label="NemoSand / KTQ H385")], selected="nemosand",
                     required=False, fixed=True, reason="Using the NemoSand Q8_0 adapter."), None, ""
     if model.get("arch") == "nemosand":
-        raise ValueError("Use a NemoSand two-card preset for this file.")
+        raise ValueError("Use a NemoSand preset for this file.")
     if "nano_r4d" in kernels:
         if rdna3:
             raise ValueError("NemoChonk GPU profiles require RDNA4 (gfx12).")
@@ -209,11 +211,33 @@ def resolve(path, source, root, plugin="", *, homes=None):
         # the DLL, and the KTQ preset must keep ktqi immediately after nano_r4d.
         if LOOPER_OPTIONS.search(source):
             raise ValueError("NemoChonk presets cannot use Looper options.")
+        if model.get("dflash2") and choice != "mesh":
+            raise ValueError("Select the NemoChonk Nano DFlash2 preset with the mesh plugin.")
+        if directive == "tp4lab" and choice != "tp4lab":
+            raise ValueError("This NemoChonk Flash preset requires the tp4lab plugin.")
+        # plugin/radiance-mesh ships another mistrallarge5.dll in its own home, with the kernel
+        # library its graph needs. nano_r4d has rows for some of those ops that read other
+        # parameters or leave outputs unwritten, so libr4d_mesh always goes first. Only the
+        # directive or an explicit -Plugin mesh selects it; it is never detected.
+        if directive == "mesh" and choice != "mesh":
+            raise ValueError("This NemoChonk preset requires the mesh plugin.")
+        if choice == "mesh":
+            if "ktqi" in kernels or (model and (model["quant"] in ("ktq", "exl3") or model["ktq"])):
+                raise ValueError("The mesh plugin does not serve KTQ or EXL3 weights.")
+            nano_df2 = bool(re.search(r"(?m)^  nemochonk-nano-iq2r-xl-df2:\s*$", source))
+            if nano_df2:
+                if model and (model.get("n_layers") != 72 or not model.get("dflash2")):
+                    raise ValueError("Select a NemoChonk Nano DFlash2 container (72 layers).")
+            elif model and model.get("n_layers", 92) != 92:
+                raise ValueError("Select NemoChonk Flash (92 layers) or use the Nano DFlash2 preset.")
+            return (dict(choices=[dict(id="mesh", label="radiance-mesh")], selected="mesh",
+                         required=False, fixed=True, reason="Using the radiance-mesh NemoChonk plugin."),
+                    ["libr4d_mesh"] + [k for k in kernels if k != "libr4d_mesh"], "mesh")
+        if "libr4d_mesh" in kernels:
+            raise ValueError("libr4d_mesh runs only with the mesh plugin.")
         # plugin/tp4lab ships a second mistrallarge5.dll in its own home (RadianceTP4-Lab's
         # Flash port). It claims what the stock one claims, so only its profile's directive or
         # an explicit -Plugin tp4lab puts that home first; it is never detected.
-        if directive == "tp4lab" and choice != "tp4lab":
-            raise ValueError("This NemoChonk Flash preset requires the tp4lab plugin.")
         if choice == "tp4lab":
             if "ktqi" in kernels or (model and (model["quant"] in ("ktq", "exl3") or model["ktq"])):
                 raise ValueError("The tp4lab plugin does not serve KTQ or EXL3 weights.")
@@ -304,7 +328,7 @@ def resolve(path, source, root, plugin="", *, homes=None):
             order.remove(row["kernel"])
         if active == "ktq":
             order.append(row["kernel"])
-            # A KTQ architecture with its own delta kernels (radiance-ktq r0.7.4's museglimmer_ktq,
+            # A KTQ architecture with its own delta kernels (radiance-ktq r0.7.7's museglimmer_ktq,
             # bailing_ktq and nemochonk_ktq) needs them too: an explicit list loads only what it names. Upstream's TP1 and TP2
             # examples omit server.kernels; on Windows the engine's unconfigured load skips
             # libr4d_museglimmer, whose rows also serve stock attn_paged (core/plugin/loader.cpp).

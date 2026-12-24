@@ -126,13 +126,15 @@ struct RateInt {
   static constexpr int NW = Plan<BITS>::NW;
   // Both K=4 and K=5 satisfy woff[0][1] == woff[1][0] for all 32 lanes (3 distinct b32 loads per tile).
   static constexpr bool K4 = (BITS == 4 || BITS == 5);
-  static constexpr bool JOIN = false;
-  static constexpr bool JOIN3 = false;
+  // K=3 satisfies de1 - de0 in {0, 1} (3 loads/tile); K=7 satisfies de1 - de0 in {1, 2} (5 loads/tile).
+  static constexpr bool JOIN = (BITS == 3);
+  static constexpr bool JOIN3 = (BITS == 7);
   static constexpr bool FRAC = false;
   static constexpr bool SUB1 = false;
   static __device__ __forceinline__ constexpr int words(int) { return Plan<BITS>::WORDS; }
   int woff[2][NW];
   unsigned shift[2];
+  bool jsel;
   __device__ __forceinline__ RateInt(int lane, int) {
     const Plan<BITS> P(lane);
 #pragma unroll
@@ -141,6 +143,25 @@ struct RateInt {
 #pragma unroll
       for (int x = 0; x < NW; x++) woff[r][x] = P.woff[r][x];
     }
+    if constexpr (JOIN3) jsel = (woff[1][NW - 1] - woff[0][NW - 1]) == 1;
+    else if constexpr (JOIN) jsel = (woff[1][NW - 1] != woff[0][NW - 1]);
+    else jsel = false;
+  }
+  __device__ __forceinline__ void hash_run(const unsigned (&w)[2][NW], int r, unsigned (&h)[4]) const {
+    if constexpr (JOIN) {
+      if (r == 0) {
+        const unsigned w0[2] = {w[0][0], jsel ? w[1][0] : w[1][1]};
+        ktqi_hash_run<BITS, NW, CB>(w0, shift[0], h);
+        return;
+      }
+    } else if constexpr (JOIN3) {
+      if (r == 0) {
+        const unsigned w0[3] = {w[0][0], w[0][1], jsel ? w[1][1] : w[1][0]};
+        ktqi_hash_run<BITS, NW, CB>(w0, shift[0], h);
+        return;
+      }
+    }
+    ktqi_hash_run<BITS, NW, CB>(w[r], shift[r], h);
   }
   // Q: mad's unscaled indices (ktqi_fin16q; the decode form's DQ), else the codebook's fp16 values.
   template <bool Q = false>
@@ -151,7 +172,7 @@ struct RateInt {
 #pragma unroll
     for (int r = 0; r < 2; r++) {
       unsigned h[4];
-      ktqi_hash_run<BITS, NW, CB>(w[r], shift[r], h);
+      hash_run(w, r, h);
       xu[r] = ktqi_fin16x<CB, Q>(h[0], h[1]);
       xu[2 + r] = ktqi_fin16x<CB, Q>(h[2], h[3]);
     }
@@ -162,7 +183,7 @@ struct RateInt {
 #pragma unroll
     for (int r = 0; r < 2; r++) {
       unsigned h[4];
-      ktqi_hash_run<BITS, NW, CB>(w[r], shift[r], h);
+      hash_run(w, r, h);
       p[r] = ktqi_fin8<CB>(h[0], h[1]);
       p[2 + r] = ktqi_fin8<CB>(h[2], h[3]);
     }
@@ -175,7 +196,7 @@ struct RateInt {
 #pragma unroll
     for (int r = 0; r < 2; r++) {
       unsigned hr[4];
-      ktqi_hash_run<BITS, NW, CB>(w[r], shift[r], hr);
+      hash_run(w, r, hr);
       ktqi_madh_put(hr, r, h);
     }
   }

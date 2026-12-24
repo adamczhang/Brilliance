@@ -4,12 +4,17 @@
 #include "kld.h"
 
 #include "device/device.h"
+#include "mm/media.h"
+#include "mm/processor.h"
 #include "server/sink.h"
+#include "text/tokenizer.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -147,6 +152,19 @@ int Engine::run_kld() {
         kld_width_.push_back(w);
         kld_pitch_.push_back(w);
     }
+    /* Brilliance, PPC-1: the other cards' columns are in their own processes, which hold a step's
+     * scored rows until score_rows asks (keep_send). */
+    const size_t local = kld_width_.size();
+    kld_want_.clear();
+    if (ppc_leader() && kld_width_[0] < nv) {
+        kld_want_.assign((size_t)cfg_.tp, 1);
+        kld_want_[0] = 0;
+        for (const VocabWindow& w : ppc_windows_) {
+            kld_vocab0_.push_back(w.off);
+            kld_width_.push_back(w.n_local);
+            kld_pitch_.push_back(w.n_local);
+        }
+    }
     int64_t cover = 0;
     for (int64_t w : kld_width_) cover += w;
     if (cover != nv) {
@@ -154,8 +172,8 @@ int Engine::run_kld() {
                 (long long)cover, (long long)nv);
         return RAD_E_STATE;
     }
-    kld_host_.assign(kld_width_.size(), nullptr);
-    for (size_t r = 0; r < kld_width_.size(); ++r) {
+    kld_host_.assign(local, nullptr);
+    for (size_t r = 0; r < local; ++r) {
         kld_host_[r] = static_cast<float*>(
             rad_dev_alloc(cfg_.max_tok * kld_width_[r] * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED));
         if (!kld_host_[r]) {
@@ -165,7 +183,63 @@ int Engine::run_kld() {
         }
     }
 
+    /* Pictures in the corpus (core/kld.h): with the tower on the card (--mm-max-patches > 0),
+     * the container's processor as the server builds it, the pixel bands from the flags. */
+    std::unique_ptr<mm::Processor> mm_proc;
+    std::shared_ptr<Tokenizer> mm_tok;
     auto kld = std::make_unique<Kld>();
+    const RadEncoderDecl& encd = ranks_[0]->program.encoder;
+    if (cfg_.mm_max_patches > 0 && (encd.modalities & RAD_MM_IMAGE)) {
+        mm::VisionConfig vc;
+        std::string why;
+        if (vc.from_meta(meta_, &why) < 0) {
+            RAD_ERR("kld: the '%s' encoder has no processor: %s",
+                    ranks_[0]->program.encoder_name.c_str(), why.c_str());
+            return RAD_E_INVAL;
+        }
+        vc.max_patches = encd.max_patches;
+        if (vc.family != mm::Family::QwenVL) {
+            RAD_ERR("kld: media in the KL mode is the Qwen-VL processor's only");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (cfg_.image_min_pixels) vc.image_min_pixels = *cfg_.image_min_pixels;
+        if (cfg_.image_max_pixels) vc.image_max_pixels = *cfg_.image_max_pixels;
+        if (cfg_.media_flags_set() && vc.check(&why) < 0) {
+            RAD_ERR("kld: the media flags and what the container states disagree: %s", why.c_str());
+            return RAD_E_INVAL;
+        }
+        if (vc.patch_dim() != encd.patch_dim || (int64_t)vc.merge * vc.merge != encd.merge) {
+            RAD_ERR("kld: the container's processor and the '%s' encoder disagree on the patch",
+                    ranks_[0]->program.encoder_name.c_str());
+            return RAD_E_INVAL;
+        }
+        if (!mm::decoder_available()) {
+            RAD_ERR("kld: this build has no media decoder (RAD_WITH_FFMPEG)");
+            return RAD_E_UNSUPPORTED;
+        }
+        mm_tok = std::make_shared<Tokenizer>();
+        RAD_TRY(mm_tok->init(vocab_));
+        mm_proc = std::make_unique<mm::Processor>();
+        RAD_TRY(mm_proc->init(
+            vc,
+            [tok = mm_tok](const std::string& t) {
+                std::vector<int32_t> ids;
+                (void)tok->encode(t, ids, false, false);
+                return ids;
+            },
+            [this](const std::string& t) { return vocab_->find(t); }));
+        const mm::Processor* proc = mm_proc.get();
+        kld->set_media([proc](const std::string& path, std::shared_ptr<mm::Item>* out, std::string* why) {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) { *why = "cannot read the file"; return (int)RAD_E_IO; }
+            const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                             std::istreambuf_iterator<char>());
+            return proc->image(bytes.data(), bytes.size(), 0, out, why);
+        });
+        RAD_INFO("kld: pictures through '%s', resized to %lld..%lld pixels",
+                 ranks_[0]->program.encoder_name.c_str(), (long long)vc.image_min_pixels,
+                 (long long)vc.image_max_pixels);
+    }
     RAD_TRY(kld->open(cfg_, vocab_, nv, cfg_.model));
     /* Published before add_all takes the scheduler's lock; the step loop reads it only on steps
      * planned under that lock afterwards. */
@@ -226,6 +300,7 @@ int Engine::run_kld() {
         auto r = std::make_unique<Request>();
         r->id         = d + 1;
         r->prompt     = kld_->tokens(d);
+        r->media      = kld_->media(d);
         r->max_tokens = 1;
         r->ignore_eos = true;
         r->sp.temp    = 0.0f;
@@ -319,6 +394,14 @@ int Engine::run_calib() {
     return bad ? RAD_E_STATE : RAD_OK;
 }
 
+/* Brilliance, PPC-1: the other cards' part of the scored rows below, asked for in the step's own
+ * record; score_rows reads them. */
+int Engine::keep_kld_rows(const RadBatch* b, const StepOut& so) {
+    const int64_t n = b->n_out - so.n_rows;
+    if (n <= 0 || kld_want_.empty()) return RAD_OK;
+    return keep_send(b->step, { { so.n_rows, (int32_t)n } }, kld_want_);
+}
+
 /* Copy a step's scored rows off the cards. They follow the sampler's rows in the logits buffer in
  * the batch builder's entry order (core/sched/batch.cpp), so the walk below repeats that loop and
  * checks the count. Each rank copies on its own stream behind the step; KL mode does not
@@ -341,7 +424,7 @@ int Engine::score_rows(const RadBatch* b, const StepOut& so) {
     }
     size_t queued = 0;
     int copy_rc = RAD_OK;
-    for (size_t r = 0; r < kld_width_.size(); ++r) {
+    for (size_t r = 0; r < kld_host_.size(); ++r) {
         Rank& rk = *ranks_[r];
         if (const int rc = rad_dev_set(rk.device); rc < 0) { copy_rc = rc; break; }
         const auto* src = static_cast<const float*>(rk.ctx.buf_ptr(rk.program.logits_buf));
@@ -369,8 +452,10 @@ int Engine::score_rows(const RadBatch* b, const StepOut& so) {
     if (copy_rc < 0) return copy_rc;
     if (bind_rc < 0) return bind_rc;
     std::vector<KldShard> shards(kld_width_.size());
+    if (!kld_want_.empty()) RAD_TRY(kept_fetch(b->step, n, kld_want_, &kld_peers_));
     for (size_t r = 0; r < shards.size(); ++r)
-        shards[r] = { kld_host_[r], kld_vocab0_[r], kld_width_[r] };
+        shards[r] = { r < kld_host_.size() ? kld_host_[r] : kld_peers_[r].data(), kld_vocab0_[r],
+                      kld_width_[r] };
     return kld_->score(spans, shards);
 }
 

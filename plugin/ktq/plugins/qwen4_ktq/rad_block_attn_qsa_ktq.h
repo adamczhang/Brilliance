@@ -186,9 +186,9 @@ inline int AttnQsaKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
             rad_op_declared(b, "gemm_nt_q_multi")) {
             RadEncoding eq{}, ek{}, ev{};
             const bool plain_i8h =
-                weight_enc(b, nm.f("blk.%d.attn_qg.weight", l), &eq) && lora_plain_view_enc(eq) &&
-                weight_enc(b, nm.f("blk.%d.attn_k.weight", l),  &ek) && lora_plain_view_enc(ek) &&
-                weight_enc(b, nm.f("blk.%d.attn_v.weight", l),  &ev) && lora_plain_view_enc(ev);
+                weight_enc(b, nm.f("blk.%d.attn_qg.weight", l), &eq) && rotated_plain_i8_enc(eq) &&
+                weight_enc(b, nm.f("blk.%d.attn_k.weight", l),  &ek) && rotated_plain_i8_enc(ek) &&
+                weight_enc(b, nm.f("blk.%d.attn_v.weight", l),  &ev) && rotated_plain_i8_enc(ev);
             if (plain_i8h) {
                 const int64_t m_hi = g.max_tok < kMultiMaxM ? g.max_tok : kMultiMaxM;
                 const rad_op o = RAD_OP(

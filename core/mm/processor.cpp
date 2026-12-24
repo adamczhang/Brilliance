@@ -3458,7 +3458,8 @@ std::vector<int64_t> muse_sample_cb(const VideoInfo& info, const void* user) {
 int Processor::video(const uint8_t* bytes, size_t n, std::shared_ptr<Item>* out,
                      std::string* why, int64_t max_frame_pixels) const {
     if (cfg_.family != Family::QwenVL && cfg_.family != Family::Gemma4 &&
-        cfg_.family != Family::Radio && cfg_.family != Family::MuseGlimmer) {
+        cfg_.family != Family::Radio && cfg_.family != Family::MuseGlimmer &&
+        cfg_.family != Family::HyV4Flash) {
         if (why) *why = "this model's processor takes pictures, not video";
         return RAD_E_UNSUPPORTED;
     }

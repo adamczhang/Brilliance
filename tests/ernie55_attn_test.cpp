@@ -5,7 +5,9 @@
 #include "../arch/ernie55/rad_block_ernie_dsa.h"
 #include "../arch/ernie55/rad_block_ernie_hca.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -577,6 +579,223 @@ TEST(ernie_hca_and_dsa_skip_dead_x_and_inplace_q_when_requested) {
         CHECK_LINT(b, &ctx);
         check_schemas(b, ctx);
     }
+}
+
+/* Brilliance: the cache rows a step's prompts are held in, from `base` on, as the pool hands them out
+ * behind another prompt's kept rows: each prompt in one stretch, or `mixed`, 128 rows of each in turn,
+ * as two prompts taken in side by side leave them. */
+struct HeldRows {
+    int64_t base = 0;
+    bool mixed = false;
+    int64_t S = 1, len = 0;   /* the step's prompts, and the rows each may hold (stored_prompt) */
+    int64_t at(int64_t s, int64_t t) const {
+        return base + (mixed ? (t / 128 * S + s) * 128 + t % 128 : s * len + t);
+    }
+};
+/* A piece of each prompt behind `ctx` tokens of its own history, held in `rows`. The latent group
+ * pages one token at a time and the index group sixteen, so each has its own table. */
+struct StoredPrompt {
+    std::unique_ptr<Kit> k;
+    std::vector<int32_t> latent, index;
+    HeldRows rows;
+};
+StoredPrompt stored_prompt(RadBuilder& b, const ErnieDsa::Caches& caches,
+                           const std::vector<int>& pieces, int64_t ctx, HeldRows rows) {
+    StoredPrompt p;
+    p.k = kit(b, {}, pieces, (int32_t)ctx);
+    rows.S = (int64_t)pieces.size();
+    for (int q : pieces) rows.len = std::max<int64_t>(rows.len, (ctx + q + 127) / 128 * 128);
+    p.rows = rows;
+    auto fill = [&](rad_kvgroup g, std::vector<int32_t>& tab) {
+        const int64_t bs = rad_kv_block_size(&b, g), n = rows.len / bs;
+        for (int64_t s = 0; s < rows.S; ++s)
+            for (int64_t i = 0; i < n; ++i) tab.push_back((int32_t)(rows.at(s, i * bs) / bs));
+        RadKVGroupBatch& gb = p.k->kv[g - 1];
+        gb.block_table = tab.data();
+        gb.block_table_pitch = n;
+        gb.max_blocks = n;
+    };
+    fill(caches.latent, p.latent);
+    fill(caches.index, p.index);
+    return p;
+}
+
+struct DsaRank {
+    RadBuilder b;
+    Names nm{ "" };
+    Geom g{};
+    TestInput ti;
+    ErnieDsa dsa{};
+    ErnieDsa::Caches caches{};
+    bool ok = false;
+    DsaRank(int world, int rank) : g(attn_geom(world, rank, 1024, 32768)) {
+        ernie_attn_encs(b);
+        ti = make_in(b, nm, g, 4096);
+        ErnieDsa::Wire w{};
+        w.in = ti.in;
+        w.out = decl_b(&b, "out", RAD_BF16, { g.max_tok, 4096 });
+        ok = ErnieDsa::declare_wire(&b, nm, g, &w) == RAD_OK &&
+             dsa.declare(&b, nm, g, 7, w, "model.layers.7.self_attn", &caches) == RAD_OK;
+    }
+    void step(RadCtx* c, const StoredPrompt& p) {
+        c->b = &b;
+        c->batch = &p.k->b;
+        ti.issue(c, p.k->b.n_tok);
+        dsa.step(c, &p.k->b);
+    }
+};
+
+/* The cache rows a step of `pieces` attends to, [T, kMaxSel], put together from every rank's share:
+ * each dsa_token_select a rank issues runs through `launch` with the parameters the block declared it
+ * with and the block table the block gave it. Scores depend on row and token only. Empty when a step
+ * fails or a rank does not do exactly its share of the rows. */
+std::vector<int32_t> selected_rows(RadLaunchFn launch, int world, int64_t ctx,
+                                   const std::vector<int>& pieces, const HeldRows& rows) {
+    constexpr int64_t W = ErnieDsa::kMaxSel;
+    int64_t T = 0;
+    for (int q : pieces) T += q;
+    std::vector<int32_t> out((size_t)(T * W), -2);
+    for (int rank = 0; rank < world; ++rank) {
+        DsaRank r(world, rank);
+        if (!r.ok) return {};
+        const StoredPrompt p = stored_prompt(r.b, r.caches, pieces, ctx, rows);
+        RadCtx c;
+        r.step(&c, p);
+        if (!c.step_fail.empty()) return {};
+        int64_t done = 0;
+        for (const RecIssue& is : c.issues) {
+            const RecOp* op = r.b.op_of(is.op);
+            if (!op || op->op != "dsa_token_select") continue;
+            const RadOperand &sc = is.opd[0], &bt = is.opd[1], &pos = is.opd[2], &cu = is.opd[3];
+            const int64_t n = pos.rows, r0 = (const int32_t*)pos.raw - p.k->b.positions;
+            if (sc.kind != RAD_OPK_BUF || bt.raw != (const void*)p.latent.data() || r0 < 0 ||
+                r0 + n > T)
+                return {};
+            done += n;
+            /* A shared step's sequence bounds are the batch's, counted from the share's first row
+             * (dsa_token_score writes them, docs/OPS.md); one card's later chunks shift them alike. */
+            std::vector<int32_t> bounds(p.k->cu);
+            for (int32_t& x : bounds) x -= cu.kind == RAD_OPK_BUF ? (int32_t)r0 : 0;
+            if (cu.kind != RAD_OPK_BUF && (cu.raw != (const void*)p.k->b.cu_seqlens ||
+                                           (pieces.size() > 1 && r0 != 0)))
+                return {};
+            std::vector<float> scores((size_t)(n * sc.cols));
+            for (int64_t m = 0; m < n; ++m)
+                for (int64_t t = 0; t < sc.cols; ++t)
+                    scores[(size_t)(m * sc.cols + t)] =
+                        (float)(((r0 + m) * 31 + t * 7919) % 10007) * 0.001f - 5.0f;
+            std::vector<int32_t> len((size_t)n);
+            auto mat = [](void* d, uint32_t dt, int64_t rows, int64_t cols) {
+                RadTensor t{};
+                t.data = d;
+                t.dtype = dt;
+                t.rank = cols > 0 ? 2 : 1;
+                t.shape[0] = rows;
+                t.stride[0] = cols > 0 ? cols : 1;
+                if (cols > 0) { t.shape[1] = cols; t.stride[1] = 1; }
+                return t;
+            };
+            const RadTensor ts[] = {
+                mat(scores.data(), RAD_F32, n, sc.cols), mat(bt.raw, RAD_I32, bt.rows, bt.cols),
+                mat(pos.raw, RAD_I32, n, 0),             mat(bounds.data(), RAD_I32, (int64_t)bounds.size(), 0),
+                mat(out.data() + r0 * W, RAD_I32, n, W), mat(len.data(), RAD_I32, n, 0),
+            };
+            std::vector<RadParam> ps;
+            for (const RecParam& q : op->p) {
+                RadParam x{};
+                x.key = q.key.c_str();
+                x.kind = RAD_P_INT;
+                x.ival = q.key == "M" ? n : q.ival;
+                ps.push_back(x);
+            }
+            RadArgs a{};
+            a.t = ts;
+            a.n_t = 6;
+            a.p = ps.data();
+            a.n_p = (int)ps.size();
+            a.world_size = 1;
+            if (launch(&a, nullptr) != RAD_OK) return {};
+        }
+        if (done * world != T) return {};
+    }
+    return out;
+}
+
+/* Several cards share a long piece's row selection; one card does it whole. Both must name the rows
+ * each prompt is held in, wherever those are: alone, behind another prompt's rows, or two prompts in
+ * one step whose rows alternate. */
+TEST(ernie_dsa_split_selection_names_the_rows_the_prompt_is_held_in) {
+    KernelPlugin ref;
+    if (!ref.open_named("libref", false))
+        ARTIFACT_MISSING("libref.so under $RADIANCE_HOME/kernels");
+    const RadKernelInfo* k = ref.find_if([](const RadKernelInfo* r) {
+        return r->op && !std::strcmp(r->op, "dsa_token_select") && r->launch;
+    });
+    REQUIRE(k);
+    constexpr int64_t ctx = 2048, W = ErnieDsa::kMaxSel;
+    for (const std::vector<int>& pieces : { std::vector<int>{ 1024 }, std::vector<int>{ 600, 424 } }) {
+        const int64_t S = (int64_t)pieces.size();
+        /* One card, every prompt in one stretch from row 0: a named row says which token it holds. */
+        const std::vector<int32_t> first = selected_rows(k->launch, 1, ctx, pieces, HeldRows{});
+        REQUIRE_EQ((int64_t)first.size(), 1024 * W);
+        CHECK_EQ(std::count(first.begin(), first.end(), -2), 0);
+        CHECK(std::count_if(first.begin(), first.end(), [](int32_t x) { return x >= 0; }) > 1024 * 2048);
+        for (const bool mixed : { false, true })
+            for (int64_t base : { (int64_t)0, (int64_t)2048, (int64_t)4096 })
+                for (int world : { 1, 2, 4 }) {
+                    if (mixed && S == 1) continue;
+                    HeldRows rows{ base, mixed };
+                    const std::vector<int32_t> got = selected_rows(k->launch, world, ctx, pieces, rows);
+                    REQUIRE_EQ(got.size(), first.size());
+                    rows.S = S;
+                    rows.len = (ctx + pieces[0] + 127) / 128 * 128;
+                    int64_t wrong = 0;
+                    for (size_t i = 0; i < got.size(); ++i) {
+                        const int64_t s = (int64_t)i / W < pieces[0] ? 0 : 1, t = first[i] - s * rows.len;
+                        wrong += got[i] != (first[i] < 0 ? first[i] : (int32_t)rows.at(s, t));
+                    }
+                    if (wrong)
+                        std::fprintf(stderr, "world %d, %lld prompt(s) held from row %lld%s: %lld of %zu "
+                                             "selected rows are not the prompt's\n",
+                                     world, (long long)S, (long long)base, mixed ? ", alternating" : "",
+                                     (long long)wrong, got.size());
+                    CHECK_EQ(wrong, 0);
+                }
+    }
+}
+
+/* An op reads a block table at the block size it was declared with, so that size must be the one of
+ * the cache group the table belongs to, in the whole and the shared form alike. */
+TEST(ernie_dsa_reads_each_block_table_at_its_groups_block_size) {
+    for (int world : { 1, 2, 4 })
+        for (int rank = 0; rank < world; ++rank) {
+            DsaRank r(world, rank);
+            REQUIRE(r.ok);
+            for (const std::vector<int>& pieces : { std::vector<int>{ 1024 }, std::vector<int>{ 512, 512 },
+                                                    std::vector<int>{ 200 } }) {
+                const StoredPrompt p = stored_prompt(r.b, r.caches, pieces, 2048, HeldRows{ 2048 });
+                RadCtx c;
+                r.step(&c, p);
+                CHECK(c.step_fail.empty());
+                int n_latent = 0, n_index = 0;
+                for (const RecIssue& is : c.issues) {
+                    const RecOp* op = r.b.op_of(is.op);
+                    REQUIRE(op);
+                    for (const RadOperand& o : is.opd) {
+                        if (o.kind != RAD_OPK_RAW) continue;
+                        const bool lat = o.raw == (const void*)p.latent.data();
+                        if (!lat && o.raw != (const void*)p.index.data()) continue;
+                        (lat ? n_latent : n_index)++;
+                        for (const RecParam& q : op->p)
+                            if (q.key == "block_size")
+                                CHECK_EQ(q.ival, rad_kv_block_size(&r.b, lat ? r.caches.latent
+                                                                             : r.caches.index));
+                    }
+                }
+                CHECK(n_latent > 0);
+                CHECK(n_index > 0);
+            }
+        }
 }
 
 RAD_TEST_MAIN()

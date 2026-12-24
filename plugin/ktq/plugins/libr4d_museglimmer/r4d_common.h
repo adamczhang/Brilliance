@@ -112,11 +112,67 @@ __device__ __forceinline__ void lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
-/* Pad grid rows past the gfx1201 2048-wave cliff when needed. */
+/* Bit-identical to ktqi rotate128_math(xr, sr, x_f16=false, lane):
+ * takes 4 packed BF16 values (uint2 xr) and 4 packed FP16 suh values (uint2 sr) for lane 0..31,
+ * computes f16(had128(f16(bf16_to_f32(x) * suh)) * 1/sqrt(128)) across wave32.
+ * Requires all 32 lanes active (EXEC == 0xFFFFFFFF). */
+__device__ __forceinline__ uint2 r4d_rotate128_bf16_x4(uint2 xr, uint2 sr, int lane) {
+    float v[4];
+    const uint32_t xs[2] = { xr.x, xr.y };
+    const uint32_t ss[2] = { sr.x, sr.y };
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const uint16_t xb = (uint16_t)(xs[q >> 1] >> (16 * (q & 1)));
+        const uint16_t sb = (uint16_t)(ss[q >> 1] >> (16 * (q & 1)));
+        const float xv = bf16_to_f32(xb);
+        v[q] = (float)(_Float16)(xv * (float)__builtin_bit_cast(_Float16, sb));
+    }
+    {
+        const float a = v[0], b = v[1], c = v[2], d = v[3];
+        v[0] = a + b; v[1] = a - b; v[2] = c + d; v[3] = c - d;
+        const float e0 = v[0], e1 = v[1];
+        v[0] = e0 + v[2]; v[1] = e1 + v[3]; v[2] = e0 - v[2]; v[3] = e1 - v[3];
+    }
+#define R4D_FWHT_STAGE(BIT_)                                                                       \
+    do {                                                                                           \
+        const float sgn = (lane & (BIT_)) ? -1.0f : 1.0f;                                          \
+        _Pragma("unroll")                                                                          \
+        for (int q = 0; q < 4; ++q) v[q] = fmaf(v[q], sgn, r4d_xor_lane<BIT_>(v[q]));              \
+    } while (0)
+    R4D_FWHT_STAGE(1);
+    R4D_FWHT_STAGE(2);
+    R4D_FWHT_STAGE(4);
+    R4D_FWHT_STAGE(8);
+    R4D_FWHT_STAGE(16);
+#undef R4D_FWHT_STAGE
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    _Float16 oh[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) oh[q] = (_Float16)(v[q] * kInvSqrt128);
+    uint2 out;
+    static_assert(sizeof(oh) == sizeof(out), "4x fp16 == uint2");
+    __builtin_memcpy(&out, oh, sizeof(out));
+    return out;
+}
+
+/* Pad grid rows past every gfx1201 k * 2048-wave scheduling cliff (both (2048*k - 32, 2048*k]
+ * and [2048*k, 2048*k + 152]). */
 static inline uint32_t r4d_cliff_rows(uint32_t rows, uint32_t blocks_per_row,
                                       uint32_t waves_per_block) {
-    const uint64_t waves = (uint64_t)rows * blocks_per_row * waves_per_block;
-    if (waves <= 2048ull || waves > 2200ull) return rows;
     const uint64_t step = (uint64_t)blocks_per_row * waves_per_block;
-    return (uint32_t)((2208ull + step - 1ull) / step);
+    if (rows == 0 || step == 0 || (step % 2048ull) == 0) return rows;
+    const uint64_t waves = (uint64_t)rows * step;
+    const uint64_t rem   = waves % 2048ull;
+    uint64_t target = 0;
+    if (waves >= 2048ull && rem <= 152ull) {
+        target = (waves - rem) + 160ull;
+    } else if (waves > 2016ull && rem > 2016ull) {
+        target = (waves - rem) + 2048ull + 160ull;
+    } else {
+        return rows;
+    }
+    const uint32_t padded = (uint32_t)((target + step - 1ull) / step);
+    const uint64_t pw = (uint64_t)padded * step;
+    const uint64_t pr = pw % 2048ull;
+    return (pr > 152ull && pr <= 2016ull) ? padded : rows;
 }

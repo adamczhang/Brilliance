@@ -552,12 +552,17 @@ int HttpTransport::port() const {
     return impl_ && impl_->svr.is_running() ? impl_->port.load() : 0;
 }
 
-/* Compares a credential with the key in time independent of where they differ, so a client
- * cannot find the key a byte at a time by timing refusals. The length is not secret. */
+/* Compares a credential with the key in constant time (both byte values and length), using a
+ * volatile accumulator so the compiler cannot turn the loop into an early-exit branch. */
 static bool same_secret(const std::string& got, const std::string& key) {
-    if (got.size() != key.size()) return false;
-    unsigned char d = 0;
-    for (size_t i = 0; i < key.size(); ++i) d |= (unsigned char)(got[i] ^ key[i]);
+    if (key.empty()) return false;
+    volatile unsigned char d = (got.size() != key.size()) ? 1u : 0u;
+    const size_t n = key.size();
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char a = (i < got.size()) ? (unsigned char)got[i] : 0u;
+        const unsigned char b = (unsigned char)key[i];
+        d = (unsigned char)(d | (unsigned char)(a ^ b));
+    }
     return d == 0;
 }
 
@@ -1281,8 +1286,8 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     /* Socket routes. An upgrade is gated before httplib answers 101 by the same key, carried the
      * ways a socket client can carry it, and by its Origin: a browser lets any page open a socket
      * to any host with no preflight, so the server itself keeps an unlisted origin's page out,
-     * with the key or without. True when the upgrade may proceed; false with the refusal in `s`. */
-    auto socket_gate = [api_key, origin_refused, refuse_origin, key_ok, who](
+     * with the key or without, and without a key a listed one's too. True when the upgrade may proceed; false with the refusal in `s`. */
+    auto socket_gate = [api_key, cors = o.cors, origin_refused, refuse_origin, key_ok, who](
                            const httplib::Request& q, httplib::Response& s) -> bool {
         auto refuse = [&](int status, const char* type, const std::string& why) {
             RAD_INFO("req refused from %s -> %d %s: %s", who(q).c_str(),
@@ -1292,10 +1297,20 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
             s.set_content(error_body(q.path, status, type, why), "application/json");
             return false;
         };
+        /* Brilliance: an unlisted origin is refused with a key or without. */
         if (origin_refused(q)) {
             refuse_origin(q, s);
             return false;
         }
+        /* Radiance 2.12.1: without an API key only the server's own pages open a socket, so a listed
+         * origin's page needs the key here (its plain requests do not). An Origin sent empty is
+         * another origin too. */
+        if ((!cors || api_key.empty()) && q.has_header("Origin") &&
+            foreign_origin(q.get_header_value("Origin"), q.get_header_value("Host")))
+            return refuse(403, "permission_error",
+                          !cors
+                              ? "a page on another origin may not open this socket (--no-cors)"
+                              : "a page on another origin may not open this socket without --api-key");
         bool proto_key_ok = false;
         if (!api_key.empty() && !key_ok(q)) {
             const auto range = q.headers.equal_range("Sec-WebSocket-Protocol");

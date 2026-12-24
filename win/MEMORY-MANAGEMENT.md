@@ -37,8 +37,8 @@ frames. The first limit reached applies. Trim or downsample a clip that exceeds 
   four-card process gets only 22.92 GiB: 4 x 24.9 GiB already uses a 99.67 GiB budget.
 - **Separate processes each get their own budget.** Four one-card processes pinned 24 GiB each (96 GiB
   in all) and two pinned 48 each; only free RAM stopped them. PPC-1 (section 4) serves a model that
-  way: `process-per-card: true` or `BRILLIANCE_PPC=1`; `serve.ps1 <profile> -Advise` says whether it
-  pays.
+  way, and `process-per-card: auto`, the default, picks it when one process may not pin what the model asks
+  for; `serve.ps1 <profile> -Advise` shows both plans.
 - **Crossing the cap is not refused.** The pin succeeds and the next GPU operation fails
   (`hipError 719: unspecified launch failure`) or hangs. Brilliance's 2 GiB margin is what keeps it
   below that point. After a 719, touch nothing GPU-side and reboot.
@@ -157,14 +157,43 @@ A pinned-memory probe on the test machine pinned memory in steps with a GPU copy
 
 ## 4. Process per card (PPC)
 
+One process per card (PPC) can raise the Windows pin budget. Both process layouts
+can stream experts. The model's pools control placement. `server.process-per-card: auto`
+chooses a layout using the pin budget and leaves pool sizes unchanged.
+
+For `placement: expert_tiered`, set `host-pool-mib` under the model to the total
+pinned pool across all ranks. Choose how to handle routed experts outside VRAM and that pool.
+
+| Overflow policy | Model settings | What to check |
+|---|---|---|
+| Require pinned memory | `weights-disk-tier: false`, `expert-ram-mib: 0` | A shortfall stops the load. |
+| Stage from ordinary RAM | `weights-disk-tier: true`, positive `expert-ram-mib` | Size the store for the overflow. Any remainder can still come from the drive. |
+| Read from the model file | `weights-disk-tier: true`, `expert-ram-mib: 0` | The drive serves overflow directly. |
+
+Run `serve.ps1 <profile> -Advise` after any change. It compares plans that fit,
+preferring fewer file-backed expert bytes, then fewer total unpinned expert bytes.
+It loads no weights and measures no speed. After startup, check the actual bytes in
+each rank's `routed experts` line. A configured limit can exceed actual use.
+`expert-pin-top` protects hot experts in VRAM. `deterministic: true` fixes expert
+placement. Lookup tables and vision towers have separate budgets.
+
+The four-card DeepSeek 1214 V2 and pruned NemoChonk Flash profiles use PPC
+with dynamic placement and 32 GiB and 52 GiB pinned pools respectively.
+Neither streams routed experts from ordinary RAM or disk. DeepSeek's lookup table
+still reads from disk. The two-card DeepSeek 1214 profile also uses PPC, with a
+40 GiB pinned pool, up to 24 GiB of ordinary RAM and file fallback.
+
+
 Because the budget is per process, giving each card its own process gives each card the whole
 budget. The first Brilliance shipped this as process-per-card serving (`--process-per-card`, chosen
 by itself when a command line needed more pinned memory than one process allows, and the default at
 four cards). Measured there: DeepSeek-V4.1 kept every routed expert pinned (about 64.5 GiB) and
 decoded about 4% faster than one process at the same pool.
 
-Brilliance 2 deferred it at first and then ported a scoped version, **PPC-1** (2026-11-30). It is
-opt-in, on named profiles. The user-facing description is `win/SUPPORT.md`, "One process a card".
+Brilliance 2 deferred it at first and then ported a scoped version, **PPC-1** (2026-11-30). It exists only to
+give Windows more pinned memory, so what serves in one process is meant to serve under it with the same
+features; section 4.3 lists what does not yet. Since 2026-12-23 the server chooses it itself (section 4.2). The
+user-facing description is `win/SUPPORT.md`, "One process a card".
 
 ### 4.1 How it works
 
@@ -188,9 +217,44 @@ opt-in, on named profiles. The user-facing description is `win/SUPPORT.md`, "One
 
 ### 4.2 Turning it on and sizing it
 
-- **Opt-in:** `server.process-per-card: true`, or `BRILLIANCE_PPC=1` (`serve.ps1 -Ppc`,
-  `serve-bg.ps1 -Ppc`); `BRILLIANCE_PPC=0` keeps one process whatever the profile says. Off, none of
-  the PPC code runs (main.cpp's switch is one call).
+- **The choice** (`server.process-per-card: auto`, the default; `core/ppc/choose.h` has the rule, `auto.h` its
+  figures). The room is one process's pin cap less 1 GiB for the loader's staging: 46.83 GiB at two visible
+  cards on the test machine, 21.92 at four.
+  - Pool and prefix tier (`host-pool-mib`, `handoff-pool-mib`, `prefix-cache-mib`) over the room: one process a
+    card. The most the settings can come to (automatic snapshots at an eighth of the RAM a model, and 1 GiB for
+    the rest) within the room: one process. A given count of snapshots gets the same eighth, and an encoder or
+    embedding in RAM gets 4 GiB; both are estimates, and the start checks them.
+  - Anything else is planned: a sum past the room, or an n-gram table in RAM. A child (`--ppc-plan`) plans the
+    model in one process on the cards, loads no weight and writes its figures. The snapshots count as many as
+    there would be with room for them. The child holds HIP, so it is waited for and never ended.
+  - **The check** (`OneCheck`, `auto.h`): a one-process start that `auto` chose has its exact pins before any pool
+    is made, and holds them to the room. Past it nothing is pinned, the figures are kept, and the same process
+    goes on as the supervisor. An n-gram table that `ngram-placement: auto` put in RAM does not count: it is
+    there because there was room.
+  - **After such a switch** the supervisor keeps the GPU runtime it had loaded, and some of each card with it,
+    until it exits. It logs the MiB a card and hands them to the ranks (`BRILLIANCE_PPC_STAYED`). Each rank's plan
+    counts them once, whether or not the card's free reading shows them. The next start goes by the kept figures
+    and holds none. When none could be kept or would be used, the same log line says that instead.
+  - The kept figures' file is named before the GPU runtime starts, whose setup adds `GPU_` variables to the
+    process: the name counts them, and one made later is never found again.
+  - It takes one process a card only when that may pin more in all: the job's limit is the lower of the ranks'
+    caps, `ppc-pin-limit-gib` and what Available RAM leaves.
+  - Several models: each alone, and together those that load before the listener opens. They are never planned;
+    what stays open is one process. So is a file section 4.3 refuses.
+  - The first process decides before HIP and hands on `BRILLIANCE_PPC`; `BRILLIANCE_PPC_SHAPE` carries the reason
+    to `/server_info`. On the CPU backend only `BRILLIANCE_PIN_LIMIT_GIB` bounds a pin, so without it that is one
+    process.
+  - **Cost:** one plan at a first start, where the settings do not settle it.
+  - **Kept figures:** an admitted plan's, and those of a start that switched, in
+    `%LOCALAPPDATA%\Brilliance\plans`. The name is a hash of the file, engine, its commit, model, drafter, server
+    variables (`BRILLIANCE_PIN_LIMIT_GIB` too), installed RAM, and each card's bus, id and memory. They are
+    figures, not the verdict: caps and Available RAM are read at each start. A kept plan that chose one process a
+    card, whose job then finds no memory before it serves, is deleted and made afresh once. One that cannot be
+    read is passed over with one log line. `BRILLIANCE_PPC_PLANS=0` neither reads nor writes any.
+  - **Not counted:** the host mirrors of a streamed KV group (`kv-resident`). One process that lacks room for
+    them refuses, as before.
+- **To decide it yourself:** `process-per-card: true` or `false`, or `BRILLIANCE_PPC=1` (`serve.ps1 -Ppc`,
+  `serve-bg.ps1 -Ppc`) or `=0` for one start, over the file.
 - **Per process:** each rank's pin cap is its one card's budget less 2 GiB (97.67 GiB on the test
   machine). The advisor uses the visible count for its single-process comparison. During PPC
   agreement each rank posts its actual cap, and all ranks use rank 0's Available reading.
@@ -203,7 +267,13 @@ opt-in, on named profiles. The user-facing description is `win/SUPPORT.md`, "One
 - **The host admission, one verdict on every rank:** a rank past its own cap; the job past its limit;
   or the job's combined peak (every rank's pools, other pins, RAM store, loader transients and its
   allowance, 8 GiB for the leader and 2 GiB a follower) past Available less one floor (6 GiB;
-  `BRILLIANCE_PPC_RAM_FLOOR_GIB` only raises it). The engine passes zero mailbox bytes to
+  `BRILLIANCE_PPC_RAM_FLOOR_GIB` only raises it). Available is read before the ranks start and again
+  at the agreement, and the peak must keep the floor by both: what the processes have taken of their
+  allowances by then is not subtracted a second time (`core/device/before_start.h`; one process does the
+  same with its 8 GiB). Memory another program takes between the readings is not told apart, up to the
+  allowance; a first reading over 30 s old is not used. Known limit: only a server's first model has the
+  first reading. A model loaded later is checked by the second one alone, so what the processes already
+  hold of their allowances counts twice for it. The engine passes zero mailbox bytes to
   `Ctl::agree_pins`. The job totals therefore omit libr4d mailbox pins, including sections
   registered in each rank. The 2 GiB process margin provides headroom, but no live counter
   checks those pins against it. A refusal names the largest
@@ -221,18 +291,133 @@ opt-in, on named profiles. The user-facing description is `win/SUPPORT.md`, "One
     and the refused settings). A plan-only job ends "plan-only: every rank planned and stopped before
     loading", exit 0, when admitted (ppc7; it used to end "a follower failed" with every code 0).
 
-### 4.3 What PPC-1 refuses
+### 4.3 Process-per-card limits
 
-- **At the supervisor, by name, before any rank starts** (`config_refusals`): tp outside 2-8,
-  drafters, the host prefix tier (`prefix-cache-mib`; the device prefix cache stays), LoRA,
-  KL/calibration/diagnose, `p2p: on`, `tp-wire: wht6`, `--expert-stats`, control vectors.
-- **In each rank, by name:** generator, embedding and pass-driven programs; an n-gram table in RAM or
-  VRAM (use `ngram-placement: disk`); the heat engine (`deterministic: false`); KV streaming; an
-  uneven world (ranks with different shares); a plan that lends KV blocks to experts (the KV loan RPCs
-  are not carried); `BRILLIANCE_MAILBOX_SECTIONS` set off.
-- **Per request:** pictures, video and audio get HTTP 400 naming process-per-card; text serves.
-- **The Sandbox** generator gives a process-per-card profile no entry.
-- One model a job.
+- **At the supervisor, by name, before any rank starts** (`config_refusals`): `p2p: on`. A job is 2 to 8
+  cards; one card is served in one process.
+- **In each rank, by name:** LoRA adapters on a generator; activation arenas whose levels differ between
+  ranks; `BRILLIANCE_MAILBOX_SECTIONS` set off.
+- **Not refused: what the leader prepares for every card, or reads from every card.** Media, control
+  vectors, LoRA adapters, decision scores, KL, calibration and diagnosis serve as in one process. What
+  each costs in memory:
+  - *The rows section* (`core/ppc/rows.h`): one section of the job for the bytes that go to the other
+    cards and the scores that come back. A larger payload goes in pieces, so it sets no limit of its own.
+    The job's host plan counts it.
+  - *The vision tower:* each process pins its own copy of what it keeps in host memory. With Flash-Next
+    with Looper that is about 2.5 GiB for each card after the first. Each process's pins count it.
+  - *An n-gram table in RAM:* one section holds it once for the job. Windows still charges each process
+    that pins it, so it counts once in the job's RAM and once against each process's pin cap. It also
+    counts once a process against the job's pin limit, which comes from Available RAM: each card after the
+    first takes the table's size off what the job may still pin, though RAM holds one copy. Tables under
+    64 KiB are copied into each process. One process counts its copy once in its host check.
+  - *Scored rows:* each process pins its own card's columns of a step's rows. In KL mode the plan counts
+    the whole vocabulary's rows in each process, which is more than any of them pins.
+  - *LoRA:* each process packs its own card's share of an adapter.
+- **Not refused: the kind of program.** Embedding, reranking, readout, image, audio, video, shape and filter
+  models serve as in one process. Each process of a generator pins a host slab of the driver's staging size,
+  where one process pins a single one; the job's pin plan counts it. The pass's bytes go through the rows
+  section.
+- **Not refused: ranks whose programs differ.** The ranks compare only the operations that meet other ranks.
+- **Not refused: drafting.** Every drafter a model declares is carried, by what it declares and never by
+  the model's name. The step record brings each follower the drafts (in the batch), the coupled draws
+  (DRAWS, once a step, before the first draft pass) and a tree's accepted paths (COMPACT); the sampler
+  packet brings the bound states each `--draft-verify` reads. Drafting's own memory is each card's, as
+  in one process.
+- **Not refused: settings keyed by card number.** The file numbers the cards as one process counts them;
+  a rank sees one card, as card 0. The supervisor gives each rank its card's number, and the rank keeps
+  only that card's `card-headroom-mib` (the memory section's and the model's) and `cards` entry. The
+  common split still follows the card with least room after its own reserve, so it is one process's
+  split; with a named card, each rank logs `rank R holds card N and keeps M MiB of it free`.
+- **The Sandbox** has no entry for a process-per-card profile: it is one process that sees every card, and
+  such a profile's pools are larger than that one process may pin.
+- **Several models in one file** serve when every model says exactly which cards it takes (`cards` as long as
+  its `tp`, or a `tp` of every card) and all of them share one card. Otherwise `model-placement` refuses the
+  file, or the reload, by name. Each load counts its own allowance (8 GiB for the leader, 2 GiB a follower); the
+  pins of all models count in the job's one ledger. An unload ends the model's session and returns its memory;
+  the processes stay for the next load.
+
+**Moving experts and the cache's loan** are carried, by one process's rule: experts move when
+`deterministic: true` is absent. Each rank moves its own experts. The leader decides how much idle cache
+to lend (`Engine::loan_tick`); the offer rides the step records, each follower posts what its slab still
+holds, and the leader's cache mark never goes below what any slab may hold (`core/ppc/loan.h`). So a
+loan shrinks a tick or so later than in one process. The activation arena lends on every rank or, when a
+level will not bind on one, on none (a warning names the rank). `--expert-stats` writes one file: each
+follower leaves `<file>.rank<r>.part`, and the leader merges and deletes them.
+
+**Seeing a loan taken back.** Each rank decides from its own state which experts leave a lent slot and where
+they go, so the ranks differ. `/stats` lists every rank under `experts.per_rank`: `loan_changes`,
+`loan_recalls_kv`, `loan_recalls_arena`, `recalled_slots`, `lent_bytes`, `lent_capacity`, `lent_copies_given`
+(host copies given to another expert), `lent_moved` (experts without one, moved by a recall), `lent_stranded`,
+`promotions`, `demotions`, `starved_slab` and `starved_pool`. The other `experts` figures are rank 0's.
+Under PPC the leader asks each rank when `/stats` is read and waits up to 100 ms. A rank that is busy for
+longer shows its last figures with `fresh: false`, so read again before you compare two counts. A rank that
+has never answered has no row there; in `link.ranks`, whose order is the rank, it keeps its place with
+`answered: false` and no figures. In one process every row is fresh. The sums under `link` and `passes` use
+the same rows, so they too can be a little old.
+`BRILLIANCE_LOAN_LOG=1` makes every rank log each recall that emptied slots, in one process too: the loan
+before and after, how many experts fell back to their host copy, where each of the others went, the free
+slots, and how many weights are still read from memory just given back (always 0 in a sound run).
+`BRILLIANCE_LOAN_LOG=2` also reads the emptied slots back and compares them with the host copies and with
+the moved experts. That adds about a slot's read for each one, so use it for diagnosis and not to measure.
+`BRILLIANCE_LOAN_LOG=3` also fills every slot a take-back gives back with 0xff bytes (NaN) before the cache
+or the arena gets it, whether or not an expert was still in it. A loan that shrinks on its own, with no
+request waiting for the memory, is not filled. Output stays the same unless something reads memory it has not written, and then it goes wrong at
+the next take-back instead of now and then.
+
+**Lending does not need HIP virtual memory**, in one process or under PPC: a loan reuses addresses the
+cache already owns. Virtual memory changes only the planned split of the card. It is on by default only
+where a process sees exactly one card, and a rank gets `BRILLIANCE_VMM=0`, so at the 2-8 cards PPC serves it
+is off in both shapes. The start log then says:
+- `HIP virtual memory is off (BRILLIANCE_VMM=0); pools are sized whole` in a rank, and `HIP virtual memory
+  is off with N devices visible` in one process;
+- a warning that `this device has no virtual memory management`, with the split it leads to: the experts are
+  given the card first and the cache one full-length sequence. Its words "nothing to grow into" are about
+  the cache's mapped size, not the loan;
+- `mover: N slots can be lent out of the KV cache`, which is the line that shows the loan is there.
+The mover keeps up to 32 slots free for its swaps besides its own spare ones (`turnover_floor`; more while
+many experts move). The idle fill uses only what is free above that, so an offer of 32 slots or fewer is
+never filled while idle and may show `0 tokens held`: only a swap can put an expert there. An idle cache
+offers fewer slots than that line counts, since it keeps one prefill chunk for itself. After a busy spell more slots stay free, and only later
+steps bring that down, so an idle server may not refill the loan until it serves again. The same mover code
+runs in one process.
+`placement is static (--deterministic)` means nothing moves or lends, whatever virtual memory does.
+
+**When a request needs lent blocks at once**, the leader asks every card and waits, holding the
+scheduler's lock, as one process does while it drains its own cards. New requests, cancels and `/metrics`
+wait with it. The wait cannot be a deadlock: the leader asks only when its own share of every published
+pass is issued, and a follower answers only with no record unread (`core/engine_ppc.cpp`;
+`tests/ppc_loan_test.cpp` walks the orders).
+- It normally ends when the slowest card has finished the pass in flight. Rank 0's log states the longest
+  such wait at the stop.
+- It lasts long only if a follower's process is alive, has set no fault, and does not return to its
+  ring: its card's queue never drains, or its thread is stopped (a debugger, a suspended process, a
+  driver call that does not return). A follower that dies or posts a fault ends it at once.
+- The limit is 60 seconds for all the cards together (`kTakeBackWaitMs`, `core/ppc/loan.h`). Then the log
+  names the rank ("did not answer request", "did not give back the cache's lent blocks") and the job ends.
+  It starts once rank 0's own card has finished, which has no limit, as in one process. The waits for room
+  in a ring, for a host-tier transfer and for rows keep their 10 minutes (`kPpcRingWaitMs`).
+
+**What each rank's process holds of the KV cache** (host-tested; no card run yet):
+
+- **The prefix cache's host tier.** Rank 0 decides what to store, restore and evict; each rank copies
+  its own share. A group every rank holds whole is pinned once a process instead of once in all, so the
+  tier can pin more than `prefix-cache-mib`: the start line gives the job's figure. If one rank cannot
+  set the tier up it is off on every rank, and the log names the rank and the reason.
+- **A saved prefix cache** (`prefix-cache-save`). Rank 0 writes the file; every other rank writes its own
+  share beside it as `<file>.rank<n>`, in the same order. All of them load, or every rank starts cold and
+  the log names the rank that could not. A file saved in one process is not read by a job, nor the
+  reverse; the shares of a job that is not started again stay on the disk until they are deleted.
+- **KV streaming.** Each rank has its own ring and host mirror. Each mirror is checked against its
+  process's pin limit, and all of them together against the host's RAM, before any rank pins.
+- **Cards with different shares** (a rank count the attention heads do not divide). Every process splits
+  memory from all the ranks' figures. As in one process, a rank with a cheaper cache gets a smaller KV
+  pool, and the host pool follows each rank's overflow, so one rank can pin more than an even share.
+
+**The loan and the host tier together.** A restore's blocks may have been lent, so the record that carries it
+brings the loan's mark and offer first. The leader waits for a copy, a restore or a drain on the other cards by
+the same rule as for lent blocks: only when its own share of every published pass is issued
+(`Engine::ppc_may_wait`). A log line with `internal fault, not a setting` would mean that rule was broken; the
+transfer is then not made.
 
 ### 4.4 Stops and faults
 
@@ -247,7 +432,7 @@ opt-in, on named profiles. The user-facing description is `win/SUPPORT.md`, "One
   agreements, libr4d's gates through `r4d_ar_open_gates`) ends on the abort. The job ends within
   seconds (about 3 s on the test machine under load), "a follower failed" or "the leader failed", naming the faulting rank
   ("rank 2 failed at step 200: cancelled (a test)"). `BRILLIANCE_PPC_TEST_FAIL=<rank>:<step>`
-  injects one cooperatively.
+  injects one cooperatively, and `<rank>:follow` makes that rank give up between its start and its first step.
 - **The supervisor's graces:** 40 s after the leader leaves or a stop (`BRILLIANCE_PPC_STOP_GRACE_MS`);
   a stop not obeyed within it becomes the abort. 40 s after an abort
   (`BRILLIANCE_PPC_ABORT_GRACE_MS`): above libr4d's 30 s bounded W1 wait, below a rank's own 45 s.
@@ -255,7 +440,8 @@ opt-in, on named profiles. The user-facing description is `win/SUPPORT.md`, "One
   running after its grace has its stacks saved first (`brl-stacks`, `<log base>.rank<r>.stacks.txt`;
   all lingering ranks before any is ended), then its job object is terminated (exit 3), its ledger
   row cleared and the post-checks printed (the cards' power settings, `device_test` on that card,
-  reboot before measuring). `BRILLIANCE_PPC_LAST_RESORT=off` reports and leaves it; the card tests
+  reboot before measuring). It is on for every model and no launcher changes it.
+  `BRILLIANCE_PPC_LAST_RESORT=off` reports and leaves it; the card tests
   run with it off.
 - **A rank's own bound:** a rank whose job aborted or whose supervisor died, still here after 45 s
   (`BRILLIANCE_PPC_EXIT_GRACE_MS`), saves its own stacks and ends itself (exit 3) unless it is
@@ -317,8 +503,8 @@ greedy prompts with a prefix reset each, raw prefill at 2K and 8K; one boot, eac
   each arm two passes): one process (`deepseek41-2card-oneproc`: a 20 GiB pool a
   card, about 9 GiB a card in the RAM store) decode 23.8, prefill 148 / 143 tok/s at 2K / 3.5K;
   PPC with every off-card expert pinned (32 GiB a rank, no RAM store), stager off: 29.4 / 141 / 139;
-  the same with `prefill-stage: on` and 2,048-token passes (`deepseek41-2card` since 0.3.4):
-  27.3 / 1,512 / 1,327. The job pins 64 GiB, peak 74 GiB; lowest Available 40.3 GiB. Greedy output
+  the same with `prefill-stage: on` and 2,048-token passes (historical 1017 profile before 1214):
+  27.3 / 1,512 / 1,327. The job pinned 64 GiB, peak 74 GiB; lowest Available 40.3 GiB. Greedy output
   matches one process exactly with 512-token passes; with 2,048-token passes a 1,547-token golden
   prompt diverged at its 42nd generated token (a near-tie; the summation order differs).
 - **Coherent pools are what Windows reads slowly in place** (the same session): with
@@ -328,13 +514,10 @@ greedy prompts with a prefix reset each, raw prefill at 2K and 8K; one boot, eac
   `host-pool-noncoherent` (0.4.0, on by default): a static plan's expert pools non-coherent when nothing
   writes them after the load; it waits for its golden check and soak on the cards.
 
-### 4.6 Not workable, not yet carried
+### 4.6 Not workable
 
 - Helper processes that hold the expert pools for one serving process (mapping their memory into
   the server charges every card it sees again).
-- Not carried yet: the host prefix tier, drafters, LoRA, control vectors, the heat engine, KV
-  streaming and lending, media rows to followers (refused per request instead). Automatic PPC (when a
-  plan needs more pinned memory than one process may hold) is not done: PPC is on named profiles.
 
 ## 5. The host-RAM floor
 

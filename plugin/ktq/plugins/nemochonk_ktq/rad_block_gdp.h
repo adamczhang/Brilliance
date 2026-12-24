@@ -38,6 +38,15 @@
 namespace rad {
 namespace arch {
 
+/* Records a GDP anchor head holds (abi/rad_gdp_anchor.h): 4 counts past, then records each of
+ * `groups` * (8 + householder*head_k) + householder*head_v f32 elements, at most 16. */
+inline int64_t rad_gdp_anchor_tmax(int64_t head_k, int64_t head_v, int64_t householder) {
+    const int64_t groups = (head_v + 31) / 32;
+    const int64_t f = groups * (8 + householder * head_k) + householder * head_v;
+    const int64_t fit = f > 0 ? (head_v * head_k - 4) / f : 0;
+    return fit < 16 ? fit : 16;
+}
+
 struct GdpQ {
     /* The release's geometry (params.json `gdp`, sec.1). Head counts are this rank's. */
     struct Config {
@@ -107,10 +116,13 @@ struct GdpQ {
     LinearQ    in{}, out{};
     QuantAct   q_o{};
     rad_weight w_ab = 0, w_conv = 0, w_a_log = 0, w_dt_bias = 0, w_gain = 0;
-    rad_op     op_ab = 0, op_conv = 0, op_clamp_a = 0, op_update = 0, op_update_fused22 = 0,
+    rad_op     op_ab = 0, op_conv = 0, op_update = 0, op_update_fused22 = 0,
                op_chunk = 0;
     rad_op     op_gate = 0, op_norm = 0, op_gain = 0, op_post_i8 = 0, op_ar = 0;
     int64_t    f22_min_seqs = 1;
+    /* Set at declare when op_update_fused22 emits BF16 w.o.x without FWHT128/int8 outputs
+     * (e.g. Flash TP8 odd H=5 / zd=320 or plain BF16 gdp_out). */
+    bool       f22_bf16_out = false;
     /* Set before declare when the caller reduces `w.out` itself (a fused residual write). */
     bool       own_reduce = true;
 
@@ -125,12 +137,16 @@ struct GdpQ {
         w->core = decl_b(b, nm.f("gdp_core"), RAD_BF16, { T, c.z_dim() });
         w->o.x  = decl_b(b, nm.f("gdp_o"),    RAD_BF16, { T, c.z_dim() });
         if (!w->in || !w->ab || !w->qkv || !w->core || !w->o.x) return RAD_E_INVAL;
+        if (!i8 && g.i8_group != 0) return RAD_OK;
         return w->o.declare_qs(b, nm, g, "gdp_o", c.z_dim(), 0, i8, !i8, g8);
     }
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s);
-    void step(RadCtx* c, const RadBatch* batch) const;
+    /* `beside(c, arg)`: other work the caller issues right before the prefill rows' gdp_chunk,
+     * whose serial scan leaves most of the card idle. Not called on a step without prefill rows. */
+    void step(RadCtx* c, const RadBatch* batch, void (*beside)(RadCtx*, void*) = nullptr,
+              void* arg = nullptr) const;
 };
 
 inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
@@ -143,7 +159,8 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     kv_conv = conv;
     if (cfg.n_head < 1 || cfg.n_head_all != cfg.n_head * g.world || cfg.head_k < 1 ||
         cfg.head_k > 128 || cfg.head_v < 1 || cfg.head_v > 128 || cfg.householder < 1 ||
-        cfg.householder > 4 || cfg.conv_width < 2 || cfg.chunk < 1) {
+        cfg.householder > 4 || cfg.conv_width < 2 || cfg.chunk < 1 ||
+        std::isnan(cfg.decay_lower_bound) || cfg.decay_lower_bound > 0.0) {
         fprintf(stderr, "radiance: gdp: %lld heads a rank of %lld at world %d, head_k %lld, "
                         "head_v %lld, %lld Householder steps is not a geometry this block serves "
                         "(whole heads a rank, dims <= 128, 1..4 steps)\n",
@@ -185,7 +202,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
 
     /* [wq; wk; wv; wo_gate] as one GEMM over the same input (sec.2 "Fusions": vLLM's wqkv_gate).
      * Four row parts, so a rank owns its heads' slice of each. */
-    RAD_ARCH_TRY(in.declare(b, nm, g, nm.ckpt("blk.%d.gdp_in", l), cfg.in_dim(), g.n_embd,
+    RAD_ARCH_TRY(in.declare(b, nm, g, nm.f("blk.%d.gdp_in", l), cfg.in_dim(), g.n_embd,
                             RAD_SHARD_ROW, grp, { s.wq, s.wk, s.wv, s.wo_gate }, w.h, w.in, 0,
                             { qd, kd, vd, zd }));
     op_ab = rw(b, RAD_OP(b, "gemm_nt",
@@ -210,14 +227,8 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         rad_op_declared(b, "nemo_gdp_chunk") != 0 && cfg.head_k == 128 &&
         (cfg.head_v == 32 || cfg.head_v == 64 || cfg.head_v == 96 || cfg.head_v == 128) &&
         cfg.householder >= 2 && cfg.householder <= 4 && cfg.chunk == 64;
-    const bool has_clamp_a = rad_op_declared(b, "nemo_gdp_clamp_a") != 0;
-    if (bounded_decay && (!has_rsplit || (!has_nemo_chunk && !has_clamp_a))) {
-        fprintf(stderr, "radiance: gdp: decay_lower_bound=%g requires nemo_gdp_update_rsplit and "
-                        "nemo_gdp_chunk or nemo_gdp_clamp_a (load libr4d_nemochonk)\n",
-                cfg.decay_lower_bound);
-        return RAD_E_UNSUPPORTED;
-    }
     const char* gdp_upd_op = has_rsplit ? "nemo_gdp_update_rsplit" : "gdp_update";
+    const char* gdp_lb_key = has_rsplit ? "decay_lower_bound" : "lower_bound";
     if (bounded_decay) {
         op_update = rw(b, RAD_OP(b, gdp_upd_op,
                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
@@ -227,7 +238,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                                             RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
                                             RAD_STR("state_form",
                                                     g.max_spec > 0 ? "anchor" : "per_candidate"),
-                                            RAD_F64("decay_lower_bound", cfg.decay_lower_bound)),
+                                            RAD_F64(gdp_lb_key, cfg.decay_lower_bound)),
                                  RAD_WEIGHTS(w_a_log, w_dt_bias)),
                        { w.qkv, w.ab }, { w.core });
     } else {
@@ -242,7 +253,6 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                                  RAD_WEIGHTS(w_a_log, w_dt_bias)),
                        { w.qkv, w.ab }, { w.core });
     }
-    op_clamp_a = 0;
     op_chunk = 0;
     if (has_nemo_chunk) {
         const rad_op hc = bounded_decay
@@ -267,27 +277,26 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         }
     }
     if (!op_chunk) {
-        if (bounded_decay) {
-            if (!has_clamp_a) return RAD_E_UNSUPPORTED;
-            op_clamp_a = rw(b, RAD_OP(b, "nemo_gdp_clamp_a",
-                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
-                                                 RAD_F64("decay_lower_bound", cfg.decay_lower_bound),
-                                                 RAD_STR("dtype", "bf16")),
-                                      RAD_WEIGHTS(w_a_log, w_dt_bias)),
-                            { w.ab }, { w.ab });
-            if (!op_clamp_a) return RAD_E_INVAL;
-        }
-        op_chunk = rw(b, RAD_OP(b, "gdp_chunk",
-                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
-                                           RAD_INT("head_k", cfg.head_k),
-                                           RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
-                                           RAD_INT("chunk", cfg.chunk), RAD_F64("scale", scale),
-                                           RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("dtype", "bf16")),
-                                RAD_WEIGHTS(w_a_log, w_dt_bias)),
-                      { w.qkv, w.ab }, { w.core });
+        const rad_op hs = bounded_decay
+            ? RAD_OP(b, "gdp_chunk",
+                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
+                                RAD_INT("head_k", cfg.head_k),
+                                RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
+                                RAD_INT("chunk", cfg.chunk), RAD_F64("scale", scale),
+                                RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("dtype", "bf16"),
+                                RAD_F64("lower_bound", cfg.decay_lower_bound)),
+                     RAD_WEIGHTS(w_a_log, w_dt_bias))
+            : RAD_OP(b, "gdp_chunk",
+                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
+                                RAD_INT("head_k", cfg.head_k),
+                                RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),
+                                RAD_INT("chunk", cfg.chunk), RAD_F64("scale", scale),
+                                RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("dtype", "bf16")),
+                     RAD_WEIGHTS(w_a_log, w_dt_bias));
+        op_chunk = rw(b, hs, { w.qkv, w.ab }, { w.core });
     }
 
-    const char* on = nm.ckpt("blk.%d.gdp_out", l);
+    const char* on = nm.f("blk.%d.gdp_out", l);
     if (!out.mapped) RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
 
     /* Support per-linear int8 scale groups (128 or 256) so TP4 gdp_out (K/rank=384) can run
@@ -361,30 +370,32 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         if (!out.reads_x) RAD_ARCH_TRY(q_o.declare(b, g, w.o, zd));
     }
     if (!op_ab || !op_conv || !op_update || !op_chunk) return RAD_E_INVAL;
-    /* Optional 22-operand fused gdp_update: folds [a|b] projection, 4-tap causal conv + SiLU,
-     * anchor/per_candidate recurrence, Mamba-2 gated RMSNorm (bf16 rounded once), and FWHT128
-     * int8 quantisation (group in {128, 256}) into one launch on decode/verify steps (head_k=128,
-     * head_v=64, conv_width=4, even H, per-seq len <= 48). Prefers OOT nemo_gdp_update_rsplit
-     * whenever libr4d_nemochonk is loaded (omitting decay_lower_bound when !bounded_decay, with
-     * runtime group inferred from o_scale shape); falls back to stock gdp_update only for
-     * !bounded_decay with group=128. */
+    /* Optional fused gdp_update: folds [a|b] projection, 4-tap causal conv + SiLU,
+     * anchor/per_candidate recurrence, Mamba-2 gated RMSNorm (bf16 rounded once), and optional
+     * FWHT128 int8 quantisation (group in {128, 256}) into one launch on decode/verify steps
+     * (head_k=128, head_v=64, conv_width=4, per-seq len <= 48). Prefers OOT nemo_gdp_update_rsplit
+     * whenever libr4d_nemochonk is loaded (supporting both even-H int8-out and any-H BF16-out such
+     * as Flash TP8 H=5 / zd=320); falls back to stock gdp_update for even-H group=128 int8-out. */
     op_update_fused22 = 0;
+    f22_bf16_out = false;
     f22_min_seqs = 1;
     if (const char* e = std::getenv("RADIANCE_NEMO_GDP_FUSED22_MIN_SEQS")) {
         const long long v = std::atoll(e);
         if (v >= 1 && v <= 1024) f22_min_seqs = (int64_t)v;
     }
     const char* env_f22 = std::getenv("RADIANCE_NEMO_GDP_FUSED22");
-    // Brilliance ABI 52 also has a 13-operand stock gdp_update without norm_eps.
-    // RAD_OP_OPT still validates parameters, so skip that declaration entirely.
-    constexpr bool has_f22 = sizeof(kRadSo_gdp_update)/sizeof(kRadSo_gdp_update[0]) == 22;
     const bool want_f22 = !(env_f22 && env_f22[0] == '0' && !env_f22[1]);
-    const bool f22_shape_ok =
-        want_f22 && op_post_i8 && w.h.x && w.o.q8_fed && w.o.q8_rot && w.o.q8 && w.o.s8 &&
-        (w.o.g8 == 128 || w.o.g8 == 256) && cfg.head_k == 128 && cfg.head_v == 64 &&
-        cfg.conv_width == 4 && (H % 2) == 0 && (zd % w.o.g8) == 0 && g.n_embd >= 8 &&
-        (g.n_embd & 7) == 0 && (!g.dtype || !std::strcmp(g.dtype, "bf16"));
-    if (f22_shape_ok) {
+    const bool f22_base_ok =
+        want_f22 && w.h.x && cfg.head_k == 128 && cfg.head_v == 64 && cfg.conv_width == 4 &&
+        g.n_embd >= 8 && (g.n_embd & 7) == 0 && (!g.dtype || !std::strcmp(g.dtype, "bf16"));
+    const bool f22_i8_ok =
+        f22_base_ok && op_post_i8 && w.o.q8_fed && w.o.q8_rot && w.o.q8 && w.o.s8 &&
+        (w.o.g8 == 128 || w.o.g8 == 256) && (H % 2) == 0 && (zd % w.o.g8) == 0;
+    const bool f22_bf16_ok = f22_base_ok && !op_post_i8 && has_rsplit && H >= 1;
+    /* Brilliance: its stock gdp_update has had a 13-operand schema without norm_eps. RAD_OP_OPT still
+     * validates parameters, so the stock declaration is skipped wherever the operands are missing. */
+    constexpr bool has_f22 = sizeof(kRadSo_gdp_update)/sizeof(kRadSo_gdp_update[0]) == 22;
+    if (f22_i8_ok || f22_bf16_ok) {
         rad_op h22 = 0;
         if (has_rsplit) {
             h22 = bounded_decay
@@ -410,21 +421,36 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                                  RAD_F64("norm_eps", cfg.norm_eps)),
                       RAD_WEIGHTS(w_a_log, w_dt_bias, w_conv, w_ab, w_gain));
         }
-        if ((!h22 || !rad_op_resolved(b, h22)) && has_f22 && !bounded_decay && w.o.g8 == 128 &&
+        if ((!h22 || !rad_op_resolved(b, h22)) && has_f22 && f22_i8_ok && w.o.g8 == 128 &&
             rad_op_declared(b, "gdp_update")) {
-            h22 = RAD_OP_OPT(
-                b, "gdp_update",
-                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
-                           RAD_INT("head_k", cfg.head_k), RAD_INT("head_v", cfg.head_v),
-                           RAD_INT("householder", n), RAD_F64("scale", scale),
-                           RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("mode", "verify"),
-                           RAD_STR("dtype", "bf16"),
-                           RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate"),
-                           RAD_F64("norm_eps", cfg.norm_eps)),
-                RAD_WEIGHTS(w_a_log, w_dt_bias, w_conv, w_ab, w_gain));
+            h22 = bounded_decay
+                ? RAD_OP_OPT(
+                      b, "gdp_update",
+                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
+                                 RAD_INT("head_k", cfg.head_k), RAD_INT("head_v", cfg.head_v),
+                                 RAD_INT("householder", n), RAD_F64("scale", scale),
+                                 RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("mode", "verify"),
+                                 RAD_STR("dtype", "bf16"),
+                                 RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate"),
+                                 RAD_F64("norm_eps", cfg.norm_eps),
+                                 RAD_F64("lower_bound", cfg.decay_lower_bound)),
+                      RAD_WEIGHTS(w_a_log, w_dt_bias, w_conv, w_ab, w_gain))
+                : RAD_OP_OPT(
+                      b, "gdp_update",
+                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
+                                 RAD_INT("head_k", cfg.head_k), RAD_INT("head_v", cfg.head_v),
+                                 RAD_INT("householder", n), RAD_F64("scale", scale),
+                                 RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("mode", "verify"),
+                                 RAD_STR("dtype", "bf16"),
+                                 RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate"),
+                                 RAD_F64("norm_eps", cfg.norm_eps)),
+                      RAD_WEIGHTS(w_a_log, w_dt_bias, w_conv, w_ab, w_gain));
         }
         if (h22 && rad_op_resolved(b, h22)) {
-            op_update_fused22 = rw(b, h22, { w.in, w.h.x }, { w.o.x, w.o.q8, w.o.s8 });
+            f22_bf16_out = !f22_i8_ok;
+            op_update_fused22 = f22_bf16_out
+                ? rw(b, h22, { w.in, w.h.x }, { w.o.x })
+                : rw(b, h22, { w.in, w.h.x }, { w.o.x, w.o.q8, w.o.s8 });
             if (!op_update_fused22) return RAD_E_INVAL;
         }
     }
@@ -437,7 +463,8 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     return RAD_OK;
 }
 
-inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
+inline void GdpQ::step(RadCtx* c, const RadBatch* batch, void (*beside)(RadCtx*, void*),
+                       void* arg) const {
     const RadKVGroupBatch *st = kv_batch(batch, kv_state), *cv = kv_batch(batch, kv_conv);
     if (!st || !cv || !st->state_index || !cv->state_index) {
         rad_step_fail(c, "mistrallarge5 GDP requires recurrent and convolution state indices");
@@ -476,7 +503,8 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
                         RAD_W(w_dt_bias), kv_cache(kv_state, layer), idx, cu, accepted, init,
                         brows(w.o.x, rows), RAD_W(w_conv), kv_cache(kv_conv, layer), cidx,
                         brows(w.h.x, rows), RAD_W(w_ab), z, RAD_W(w_gain),
-                        brows(w.o.q8, rows), brows(w.o.s8, rows));
+                        f22_bf16_out ? RAD_NONE : brows(w.o.q8, rows),
+                        f22_bf16_out ? RAD_NONE : brows(w.o.s8, rows));
         } else {
             RAD_ISSUE_N(c, op_conv, rows, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),
                         kv_cache(kv_conv, layer), cu, RAD_NONE, cidx, init, accepted,
@@ -488,8 +516,7 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
                 RAD_ISSUE_N(c, op_update, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
                             kv_cache(kv_state, layer), idx, cu, accepted, init, brows(w.core, rows));
             } else {
-                if (op_clamp_a)
-                    RAD_ISSUE_N(c, op_clamp_a, rows, a, RAD_W(w_a_log), RAD_W(w_dt_bias));
+                if (beside) beside(c, arg);
                 RAD_ISSUE_N(c, op_chunk, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
                             kv_cache(kv_state, layer), idx, cu, init, brows(w.core, rows));
             }
@@ -510,9 +537,25 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
                         RAD_W(w_gain), brows(w.o.q8, T), brows(w.o.s8, T), RAD_NONE);
         }
     } else {
-        RAD_ISSUE_N(c, op_gate, T, bcol(w.in, conv_dim, zd, T), brows(w.core, T), brows(w.o.x, T));
-        RAD_ISSUE_N(c, op_norm, T * H, brows(w.o.x, T), RAD_NONE, brows(w.o.x, T));
-        RAD_ISSUE_N(c, op_gain, T, brows(w.o.x, T), RAD_W(w_gain), brows(w.o.x, T));
+        if (use_fused22 && DT > 0) {
+            if (T > DT) {
+                const int64_t n_pre = T - DT;
+                RAD_ISSUE_N(c, op_gate, n_pre,
+                            bcol_at(w.in, DT, cfg.in_dim(), conv_dim, zd, n_pre),
+                            brow_slice(w.core, DT, n_pre, zd),
+                            brow_slice(w.o.x, DT, n_pre, zd));
+                RAD_ISSUE_N(c, op_norm, n_pre * H,
+                            brow_slice(w.o.x, DT, n_pre, zd), RAD_NONE,
+                            brow_slice(w.o.x, DT, n_pre, zd));
+                RAD_ISSUE_N(c, op_gain, n_pre,
+                            brow_slice(w.o.x, DT, n_pre, zd), RAD_W(w_gain),
+                            brow_slice(w.o.x, DT, n_pre, zd));
+            }
+        } else {
+            RAD_ISSUE_N(c, op_gate, T, bcol(w.in, conv_dim, zd, T), brows(w.core, T), brows(w.o.x, T));
+            RAD_ISSUE_N(c, op_norm, T * H, brows(w.o.x, T), RAD_NONE, brows(w.o.x, T));
+            RAD_ISSUE_N(c, op_gain, T, brows(w.o.x, T), RAD_W(w_gain), brows(w.o.x, T));
+        }
         q_o.step(c, T);
     }
     out.step(c, w.o, w.out, T);

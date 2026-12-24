@@ -18,7 +18,7 @@
 #
 # What the settings do (as hy4-4card-dfly-u4):
 #   placement: all_vram           every rank holds every routed expert's share (17.94 GiB of experts
-#                                 a card). hy4-4card-m410-b32 keeps the fourth card about 1 GiB
+#                                 a card). The test configuration keeps the fourth card about 1 GiB
 #                                 lighter (29.96 GiB on the test machine's riser card, measured).
 #   max-model-len 65536 x 8       65,536 tokens of context, eight requests at once, a bf16 KV cache.
 #   max-num-batched-tokens 8192   prefill steps of up to 8,192 tokens; with checkpoint-interval 4096
@@ -34,7 +34,7 @@
 #                                 (RADIANCE_HY4_JUNCTION=1 below).
 #   ngram-placement: disk         the 60.24 GiB Engram tables stay in the container's file mapping;
 #                                 each step reads the rows it needs on the host, prefetched.
-#   mm-max-patches: 0             text only: the vision tower is not served.
+#   Pictures and video use the vision tower in host RAM, up to 4,096 patches per pass.
 #   kernels: libr4d,libavx,ktqi,spechub  the card kernels, the host library, the EXL3-V3 expert
 #                                 kernels, and the drafter's coupling.
 #
@@ -83,5 +83,8 @@ models:
     draft-depth-load-from: 1
     draft-suffix: on
     ngram-placement: disk
-    mm-max-patches: 0
+    # Warm the disk table in reclaimable cache when enough host memory is free.
+    ngram-warm: true
+    vision-tower-placement: ram
+    mm-max-patches: 4096
     deterministic: true

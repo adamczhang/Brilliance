@@ -299,7 +299,7 @@ namespace {
 /* Lists the prefetch DMA queue may hold before a mover batch goes to the compute stream instead:
  * a soft limit that keeps the ring from filling. The hard one is RAD_XP_NO_WAIT, which refuses a
  * list the ring has no room for. */
-constexpr int64_t kDmaBehindMax = 512;
+constexpr int64_t kDmaBehindMax = 2048;
 
 }  /* namespace */
 
@@ -778,7 +778,7 @@ int Mover::init_impl(const Program& prog, const Plan& plan, const MoverConfig& c
          * residents, raising the hit rate. Classic model keeps the 3-step sizing. */
         const int64_t turn_cap = cfg.copyless_residents
                                      ? shadow
-                                     : shadow * RAD_PLACE_TURNOVER_SLOTS / RAD_PLACE_SHADOW_SLOTS;
+                                     : shadow * RAD_PLACE_TURNOVER_SLOTS / std::max(cfg.shadow_ref, 1);
         cp.n_turn = std::min<int64_t>(std::max(cfg.turnover_slots, 0), turn_cap);
         /* Under MoverConfig::turnover_adaptive the kept-free count starts at its floor: a fresh
          * placement fills what it can at once, and the first burst of swaps lands in the shadow
@@ -2800,6 +2800,7 @@ int64_t Mover::lendable_bytes() const {
 
 int Mover::set_loan(int lender, int64_t amount) {
     if (lender < 0 || lender >= kLenders) return RAD_E_INVAL;
+    if (lender == kLendKV && loan_[lender] != std::max<int64_t>(amount, 0)) ++stats_.loan_changes;
     loan_[lender] = amount > 0 ? amount : 0;
     for (ClassPools& cp : pools_) {
         for (const ClassPools::Lent& l : cp.lent) {
@@ -3073,8 +3074,26 @@ int Mover::promote_to(int32_t unit, int64_t slot) {
      * free/clear when it is >= 0), exactly as the lent-slot case. An UNFUNDED resident recalled
      * over its host copy is released like the classic model: it stays unfunded, and its next
      * demotion is a classic D2H. */
-    const bool keep_copy = cfg_.copyless_residents && (plan_->units[(size_t)unit].copy ||
-                                                       plan_->units[(size_t)unit].tier != Tier::VRAM);
+    bool keep_copy = cfg_.copyless_residents && (plan_->units[(size_t)unit].copy ||
+                                                 plan_->units[(size_t)unit].tier != Tier::VRAM);
+    if (keep_copy && !cp.is_flex(slot)) {
+        /* Keeping a unit's host copy when it promotes into a fixed VRAM slot turns a 1-slot
+         * HostPinned unit into a 2-slot holder (fixed VRAM + pinned pool). Never let that spend
+         * the budgeted free slots owed to lent-slot donors (cp.n_donated), or reclaim() will
+         * find neither a free fixed slot nor a free pool slot and strand them. */
+        int64_t pending_budget = 0;
+        for (const Move& pm : moves_) {
+            if (pm.state == Move::State::Free || pm.unit < 0) continue;
+            if (unit_[(size_t)pm.unit].klass != us.klass) continue;
+            if ((pm.kind == Move::Kind::Promote || pm.kind == Move::Kind::HostMigrate ||
+                 pm.kind == Move::Kind::Evict) && pm.pool_slot >= 0)
+                ++pending_budget;
+            else if (pm.frees_slab() && pm.slab_slot >= 0 && !cp.is_flex(pm.slab_slot))
+                ++pending_budget;
+        }
+        const int64_t avail_budget = cp.slab.seg_free(0) + cp.pool.n_free() + pending_budget;
+        if (avail_budget < cp.n_donated) keep_copy = false;
+    }
     m.pool_slot = (keep_copy || cp.is_flex(slot)) ? -1 : us.pool_slot;
     m.state = Move::State::Copying;
     m.unit = unit;
@@ -3175,6 +3194,7 @@ void Mover::frontier_retreat(ClassPools& cp) {
     const int64_t keep = std::max(cp.n_floor, cp.slab.top_held(0) + 1);
     bool moved = false;
     while (cp.n_own > keep) {
+        if (cp.n_donated > 0 && cp.slab.seg_free(0) + cp.pool.n_free() <= cp.n_donated) break;
         --cp.n_own;
         cp.slab.set_target(0, cp.n_own);
         cp.arena->used[cp.arena_side] -= cp.stride;
@@ -3365,6 +3385,7 @@ void Mover::host_frontier_retreat(ClassPools& cp) {
     const int64_t keep = cp.pool.top_held(0) + 1;
     bool moved = false;
     while (cp.p_own > keep) {
+        if (cp.n_donated > 0 && cp.slab.seg_free(0) + cp.pool.n_free() <= cp.n_donated) break;
         --cp.p_own;
         cp.pool.set_target(0, cp.p_own);
         cp.host_arena->used[cp.arena_side] -= cp.stride;
@@ -3893,9 +3914,78 @@ int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
     return reclaim_impl(lender, amount, heat, rad_memcpy_async);
 }
 
+/* BRILLIANCE_LOAN_LOG (win/MEMORY-MANAGEMENT.md 4.3): 1 logs every recall, 2 also compares bytes,
+ * 3 also fills the slots given back. */
+static int loan_log_level() {
+    static const int level = [] {
+        const char* v = std::getenv("BRILLIANCE_LOAN_LOG");
+        return v && *v ? std::atoi(v) : 0;
+    }();
+    return level;
+}
+
+/* A slab slot and the other copy of the same expert: a slab slot, or a host slot the CPU can read. */
+struct TwoCopies { const void* card; const void* other; int64_t bytes; bool other_on_host; };
+
+/* How many of `pairs` differ. The card's bytes are read back through `s`. */
+static int count_differing(const std::vector<TwoCopies>& pairs, RadStream s, int64_t* unread) {
+    std::vector<char> a, b;
+    int bad = 0;
+    for (const TwoCopies& p : pairs) {
+        a.resize((size_t)p.bytes);
+        if (!p.other_on_host) b.resize((size_t)p.bytes);
+        if (rad_memcpy_async(a.data(), p.card, p.bytes, s) < 0 ||
+            (!p.other_on_host && rad_memcpy_async(b.data(), p.other, p.bytes, s) < 0) ||
+            rad_stream_sync(s) < 0) {
+            ++*unread;
+            continue;
+        }
+        if (std::memcmp(a.data(), p.other_on_host ? p.other : b.data(), (size_t)p.bytes) != 0) ++bad;
+    }
+    return bad;
+}
+
 int Mover::reclaim_impl(int lender, int64_t amount, HeatEngine* heat, decltype(&rad_memcpy_async) copy) {
+    const uint64_t t0 = rad_mono_ns();
+    const int64_t held_before = loan_held(lender), loan_before = loan_[lender];
+    /* For the log and its fill: where the loan ended in each of the lender's segments. */
+    const int log_level = loan_log_level();
+    struct End { size_t klass; int seg; int64_t slot; };
+    std::vector<End> ends;
+    if (log_level >= 1)
+        for (size_t c = 0; c < pools_.size(); ++c)
+            for (const ClassPools::Lent& l : pools_[c].lent)
+                if (l.lender == lender) ends.push_back({ c, l.seg, pools_[c].slab.target(l.seg) });
+    using Slots = std::vector<std::pair<size_t, int64_t>>;
+    /* The slots that were inside the loan and no longer are. The lender may not use them before this
+     * returns: its own mark never goes below the loan. */
+    auto left_the_loan = [&]() {
+        Slots out;
+        for (const End& e : ends)
+            for (int64_t s = pools_[e.klass].slab.target(e.seg); s < e.slot; ++s) out.push_back({ e.klass, s });
+        return out;
+    };
+    /* All ones is a NaN in every float format a cache or a buffer uses. Whoever takes the memory must
+     * write a row before reading it, so this changes no output unless one does not. The lender starts
+     * on its own streams: the fills land first. */
+    auto fill_slots = [&](const Slots& slots) {
+        if (slots.empty()) return;
+        int64_t filled = 0;
+        for (const auto& f : slots) {
+            const ClassPools& cp = pools_[f.first];
+            if (rad_memset_async(cp.slot_ptr(f.second), 0xff, cp.stride, mover_) >= 0) ++filled;
+        }
+        if (const int rc = rad_stream_sync(mover_); rc < 0)
+            fatal("mover: the diagnostic fill of recalled slots did not drain (%s)", rad_strerror(rc));
+        RAD_INFO("loan recall filled %lld of %zu slots given back by the %s with 0xff", (long long)filled,
+                 slots.size(), lender_name(lender));
+    };
     RAD_TRY(set_loan(lender, amount));
-    if (loan_held(lender) <= loan_[lender]) return RAD_OK;
+    if (loan_held(lender) <= loan_[lender]) {
+        /* Nothing sits in them, but they may still hold the bytes of an expert that did. */
+        if (log_level >= 3 && mover_) fill_slots(left_the_loan());
+        return RAD_OK;
+    }
     if (!compute_ || !mover_) {
         RAD_ERR("mover: a loan cannot be recalled with no compute stream bound; nothing orders "
                 "the kernels that may still read the slots");
@@ -4029,6 +4119,44 @@ int Mover::reclaim_impl(int lender, int64_t amount, HeatEngine* heat, decltype(&
         }
     };
 
+    /* What the recall's log line says (loan_log_level). Pool slots free before anything moves. */
+    int64_t pool_free0 = 0, slab_free0 = 0, unread = 0;
+    for (const ClassPools& cp : pools_) {
+        pool_free0 += cp.pool.n_free();
+        slab_free0 += cp.slab.n_free();
+    }
+    int to_card = 0, to_pool = 0, to_file = 0, displaced = 0, dropped = 0;
+    std::string where;
+    auto note_move = [&](int32_t u, int64_t from, const char* what, int64_t slot, int32_t victim) {
+        if (victim >= 0) ++displaced;
+        if (log_level < 1 || where.size() > 3000) return;
+        const MoveUnit& mu = plan_->units[(size_t)u];
+        char s[160];
+        int n = std::snprintf(s, sizeof s, "%s%d.%d slot %lld to %s %lld", where.empty() ? "" : ", ",
+                              mu.layer, mu.expert, (long long)from, what, (long long)slot);
+        if (victim >= 0 && n > 0 && n < (int)sizeof s) {
+            const MoveUnit& mv = plan_->units[(size_t)victim];
+            std::snprintf(s + n, sizeof s - (size_t)n, " (was %d.%d)", mv.layer, mv.expert);
+        }
+        where += s;
+    };
+    /* Level 2: what each lent slot being emptied holds, against the host copy it drops to. */
+    std::vector<TwoCopies> relocated;
+    int64_t compared = 0;
+    int stale = 0;
+    if (log_level >= 2) {
+        std::vector<TwoCopies> lent;
+        for (const UnitState& us : unit_) {
+            if (us.klass < 0 || us.slab_slot < 0 || us.pool_slot < 0) continue;
+            const ClassPools& cp = pools_[(size_t)us.klass];
+            if (cp.is_flex(us.slab_slot) && !cp.slab.covered(us.slab_slot))
+                lent.push_back({ cp.slot_ptr(us.slab_slot), cp.pool_ptr(us.pool_slot), us.bytes,
+                                 true });
+        }
+        compared = (int64_t)lent.size();
+        stale = count_differing(lent, mover_, &unread);
+    }
+
     std::vector<std::pair<size_t, int64_t>> freed;
     std::vector<int32_t> moved;
     int stuck = 0;
@@ -4059,6 +4187,8 @@ int Mover::reclaim_impl(int lender, int64_t amount, HeatEngine* heat, decltype(&
                 }
                 if (victim == u) {
                     return_to_file(u);
+                    ++to_file;
+                    note_move(u, from, "file", -1, -1);
                     --cp.n_donated;
                     freed.push_back({ (size_t)us.klass, from });
                     continue;
@@ -4079,6 +4209,10 @@ int Mover::reclaim_impl(int lender, int64_t amount, HeatEngine* heat, decltype(&
                     else return_to_file(victim);
                 }
                 us.slab_slot = to;
+                ++to_card;
+                note_move(u, from, "card slot", to, victim);
+                if (log_level >= 2) relocated.push_back({ cp.slot_ptr(from), cp.slot_ptr(to), us.bytes,
+                                                            false });
             } else {
                 if (const int rc = copy((char*)cp.pool_base + g * cp.stride, cp.slot_ptr(from),
                                         us.bytes, mover_); rc < 0) {
@@ -4091,6 +4225,9 @@ int Mover::reclaim_impl(int lender, int64_t amount, HeatEngine* heat, decltype(&
                 us.slab_slot = -1;
                 us.tier = Tier::HostPinned;
                 us.site = Site::DeviceZeroCopy;
+                ++to_pool;
+                note_move(u, from, "host slot", g, victim);
+                if (log_level >= 2) relocated.push_back({ cp.slot_ptr(from), cp.pool_ptr(g), us.bytes, true });
                 stats_.d2h_bytes += (uint64_t)us.bytes;
                 ++stats_.demotions;
                 if (heat) {
@@ -4106,6 +4243,7 @@ int Mover::reclaim_impl(int lender, int64_t amount, HeatEngine* heat, decltype(&
         }
         freed.push_back({ (size_t)us.klass, us.slab_slot });
         return_to_pool(u);
+        ++dropped;
     }
 
     if (!moved.empty()) {
@@ -4117,6 +4255,69 @@ int Mover::reclaim_impl(int lender, int64_t amount, HeatEngine* heat, decltype(&
             fatal("mover: reclaim copies did not drain (%s); refusing to free source slots or "
                   "publish incomplete relocations", rad_strerror(rc));
         for (int32_t u : moved) republish(u);
+    }
+    ++(lender == kLendKV ? stats_.recalls_kv : stats_.recalls_arena);
+    stats_.recalled_slots += (uint64_t)freed.size();
+    if (log_level >= 1) {
+        /* Every slot given back: those emptied here, those a finished move still held (its record is
+         * cleared below), and those nothing held. With a unit stuck, or after a failed copy, only the
+         * emptied ones are known to be free. */
+        Slots given = freed;
+        int64_t passing = 0;
+        if (stuck == 0 && copy_rc >= 0) {
+            for (const Move& m : moves_) {
+                if (m.state == Move::State::Free || m.unit < 0 || m.slab_slot < 0) continue;
+                const int32_t klass = unit_[(size_t)m.unit].klass;
+                if (klass < 0) continue;
+                const ClassPools& cp = pools_[(size_t)klass];
+                if (!cp.is_flex(m.slab_slot) || cp.slab.covered(m.slab_slot) || !m.frees_slab()) continue;
+                given.push_back({ (size_t)klass, m.slab_slot });
+                ++passing;
+            }
+            const Slots left = left_the_loan();
+            given.insert(given.end(), left.begin(), left.end());
+            std::sort(given.begin(), given.end());
+            given.erase(std::unique(given.begin(), given.end()), given.end());
+        }
+        /* No weight may still be read from memory the lender is about to use. */
+        std::vector<std::pair<const char*, int64_t>> gone;
+        for (const auto& f : given)
+            gone.push_back({ pools_[f.first].slot_ptr(f.second), pools_[f.first].stride });
+        std::sort(gone.begin(), gone.end());
+        int inside = 0;
+        for (const MoveUnit& mu : plan_->units)
+            for (rad_weight w : mu.weights) {
+                const WeightSlot* s = res_.lookup(w);
+                const char* p = s ? (const char*)s->ptr : nullptr;
+                if (!p) continue;
+                auto it = std::upper_bound(gone.begin(), gone.end(), p,
+                                           [](const char* v, const auto& g) { return v < g.first; });
+                if (it != gone.begin() && p < std::prev(it)->first + std::prev(it)->second) ++inside;
+            }
+        int torn = 0;
+        if (log_level >= 2) torn = count_differing(relocated, mover_, &unread);
+        int64_t pool_free1 = 0, slab_free1 = 0;
+        for (const ClassPools& cp : pools_) {
+            pool_free1 += cp.pool.n_free();
+            slab_free1 += cp.slab.n_free();
+        }
+        RAD_INFO("loan recall %llu: the %s, at mover dispatch %d: loan %lld to %lld, held %lld; "
+                 "%zu lent slots emptied: %d experts back to their host copy, %d without one moved "
+                 "(%d to a card slot, %d to a host slot, %d to the file tier, %d of them into another "
+                 "expert's slot), %d stuck; %lld more held by finished moves, %zu slots given back in all; "
+                 "host slots free %lld to %lld, card slots free %lld to %lld; "
+                 "%d weights still read from the slots given back; %.1f ms",
+                 (unsigned long long)(stats_.recalls_kv + stats_.recalls_arena), lender_name(lender),
+                 dispatch_, (long long)loan_before, (long long)loan_[lender], (long long)held_before,
+                 freed.size(), dropped, to_card + to_pool + to_file, to_card, to_pool, to_file,
+                 displaced, stuck, (long long)passing, given.size(), (long long)pool_free0,
+                 (long long)pool_free1, (long long)slab_free0, (long long)slab_free1, inside, (double)(rad_mono_ns() - t0) / 1e6);
+        if (!where.empty()) RAD_INFO("loan recall moved (layer.expert): %s", where.c_str());
+        if (log_level >= 2)
+            RAD_INFO("loan recall bytes: %d of %lld lent slots differ from their host copy, %d of %zu "
+                     "moved experts differ from where they were, %lld not read",
+                     stale, (long long)compared, torn, relocated.size(), (long long)unread);
+        if (log_level >= 3) fill_slots(given);
     }
 
     /* Both compute lanes drained before reuse. No kernels were issued since, and every

@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 from attachments import GooseError, media_urls
 from benchmarks import Benchmarks
 import repo_aliases
+from catalog import canonical_profile, canonical_profile_map
 from catalog import (WAIT_FOR_BUDGET, Catalog, Profile, browse, companion_plan, download_info, local_path,
                      machine_snapshot, safe_size, utc_stamp, windows_adapters)
 from discover import Discovery, best_profile, family, profile_fit, scale, shipped_plugins
@@ -977,7 +978,7 @@ class Dashboard:
             try:
                 saved = load_json(self.stores_file, {}).get("profiles")
                 if isinstance(saved, dict):
-                    self.catalog.stores = saved
+                    self.catalog.stores = canonical_profile_map(saved)
             except (OSError, ValueError):
                 pass
         self.model_scan = ModelScan(self.data, self.catalog.roots)
@@ -1129,7 +1130,7 @@ class Dashboard:
     def resolve_profile(self, name, budget=WAIT_FOR_BUDGET):
         """The named profile; its memory figures use `budget`, by default the machine reading (Catalog.budget)."""
         if name != NATIVE_PROFILE:
-            return self.catalog.profiles(budget=budget).get(name)
+            return self.catalog.profiles(budget=budget).get(canonical_profile(name))
         for folder in (WIN / "libexec/brilliance", WIN / "libexec"):
             path = folder / "native-local.yaml"
             if path.is_file():
@@ -1140,6 +1141,7 @@ class Dashboard:
     def profile_details(self, name, budget=WAIT_FOR_BUDGET):
         if not isinstance(name, str) or name == "sandbox":
             raise ValueError("Choose a single-model profile.")
+        name = canonical_profile(name)
         profile = self.resolve_profile(name, budget)
         if profile is None:
             raise ValueError("That profile is no longer available.")
@@ -1160,7 +1162,7 @@ class Dashboard:
         return profile, source, info
 
     def launch_options(self, body):
-        name = body.get("profile")
+        name = canonical_profile(body.get("profile"))
         profile, source, info = self.profile_details(name)
         if name == NATIVE_PROFILE and (body.get("discover") is not None or body.get("confirmation") is not None):
             raise ValueError("Choose a local .rad file. This profile cannot download a model.")
@@ -1730,14 +1732,15 @@ class Dashboard:
     def remember_store(self, name, destination):
         if not self.desktop:
             return
+        name = canonical_profile(name)
         base = self.catalog.download_root
-        if name not in self.catalog.stores and destination == base:
-            return
         with disk_lock(self.stores_file.parent):
             data = load_json(self.stores_file, {})
-            stores = data.get("profiles")
-            if not isinstance(stores, dict):
-                stores = {}
+            raw = data.get("profiles")
+            stores = canonical_profile_map(raw)
+            if name not in stores and destination == base and (stores == raw or raw is None):
+                self.catalog.stores = stores
+                return
             stores.pop(name, None)
             if destination != base:
                 stores[name] = {"base": base, "folder": destination}

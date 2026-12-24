@@ -109,6 +109,108 @@ std::string file_id(const std::string& identity, int64_t slot, int64_t ck, int64
                           (long long)block);
 }
 
+/* One saved record in a set's mark (SlotList). Ages are nanoseconds, so two saves differ. */
+uint64_t mark(uint64_t h, const BlockHash& key, uint64_t age) {
+    return sum64(sum64(h, &key, sizeof key), &age, sizeof age);
+}
+constexpr uint64_t kMarkSeed = 0xcbf29ce484222325ull;
+
+/* A new file only this server's user can read, null when it cannot be made. A .tmp left by a crash
+ * is removed first; one that cannot be (another user's) fails the exclusive create. */
+FILE* create_saved(const std::string& tmp) {
+    std::remove(tmp.c_str());
+#if defined(_WIN32)
+    /* Brilliance: the CRT's 0600 is only the read-only bit; the file is created with the owner-only
+     * DACL instead (a DACL set after the CRT's open is refused: its handle has no WRITE_DAC). */
+    const int fd = rad::os::create_private_fd(tmp);
+#else
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+#endif
+    FILE* f = fd >= 0 ? ::fdopen(fd, "wb") : nullptr;
+    if (!f && fd >= 0) ::close(fd);
+    if (!f) {
+        RAD_WARN("prefix cache: cannot write %s: %s", tmp.c_str(), std::strerror(errno));
+        return nullptr;
+    }
+    std::setvbuf(f, nullptr, _IOFBF, 1 << 20);   /* records are a few small fields and a slot */
+    return f;
+}
+
+/* Written whole or not at all: a crash mid-write leaves only the .tmp, which is never read. */
+int commit_saved(Out& o, const std::string& tmp, const std::string& path, int64_t* bytes) {
+    bool ok = o.ok && std::fflush(o.f) == 0 && ::fsync(::fileno(o.f)) == 0;
+    *bytes = tell64(o.f);
+    ok = std::fclose(o.f) == 0 && ok;
+#if defined(_WIN32)
+    /* Brilliance: the CRT's rename refuses an existing target; rename(2) replaces it. */
+    if (!ok || rad::os::rename_replace(tmp, path) != 0) {
+#else
+    if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+#endif
+        RAD_WARN("prefix cache: writing %s failed: %s", path.c_str(), std::strerror(errno));
+        std::remove(tmp.c_str());
+        return RAD_E_IO;
+    }
+    return RAD_OK;
+}
+
+int open_saved(const std::string& path, int* fd_out) {
+#if defined(_WIN32)
+    /* Brilliance (issue #46): binary whatever the host's default translation mode. Every Brilliance
+     * executable links binmode.obj, so this does not change radiance.exe; it keeps the KV bytes
+     * exact in any other host of this code. */
+    const int fd = ::open(path.c_str(), O_RDONLY | O_BINARY | O_NOFOLLOW | O_CLOEXEC);
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+#endif
+    if (fd < 0) {
+        if (errno == ENOENT) return RAD_E_NOTFOUND;
+#if defined(_WIN32)
+        /* Brilliance (issue #46): the CRT folds access denied and a sharing violation into one
+         * errno; the Windows error tells them apart. */
+        const unsigned long werr = (unsigned long)_doserrno;
+        RAD_WARN("prefix cache: cannot open %s: %s (Windows error %lu: %s)", path.c_str(),
+                 std::strerror(errno), werr,
+                 werr ? rad::os::win32_message(werr).c_str() : "none recorded");
+#else
+        RAD_WARN("prefix cache: cannot open %s: %s", path.c_str(), std::strerror(errno));
+#endif
+        return RAD_E_IO;
+    }
+    *fd_out = fd;
+    return RAD_OK;
+}
+
+/* A regular file this server's user owns and nobody else can change. */
+bool trusted_saved(int fd, struct stat* st) {
+#if defined(_WIN32)
+    /* Brilliance: the owner and the DACL's writers stand in for st_uid and the group/other bits. */
+    return ::fstat(fd, st) == 0 && S_ISREG(st->st_mode) && rad::os::owner_only_file(fd);
+#else
+    return ::fstat(fd, st) == 0 && S_ISREG(st->st_mode) && st->st_uid == ::geteuid() &&
+           (st->st_mode & (S_IWGRP | S_IWOTH)) == 0;
+#endif
+}
+
+int cold_start(const std::string& path, const char* why) {
+    RAD_WARN("prefix cache: %s is not used (%s); starting cold", path.c_str(), why);
+    return RAD_E_FORMAT;
+}
+
+/* An opened file, used once: it goes when this does, whatever was read. */
+struct Taken {
+    FILE* f;
+    const std::string& p;
+#if defined(_WIN32)
+    /* Brilliance: the CRT opens without delete sharing, so the name goes once the file closes. */
+    Taken(FILE* file, const std::string& path) : f(file), p(path) {}
+    ~Taken() { std::fclose(f); (void)rad::os::remove_file(p); }
+#else
+    Taken(FILE* file, const std::string& path) : f(file), p(path) { std::remove(path.c_str()); }
+    ~Taken() { std::fclose(f); }
+#endif
+};
+
 }  // namespace
 
 int PrefixCache::prepare_save(const std::string& identity, HostArena* ck_store, SaveSnapshot* out,
@@ -261,23 +363,8 @@ int PrefixCache::write_save(const std::string& path, const SaveSnapshot& snap, F
         if (!c.data || snap.ck_bytes <= 0) return RAD_E_IO;
     const std::string tmp = path + ".tmp";
     Out o;
-    /* Owner-only and new: the file holds every saved conversation's token ids. A .tmp left by a
-     * crash is removed first; one that cannot be (another user's) fails the exclusive create. */
-    std::remove(tmp.c_str());
-#if defined(_WIN32)
-    /* Brilliance: the CRT's 0600 is only the read-only bit; the file is created with the owner-only
-     * DACL instead (a DACL set after the CRT's open is refused: its handle has no WRITE_DAC). */
-    const int fd = rad::os::create_private_fd(tmp);
-#else
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-#endif
-    o.f = fd >= 0 ? ::fdopen(fd, "wb") : nullptr;
-    if (!o.f && fd >= 0) ::close(fd);
-    if (!o.f) {
-        RAD_WARN("prefix cache: cannot write %s: %s", tmp.c_str(), std::strerror(errno));
-        return RAD_E_IO;
-    }
-    std::setvbuf(o.f, nullptr, _IOFBF, 1 << 20);   /* records are a few small fields and a slot */
+    /* Owner-only and new: the file holds every saved conversation's token ids. */
+    if (!(o.f = create_saved(tmp))) return RAD_E_IO;
     const uint32_t id_len = (uint32_t)snap.id.size();
     o.raw(&id_len, sizeof id_len);
     o.raw(snap.id.data(), snap.id.size());
@@ -312,20 +399,7 @@ int PrefixCache::write_save(const std::string& path, const SaveSnapshot& snap, F
     const uint64_t sum = o.sum;
     o.raw(&sum, sizeof sum);
 
-    /* Written whole or not at all: a crash mid-write leaves only the .tmp, which is never read. */
-    bool ok = o.ok && std::fflush(o.f) == 0 && ::fsync(::fileno(o.f)) == 0;
-    out->bytes = tell64(o.f);
-    ok = std::fclose(o.f) == 0 && ok;
-#if defined(_WIN32)
-    /* Brilliance: the CRT's rename refuses an existing target; rename(2) replaces it. */
-    if (!ok || rad::os::rename_replace(tmp, path) != 0) {
-#else
-    if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
-#endif
-        RAD_WARN("prefix cache: writing %s failed: %s", path.c_str(), std::strerror(errno));
-        std::remove(tmp.c_str());
-        return RAD_E_IO;
-    }
+    if (const int st = commit_saved(o, tmp, path, &out->bytes); st < 0) return st;
     out->entries = (int64_t)snap.ents.size();
     out->snapshots = (int64_t)snap.cks.size();
     out->sessions = (int64_t)snap.rows.size();
@@ -422,48 +496,125 @@ int PrefixCache::save(const std::string& path, const std::string& identity,
     return write_save(path, snap, out);
 }
 
+PrefixCache::SlotList PrefixCache::slot_list(const SaveSnapshot& snap) {
+    SlotList l;
+    l.set = kMarkSeed;
+    for (const SaveSnapshot::Ent& e : snap.ents) {
+        l.set = mark(l.set, e.key, e.age_ns);
+        l.ents.push_back(e.host_slot);
+    }
+    for (const SaveSnapshot::Ck& c : snap.cks) {
+        l.set = mark(l.set, c.prefix, c.age_ns);
+        l.cks.push_back(c.ck_slot);
+    }
+    return l;
+}
+
+/* A share: u32 identity length, identity, u64 set, u64 entries, u64 snapshots, their slot bytes in
+ * the order of rank 0's file, u64 checksum of everything after the identity. */
+int PrefixCache::write_share(const std::string& path, const std::string& identity, const SlotList& l,
+                             const HostArena& host, const HostArena* ck_store,
+                             const std::function<bool()>& stop, int64_t* bytes) {
+    const int64_t slot_bytes = slot_bytes_of(&host), ck_bytes = slot_bytes_of(ck_store);
+    for (int32_t s : l.ents) if (!host.at(s)) return RAD_E_STATE;
+    for (int32_t s : l.cks) if (!ck_store || !ck_store->at(s)) return RAD_E_STATE;
+    const std::string id = file_id(identity, slot_bytes, ck_bytes, 0), tmp = path + ".tmp";
+    Out o;
+    if (!(o.f = create_saved(tmp))) return RAD_E_IO;
+    const uint32_t id_len = (uint32_t)id.size();
+    o.raw(&id_len, sizeof id_len);
+    o.raw(id.data(), id.size());
+    o.val(l.set);
+    o.val((uint64_t)l.ents.size());
+    o.val((uint64_t)l.cks.size());
+    auto put = [&](const std::vector<int32_t>& slots, const HostArena* a, int64_t n) {
+        for (int32_t s : slots) {
+            if (stop()) o.ok = false;
+            if (!o.ok) return;
+            o.put(a->at(s), (size_t)n);
+        }
+    };
+    put(l.ents, &host, slot_bytes);
+    put(l.cks, ck_store, ck_bytes);
+    const uint64_t sum = o.sum;
+    o.raw(&sum, sizeof sum);
+    return commit_saved(o, tmp, path, bytes);
+}
+
+int PrefixCache::read_share(const std::string& path, const std::string& identity, const SlotList& l,
+                            HostArena& host, HostArena* ck_store, const std::function<bool()>& stop,
+                            int64_t* bytes) {
+    int fd = -1;
+    if (const int st = open_saved(path, &fd); st < 0) {
+        if (st == RAD_E_NOTFOUND) RAD_WARN("prefix cache: this rank has no share at %s", path.c_str());
+        return st;
+    }
+    struct stat st{};
+    if (!trusted_saved(fd, &st)) {
+        ::close(fd);
+        return cold_start(path, "not a regular file owned and writable only by this server's user");
+    }
+    In in;
+    in.f = ::fdopen(fd, "rb");
+    if (!in.f) { ::close(fd); return RAD_E_IO; }
+    in.rem = st.st_size > 0 ? (uint64_t)st.st_size : 0;
+    const Taken taken(in.f, path);
+
+    const int64_t slot_bytes = slot_bytes_of(&host), ck_bytes = slot_bytes_of(ck_store);
+    const std::string want = file_id(identity, slot_bytes, ck_bytes, 0);
+    uint32_t id_len = 0;
+    std::string id;
+    if (in.raw(&id_len, sizeof id_len) && id_len == want.size()) {
+        id.resize(id_len);
+        in.raw(id.data(), id_len);
+    }
+    if (!in.ok || id != want) return cold_start(path, "written by another model, build, card count or KV layout");
+    uint64_t set = 0, n_ent = 0, n_ck = 0;
+    in.val(&set); in.val(&n_ent); in.val(&n_ck);
+    if (!in.ok || set != l.set || n_ent != l.ents.size() || n_ck != l.cks.size())
+        return cold_start(path, "not of the same save as rank 0's file");
+    std::vector<char> skip((size_t)std::max(slot_bytes, ck_bytes));
+    auto take = [&](const std::vector<int32_t>& slots, HostArena* a, int64_t n) {
+        for (int32_t s : slots) {
+            if (stop()) in.ok = false;
+            /* -1: rank 0's tier had no room for it, or holds it already. */
+            void* dst = s < 0 ? skip.data() : a ? a->at(s) : nullptr;
+            if (!dst) in.ok = false;
+            if (!in.ok || !in.get(dst, (size_t)n)) return;
+        }
+    };
+    take(l.ents, &host, slot_bytes);
+    take(l.cks, ck_store, ck_bytes);
+    uint64_t sum = 0;
+    const uint64_t have = in.sum;
+    if (!in.ok || !in.raw(&sum, sizeof sum) || sum != have)
+        return cold_start(path, "short file or bad checksum");
+    *bytes = tell64(in.f);
+    return RAD_OK;
+}
+
+void PrefixCache::drop_loaded() {
+    clear();
+    if (!tiers_) return;
+    IdleTiers& T = *tiers_;
+    std::lock_guard lk(T.mu_);
+    T.sessions_.clear();
+    T.roots_.clear();
+}
+
 int PrefixCache::load(const std::string& path, const std::string& identity, HostArena* ck_store,
-                      FileStats* out) {
+                      FileStats* out, SlotList* where) {
     if (!out) return RAD_E_INVAL;
     *out = FileStats{};
     In in;
-#if defined(_WIN32)
-    /* Brilliance (issue #46): binary whatever the host's default translation mode. Every Brilliance
-     * executable links binmode.obj, so this does not change radiance.exe; it keeps the KV bytes
-     * exact in any other host of this code. */
-    const int fd = ::open(path.c_str(), O_RDONLY | O_BINARY | O_NOFOLLOW | O_CLOEXEC);
-#else
-    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-#endif
-    if (fd < 0) {
-        if (errno == ENOENT) return RAD_E_NOTFOUND;
-#if defined(_WIN32)
-        /* Brilliance (issue #46): the CRT folds access denied and a sharing violation into one
-         * errno; the Windows error tells them apart. */
-        const unsigned long werr = (unsigned long)_doserrno;
-        RAD_WARN("prefix cache: cannot open %s: %s (Windows error %lu: %s)", path.c_str(),
-                 std::strerror(errno), werr,
-                 werr ? rad::os::win32_message(werr).c_str() : "none recorded");
-#else
-        RAD_WARN("prefix cache: cannot open %s: %s", path.c_str(), std::strerror(errno));
-#endif
-        return RAD_E_IO;
-    }
-    auto cold = [&](const char* why) {
-        RAD_WARN("prefix cache: %s is not used (%s); starting cold", path.c_str(), why);
-        return RAD_E_FORMAT;
-    };
+    int fd = -1;
+    if (const int rc = open_saved(path, &fd); rc < 0) return rc;
+    auto cold = [&](const char* why) { return cold_start(path, why); };
     /* Its bytes are served as KV: only a file this server's user wrote and nobody else can
      * change is read. Validate ownership/mode and host-tier availability BEFORE unlinking so an
      * untrusted path or misconfigured server never deletes a file it did not consume. */
     struct stat st{};
-#if defined(_WIN32)
-    /* Brilliance: the owner and the DACL's writers stand in for st_uid and the group/other bits. */
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || !rad::os::owner_only_file(fd)) {
-#else
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
-        (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
-#endif
+    if (!trusted_saved(fd, &st)) {
         ::close(fd);
         return cold("not a regular file owned and writable only by this server's user");
     }
@@ -474,18 +625,8 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
     in.f = ::fdopen(fd, "rb");
     if (!in.f) { ::close(fd); return RAD_E_IO; }
     in.rem = st.st_size > 0 ? (uint64_t)st.st_size : 0;
-    /* Used once, whatever happens below. */
-#if defined(_WIN32)
-    /* Brilliance: the CRT opens without delete sharing, so the name goes once the file closes. */
-    struct Closer {
-        FILE* f;
-        const std::string& p;
-        ~Closer() { std::fclose(f); (void)rad::os::remove_file(p); }
-    } closer{ in.f, path };
-#else
-    std::remove(path.c_str());
-    struct Closer { FILE* f; ~Closer() { std::fclose(f); } } closer{ in.f };
-#endif
+    const Taken taken(in.f, path);   /* used once, whatever happens below */
+    if (where) *where = SlotList{ kMarkSeed, {}, {} };
 
     IdleTiers& T = *tiers_;
     const int64_t slot_bytes = T.arena_.slot_bytes();
@@ -538,6 +679,10 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
                 if (slot >= 0) T.arena_.free(slot);
                 break;
             }
+            if (where) {
+                where->set = mark(where->set, h, age);
+                where->ents.push_back(slot);
+            }
             if (slot < 0) continue;
             const uint64_t used = stamp_of(now, age);
             Entry e;
@@ -573,6 +718,10 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
         if (!in.get(dst, (size_t)ck_bytes)) {
             if (slot >= 0) kv_->free_checkpoint(slot);
             break;
+        }
+        if (where) {
+            where->set = mark(where->set, c.prefix, age);
+            where->cks.push_back(slot);
         }
         if (slot < 0) continue;
         c.slot = slot;
@@ -615,12 +764,7 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
     uint64_t sum = 0;
     const uint64_t want = in.sum;
     if (!in.ok || !in.raw(&sum, sizeof sum) || sum != want) {
-        clear();
-        {
-            std::lock_guard lk(T.mu_);
-            T.sessions_.clear();
-            T.roots_.clear();
-        }
+        drop_loaded();
         *out = FileStats{};
         return cold("short file or bad checksum");
     }

@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Brilliance (0.4.2, EXPERIMENTAL): start or stop a 2xTP2 pipeline -- two radiance stages and the
+  Brilliance (0.4.2): start or stop a 2xTP2 pipeline -- two radiance stages and the
   proxy in front of them.
 .DESCRIPTION
   The pipeline prototype (hugypufy's pp2xtp2, ported to Windows)
@@ -25,7 +25,7 @@
 
   The state of a running pipeline is <LogDir>\..\pipe-<Port>.json (or -State).
 .EXAMPLE
-  .\tools\serve-pipe.ps1 -Profile experimental\flashnext-pp2tp2 -First <first-pair-buses> -Last <last-pair-buses> -Model <model-path>
+  .\tools\serve-pipe.ps1 -Profile flashnext-pp2tp2 -First <first-pair-buses> -Last <last-pair-buses> -Model <model-path>
   .\tools\serve-pipe.ps1 -Stop
 #>
 [CmdletBinding()]
@@ -84,6 +84,7 @@ if ($Stop) {
 }
 
 if (-not $Profile -or -not $First -or -not $Last) { throw 'serve-pipe: -Profile, -First and -Last are needed (or -Stop)' }
+if ($Profile -match '^experimental[\\/]([a-z0-9][a-z0-9._-]*)$') { $Profile = $Matches[1] }
 $yaml = $Profile
 if (-not (Test-Path $yaml)) { $yaml = Join-Path $win "profiles\$Profile" }
 if (-not (Test-Path $yaml)) { $yaml = Join-Path $win "profiles\$Profile.yaml" }

@@ -2015,20 +2015,15 @@ static int read_media_part(const json& part, const std::string& type, const std:
     };
     const bool is_image = type == "image_url" || type == "input_image";
     const bool is_video = type == "video_url" || type == "input_video";
-    /* Brilliance, PPC-1: a process-per-card job refuses media per request; text still serves. */
-    if (!lim.media_refusal.empty() &&
-        (is_image || is_video || type == "input_audio" || type == "audio_url")) {
-        *err = err_bad(field, lim.media_refusal);
-        return RAD_E_INVAL;
-    }
     if (is_image || is_video) {
         *kind = is_image ? MediaKind::Image : MediaKind::Video;
         const char* what = is_image ? "image" : "video";
         const bool allowed = is_image ? lim.allow_image : lim.allow_video;
         if (!allowed || !d.mm || !d.mm->accepts(*kind)) {
             *err = err_not_implemented(
-                std::string(what) + " input requires a vision encoder; this "
-                "model was loaded without one");
+                is_video && d.mm && lim.allow_image && d.mm->accepts(MediaKind::Image)
+                    ? "video input is unavailable for this model. Send still images instead."
+                    : std::string(what) + " input requires a compatible vision encoder");
             return RAD_E_UNSUPPORTED;
         }
         RAD_TRY(media_admitted(lim, err));

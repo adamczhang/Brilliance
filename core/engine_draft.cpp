@@ -141,6 +141,7 @@ int Engine::step_state_init() {
         if (!couple_draw_stage_ || !couple_readback_) return RAD_E_NOMEM;
         couple_copy_ev_.assign(ranks_.size(), nullptr);
         couple_copy_armed_.assign(ranks_.size(), 0);
+        couple_draw_step_.assign(ranks_.size(), -1);
         for (size_t r = 0; r < ranks_.size(); ++r) {
             RAD_TRY(rad_dev_set(ranks_[r]->device));
             RAD_TRY(rad_event_create_as(&couple_copy_ev_[r], RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
@@ -168,6 +169,11 @@ int Engine::step_state_init() {
      * in-flight PCIe writes to host memory even under concurrent link traffic (Radiance 2.12.0). */
     RAD_TRY(rad_event_create(&step_end_));
     RAD_TRY(rad_event_create(&tok_end_));
+    prefill_ev_free_n_ = 0;
+    for (int i = 0; i < Scheduler::kTpsPendingCap; ++i) {
+        RAD_TRY(rad_event_create_local(&prefill_ev_[i]));
+        prefill_ev_free_[prefill_ev_free_n_++] = prefill_ev_[i];
+    }
     return RAD_OK;
 }
 
@@ -355,6 +361,11 @@ void Engine::step_state_fini() {
     for (RadEvent& e : depth_ev_) { if (e) rad_event_destroy(e); e = nullptr; }
     if (depth_log_) std::fclose(depth_log_);
     depth_log_ = nullptr;
+    sched_.clear_tps_pending();
+    prefill_ev_free_n_ = 0;
+    if (!ranks_.empty()) (void)rad_dev_set(ranks_[0]->device);
+    for (RadEvent& e : prefill_ev_) { if (e) rad_event_destroy(e); e = nullptr; }
+    for (RadEvent& e : prefill_ev_free_) e = nullptr;
     if (step_end_) rad_event_destroy(step_end_);
     step_end_ = nullptr;
     if (tok_end_) rad_event_destroy(tok_end_);
@@ -398,12 +409,7 @@ int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
         sa.rows = rows;
         sa.from_proposal = from_proposal ? 1u : 0u;
         sa.build = sched_.builds();
-        for (size_t g = 1; g < seam_links_.size(); ++g) {
-            auto& cmd = seam_links_[g]->pending;
-            if (mtp_couple_ && mode == ADV_BLOCK) {
-                if (!cmd.coupled_advance(sa, couple_draw_stage_)) return RAD_E_STATE;
-            } else cmd.advance(sa);
-        }
+        for (size_t g = 1; g < seam_links_.size(); ++g) seam_links_[g]->pending.advance(sa);
     }
     return RAD_OK;
 }
@@ -459,8 +465,22 @@ int Engine::advance_on(Rank& rk, int mode, int round, bool from_proposal, int ro
  * pools are its own. */
 int Engine::tree_compact(int rows) {
     for (size_t i = 0; i < ranks_.size(); ++i) {
-        Rank& rk = *ranks_[i];
-        AdvanceArgs a = sched_.advance_args((int)i);
+        /* Brilliance, PPC-1: a follower moves its own from its record (COMPACT). */
+        if (seam_follower(ranks_[i]->index)) continue;
+        RAD_TRY(tree_compact_on(*ranks_[i], rows));
+    }
+    if (seam_) {
+        ppc::SecCompact c{};
+        c.rows = rows;
+        c.build = sched_.builds();
+        for (size_t g = 1; g < seam_links_.size(); ++g) seam_links_[g]->pending.compact(c);
+    }
+    return RAD_OK;
+}
+
+int Engine::tree_compact_on(Rank& rk, int rows) {
+    {
+        AdvanceArgs a = fbuild_ ? fbuild_->advance_args(0) : sched_.advance_args(rk.index);
         if (rows >= 0 && rows < a.n_seq) a.n_seq = rows;
         a.mode = 0;
         a.st   = rk.step_slots;
@@ -832,7 +852,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
     serial_rounds_ = rounds;
     serial_rows_   = n;
     /* Before any serial pass reads a draw; round 1 is the history pass below. */
-    if (mtp_couple_ && n > 0) RAD_TRY(stage_couple_draws(serial_row_.data(), n));
+    if (mtp_couple_ && n > 0) RAD_TRY(stage_couple_draws(serial_row_.data(), n, step));
 
     /* RADIANCE_DEBUG_STAGE: running means of a draft pass's host time: batch + advance, greedy
      * sampler chain, barrier release and issue. They cost the step nothing until their sum exceeds
@@ -1204,7 +1224,7 @@ void Engine::couple_verify_evidence(int step) {
  * writes; the propose op keeps the greedy proposal for a row whose draw names another card. The
  * rule is sched/mtp_couple_plan.h. */
 template <class Row>
-int Engine::stage_couple_draws(const Row* rows, int n) {
+int Engine::stage_couple_draws(const Row* rows, int n, int step) {
     /* Wait for any previous step's per-rank H2D copy out of couple_draw_stage_ before overwriting
      * the single pinned staging buffer (TP>=2 pipelined steps do not sync non-rank-0 streams). */
     for (size_t r = 0; r < couple_copy_ev_.size(); ++r) {
@@ -1225,6 +1245,9 @@ int Engine::stage_couple_draws(const Row* rows, int n) {
     }
     for (size_t i = 0; i < ranks_.size(); ++i)
         if (!seam_follower(ranks_[i]->index)) RAD_TRY(upload_couple_draws(i, n));
+    if (seam_)
+        for (size_t g = 1; g < seam_links_.size(); ++g)
+            if (!seam_links_[g]->pending.draws(step, couple_draw_stage_, n)) return RAD_E_STATE;
     return RAD_OK;
 }
 
@@ -1446,11 +1469,9 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
         return RAD_OK;
     }
     /* --draft-coupling: stage draws only once a query batch will actually run. */
-    if (mtp_couple_) RAD_TRY(stage_couple_draws(block_row_.data(), n));
+    if (mtp_couple_) RAD_TRY(stage_couple_draws(block_row_.data(), n, step));
     if (seam_) RAD_TRY(seam_upload());
-    /* Attach the draws to the advance of this exact query build. */
-    if (mtp_couple_ && seam_ && qb->n_seq != n) return RAD_E_STATE;
-    RAD_TRY(advance_all(ADV_BLOCK, 0, false, mtp_couple_ && seam_ ? n : -1));
+    RAD_TRY(advance_all(ADV_BLOCK, 0, false));
     RAD_TRY(block_pass(qb, "query", step));
     RAD_TRY(advance_all(ADV_BTAKE, steps, true, n));
     Rank& r0 = *ranks_[0];

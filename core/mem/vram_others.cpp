@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <map>
 
 #if defined(_WIN32)
@@ -157,6 +158,39 @@ VramHeldCall vram_held_call(int64_t capacity, int64_t free, const VramHolders& h
                      humanb(c.own).c_str(), humanb(kVramHiddenSlack).c_str());
     }
     return c;
+}
+
+std::string stayed_text(const std::vector<StayedCard>& cards) {
+    std::string s;
+    for (const StayedCard& c : cards)
+        s += (s.empty() ? "" : ";") + c.bdf + "=" + std::to_string(c.held) + "/" + std::to_string(c.base);
+    return s;
+}
+
+std::vector<StayedCard> stayed_parse(const std::string& text) {
+    std::vector<StayedCard> out;
+    for (size_t at = 0; at < text.size();) {
+        const size_t end = std::min(text.find(';', at), text.size());
+        const std::string one = text.substr(at, end - at);
+        const size_t eq = one.find('=');
+        StayedCard c;
+        long long held = 0, base = 0;
+        char tail = 0;
+        if (eq != std::string::npos && eq > 0 &&
+            std::sscanf(one.c_str() + eq + 1, "%lld/%lld%c", &held, &base, &tail) == 2 && held >= 0 && base >= 0) {
+            c.bdf = one.substr(0, eq);
+            c.held = held;
+            c.base = base;
+            out.push_back(std::move(c));
+        }
+        at = end + 1;
+    }
+    return out;
+}
+
+int64_t stayed_unseen(const StayedCard& c, const VramHeldCall& now) {
+    if (c.held <= 0 || now.hidden > 0) return 0;
+    return now.measured - now.own - c.base >= c.held / 2 ? 0 : c.held;
 }
 
 std::string vram_others_nomem_hint(StartupStatus status, const std::vector<int>& cards,

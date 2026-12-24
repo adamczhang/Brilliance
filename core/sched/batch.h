@@ -14,6 +14,7 @@
 #include "geometry.h"
 #include "mem_iface.h"
 #include "metrics.h"
+#include "ppc/wire.h"   /* Brilliance: what a follower process is handed */
 
 namespace rad {
 
@@ -227,6 +228,17 @@ public:
      * cannot place is refused by name, never passed on. advance_args then reads the replica. */
     int             span_record(std::vector<uint8_t>* out) const;
     const RadBatch* apply_span(const uint8_t* rec, int64_t bytes, uint64_t* build, std::string* why);
+    /* The media of the last build, which a span does not hold: megabytes, in staging of its own.
+     * media_pieces lists what the leader must hand a follower (engine_rows.cpp), each with the place
+     * it goes, a ppc::RowsTo; media_dst is that place in this builder's staging, once the last upload
+     * from it has run (`st` where it cannot). A step's rows are rank 0's alone, so a follower fills
+     * them with zeros as build() does; only their auxiliary planes cross. An encoder pass crosses
+     * whole, and encoder_record / apply_encoder carry its shape. */
+    struct MediaPiece { uint32_t to = 0; const void* src = nullptr; int64_t bytes = 0, at = 0; };
+    std::vector<MediaPiece> media_pieces() const;
+    char*           media_dst(uint32_t to, int64_t* room, int* st);
+    int             encoder_record(ppc::SecEncoder* out) const;
+    const RadBatch* apply_encoder(const ppc::SecEncoder& e, std::string* why);
 
     /* The sequences of `b`, a batch build() returned that is still valid (any rank's), in row
      * order; null for another batch (an encoder pass). What a streamed group's prefill stage
@@ -513,6 +525,7 @@ private:
     /* The pass's per-segment grid, host side (RadBatch::enc_seg_h/w). Filled by build_encoder and
      * valid until the next build, like the staged coordinates. */
     std::vector<int32_t>   enc_seg_h_host_, enc_seg_w_host_;
+    bool                   enc_up_live_ = false;   /* a follower's: an upload may still read enc_*_host_ */
     int64_t                last_n_tok_ = 0;
     struct MediaBytes { int64_t mm = 0, pix = 0, crd = 0, cu = 0; };
     MediaBytes media_bytes();   /* the four per-rank device regions alloc_media reserves */

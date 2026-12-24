@@ -515,6 +515,60 @@ static __device__ __forceinline__ void svh_early(const Planes& w, int col_local,
   }
 }
 
+// The up projection's f16 h = relu(v)^2, with relu(v) soft-clamped to lim tanh(v / lim) and rounded to bf16 when lim > 0.
+static __device__ __forceinline__ _Float16 relu2_clamped_f16(float v, float lim) {
+  float rv = v > 0.f ? v : 0.f;
+  if (lim > 0.f && rv > 0.f) {
+    const float em2z = exp2f(-2.8853900817779268f * (rv * (1.f / lim)));
+    const float tv = lim * ((1.f - em2z) / (1.f + em2z));
+    const uint32_t bits = __builtin_bit_cast(uint32_t, tv);
+    rv = __builtin_bit_cast(float, (bits + 0x7FFFu + ((bits >> 16) & 1u)) & 0xFFFF0000u);
+  }
+  return (_Float16)(rv * rv);
+}
+
+// One 128-column block of an up row rotated for down (`o`, this lane's four columns; `li` false: a dropped row, zeros),
+// stored as h_rot asks: 1 f16, 2 and 3 the compact a8g128 row (epilogue_block says what each holds).
+template <class G>
+static __device__ __forceinline__ void store_hrot_row(const G& p, int h_w, int row, int cb, int lane, bool li, v2u o) {
+  if (p.h_rot >= 2) {
+    const int ncb_h = h_w / 128;
+    unsigned char* const rb = (unsigned char*)p.y + (size_t)row * (size_t)p.y_pitch * 2;
+    if (li) {
+      const unsigned w0 = o[0], w1 = o[1];
+      const v2h ha = __builtin_bit_cast(v2h, w0), hb = __builtin_bit_cast(v2h, w1);
+      float mx = fmaxf(fmaxf(fabsf((float)ha[0]), fabsf((float)ha[1])),
+                       fmaxf(fabsf((float)hb[0]), fabsf((float)hb[1])));
+      mx = fmaxf(mx, dpp_f<0x161>(mx));
+      mx = fmaxf(mx, dpp_f<0x162>(mx));
+      mx = fmaxf(mx, dpp_f<0x164>(mx));
+      mx = fmaxf(mx, dpp_f<0x168>(mx));
+      mx = fmaxf(mx, x16_f(mx));
+      const float inv = ktqi_a8_inv(mx), sc = ktqi_a8_scale(mx);
+      const unsigned q4 = (unsigned)(ktqi_a8_q((float)ha[0], inv) & 0xFF) |
+                          ((unsigned)(ktqi_a8_q((float)ha[1], inv) & 0xFF) << 8) |
+                          ((unsigned)(ktqi_a8_q((float)hb[0], inv) & 0xFF) << 16) |
+                          ((unsigned)(ktqi_a8_q((float)hb[1], inv) & 0xFF) << 24);
+      *(unsigned*)(rb + (size_t)(cb * 128 + 4 * lane)) = q4;
+      if (lane == 0) ((float*)(rb + (size_t)h_w))[cb] = sc;
+      if (p.h_rot == 2) {
+        /* MAD byte-sum biases only needed when down may run dot_run (AUTO/DOT).
+         * p.h_rot == 3 skips this reduction and store on pure I8 prefill. */
+        const int s4 = ktqi_mad_half_sum_i32(
+            __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false));
+        if (lane < 2) ((int*)(rb + (size_t)h_w + (size_t)4 * ncb_h))[2 * cb + lane] = 126 * s4;
+      }
+    } else {
+      *(unsigned*)(rb + (size_t)(cb * 128 + 4 * lane)) = 0u;
+      if (lane == 0) ((float*)(rb + (size_t)h_w))[cb] = 0.0f;
+      if (p.h_rot == 2 && lane < 2)
+        ((int*)(rb + (size_t)h_w + (size_t)4 * ncb_h))[2 * cb + lane] = 0;
+    }
+  } else {
+    st_row<kStH>((_Float16*)p.y + (size_t)row * p.y_pitch + cb * 128 + 4 * lane, o);
+  }
+}
+
 // EPIB (opt-in, `EPIB`; down's decode GEMM at NPW 2 / split-K 1, the caller's choice): the 8-point transform over
 // the block's tiles as a BUTTERFLY instead of had_tiles' 8-term sums -- a wave holds tiles 2c and 2c + 1, so the
 // first stage (tile bit 0) is in registers and the other two are one LDS exchange each with the partner wave c ^ 1,
@@ -538,7 +592,8 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
                                                       const v8h (*svp)[MATS] = nullptr, int yr16 = 0,
                                                       const void* ew = nullptr, int64_t ew_pitch = 0, int ew_f32 = 1,
                                                       int32_t* acc_i32 = nullptr, void* ovf = nullptr,
-                                                      uint32_t inv_k = 0u, int M_tok = 0, int slot = -1) {
+                                                      uint32_t inv_k = 0u, int M_tok = 0, int slot = -1,
+                                                      bool has_dn_sr = false, v2u dn_sr = (v2u)(0u)) {
   constexpr int WV = 8 * MATS / NPW;
   constexpr float RS = 0.08838834764831845f;  // 1 / sqrt(128)
   constexpr int OPW = epi_opw<NPW, MATS>();
@@ -688,21 +743,8 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
 #pragma unroll
             for (int e = 0; e < 8; e++) out_hv[e] = (_Float16)0.f;
           } else {
-            const float lim = p.limit;
-            const float inv_lim = lim > 0.f ? (1.f / lim) : 0.f;
 #pragma unroll
-            for (int e = 0; e < 8; e++) {
-              const float v0 = (r[e] * RS) * sv[e];
-              float rv = v0 > 0.f ? v0 : 0.f;
-              if (lim > 0.f && rv > 0.f) {
-                const float em2z = exp2f(-2.8853900817779268f * (rv * inv_lim));
-                const float tv = lim * ((1.f - em2z) / (1.f + em2z));
-                const uint32_t bits = __builtin_bit_cast(uint32_t, tv);
-                const uint32_t rbits = (bits + 0x7FFFu + ((bits >> 16) & 1u)) & 0xFFFF0000u;
-                rv = __builtin_bit_cast(float, rbits);
-              }
-              out_hv[e] = (_Float16)(rv * rv);
-            }
+            for (int e = 0; e < 8; e++) out_hv[e] = relu2_clamped_f16((r[e] * RS) * sv[e], p.limit);
           }
           const v4u out_u = __builtin_bit_cast(v4u, out_hv);
           if (p.h_rot)
@@ -817,49 +859,14 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
       const int nwv = (MATS == 2) ? (int)(KTQR4D_BDIM / WAVE32) : WV;
       const int wv = (MATS == 2) ? __builtin_amdgcn_readfirstlane((int)(threadIdx.x / WAVE32)) : col_local;
       const int rc = row - (lane & 15);
-      const v2u sr = *(gv2)((const unsigned char*)w.dn_suh + (size_t)(cb * 128 + 4 * lane) * 2);
+      const v2u sr = has_dn_sr ? dn_sr
+                               : *(gv2)((const unsigned char*)w.dn_suh + (size_t)(cb * 128 + 4 * lane) * 2);
       for (int i = wv; i < 16; i += nwv) {
         if (!__builtin_amdgcn_readlane((int)in_run, i)) continue;  // wave-uniform
         const bool li = __builtin_amdgcn_readlane((int)live, i);
         const v2u xr = *(const v2u*)(hst + i * 128 + 4 * lane);
         const v2u o = li ? rotate128_math(xr, sr, true, lane) : (v2u)(0u);
-        if (p.h_rot >= 2) {
-          const int h_w = MATS == 2 ? w.rows / 2 : w.rows;
-          const int ncb_h = h_w / 128;
-          unsigned char* const rb = (unsigned char*)p.y + (size_t)(rc + i) * (size_t)p.y_pitch * 2;
-          if (li) {
-            const unsigned w0 = o[0], w1 = o[1];
-            const v2h ha = __builtin_bit_cast(v2h, w0), hb = __builtin_bit_cast(v2h, w1);
-            float mx = fmaxf(fmaxf(fabsf((float)ha[0]), fabsf((float)ha[1])),
-                             fmaxf(fabsf((float)hb[0]), fabsf((float)hb[1])));
-            mx = fmaxf(mx, dpp_f<0x161>(mx));
-            mx = fmaxf(mx, dpp_f<0x162>(mx));
-            mx = fmaxf(mx, dpp_f<0x164>(mx));
-            mx = fmaxf(mx, dpp_f<0x168>(mx));
-            mx = fmaxf(mx, x16_f(mx));
-            const float inv = ktqi_a8_inv(mx), sc = ktqi_a8_scale(mx);
-            const unsigned q4 = (unsigned)(ktqi_a8_q((float)ha[0], inv) & 0xFF) |
-                                ((unsigned)(ktqi_a8_q((float)ha[1], inv) & 0xFF) << 8) |
-                                ((unsigned)(ktqi_a8_q((float)hb[0], inv) & 0xFF) << 16) |
-                                ((unsigned)(ktqi_a8_q((float)hb[1], inv) & 0xFF) << 24);
-            *(unsigned*)(rb + (size_t)(cb * 128 + 4 * lane)) = q4;
-            if (lane == 0) ((float*)(rb + (size_t)h_w))[cb] = sc;
-            if (p.h_rot == 2) {
-              /* MAD byte-sum biases only needed when down may run dot_run (AUTO/DOT).
-               * p.h_rot == 3 skips this reduction and store on pure I8 prefill. */
-              const int s4 = ktqi_mad_half_sum_i32(
-                  __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false));
-              if (lane < 2) ((int*)(rb + (size_t)h_w + (size_t)4 * ncb_h))[2 * cb + lane] = 126 * s4;
-            }
-          } else {
-            *(unsigned*)(rb + (size_t)(cb * 128 + 4 * lane)) = 0u;
-            if (lane == 0) ((float*)(rb + (size_t)h_w))[cb] = 0.0f;
-            if (p.h_rot == 2 && lane < 2)
-              ((int*)(rb + (size_t)h_w + (size_t)4 * ncb_h))[2 * cb + lane] = 0;
-          }
-        } else {
-          st_row<kStH>((_Float16*)p.y + (size_t)(rc + i) * p.y_pitch + cb * 128 + 4 * lane, o);
-        }
+        store_hrot_row(p, MATS == 2 ? w.rows / 2 : w.rows, rc + i, cb, lane, li, o);
       }
     }
   }

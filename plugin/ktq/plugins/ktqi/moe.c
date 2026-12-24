@@ -37,6 +37,7 @@ typedef struct {
     int shared_suh; /* 1 = auto-detect layer-shared suh fast path (default 1; KTQI_MOE_SHARED_SUH=0 disables) */
     int ksn_set;
     int ksn_val;
+    int one_row_dot2; /* Brilliance: BRILLIANCE_KTQI_FAST_ONE_ROW (default 0) */
 } KtqiMoeEnv;
 
 static KtqiMoeEnv g_moe_env;
@@ -110,6 +111,21 @@ static void moe_env_load_now(KtqiMoeEnv* out) {
         out->ksn_set = 0;
         out->ksn_val = 0;
     }
+
+    /* Brilliance: BRILLIANCE_KTQI_FAST_ONE_ROW=0|1 (default 0). The f16 decode form of down sums every unit with the f16
+     * WMMA, as r0.7.4 did, so a row's bits do not depend on the other rows of its pass. 1 takes upstream's r0.7.5 sum
+     * (v_dot2_f32_f16) for a unit of one row: other last bits, so greedy text can change with drafting or batching.
+     * The BRILLIANCE_ name is what serve.ps1 -Env and a profile's brilliance-env line accept. */
+    out->one_row_dot2 = 0;
+    const char* fr = getenv("BRILLIANCE_KTQI_FAST_ONE_ROW");
+    if (fr && *fr) {
+        if (!strcmp(fr, "1") || !strcmp(fr, "on")) out->one_row_dot2 = 1;
+        else if (strcmp(fr, "0") != 0 && strcmp(fr, "off") != 0) {
+            static int warned_fr = 0;
+            if (__atomic_exchange_n(&warned_fr, 1, __ATOMIC_RELAXED) == 0)
+                fprintf(stderr, "ktqi: BRILLIANCE_KTQI_FAST_ONE_ROW='%s' is not 1/on or 0/off; it stays off\n", fr);
+        }
+    }
 }
 
 void ktqi_moe_env_init(void) {
@@ -138,6 +154,18 @@ void ktqi_moe_env_reload(void) {
 static const KtqiMoeEnv* moe_env(void) {
     if (__atomic_load_n(&g_moe_env_ready, __ATOMIC_ACQUIRE) == 0) ktqi_moe_env_init();
     return &g_moe_env;
+}
+
+/* Brilliance: a launch of down's f16 decode form takes the one-row setting; the first one says which sum it runs. */
+static int moe_one_row_dot2(int is_dn, int mode, int rw, int64_t K, int64_t N, int64_t n_expert, int64_t T) {
+    if (!is_dn || mode != KTQI_MOE_MODE_F16 || rw != 16) return 0;
+    const int fast = moe_env()->one_row_dot2;
+    static int said[2];
+    if (__atomic_exchange_n(&said[fast], 1, __ATOMIC_RELAXED) == 0)
+        fprintf(stderr, "ktqi: down f16 decode: one-row sum %s (BRILLIANCE_KTQI_FAST_ONE_ROW=%d); first launch K %lld, "
+                "N %lld, %lld experts, %lld rows\n", fast ? "dot2" : "wmma", fast, (long long)K, (long long)N,
+                (long long)n_expert, (long long)T);
+    return fast;
 }
 
 typedef struct {
@@ -642,7 +670,7 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
         int64_t min_cols = g.K;
         for (int c = 0; c < n_class; ++c)
             if (g.K_q[c] < min_cols) min_cols = g.K_q[c];
-        const int allow_wide_rw = !(chain && M_est <= KTQI_CHAIN_MAX_M);
+        const int allow_wide_rw = !(chain && M_est <= KTQI_MOE_CHAIN_MAX_M);
         if (!gate_up && !is_up && min_cols >= 768 && opt.bm128_mult > 0 && g.n_expert > 0 &&
             T >= (int64_t)opt.bm128_mult * g.n_expert && allow_wide_rw) {
             rw = ktqi_moe_rw_i8_bm128();
@@ -691,10 +719,10 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     q->inv_k = g.top_k > 1 ? (uint32_t)(((1ull << 32) + (uint32_t)g.top_k - 1u) / (uint32_t)g.top_k) : 0u;
     q->moe_mode = mode;
     q->h_a8 = down_h_a8;
-    /* Enable SSUH only for large prefill (M > KTQI_CHAIN_MAX_M) so graph-captured decode/verify
+    /* Enable SSUH only for large prefill (M > KTQI_MOE_CHAIN_MAX_M) so graph-captured decode/verify
      * passes never observe ssuh_gen mutations at byte 504 or cold/warm launch-count changes. */
     q->ew_f32 = (tok_in && opt.shared_suh && mode == KTQI_MOE_MODE_I8 && rw != 16 &&
-                 M_est > KTQI_CHAIN_MAX_M &&
+                 M_est > KTQI_MOE_CHAIN_MAX_M &&
                  (int64_t)xrows * KTQI_A8_ROW_BYTES(g.K) <= reg_b)
                     ? 1
                     : 0;
@@ -757,6 +785,7 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     q->q.ksn = ksn;
     q->q.part = ksn > 1 ? (float*)((char*)a->scratch + ub + reg_b) : 0;
     q->chain = chain;
+    q->one_row_dot2 = moe_one_row_dot2(is_dn, mode, rw, g.K, g.N, g.n_expert, T);
     return RAD_OK;
 }
 
@@ -1125,10 +1154,10 @@ static int fill_rk(const RadArgs* a, int op, KtqiMoe* q) {
     q->inv_k = g.top_k > 1 ? (uint32_t)(((1ull << 32) + (uint32_t)g.top_k - 1u) / (uint32_t)g.top_k) : 0u;
     q->moe_mode = mode;
     q->h_a8 = down_h_a8;
-    /* Enable SSUH only for large prefill (M > KTQI_CHAIN_MAX_M) so graph-captured decode/verify
+    /* Enable SSUH only for large prefill (M > KTQI_MOE_CHAIN_MAX_M) so graph-captured decode/verify
      * passes never observe ssuh_gen mutations at byte 504 or cold/warm launch-count changes. */
     q->ew_f32 = (is_up && opt.shared_suh && mode == KTQI_MOE_MODE_I8 && rw != 16 &&
-                 M_est > KTQI_CHAIN_MAX_M &&
+                 M_est > KTQI_MOE_CHAIN_MAX_M &&
                  (int64_t)xrows * KTQI_A8_ROW_BYTES(g.K) <= reg_b)
                     ? 1
                     : 0;
@@ -1190,6 +1219,7 @@ static int fill_rk(const RadArgs* a, int op, KtqiMoe* q) {
     q->q.ksn = ksn;
     q->q.part = ksn > 1 ? (float*)((char*)a->scratch + ub + reg_b) : 0;
     q->chain = chain;
+    q->one_row_dot2 = moe_one_row_dot2(is_dn, mode, rw, g.K, g.N, g.n_expert, T);
     return RAD_OK;
 }
 

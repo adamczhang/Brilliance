@@ -46,7 +46,8 @@ static_assert(8 % KTQI_MAD_PF == 0, "KTQI_MAD_PF divides a block's 8 k steps");
 static_assert(8 % KTQI_MAD_PF_FRAC == 0, "KTQI_MAD_PF_FRAC divides a block's 8 k steps");
 
 template <class R, int NPW, int TT, bool KS>
-static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, float* lds) {
+static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, float* lds, int cb,
+                                                          [[maybe_unused]] int bz) {
   static_assert(R::CBV == KTQI_DEV_CB_MAD, "the byte-sum GEMV is mad's");
   constexpr int NW = R::NW, WV = 8 / NPW, PF = (R::FRAC && NW == 2) ? KTQI_MAD_PF_FRAC : KTQI_MAD_PF;
 #ifdef KTQI_MAD_PFX
@@ -54,20 +55,22 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
 #else
   constexpr int PFX = TT <= 2 ? PF : 1;   // activation stages: with the weights' at 1 / 2 rows, else at use
 #endif
+  constexpr int kRbBias = 0x4B400000;
+  constexpr float kRbBiasF = 12582912.0f;
   const Ktqr4dDenseGemm& p = q.g;
   const Planes w = planes_of(p, 0);
   const int WORDS = R::words(q.m);
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
+  const R plan(lane, q.m);
   const int h = lane >> 4, nl = lane & 15;
-  const int cb = (int)blockIdx.x, T = p.T;
+  const int T = p.T;
   const int N = w.rows, K = w.cols, ntiles = q.cnt > 0 ? q.cnt : N / 16, nkb = K / 128;   // cnt: a row span's stride
   const int mat_a = (w.suh1 != w.suh && cb * 128 >= N / 2) ? 1 : 0;
   int kb0 = 0, kb1 = nkb;
   if constexpr (KS) {
-    const int z = (int)blockIdx.z;
-    kb0 = nkb * z / q.ksn;
-    kb1 = nkb * (z + 1) / q.ksn;
+    kb0 = nkb * bz / q.ksn;
+    kb1 = nkb * (bz + 1) / q.ksn;
   }
   // The rows' int8 form, row t at xq + t xq_ld, this matrix's plane xq_plane + mat: the producer's (AQ, ktqi_actq form
   // xb) or the launch's pre-pass (ktqi_mad_rows_kernel). Not quantised in the workgroup: compiled in, that prologue held
@@ -77,7 +80,6 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
   const size_t xld = (size_t)q.xq_ld;
 
   // ---- the weight's plan and its first load stages (they do not wait for the rows)
-  const R plan(lane, q.m);
   const int nt0 = cb * 8 + wave * NPW;
   const size_t tile0 = (size_t)kb0 * 8 * ntiles + nt0;
   const __amdgpu_buffer_rsrc_t wrs =
@@ -154,11 +156,15 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
       sa[t] = sa0[ro + kb0 + g];
       bs[t] = bs0[ro + 2 * (kb0 + g) + h];
     }
+    // Bit-exact kRbBias fold (|sum| <= 64*126*128 < 2^20 < 2^22): seed int32 accumulators with
+    // kRbBias - bs[t] so post-loop bits cast directly to f32 = kRbBiasF + (ai - bs[t]) for VOPD add/fma.
     int ai[NPW][TT];
 #pragma unroll
-    for (int j = 0; j < NPW; j++)
+    for (int t = 0; t < TT; t++) {
+      const int init_t = kRbBias - bs[t];
 #pragma unroll
-      for (int t = 0; t < TT; t++) ai[j][t] = 0;
+      for (int j = 0; j < NPW; j++) ai[j][t] = init_t;
+    }
 #pragma unroll
     for (int u = 0; u < 8; u++) {
       const int ks = g * 8 + u;
@@ -182,10 +188,15 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
             ai[j][t] = __builtin_amdgcn_sudot4(false, (int)hh[e], true, xr[u % PFX][t][e], ai[j][t], false);
       }
     }
+    float rf[NPW][TT];
 #pragma unroll
     for (int j = 0; j < NPW; j++)
 #pragma unroll
-      for (int t = 0; t < TT; t++) accf[j][t] = fmaf((float)(ai[j][t] - bs[t]), sa[t], accf[j][t]);
+      for (int t = 0; t < TT; t++) rf[j][t] = __builtin_bit_cast(float, ai[j][t]) - kRbBiasF;
+#pragma unroll
+    for (int j = 0; j < NPW; j++)
+#pragma unroll
+      for (int t = 0; t < TT; t++) accf[j][t] = fmaf(rf[j][t], sa[t], accf[j][t]);
   }
 
   // ---- the lane pair's halves, x the step, into the WMMA accumulator layout (lane: row l % 16, columns 8 (l / 16) + e)
@@ -210,7 +221,7 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
 
   if constexpr (KS) {   // nt_pass's: this slice's sums, the last arriver of the column block sums the slices in order
     const int nrun = T;
-    float* const pz = q.part + (size_t)blockIdx.z * nrun * N;
+    float* const pz = q.part + (size_t)bz * nrun * N;
 #pragma unroll
     for (int j = 0; j < NPW; j++)
       if (nl < nrun) {
@@ -247,8 +258,14 @@ template <class R, int NPW, int TT, bool KS, class CH = R4dUnchained>
 __global__ void __launch_bounds__(256)
 ktqi_mad_gemv_kernel(KtqiGemm q) {
   if constexpr (CH::on) r4d_chain_wait();
+  uint32_t cb = (uint32_t)blockIdx.x;
+  uint32_t bz = KS ? (uint32_t)blockIdx.z : 0u;
+#ifdef __HIP_DEVICE_COMPILE__
+  asm volatile("" : "+s"(cb), "+s"(bz));
+#endif
   extern __shared__ float lds[];
-  ktqi_mad_gemv_body<R, NPW, TT, KS>(q, lds);
+  if (cb < ((uint32_t)q.g.y_cols >> 7))
+    ktqi_mad_gemv_body<R, NPW, TT, KS>(q, lds, (int)cb, (int)bz);
   if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -260,29 +277,58 @@ static __device__ __forceinline__ void ktqi_mad_rows_body(const KtqiGemm& q) {
   const Ktqr4dDenseGemm& p = q.g;
   const Planes w = planes_of(p, 0);
   const int lane = (int)threadIdx.x % WAVE32;
+  const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
   const int K = w.cols, nkb = K / 128, mats = w.suh1 != w.suh ? 2 : 1;
-  const long long task = (long long)blockIdx.x * 8 + (int)threadIdx.x / WAVE32;
-  if (task >= (long long)mats * p.T * nkb) return;   // wave-uniform
-  const int kb = (int)(task % nkb), t = (int)(task / nkb % p.T), mat = (int)(task / nkb / p.T);
+  const long long task = (long long)blockIdx.x * 8 + wave;
+  if (task >= (long long)p.T * nkb) return;   // wave-uniform
+  const int kb = (int)(task % nkb), t = (int)(task / nkb);
   typedef const __attribute__((address_space(1))) v2u* gv2;
-  const v2u xv = *(gv2)((gu8)(const unsigned char*)p.x + ((size_t)t * p.x_pitch + kb * 128 + 4 * lane) * 2);
-  const v2u sv = *(gv2)((gu8)(const unsigned char*)(mat ? w.suh1 : w.suh) + (size_t)(kb * 128 + 4 * lane) * 2);
-  const v2u v = rotate128_math(xv, sv, p.x_bf16 == 0, lane);
-  float m = 0.0f;
-  m = fmaxf(m, amax4(v));
-  m = wave_max(m);
-  const float inv = ktqi_a8_inv(m), sc = ktqi_a8_scale(m);
-  const unsigned q4 = quant4(v, inv);
-  const size_t RB = (size_t)KTQI_MAD_ROW_BYTES(K);
-  unsigned char* const rb = (unsigned char*)p.xr + ((size_t)t * mats + mat) * RB;
-  v4u o;
+  const size_t col_off = (size_t)kb * 128 + 4 * lane;
+  const v2u xv = *(gv2)((gu8)(const unsigned char*)p.x + ((size_t)t * p.x_pitch + col_off) * 2);
+  const v2u sv0 = *(gv2)((gu8)(const unsigned char*)w.suh + col_off * 2);
+  const v2u v0 = rotate128_math(xv, sv0, p.x_bf16 == 0, lane);
+  float m0 = 0.0f;
+  m0 = fmaxf(m0, amax4(v0));
+  m0 = wave_max(m0);
+  const float inv0 = ktqi_a8_inv(m0), sc0 = ktqi_a8_scale(m0);
+  const unsigned q4_0 = quant4(v0, inv0);
+  v4u o0;
 #pragma unroll
-  for (int e = 0; e < 4; e++) o[e] = ((q4 >> (8 * e)) & 0xFFu) * 0x01010101u;
-  *(v4u*)(rb + (size_t)(kb * 128 + 4 * lane) * 4) = o;
-  const int s4 = ktqi_mad_half_sum_i32(
-      __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false));
-  if (lane == 0) ((float*)(rb + (size_t)4 * K))[kb] = sc;
-  if (lane < 2) ((int*)(rb + (size_t)4 * K + 4 * nkb))[2 * kb + lane] = 126 * s4;
+  for (int e = 0; e < 4; e++) o0[e] = ((q4_0 >> (8 * e)) & 0xFFu) * 0x01010101u;
+  const int s4_0 = ktqi_mad_half_sum_i32(
+      __builtin_amdgcn_sudot4(true, (int)q4_0, true, 0x01010101, 0, false));
+  const size_t RB = (size_t)KTQI_MAD_ROW_BYTES(K);
+  unsigned char* const rb0 = (unsigned char*)p.xr + (size_t)t * (size_t)mats * RB;
+  *(v4u*)(rb0 + col_off * 4) = o0;
+  if (lane == 0) ((float*)(rb0 + (size_t)4 * K))[kb] = sc0;
+  if (lane < 2) ((int*)(rb0 + (size_t)4 * K + 4 * nkb))[2 * kb + lane] = 126 * s4_0;
+  if (mats == 2) {
+    const v2u sv1 = *(gv2)((gu8)(const unsigned char*)w.suh1 + col_off * 2);
+    v4u o1;
+    float sc1;
+    int s4_1;
+    if (__builtin_amdgcn_ballot_w32((sv1[0] != sv0[0]) || (sv1[1] != sv0[1])) == 0u) {
+      o1 = o0;
+      sc1 = sc0;
+      s4_1 = s4_0;
+    } else {
+      const v2u v1 = rotate128_math(xv, sv1, p.x_bf16 == 0, lane);
+      float m1 = 0.0f;
+      m1 = fmaxf(m1, amax4(v1));
+      m1 = wave_max(m1);
+      const float inv1 = ktqi_a8_inv(m1);
+      sc1 = ktqi_a8_scale(m1);
+      const unsigned q4_1 = quant4(v1, inv1);
+#pragma unroll
+      for (int e = 0; e < 4; e++) o1[e] = ((q4_1 >> (8 * e)) & 0xFFu) * 0x01010101u;
+      s4_1 = ktqi_mad_half_sum_i32(
+          __builtin_amdgcn_sudot4(true, (int)q4_1, true, 0x01010101, 0, false));
+    }
+    unsigned char* const rb1 = rb0 + RB;
+    *(v4u*)(rb1 + col_off * 4) = o1;
+    if (lane == 0) ((float*)(rb1 + (size_t)4 * K))[kb] = sc1;
+    if (lane < 2) ((int*)(rb1 + (size_t)4 * K + 4 * nkb))[2 * kb + lane] = 126 * s4_1;
+  }
 }
 
 template <class CH = R4dUnchained>
@@ -335,8 +381,8 @@ static int ktqi_mad_launch_t(const KtqiGemm* qa, int npw, void* stream) {
                  : TT == 4 ? mad_fn<R, 4>(npw, ks, use_chain) : mad_fn<R, 8>(npw, ks, use_chain);
   if (!fn) return RAD_E_SHAPE;
   if (!q.xq) {   // no producer wrote the rows: the pre-pass quantises them once into the scratch
-    const int mats = a->cls[0].suh1 ? 2 : 1, nkb = a->cls[0].cols / 128;
-    const long long tasks = (long long)mats * T * nkb;
+    const int mats = a->cls[0].suh1 && a->cls[0].suh1 != a->cls[0].suh ? 2 : 1, nkb = a->cls[0].cols / 128;
+    const long long tasks = (long long)T * nkb;
     if (ktqi_mad_rows_go(&q, ktqi_cliff_rows((unsigned)((tasks + 7) / 8), 1u, 8u), stream) != RAD_OK)
       return RAD_E_DEVICE;
     q.xq = (const unsigned char*)a->xr;
@@ -344,8 +390,12 @@ static int ktqi_mad_launch_t(const KtqiGemm* qa, int npw, void* stream) {
     q.xq_plane = 0;
   }
   void* qargs[] = {&q};
-  dim3 grid((unsigned)(a->y_cols / 128), 1u, ks ? (unsigned)q.ksn : 1u);
-  dim3 block((unsigned)(8 / npw * WAVE32));
+  const unsigned ncb = (unsigned)(a->y_cols / 128);
+  const unsigned gz = ks ? (unsigned)q.ksn : 1u;
+  const unsigned wv = (unsigned)(8 / npw);
+  const unsigned gx = ktqi_cliff_rows(ncb, gz, wv);
+  dim3 grid(gx, 1u, gz);
+  dim3 block((unsigned)(wv * WAVE32));
   return hipLaunchKernel(fn, grid, block, qargs, (size_t)(ks ? 8192 + 16 : 8192), (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 

@@ -576,9 +576,8 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
             return RAD_E_UNSUPPORTED;
         }
     }
-    /* qwen4exp_lora: linear_attn.out_proj is a LoRA module kind. The plain bf16 view is
-     * taken only when a runtime adapter targets this source (see the gated attn block). */
-    out.plain_bf16_view = s.out && rad_lora_source_targeted(b, s.out);
+    /* linear_attn.out_proj is a LoRA module kind, carried on its own i8a8h GEMM (see the gated
+     * attention block). */
     RAD_ARCH_TRY(out.declare(b, nm, g, nm.f("blk.%d.ssm_out", l), g.n_embd, v_dim,
                              RAD_SHARD_COL, grp_layer(l), { s.out }, o_in, w.h.x, 0, {},
                              cfg.uneven() ? cfg.v_first * cfg.head_v : 0,
@@ -586,7 +585,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     {
         const char* const fe = std::getenv("Q4G_FOLD_REGROUP");
         const bool fold = fe && std::atoi(fe) == 1;
-        if (fold && split_halves && !out.plain_bf16_view && !out.viewed && out.w && g.world == 1 &&
+        if (fold && split_halves && out.w && g.world == 1 &&
             rad_op_declared(b, "q4g_gemm_nt_ggml_regroup")) {
             RadEncoding eo{};
             const char* const ty = weight_enc(b, nm.f("blk.%d.ssm_out.weight", l), &eo) ? ggml_type_of(eo) : nullptr;

@@ -156,7 +156,7 @@ int table_share_open(const std::string& dir, const std::string& id, int64_t n, T
 #if defined(_WIN32)
         out->fd = os::open_shared_fd(out->path, true, true);   /* Brilliance: see the top */
 #else
-        out->fd = ::open(out->path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        out->fd = ::open(out->path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
 #endif
         if (out->fd < 0) {
             *why = fmt("opening %s: %s", out->path.c_str(), errno_text().c_str());
@@ -175,6 +175,11 @@ int table_share_open(const std::string& dir, const std::string& id, int64_t n, T
 #if defined(_WIN32)
         /* Brilliance: the file at the name is still this one (the link count's question). No
          * tmpfs to check for: the file is a temporary one wherever DIR is (see the top). */
+        if (!os::owned_regular_fd(out->fd)) {
+            *why = fmt("%s has unexpected file type, owner, or permissions", out->path.c_str());
+            fail(out);
+            return RAD_E_INVAL;
+        }
         if (os::fd_names(out->fd, out->path)) break;
 #else
         struct stat st{};
@@ -182,6 +187,12 @@ int table_share_open(const std::string& dir, const std::string& id, int64_t n, T
             *why = fmt("fstat %s: %s", out->path.c_str(), errno_text().c_str());
             fail(out);
             return RAD_E_IO;
+        }
+        if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid() ||
+            (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+            *why = fmt("%s has unexpected file type, owner, or permissions", out->path.c_str());
+            fail(out);
+            return RAD_E_INVAL;
         }
         if (st.st_nlink > 0) {
             struct statfs fs{};
@@ -210,7 +221,7 @@ int table_share_open(const std::string& dir, const std::string& id, int64_t n, T
 #if defined(_WIN32)
     out->lock_fd = os::open_shared_fd(out->lock_path, true, true);   /* Brilliance */
 #else
-    out->lock_fd = ::open(out->lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    out->lock_fd = ::open(out->lock_path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
 #endif
     if (out->lock_fd < 0) {
         *why = fmt("opening %s: %s", out->lock_path.c_str(), errno_text().c_str());
@@ -218,8 +229,20 @@ int table_share_open(const std::string& dir, const std::string& id, int64_t n, T
         return RAD_E_IO;
     }
 #if defined(_WIN32)
+    if (!os::owned_regular_fd(out->lock_fd)) {
+        *why = fmt("%s has unexpected file type, owner, or permissions", out->lock_path.c_str());
+        fail(out);
+        return RAD_E_INVAL;
+    }
     if (os::flock_fd(out->lock_fd, os::LockEx) != 0) {
 #else
+    struct stat lst{};
+    if (::fstat(out->lock_fd, &lst) != 0 || !S_ISREG(lst.st_mode) ||
+        lst.st_uid != ::geteuid() || (lst.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        *why = fmt("%s has unexpected file type, owner, or permissions", out->lock_path.c_str());
+        fail(out);
+        return RAD_E_INVAL;
+    }
     if (::flock(out->lock_fd, LOCK_EX) != 0) {
 #endif
         *why = fmt("locking %s: %s", out->lock_path.c_str(), errno_text().c_str());
@@ -325,9 +348,22 @@ bool table_share_is_ready(const std::string& dir, const std::string& id, int64_t
 #if defined(_WIN32)
     const int fd = os::open_shared_fd(file_path(dir, id), false, false);   /* Brilliance */
 #else
-    const int fd = ::open(file_path(dir, id).c_str(), O_RDONLY | O_CLOEXEC);
+    const int fd = ::open(file_path(dir, id).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 #endif
     if (fd < 0) return false;
+#if defined(_WIN32)
+    if (!os::owned_regular_fd(fd)) {
+        ::close(fd);
+        return false;
+    }
+#else
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_uid != ::geteuid() || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        ::close(fd);
+        return false;
+    }
+#endif
     std::string why;
     const bool ready = classify(fd, id, n, &why) == Seen::Ready;
     ::close(fd);

@@ -59,11 +59,13 @@ public:
      * order of the entry's `blocks` vector (a group with blocks shorter than the entry is listed
      * once per block). The staging layout is derived from them here only.
      * `max_batch` is the staging buffer in entries, `max_copy` the most entries per copy out and
-     * `max_chain` the longest restore chain; the index buffers are sized from the last two. */
+     * `max_chain` the longest restore chain; the index buffers are sized from the last two.
+     * `own_arena` (Brilliance, PPC-1): `tiers`' arena is this rank's process's own, so this rank
+     * writes the replicated window itself and its slot is IdleTiers::slot_bytes() wide. */
     int  configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
                    const std::vector<int32_t>& groups, int max_batch, int64_t max_copy,
                    int64_t max_chain, bool leader, int device, int64_t slot_off,
-                   RadStream shared);
+                   RadStream shared, bool own_arena = false);
 
     /* One shared host slot across the ranks. `[0, rep_bytes)` is the replicated window, the
      * replicated cached groups in cached-group order; rank r's own groups follow at
@@ -81,6 +83,17 @@ public:
     };
     static int slot_layout(const std::vector<const KVManager*>& ranks,
                            const std::vector<int32_t>& groups, SlotLayout* out);
+    /* Brilliance, PPC-1: the same from what each rank holds of each listed group, for ranks that
+     * are other processes. Plain data, so an agreement can carry it (Engine::ppc_tier_layout). */
+    struct GroupShare {
+        int64_t bytes = 0;          /* one block of the group on this rank */
+        int32_t paged = 0, streamed = 0, zero = 0, replicated = 0;
+    };
+    static std::vector<GroupShare> group_shares(const KVManager& kv,
+                                                const std::vector<int32_t>& groups);
+    /* `shares[rank][i]` and `names[i]` are of the i-th listed group. */
+    static int slot_layout(const std::vector<std::vector<GroupShare>>& shares,
+                           const std::vector<std::string>& names, SlotLayout* out);
     void close();
     bool enabled() const { return enabled_; }
     // One chance to borrow a dedicated mover stream once compute binding
@@ -195,6 +208,9 @@ public:
                        HostArena* from = nullptr, bool reserved = false,
                        const SliceMap* slice = nullptr,
                        const P2PParcelArena* p2p_in = nullptr, int p2p_rank = -1);
+    /* Brilliance, PPC-1: the next transfer waits for what `compute` has been given. A follower's
+     * card may still run the last pass when the leader's is done with it and hands its blocks on. */
+    int  order_after(RadStream compute);
     /* 1 when nothing is restoring or the last async restore has landed, 0 while it is in flight,
      * negative when the transfer stream reported an error. Taking a terminal answer clears it. */
     int  restore_state();
@@ -302,9 +318,9 @@ private:
                    const P2PPush* p2p_out = nullptr,
                    const P2PParcelArena* p2p_in = nullptr, int p2p_rank = -1);
     /* Whether this rank gathers group `gi` for a copy out: its own groups always, a replicated
-     * one as the leader or to verify. */
+     * one as the rank that writes its window or to verify. */
     bool gathers(const GroupInfo& gi) const {
-        return !gi.zero && (!gi.replicated || leader_ || verify_rep_);
+        return !gi.zero && (!gi.replicated || writes_rep_ || verify_rep_);
     }
     /* The hash of one entry as the slot holds it: the replicated window, then this rank's own. */
     uint64_t entry_sum(const char* slot) const;
@@ -313,6 +329,8 @@ private:
 
     bool      enabled_ = false;
     bool      leader_ = false;   /* this rank chooses block ids; the others follow */
+    bool      writes_rep_ = false;   /* writes the slot's replicated window: the leader, and every
+                                      * rank whose arena is its own (configure's own_arena) */
     /* The rows are a host library's (the host backend, where no device kernel serves them):
      * run_rows drains the stream before each launch. */
     bool      host_rows_ = false;
@@ -327,7 +345,7 @@ private:
      * `own_bytes_` wide, and the replicated groups at the slot's front, `rep_bytes_` wide, which
      * only the leader writes. The staging entry is [replicated][own], entry_bytes_ in all. */
     int64_t   slot_off_ = 0;
-    int64_t   slot_bytes_ = 0;   /* the whole shared slot */
+    int64_t   slot_bytes_ = 0;   /* the whole shared slot, or this process's own */
     int64_t   rep_bytes_ = 0;
     int64_t   own_bytes_ = 0;
     Registry* reg_ = nullptr;

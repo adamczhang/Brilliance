@@ -99,6 +99,11 @@ public:
         /* One host slot: every cached group's bytes_per_block, under tensor parallelism every
          * rank's own shard end to end and a replicated group once (TierExec::SlotLayout). */
         int64_t entry_bytes     = 0;
+        /* Brilliance, PPC-1: what this process holds of a slot, where that is not the whole of it: a
+         * rank process pins its own shard and its own copy of the replicated groups. The tier then
+         * has as many slots as `host_cap_bytes` of whole entries, so every rank's arena has the same
+         * slots and a job keeps what one process keeps. 0: nothing here. -1: the whole entry. */
+        int64_t slot_bytes      = -1;
         /* ---- the linear half ----
          * `ckpt_bytes` is one snapshot including every rank's shard, like `entry_bytes`. The
          * snapshots live in the engine's checkpoint store, `ckpt_slots` deep; reported here, not
@@ -115,7 +120,9 @@ public:
 
     int  configure(const Config& c);
     void close();
-    bool host_on() const { return cfg_.host_cap_bytes > 0 && arena_.enabled(); }
+    bool host_on() const {
+        return cfg_.host_cap_bytes > 0 && (arena_.enabled() || cfg_.slot_bytes == 0);
+    }
     std::string report() const;
 
     /* PrefixCache published this entry with these blocks. A record without a host copy is queued
@@ -311,6 +318,10 @@ public:
     HostArena&   arena() { return arena_; }
     /* Bytes per slot; under tensor parallelism one slot holds every rank's shard. */
     int64_t      entry_bytes() const { return cfg_.entry_bytes; }
+    /* What this process holds of one (Config::slot_bytes): the arena's slots. */
+    int64_t      slot_bytes() const { return cfg_.slot_bytes < 0 ? cfg_.entry_bytes : cfg_.slot_bytes; }
+    /* Slots, the same on every rank of a job; 0 with the host tier off. */
+    int64_t      capacity() const { return host_on() ? cfg_.host_cap_bytes / cfg_.entry_bytes : 0; }
 
 private:
     /* save() and load() (prefix_file.cpp) read and rebuild the records and rows directly. */

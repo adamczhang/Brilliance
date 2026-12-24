@@ -440,6 +440,11 @@ TEST(words_test_fail) {
     CHECK(parse_test_fail("5", &t));
     CHECK_EQ(t.rank, 1);
     CHECK_EQ(t.step, 5);
+    CHECK(parse_test_fail("2:follow", &t));
+    CHECK_EQ(t.rank, 2);
+    CHECK_EQ(t.step, kFollowStep);
+    CHECK(!parse_test_fail("0:follow", &t));
+    CHECK(!parse_test_fail("2:following", &t));
     std::string why;
     CHECK(!parse_test_fail("0:3", &t, &why));   /* the leader: refused */
     CHECK(why.find("follower") != std::string::npos);

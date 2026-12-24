@@ -23,6 +23,11 @@
 
 /* plugin/nemochonk's, beside it under another name: its architecture file and its latent MoE. The other
  * blocks are one source for both. */
+namespace mistrallarge5_stock {
+// The shared MTP header included the Pixtral definitions before the namespace rename.
+using mistrallarge5::ImageRows;
+using mistrallarge5::PixtralNative;
+}
 #undef RAD_BLOCK_NEMOCHONK_LATENT_MOE_H
 #define mistrallarge5             mistrallarge5_stock
 #define mistrallarge5_expert_geom mistrallarge5_stock_expert_geom

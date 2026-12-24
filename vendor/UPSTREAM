@@ -114,6 +114,11 @@ vendor/llama/common/jinja/                   <- llama.cpp common/jinja/
                    (required by Hy4-Flash's chat_template.jinja); unparenthesized single test
                    arguments in parser.cpp and Python identity semantics for `sameas` in value.cpp
                    (required by Muse Glimmer 1.5's chat_template.jinja).
+                   Added 2026-12 (hardening): parser AST node budget (131072) and nest_guard on
+                   parse_if_expression / parse_logical_negation_expression / parse_call_expression
+                   (parser.cpp); shared execution step budget (4000000) across child/macro contexts
+                   plus 262144-element array `+` and 64 MiB string `~`/`+` caps (runtime.{h,cpp});
+                   overflow-safe bounded count loops in range() and slice() (value.cpp).
 
 vendor/llama/common/chat.{h,cpp}
 vendor/llama/common/chat-auto-parser.h
@@ -161,6 +166,11 @@ vendor/llama/common/json-schema-to-grammar.{h,cpp}    <- llama.cpp common/*
     depth bound helps because the brackets are string content, not JSON nesting. A pattern of
     tens of KB of '(' is an uncatchable stack overflow. A nesting counter caps the recursion
     at 64 groups and records one more error the existing check_errors() turns into a refusal.
+
+    Added 2026-12 (hardening): recursive $ref / combinator cycle and depth cap (128) in visit(),
+    allOf add_component, and common_schema_info::allowed_types() so cyclic local $ref schemas
+    throw a clean error instead of overflowing the worker stack; validate schema["type"] array
+    elements before copying the schema into recursive visit() calls.
 
     On 0004: three things upstream ACCEPTS and then gets wrong, each now refused by name.
     A remote $ref is fetched through a callback the public entry point stubs out, so it silently
@@ -769,6 +779,19 @@ headings name the removed patch files, whose diffs are in git history.
       format specs are refused by name. runtime.cpp: `none in <list>` / `not in` is a membership test
       with the equality the engine already uses. Tests: chat_test and hyv4flash_chat_test (the golden
       renders); drop with the next refresh if upstream carries both.
+
+  jinja: chained ordering comparisons    (Brilliance; a direct edit, no patch file)
+
+      llama.cpp's cd2db800 ("jinja : support chained comparisons and argument unpacking (#32072)"),
+      after the lifted commit; in part. `1 <= x <= 100` parsed as `(1 <= x) <= 100` and threw, a
+      boolean having no order, so DeepSeek-V4.1-Flash 1214's shipped template refused every
+      whole-number reasoning effort. Taken: comparison_chain_expression, and exec_binary_op split
+      out of binary_expression. Narrower than upstream: the parser builds the node only for a chain
+      made wholly of < <= > >=, which always threw before, so no template that renders today
+      changes. A chain with ==, != or `in` keeps its grouping from the left, where upstream and
+      jinja2 chain it too. Not taken: the argument unpacking (`*args`, `**kwargs`). On the next refresh
+      take upstream's form whole and render every tracked template before and after. Tests:
+      chat_test.cpp (a_chain_of_ordering_operators_reads_as_in_jinja2), deepseek41_chat_test.cpp.
 
 Brilliance Windows host-test ownership
 --------------------------------------

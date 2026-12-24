@@ -20,6 +20,7 @@
 #include "format/table_copy.h"
 #include "format/table_share.h"
 #include "format/table_warm.h"
+#include "ppc/load_share.h"
 #include "rad_plugin.h"
 #if defined(_WIN32)
 #include "brt/card_loader_scratch.h"
@@ -210,6 +211,18 @@ void sweep_give(void* p, int64_t bytes) {
         }
     }
     rad_dev_free(p, RAD_MEM_HOST_PINNED);
+}
+
+/* Brilliance: the kept windows go before a job pins its shared ones, so that a rank never holds both. */
+void sweep_drop_windows() {
+    std::map<int64_t, std::vector<void*>> drop;
+    {
+        std::lock_guard<std::mutex> lk(g_sweep_mu);
+        drop.swap(g_sweep_kept);
+        if (auto ring = drop.extract(kSweepRingBytes)) g_sweep_kept.insert(std::move(ring));
+    }
+    for (auto& [bytes, v] : drop)
+        for (void* p : v) rad_dev_free(p, RAD_MEM_HOST_PINNED);
 }
 }  // namespace
 
@@ -736,6 +749,15 @@ public:
             }
         }
         return cut > c0 ? cut : c1;
+    }
+    /* Whether staged weight `i` is relaid straight from a window of `window` bytes, and from which
+     * container bytes. */
+    bool direct_span(int i, int64_t window, int64_t* lo, int64_t* hi) const {
+        const StagedWeight& s = items_[(size_t)i];
+        if (s.direct_lo < 0 || s.direct_hi - s.direct_lo > window) return false;
+        *lo = s.direct_lo;
+        *hi = s.direct_hi;
+        return true;
     }
     /* Sweep thread: staged weight `i` and a window segment holding container bytes [c0, c1). 1:
      * relay it straight out of this window (once); -1: that job was issued already; 0: its planes
@@ -1283,13 +1305,15 @@ static SweepGate g_sweep_gate;
  *     stream instead of the event, costs about a fifth of the load rate.
  *
  * Pinned host memory is portable across devices in one process, so one window feeds every
- * card. */
+ * card. Brilliance: with one process per card, `job` is the job's link and the ranks share the
+ * read and its windows (ppc/load_share.h); null reads for this process alone. */
 static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
                            const std::vector<int>& devices, RelayoutPool* pool,
                            int64_t* read_out, const std::function<int()>& before_writes = {},
-                           LoadProgress* progress = nullptr, uint64_t begin_ns = 0) {
+                           LoadProgress* progress = nullptr, uint64_t begin_ns = 0,
+                           ppc::Ctl* job = nullptr) {
     *read_out = 0;
-    if (runs.empty()) return RAD_OK;
+    if (runs.empty() && !job) return RAD_OK;
 
     /* Sort by file offset into a reading order; the span tie-break makes the order total, so the
      * same load always issues copies in the same sequence. */
@@ -1318,9 +1342,6 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
         }
     }
 
-    g_sweep_gate.enter(want_bytes);
-    struct Leave { int64_t n; ~Leave() { g_sweep_gate.leave(n); } } leave{ want_bytes };
-
     constexpr int64_t initial_window = 64 << 20;
     int64_t window = initial_window;
     /* Widen the window to hold the widest strided piece. Slicing is correct at any width (a cut
@@ -1329,6 +1350,39 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
     int64_t widest = 0;
     for (const LoadRun& q : runs) if (q.ny > 1 && q.wb > widest) widest = q.wb;
     if (!host_only && widest > window) window = align_up(widest, 4096);
+
+    /* Brilliance: one read for every rank of a process-per-card job. `cuts` is what the reads are
+     * cut from: every rank's stretches then, this process's runs otherwise. */
+    std::unique_ptr<ppc::LoadShare> share;
+    std::vector<LoadRun> job_runs;
+    if (job && !host_only) {
+        std::vector<ppc::LoadShare::Unit> mine;
+        mine.reserve(runs.size());
+        for (const LoadRun& q : runs) {
+            int64_t lo = q.foff, hi = q.foff + q.span;
+            const bool whole = q.stage >= 0 && pool->direct_span(q.stage, window, &lo, &hi);
+            if (mine.empty() || !whole || mine.back().lo != lo || mine.back().hi != hi)
+                mine.push_back({ lo, hi, whole });
+        }
+        sweep_drop_windows();
+        if (!devices.empty()) RAD_TRY(rad_dev_set(devices.back()));
+        RAD_TRY(ppc::LoadShare::open(job, mine, want_bytes, window, 2 * DirectFile::alignment(), &share));
+        if (!share && runs.empty()) return RAD_OK;
+    }
+    if (share) {
+        want_bytes = share->bytes();
+        job_runs.reserve(share->units().size());
+        for (const ppc::LoadShare::Unit& u : share->units())
+            job_runs.push_back({ u.lo, u.hi - u.lo, nullptr, u.hi - u.lo, u.hi - u.lo, 1, 0, 0, -1 });
+    }
+    const std::vector<LoadRun>& cuts = share ? job_runs : runs;
+
+    /* A shared read waits for the drive once, in the leader: two models' ranks that each held a
+     * gate of their own would wait for each other. */
+    const int64_t gated = share && job->rank() != 0 ? 0 : want_bytes;
+    g_sweep_gate.enter(gated);
+    struct Leave { int64_t n; ~Leave() { g_sweep_gate.leave(n); } } leave{ gated };
+    if (share && job->rank() == 0) share->go();
 
     /* Read through gaps up to kSegGap instead of starting another read: with reads queued at
      * depth six, a quarter megabyte is about what another read costs the drive. A segment starts
@@ -1366,6 +1420,8 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
     std::vector<RadEvent>  ev(kWin * nr, nullptr);
     std::vector<char>      live(kWin * nr, 0), touched(nr, 0);
     void*    buf[kWin] = {};
+    /* The windows in turn, and how many reads later one goes back. */
+    const size_t nwin = share ? (size_t)share->windows() : (size_t)kWin, lag = std::min(kLag, nwin - 1);
     pool->windows(kWin);
     std::atomic<int64_t> read_bytes{0};
     double   read_s = 0;     /* the part of the sweep's wall time some read was in flight */
@@ -1404,7 +1460,8 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
                     humanb(window).c_str(), kWin);
         };
         const auto pin0 = std::chrono::steady_clock::now();
-        buf[0] = take_window();
+        for (int b = 0; share && b < share->windows(); ++b) buf[b] = share->window(b);
+        if (!share) buf[0] = take_window();
         if (!buf[0]) { no_window(); return RAD_E_NOMEM; }
         if (const double ps = std::chrono::duration<double>(std::chrono::steady_clock::now() - pin0).count(); ps > 1.0)
             RAD_WARN("load: pinning the first %s staging window took %.1f s", humanb(window).c_str(), ps);
@@ -1421,7 +1478,7 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
             if (a1 > a0) RAD_TRY(f.read_at(w, a0, a1 - a0));
             if (c1 > a1) RAD_TRY(f.read_at(w + (a1 - a0), a1, c1 - a1));
             read_bytes += c1 - c0;
-            if (progress) progress->read += c1 - c0;
+            if (progress && !share) progress->read += c1 - c0;
             if (!f.direct()) file->drop_range(c0, c1 - c0);
             return RAD_OK;
         };
@@ -1558,21 +1615,22 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
                 cur = Read{ segs.size(), segs.size(), 0, nullptr };
                 used = 0;
             };
-            for (size_t i = 0; i < runs.size();) {
-                const int64_t g0 = runs[i].foff;
-                int64_t g1 = g0 + runs[i].span;
+            for (size_t i = 0; i < cuts.size();) {
+                const int64_t g0 = cuts[i].foff;
+                int64_t g1 = g0 + cuts[i].span;
                 size_t  j  = i + 1;
-                for (; j < runs.size(); ++j) {
-                    if (runs[j].foff - g1 > kSegGap) break;
-                    g1 = std::max(g1, runs[j].foff + runs[j].span);
+                for (; j < cuts.size(); ++j) {
+                    if (cuts[j].foff - g1 > kSegGap) break;
+                    g1 = std::max(g1, cuts[j].foff + cuts[j].span);
                 }
                 for (int64_t c0 = g0; c0 < g1;) {
                     /* A segment takes its stretch's whole blocks: up to two more than its bytes. */
                     const int64_t fit = cap - used - 2 * kBlk;
                     if (fit < std::min(g1 - c0, kSegMin) && used > 0) { close(); continue; }
                     int64_t c1 = std::min(g1, c0 + fit);
-                    if (c1 < g1) c1 = pool->cut_between_weights(runs, i, j, c0, c1, window);
-                    segs.push_back({ c0, c1, used, i, j, reads.size() });
+                    if (c1 < g1) c1 = share ? share->cut(c0, c1)
+                                            : pool->cut_between_weights(runs, i, j, c0, c1, window);
+                    segs.push_back({ c0, c1, used, share ? 0 : i, share ? runs.size() : j, reads.size() });
                     cur.s1 = segs.size();
                     used += align_up(c1, kBlk) - c0 / kBlk * kBlk;
                     c0 = c1;
@@ -1583,6 +1641,12 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
             close();
             for (size_t r = 0; r < reads.size(); ++r)
                 for (size_t k = reads[r].s0; k < reads[r].s1; ++k) segs[k].read = r;
+            if (share) {
+                std::vector<size_t> of;
+                of.reserve(segs.size());
+                for (const Seg& sg : segs) of.push_back(sg.read);
+                share->plan(std::move(of));
+            }
         }
         if (progress) {
             /* What the readers will count: the segments, gaps read through included. */
@@ -1607,25 +1671,31 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
         auto busy0 = std::chrono::steady_clock::now();
         auto read_segments = [&](DirectFile& f, int orc) {
             for (;;) {
-                size_t k;
+                size_t k = 0;
+                if (share && share->take(&k, [&] {
+                        std::lock_guard<std::mutex> lk(rmu);
+                        return rstop || rerr < 0;
+                    }) <= 0) return;   /* a failure is posted, and ends the issue loop's wait too */
                 {
                     std::unique_lock<std::mutex> lk(rmu);
-                    rcv.wait(lk, [&] {
+                    if (!share) rcv.wait(lk, [&] {
                         return rstop || rerr < 0 || taken >= segs.size() ||
                                (segs[taken].read < posted && (int)(segs[taken].read % kWin) < pinned);
                     });
-                    if (rstop || rerr < 0 || taken >= segs.size()) return;
-                    k = taken++;
+                    if (!share && (rstop || rerr < 0 || taken >= segs.size())) return;
+                    if (!share) k = taken++;
                     if (inflight++ == 0) busy0 = std::chrono::steady_clock::now();
                 }
                 const Seg& sg = segs[k];
-                const int rc = orc < 0 ? orc : fill(f, (int)(sg.read % kWin), sg.woff, sg.c0, sg.c1);
+                const int rc = orc < 0 ? orc : fill(f, (int)(sg.read % nwin), sg.woff, sg.c0, sg.c1);
+                if (share && rc < 0) share->fail(rc);
+                else if (share) share->filled(k, sg.c1 - sg.c0);
                 {
                     std::lock_guard<std::mutex> lk(rmu);
                     if (--inflight == 0)
                         read_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - busy0).count();
                     Read& rd = reads[sg.read];
-                    if (--rd.left == 0) {
+                    if (!share && --rd.left == 0) {
                         rd.win = (const uint8_t*)buf[sg.read % kWin];
                         filled[sg.read] = 1;
                     }
@@ -1663,13 +1733,15 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
                 for (auto& t : th) t.join();
             }
         } join{ rmu, rcv, rstop, rth };
-        for (int t = 0; t < kReaders; ++t) rth.emplace_back(reader);
+        /* A job's ranks have about kReaders between them. */
+        const int readers = share ? (kReaders + job->world() - 1) / job->world() : kReaders;
+        for (int t = 0; t < readers; ++t) rth.emplace_back(reader);
         /* Only the windows the reads use: a short refill (a model coming back mostly from host
          * copies) reads into one or two, and pinning the rest would zero their pages beside the
          * copies to the card for nothing. Pinned with the device the first window was, since
          * pinning prefers that card's NUMA node; joined, whatever way the issue loop ends, before
          * the windows are freed. */
-        const int want = (int)std::min<size_t>((size_t)kWin, reads.size());
+        const int want = share ? 0 : (int)std::min<size_t>((size_t)kWin, reads.size());
         std::thread pinner([&, want, dev = devices.back()] {
             if (!host_only && want > 1) {
                 const int selected = rad_dev_set(dev);
@@ -1716,13 +1788,16 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
             if (pool->thread_owner && (pool->thread_stop->load() || !pool->thread_owner->running()))
                 return RAD_E_CANCELLED;  // existing joins and failed-sweep fence
 #endif
-            {
+            if (share) {
+                RAD_TRY(share->wait_read(k));
+                if (progress) progress->read = share->read_bytes();
+            } else {
                 std::unique_lock<std::mutex> lk(rmu);
                 rcv.wait(lk, [&] { return filled[k] || rerr < 0; });
                 if (rerr < 0) return rerr;
             }
             const Read& rd = reads[k];
-            const int slot = (int)(k % kWin);
+            const int slot = (int)(k % nwin);
             /* Nothing is written to a destination before the first read is issued: the copies are
              * issued here and the relayout workers start from what this hands them. */
             if (k == 0 && before_writes) {
@@ -1736,7 +1811,7 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
                 if (sg.i != group) { group = sg.i; lo = sg.i; }
                 while (lo < sg.j && runs[lo].foff + runs[lo].span <= sg.c0) ++lo;
                 /* The segment's first byte: its blocks start at the window offset. */
-                const uint8_t* at = rd.win + sg.woff + (sg.c0 - sg.c0 / kBlk * kBlk);
+                const uint8_t* at = (share ? share->window(slot) : rd.win) + sg.woff + (sg.c0 - sg.c0 / kBlk * kBlk);
                 win_now = at;
                 c0_now = sg.c0;
                 for (size_t q = lo; q < sg.j && runs[q].foff < sg.c1; ++q)
@@ -1745,23 +1820,25 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
             pool->copy_batch(gathered, slot);
             RAD_TRY(release(slot));
             /* The window issued kLag reads ago goes back to the readers once its copies are done. */
-            if (k >= kLag) {
-                const size_t old = k - kLag;
-                RAD_TRY(acquire((int)(old % kWin)));
-                {
+            if (k >= lag) {
+                const size_t old = k - lag;
+                RAD_TRY(acquire((int)(old % nwin)));
+                if (share) share->release(old);
+                else {
                     std::lock_guard<std::mutex> lk(rmu);
                     posted = std::max(posted, std::min(reads.size(), old + kWin));
                 }
                 rcv.notify_all();
             }
 
-            if (read_bytes - last_note >= kNoteEvery) {
-                last_note = read_bytes;
+            const int64_t so_far = share ? share->read_bytes() : read_bytes.load();
+            if (so_far - last_note >= kNoteEvery) {
+                last_note = so_far;
                 const double sec = std::chrono::duration<double>(
                                        std::chrono::steady_clock::now() - t0).count();
                 RAD_INFO("load: %s of %s read, %.1f GB/s, at container offset %lld",
-                         humanb(read_bytes).c_str(), humanb(want_bytes).c_str(),
-                         read_bytes / (sec > 0 ? sec : 1) / 1e9, (long long)segs[rd.s1 - 1].c1);
+                         humanb(so_far).c_str(), humanb(want_bytes).c_str(),
+                         so_far / (sec > 0 ? sec : 1) / 1e9, (long long)segs[rd.s1 - 1].c1);
             }
         }
 
@@ -1771,6 +1848,15 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
 
         const double s = std::chrono::duration<double>(
                              std::chrono::steady_clock::now() - t0).count();
+        if (share) {
+            const int64_t n = share->read_bytes();
+            RAD_INFO("load: one pass over the container, %s read in %.1f s (%.1f GB/s) for the job's %d "
+                     "cards; this rank read %lld of the %lld bytes, into %zu window(s) of %s the ranks "
+                     "share%s", humanb(n).c_str(), s, n / (s > 0 ? s : 1) / 1e9, job->world(),
+                     (long long)read_bytes, (long long)n, nwin, humanb(window).c_str(),
+                     startup_at(begin_ns, rad_mono_ns()).c_str());
+            return RAD_OK;
+        }
         /* Wall time vs disk time: when they match, the sweep is at the drive's ceiling; the
          * difference is copies that did not overlap a read (host memcpys, the issue loop). */
         RAD_INFO("load: one pass over the container, %s read in %.1f s (%.1f GB/s) for %zu "
@@ -1787,6 +1873,7 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
     if (pool->thread_owner && rc == RAD_OK && rerr < 0) rc = rerr;
 #endif
 
+    if (share && rc < 0) share->fail(rc);
     /* Release the page cache of weights never read from the file again. The mapped tier's pages
      * stay (RadFile::keep_cached, named where load_weights publishes a mapped weight): an n-gram
      * table is gathered from its mapping on every step, and with its pages dropped the first long
@@ -1806,7 +1893,7 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
             fatal("load: failed sweep streams did not drain; refusing to recycle their pinned windows");
     }
     for (int b = 0; b < kWin; ++b) pool->drain(b);
-    for (int b = 0; b < kWin; ++b) give_window(buf[b]);
+    for (int b = 0; b < kWin && !share; ++b) give_window(buf[b]);
     for (size_t k = 0; k < ev.size(); ++k) if (ev[k]) rad_event_destroy(ev[k]);
     for (size_t k = 0; k < nr; ++k) if (st[k]) rad_stream_destroy(st[k]);
     *read_out = read_bytes;
@@ -2095,7 +2182,7 @@ StartupStatus Engine::load_weights() {
      * outlives the load; the normal path below joins, takes the error, and clears the guard. */
     struct JoinFills {
         Engine* e;
-        ~JoinFills() { if (e) e->join_table_fills(); }
+        ~JoinFills() { if (e) e->join_table_fills(/*agree=*/false); }
     } join_fills{this};
     /* --weight-sidecar: weights a sidecar's entry stands in for (also in n_loaded / total). */
     int64_t n_side = 0, side_bytes = 0;
@@ -2134,6 +2221,8 @@ StartupStatus Engine::load_weights() {
         /* The lent slots kept free for swaps follow the swaps asked for (mover.h): a rank that
          * holds nearly all its experts gets the idle ones back as residents. */
         mc.turnover_adaptive = true;
+        if (cfg_.place_turnover_floor >= 0) mc.turnover_floor = (int)cfg_.place_turnover_floor;
+        if (cfg_.place_shadow_slots > 0) mc.shadow_ref = (int)cfg_.place_shadow_slots;
         /* Expert streaming X1 (b), kernels/experts-streaming.md: RADIANCE_XS_PACE -1 spreads a
          * step's promotion copies over the next pass's routed layers, N > 0 sends N a layer, 0
          * sends them as one list behind the pass. Bytes do not change. Default: spread without a
@@ -2666,9 +2755,13 @@ StartupStatus Engine::load_weights() {
     const auto rt0 = std::chrono::steady_clock::now();
     int sw_st = RAD_OK;
     load_progress_.phase = LoadProgress::kReading;
+    ppc::Ctl* job = ppc_ && ppc_->world() > 1 ? ppc_ : nullptr;   /* Brilliance: its ranks read once */
+#if defined(_WIN32) && defined(BRL_BRT_THREADED)
+    if (threaded_) job = nullptr;
+#endif
     if (file_) {
         sw_st = sweep_container(file_.get(), runs, devices, &pool, &read_bytes, {},
-                                &load_progress_, startup_begin_ns_);
+                                &load_progress_, startup_begin_ns_, job);
         /* --weight-sidecar: the sidecar's weights, which no sweep run delivers (they alone carry a fill
          * in a container's load), to the workers once the container is read. */
         for (size_t k = 0; k < staged.size() && sw_st == RAD_OK && !pool.failed(); ++k) {
@@ -2752,7 +2845,8 @@ StartupStatus Engine::load_weights() {
         if (ram > 0) {
             const int rc = expert_tier_admission(cfg_, late_step_host_bytes_, ram,
                                                   relay_scratch_bound(cfg_.tp), "before the RAM store",
-                                                  nullptr, nullptr, nullptr, vram_others_host_context());
+                                                  nullptr, nullptr, nullptr, vram_others_host_context(),
+                                                  prefix_tier_pins(), ppc_ ? nullptr : &start_allowance_);
             if (rc < 0) {
 #if defined(_WIN32) && defined(BRL_BRT_THREADED)
                 if (planned_pages) return rc;  // Never alter an admitted pair.
@@ -3074,7 +3168,11 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
 
 int64_t Engine::fill_host(int64_t max_bytes) {
     EngineScope es(owner_, cfg_.served_model_name.c_str());
-    int64_t n = dev_page_fill_host(owner_, max_bytes);
+    int64_t n = 0;
+    {
+        TpCardPause pause(rank_devices());
+        n = dev_page_fill_host(owner_, max_bytes);
+    }
     if (n < 0 || n >= max_bytes || !file_) return n;
     std::vector<PageSpan> pend = dev_page_refill_chunks(owner_);
     if (pend.empty()) return n;
@@ -3103,11 +3201,15 @@ int64_t Engine::fill_host(int64_t max_bytes) {
     }
     bool mapped = false;
     const int rc = refill_weights(spans, "host fill", [&] {
+        TpCardPause pause(rank_devices());
         const int status = dev_page_fill_begin(owner_, chosen);
         mapped = status >= 0;
         return status;
     }, RefillDestination::Host);
-    if (mapped) dev_page_fill_end(owner_, chosen, rc == RAD_OK);
+    if (mapped) {
+        TpCardPause pause(rank_devices());
+        dev_page_fill_end(owner_, chosen, rc == RAD_OK);
+    }
     return rc < 0 ? rc : n + got;
 }
 

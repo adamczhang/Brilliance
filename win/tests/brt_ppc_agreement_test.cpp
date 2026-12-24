@@ -187,7 +187,7 @@ struct Fixture {
         d.budget.available = 112 * gib;
         d.budget.shared_min = 100 * gib;
         d.budget.projected_cap = 100 * gib - ppc::kPinMargin;
-        d.budget.job_limit = 92 * gib;
+        d.budget.job_limit = 106 * gib - ppc::job_misc(4);   // 112 - 6 floor, less the job's allowances
         const char* bdf[] = {"0000:03:00.0", "0000:09:00.0", "0000:06:00.0", "0000:20:00.0"};
         for (unsigned i = 0; i < 4; ++i) {
             auto& r = d.ranks[i];
@@ -216,7 +216,7 @@ struct Fixture {
         std::memcpy(h.launch, &d, sizeof d);
         h.launch_bytes.store(sizeof d);
         ctl.budget.floor.store(6 * gib);
-        ctl.budget.limit.store(92 * gib);
+        ctl.budget.limit.store(d.budget.job_limit.get());
         ag::detail::Common c{};
         c.version = 1;
         c.family = static_cast<unsigned>(family);

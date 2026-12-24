@@ -64,6 +64,9 @@ static void ensure_key_type_allowed(const value & val) {
 // execute with error handling
 value statement::execute(context & ctx) {
     try {
+        if (ctx.exec_steps && ++(*ctx.exec_steps) > context::kMaxExecSteps) {
+            throw raised_exception("template exceeded maximum execution step budget");
+        }
         return execute_impl(ctx);
     } catch (const continue_statement::signal & /* ex */) {
         throw;
@@ -123,20 +126,8 @@ value object_literal::execute_impl(context & ctx) {
     return obj;
 }
 
-value binary_expression::execute_impl(context & ctx) {
-    value left_val = left->execute(ctx);
-
-    // Logical operators
-    if (op.value == "and") {
-        JJ_DEBUG("Executing logical test: %s AND %s", left->type().c_str(), right->type().c_str());
-        return left_val->as_bool() ? right->execute(ctx) : std::move(left_val);
-    } else if (op.value == "or") {
-        JJ_DEBUG("Executing logical test: %s OR %s", left->type().c_str(), right->type().c_str());
-        return left_val->as_bool() ? std::move(left_val) : right->execute(ctx);
-    }
-
+static value exec_binary_op(context & ctx, const token & op, value left_val, value right_val) {
     // Equality operators
-    value right_val = right->execute(ctx);
     JJ_DEBUG("Executing binary expression %s '%s' %s", left_val->type().c_str(), op.value.c_str(), right_val->type().c_str());
     if (op.value == "==") {
         return mk_val<value_bool>(*left_val == *right_val);
@@ -245,6 +236,10 @@ value binary_expression::execute_impl(context & ctx) {
         if (op.value == "+") {
             auto & left_arr = left_val->as_array();
             auto & right_arr = right_val->as_array();
+            constexpr size_t kMaxArrayConcat = 262144;
+            if (left_arr.size() > kMaxArrayConcat || right_arr.size() > kMaxArrayConcat - left_arr.size()) {
+                throw raised_exception("array concatenation would exceed 262144 elements");
+            }
             auto result = mk_val<value_array>();
             for (const auto & item : left_arr) {
                 result->push_back(item);
@@ -268,8 +263,14 @@ value binary_expression::execute_impl(context & ctx) {
     if ((is_val<value_string>(left_val) || is_val<value_string>(right_val)) &&
             (op.value == "~" || op.value == "+")) {
         JJ_DEBUG("String concatenation with %s operator", op.value.c_str());
-        string output = left_val->as_string();
-        output.append(right_val->as_string());
+        constexpr size_t kMaxConcatBytes = 64ull << 20;
+        const auto & ls = left_val->as_string();
+        const auto & rs = right_val->as_string();
+        if (ls.length() > kMaxConcatBytes || rs.length() > kMaxConcatBytes - ls.length()) {
+            throw raised_exception("string concatenation would produce more than 67108864 bytes");
+        }
+        string output = ls;
+        output.append(rs);
         auto res = mk_val<value_string>();
         res->val_str = std::move(output);
         return res;
@@ -322,6 +323,36 @@ value binary_expression::execute_impl(context & ctx) {
     }
 
     throw std::runtime_error("Unknown operator \"" + op.value + "\" between " + left_val->type() + " and " + right_val->type());
+}
+
+value binary_expression::execute_impl(context & ctx) {
+    value left_val = left->execute(ctx);
+
+    // Logical operators
+    if (op.value == "and") {
+        JJ_DEBUG("Executing logical test: %s AND %s", left->type().c_str(), right->type().c_str());
+        return left_val->as_bool() ? right->execute(ctx) : std::move(left_val);
+    } else if (op.value == "or") {
+        JJ_DEBUG("Executing logical test: %s OR %s", left->type().c_str(), right->type().c_str());
+        return left_val->as_bool() ? std::move(left_val) : right->execute(ctx);
+    }
+
+    value right_val = right->execute(ctx);
+    return exec_binary_op(ctx, op, std::move(left_val), std::move(right_val));
+}
+
+value comparison_chain_expression::execute_impl(context & ctx) {
+    value left_val = operands[0]->execute(ctx);
+    value res;
+    for (size_t i = 0; i < ops.size(); ++i) {
+        value right_val = operands[i + 1]->execute(ctx);
+        res = exec_binary_op(ctx, ops[i], left_val, right_val);
+        if (!res->as_bool()) {
+            break; // same as "and", the next operands are not executed
+        }
+        left_val = std::move(right_val);
+    }
+    return res;
 }
 
 static value try_builtin_func(context & ctx, const std::string & name, value & input, bool undef_on_missing = false) {

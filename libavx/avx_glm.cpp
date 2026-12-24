@@ -106,11 +106,11 @@ bool router_valid(const RadTensor& lg, const RadTensor& bias, const RadTensor& i
 }
 
 void router_sigmoid_scores(const RadTensor& lg, const RadTensor& bias, int64_t r, int64_t ne,
-                           float* prob, float* ranked, bool bias_on_logits = false) {
+                           float* prob, float* ranked, bool logit_bias = false) {
     for (int64_t e = 0; e < ne; ++e) {
-        const float logit = ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg));
-        prob[e] = 1.0f / (1.0f + std::exp(-logit));
-        ranked[e] = (bias_on_logits ? logit : prob[e]) + ldt(&bias, e * laststride(&bias));
+        const float lv = ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg));
+        prob[e] = 1.0f / (1.0f + std::exp(-lv));
+        ranked[e] = (logit_bias ? lv : prob[e]) + ldt(&bias, e * laststride(&bias));
     }
 }
 
@@ -177,14 +177,16 @@ AVX_KERNEL(router_sigmoid_topk) {
     const int64_t ne = p_int(a, "n_expert", 0), k = p_int(a, "top_k", 0);
     const float factor = p_f32(a, "route_scale", 0);
     const bool norm = p_int(a, "norm", 0) != 0;
-    const char* bs = p_str(a, "bias_space", "score");
-    if (!std::strcmp(bs, "score")) {}
-    else if (std::strcmp(bs, "logit") != 0) return RAD_E_UNSUPPORTED;
-    const bool bias_on_logits = !std::strcmp(bs, "logit");
+    /* Upstream's `logit_bias` and Brilliance's `bias_space` name one switch: ref_router_logit_bias. */
+    const char* bs = p_str(a, "bias_space", nullptr);
+    const int64_t lb = p_int(a, "logit_bias", -1);
+    if (bs && std::strcmp(bs, "score") && std::strcmp(bs, "logit")) return RAD_E_UNSUPPORTED;
+    const bool logit_bias = bs ? !std::strcmp(bs, "logit") : lb > 0;
+    if (bs && lb >= 0 && logit_bias != (lb != 0)) return RAD_E_INVAL;
     if (!router_valid(lg, bias, ids, w, ne, k, factor)) return RAD_E_SHAPE;
     for (int64_t r = 0; r < lg.shape[0]; ++r) {
         float prob[512], ranked[512];
-        router_sigmoid_scores(lg, bias, r, ne, prob, ranked, bias_on_logits);
+        router_sigmoid_scores(lg, bias, r, ne, prob, ranked, logit_bias);
         if (!router_select_emit(prob, ranked, nullptr, ne, k, norm, factor, ids, w, r))
             return RAD_E_SHAPE;
     }

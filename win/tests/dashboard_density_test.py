@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 WIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(WIN / "dashboard"))
-from catalog import Catalog, fallback_title, family_and_variant  # noqa: E402
+from catalog import Catalog, canonical_profile, fallback_title, family_and_variant  # noqa: E402
 
 GIB = 1024 ** 3
 CHROME = os.getenv("BRILLIANCE_COMPOSER_TEST_CHROME")
@@ -33,6 +33,16 @@ class CatalogFamilyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.items = shipped_profiles()
+
+    def test_single_builtin_catalog(self):
+        builtins = {item["profile"]: item for item in self.items if item["source"] == "Built-in"}
+        self.assertFalse(any("/" in name for name in builtins))
+        self.assertFalse(builtins["minicpm5-2b-1card"]["recommended"])
+        self.assertTrue(builtins["nemochonk-nano-ktq-2card-mtp"]["recommended"])
+        self.assertFalse(builtins["nemochonk-nano-2card"]["recommended"])
+        self.assertEqual(canonical_profile("experimental/nemochonk-flash-pruned-4card"), "nemochonk-flash-pruned-4card")
+        self.assertEqual(canonical_profile("experimental/hy4-2card-m300-batch2048"), "hy4-2card-m300-batch2048-legacy")
+        self.assertEqual(canonical_profile("custom/other"), "custom/other")
 
     def test_no_profile_shows_its_file_name(self):
         raw = [item["profile"] for item in self.items
@@ -59,11 +69,40 @@ class CatalogFamilyTests(unittest.TestCase):
         self.assertEqual(rows["mistral-medium-35-4card-q4ks-eagle"][1], "Q4KS · EAGLE drafter")
         self.assertEqual(rows["mistral-medium-35-4card-vision"][1], "pictures")
 
+    def test_glimmer_m555_is_a_separate_two_card_choice(self):
+        rows = {item["profile"]: item for item in self.items if item["family"] == "Muse Glimmer 1.5 30B"}
+        base = "muse-glimmer-1.5-30b-ktq"
+        self.assertEqual({name for name, row in rows.items() if row["recommended"]},
+                         {base + "-1card", base + "-2card-m555"})
+        item = rows[base + "-2card-m555"]
+        self.assertEqual((item["variant"], item["gpus"], item["download_gib"]),
+                         ("", 2, 25.58))
+        model, = item["entries"]
+        self.assertEqual(model["id"], "muse-glimmer-1.5")
+        download, = item["downloads"]
+        self.assertEqual((download["repo"], download["revision"], download["file"]),
+                         ("keptn/muse-glimmer-1.5-30b-ktq", "16fc920c6f5c94c0a53bae26ee6de13d23841b5d",
+                          "muse-glimmer-1.5-30b-ktq-v1-m555-dflash2.rad"))
+        self.assertTrue(model["configured"].endswith("/" + download["file"]))
+
+    def test_pruned_flash_and_deepseek_v2(self):
+        by = {row["profile"]: row for row in self.items}
+        self.assertEqual(by["nemochonk-flash-pruned-iq3r-gptq-4card"]["variant"], "Pruned IQ3R GPTQ")
+        self.assertIn("102 GiB", by["nemochonk-flash-pruned-iq3r-gptq-4card"]["profile_warning"])
+        for profile, size in (("nemochonk-flash-pruned-4card", 160.46),
+                              ("deepseek41-4card-pearcenator-v2", 236.20)):
+            with self.subTest(profile=profile):
+                row = by[profile]
+                self.assertEqual((row["gpus"], row["pin_ranks"], row["download_gib"]), (4, 4, size))
+                self.assertTrue(row["recommended"])
+                self.assertTrue(row["entries"][0]["configured"].endswith("/" + row["downloads"][0]["file"]))
+                self.assertIn("78 GiB" if profile.startswith("deepseek") else "100 GiB", row["profile_warning"])
+
     def test_16gb_and_pipeline_variants(self):
         by = {item["profile"]: item for item in self.items}
         self.assertEqual(by["qwen4-35b-1card-16g"]["variant"], "16 GB cards")
         self.assertEqual(by["qwen4-35b-1card-df2"]["variant"], "")
-        self.assertEqual(by["experimental/qwen4-35b-pp2tp2"]["variant"], "PP2xTP2 pipeline")
+        self.assertEqual(by["qwen4-35b-pp2tp2"]["variant"], "PP2xTP2 pipeline")
 
     def test_deepseek_1214_sampling(self):
         for path in (WIN / "profiles").rglob("deepseek41-*.yaml"):
@@ -77,48 +116,46 @@ class CatalogFamilyTests(unittest.TestCase):
         by = {item["profile"]: item for item in self.items}
         profiles = Catalog(WIN, WIN / "user").profiles()
         for tp in (2, 4):
-            base = ("experimental/" if tp == 2 else "") + f"deepseek41-{tp}card-wave4"
-            name = f"experimental/deepseek41-{tp}card-pearcenator"
+            base = f"deepseek41-{tp}card-wave4"
+            name = f"deepseek41-{tp}card-pearcenator"
             item = by[name]
             self.assertFalse(item["recommended"])
             self.assertEqual(item["variant"], "Pearcenator prefill with DSpark")
-            self.assertEqual(item["source"], "Experimental")
+            self.assertEqual(item["source"], "Built-in")
             for key in ("family", "downloads", "pin_ranks", "gpus", "host_bytes", "host_pool_mib"):
                 self.assertEqual(item[key], by[base][key], key)
 
             def body(key):
                 return profiles[key].path.read_text(encoding="utf-8").split("# brilliance-fetch:", 1)[1]
 
-            self.assertEqual(body(name), body(base).replace("kernels: libr4d,", "kernels: pearce_r4d,libr4d,")
-                             .replace("expert-profile: ./", "expert-profile: ../"))
+            self.assertEqual(body(name), body(base).replace("kernels: libr4d,", "kernels: pearce_r4d,libr4d,"))
 
-    def test_deepseek_1214_experiments(self):
+    def test_deepseek_1214_profiles(self):
         by = {item["profile"]: item for item in self.items}
         profiles = Catalog(WIN, WIN / "user").profiles()
         heat = WIN / "profiles/ds41-1214-live-expert-profile-43l.json"
         self.assertTrue(heat.is_file(), heat)
-        for removed in ("deepseek41-4card", "experimental/deepseek41-4card-heat", "red/deepseek41-4card-b32"):
+        for removed in ("deepseek41-4card", "deepseek41-4card-heat", "red/deepseek41-4card-b32"):
             self.assertNotIn(removed, profiles)
-        for tp, variant, label in ((4, "wave4", ""), (2, "wave4", "Experimental DSpark"),
-                                   (4, "pool36", "Experimental 36 GiB host pool"),
-                                   (4, "heat36", "36 GiB BF16, drafting off")):
+        for tp, variant, label in ((4, "wave4", "Wave 4 DSpark"), (2, "wave4", "Wave 4 DSpark"),
+                                   (4, "pool36", "42 GiB BF16, no recording"),
+                                   (4, "heat36", "42 GiB BF16, recorded experts")):
             stock = "deepseek41-4card-heat36" if tp == 4 else "deepseek41-2card"
-            built_in = tp == 4 and variant != "pool36"
-            name = ("" if built_in else "experimental/") + f"deepseek41-{tp}card-{variant}"
+            name = f"deepseek41-{tp}card-{variant}"
             with self.subTest(profile=name):
                 item = by[name]
-                draft44 = tp == 4 and variant == "wave4"
-                self.assertEqual(item["recommended"], draft44)
-                self.assertEqual((item["source"], item["gpus"]), ("Built-in" if built_in else "Experimental", tp))
+                draft52 = tp == 4 and variant == "wave4"
+                self.assertFalse(item["recommended"])
+                self.assertEqual((item["source"], item["gpus"]), ("Built-in", tp))
                 self.assertEqual(item["variant"], label)
                 if tp == 4:
-                    self.assertIn("90 GiB" if draft44 else "98 GiB", item["profile_warning"])
-                    self.assertEqual(item["host_pool_mib"], 45056 if draft44 else 36864)
-                self.assertEqual(item["host_bytes"], by[stock]["host_bytes"] - (8 if draft44 else 0) * GIB)
+                    self.assertIn("90 GiB" if draft52 else "80 GiB", item["profile_warning"])
+                    self.assertEqual(item["host_pool_mib"], 53248 if draft52 else 43008)
+                self.assertEqual(item["host_bytes"], by[stock]["host_bytes"] + (10 if draft52 else 0) * GIB)
                 for key in ("family", "downloads", "pin_ranks"):
                     self.assertEqual(item[key], by[stock][key], key)
 
-                # Keep the entire stock configuration except for the declared experiment.
+                # Check the complete settings, allowing only the documented differences.
                 def settings(profile):
                     return [line for line in profile.splitlines() if line.strip() and not line.lstrip().startswith("#")]
 
@@ -126,9 +163,10 @@ class CatalogFamilyTests(unittest.TestCase):
                 if tp == 4:
                     expected.remove("    expert-profile: ./" + heat.name)
                 if variant != "pool36":
-                    expected.append("    expert-profile: " + ("./" if built_in else "../") + heat.name)
+                    expected.append("    expert-profile: " + "./" + heat.name)
                 if variant == "wave4":
-                    expected[expected.index("  kernels: libr4d,libref")] = "  kernels: libr4d,spechub,libref"
+                    kernels = "  kernels: libr4d," + ("libavx," if tp == 4 else "") + "libref"
+                    expected[expected.index(kernels)] = kernels.replace("libr4d,", "libr4d,spechub,")
                     expected.remove("    kv-cache-dtype: bf16")
                     expected.remove("    num-speculative-tokens: 0")
                     expected.extend(["    kv-cache-dtype: fp8", "    num-speculative-tokens: 5",
@@ -137,8 +175,8 @@ class CatalogFamilyTests(unittest.TestCase):
                                      "    draft-hybrid: off    # Radiance 2.12.0 turns it on by default; "
                                      "these proofs ran without it"])
                     if tp == 4:
-                        expected[expected.index("    host-pool-mib: 36864")] = "    host-pool-mib: 45056"
-                        expected[expected.index("    expert-ram-mib: 24576")] = "    expert-ram-mib: 8192"
+                        expected[expected.index("    host-pool-mib: 43008")] = "    host-pool-mib: 53248"
+                        expected.append("    draft-expert-placement: vram")
                         expected.append("    expert-pin-top: 0.0245")
                 profile = profiles[name]
                 source = profile.path.read_text(encoding="utf-8")

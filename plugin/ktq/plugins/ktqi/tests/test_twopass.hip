@@ -68,6 +68,7 @@ static const RadKernelInfo *RF = nullptr, *RA = nullptr;   // ktqi_gemm_nt, ktqi
 static const RadPluginInfo* INFO = nullptr;
 static void (*PIN)(int, int64_t) = nullptr;   // the plugin's ktqi_test_pin (ktqi_pin.h)
 static void (*FREED)(const void*, int64_t) = nullptr;   // rad_plugin_freed: recycles per-output KS/A8 counter slots
+static void (*ENV_RELOAD)(void) = nullptr;              // ktqi_ks_env_reload_for_test: reloads cached env knobs
 static int64_t PINS[KTQI_PIN_N] = {};        // what this test pinned, for the arena it expects
 static void test_pin(int k, int64_t v) { PINS[k] = v; PIN(k, v); }
 
@@ -88,6 +89,7 @@ static void open_plugin(const char* path) {
     PIN = (void (*)(int, int64_t))dlsym(PH, "ktqi_test_pin");
     if (!PIN) { std::fprintf(stderr, "%s: no ktqi_test_pin\n", path); std::exit(2); }
     FREED = (void (*)(const void*, int64_t))dlsym(PH, "rad_plugin_freed");
+    ENV_RELOAD = (void (*)(void))dlsym(PH, "ktqi_ks_env_reload_for_test");
 }
 
 // ============================================================================= a weight, stored through the hooks
@@ -449,8 +451,82 @@ static void test_t2_planes() {
             }
             ++n; bad += !ok;
         }
-    std::printf("B T2 planes: %d (8 rates x mad, M 512): %d failed (rotated rows and the f16 weight plane byte for byte)\n",
-                n, bad);
+    // B2: T2 BM=64/BN=256 register-streamed wfetch + MALL-aware t2_group: N=256 (TP1 attn_k/v),
+    // N=512 stacked (same/distinct suh1), N=6656 wide o_proj, exact 2048-wave cliff (M=2048, N=2048),
+    // and KTQI_T2_CHUNK_MB + KTQI_T2_GROUP parity.
+    {
+        struct T2Case { const char* name; int M, N, K, m; bool stacked, same_suh; };
+        const T2Case t2c[] = {
+            { "N256_K6656",      512,  256, 6656, 48, false, false },
+            { "N512_stk_diff",   512,  512, 6656, 64, true,  false },
+            { "N512_stk_same",   512,  512, 6656, 64, true,  true  },
+            { "N6656_K2048",    1024, 6656, 2048, 40, false, false },
+            { "cliff_2048w",    2048, 2048,  512, 48, false, false },
+        };
+        for (const auto& tc : t2c) {
+            Weight w = make_weight(tc.m, KTQI_CB_MAD, tc.N, tc.K, tc.stacked);
+            if (tc.stacked && tc.same_suh) w.suh1 = w.suh;
+            Params pa(tc.M, tc.N, tc.K, rate_s(tc.m).c_str(), "mad", "f16");
+            Dev d;
+            const std::string tag = std::string("B2 T2 ") + tc.name;
+            if (!expect(store_weight(RF, w, pa, &d) == RAD_OK, tag + ": hooks")) { ++n; ++bad; continue; }
+            const Run r{tc.M, RAD_BF16, RAD_BF16, 0, false};
+            Xin x;
+            make_x(r, tc.K, &x);
+            test_pin(KTQI_PIN_T2_OFF, 0);
+            Out o_t2 = launch(RF, pa, w, d, r, x, false);
+            test_pin(KTQI_PIN_T2_OFF, 1);
+            Out o_nt = launch(RF, pa, w, d, r, x, false);
+            test_pin(KTQI_PIN_T2_OFF, 0);
+            bool ok = expect(o_t2.rc == RAD_OK && o_nt.rc == RAD_OK, tag + ": launch");
+            if (ok) {
+                double mx = 0.0, mr = 0.0;
+                const size_t cnt = (size_t)tc.M * tc.N;
+                for (size_t i = 0; i < cnt; ++i) {
+                    const double a = out_val(o_t2.y, RAD_BF16, i), b = out_val(o_nt.y, RAD_BF16, i);
+                    if (!std::isfinite(a) || !std::isfinite(b)) { mx = 1e30; break; }
+                    mx = std::max(mx, std::fabs(a - b));
+                    mr = std::max(mr, std::fabs(b));
+                }
+                char sb[160];
+                std::snprintf(sb, sizeof sb, "%s: T2 vs nt_pass max |d| %.3g / %.3g (rel %.3g)", tag.c_str(), mx, mr,
+                              mr > 0.0 ? mx / mr : 0.0);
+                ok &= expect(mr > 0.0 && mx <= mr / 128.0, sb);
+            }
+            if (ok && ENV_RELOAD && !std::strcmp(tc.name, "N6656_K2048")) {
+                const char* prev = std::getenv("KTQI_T2_CHUNK_MB");
+                std::string saved = prev ? prev : "";
+                const bool had = prev != nullptr;
+                setenv("KTQI_T2_CHUNK_MB", "16", 1);
+                ENV_RELOAD();
+                Out o16 = launch(RF, pa, w, d, r, x, false);
+                setenv("KTQI_T2_CHUNK_MB", "48", 1);
+                ENV_RELOAD();
+                Out o48 = launch(RF, pa, w, d, r, x, false);
+                if (had) setenv("KTQI_T2_CHUNK_MB", saved.c_str(), 1);
+                else unsetenv("KTQI_T2_CHUNK_MB");
+                ENV_RELOAD();
+                ok &= expect(o16.rc == RAD_OK && o48.rc == RAD_OK && o16.y == o_t2.y && o48.y == o_t2.y,
+                             tag + ": KTQI_T2_CHUNK_MB 16/48/192 byte-identical");
+                const char* prev_g = std::getenv("KTQI_T2_GROUP");
+                std::string saved_g = prev_g ? prev_g : "";
+                const bool had_g = prev_g != nullptr;
+                setenv("KTQI_T2_GROUP", "8", 1);
+                ENV_RELOAD();
+                Out og8 = launch(RF, pa, w, d, r, x, false);
+                setenv("KTQI_T2_GROUP", "16", 1);
+                ENV_RELOAD();
+                Out og16 = launch(RF, pa, w, d, r, x, false);
+                if (had_g) setenv("KTQI_T2_GROUP", saved_g.c_str(), 1);
+                else unsetenv("KTQI_T2_GROUP");
+                ENV_RELOAD();
+                ok &= expect(og8.rc == RAD_OK && og16.rc == RAD_OK && og8.y == o_t2.y && og16.y == o_t2.y,
+                             tag + ": KTQI_T2_GROUP 8/16/auto byte-identical");
+            }
+            ++n; bad += !ok;
+        }
+    }
+    std::printf("B T2 planes & BM64/BN256: %d cases: %d failed\n", n, bad);
 }
 
 // ============================================================================= C: the selftest matrix
@@ -536,6 +612,47 @@ static void test_matrix() {
         Out o1 = launch(RA, pa, w, d, r, x, false), o2 = launch(RA, pa, w, d, r, x, false, 0, 3);
         ++n;
         bad += !expect(o1.rc == RAD_OK && o2.rc == RAD_OK && o1.y == o2.y, "C M 4096: a replay (three launches) differs from one");
+    }
+    // Cliff-padded A8 GEMM / GEMMD (exact 2048-wave grids: 4x64x8 and 16x16x8, fused and unfused,
+    // plus K=3 JOIN, K=4/5 K4, and K=7 JOIN3 wdec8 exactness):
+    for (int fuse_off : { 0, 1 }) {
+        test_pin(KTQI_PIN_A8_FUSE_OFF, fuse_off);
+        const struct { int M, N, K, m; } cliffs[] = {
+            {  512, 8192, 512,  48 },   // gm128=4,  gn=64 -> 2048 waves -> gn_pad=65 (K=3 JOIN)
+            { 2048, 2048, 512,  64 },   // gm128=16, gn=16 -> 2048 waves -> gn_pad=17 (K=4 K4)
+            {  512, 8192, 512,  80 },   // K=5 K4 cliff
+            {  512, 8192, 512, 112 },   // K=7 JOIN3 cliff
+        };
+        for (const auto& cf : cliffs) {
+            A8Case c;
+            c.m = cf.m; c.N = cf.N; c.K = cf.K; c.Md = cf.M;
+            c.r = Run{ cf.M, RAD_BF16, RAD_BF16, 0, false };
+            c.planes = true;
+            c.exact = false;
+            go(c, std::string("C cliff M ") + std::to_string(cf.M) + " N " + std::to_string(cf.N) +
+                  " K" + rate_s(cf.m) + (fuse_off ? " unfused" : " fused"));
+        }
+        test_pin(KTQI_PIN_A8_FUSE_OFF, 0);
+    }
+    // Upgraded ktqi_8a8 (v2.12.0 sched_group_barrier, peeled tail, dynamic kGroupM=16 for K<=8192):
+    // K=128 single-block peel edge case + Muse-Glimmer K=6656 at M=256/512 (fused & unfused).
+    for (int fuse_off : { 0, 1 }) {
+        test_pin(KTQI_PIN_A8_FUSE_OFF, fuse_off);
+        const struct { int M, N, K, m; bool st; } gl[] = {
+            { 256, 256,  128, 48, false },
+            { 256, 512, 6656, 48, true  },
+            { 512, 512, 6656, 64, true  },
+        };
+        for (const auto& g : gl) {
+            A8Case c;
+            c.m = g.m; c.N = g.N; c.K = g.K; c.Md = g.M; c.stacked = g.st;
+            c.r = Run{ g.M, RAD_BF16, RAD_BF16, 0, false };
+            c.planes = true;
+            c.exact = false;
+            go(c, std::string("C ktqi_8a8 K ") + std::to_string(g.K) + " M " + std::to_string(g.M) +
+                  (fuse_off ? " unfused" : " fused"));
+        }
+        test_pin(KTQI_PIN_A8_FUSE_OFF, 0);
     }
     // the threshold knob: A8 from 16 rows (what the bench's M 16-511 sweep runs)
     test_pin(KTQI_PIN_A8_MIN_ROWS, 16);

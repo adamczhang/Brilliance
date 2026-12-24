@@ -111,7 +111,9 @@ inline RankPlanFacts unplanned_rank_facts(int rank, int world, std::int64_t ram_
 struct HostReading {
     bool              taken = false;
     VerdictStage      stage = VerdictStage::BeforeThePools;
-    std::int64_t      ram_total = -1, avail = -1, commit_avail = -1;   /* one os::mem_info; -1 unreadable */
+    std::int64_t      ram_total = -1, avail = -1, commit_avail = -1;   /* one os::mem_info; -1 unreadable.
+                                          * avail as the check used it: with what the start had taken of its
+                                          * own allowance by then (core/device/before_start.h) */
     rad::hb::Snapshot pins;            /* the device_pin_snapshot the planning cap was made from */
     rad::hb::Cap      cap{};           /* hb::planning_cap(pins) */
     std::int64_t      pin_cap = -1;    /* HostAdmitIn::pin_cap: hb::to_legacy_cap(cap.bytes) */

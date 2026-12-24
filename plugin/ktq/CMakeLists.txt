@@ -21,7 +21,7 @@
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(ktqi LANGUAGES C CXX)
-  find_package(radiance 52 CONFIG REQUIRED)
+  find_package(radiance 53 CONFIG REQUIRED)
   if(RAD_HIP_FOUND)
     enable_language(HIP)
   endif()
@@ -128,3 +128,9 @@ add_subdirectory(plugins/libr4d_bailing)
 #    Windows' p2p-off TP2 uses). Its ops are its own names, so automatic discovery may load it.
 add_subdirectory(plugins/museglimmer_ktq)
 add_subdirectory(plugins/libr4d_museglimmer)
+# 6. Brilliance: the process-per-card sections of the all-reduces above are as large as their kernels index.
+if(KTQ_BUILD_TESTS)
+  add_executable(ktq_section_sizes_test ${KTQ_OOT_ROOT}/common/tests/ktq_section_sizes_test.cpp)
+  add_test(NAME ktq_section_sizes_test COMMAND ktq_section_sizes_test ${KTQ_OOT_ROOT}/plugins)
+  set_tests_properties(ktq_section_sizes_test PROPERTIES LABELS "host;unit;fast")
+endif()

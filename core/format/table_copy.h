@@ -22,6 +22,7 @@ namespace rad {
 struct TableCopy {
     void*  base  = nullptr;
     size_t bytes = 0;       /* the mapping's length: the table rounded up to 2 MiB */
+    void*  section = nullptr;   /* Brilliance: table_copy_reserve_named's section handle */
 };
 
 /* One table's read, started and waited on apart from the memory it fills, so several tables read at
@@ -66,6 +67,12 @@ int  table_copy_make(const RadFile& file, const uint8_t* src, int64_t n, int64_t
 /* table_copy_make's locked region on its own, for a fill started apart from the reservation and
  * waited on with TableFill::wait (or released with table_copy_free). Nothing is read yet. */
 int  table_copy_reserve(int64_t n, TableCopy* out, std::string* why);
+
+/* Brilliance: table_copy_reserve in the named pagefile-backed section `name`, made here when no process
+ * has it yet, so the processes of one job lock the same pages: the host holds one copy however many
+ * read it, and one of them fills it. The section goes with its last holder. Windows only
+ * (RAD_E_UNSUPPORTED elsewhere). */
+int  table_copy_reserve_named(const std::string& name, int64_t n, TableCopy* out, std::string* why);
 
 /* table_copy_make's read and check, into caller-allocated [dst, dst + n): pinned memory a card
  * reads in place when a device kernel gathers the table. */

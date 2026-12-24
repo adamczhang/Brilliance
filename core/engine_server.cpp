@@ -29,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -185,6 +186,7 @@ int Engine::run_server() {
         c.vram_total = pr.vram_bytes;
         card_facts.push_back(std::move(c));
     }
+    if (cfg_.ppc_card >= 0 && card_facts.size() == 1) card_facts[0].index = cfg_.ppc_card;
     server::LiveView::Source snap = [this, &sched_bridge, card_facts](server::LiveSnapshot& s) {
         server::snapshot_from(sched_bridge.metrics(), &s);
         s.model = meta_.name && *meta_.name ? meta_.name : "radiance";
@@ -195,9 +197,18 @@ int Engine::run_server() {
              * Utilisation, power and temperature stay 0 ("not sampled"): the device layer does
              * not expose them. */
             int64_t used = 0;
-            if (dev_vram_used(f.index, &used) != RAD_OK) continue;
+            if (dev_vram_used(cfg_.ppc_card >= 0 ? ranks_[0]->device : f.index, &used) != RAD_OK) continue;
             server::CardStat c = f;
             c.vram_used = used;
+            s.cards.push_back(std::move(c));
+        }
+        for (const ppc::CardRow& r : ppc_cards()) {   /* Brilliance: a job's other processes' */
+            if (r.card < 0 || r.used < 0) continue;
+            server::CardStat c;
+            c.index      = (int)r.card;
+            c.name       = r.name;
+            c.vram_total = r.vram;
+            c.vram_used  = r.used;
             s.cards.push_back(std::move(c));
         }
 
@@ -284,112 +295,115 @@ int Engine::run_server() {
                 s.experts.paced_units     = (int64_t)ms.paced_units;
                 s.experts.paced_marks     = (int64_t)ms.paced_marks;
                 s.experts.paced_late      = (int64_t)ms.paced_late;
-
             }
 
             /* The link panel. All-reduce counts come from rank 0 only: the ranks are symmetric,
              * so summing would double them. Moves and streamed experts are summed over ranks:
              * each rank moves its own shard over its own link. `world` lets a reader recover the
              * per-card figure to compare against one link's ceiling. */
+            const std::vector<RankLive> all = ranks_live();
+            /* Each rank's own moves and loan, in one process and in a job alike (ranks_live). */
+            for (size_t k = 0; s.experts.n_experts > 0 && k < all.size(); ++k) {
+                const RankLive& r = all[k];
+                if (!r.answered) continue;   /* no row, rather than one that says it moved nothing */
+                server::ExpertPlane::RankMoves m;
+                m.fresh              = r.fresh != 0;
+                m.rank               = (int)k;
+                m.promotions         = r.promotions;
+                m.demotions          = r.demotions;
+                m.starved_slab       = r.starved_slab;
+                m.starved_pool       = r.starved_pool;
+                m.loan_changes       = r.loan_changes;
+                m.loan_recalls_kv    = r.recalls_kv;
+                m.loan_recalls_arena = r.recalls_arena;
+                m.recalled_slots     = r.recalled_slots;
+                m.lent_bytes         = r.lent_bytes;
+                m.lent_capacity      = r.lent_capacity;
+                m.lent_copies_given  = r.donated;
+                m.lent_moved         = r.relocated;
+                m.lent_stranded      = r.stranded;
+                s.experts.per_rank.push_back(m);
+            }
             s.passes.present = true;
-            for (const auto& rk : ranks_) {
-                const Ctx::PassCounts pc = rk->ctx.pass_counts();
-                s.passes.played         += pc.played;
-                s.passes.recorded       += pc.recorded;
-                s.passes.audited        += pc.audited;
-                s.passes.issued_unkeyed += pc.issued_unkeyed;
-                s.passes.issued_refused += pc.issued_refused;
-                s.passes.issued_first   += pc.issued_first;
-                s.passes.dispatched     += pc.dispatched;
-                s.passes.unordered      += pc.unordered;
+            for (const RankLive& r : all) {
+                s.passes.played         += r.played;
+                s.passes.recorded       += r.recorded;
+                s.passes.audited        += r.audited;
+                s.passes.issued_unkeyed += r.issued_unkeyed;
+                s.passes.issued_refused += r.issued_refused;
+                s.passes.issued_first   += r.issued_first;
+                s.passes.dispatched     += r.dispatched;
+                s.passes.unordered      += r.unordered;
             }
 
+            s.link = server::LinkStat{};
             s.link.present        = true;
-            s.link.world          = (int)ranks_.size();
-            s.link.ranks.clear();
-            s.link.ar_calls       = ranks_[0]->ctx.ar_calls();
-            s.link.ar_bytes       = ranks_[0]->ctx.ar_bytes();
-            s.link.h2d_bytes = s.link.d2h_bytes = s.link.ssd_reads = 0;
-            s.link.ssd_bytes = s.link.prefetched = s.link.prefetch_bytes = 0;
-            s.link.stream_bytes = s.link.staged_bytes = 0;
-            s.link.ssd_staging_bytes = s.link.ssd_promoted_bytes = 0;
-            s.link.ssd_deposits = s.link.ssd_deposit_bytes = 0;
-            s.link.pool_evictions = 0;
-            s.link.kv_stream_bytes = 0;
+            s.link.world          = (int)all.size();
+            s.link.ar_calls       = all[0].ar_calls;
+            s.link.ar_bytes       = all[0].ar_bytes;
             s.link.kv_streaming = cfg_.kv_resident > 0;   /* zeroed here if the arch refused it */
             /* The ring's depth, not the flag: KVStreamStats::resident_blocks sums the device pool
              * of every group that really runs a window under its context, so this is zero when
              * --kv-resident was asked for and nothing streams anyway. */
             s.link.kv_stream_active = ranks_[0]->kv.stream_stats().resident_blocks > 0;
-            for (const auto& rk : ranks_) {
-                const MoverStats rms = rk->mover.stats();
-                s.link.h2d_bytes      += (int64_t)rms.h2d_bytes;
-                s.link.d2h_bytes      += (int64_t)rms.d2h_bytes;
-                s.link.ssd_reads      += (int64_t)rms.ssd_reads;
-                s.link.ssd_bytes      += (int64_t)rms.ssd_bytes;
-                s.link.ram_weights    += (int64_t)rms.ram_weights;
-                s.link.ram_bytes      += (int64_t)rms.ram_bytes;
-                s.link.relaid_weights += (int64_t)rms.relaid_weights;
-                s.link.ssd_staging_bytes += (int64_t)rms.ssd_staging_bytes;
-                s.link.ssd_promoted_bytes += (int64_t)rms.ssd_promoted_bytes;
-                s.link.ssd_deposits    += (int64_t)rms.ssd_deposits;
-                s.link.ssd_deposit_bytes += (int64_t)rms.ssd_deposit_bytes;
-                s.link.pool_evictions   += (int64_t)rms.pool_evictions;
-                s.link.prefetched     += (int64_t)rms.prefetched;
-                s.link.prefetch_bytes += (int64_t)rms.prefetch_bytes;
-                s.link.staged_bytes   += (int64_t)rms.staged_bytes;
-                if (rk->heat.enabled()) s.link.stream_bytes += (int64_t)rk->heat.stats().stream_bytes;
+            for (const RankLive& r : all) {
+                s.link.h2d_bytes      += r.h2d_bytes;
+                s.link.d2h_bytes      += r.d2h_bytes;
+                s.link.ssd_reads      += r.ssd_reads;
+                s.link.ssd_bytes      += r.ssd_bytes;
+                s.link.ram_weights    += r.ram_weights;
+                s.link.ram_bytes      += r.ram_bytes;
+                s.link.relaid_weights += r.relaid_weights;
+                s.link.ssd_staging_bytes += r.ssd_staging_bytes;
+                s.link.ssd_promoted_bytes += r.ssd_promoted_bytes;
+                s.link.ssd_deposits    += r.ssd_deposits;
+                s.link.ssd_deposit_bytes += r.ssd_deposit_bytes;
+                s.link.pool_evictions   += r.pool_evictions;
+                s.link.prefetched     += r.prefetched;
+                s.link.prefetch_bytes += r.prefetch_bytes;
+                s.link.staged_bytes   += r.staged_bytes;
+                s.link.stream_bytes   += r.stream_bytes;
                 /* Rank by rank as well (LinkStat::Rank). */
                 server::LinkStat::Rank lr;
-                lr.ar_calls       = rk->ctx.ar_calls();
-                lr.ar_bytes       = rk->ctx.ar_bytes();
-                lr.h2d_bytes      = (int64_t)rms.h2d_bytes;
-                lr.d2h_bytes      = (int64_t)rms.d2h_bytes;
-                lr.prefetch_bytes = (int64_t)rms.prefetch_bytes;
-                lr.staged_bytes   = (int64_t)rms.staged_bytes;
-                lr.promotions     = (int64_t)rms.promotions;
-                lr.demotions      = (int64_t)rms.demotions;
-                const bool live = rk->heat.enabled();
-                if (live) {
-                    const HeatStats rhs = rk->heat.stats();
-                    lr.stream_bytes    = (int64_t)rhs.stream_bytes;
-                    lr.routed          = (int64_t)rhs.routed;
-                    lr.routed_resident = (int64_t)rhs.routed_resident;
-                }
-                for (size_t u = 0; u < rk->plan.units.size(); ++u) {
-                    const MoveUnit& mu = rk->plan.units[u];
-                    if (mu.expert < 0 || mu.layer < 0) continue;
-                    const Tier t = live ? rk->heat.tier_published((int32_t)u) : mu.tier;
-                    lr.units++;
-                    if (t == Tier::VRAM) lr.units_vram++;
-                    else if (t == Tier::HostPinned) lr.units_pinned++;
-                }
+                lr.answered        = r.answered != 0;
+                lr.fresh           = r.fresh != 0;
+                lr.ar_calls        = r.ar_calls;
+                lr.ar_bytes        = r.ar_bytes;
+                lr.h2d_bytes       = r.h2d_bytes;
+                lr.d2h_bytes       = r.d2h_bytes;
+                lr.prefetch_bytes  = r.prefetch_bytes;
+                lr.staged_bytes    = r.staged_bytes;
+                lr.promotions      = r.promotions;
+                lr.demotions       = r.demotions;
+                lr.stream_bytes    = r.stream_bytes;
+                lr.routed          = r.routed;
+                lr.routed_resident = r.routed_resident;
+                lr.units           = r.units;
+                lr.units_vram      = r.units_vram;
+                lr.units_pinned    = r.units_pinned;
                 s.link.ranks.push_back(lr);
             }
             /* Card to card: what each rank's collectives sent to each rank (Ctx::traffic). */
             {
                 static const char* const kRoute[] = { "oneshot", "twoshot", "twoshot_coded", "lossy", "gather" };
-                const int w = (int)ranks_.size();
-                std::vector<Ctx::LinkTraffic> tr;
-                for (auto& rk : ranks_) tr.push_back(rk->ctx.traffic());
-                s.link.ar_routes.clear();
-                s.link.ar_uncounted_calls = 0;
-                s.link.ar_traffic = w <= Ctx::kTrafficRanks && !tr.empty() && tr[0].present;
+                const int w = (int)all.size();
+                s.link.ar_traffic = w <= Ctx::kTrafficRanks && all[0].traffic;
                 if (s.link.ar_traffic) {
                     for (int i = 0; i < Ctx::kTrafficRoutes; ++i) s.link.ar_routes.push_back({ kRoute[i], 0, 0 });
                     for (int r = 0; r < w; ++r) {
+                        const RankLive& one = all[(size_t)r];
                         auto& lr = s.link.ranks[(size_t)r];
                         lr.ar_to.assign((size_t)w, 0);
                         for (int q = 0; q < w; ++q) {
-                            lr.ar_to[(size_t)q] = tr[(size_t)r].to[q];
-                            lr.ar_out_bytes += tr[(size_t)r].to[q];
-                            lr.ar_in_bytes  += tr[(size_t)q].to[r];
+                            lr.ar_to[(size_t)q] = one.to[q];
+                            lr.ar_out_bytes += one.to[q];
+                            lr.ar_in_bytes  += all[(size_t)q].to[r];
                         }
                         for (int i = 0; i < Ctx::kTrafficRoutes; ++i) {
-                            s.link.ar_routes[(size_t)i].calls += tr[(size_t)r].route_calls[i];
-                            s.link.ar_routes[(size_t)i].bytes += tr[(size_t)r].route_bytes[i];
+                            s.link.ar_routes[(size_t)i].calls += one.route_calls[i];
+                            s.link.ar_routes[(size_t)i].bytes += one.route_bytes[i];
                         }
-                        s.link.ar_uncounted_calls += tr[(size_t)r].uncounted;
+                        s.link.ar_uncounted_calls += one.ar_uncounted;
                     }
                 }
             }
@@ -399,7 +413,7 @@ int Engine::run_server() {
              * here costs a step. */
             if (s.link.kv_streaming)
                 s.link.kv_stream_bytes =
-                    (int64_t)ranks_[0]->kv.stream_stats().bytes_in * (int64_t)ranks_.size();
+                    (int64_t)ranks_[0]->kv.stream_stats().bytes_in * (int64_t)all.size();
         }
     };
 
@@ -664,15 +678,24 @@ int Engine::run_server() {
         d.numbers  = rad_meta_geti(&meta_, "decision.d1set.numbers", 0) != 0;
         d.set_size = (int)rad_meta_geti(&meta_, "decision.d1set.set_size", 16);
         try {
-            const server::json sp = server::json::parse(std::string(rad_meta_gets(&meta_, "decision.d1set.specials", "[]")));
-            for (const server::json& t : sp)
-                if (t.is_string() && t.get<std::string>().size() > 1) d.specials.push_back(t.get<std::string>());
-            std::stable_sort(d.specials.begin(), d.specials.end(),
-                             [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
-            const server::json cal = server::json::parse(std::string(rad_meta_gets(&meta_, "decision.d1set.calibration", "{}")));
-            if (cal.contains("default")) d.default_temperature = cal["default"].get<double>();
-            if (cal.contains("temperatures")) d.temperatures = cal["temperatures"];
-            if (cal.contains("tables")) d.tables = cal["tables"];
+            bool over = false, deep = false;
+            const server::json sp = server::json::parse_container(
+                std::string(rad_meta_gets(&meta_, "decision.d1set.specials", "[]")), &over, &deep);
+            if (!over && !deep && sp.is_array()) {
+                for (const server::json& t : sp)
+                    if (t.is_string() && t.get<std::string>().size() > 1) d.specials.push_back(t.get<std::string>());
+                std::stable_sort(d.specials.begin(), d.specials.end(),
+                                 [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+            }
+            over = deep = false;
+            const server::json cal = server::json::parse_container(
+                std::string(rad_meta_gets(&meta_, "decision.d1set.calibration", "{}")), &over, &deep);
+            if (!over && !deep && cal.is_object()) {
+                if (cal.contains("default") && cal["default"].is_number())
+                    d.default_temperature = cal["default"].get<double>();
+                if (cal.contains("temperatures")) d.temperatures = cal["temperatures"];
+                if (cal.contains("tables")) d.tables = cal["tables"];
+            }
         } catch (const std::exception& e) {
             RAD_WARN("d1set: decision.d1set.specials / calibration do not parse (%s)", e.what());
         }
@@ -749,6 +772,18 @@ int Engine::run_server() {
         o.gen_lora_merge = cfg_.lora.merge != LoraConfig::kMergeOff;
         if (!cfg_.lora.edit.empty()) o.gen_edit_loras = { { cfg_.lora.edit, cfg_.lora.edit_scale } };
         o.lora_load = [this](const std::string& n, const std::string& d, std::string* e) {
+            if (!cfg_.lora.dir.empty()) {
+                std::error_code ec;
+                const auto root = std::filesystem::canonical(cfg_.lora.dir, ec);
+                const auto target = std::filesystem::canonical(d, ec);
+                const auto rel = (!ec && !root.empty() && !target.empty())
+                                     ? target.lexically_relative(root) : std::filesystem::path();
+                if (ec || rel.empty() || rel.is_absolute() || *rel.begin() == "..") {
+                    if (e) *e = "lora_path must stay inside the configured lora directory";
+                    return (int)RAD_E_INVAL;
+                }
+                return lora_load(n, target.string(), e);
+            }
             return lora_load(n, d, e);
         };
         o.lora_unload = [this](const std::string& n, std::string* e, int* in_flight) {
@@ -769,6 +804,18 @@ int Engine::run_server() {
         };
         o.lora_names = [this] { return lora_names(); };
         o.lora_load = [this](const std::string& n, const std::string& d, std::string* e) {
+            if (!cfg_.lora.dir.empty()) {
+                std::error_code ec;
+                const auto root = std::filesystem::canonical(cfg_.lora.dir, ec);
+                const auto target = std::filesystem::canonical(d, ec);
+                const auto rel = (!ec && !root.empty() && !target.empty())
+                                     ? target.lexically_relative(root) : std::filesystem::path();
+                if (ec || rel.empty() || rel.is_absolute() || *rel.begin() == "..") {
+                    if (e) *e = "lora_path must stay inside the configured lora directory";
+                    return (int)RAD_E_INVAL;
+                }
+                return lora_load(n, target.string(), e);
+            }
             return lora_load(n, d, e);
         };
         o.lora_unload = [this](const std::string& n, std::string* e, int* in_flight) {
@@ -1258,7 +1305,7 @@ int Engine::run_server() {
             RAD_TRY(image_bridge.aux.init(aux_vocab_));
             image_bridge.has_aux = true;
         }
-        in.samplers = gd.train_steps > 0 ? gd.samplers : 0;
+        in.samplers = gd.samplers;
         in.default_sampler = gd.default_sampler;
         in.default_scheduler = gd.default_scheduler;
         in.chunk_tokens = gd.chunk_tokens;
@@ -1336,6 +1383,8 @@ int Engine::run_server() {
         in.ref_max = ad.ref_max;
         in.ref_pad_left = ad.ref_pad_left != 0;
         in.split_words = ad.split_words;
+        in.voices = pg.agen_str.voices;
+        in.voice_free = pg.audio_voice_free != 0;
         in.kind = pg.audio_kind == RAD_AUDIO_MUSIC    ? "music"
                   : pg.audio_kind == RAD_AUDIO_SPEECH ? "speech"
                                                       : "";
@@ -1430,6 +1479,8 @@ int Engine::run_server() {
         in.frames_tail = vd.frames_tail;
         in.min_chunks = vd.min_chunks;
         in.max_chunks = vd.max_chunks;
+        in.max_long_chunks = pg.video_long.max_long_chunks;
+        in.keyframes_with_refs = pg.video_long.keyframes_with_refs != 0;
         in.size_multiple = vd.size_multiple;
         in.min_side = vd.min_side;
         in.max_area = vd.max_area;

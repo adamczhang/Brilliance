@@ -129,6 +129,12 @@ void populated(LiveSnapshot& s) {
     s.link.ssd_reads = 4; s.link.ssd_bytes = 400; s.link.stream_bytes = 700;
     s.link.prefetched = 2; s.link.prefetch_bytes = 300; s.link.staged_bytes = 200;
     s.link.kv_streaming = true; s.link.kv_stream_active = true; s.link.kv_stream_bytes = 600;
+    /* Three ranks: current figures, older ones, and none yet. */
+    s.link.ranks.resize(3);
+    s.link.ranks[1].promotions = 5; s.link.ranks[1].fresh = false;
+    s.link.ranks[2].answered = false; s.link.ranks[2].fresh = false;
+    s.experts.per_rank.resize(2);
+    s.experts.per_rank[1].rank = 1; s.experts.per_rank[1].promotions = 5; s.experts.per_rank[1].fresh = false;
     s.passes.present = true;
     s.passes.played = 10; s.passes.recorded = 2;
 }
@@ -209,6 +215,20 @@ TEST(stats_carries_the_engine_the_requests_and_the_snapshot) {
     CHECK_EQ(s.value("step_open_phase", (int64_t)0), (int64_t)-1);
     CHECK_NEAR(s.value("step_open_s", -1.0), 0.0, 1e-12);
     CHECK(s["experts"].value("tiered", false));
+    /* A rank's old figures say so, and a rank that gave none shows none, not zeros. */
+    const json& moves = s["experts"]["per_rank"];
+    REQUIRE(moves.size() == 2);
+    CHECK(moves[0].value("fresh", false));
+    CHECK_EQ(moves[1].value("rank", -1), 1);
+    CHECK_EQ(moves[1].value("promotions", 0), 5);
+    CHECK(!moves[1].value("fresh", true));
+    const json& links = s["link"]["ranks"];
+    REQUIRE(links.size() == 3);
+    CHECK(links[0].value("answered", false) && links[0].value("fresh", false));
+    CHECK(links[1].value("answered", false) && !links[1].value("fresh", true));
+    CHECK_EQ(links[1].value("promotions", 0), 5);
+    CHECK(!links[2].value("answered", true) && !links[2].value("fresh", true));
+    CHECK(!links[2].contains("promotions"));
     REQUIRE(s["draft_positions"].size() == 2);
     CHECK_NEAR(s["draft_positions"][1]["rate"].get<double>(), 0.25, 1e-12);
     CHECK_EQ(s["draft_positions"][1]["reached"].get<int64_t>(), (int64_t)8);

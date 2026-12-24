@@ -24,7 +24,7 @@ TEST(brt_ppc_mailbox_evidence) {
     d.budget.available = 112 * gib;
     d.budget.shared_min = 100 * gib;
     d.budget.projected_cap = 98 * gib;
-    d.budget.job_limit = 96 * gib;
+    d.budget.job_limit = d.budget.available.get() - d.budget.guards.floor.get() - rad::ppc::job_misc(2);
     for (unsigned r = 0; r < 2; ++r) {
         auto& row = d.ranks[r];
         row.process = {910 + r, 10100 + r};
@@ -109,7 +109,7 @@ TEST(brt_ppc_mailbox_four_ranks) {
     d.budget.available = 112 * gib;
     d.budget.shared_min = 100 * gib;
     d.budget.projected_cap = 98 * gib;
-    d.budget.job_limit = d.budget.available.get() - d.budget.guards.floor.get() - rad::ppc::kLeaderMisc - 3 * rad::ppc::kFollowerMisc;
+    d.budget.job_limit = d.budget.available.get() - d.budget.guards.floor.get() - rad::ppc::job_misc(4);
     const char* bdfs[] = {"0000:03:00.0","0000:09:00.0","0000:06:00.0","0000:20:00.0"};
     for (unsigned r = 0; r < 4; ++r) {
         auto& row = d.ranks[r];

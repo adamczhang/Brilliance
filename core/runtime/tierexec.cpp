@@ -20,7 +20,7 @@ int TierExec::fail_alloc_at_ = -1;
 int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
                         const std::vector<int32_t>& groups, int max_batch, int64_t max_copy,
                         int64_t max_chain, bool leader, int device, int64_t slot_off,
-                        RadStream shared) {
+                        RadStream shared, bool own_arena) {
     close();
     fail_.clear();
     if (!reg || !kv || !tiers || groups.empty() || max_batch <= 0 || max_copy <= 0 ||
@@ -29,7 +29,8 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
     reg_ = reg; kv_ = kv; tiers_ = tiers; leader_ = leader; device_ = device;
     max_batch_ = max_batch; max_copy_ = max_copy; max_chain_ = max_chain;
     slot_off_ = slot_off;
-    slot_bytes_    = tiers->entry_bytes();
+    writes_rep_ = leader || own_arena;
+    slot_bytes_    = tiers->slot_bytes();
     shared_        = shared;
     RAD_TRY(rad_dev_set(device_));
 
@@ -91,7 +92,7 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
      * take part without a local shard. The leader still owns the logical ids.
      * Do not treat omitted, streamed or invalid groups as zero declarations. */
     if (off == 0) {
-        if (leader_ || slot_bytes_ <= 0 || gi_.size() != groups.size() ||
+        if (leader_ || tiers->entry_bytes() <= 0 || gi_.size() != groups.size() ||
             !std::all_of(gi_.begin(), gi_.end(), [](const GroupInfo& g) { return g.zero; })) {
             close();
             return RAD_E_UNSUPPORTED;
@@ -103,7 +104,7 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
     entry_bytes_ = off;
 
     verify_ = std::getenv("RADIANCE_DEBUG_TIER_VERIFY") != nullptr;
-    verify_rep_ = verify_ && !leader_ && rep_bytes_ > 0;
+    verify_rep_ = verify_ && !writes_rep_ && rep_bytes_ > 0;
 
     /* A group whose blocks are shorter than an entry is listed once per block it holds there. */
     size_t n_groups = 0;
@@ -133,53 +134,76 @@ int TierExec::configure(Registry* reg, KVManager* kv, IdleTiers* tiers,
     return RAD_OK;
 }
 
+std::vector<TierExec::GroupShare> TierExec::group_shares(const KVManager& kv,
+                                                         const std::vector<int32_t>& groups) {
+    std::vector<GroupShare> out(groups.size());
+    for (size_t i = 0; i < groups.size(); ++i) {
+        const KVGroupPlan* p = kv.plan(groups[i]);
+        if (!p) continue;
+        out[i].bytes = p->bytes_per_block;
+        out[i].paged = p->paged();
+        out[i].streamed = p->streamed();
+        out[i].zero = p->zero;
+        out[i].replicated = p->replicated;
+    }
+    return out;
+}
+
 int TierExec::slot_layout(const std::vector<const KVManager*>& ranks,
                           const std::vector<int32_t>& groups, SlotLayout* out) {
     if (!out || ranks.empty()) return RAD_E_INVAL;
-    for (const KVManager* kv : ranks) if (!kv) return RAD_E_INVAL;
+    std::vector<std::vector<GroupShare>> shares;
+    for (const KVManager* kv : ranks) {
+        if (!kv) return RAD_E_INVAL;
+        shares.push_back(group_shares(*kv, groups));
+    }
+    std::vector<std::string> names(groups.size());
+    for (size_t i = 0; i < groups.size(); ++i)
+        if (const KVGroupPlan* p = ranks[0]->plan(groups[i])) names[i] = p->name;
+    return slot_layout(shares, names, out);
+}
+
+int TierExec::slot_layout(const std::vector<std::vector<GroupShare>>& shares,
+                          const std::vector<std::string>& names, SlotLayout* out) {
+    if (!out || shares.empty()) return RAD_E_INVAL;
+    for (const auto& r : shares) if (r.size() != names.size()) return RAD_E_INVAL;
     SlotLayout L;
-    L.own_off.assign(ranks.size(), 0);
-    L.own_bytes.assign(ranks.size(), 0);
-    for (int32_t g : groups) {
-        const KVGroupPlan* p0 = ranks[0]->plan(g);
-        if (!p0 || !p0->paged()) continue;
+    L.own_off.assign(shares.size(), 0);
+    L.own_bytes.assign(shares.size(), 0);
+    for (size_t g = 0; g < names.size(); ++g) {
+        const GroupShare& s0 = shares[0][g];
+        if (!s0.paged) continue;
         /* Skipped as in configure(), so the slot layout and the gather offsets agree. */
-        if (p0->streamed()) continue;
+        if (s0.streamed) continue;
         bool replicated = false;
-        for (size_t i = 0; i < ranks.size(); ++i) {
-            const KVGroupPlan* p = ranks[i]->plan(g);
-            replicated = replicated || (p && p->replicated);
-        }
+        for (const auto& r : shares) replicated = replicated || r[g].replicated;
         if (!replicated) {
-            for (size_t i = 0; i < ranks.size(); ++i) {
-                const KVGroupPlan* p = ranks[i]->plan(g);
-                if (p && p->paged()) L.own_bytes[i] += p->bytes_per_block;
-            }
+            for (size_t i = 0; i < shares.size(); ++i)
+                if (shares[i][g].paged) L.own_bytes[i] += shares[i][g].bytes;
             continue;
         }
         /* Every rank reads the one window back into its own pool, so the group must be the same
          * width everywhere, declared replicated everywhere and carved everywhere. */
-        for (size_t i = 0; i < ranks.size(); ++i) {
-            const KVGroupPlan* p = ranks[i]->plan(g);
-            const char* why = !p || !p->paged()        ? "does not hold it as a paged group"
-                              : p->zero                ? "declares it zero (rad_kv_group_zero)"
-                              : !p->replicated         ? "does not declare it replicated"
-                              : p->bytes_per_block != p0->bytes_per_block
-                                                       ? "holds it at another width"
+        for (size_t i = 0; i < shares.size(); ++i) {
+            const GroupShare& s = shares[i][g];
+            const char* why = !s.paged                 ? "does not hold it as a paged group"
+                              : s.zero                 ? "declares it zero (rad_kv_group_zero)"
+                              : !s.replicated          ? "does not declare it replicated"
+                              : s.bytes != s0.bytes    ? "holds it at another width"
                                                        : nullptr;
             if (!why) continue;
             RAD_ERR("kv tiers: KV group '%s' is declared replicated (rad_kv_group_replicated) on "
                     "one rank, but rank %zu %s. A replicated group is held whole and alike on "
                     "every rank, since every rank restores it from the one copy a slot holds.",
-                    p0->name.c_str(), i, why);
+                    names[g].c_str(), i, why);
             return RAD_E_STATE;
         }
-        L.rep_bytes += p0->bytes_per_block;
-        if (std::find(L.replicated.begin(), L.replicated.end(), p0->name) == L.replicated.end())
-            L.replicated.push_back(p0->name);
+        L.rep_bytes += s0.bytes;
+        if (std::find(L.replicated.begin(), L.replicated.end(), names[g]) == L.replicated.end())
+            L.replicated.push_back(names[g]);
     }
     int64_t slot = L.rep_bytes;
-    for (size_t i = 0; i < ranks.size(); ++i) {
+    for (size_t i = 0; i < shares.size(); ++i) {
         L.own_off[i] = slot;
         slot += L.own_bytes[i];
         L.entry_bytes = std::max(L.entry_bytes, L.rep_bytes + L.own_bytes[i]);
@@ -229,7 +253,7 @@ void TierExec::close() {
     out_sum_.clear();
     rep_sum_.clear();
     enabled_ = false;
-    leader_ = false;
+    leader_ = writes_rep_ = false;
     reg_ = nullptr; kv_ = nullptr; tiers_ = nullptr;
     report_.clear();
 }
@@ -394,12 +418,12 @@ uint64_t TierExec::entry_sum(const char* slot) const {
 }
 
 void TierExec::verify_note(const BlockHash& key, const char* slot) {
-    if (!verify_ || !leader_ || !slot) return;
+    if (!verify_ || !writes_rep_ || !slot) return;
     out_sum_[key] = entry_sum(slot);
 }
 
 void TierExec::verify_check(const BlockHash& key, const char* slot) {
-    if (!verify_ || !leader_ || !slot) return;
+    if (!verify_ || !writes_rep_ || !slot) return;
     auto it = out_sum_.find(key);
     if (it == out_sum_.end()) return;               /* never went out through this process */
     const uint64_t back = entry_sum(slot);
@@ -494,7 +518,7 @@ int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_
             if (out) {
                 /* The replicated window is the leader's to write; a verifying follower keeps its
                  * own gather beside the copy, indexed by the job's place in the pass. */
-                if (rep_bytes_ > 0 && leader_) push_seg(dev, host, rep_bytes_);
+                if (rep_bytes_ > 0 && writes_rep_) push_seg(dev, host, rep_bytes_);
                 if (verify_rep_ && vrep_)
                     push_seg(dev, vrep_ + (int64_t)(first + (size_t)k) * rep_bytes_, rep_bytes_);
                 if (own_bytes_ > 0) push_seg(dev + rep_bytes_, host + slot_off_, own_bytes_);
@@ -644,7 +668,7 @@ int TierExec::enqueue_copy(std::vector<TierJob>& jobs, RadStream compute, HostAr
             TIER_TRY(copy_runs(order_, (size_t)s, c, /*out=*/true, arena, nullptr, p2p_out),
                      p2p_out ? "the P2P copy to decode VRAM" : "the copy to host memory");
         }
-        st_.bytes_out += n * ((p2p_out || leader_) ? entry_bytes_ : own_bytes_);
+        st_.bytes_out += n * ((p2p_out || writes_rep_) ? entry_bytes_ : own_bytes_);
     }
 
     TIER_TRY(rad_event_record(ev_copy_, stream_), "marking the copy");
@@ -672,7 +696,7 @@ int TierExec::copy_state() {
     if (q > 0 && verify_) {
         for (const VerifyNote& v : verify_pending_) {
             if (v.host_slot < 0) continue;
-            if (leader_)
+            if (writes_rep_)
                 verify_note(v.key, (const char*)tiers_->arena().at(v.host_slot));
             else if (verify_rep_ && vrep_ && v.ord >= 0)
                 rep_sum_[v.key] = tier_fnv(vrep_ + v.ord * rep_bytes_, rep_bytes_);
@@ -914,6 +938,16 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
     ++st_.passes;
     st_.jobs += (int64_t)m;
     return st;
+}
+
+int TierExec::order_after(RadStream compute) {
+    if (!enabled_ || entry_bytes_ == 0 || !compute) return RAD_OK;
+    TIER_TRY(rad_dev_set(device_), "selecting the rank device");
+    TIER_TRY(device_init(), "taking the transfer stream");
+    if (compute == stream_) return RAD_OK;
+    TIER_TRY(rad_event_record(ev_compute_, compute), "ordering the restore after the step");
+    TIER_TRY(rad_event_wait(stream_, ev_compute_), "ordering the restore after the step");
+    return RAD_OK;
 }
 
 int TierExec::restore_state() {

@@ -24,6 +24,7 @@
 #include <map>
 #include <set>
 #include "build/startup.h"
+#include "device/before_start.h"   /* Brilliance: what a start took of its own allowance */
 #include "build/declare_meta.h"   /* Brilliance: the metadata a declare sees (--draft-hybrid-max) */
 #include "diag/diag.h"
 #include "mem/hostarena.h"
@@ -50,6 +51,10 @@
 #include "place/protect_gate.h"   /* BRT M2: the private last-copy protection opt-in */
 #include "ppc/wire.h"   /* Brilliance, PPC-1: the step and sampler messages */
 #include "ppc/ctl.h"    /* Brilliance, PPC-1: the job's control section (ppc4-engine) */
+#include "ppc/session.h" /* Brilliance, PPC-1: one model's life inside a job */
+#include "ppc/stats.h"
+#include "ppc/rows.h"   /* Brilliance, PPC-1: the rows the job's ranks hand each other */
+#include "ppc/loan.h"   /* Brilliance, PPC-1: the KV loan's offers and what a follower may hold */
 #include "ppc/advise.h" /* Brilliance, PPC-1 ppc6: the advisor's plan-only figures */
 
 #include <atomic>
@@ -88,10 +93,11 @@ void sweep_buffers_trim();
 class Kld;
 class StallWatch;
 namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; class FilterDriver;
-                class RestorationDriver; struct IPassDriver; }
+                class RestorationDriver; struct IPassDriver; class Replica; }
 namespace server { class Sink; class Front; class Server; class ChatTemplateBridge;
                    struct ServerOptions; }
 struct TierPump;
+struct PpcTier;
 struct TierJob;
 struct StepSlot;
 class ExpertStats;   /* place/xstats.h */
@@ -124,6 +130,9 @@ class Engine {
 #endif
     /* Only a direct PPC start owns a link here. Destroy it after all PPC readers and pins. */
     ppc::RankLink ppc_owned_link_;
+    /* The leader's session of this load. Destroyed after everything below: its close waits until
+     * every follower has given its card back, so an unloaded model is off every card. */
+    std::unique_ptr<ppc::Session> ppc_session_;
 public:
     friend struct EngineMemoryTestAccess;
     explicit Engine(Config cfg);
@@ -410,6 +419,7 @@ private:
      * in place each step. */
     std::vector<std::vector<KVStageRun>> stage_runs_;
     std::vector<std::vector<KVStageRun>> stage_copy_runs_;
+    std::vector<ppc::SecStageRun> seam_stage_runs_;   /* the same for a follower's record */
     /* The tiers' work in flight: the host-memory copies the transfer streams are running. */
     std::unique_ptr<TierPump> pump_;
     /* ---- disaggregated prefill (docs/DISAGG.md).
@@ -754,6 +764,17 @@ private:
      * time. Requests and unloads go to the table alone and never wait for a load's copy. */
     std::mutex                 lora_mu_;
     std::set<std::string>      lora_targets_;
+    /* One process a card (engine_lora.cpp). Every rank loads the startup adapters itself; from then on
+     * the leader asks the followers for each load and publishes the name when all have answered. */
+    bool                       lora_started_ = false;
+    std::set<uint64_t>         lora_job_modules_;      /* hashes; empty when every rank carries the same */
+    uint64_t                   lora_ask_id_ = 0;       /* under lora_mu_ */
+    std::thread                lora_follow_th_;        /* a follower's load, beside its step loop */
+    RadEvent                   lora_follow_ev_{};
+    int  lora_gather_modules();
+    int  lora_ask(int slot, const std::string& dir, uint64_t digest, std::string* err);
+    int  lora_follow(Rank& r, const ppc::SecLora& q, const std::string& dir);
+    void lora_follow_join();
     /* --host-headroom-mib in bytes: the host RAM startup leaves free for the system when it
      * pins host memory (engine_bringup.cpp). 4 GiB suits a busy server; a small host wants to
      * leave less to make room for its tiers, which is why it is a flag and not a constant. */
@@ -789,6 +810,7 @@ private:
      * memory, and the load may not use it until join_table_fills has joined it. */
     struct PendingTable {
         TableFill   fill;
+        const uint8_t* src = nullptr;
         std::string line;         /* "n-gram table ... <size>", the placement line's subject */
         void*       base = nullptr;
         int64_t     bytes = 0;
@@ -797,11 +819,27 @@ private:
         std::string id;           /* the share's id, with `shared` */
         bool        locked = false;
         bool        shared = false;
+        bool        once = false;   /* Brilliance: one section the whole job holds, filled by rank 0 */
+        bool        filled = false; /* Brilliance: its bytes were there already */
     };
+    /* Brilliance: copy_table's memory, `p->base`, with nothing read into it yet; and its release. */
+    int  reserve_table(const uint8_t* src, int64_t n, int64_t foff, bool card, PendingTable* p,
+                       std::string* why);
+    void release_table(PendingTable* p);
     /* Waits for every fill copy_table started, checks each, marks a shared file ready and releases
-     * what failed; logs one line per table. RAD_OK, or the first failure. */
-    int join_table_fills();
+     * what failed; logs one line per table. RAD_OK, or the first failure. Brilliance: `agree` false
+     * leaves the job's other ranks out of it: a load that is failing only joins its readers. */
+    int join_table_fills(bool agree = true);
     std::vector<PendingTable> pending_tables_;
+    /* Brilliance: the RAM copy --ngram-placement chose, for the job's admission (ppc_admit): what it
+     * adds to host memory once, and what each process pins of it (0 where only the host reads it). */
+    int64_t ngram_ram_bytes_ = 0, ngram_ram_pins_ = 0;
+    /* The same for one process's checks: the memory the copy will take, as pins or as locked memory. */
+    int64_t ngram_new_pins() const { return ngram_ram_pins_ ? ngram_ram_bytes_ : 0; }
+    int64_t ngram_new_locked() const { return ngram_ram_pins_ ? 0 : ngram_ram_bytes_; }
+    /* Brilliance: Available RAM from before this start took anything, for the host checks
+     * (device/before_start.h). Empty for any engine but a server's first. */
+    StartAllowance start_allowance_;
     /* An auto-chosen pinned copy failed: move every rank's n-gram gather to the host. */
     bool ngram_gather_to_host();
     /* The table copies: locked ones as [base, base + bytes), pinned ones as rad_dev_alloc
@@ -958,7 +996,7 @@ private:
     std::vector<std::unique_ptr<SeamLink>> seam_links_;   /* [rank]; rank 0's is null */
     uint64_t seam_records_ = 0, seam_bytes_ = 0;          /* for the stop line */
     /* Sections applied by followers, by tag, and sampler packets loaded (the stop line). */
-    std::atomic<uint64_t> seam_applied_[11]{};
+    std::atomic<uint64_t> seam_applied_[ppc::kSecTags]{};
     std::atomic<uint64_t> seam_packets_{0};
     std::atomic<uint64_t> seam_kinds_[7]{};
     int  seam_init();
@@ -981,6 +1019,8 @@ private:
                        std::vector<int32_t>* snap_slots);
     /* How long the leader waits for room in a follower's ring before it gives up on the job. */
     static constexpr uint32_t kPpcRingWaitMs = 600000;
+    /* How long it waits for the followers' last expert counts, once they have been told to stop. */
+    static constexpr int kStatsWaitMs = 10000;
     bool seam_follower(int index) const { return seam_ && index > 0; }
 
     /* Brilliance, PPC-1 stage ppc4-engine: a process-per-card child (cfg_.ppc_rank >= 0) holds ONE
@@ -995,6 +1035,9 @@ public:
      * stops the job (or it aborts). RAD_OK on a clean stop. */
     int follow();
     bool ppc_child() const { return cfg_.ppc_rank >= 0; }
+    /* A start that a peer's failure ended returns RAD_E_CANCELLED here; this is the peer's own
+     * error (out of memory, say), so that a caller's retry and report are one process's. */
+    int  ppc_start_error(int st) const;
 private:
     /* Private opt-in for protecting the last in-memory copy of each routed expert.
      * Decided once at the end of start(), after the model, the RAM store and the stagers are up
@@ -1019,16 +1062,85 @@ private:
     int ppc_agree_sum(const char* tag, int64_t* v);
     int ppc_agree_any(const char* tag, bool* v);
     int ppc_agree_all_true(const char* tag, bool* v);
-    /* The job's VRAM facts folded into one (the least room, the most cost), so every process
-     * resolves the split the threaded engine would resolve from every rank's facts. */
-    int ppc_fold_facts(std::vector<VramFacts>* facts);
+    /* The job's VRAM facts from this rank's one, so every process resolves the split one process
+     * resolves from every rank's: folded into one (the least room, the most cost) or, where the
+     * ranks' caches cost different amounts or each card is sized by its own memory, and `wfs` is
+     * given, every rank's own, `wfs` with them. */
+    int ppc_job_facts(std::vector<VramFacts>* facts, std::vector<WeightFootprint>* wfs);
+    /* The prefix cache's host tier. Its slot layout from every rank's shares of an entry's groups
+     * (TierExec::slot_layout); in one process, from ranks_. */
+    int ppc_tier_layout(PpcTier* t);
+    /* One switch for every rank: `*on` stays set only where it is set on all. The leader names each
+     * other rank that could not, and its reason (`why`, this rank's own). */
+    int ppc_tier_agree(const char* tag, bool* on, const std::string& why);
+    /* What this process pins for the host tier: --prefix-cache-mib, or in a job this rank's share of
+     * each slot (its shard and its own copy of the replicated groups), once the plan knows it. */
+    int64_t prefix_tier_pins() const {
+        return prefix_tier_pins_ >= 0 ? prefix_tier_pins_ : cfg_.prefix_cache_mib << 20;
+    }
+    int64_t prefix_tier_pins_ = -1;
+    /* Moving a batch on the followers' cards (engine_ppc.cpp). The leader sends the jobs, then reads
+     * each follower's answer from its status word; nothing is asked while a published pass still
+     * lacks the leader's share (ppc_may_wait), since a follower's stream could not then drain. */
+    bool ppc_may_wait(const char* what);
+    int  ppc_tier_send(uint16_t tag, const std::vector<TierJob>& jobs, size_t n, uint64_t batch,
+                       bool async);
+    int  ppc_tier_ask(uint32_t what, uint64_t number);
+    int  ppc_tier_wait(int f, std::atomic<uint64_t> ppc::RankStatus::*word, uint64_t number,
+                       uint32_t* jobs);
+    void ppc_restore(std::vector<TierJob>& jobs, bool async, std::vector<char>* ok);
+    int  ppc_drain_tiers();
+    /* Rank i's part of the copy, or of the async restore, that is out: 0 in flight, 1 landed,
+     * negative failed. `i` is a rank of the job, held here or not. */
+    int  tier_copy_state(size_t i, bool wait);
+    int  tier_restore_state(size_t i, uint32_t* jobs);
+    void ppc_tier_nudge(uint64_t now_ns);
+    uint64_t tier_copy_no_ = 0, tier_restore_no_ = 0, tier_drain_no_ = 0;   /* the leader's */
+    bool     tier_restore_sent_ = false;   /* the restore that is out went to the followers */
+    uint64_t tier_nudge_ns_ = 0;
+    /* A follower's half. */
+    int  follow_tier(Rank& r, const ppc::CmdSection& s);
+    void follow_tier_post(Rank& r, bool wait_copy);
+    std::vector<TierJob> follow_jobs_;     /* a batch over several sections, so far */
+    uint64_t follow_copy_no_ = 0, follow_restore_no_ = 0;
+    uint32_t follow_restored_ = 0;
+    bool     follow_copy_out_ = false, follow_restore_out_ = false;
+    void ppc_log_tier(const Rank& r) const;
+    /* --prefix-cache-save: every rank keeps its own shard in a file beside rank 0's, so a save or a
+     * load is good only when all of them are. Sent from the step loop's thread, or with no loop
+     * running; the wait may be on any thread. `*who` is the first rank that failed. */
+    int  ppc_prefix_send(bool load, const PrefixCache::SlotList& l);
+    int  ppc_prefix_wait(int* who);
+    int  ppc_prefix_write(const std::string& path, const PrefixCache::SaveSnapshot& snap,
+                          PrefixCache::FileStats* st);
+    int  follow_prefix_file(Rank& r, const ppc::CmdSection& s);
+    uint64_t             prefix_file_no_ = 0;   /* the leader's */
+    std::vector<int32_t> follow_slots_;         /* a list over several sections, so far */
+    std::thread          follow_file_;          /* a follower's file, beside its steps */
+    /* This rank's room beyond the card that sets the common split (card-headroom-mib), in MiB. */
+    int64_t ppc_card_spare_mib_ = 0;
     /* The leader: each follower's sampler window, from the agreement (set_peer_windows). */
     std::vector<VocabWindow> ppc_windows_;
     int  ppc_link_start();
+    int  ppc_session_open();
+    /* This load's session id, 0 for a job's own link (a bound launch) or none. */
+    uint32_t ppc_session_id() const;
+    /* A failure while serving: it ends the job, since a step may be lost inside a collective that
+     * other ranks wait in. Posted in the job's section, then the session's. Returns `err`. */
+    int  ppc_fault(int err, int step);
+    /* This rank is through with its steps. */
+    void ppc_leaving(bool failed);
     void ppc_gate_watch_start();
     ppc::GateWatch ppc_gate_watch_;
     /* After declare: every rank's program and kernel selection agree (audit CO8). */
     int  ppc_agree_program();
+    /* Before anything is declared: every rank opened the same files (the program, its plugins, the
+     * model and what goes with it). The ranks start separately, so a file replaced meanwhile would
+     * give one of them another version, which one process cannot have. */
+    int  ppc_agree_files();
+    /* At the link: every rank runs the same model, settings and environment; the first that does not is
+     * told what differs. */
+    int  ppc_agree_config();
     /* Brilliance (0.4.0, GitHub #5): every serving card's host link, timed at startup one card at a
      * time, a line a card and a warning on a card much slower than the fastest (diag/linkprobe.h).
      * Nothing when link-probe is off or on the host backend. */
@@ -1036,6 +1148,35 @@ private:
     /* The leader between steps (ppc5's leader_check): a follower's posted error or the job's
      * abort ends the step loop. */
     int  ppc_leader_check();
+    /* One rank's live counters, as the dashboard and the live view read them (engine_server.cpp). A
+     * follower answers the leader's asks with them (ppc/stats.h), so every field is an int64. */
+    struct RankLive {
+        int64_t played = 0, recorded = 0, audited = 0, issued_unkeyed = 0, issued_refused = 0,
+                issued_first = 0, dispatched = 0, unordered = 0;
+        int64_t ar_calls = 0, ar_bytes = 0;
+        int64_t h2d_bytes = 0, d2h_bytes = 0, ssd_reads = 0, ssd_bytes = 0, ram_weights = 0, ram_bytes = 0,
+                relaid_weights = 0, ssd_staging_bytes = 0, ssd_promoted_bytes = 0, ssd_deposits = 0,
+                ssd_deposit_bytes = 0, pool_evictions = 0, prefetched = 0, prefetch_bytes = 0,
+                staged_bytes = 0, promotions = 0, demotions = 0;
+        int64_t starved_slab = 0, starved_pool = 0, loan_changes = 0, recalls_kv = 0, recalls_arena = 0,
+                recalled_slots = 0, lent_bytes = 0, lent_capacity = 0, donated = 0, relocated = 0, stranded = 0;
+        int64_t stream_bytes = 0, routed = 0, routed_resident = 0;
+        int64_t units = 0, units_vram = 0, units_pinned = 0;
+        int64_t traffic = 0, ar_uncounted = 0;
+        int64_t to[Ctx::kTrafficRanks] = {};
+        int64_t route_calls[Ctx::kTrafficRoutes] = {}, route_bytes[Ctx::kTrafficRoutes] = {};
+        /* The leader's word on a follower's row: it gave these figures at some time, and it gave them
+         * for this ask rather than for an earlier one. */
+        int64_t answered = 1, fresh = 1;
+    };
+    static_assert(sizeof(RankLive) <= ppc::kStatFigures * sizeof(int64_t), "a rank's row holds them");
+    static RankLive rank_live(const Rank& r);
+    /* Every rank's, in rank order: this process's and, for a job's leader, its followers'. */
+    std::vector<RankLive> ranks_live();
+    /* The cards of ranks 1 and up of a job, read from their processes. Empty in one process. */
+    std::vector<ppc::CardRow> ppc_cards() const;
+    /* The fleet's word on this load, given to every rank (the leader has the fleet). */
+    int  ppc_fleet_word(int64_t* v, int n);
     /* A rank's position in ranks_ (its global index in one process, 0 in a job's rank process). */
     size_t pos_of(const Rank& r) const;
     /* The rank of this process with global index `index` (ranks_[index] in one process). */
@@ -1047,11 +1188,75 @@ private:
     /* A follower's replica of rank 0's builds: its own builder, fed by SPAN sections
      * (BatchBuilder::apply_span). */
     std::unique_ptr<BatchBuilder> fbuild_;
+    /* A generator's passes on a follower (gen/replica.h); the driver is in the leader alone. */
+    std::unique_ptr<gen::Replica> greplica_;
+    const RadBatch*               greplica_batch_ = nullptr;
+    int      gen_send(const RadBatch* b);          /* the staged pass, for every follower */
+    /* What each rank's program is: the same kind, the same pooled width. */
+    int      ppc_agree_kind();
     std::vector<uint8_t> span_buf_;     /* leader: the last build's SPAN section */
     /* The followers' share of a build: UPLOAD in one process, SPAN across processes. */
     int  seam_upload();
     /* The leader: after its step loop has ended, a STOP record to every follower. */
     void ppc_stop_followers();
+    /* The KV loan across the job (ppc/loan.h). The leader numbers its offers and sends the current
+     * one with every KV mark (seam_marks); a follower applies it and posts what its slab holds
+     * (follow_offer, follow_post). ppc_loan_held is the most any follower's slab can reach. */
+    ppc::LoanLeader   loan_;
+    ppc::LoanFollower loan_seen_;
+    void    seam_marks();
+    int64_t ppc_loan_held(int64_t mark) const;
+    void    follow_offer(Rank& r, int64_t offer, uint64_t seq);
+    void    follow_post(Rank& r);
+    /* An IDLE record: from it until the next record the followers fill their lent slots, as
+     * loan_tick's idle form does for the leader. Written once an idle spell and at a new offer. */
+    void     seam_idle();
+    bool     seam_idle_ = false;
+    uint64_t seam_idle_offer_ = 0;
+    /* A request needs lent blocks at once: every slab gives them up before this returns
+     * (KVManager::set_reclaim, under the scheduler's lock). RAD_E_FULL: the request waits. */
+    int ppc_take_back(int64_t tokens);
+    /* A follower's part of it, answered from its ring wait with every published record applied. */
+    int follow_take_back(Rank& r, int64_t tokens, uint64_t seq, int64_t* held);
+    /* True from a pass's record being written until the leader's rank thread has issued the
+     * leader's own share of it. While it is, a follower may be waiting in a collective for that
+     * share, so nothing here may wait for a follower: ppc_take_back checks it. */
+    std::atomic<bool> seam_open_{false};
+    /* What this rank's log says when it leaves. */
+    void ppc_log_moves(const Rank& r) const;
+    struct LoanLog { uint64_t offers = 0, take_backs = 0, fills = 0; int64_t most_held = 0;
+                     double wait_ms = 0; } loan_log_;
+    /* Every rank's expert ids, for xstats_open's map. */
+    int ppc_gather_ids(std::vector<std::vector<std::vector<int32_t>>>* ids);
+    /* Rows across the job (core/engine_rows.cpp, ppc/rows.h). The leader: `bytes` for buffer `to` of
+     * every follower, in as many pieces and records as they take. */
+    ppc::Rows rows_;
+    int  rows_open();
+    int  rows_take(Rank& r, const ppc::SecRows& p);   /* a follower's copy of one piece */
+    int  rows_send(ppc::RowsTo to, uint32_t arg, const void* src, int64_t bytes, int64_t at = 0);
+    int  rows_media();                                /* rows_send of the media the last build staged */
+    /* The logits rows a follower's card holds for the leader. keep_send asks for `ranges` of step
+     * `step` on the followers `want` names; kept_fetch reads them once the step has run, each
+     * follower's rows (its window wide) into `out`. RAD_E_NOMEM: a follower had no memory for them. */
+    int  keep_send(int32_t step, const std::vector<ppc::SecRange>& ranges, const std::vector<char>& want);
+    int  kept_fetch(int32_t step, int64_t n_rows, const std::vector<char>& want,
+                    std::vector<std::vector<float>>* out);
+    /* A follower's half: the rows it was asked to hold, copied ahead of its sampler. */
+    struct Kept {
+        std::vector<ppc::SecRange> ask;      /* the pass being issued; empty: none */
+        int32_t  step = -1;                  /* what `host` holds, with `st` how that went */
+        int      st = RAD_E_STATE;
+        float*   host = nullptr;             /* pinned */
+        int64_t  cap = 0, bytes = 0;
+        RadEvent ev{};
+    } kept_;
+    int  keep_issue(Rank& r, int32_t step);
+    int  kept_serve(const int64_t* args, int64_t* values);
+    void kept_free();
+    /* The leader's copy of every follower's scored rows, and who was asked for this step's. */
+    std::vector<std::vector<float>> score_peers_;
+    std::vector<char>               score_want_;
+    int32_t                         score_step_ = -1;
     /* A follower's view of one step: its batch from the last replica record. */
     const RadBatch* follower_batch() const;
     int  follow_apply(Rank& r, const ppc::CmdView& v, const uint8_t* rec, int64_t bytes);
@@ -1100,6 +1305,9 @@ private:
     /* How long a stop lets responses already handed out finish before the server ends them. */
     std::atomic<int64_t>          stop_drain_ms_{600000};
     VramBroker*                   broker_ = nullptr;
+    /* Brilliance: one of several models. A job's follower has no broker, so it goes by this. */
+    bool                          in_fleet_ = false;
+    int64_t                       fleet_margin_ = 0;   /* a follower's: the leader's broker's host_margin() */
     std::unique_lock<std::mutex>* bringup_lk_ = nullptr;   /* start()'s, while it runs */
     const int                     owner_;
     std::atomic<bool>             parked_{false};
@@ -1305,6 +1513,14 @@ private:
     RadEvent step_end_ = nullptr;
     /* The sampled ids' copy, ahead of the drafter's passes (collect_issue's `fence`). */
     RadEvent tok_end_ = nullptr;
+    /* Local completion events for unsynchronised prefill chunks (no sampled row, so collect_step
+     * does not wait on step_end_). Recorded on rank 0's stream and handed to Scheduler::
+     * step_finished(), which polls them non-blockingly so prefill_tps tracks real GPU completions
+     * and retires completed handles back here via reclaim_tps_events(). */
+    RadEvent prefill_ev_[Scheduler::kTpsPendingCap] = {};
+    RadEvent prefill_ev_free_[Scheduler::kTpsPendingCap] = {};
+    int      prefill_ev_free_n_ = 0;
+    void     reclaim_tps_events();
     /* Whether the ids may be read before the drafter's passes end: not in KL mode, whose scored
      * rows are read from the logits after collection, nor for an embedding program. */
     bool     early_ids_ = false;
@@ -1585,8 +1801,11 @@ private:
     void depth_log_stats(const char* when);
     int upload_couple_draws(size_t local, int n);
     int follow_couple_draws(size_t local, const uint8_t* data, int n);
-    /* `rows` are serial_row_ or block_row_ (Scheduler::SerialRow / BlockRow). */
-    template <class Row> int stage_couple_draws(const Row* rows, int n);
+    /* [local rank]: the step whose draws a follower last took (DRAWS), so a coupled pass that needs
+     * them is never run on an earlier step's. */
+    std::vector<int32_t> couple_draw_step_;
+    /* `rows` are serial_row_ or block_row_ (Scheduler::SerialRow / BlockRow), of step `step`. */
+    template <class Row> int stage_couple_draws(const Row* rows, int n, int step);
     int  bind_couple(uint64_t seq, int i, int done, bool drafted, int32_t card);
     /* One INFO line at the first coupled verify that completed: the step, the live requests whose
      * rows carried a bound state, the kernel and its domain. Read from the sampler's build
@@ -1673,6 +1892,7 @@ private:
     bool    tree_ = false;
     rad_buf tree_parents_ = 0;
     int     tree_compact(int rows);
+    int     tree_compact_on(Rank& rk, int rows);   /* one rank's, from its own build and pools */
     int  issue_block_drafter(int step, StepOut& so);
     int  finish_block_drafter(const StepOut& so);
     /* The block and proposal count this step's query pass runs at: the drafter's own, or its short
@@ -1751,6 +1971,8 @@ private:
      * while, so a run of prefill chunks does not refill and recall the slab between chunks. */
     int  arena_step(const RadBatch* b, bool ahead);
     void arena_tick(uint64_t now_ns);
+    /* One rank's share of arena_tick: the slab may fill what level `level` spares. */
+    void arena_lend(Rank& r, int level);
     int  arena_level(int64_t rows) const;
     std::vector<int64_t> arena_rows_;
     /* The span's shared level (Engine::probe_arena_levels): the rows of the level a step of one
@@ -1781,6 +2003,7 @@ private:
      * the budget read (vram_held_call), which the budget counted as already held. The settle check
      * takes the same figure, read again, off the card's free reading. */
     std::vector<int64_t> vram_hidden_;
+    int64_t vram_stayed_ = 0;   /* a rank process: the part of it that is the launch's first process (stayed_unseen) */
     /* Linear-state snapshot store: pinned host memory (or NVMe sparse file with a 2-slot pinned
      * staging ring when --checkpoint-dir is set), --checkpoint-slots slots, each holding every
      * rank's shard of one snapshot (KVManager::set_checkpoint_store). Off the card because no
@@ -1813,6 +2036,11 @@ private:
     std::unique_ptr<Kld> kld_;
     std::vector<float*>  kld_host_;
     std::vector<int64_t> kld_vocab0_, kld_width_, kld_pitch_; /* per rank read: logits columns & row stride */
+    /* PPC-1: the followers asked for each step's scored rows (empty: rank 0 holds every column),
+     * and what they sent. */
+    int  keep_kld_rows(const RadBatch* b, const StepOut& so);
+    std::vector<char>               kld_want_;
+    std::vector<std::vector<float>> kld_peers_;
     /* --calib-corpus, replacing run_server: the corpus, loaded before declare so the plugin is told
      * its token count (RadBuildCtx::calib_tokens), submitted as plain prefill requests. */
     int  run_calib();
@@ -1865,6 +2093,8 @@ private:
     int  cvec_slots_bringup(const std::string& file, const std::string& tried);
     int  cvec_write(int slot, const std::vector<float>& rows, std::string* err);
     int  cvec_copy(int slot, const std::vector<float>& rows, std::string* err);
+    int  cvec_send(int slot, const std::vector<float>& rows, std::string* err);   /* to every follower */
+    std::vector<float>             cvec_in_;      /* a follower's: the slot being received */
     CvecSlots::Writer cvec_writer() {
         return [this](int slot, const std::vector<float>& rows, std::string* err) {
             return cvec_write(slot, rows, err);
@@ -1933,7 +2163,16 @@ private:
      * stop, crediting what the ring still holds once the streams are drained. */
     int  xstats_open();
     void xstats_close();
+    /* --profile-ops during the run, every RADIANCE_PROFILE_EVERY steps. */
+    void profile_tick(Rank& r, int step);
     void rank_loop(int rank);
 };
+
+/* Run `fn` with active GPU steps paused on `cards` (for VMem remaps / unmaps from fleet code). */
+int run_with_card_pause(const std::vector<int>& cards, const std::function<int()>& fn);
+/* Run `fn` with active GPU steps paused on every active card (for process-wide KFD host pins / unpins). */
+int run_with_all_cards_pause(const std::function<int()>& fn);
+/* Run `fn` holding the per-card step gate on `cards` so concurrent VMem remaps wait for GPU copies. */
+int run_with_step_lock(const std::vector<int>& cards, const std::function<int()>& fn);
 
 }  /* namespace rad */

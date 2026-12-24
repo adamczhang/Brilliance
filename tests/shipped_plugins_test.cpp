@@ -19,6 +19,12 @@
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 using namespace rad;
 
@@ -178,6 +184,40 @@ TEST(every_built_plugin_dlopens_eagerly_with_rtld_now) {
 }
 
 #ifdef _WIN32
+/* The names a plugin imports from the host, delay-loaded (win/cmake/RadWindows.cmake). */
+static std::set<std::string> host_imports(void* handle) {
+    std::set<std::string> names;
+    const auto* base = reinterpret_cast<const unsigned char*>(handle);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
+    if (!dir.VirtualAddress) return names;
+    for (const auto* d = reinterpret_cast<const IMAGE_DELAYLOAD_DESCRIPTOR*>(base + dir.VirtualAddress);
+         d->DllNameRVA; ++d) {
+        if (std::strcmp(reinterpret_cast<const char*>(base + d->DllNameRVA), "brilliance_host.dll")) continue;
+        for (const auto* t = reinterpret_cast<const IMAGE_THUNK_DATA*>(base + d->ImportNameTableRVA);
+             t->u1.AddressOfData; ++t)
+            if (!IMAGE_SNAP_BY_ORDINAL(t->u1.Ordinal))
+                names.insert(reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + t->u1.AddressOfData)->Name);
+    }
+    return names;
+}
+
+/* A weak reference is never bound to a DLL's import, so `#pragma weak` on a host function leaves it
+ * null under every host with no error: both Glimmer plugins then keep a private draft head. */
+TEST(glimmer_imports_the_head_comparison) {
+    for (const char* name : { "museglimmer", "museglimmer_ktq" }) {
+        const std::string path = dir_of("architectures") + "/" + name + ".dll";
+        void* h = rad::plugin_dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        REQUIRE(h != nullptr);
+        const auto names = host_imports(h);
+        CHECK(names.count("rad_decl_weight") == 1);
+        if (!names.count("rad_same_bf16_matrix")) fprintf(stderr, "    %s does not import it\n", name);
+        CHECK(names.count("rad_same_bf16_matrix") == 1);
+        dlclose(h);
+    }
+}
+
 TEST(gguf_coder_kernels_are_isolated_from_default_discovery) {
     Registry stock;
     REQUIRE_OK(stock.load_dir(dir_of("kernels"), {}));
@@ -589,6 +629,39 @@ TEST(libr4d_qwen4_is_a_subset_of_libr4d_ranked_ahead_of_it) {
     const std::vector<const KernelRow*>* ar = r.rows_for("all_reduce");
     REQUIRE(ar != nullptr);
     for (const KernelRow* k : *ar) CHECK(k->plugin != "libr4d_qwen4");
+}
+
+/* Brilliance: libr4d_mesh (plugin/radiance-mesh) serves radiance-mesh's NemoChonk architecture from a plugin
+ * home of its own. It loads beside nano_r4d, which has rows for some of the same ops, and comes first: its
+ * gdp rows read `lower_bound` and its mqa_attn_sparse writes the fused int8 outputs, which nano_r4d's do not.
+ * The two schemas the shared table lacks come with it, and it holds no collective. */
+TEST(libr4d_mesh_ranks_ahead_and_brings_its_schemas) {
+#ifndef RAD_TEST_HAS_LIBR4D_MESH
+    SKIP("this build makes no libr4d_mesh");
+#endif
+    namespace fs = std::filesystem;
+    CHECK(!fs::exists(dir_of("kernels") + "/libr4d_mesh.dll") && !fs::exists(dir_of("kernels") + "/libr4d_mesh.so"));
+    const std::string mesh = home() + "/../radiance_home_mesh/kernels";
+    Registry r;
+    CHECK_OK(r.load_dirs({ mesh, dir_of("kernels") }, { "libr4d_mesh", "nano_r4d", "libr4d", "libref" }));
+    REQUIRE(r.plugin("libr4d_mesh") != nullptr);
+    REQUIRE(r.plugin("nano_r4d") != nullptr);
+    CHECK(r.plugin("libr4d_mesh")->order < r.plugin("nano_r4d")->order);
+    int own = 0;
+    for (const KernelRow& k : r.rows())
+        if (k.plugin == "libr4d_mesh") {
+            ++own;
+            CHECK(!k.collective);
+        }
+    CHECK_EQ(own, 20);
+    for (const char* op : { "wres_write_read_rmsnorm", "wres_write_read_rmsnorm_had_quant_i8g", "gdp_update",
+                            "gdp_chunk", "mqa_attn_sparse" }) {
+        CHECK(r.schema(op) != nullptr);
+        const std::vector<const KernelRow*>* rows = r.rows_for(op);
+        REQUIRE(rows != nullptr);
+        REQUIRE(!rows->empty());
+        CHECK_EQ(rows->front()->plugin, std::string("libr4d_mesh"));
+    }
 }
 
 #ifdef RAD_TEST_HAS_OPENCAST

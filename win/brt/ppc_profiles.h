@@ -111,7 +111,7 @@ inline bool arguments(const rad::fleet::ModelEntry& m, const Rule& r, const std:
     const bool dspark = r.family == Family::Ernie55Iq3rsDspark;
     std::vector<std::string> args{
         "--host", "127.0.0.1", "--port", "8000", "--kernels", r.kernels,
-        "--process-per-card", "--ppc-pin-limit-gib", "100", "--gpu-headroom-mib", "960",
+        "--process-per-card", "true", "--ppc-pin-limit-gib", "100", "--gpu-headroom-mib", "960",
         "--served-model-name", r.name
     };
     const std::string model = "models." + m.name;

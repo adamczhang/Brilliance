@@ -29,6 +29,8 @@
                       kernels: list names libr4d_ernie55, so no other model loads it
     share\radiance-qwen4\  RadianceQwen4's kernel library (kernels\libr4d_qwen4.dll, plugin\qwen4); serve.ps1
                       puts it ahead of share\radiance for a profile whose kernels: list names libr4d_qwen4
+    share\radiance-mesh\  radiance-mesh's NemoChonk architecture and kernels (architectures\mistrallarge5.dll,
+                      kernels\libr4d_mesh.dll, plugin\radiance-mesh), for a profile that names the mesh plugin
     share\doc\radiance\  LICENSE, NOTICE and the third-party licenses NOTICE names
     profiles\         the qualified YAML profiles (win\profiles)
     libexec\brilliance\  hfget.ps1, the Hugging Face fetcher a repo-id --model runs (with repo-aliases.json, renamed repositories),

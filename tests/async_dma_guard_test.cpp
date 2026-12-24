@@ -161,9 +161,10 @@ TEST(concurrent_streams_async_copies_and_event_waits_are_race_free) {
     CHECK_EQ(failures.load(), 0);
 }
 
-/* 4. Audit 51 / a93c1ef3: TpStepLock + TpCardPause concurrency contract under TSan.
- *    - Multiple TP=1 workers on card 0 may overlap inside shared TpStepLock({0}, true).
- *    - While a remapper holds TpCardPause({0}), ZERO workers may be active inside TpStepLock!
+/* 4. Audit 51 / a93c1ef3 / Bug #6: TpStepLock + TpCardPause concurrency contract under TSan.
+ *    - Per-card TpStepLock is exclusive for both TP=1 and TP>=2 so co-resident GPU queues never
+ *      overlap on the same card (preventing gfx1201 MES CWSR preemption hazards).
+ *    - While a remapper holds TpCardPause, ZERO workers may be active inside TpStepLock!
  *    - Overlapping multi-card TpStepLock({0, 1}) and TpCardPause({1, 0}) must never deadlock. */
 TEST(tp_step_lock_and_card_pause_exclude_vmem_remaps_under_concurrency) {
     TpGateActive g0({ 0 });
@@ -179,7 +180,8 @@ TEST(tp_step_lock_and_card_pause_exclude_vmem_remaps_under_concurrency) {
         workers.emplace_back([&] {
             for (int it = 0; it < 200 && !stop.load(std::memory_order_relaxed); ++it) {
                 TpStepLock lk({ 0 }, /*acquire=*/true);
-                active_on_0.fetch_add(1, std::memory_order_acq_rel);
+                if (active_on_0.fetch_add(1, std::memory_order_acq_rel) != 0)
+                    violations.fetch_add(1, std::memory_order_relaxed);
                 std::this_thread::yield();
                 active_on_0.fetch_sub(1, std::memory_order_acq_rel);
             }
@@ -189,7 +191,8 @@ TEST(tp_step_lock_and_card_pause_exclude_vmem_remaps_under_concurrency) {
     workers.emplace_back([&] {
         for (int it = 0; it < 150 && !stop.load(std::memory_order_relaxed); ++it) {
             TpStepLock lk({ 0, 1 }, /*acquire=*/true);
-            active_on_0.fetch_add(1, std::memory_order_acq_rel);
+            if (active_on_0.fetch_add(1, std::memory_order_acq_rel) != 0)
+                violations.fetch_add(1, std::memory_order_relaxed);
             std::this_thread::yield();
             active_on_0.fetch_sub(1, std::memory_order_acq_rel);
         }
@@ -212,9 +215,8 @@ TEST(tp_step_lock_and_card_pause_exclude_vmem_remaps_under_concurrency) {
     CHECK_EQ(violations.load(), 0);
 }
 
-/* 5. CardGate fairness: a continuous TP=2 exclusive step loop must not starve a TP=1 shared
- *    reader on a shared card, and tp_gate_contended() must report waiting TP=1 readers so TP=2
- *    yields pipelining promptly. */
+/* 5. CardGate FIFO fairness: a continuous TP=2 step loop must not starve a TP=1 waiter on a
+ *    shared card, and tp_gate_contended() must report waiting engines promptly. */
 TEST(tp_step_lock_does_not_starve_tp1_readers) {
     TpGateActive g0({ 0 });
     TpGateActive g1({ 0, 1 });
@@ -234,7 +236,7 @@ TEST(tp_step_lock_does_not_starve_tp1_readers) {
         }
     });
 
-    /* Wait until TP=2 has started stepping, then run 30 TP=1 shared turns against it. */
+    /* Wait until TP=2 has started stepping, then run 30 TP=1 turns against it. */
     while (tp2_turns.load(std::memory_order_relaxed) < 2) std::this_thread::yield();
 
     std::thread tp1([&] {
@@ -250,6 +252,94 @@ TEST(tp_step_lock_does_not_starve_tp1_readers) {
     tp2.join();
     CHECK_EQ(tp1_turns.load(), 30);
     CHECK(saw_contended.load());
+}
+
+/* 6. CardGate FIFO fairness between two TP=1 engines on the same card: a continuous TP=1 loop
+ *    must report tp_gate_contended({0}) when a peer TP=1 waits and never starve it. */
+TEST(tp_step_lock_fair_between_two_tp1_engines) {
+    TpGateActive g0({ 0 });
+    TpGateActive g1({ 0 });
+
+    std::atomic<bool> stop{ false };
+    std::atomic<bool> saw_contended{ false };
+    std::atomic<int>  a_turns{ 0 };
+    std::atomic<int>  b_turns{ 0 };
+
+    std::thread eng_a([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            TpStepLock lk({ 0 }, /*acquire=*/true);
+            a_turns.fetch_add(1, std::memory_order_relaxed);
+            if (tp_gate_contended({ 0 }))
+                saw_contended.store(true, std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    });
+
+    while (a_turns.load(std::memory_order_relaxed) < 2) std::this_thread::yield();
+
+    std::thread eng_b([&] {
+        for (int i = 0; i < 30; ++i) {
+            TpStepLock lk({ 0 }, /*acquire=*/true);
+            b_turns.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    });
+
+    eng_b.join();
+    stop.store(true, std::memory_order_relaxed);
+    eng_a.join();
+    CHECK_EQ(b_turns.load(), 30);
+    CHECK(saw_contended.load());
+}
+
+/* 7. Brilliance: a pause inside a pause on one thread is covered by the outer one. start() holds
+ *    TpCardPause around load_weights(), whose copy_table() takes its own around the n-gram table's
+ *    pin; the gate is a ticket lock, so with another model active the inner one waited for the outer
+ *    for good (Radiance 2.12.1). A plain nested pause here hangs the test on that code. */
+TEST(a_nested_card_pause_on_one_thread_does_not_wait_for_itself) {
+    TpGateActive g0({ 0 });
+    TpGateActive g1({ 0, 1 });
+    std::atomic<bool> stepped{ false };
+    std::thread step;
+    {
+        TpCardPause outer({ 0 });
+        {
+            TpCardPause inner({});
+            CHECK(inner.gates.empty());
+        }
+        step = std::thread([&] {
+            TpStepLock lk({ 0 }, /*acquire=*/true);
+            stepped.store(true, std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(!stepped.load(std::memory_order_acquire));   /* the outer pause still holds the card */
+    }
+    step.join();
+    CHECK(stepped.load());
+    TpCardPause again({});                                 /* the depth is back at zero */
+    CHECK_EQ(again.gates.size(), (size_t)2);
+}
+
+/* 8. Brilliance: a pause that found no active card holds nothing, so it must not stand in for a
+ *    nested one: a model that starts serving in between is then paused by the inner pause. */
+TEST(a_card_pause_that_locked_nothing_does_not_cover_a_nested_one) {
+    TpCardPause outer({ 0 });
+    CHECK(outer.gates.empty());
+    TpGateActive serving({ 0 });
+    std::atomic<bool> stepped{ false };
+    std::thread step;
+    {
+        TpCardPause inner({});
+        CHECK_EQ(inner.gates.size(), (size_t)1);
+        step = std::thread([&] {
+            TpStepLock lk({ 0 }, /*acquire=*/true);
+            stepped.store(true, std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(!stepped.load(std::memory_order_acquire));
+    }
+    step.join();
+    CHECK(stepped.load());
 }
 
 RAD_TEST_MAIN()

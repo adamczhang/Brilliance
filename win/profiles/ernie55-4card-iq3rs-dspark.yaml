@@ -3,10 +3,10 @@
 #
 #   num-speculative-tokens: 7     DSpark proposes one block of seven tokens a step (the only depth the
 #                                 ernie55 plugin runs); the target verifies the block in the same step.
-#   draft-window: adaptive        the verify window follows the measured acceptance. Not yet measured in
-#                                 one process; one process a card measured it faster than the fixed
-#                                 window (81.0 against 76.6 tok/s on IQ3R-S, 49 against 45 on MXFP4).
-#                                 The figures below are the fixed window's. The verify accepts only
+#   draft-window: adaptive        the verify window follows measured acceptance.
+#                                 On three 5K prompts, moving experts gave 96.37 tok/s
+#                                 median versus 68.53 with fixed placement. Older tests
+#                                 below used a fixed window. The verify accepts only
 #                                 what its own greedy pass takes; a wide verify step can still word an
 #                                 answer differently from drafting off (SUPPORT.md, known issue 5).
 #   shard-trunk: on, shard-attn: on
@@ -28,18 +28,17 @@
 # brilliance-fetch: gostar77/ernie-5.5-flash-iq8r-dspark-radiance c5ed006bd22b94e3162513807f0399b931117da0 ernie55-iq3rs-iq8r-h8-dspark-experimental.rad
 #
 # The layout is ernie55-4card's (four cards, TP4, expert_tiered, hot-first expert profile);
-# The figures below were measured in its -b32 layout (memory: card-headroom-mib: {3: 1120}, the fourth card,
+# The figures below were measured in a test layout (memory: card-headroom-mib: {3: 1120}, the fourth card,
 # bus 32 on the test machine, keeping about 1 GiB more free; that variant was removed in 0.4.1). The IQ3R-S experts are smaller than the release's MXFP4, so nearly all of
 # them stay on the cards: about 24.6 GiB of routed experts a card, 0.45-1.44 GiB a rank in the pinned pool,
-# none in the RAM store or read from the drive. The RAM store and pool sizes are ernie55-4card-b32's, as
-# measured.
+# none in the RAM store or read from the drive. The RAM store and pool sizes are the same as in ernie55-4card.
 #
 # Quality against the MXFP4 container (2026-12-06, 20 greedy prompts: chat, code, GSM8K-style, a tool call,
 # French, Chinese): greedy text identical on 4 of 20, the rest diverging at tokens 0-111 with small
 # log-probability gaps before the split (top-5 overlap 0.77-0.90); every checkable answer correct on both
 # (arithmetic, 6 word problems, the tool call's arguments identical).
 #
-# Measured on the test machine in the -b32 layout (2026-12-06, a Brilliance 0.4.1 development build,
+# Measured on the test machine in the test layout (2026-12-06, a Brilliance 0.4.1 development build,
 # -20% / -50 mV / 2518 MHz, four cards; the golden 8 greedy, server timings): decode 76.6
 # tok/s (3.25 tokens a step at 42.5 ms, 32% of drafts accepted) against 63.3 with drafting off and 28.9 for
 # the MXFP4 container; prefill 1,276 / 1,245 tok/s at 2K / 8K; the fourth card peaked at 29.67 GiB; the lowest
@@ -73,7 +72,8 @@ models:
     draft-window: adaptive
     shard-trunk: on
     shard-attn: on
-    deterministic: true
+    # Move experts with demand. Set true for fixed placement.
+    deterministic: false
     prefill-stage: on
     expert-profile: ernie55-expert-profile.json
     # weight-prefetch off: the setting this profile was checked with, as the other host-tiered profiles; not measured for this model.

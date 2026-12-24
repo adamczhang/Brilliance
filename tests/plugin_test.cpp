@@ -221,13 +221,13 @@ TEST(the_reference_library_sorts_last_with_no_hierarchy) {
 #ifdef _WIN32
 TEST(windows_sdk_refusals_precede_all_metadata_and_release_the_module) {
     const struct { const char* variant; const char* reason; } cases[] = {
-        {"vanilla", "reports Radiance ABI 52 but lacks brl_plugin_sdk_v1"},
-        {"untagged", "reports Radiance ABI 52 but lacks brl_plugin_sdk_v1"},
+        {"vanilla", "reports Radiance ABI 53 but lacks brl_plugin_sdk_v1"},
+        {"untagged", "reports Radiance ABI 53 but lacks brl_plugin_sdk_v1"},
         {"magic", "invalid Brilliance SDK magic"},
         {"short", "Brilliance SDK descriptor is 12 bytes; expected 28"},
-        {"probe", "RadArchProbe is 192 bytes; expected 208"},
+        {"probe", "RadArchProbe is 192 bytes; expected 216"},
         {"batch", "RadBatch is 552 bytes; expected 576"},
-        {"padding", "fingerprint 9590ed9d8b3fea05, this engine's 22b3adddab06a1cf"}
+        {"padding", "fingerprint 9590ed9d8b3fea05, this engine's 5488a4a0ed44592a"}
     };
     for (const auto& fixture : cases) {
         const std::string path = kernels_dir() + "/sdk/radtest_" + fixture.variant + ".dll";
@@ -242,7 +242,7 @@ TEST(windows_sdk_refusals_precede_all_metadata_and_release_the_module) {
         const std::string error = errs(registry);
         CHECK(has(error, path));
         CHECK(has(error, fixture.reason));
-        CHECK(has(error, "need Brilliance SDK ABI 2 (Radiance 52)"));
+        CHECK(has(error, "need Brilliance SDK ABI 2 (Radiance 53)"));
         CHECK(has(error, "Rebuild with this engine's Windows SDK or remove this DLL."));
         std::vector<PluginOptionSchema> options;
         CHECK_EQ(registry.scan_options({kernels_dir() + "/sdk"}, {}, &options), RAD_E_ABI);

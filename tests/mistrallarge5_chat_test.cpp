@@ -183,6 +183,23 @@ TEST(mistrallarge5_template_renders_settings_and_effort_levels) {
                          "[INST]Hi\n\nthere[/INST]"));
 }
 
+/* The server converts each image to a marker before chat rendering. The processor
+ * expands each surviving marker into [IMG], [IMG_BREAK] and [IMG_END] tokens. */
+TEST(mistrallarge5_template_keeps_image_markers_in_user_and_tool_content) {
+    const json history = json::parse(R"([
+      {"role":"user","content":[{"type":"media_marker","text":"<__media__>"},
+          {"type":"text","text":"Compare"},{"type":"media_marker","text":"<__media__>"}]},
+      {"role":"assistant","content":"","tool_calls":[
+        {"id":"a","type":"function","function":{"name":"ping","arguments":"{}"}}]},
+      {"role":"tool","tool_call_id":"a","content":[{"type":"media_marker","text":"<__media__>"},
+          {"type":"text","text":"Result"}]}
+    ])");
+    const std::string got = render(history, tools(), ChatOptions{});
+    CHECK(got.ends_with("[INST]<__media__>Compare<__media__>[/INST]"
+                        "[TOOL_CALLS]ping[ARGS]{}</s>"
+                        "[TOOL_RESULTS]<__media__>Result[/TOOL_RESULTS]"));
+}
+
 TEST(mistrallarge5_template_matches_mistral_common_for_tools_history) {
     const json history = json::parse(R"([
       {"role":"system","content":"Use tools."},

@@ -1,8 +1,15 @@
 set(BRL_PPC_SOURCES
   ppc/advise.cpp
+  ppc/auto.cpp
+  ppc/choose.cpp
   ppc/ctl.cpp
   ppc/job.cpp
   ppc/life.cpp
+  ppc/load_share.cpp
+  ppc/refusals.cpp
+  ppc/rows.cpp
+  ppc/session.cpp
+  ppc/stats.cpp
   ppc/supervise.cpp
   ppc/wire.cpp)
 list(TRANSFORM BRL_PPC_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")

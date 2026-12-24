@@ -180,6 +180,58 @@ float ref_sumsq_vec8(const std::vector<uint16_t>& row, int n, int lanes = 256) {
     return tot;
 }
 
+uint16_t h_f2f16(float f) {
+    const __fp16 h = (__fp16)f;
+    uint16_t u = 0;
+    std::memcpy(&u, &h, 2);
+    return u;
+}
+float h_f162f(uint16_t u) {
+    __fp16 h{};
+    std::memcpy(&h, &u, 2);
+    return (float)h;
+}
+int f16_ulp(uint16_t a, uint16_t b) {
+    auto ord = [](uint16_t x) -> int {
+        return (x & 0x8000u) ? -(int)(x & 0x7fffu) : (int)(x & 0x7fffu);
+    };
+    return std::abs(ord(a) - ord(b));
+}
+/* Exact host simulation of r4d_rotate128_bf16_x4 / ktqi rotate128_math:
+ * _Float16 product rounding before 7-stage radix-2 FWHT (s=1,2,4,8,16,32,64) * 1/sqrt(128) -> f16. */
+void ref_rotate128_bf16_row(const uint16_t* x_bf16, const uint16_t* suh_f16, int K, uint16_t* out_f16) {
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    for (int blk = 0; blk < K; blk += 128) {
+        float v[128];
+        for (int i = 0; i < 128; ++i) {
+            const float xf = h_bf2f(x_bf16[blk + i]);
+            const float sf = h_f162f(suh_f16[blk + i]);
+            v[i] = h_f162f(h_f2f16(xf * sf));
+        }
+        for (int s = 1; s < 128; s <<= 1) {
+            for (int base = 0; base < 128; base += (s << 1)) {
+                for (int j = 0; j < s; ++j) {
+                    const float a = v[base + j];
+                    const float b = v[base + j + s];
+                    v[base + j]     = a + b;
+                    v[base + j + s] = a - b;
+                }
+            }
+        }
+        for (int i = 0; i < 128; ++i)
+            out_f16[blk + i] = h_f2f16(v[i] * kInvSqrt128);
+    }
+}
+RadTensor make_t2_pitched(void* p, uint32_t dt, int64_t r, int64_t c, int64_t pitch) {
+    RadTensor t{};
+    t.data = p;
+    t.dtype = dt;
+    t.rank = 2;
+    t.shape[0] = r; t.shape[1] = c;
+    t.stride[0] = pitch; t.stride[1] = 1;
+    return t;
+}
+
 RadTensor make_t2(void* p, uint32_t dt, int64_t r, int64_t c) {
     RadTensor t{};
     t.data = p;
@@ -1061,15 +1113,18 @@ void test_attn_kernels(void* dl) {
         { "muse_attn_paged_gate_h128_gqa16_i8",        16, 2, 1, 16, 128,   0, 1, 1, 1, 0, 0 },
         { "muse_attn_paged_gate_h128_gqa16_i8",        16, 2, 1, 16, 512,   0, 1, 1, 1, 0, 2 },
         { "muse_attn_paged_gate_h128_gqa16_i8",        16, 1, 4, 16, 192,  64, 1, 1, 1, 0, 2 },
-        /* Non-gated stock attn_paged overrides (gqa=16 full/window + gqa=8 TP4 scalar/WMMA). */
-        { "muse_attn_paged_h128_gqa16_bf16",           16, 1, 1, 16, 128,   0, 1, 0, 0, 0, 2 },
-        { "muse_attn_paged_h128_gqa16_i8",             16, 2, 1, 16, 128,   0, 1, 1, 0, 0, 2 },
+        /* Non-gated stock attn_paged overrides (gqa=16 full q_len>=17 / window + gqa=8 TP4 scalar/WMMA). */
+        { "muse_attn_paged_h128_gqa16_bf16",           16, 1, 1, 17, 128,   0, 1, 0, 0, 0, 2 },
+        { "muse_attn_paged_h128_gqa16_i8",             16, 2, 1, 17, 128,   0, 1, 1, 0, 0, 2 },
         { "muse_attn_paged_h128_gqa16w_bf16",          16, 1, 1, 16, 128,  64, 1, 0, 0, 0, 2 },
         { "muse_attn_paged_h128_gqa16w_i8",            16, 2, 1, 16, 128,  64, 1, 1, 0, 0, 2 },
-        { "muse_attn_paged_h128_gqa8_bf16",             8, 1, 1, 16,  96,  64, 1, 0, 0, 0, 0 },
-        { "muse_attn_paged_h128_gqa8_bf16",             8, 1, 1, 16,  96,  64, 1, 0, 0, 0, 2 },
+        { "muse_attn_paged_h128_gqa8_bf16",             8, 1, 1, 16,  96,   0, 1, 0, 0, 0, 0 },
+        { "muse_attn_paged_h128_gqa8_bf16",             8, 1, 1, 16,  96,   0, 1, 0, 0, 0, 2 },
+        { "muse_attn_paged_h128_gqa8w_bf16",            8, 1, 1, 16,  96,  64, 1, 0, 0, 0, 0 },
+        { "muse_attn_paged_h128_gqa8w_bf16",            8, 1, 1, 16,  96,  64, 1, 0, 0, 0, 2 },
         { "muse_attn_paged_h128_gqa8_i8",               8, 1, 1, 16, 128,   0, 1, 1, 0, 0, 0 },
         { "muse_attn_paged_h128_gqa8_i8",               8, 1, 1, 16, 128,   0, 1, 1, 0, 0, 2 },
+        { "muse_attn_paged_h128_gqa8w_i8",              8, 1, 1, 16, 128,  64, 1, 1, 0, 0, 2 },
         /* Gated TP4 gqa=8 (scalar + WMMA: qlen=1, 16, batched c=4) and DFlash-2 tree verify. */
         { "muse_attn_paged_gate_h128_gqa8_bf16",        8, 1, 1, 16,  96,  64, 1, 0, 1, 0, 0 },
         { "muse_attn_paged_gate_h128_gqa8_bf16",        8, 1, 1,  1, 256,   0, 1, 0, 1, 0, 2 },
@@ -1290,6 +1345,546 @@ void test_attn_kernels(void* dl) {
                     tc.kname, tc.n_seq, tc.ctx, tc.wmma_mode, max_abs);
     }
     unsetenv("R4D_MUSE_ATTN_WMMA");
+}
+
+void test_attn_gate_rot_kernels(void* dl) {
+    struct RCase {
+        const char* rot_kname;
+        const char* base_kname;
+        int gqa, kvh, n_seq, qlen, ctx, window, kv8, tree, wmma_mode;
+    };
+    const RCase cases[] = {
+        /* n_split=1 scalar, n_split=1 WMMA, and n_split>1 merge (long ctx=2048), plus tree_rot. */
+        { "muse_attn_paged_gate_rot_h128_gqa16_bf16",      "muse_attn_paged_gate_h128_gqa16_bf16",      16, 1, 1, 16,   96,  64, 0, 0, 0 },
+        { "muse_attn_paged_gate_rot_h128_gqa16_bf16",      "muse_attn_paged_gate_h128_gqa16_bf16",      16, 1, 1, 16,   96,  64, 0, 0, 2 },
+        { "muse_attn_paged_gate_rot_h128_gqa16_bf16",      "muse_attn_paged_gate_h128_gqa16_bf16",      16, 1, 1, 16, 2048,   0, 0, 0, 2 },
+        { "muse_attn_paged_gate_rot_h128_gqa16_i8",        "muse_attn_paged_gate_h128_gqa16_i8",        16, 2, 1, 16,  128,   0, 1, 0, 2 },
+        { "muse_attn_paged_gate_rot_h128_gqa16_i8",        "muse_attn_paged_gate_h128_gqa16_i8",        16, 1, 1, 16, 2048,   0, 1, 0, 2 },
+        { "muse_attn_paged_gate_rot_h128_gqa8_bf16",       "muse_attn_paged_gate_h128_gqa8_bf16",        8, 1, 1,  1,   96,   0, 0, 0, 2 },
+        { "muse_attn_paged_gate_rot_h128_gqa8_bf16",       "muse_attn_paged_gate_h128_gqa8_bf16",        8, 1, 1, 16,   96,  64, 0, 0, 0 },
+        { "muse_attn_paged_gate_rot_h128_gqa8_bf16",       "muse_attn_paged_gate_h128_gqa8_bf16",        8, 1, 1, 16, 2048,   0, 0, 0, 2 },
+        { "muse_attn_paged_gate_rot_h128_gqa8_i8",         "muse_attn_paged_gate_h128_gqa8_i8",          8, 1, 2, 16,  192,  64, 1, 0, 2 },
+        { "muse_attn_paged_gate_tree_rot_h128_gqa16_bf16", "muse_attn_paged_gate_tree_h128_gqa16_bf16", 16, 1, 1, 17,   81,  64, 0, 1, 2 },
+        { "muse_attn_paged_gate_tree_rot_h128_gqa16_i8",   "muse_attn_paged_gate_tree_h128_gqa16_i8",   16, 1, 1, 17, 1024,   0, 1, 1, 2 },
+        { "muse_attn_paged_gate_tree_rot_h128_gqa8_bf16",  "muse_attn_paged_gate_tree_h128_gqa8_bf16",   8, 1, 1, 17,   81,  64, 0, 1, 2 },
+        { "muse_attn_paged_gate_tree_rot_h128_gqa8_i8",    "muse_attn_paged_gate_tree_h128_gqa8_i8",     8, 1, 1, 17,   81,   0, 1, 1, 0 },
+    };
+    constexpr int hd = 128, bs = 16;
+
+    for (const RCase& tc : cases) {
+        setenv("R4D_MUSE_ATTN_WMMA", tc.wmma_mode == 2 ? "2" : "0", 1);
+        const RadKernelInfo* kr = find_kernel_by_name(dl, tc.rot_kname);
+        const RadKernelInfo* kb = find_kernel_by_name(dl, tc.base_kname);
+        assert(kr && kr->launch && kr->scratch && kb && kb->launch && kb->scratch);
+
+        const int qh = tc.kvh * tc.gqa;
+        const int K = qh * hd;
+        const int out_pitch = K + 128;  /* wider shared aq_f16 pitch (% 8 == 0) */
+        const int total_q = tc.n_seq * tc.qlen;
+        const int nblk_seq = (tc.ctx + bs - 1) / bs;
+        const int nblk = tc.n_seq * nblk_seq;
+        const int row_e = tc.kv8 ? (2 * hd + 4) : (2 * hd);
+        const size_t elem_b = tc.kv8 ? 1 : 2;
+
+        std::vector<uint16_t> hq((size_t)total_q * K), hgt((size_t)total_q * K), hsuh((size_t)K);
+        for (auto& v : hq)   v = h_f2bf(rndf(0.7f));
+        for (auto& v : hgt)  v = h_f2bf(rndf(1.5f));
+        for (auto& v : hsuh) v = h_f2f16((xrnd() & 1u) ? 1.0f : -1.0f);
+
+        std::vector<uint8_t> hkv((size_t)nblk * tc.kvh * bs * row_e * elem_b, 0);
+        std::vector<int32_t> hbt((size_t)tc.n_seq * nblk_seq);
+        for (int s = 0; s < tc.n_seq; ++s)
+            for (int b = 0; b < nblk_seq; ++b)
+                hbt[(size_t)s * nblk_seq + b] = nblk - 1 - (s * nblk_seq + b);
+        for (int s = 0; s < tc.n_seq; ++s) {
+            for (int p = 0; p < tc.ctx; ++p) {
+                const int blk = hbt[(size_t)s * nblk_seq + (p / bs)], off = p % bs;
+                for (int kh = 0; kh < tc.kvh; ++kh) {
+                    const size_t r0 = (((size_t)blk * tc.kvh + kh) * bs + off) * row_e;
+                    if (!tc.kv8) {
+                        uint16_t* dst = reinterpret_cast<uint16_t*>(hkv.data()) + r0;
+                        for (int d = 0; d < 2 * hd; ++d) dst[d] = h_f2bf(rndf(0.8f));
+                    } else {
+                        uint8_t* dst = hkv.data() + r0;
+                        for (int d = 0; d < 2 * hd; ++d) dst[d] = (uint8_t)(int8_t)((int)(xrnd() % 201) - 100);
+                        const uint16_t sc = h_f2f16(0.008f);
+                        std::memcpy(dst + 2 * hd, &sc, 2);
+                        std::memcpy(dst + 2 * hd + 2, &sc, 2);
+                    }
+                }
+            }
+        }
+        std::vector<int32_t> htpar((size_t)total_q, -1), hsu((size_t)tc.n_seq, tc.ctx), hcu((size_t)tc.n_seq + 1, 0);
+        for (int s = 0; s < tc.n_seq; ++s) {
+            hcu[(size_t)(s + 1)] = (s + 1) * tc.qlen;
+            for (int r = 1; r < tc.qlen; ++r) htpar[(size_t)s * tc.qlen + r] = (r - 1) / 2;
+        }
+
+        const int64_t sb = kr->scratch(nullptr);
+        uint16_t *dq = nullptr, *dgt = nullptr, *dsuh = nullptr, *dbase = nullptr, *drot = nullptr;
+        uint8_t* dkv = nullptr;
+        int32_t *dbt = nullptr, *dsu = nullptr, *dcu = nullptr, *dtp = nullptr;
+        void* dscr = nullptr;
+        HIP_CHECK(hipMalloc(&dq, hq.size() * 2));
+        HIP_CHECK(hipMalloc(&dgt, hgt.size() * 2));
+        HIP_CHECK(hipMalloc(&dsuh, hsuh.size() * 2));
+        HIP_CHECK(hipMalloc(&dbase, hq.size() * 2));
+        HIP_CHECK(hipMalloc(&drot, (size_t)total_q * out_pitch * 2));
+        HIP_CHECK(hipMalloc(&dkv, hkv.size()));
+        HIP_CHECK(hipMalloc(&dbt, hbt.size() * 4));
+        HIP_CHECK(hipMalloc(&dsu, hsu.size() * 4));
+        HIP_CHECK(hipMalloc(&dcu, hcu.size() * 4));
+        HIP_CHECK(hipMalloc(&dtp, htpar.size() * 4));
+        HIP_CHECK(hipMalloc(&dscr, (size_t)sb));
+        HIP_CHECK(hipMemcpy(dq, hq.data(), hq.size() * 2, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dgt, hgt.data(), hgt.size() * 2, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dsuh, hsuh.data(), hsuh.size() * 2, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dkv, hkv.data(), hkv.size(), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dbt, hbt.data(), hbt.size() * 4, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dsu, hsu.data(), hsu.size() * 4, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dcu, hcu.data(), hcu.size() * 4, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dtp, htpar.data(), htpar.size() * 4, hipMemcpyHostToDevice));
+
+        /* 1. Run base muse_attn_paged_gate[_tree] to get exact GPU BF16 gated attention output. */
+        RadParam pb[] = {
+            RAD_INT("q_len", tc.qlen), RAD_INT("head_dim", hd), RAD_INT("gqa", tc.gqa),
+            RAD_INT("block_size", bs), RAD_INT("causal", 1), RAD_INT("window", tc.window),
+            RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", tc.kv8 ? "i8" : "bf16"),
+            RAD_INT("max_ctx", tc.ctx), RAD_INT("n_head", qh), RAD_INT("max_seqs", tc.n_seq),
+            RAD_INT("chain", 0),
+        };
+        RadTensor tb[10] = {};
+        tb[0] = make_t2(dq, RAD_BF16, total_q, K);
+        tb[1] = make_t4(dkv, tc.kv8 ? RAD_I8 : RAD_BF16, nblk, tc.kvh, bs, row_e);
+        tb[2] = make_t2(dbt, RAD_I32, tc.n_seq, nblk_seq);
+        tb[3] = make_t1(dsu, RAD_I32, tc.n_seq);
+        tb[6] = make_t1(dcu, RAD_I32, tc.n_seq + 1);
+        tb[7] = make_t2(dgt, RAD_BF16, total_q, K);
+        tb[8] = make_t2(dbase, RAD_BF16, total_q, K);
+        if (tc.tree) tb[9] = make_t1(dtp, RAD_I32, total_q);
+        RadArgs ab{};
+        ab.p = pb; ab.n_p = 12; ab.t = tb; ab.n_t = tc.tree ? 10 : 9;
+        ab.scratch = dscr; ab.scratch_bytes = sb;
+        assert(kb->launch(&ab, nullptr) == RAD_OK);
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<uint16_t> hbase(hq.size()), ref_rot(hq.size());
+        HIP_CHECK(hipMemcpy(hbase.data(), dbase, hbase.size() * 2, hipMemcpyDeviceToHost));
+        for (int row = 0; row < total_q; ++row)
+            ref_rotate128_bf16_row(&hbase[(size_t)row * K], hsuh.data(), K, &ref_rot[(size_t)row * K]);
+
+        /* 2. Run fused muse_attn_paged_gate[_tree]_rot with chain=0 and chain=1 into wider pitch. */
+        std::vector<uint16_t> out_rot[2];
+        for (int ch = 0; ch <= 1; ++ch) {
+            HIP_CHECK(hipMemset(drot, 0x5A, (size_t)total_q * out_pitch * 2));
+            pb[11] = RAD_INT("chain", ch);
+            RadTensor tr[11] = {};
+            for (int i = 0; i < 8; ++i) tr[i] = tb[i];
+            tr[8] = make_t2_pitched(drot, RAD_F16, total_q, out_pitch, out_pitch);
+            if (tc.tree) {
+                tr[9]  = make_t1(dtp, RAD_I32, total_q);
+                tr[10] = make_t2(dsuh, RAD_F16, 1, K);
+            } else {
+                tr[9]  = make_t2(dsuh, RAD_F16, 1, K);
+            }
+            RadArgs ar{};
+            ar.p = pb; ar.n_p = 12; ar.t = tr; ar.n_t = tc.tree ? 11 : 10;
+            ar.scratch = dscr; ar.scratch_bytes = sb;
+            assert(kr->launch(&ar, nullptr) == RAD_OK);
+            HIP_CHECK(hipDeviceSynchronize());
+            out_rot[ch].resize((size_t)total_q * out_pitch);
+            HIP_CHECK(hipMemcpy(out_rot[ch].data(), drot, out_rot[ch].size() * 2, hipMemcpyDeviceToHost));
+        }
+        assert(out_rot[0] == out_rot[1]);
+        int max_u = 0;
+        float max_abs = 0.0f;
+        for (int row = 0; row < total_q; ++row) {
+            for (int c = 0; c < K; ++c) {
+                const uint16_t got = out_rot[0][(size_t)row * out_pitch + c];
+                const uint16_t ref = ref_rot[(size_t)row * K + c];
+                max_u = std::max(max_u, f16_ulp(got, ref));
+                max_abs = std::fmax(max_abs, std::fabs(h_f162f(got) - h_f162f(ref)));
+            }
+            /* Guard columns past K must stay untouched (0x5A5A). */
+            for (int c = K; c < out_pitch; ++c)
+                assert(out_rot[0][(size_t)row * out_pitch + c] == 0x5A5Au);
+        }
+        assert(max_u <= 1 || max_abs < 1e-3f);
+        HIP_CHECK(hipFree(dq)); HIP_CHECK(hipFree(dgt)); HIP_CHECK(hipFree(dsuh));
+        HIP_CHECK(hipFree(dbase)); HIP_CHECK(hipFree(drot)); HIP_CHECK(hipFree(dkv));
+        HIP_CHECK(hipFree(dbt)); HIP_CHECK(hipFree(dsu)); HIP_CHECK(hipFree(dcu));
+        HIP_CHECK(hipFree(dtp)); HIP_CHECK(hipFree(dscr));
+        std::printf("  [OK] %s ctx=%4d wmma=%d chain_eq=1 max_f16_ulp=%d max_abs=%.2e\n",
+                    tc.rot_kname, tc.ctx, tc.wmma_mode, max_u, max_abs);
+    }
+    unsetenv("R4D_MUSE_ATTN_WMMA");
+}
+
+void test_sandwich_norm_rot(void* dl) {
+    const RadKernelInfo* kn = find_kernel_by_name(dl, "muse_sandwich_norm_rot_bf16");
+    assert(kn && kn->launch);
+    const float post_eps = 1e-8f, pre_eps = 1e-5f, wadd = 1.0f;
+    struct SwRotCase { int M, n, planes, same_suh, with_h; };
+    const SwRotCase cases[] = {
+        {   1, 6656, 1, 1, 0 },
+        {  16, 6656, 4, 0, 0 },
+        {  16, 6656, 2, 1, 1 },
+        { 128, 6656, 4, 1, 1 },
+        { 256, 6656, 4, 0, 0 },  /* prefill height VEC8 + LDS s_xn */
+        {   8, 8448, 2, 0, 1 },  /* > 8192 scalar fallback + LDS s_xn */
+    };
+    for (const SwRotCase& tc : cases) {
+        const int n = tc.n;
+        const int aq_pitch = 4 * n + 128;
+        std::vector<uint16_t> hx0((size_t)tc.M * n), hbr((size_t)tc.M * n);
+        std::vector<float> hwp(n), hwg(n);
+        for (auto& v : hx0) v = h_f2bf(rndf(1.2f));
+        for (auto& v : hbr) v = h_f2bf(rndf(0.8f));
+        for (auto& v : hwp) v = rndf(0.5f);
+        for (auto& v : hwg) v = rndf(0.5f);
+        std::vector<uint16_t> hsuh[4];
+        for (int p = 0; p < 4; ++p) {
+            hsuh[p].resize((size_t)n);
+            if (p > 0 && tc.same_suh) hsuh[p] = hsuh[0];
+            else for (auto& v : hsuh[p]) v = h_f2f16((xrnd() & 1u) ? 1.0f : -1.0f);
+        }
+        std::vector<uint16_t> ref_x((size_t)tc.M * n), ref_h((size_t)tc.M * n);
+        std::vector<uint16_t> ref_aq((size_t)tc.M * tc.planes * n);
+        for (int m = 0; m < tc.M; ++m) {
+            std::vector<uint16_t> br_row(hbr.begin() + (size_t)m * n, hbr.begin() + (size_t)(m + 1) * n);
+            std::vector<uint16_t> xn(n);
+            const float inv1 = 1.0f / std::sqrt(ref_sumsq_vec8(br_row, n, 256) / (float)n + post_eps);
+            for (int i = 0; i < n; ++i) {
+                const uint16_t post_h = h_f2bf((h_bf2f(br_row[i]) * inv1) * (hwp[i] + wadd));
+                xn[i] = h_f2bf(h_bf2f(hx0[(size_t)m * n + i]) + h_bf2f(post_h));
+                ref_x[(size_t)m * n + i] = xn[i];
+            }
+            const float inv2 = 1.0f / std::sqrt(ref_sumsq_vec8(xn, n, 256) / (float)n + pre_eps);
+            for (int i = 0; i < n; ++i)
+                ref_h[(size_t)m * n + i] = h_f2bf((h_bf2f(xn[i]) * inv2) * (hwg[i] + wadd));
+            for (int p = 0; p < tc.planes; ++p)
+                ref_rotate128_bf16_row(&ref_h[(size_t)m * n], hsuh[p].data(), n,
+                                       &ref_aq[(size_t)m * tc.planes * n + (size_t)p * n]);
+        }
+        uint16_t *dx = nullptr, *dbr = nullptr, *daq = nullptr, *dh = nullptr, *dsuh[4] = {};
+        float *dwp = nullptr, *dwg = nullptr;
+        HIP_CHECK(hipMalloc(&dx, hx0.size() * 2));
+        HIP_CHECK(hipMalloc(&dbr, hbr.size() * 2));
+        HIP_CHECK(hipMalloc(&daq, (size_t)tc.M * aq_pitch * 2));
+        HIP_CHECK(hipMalloc(&dh, hx0.size() * 2));
+        HIP_CHECK(hipMalloc(&dwp, (size_t)n * 4));
+        HIP_CHECK(hipMalloc(&dwg, (size_t)n * 4));
+        HIP_CHECK(hipMemcpy(dbr, hbr.data(), hbr.size() * 2, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dwp, hwp.data(), (size_t)n * 4, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dwg, hwg.data(), (size_t)n * 4, hipMemcpyHostToDevice));
+        for (int p = 0; p < 4; ++p) {
+            HIP_CHECK(hipMalloc(&dsuh[p], (size_t)n * 2));
+            HIP_CHECK(hipMemcpy(dsuh[p], hsuh[p].data(), (size_t)n * 2, hipMemcpyHostToDevice));
+        }
+        std::vector<uint16_t> out_x[2], out_aq[2], out_h[2];
+        for (int ch = 0; ch <= 1; ++ch) {
+            HIP_CHECK(hipMemcpy(dx, hx0.data(), hx0.size() * 2, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemset(daq, 0x5A, (size_t)tc.M * aq_pitch * 2));
+            HIP_CHECK(hipMemset(dh, 0x33, hx0.size() * 2));
+            RadParam lp[] = {
+                RAD_INT("M", tc.M), RAD_INT("n", n), RAD_INT("planes", tc.planes),
+                RAD_F64("post_eps", post_eps), RAD_F64("pre_eps", pre_eps),
+                RAD_F64("wadd", wadd), RAD_STR("dtype", "bf16"), RAD_INT("chain", ch),
+            };
+            RadTensor t[10] = {
+                make_t2(dx, RAD_BF16, tc.M, n),
+                make_t2(dbr, RAD_BF16, tc.M, n),
+                make_t1(dwp, RAD_F32, n),
+                make_t1(dwg, RAD_F32, n),
+                make_t2(dsuh[0], RAD_F16, 1, n),
+                make_t2(dsuh[1], RAD_F16, 1, n),
+                make_t2(dsuh[2], RAD_F16, 1, n),
+                make_t2(dsuh[3], RAD_F16, 1, n),
+                make_t2_pitched(daq, RAD_F16, tc.M, aq_pitch, aq_pitch),
+                tc.with_h ? make_t2(dh, RAD_BF16, tc.M, n) : RadTensor{},
+            };
+            RadArgs a{};
+            a.p = lp; a.n_p = 8; a.t = t; a.n_t = tc.with_h ? 10 : 9;
+            assert(kn->launch(&a, nullptr) == RAD_OK);
+            HIP_CHECK(hipDeviceSynchronize());
+            out_x[ch].resize(hx0.size());
+            out_aq[ch].resize((size_t)tc.M * aq_pitch);
+            HIP_CHECK(hipMemcpy(out_x[ch].data(), dx, hx0.size() * 2, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(out_aq[ch].data(), daq, out_aq[ch].size() * 2, hipMemcpyDeviceToHost));
+            if (tc.with_h) {
+                out_h[ch].resize(hx0.size());
+                HIP_CHECK(hipMemcpy(out_h[ch].data(), dh, hx0.size() * 2, hipMemcpyDeviceToHost));
+            }
+        }
+        assert(out_x[0] == out_x[1]);
+        assert(out_aq[0] == out_aq[1]);
+        if (tc.with_h) assert(out_h[0] == out_h[1]);
+        float max_abs_aq = 0.0f;
+        for (int m = 0; m < tc.M; ++m) {
+            for (int p = 0; p < tc.planes; ++p) {
+                for (int c = 0; c < n; ++c) {
+                    const uint16_t got = out_aq[0][(size_t)m * aq_pitch + (size_t)p * n + c];
+                    const uint16_t ref = ref_aq[(size_t)m * tc.planes * n + (size_t)p * n + c];
+                    max_abs_aq = std::fmax(max_abs_aq, std::fabs(h_f162f(got) - h_f162f(ref)));
+                }
+            }
+            for (int c = tc.planes * n; c < aq_pitch; ++c)
+                assert(out_aq[0][(size_t)m * aq_pitch + c] == 0x5A5Au);
+        }
+        assert(max_abs_aq < 0.03f);
+        if (tc.with_h) {
+            std::vector<uint16_t> rot_from_h((size_t)n);
+            int max_u = 0;
+            for (int m = 0; m < tc.M; ++m) {
+                for (int p = 0; p < tc.planes; ++p) {
+                    ref_rotate128_bf16_row(&out_h[0][(size_t)m * n], hsuh[p].data(), n, rot_from_h.data());
+                    for (int c = 0; c < n; ++c)
+                        max_u = std::max(max_u, f16_ulp(out_aq[0][(size_t)m * aq_pitch + (size_t)p * n + c],
+                                                        rot_from_h[(size_t)c]));
+                }
+            }
+            assert(max_u <= 1);
+        }
+        std::printf("  [OK] %s M=%3d n=%4d P=%d same=%d h=%d chain_eq=1 max_abs_aq=%.5f\n",
+                    kn->op, tc.M, n, tc.planes, tc.same_suh, tc.with_h, max_abs_aq);
+        HIP_CHECK(hipFree(dx)); HIP_CHECK(hipFree(dbr)); HIP_CHECK(hipFree(daq));
+        HIP_CHECK(hipFree(dh)); HIP_CHECK(hipFree(dwp)); HIP_CHECK(hipFree(dwg));
+        for (int p = 0; p < 4; ++p) HIP_CHECK(hipFree(dsuh[p]));
+    }
+}
+
+void test_ar_sandwich_rot_loopback(void* dl, int dev_cnt) {
+    const RadKernelInfo* k2p = find_kernel_by_name(dl, "muse_ar_sandwich_norm_rot_2rank_bf16");
+    const RadKernelInfo* k2h = find_kernel_by_name(dl, "muse_ar_sandwich_norm_rot_2rank_bf16_host");
+    const RadKernelInfo* k4p = find_kernel_by_name(dl, "muse_ar_sandwich_norm_rot_4rank_bf16");
+    const RadKernelInfo* k4h = find_kernel_by_name(dl, "muse_ar_sandwich_norm_rot_4rank_bf16_host");
+    assert(k2p && k2h && k4p && k4h);
+
+    const int n = 6656;
+    const int aq_pitch = 4 * n + 128;
+    const float post_eps = 1e-8f, pre_eps = 1e-5f, wadd = 1.0f;
+    long long group_id = 9101;
+
+    struct ArRotCase { int ws, p2p, exact, M, planes, same_suh, with_h; };
+    const ArRotCase cases[] = {
+        { 2, 1, 1,   1, 1, 1, 0 },
+        { 2, 1, 1,  16, 4, 0, 0 },
+        { 2, 1, 1,  16, 2, 1, 1 },  /* identical s0 == s1 ballot dedup + optional BF16 h_out */
+        { 2, 0, 1, 128, 4, 0, 1 },  /* _host twin at max M=128 */
+        { 2, 1, 0,  16, 4, 0, 0 },  /* vectorized WHT6 wire + rot */
+        { 2, 0, 0,  16, 2, 1, 1 },  /* vectorized WHT6 _host + rot + h_out */
+        { 4, 1, 1,   2, 4, 0, 0 },  /* TP4 one-shot (M <= 4) + rot */
+        { 4, 1, 1,  16, 2, 1, 1 },  /* TP4 two-shot (M > 4) + rot + h_out */
+        { 4, 0, 1,  16, 4, 0, 0 },  /* TP4 _host two-shot + rot */
+    };
+
+    for (const ArRotCase& tc : cases) {
+        const RadKernelInfo* kn = (tc.ws == 2) ? (tc.p2p ? k2p : k2h) : (tc.p2p ? k4p : k4h);
+        ++group_id;
+
+        std::vector<uint16_t> hx0((size_t)tc.M * n);
+        std::vector<uint16_t> hbr[4];
+        for (int r = 0; r < tc.ws; ++r) {
+            hbr[r].resize((size_t)tc.M * n);
+            for (auto& v : hbr[r]) v = h_f2bf(rndf(0.8f));
+        }
+        std::vector<float> hwp(n), hwg(n);
+        for (auto& v : hx0) v = h_f2bf(rndf(1.2f));
+        for (auto& v : hwp) v = rndf(0.5f);
+        for (auto& v : hwg) v = rndf(0.5f);
+
+        std::vector<uint16_t> hsuh[4];
+        for (int p = 0; p < 4; ++p) {
+            hsuh[p].resize((size_t)n);
+            if (p > 0 && tc.same_suh) {
+                hsuh[p] = hsuh[0];
+            } else {
+                for (auto& v : hsuh[p]) v = h_f2f16((xrnd() & 1u) ? 1.0f : -1.0f);
+            }
+        }
+
+        /* Exact CPU reference (x, h, and rotated aq_f16 planes). */
+        std::vector<uint16_t> ref_x((size_t)tc.M * n), ref_h((size_t)tc.M * n);
+        std::vector<uint16_t> ref_aq((size_t)tc.M * tc.planes * n);
+        for (int m = 0; m < tc.M; ++m) {
+            std::vector<uint16_t> bsum(n), xn(n);
+            for (int i = 0; i < n; ++i) {
+                float acc = 0.0f;
+                for (int r = 0; r < tc.ws; ++r) acc += h_bf2f(hbr[r][(size_t)m * n + i]);
+                bsum[i] = h_f2bf(acc);
+            }
+            const float inv1 = 1.0f / std::sqrt(ref_sumsq_vec8(bsum, n, 256) / (float)n + post_eps);
+            for (int i = 0; i < n; ++i) {
+                const uint16_t post_h = h_f2bf((h_bf2f(bsum[i]) * inv1) * (hwp[i] + wadd));
+                xn[i] = h_f2bf(h_bf2f(hx0[(size_t)m * n + i]) + h_bf2f(post_h));
+                ref_x[(size_t)m * n + i] = xn[i];
+            }
+            const float inv2 = 1.0f / std::sqrt(ref_sumsq_vec8(xn, n, 256) / (float)n + pre_eps);
+            for (int i = 0; i < n; ++i)
+                ref_h[(size_t)m * n + i] = h_f2bf((h_bf2f(xn[i]) * inv2) * (hwg[i] + wadd));
+            for (int p = 0; p < tc.planes; ++p) {
+                ref_rotate128_bf16_row(&ref_h[(size_t)m * n], hsuh[p].data(), n,
+                                       &ref_aq[(size_t)m * tc.planes * n + (size_t)p * n]);
+            }
+        }
+
+        int rdev[4] = { 0, 1 % dev_cnt, 2 % dev_cnt, 3 % dev_cnt };
+        void* inst[4] = {};
+        RadParam ip[] = {
+            RAD_INT("world_size", tc.ws), RAD_INT("M", 128), RAD_INT("n", n),
+            RAD_INT("tp_group", group_id), RAD_INT("p2p", tc.p2p),
+        };
+        const int n_ip = tc.p2p ? 5 : 4;
+        int rc_init[4] = { -1, -1, -1, -1 };
+        std::thread th[4];
+        for (int r = 0; r < tc.ws; ++r) {
+            th[r] = std::thread([&, r] {
+                HIP_CHECK(hipSetDevice(rdev[r]));
+                rc_init[r] = kn->init(ip, n_ip, r, tc.ws, &inst[r]);
+            });
+        }
+        for (int r = 0; r < tc.ws; ++r) th[r].join();
+        for (int r = 0; r < tc.ws; ++r) assert(rc_init[r] == RAD_OK);
+
+        hipStream_t st[4] = {};
+        uint16_t *dx[4] = {}, *dbr[4] = {}, *daq[4] = {}, *dh[4] = {}, *dsuh[4][4] = {};
+        float *dwp[4] = {}, *dwg[4] = {};
+        for (int r = 0; r < tc.ws; ++r) {
+            HIP_CHECK(hipSetDevice(rdev[r]));
+            HIP_CHECK(hipStreamCreate(&st[r]));
+            HIP_CHECK(hipMalloc(&dx[r], hx0.size() * 2));
+            HIP_CHECK(hipMalloc(&dbr[r], hx0.size() * 2));
+            HIP_CHECK(hipMalloc(&daq[r], (size_t)tc.M * aq_pitch * 2));
+            HIP_CHECK(hipMalloc(&dh[r], hx0.size() * 2));
+            HIP_CHECK(hipMalloc(&dwp[r], n * 4));
+            HIP_CHECK(hipMalloc(&dwg[r], n * 4));
+            HIP_CHECK(hipMemcpy(dwp[r], hwp.data(), n * 4, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(dwg[r], hwg.data(), n * 4, hipMemcpyHostToDevice));
+            for (int p = 0; p < 4; ++p) {
+                HIP_CHECK(hipMalloc(&dsuh[r][p], (size_t)n * 2));
+                HIP_CHECK(hipMemcpy(dsuh[r][p], hsuh[p].data(), (size_t)n * 2, hipMemcpyHostToDevice));
+            }
+        }
+
+        std::vector<uint16_t> out_x[2][4], out_aq[2][4], out_h[2][4];
+        for (int ch = 0; ch <= 1; ++ch) {
+            for (int r = 0; r < tc.ws; ++r) {
+                HIP_CHECK(hipSetDevice(rdev[r]));
+                HIP_CHECK(hipMemcpy(dx[r], hx0.data(), hx0.size() * 2, hipMemcpyHostToDevice));
+                HIP_CHECK(hipMemcpy(dbr[r], hbr[r].data(), hx0.size() * 2, hipMemcpyHostToDevice));
+                HIP_CHECK(hipMemset(daq[r], 0x5A, (size_t)tc.M * aq_pitch * 2));
+                HIP_CHECK(hipMemset(dh[r], 0x33, hx0.size() * 2));
+            }
+            for (int r = 0; r < tc.ws; ++r) {
+                HIP_CHECK(hipSetDevice(rdev[r]));
+                RadParam lp[] = {
+                    RAD_INT("world_size", tc.ws), RAD_INT("M", tc.M), RAD_INT("n", n),
+                    RAD_INT("planes", tc.planes), RAD_F64("post_eps", post_eps),
+                    RAD_F64("pre_eps", pre_eps), RAD_F64("wadd", wadd),
+                    RAD_STR("dtype", "bf16"), RAD_INT("exact", tc.exact),
+                    RAD_INT("min_bytes", 0), RAD_INT("chain", ch),
+                };
+                RadTensor t[10] = {
+                    make_t2(dx[r], RAD_BF16, tc.M, n),
+                    make_t2(dbr[r], RAD_BF16, tc.M, n),
+                    make_t1(dwp[r], RAD_F32, n),
+                    make_t1(dwg[r], RAD_F32, n),
+                    make_t2(dsuh[r][0], RAD_F16, 1, n),
+                    make_t2(dsuh[r][1], RAD_F16, 1, n),
+                    make_t2(dsuh[r][2], RAD_F16, 1, n),
+                    make_t2(dsuh[r][3], RAD_F16, 1, n),
+                    make_t2_pitched(daq[r], RAD_F16, tc.M, aq_pitch, aq_pitch),
+                    tc.with_h ? make_t2(dh[r], RAD_BF16, tc.M, n) : RadTensor{},
+                };
+                RadArgs a{};
+                a.p = lp; a.n_p = 11; a.t = t; a.n_t = tc.with_h ? 10 : 9;
+                a.instance = inst[r];
+                assert(kn->launch(&a, (RadStream)st[r]) == RAD_OK);
+            }
+            for (int r = 0; r < tc.ws; ++r) {
+                HIP_CHECK(hipSetDevice(rdev[r]));
+                HIP_CHECK(hipStreamSynchronize(st[r]));
+                out_x[ch][r].resize(hx0.size());
+                out_aq[ch][r].resize((size_t)tc.M * aq_pitch);
+                HIP_CHECK(hipMemcpy(out_x[ch][r].data(), dx[r], hx0.size() * 2, hipMemcpyDeviceToHost));
+                HIP_CHECK(hipMemcpy(out_aq[ch][r].data(), daq[r], out_aq[ch][r].size() * 2, hipMemcpyDeviceToHost));
+                if (tc.with_h) {
+                    out_h[ch][r].resize(hx0.size());
+                    HIP_CHECK(hipMemcpy(out_h[ch][r].data(), dh[r], hx0.size() * 2, hipMemcpyDeviceToHost));
+                }
+            }
+            for (int r = 1; r < tc.ws; ++r) {
+                assert(out_x[ch][r] == out_x[ch][0]);
+                assert(out_aq[ch][r] == out_aq[ch][0]);
+                if (tc.with_h) assert(out_h[ch][r] == out_h[ch][0]);
+            }
+        }
+        assert(out_x[0][0] == out_x[1][0]);
+        assert(out_aq[0][0] == out_aq[1][0]);
+        if (tc.with_h) assert(out_h[0][0] == out_h[1][0]);
+
+        if (tc.exact) {
+            float max_abs_aq = 0.0f;
+            for (int m = 0; m < tc.M; ++m) {
+                for (int p = 0; p < tc.planes; ++p) {
+                    for (int c = 0; c < n; ++c) {
+                        const uint16_t got = out_aq[0][0][(size_t)m * aq_pitch + (size_t)p * n + c];
+                        const uint16_t ref = ref_aq[(size_t)m * tc.planes * n + (size_t)p * n + c];
+                        max_abs_aq = std::fmax(max_abs_aq, std::fabs(h_f162f(got) - h_f162f(ref)));
+                    }
+                }
+                for (int c = tc.planes * n; c < aq_pitch; ++c)
+                    assert(out_aq[0][0][(size_t)m * aq_pitch + c] == 0x5A5Au);
+            }
+            assert(max_abs_aq < 0.03f);
+            if (tc.with_h) {
+                /* Verify h_out rotated by CPU matches GPU aq_out within 1 f16 ULP! */
+                std::vector<uint16_t> rot_from_h((size_t)n);
+                int max_u = 0;
+                for (int m = 0; m < tc.M; ++m) {
+                    for (int p = 0; p < tc.planes; ++p) {
+                        ref_rotate128_bf16_row(&out_h[0][0][(size_t)m * n], hsuh[p].data(), n,
+                                               rot_from_h.data());
+                        for (int c = 0; c < n; ++c) {
+                            const uint16_t got = out_aq[0][0][(size_t)m * aq_pitch + (size_t)p * n + c];
+                            max_u = std::max(max_u, f16_ulp(got, rot_from_h[(size_t)c]));
+                        }
+                    }
+                }
+                assert(max_u <= 1);
+            }
+            std::printf("  [OK] %s ws=%d p2p=%d exact=1 M=%3d P=%d same=%d h=%d chain_eq=1 rank_eq=1 max_abs_aq=%.5f\n",
+                        kn->op, tc.ws, tc.p2p, tc.M, tc.planes, tc.same_suh, tc.with_h, max_abs_aq);
+        } else {
+            float mae_aq = 0.0f;
+            for (int m = 0; m < tc.M; ++m) {
+                for (int p = 0; p < tc.planes; ++p) {
+                    for (int c = 0; c < n; ++c) {
+                        const uint16_t got = out_aq[0][0][(size_t)m * aq_pitch + (size_t)p * n + c];
+                        const uint16_t ref = ref_aq[(size_t)m * tc.planes * n + (size_t)p * n + c];
+                        mae_aq += std::fabs(h_f162f(got) - h_f162f(ref));
+                    }
+                }
+            }
+            mae_aq /= (float)((size_t)tc.M * tc.planes * n);
+            assert(mae_aq < 0.08f);
+            std::printf("  [OK] %s ws=%d p2p=%d exact=0 M=%3d P=%d same=%d h=%d chain_eq=1 rank_eq=1 mae_aq=%.4f\n",
+                        kn->op, tc.ws, tc.p2p, tc.M, tc.planes, tc.same_suh, tc.with_h, mae_aq);
+        }
+
+        for (int r = 0; r < tc.ws; ++r) {
+            HIP_CHECK(hipSetDevice(rdev[r]));
+            HIP_CHECK(hipFree(dx[r]));
+            HIP_CHECK(hipFree(dbr[r]));
+            HIP_CHECK(hipFree(daq[r]));
+            HIP_CHECK(hipFree(dh[r]));
+            HIP_CHECK(hipFree(dwp[r]));
+            HIP_CHECK(hipFree(dwg[r]));
+            for (int p = 0; p < 4; ++p) HIP_CHECK(hipFree(dsuh[r][p]));
+            HIP_CHECK(hipStreamDestroy(st[r]));
+            kn->fini(inst[r]);
+        }
+        HIP_CHECK(hipSetDevice(0));
+    }
 }
 
 void test_tail_kernels(void* dl) {
@@ -1669,25 +2264,29 @@ int main(int argc, char** argv) {
     test_rope_table_and_qkrk_cs(k_rt, k_qkrk);
     test_sigmoid_mul(k_sm);
     test_post_and_sandwich_elem(k_post, k_sw);
+    test_sandwich_norm_rot(dl);
     test_attn_kernels(dl);
+    test_attn_gate_rot_kernels(dl);
     test_tail_kernels(dl);
 #ifndef _WIN32
     test_ar_2rank_loopback(k_arp, k_arsw, k_arp_h, k_arsw_h, dev_cnt);
     test_ar_4rank_loopback(k_arp4, k_arsw4, k_arp4_h, k_arsw4_h, dev_cnt);
+    test_ar_sandwich_rot_loopback(dl, dev_cnt);
 #else
-    /* Brilliance: the 2-rank and 4-rank loopback tests run every rank on one GPU from separate streams
+    /* Brilliance: the 2-rank, 4-rank and rotated-sandwich loopback tests run every rank on one GPU from separate streams
      * (or, with several cards, through peer access) and need all ranks resident at once, which Windows
      * does not promise, and Windows has no P2P. On the test machine (2026-12-19) the 2-rank test failed its rank
      * parity check and aborted; libr4d_nemochonk's loopback tests held a card spinning. Brilliance
      * runs each rank on its own card. */
-    std::printf("SKIP ar_2rank_loopback, ar_4rank_loopback: multi-rank loopback (Windows)\n");
+    std::printf("SKIP ar_2rank_loopback, ar_4rank_loopback, ar_sandwich_rot_loopback: multi-rank loopback (Windows)\n");
     (void)&test_ar_2rank_loopback; (void)&test_ar_4rank_loopback;
+    (void)&test_ar_sandwich_rot_loopback;
 #endif
     if (run_bench) bench_gqa8_wmma(dl);
 
     dlclose(dl);
 #ifndef _WIN32
-    std::printf("PASS libr4d_museglimmer_gpu_test (all 34 kernels verified)\n");
+    std::printf("PASS libr4d_museglimmer_gpu_test (all 49 kernels verified)\n");
 #else
     std::printf("PASS libr4d_museglimmer_gpu_test (all but the all-reduce pairs and their host twins, tested only by the multi-rank loopbacks, skipped on Windows)\n");
 #endif

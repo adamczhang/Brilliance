@@ -698,18 +698,23 @@ static int mbsec_on() {
  * folded onto the region's `n16` (i mod n16), so every launch keeps the whole grid busy whatever the
  * region's size: a 16 KiB region read word for word kept 4 of 256 blocks busy and measured latency
  * (49 GB/s on 0xA pages, ppc3's first selftest), not the memory type.
- * ppc-cohfix: with `tspan`, the launch times itself on the card's constant clock (wall_clock64):
- * tspan[0] the earliest block's start, tspan[1] the latest block's end, stamped after every thread's
- * loads have returned (their sum is folded through LDS first), so a launch that ran reads more than
- * 0 and one that did not leaves tspan[1] at 0. */
+ * ppc-cohfix: with `marks`, the launch times itself on the card's constant clock (wall_clock64): each
+ * block writes its own start, its end and the launch's `token` there with plain stores, stamped after
+ * every thread's loads have returned (their sum is folded through LDS first). A block that did not run
+ * leaves an older token (r4d_mbsec.h, WHERE THE STAMPS GO). `tspan` takes the old stamps as well, for the
+ * witness: the earliest start and the latest end, by atomics. */
 __global__ __launch_bounds__(256) void r4d_mbsec_reread_kernel(const uint4* buf, long long n16,
                                                                long long nv16, int reps,
                                                                unsigned int* sink,
-                                                               unsigned long long* tspan) {
+                                                               unsigned long long* tspan,
+                                                               unsigned long long* marks,
+                                                               unsigned long long token) {
     __shared__ unsigned int lds_acc;
+    unsigned long long began = 0;
     if (threadIdx.x == 0) {
         lds_acc = 0u;
         if (tspan) atomicMin(&tspan[0], (unsigned long long)wall_clock64());
+        if (marks) began = (unsigned long long)wall_clock64();
     }
     __syncthreads();
     unsigned int acc = 0;
@@ -728,6 +733,12 @@ __global__ __launch_bounds__(256) void r4d_mbsec_reread_kernel(const uint4* buf,
     __syncthreads();
     if (threadIdx.x == 0) {
         if (tspan) atomicMax(&tspan[1], (unsigned long long)wall_clock64());
+        if (marks) {
+            volatile unsigned long long* m = marks + (long long)blockIdx.x * r4d_mbsec::kChkMarkWords;
+            m[0] = began;
+            m[1] = (unsigned long long)wall_clock64();
+            m[2] = token;
+        }
         if (lds_acc == 0x9E3779B1u && sink) sink[0] = lds_acc;
     }
 }
@@ -739,65 +750,124 @@ static constexpr double kMbsecCachedGbs = r4d_mbsec::kChkCachedGbs;
 
 /* The current card's agent-scope re-read rate of [d, d + bytes) (up to 2 MiB of it): the fixed 2 MiB
  * window folded onto the region, timed by the kernel itself and grown until one launch takes a few
- * milliseconds (r4d_mbsec::chk_measure, r4d_mbsec.h, which also says why: ppc-cohfix). One untimed
- * warm launch first. Each timed launch: a stamp reset, the launch between two events (logged, not
- * used), hipStreamSynchronize (which submits the work), the stamps read back. `res->gbs` is -1 with
- * `res->err` on a HIP error or when no reading counted. */
-__global__ void r4d_mbsec_stamp_reset(unsigned long long* t) { t[0] = ~0ull; t[1] = 0ull; }
-
-static void mbsec_reread(const void* d, long long bytes, unsigned int* dsink, r4d_mbsec::ChkResult* res) {
-    *res = r4d_mbsec::ChkResult();
-    long long b = bytes < r4d_mbsec::kChkWindow ? bytes : r4d_mbsec::kChkWindow;
-    b &= ~4095LL;
-    if (b <= 0) { res->err = "the slot pages are smaller than a page"; return; }
-    const long long n16 = b / 16;
-    const long long nv16 = r4d_mbsec::kChkWindow / 16;
-    int dev = 0, khz = 0;
-    if (hipGetDevice(&dev) != hipSuccess ||
-        hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev) != hipSuccess || khz <= 0) {
-        (void)hipGetLastError();
-        khz = 100000;   /* the RDNA constant clock, 100 MHz, as r4d_ar_seq.h assumes */
+ * milliseconds (r4d_mbsec::chk_measure, r4d_mbsec.h, which also says why: ppc-cohfix, and what follows
+ * when the kernel's clock gives nothing: chk_decide). Every attempt has its own stream and buffer and
+ * one untimed warm launch first. Each timed launch: the launch between two events (logged, not used),
+ * hipStreamSynchronize (which submits the work), then the blocks' marks, read where the card wrote them
+ * in host memory. `res->gbs` is -1 with `res->err` on a card fault. */
+/* The witness's buffer: two plain stores (mode 1), an atomic min and max (mode 2) or neither, then the
+ * card's own reading of it into host memory. */
+__global__ void r4d_mbsec_witness_kernel(unsigned long long* t, int mode, unsigned long long a,
+                                         unsigned long long b, unsigned long long* look) {
+    volatile unsigned long long* v = t;
+    if (mode == 1) { v[0] = a; v[1] = b; }
+    if (mode == 2) { atomicMin(&t[0], a); atomicMax(&t[1], b); }
+    __threadfence();
+    if (look) {
+        volatile unsigned long long* o = look;
+        o[0] = v[0];
+        o[1] = v[1];
     }
+}
+
+/* The old stamps after the launch that filled them, "" when they were kept (r4d_mbsec.h, ChkWitness).
+ * `host` is two words of mapped memory, `dhost` their card address. A HIP error here is only said. */
+static std::string mbsec_witness(hipStream_t s, unsigned long long* ts, const unsigned long long* host,
+                                 unsigned long long* dhost) {
+    using namespace r4d_mbsec;
+    ChkWitness w;
+    auto take = [&](int i, int mode, unsigned long long a, unsigned long long b) {
+        hipError_t e = hipSuccess;
+        if (i) {
+            r4d_mbsec_witness_kernel<<<1, 1, 0, s>>>(ts, mode, a, b, nullptr);
+            e = hipGetLastError();
+        }
+        if (e == hipSuccess) e = hipMemcpyAsync(w.copy[i], ts, sizeof w.copy[i], hipMemcpyDeviceToHost, s);
+        if (e == hipSuccess) e = hipStreamSynchronize(s);
+        if (e != hipSuccess || (!i && chk_witness_kept(w.copy[0]))) return e;
+        r4d_mbsec_witness_kernel<<<1, 1, 0, s>>>(ts, 0, 0ull, 0ull, dhost);
+        e = hipGetLastError();
+        if (e == hipSuccess) e = hipStreamSynchronize(s);
+        if (e == hipSuccess) for (int k = 0; k < 2; ++k) w.look[i][k] = ((const volatile unsigned long long*)host)[k];
+        return e;
+    };
+    hipError_t e = take(0, 0, 0ull, 0ull);
+    if (e == hipSuccess && chk_witness_kept(w.copy[0])) return "";
+    if (e == hipSuccess) e = take(1, 1, kWitPlain[0], kWitPlain[1]);
+    if (e == hipSuccess) e = take(2, 2, kWitPlain[0] - 1, kWitPlain[1] + 1);
+    std::string said = e == hipSuccess ? chk_witness_text(w) : std::string("the probe failed: ") + hipGetErrorString(e);
+    hipPointerAttribute_t at{};
+    hipDeviceptr_t base = nullptr;
+    size_t size = 0;
+    const bool typed = hipPointerGetAttributes(&at, ts) == hipSuccess;
+    const bool ranged = hipMemGetAddressRange(&base, &size, (hipDeviceptr_t)ts) == hipSuccess;
+    char b[160];
+    std::snprintf(b, sizeof b, "; buffer %p, device %d, flags 0x%x, allocation %p of %zu bytes", (void*)ts,
+                  typed ? at.device : -1, typed ? at.allocationFlags : 0u, ranged ? (void*)base : nullptr, ranged ? size : (size_t)0);
+    (void)hipGetLastError();
+    return said + b;
+}
+
+template <class Measure>
+static r4d_mbsec::ChkResult mbsec_attempt(const void* d, long long n16, unsigned int* dsink, int khz,
+                                          bool witness, Measure&& measure) {
+    using namespace r4d_mbsec;
+    const long long nv16 = kChkWindow / 16;
+    ChkResult res;
     hipStream_t s = nullptr;
     hipEvent_t e0 = nullptr, e1 = nullptr;
-    unsigned long long* ts = nullptr;
+    unsigned long long *ts = nullptr, *marks = nullptr, *dmarks = nullptr;
+    std::string lost;
     hipError_t rc = hipStreamCreateWithFlags(&s, hipStreamNonBlocking);
     if (rc == hipSuccess) rc = hipEventCreate(&e0);
     if (rc == hipSuccess) rc = hipEventCreate(&e1);
-    if (rc == hipSuccess) rc = hipMalloc((void**)&ts, 2 * sizeof(unsigned long long));
+    const size_t words = (size_t)kChkBlocks * kChkMarkWords;
+    const size_t n = (words + 2) * sizeof(unsigned long long);   /* two for the witness */
+    if (rc == hipSuccess) rc = hipHostMalloc((void**)&marks, n, hipHostMallocMapped | hipHostMallocCoherent);
+    if (rc == hipSuccess) { std::memset(marks, 0, n); rc = hipHostGetDevicePointer((void**)&dmarks, marks, 0); }
+    if (witness && rc == hipSuccess && hipMalloc((void**)&ts, 2 * sizeof(unsigned long long)) != hipSuccess) {
+        ts = nullptr;   /* no witness: the check does not need it */
+        (void)hipGetLastError();
+    }
     if (rc == hipSuccess) {
-        r4d_mbsec_reread_kernel<<<256, 256, 0, s>>>((const uint4*)d, n16, nv16,
-                                                    r4d_mbsec::kChkStartPasses, dsink, nullptr);
+        r4d_mbsec_reread_kernel<<<kChkBlocks, 256, 0, s>>>((const uint4*)d, n16, nv16, kChkStartPasses, dsink,
+                                                           nullptr, nullptr, 0ull);
         rc = hipGetLastError();
     }
     if (rc == hipSuccess) rc = hipStreamSynchronize(s);
     if (rc != hipSuccess) {
-        res->err = std::string("the coherence check's launch: ") + hipGetErrorString(rc);
+        res.err = std::string("the coherence check's launch: ") + hipGetErrorString(rc);
+        res.fail = ChkFail::Card;
         (void)hipGetLastError();
     } else {
-        *res = r4d_mbsec::chk_measure([&](int passes, r4d_mbsec::ChkReading* r, std::string* err) {
+        unsigned long long token = 0;
+        res = measure([&](int passes, ChkReading* r, std::string* err) {
             hipError_t e = hipSuccess;
             const auto h0 = std::chrono::steady_clock::now();
-            r4d_mbsec_stamp_reset<<<1, 1, 0, s>>>(ts);
-            e = hipGetLastError();
+            ++token;
+            unsigned long long* const old = token == 1 ? ts : nullptr;
+            if (old) {
+                r4d_mbsec_witness_kernel<<<1, 1, 0, s>>>(old, 1, ~0ull, 0ull, nullptr);
+                e = hipGetLastError();
+            }
             if (e == hipSuccess) e = hipEventRecord(e0, s);
             if (e == hipSuccess) {
-                r4d_mbsec_reread_kernel<<<256, 256, 0, s>>>((const uint4*)d, n16, nv16, passes, dsink, ts);
+                r4d_mbsec_reread_kernel<<<kChkBlocks, 256, 0, s>>>((const uint4*)d, n16, nv16, passes, dsink,
+                                                                   old, dmarks, token);
                 e = hipGetLastError();
             }
             if (e == hipSuccess) e = hipEventRecord(e1, s);
             if (e == hipSuccess) e = hipStreamSynchronize(s);
             const auto h1 = std::chrono::steady_clock::now();
-            unsigned long long t[2] = { ~0ull, 0ull };
-            if (e == hipSuccess) e = hipMemcpyAsync(t, ts, sizeof t, hipMemcpyDeviceToHost, s);
-            if (e == hipSuccess) e = hipStreamSynchronize(s);
             if (e != hipSuccess) {
                 *err = std::string("the coherence check's launch: ") + hipGetErrorString(e);
                 (void)hipGetLastError();
                 return false;
             }
+            r->blocks = chk_marks(marks, token, &r->t0, &r->t1);
+            if (old) lost = mbsec_witness(s, old, marks + words, dmarks + words);
             r->host_ms = std::chrono::duration<double, std::milli>(h1 - h0).count();
-            r->dev_ms = (t[1] > t[0] && t[0] != ~0ull) ? (double)(t[1] - t[0]) / (double)khz : 0.0;
+            r->dev_ms = r->t1 > r->t0 ? (double)(r->t1 - r->t0) / (double)khz : 0.0;
             float ms = 0.0f;
             if (hipEventElapsedTime(&ms, e0, e1) == hipSuccess) r->ev_ms = ms;
             else (void)hipGetLastError();
@@ -806,10 +876,36 @@ static void mbsec_reread(const void* d, long long bytes, unsigned int* dsink, r4
     }
     if (s) (void)hipStreamSynchronize(s);
     if (ts) (void)hipFree(ts);
+    if (marks) (void)hipHostFree(marks);
     if (e0) (void)hipEventDestroy(e0);
     if (e1) (void)hipEventDestroy(e1);
     if (s) (void)hipStreamDestroy(s);
     (void)hipGetLastError();
+    res.witness = lost;
+    return res;
+}
+
+static void mbsec_reread(const void* d, long long bytes, unsigned int* dsink, r4d_mbsec::ChkResult* res) {
+    *res = r4d_mbsec::ChkResult();
+    long long b = bytes < r4d_mbsec::kChkWindow ? bytes : r4d_mbsec::kChkWindow;
+    b &= ~4095LL;
+    if (b <= 0) {
+        res->err = "the slot pages are smaller than a page";
+        res->fail = r4d_mbsec::ChkFail::Card;
+        return;
+    }
+    int dev = 0, khz = 0;
+    if (hipGetDevice(&dev) != hipSuccess ||
+        hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev) != hipSuccess || khz <= 0) {
+        (void)hipGetLastError();
+        khz = 100000;   /* the RDNA constant clock, 100 MHz, as r4d_ar_seq.h assumes */
+    }
+    auto timed = [](auto&& read) { return r4d_mbsec::chk_measure(read); };
+    auto waited = [](auto&& read) { return r4d_mbsec::chk_by_host(read); };
+    *res = r4d_mbsec::chk_decide([&] { return mbsec_attempt(d, b / 16, dsink, khz, true, timed); },
+                                 [&] { return mbsec_attempt(d, b / 16, dsink, khz, false, timed); },
+                                 [&] { return mbsec_attempt(d, b / 16, dsink, khz, false, waited); },
+                                 [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); });
 }
 
 #if defined(_WIN32)
@@ -999,28 +1095,49 @@ static int mbsec_map(ArInst* in, long long group, int rank, int world, int nslot
     double gbs = -1.0;
     if (slots_nc) {
         /* ppc-cohfix: the kernel times itself and the work grows until one launch takes a few
-         * milliseconds; a zero or implausible reading is measured again, never a verdict
-         * (r4d_mbsec::chk_measure). Until then two events around one 64 MiB launch timed it, and
+         * milliseconds; a zero or implausible reading is measured again, never a verdict, and a
+         * clock that gives none does not end the start (r4d_mbsec::chk_decide). Until then two events around one 64 MiB launch timed it, and
          * now and then read 0 ms three times in a row (bus 6, 2026-11-30 8:09 PM CT; bus 32,
          * 2026-12-01 1:29 AM CT), ending a valid start. Every check is logged with its rate. */
         r4d_mbsec::ChkResult cr;
         mbsec_reread(ds, L.total - L.ctl_bytes, (unsigned int*)((char*)dc + 2048), &cr);
         gbs = cr.gbs;
+        if (!cr.witness.empty())
+            r4d_log(1, "r4d: section mailbox %s, rank %d of %d: 16 bytes of card memory lost what a kernel wrote "
+                    "there. The coherence check does not use them and goes on. Please report this line: %s",
+                    nm.c_str(), rank, world, cr.witness.c_str());
+        if (!cr.first.empty())
+            r4d_log(1, "r4d: section mailbox %s, rank %d of %d: the coherence check's measurement failed: the "
+                    "card's clock gave no reading. The card reported no error [%s]", nm.c_str(), rank, world,
+                    cr.first.c_str());
         if (gbs < 0)
-            return mbsec_fail(in, rank, nm, cr.err.empty() ? std::string("the coherence check timed nothing") : cr.err,
+            return mbsec_fail(in, rank, nm, cr.err.empty() ? std::string("the coherence check failed") : cr.err,
                               RAD_E_DEVICE);
-        r4d_log(2, "r4d: section mailbox %s, rank %d of %d: coherence check %.0f GB/s (%s): %.2f GiB, %d "
-                "passes of the 2 MiB window, %.3f ms on the card's clock (events %.3f ms); %d timed "
+        if (!cr.first.empty())
+            r4d_log(1, "r4d: section mailbox %s, rank %d of %d: the coherence check was measured again on a fresh "
+                    "stream%s", nm.c_str(), rank, world,
+                    cr.by_host ? ", by the host's clock: its rate is the least it can be, not the exact one. The "
+                                 "threshold is the same" : ", on the card's clock");
+        r4d_log(2, "r4d: section mailbox %s, rank %d of %d: coherence check %s%.0f GB/s (%s): %.2f GiB, %d "
+                "passes of the 2 MiB window, %.3f ms on the %s clock (events %.3f ms); %d timed "
                 "launch(es), %d re-measured [%s]",
-                nm.c_str(), rank, world, gbs, gbs >= kMbsecCachedGbs ? "cached, accepted" : "link speed, refused",
-                (double)cr.bytes / (double)(1LL << 30), cr.passes, cr.ms, cr.ev_ms, cr.launches, cr.bad,
-                cr.trail.c_str());
+                nm.c_str(), rank, world, cr.by_host ? "at least " : "", gbs,
+                gbs >= kMbsecCachedGbs ? "cached, accepted" : cr.by_host ? "not proven cached, refused"
+                                                                         : "link speed, refused",
+                (double)cr.bytes / (double)(1LL << 30), cr.passes, cr.ms, cr.by_host ? "host's" : "card's",
+                cr.ev_ms, cr.launches, cr.bad, cr.trail.c_str());
+        /* The host's wait can be long for reasons of its own, so a low figure from it does not prove
+         * coherent pages. Unproven is refused too, by its own name and as no fault of the card. */
+        if (gbs < kMbsecCachedGbs && cr.by_host) {
+            return mbsec_fail(in, rank, nm, r4d_mbsec::chk_slow_text(slot_reg, cr), RAD_E_UNSUPPORTED);
+        }
         if (gbs < kMbsecCachedGbs) {
             char b[400];
             std::snprintf(b, sizeof b, "REFUSED: the slot pages were registered non-coherent (0x%x) but "
                           "re-read on the card at %.1f GB/s, link speed: the card is not caching them, so "
                           "they are coherent, the memory type the TP2 hang mitigation forbids for the "
-                          "slots (needs %.0f GB/s or more). Turn BRILLIANCE_MAILBOX_SECTIONS off",
+                          "slots (needs %.0f GB/s or more). Serve in one process (process-per-card: false) with "
+                          "BRILLIANCE_MAILBOX_SECTIONS unset",
                           slot_reg, gbs, kMbsecCachedGbs);
             return mbsec_fail(in, rank, nm, b, RAD_E_DEVICE);
         }
@@ -1911,8 +2028,9 @@ static int mbsec_check_impl(long long bytes, unsigned int slot_flags, double* gb
                                       (double)cr.launches, (double)cr.bad };
                 for (int k = 0; k < ndetail && k < (int)(sizeof dv / sizeof dv[0]); ++k) detail[k] = dv[k];
             }
-            if (trail && ntrail > 0) std::snprintf(trail, (size_t)ntrail, "%s",
-                                                   (cr.err.empty() ? cr.trail : cr.err).c_str());
+            if (trail && ntrail > 0)
+                std::snprintf(trail, (size_t)ntrail, "%s%s%s", (cr.err.empty() ? cr.trail : cr.err).c_str(),
+                              cr.first.empty() ? "" : "; before it: ", cr.first.c_str());
             out = g < 0 ? -5 : (g >= kMbsecCachedGbs ? 1 : 0);
         }
         (void)hipHostUnregister(v.v);

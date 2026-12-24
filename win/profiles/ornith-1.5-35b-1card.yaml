@@ -1,4 +1,4 @@
-# Ornith 1.5 35B-A3B W4A8 on one Radeon AI PRO R9700. Text and pictures.
+# Ornith 1.5 35B-A3B W4A8 on one Radeon AI PRO R9700. Text, pictures and video.
 # The IQ8R trunk and four-bit experts stay on the card. Eight requests share an
 # int8 KV cache, with a 98,304-token limit per request. MTP runs at fixed depth 2.
 # At four streams depth 2 rejected fewer drafts and improved total throughput. Outputs varied.

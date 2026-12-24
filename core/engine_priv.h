@@ -35,7 +35,9 @@ int64_t relay_scratch_bound(int tp);
 int expert_tier_admission(const Config& cfg, int64_t pins, int64_t ram_store,
                           int64_t relay_scratch, const char* when,
                           std::string* why_out = nullptr, int64_t* cap_out = nullptr,
-                          int64_t* avail_out = nullptr, const std::string& context = {});
+                          int64_t* avail_out = nullptr, const std::string& context = {},
+                          int64_t tier_pins = -1,    /* Engine::prefix_tier_pins(); -1: cfg's */
+                          StartAllowance* start = nullptr);   /* device/before_start.h; null: Available now alone */
 
 /* Brilliance (ppcdraft-041): the most the loader pins at once beside the pools -- PinRing's ring,
  * the sweep's ring and eight staging windows of at most kSweepWindowMax (static_asserted against
@@ -139,9 +141,26 @@ struct Engine::Rank {
  * one, so a landed rank is not polled again and a failure is not lost. `restore`, `restore_done`,
  * `restore_completed_ids`, and writes to `restore_active` are serialized under the scheduler mutex
  * so cancellation from HTTP threads and completion polling on the step loop cannot race. */
+/* Brilliance, PPC-1: what this rank holds of each block of a cache entry, by group, and the slot
+ * layout that follows from every rank's (Engine::ppc_tier_layout). */
+struct PpcTier {
+    PpcTier() = default;
+    explicit PpcTier(const KVManager& kv) {
+        const std::vector<int32_t> cg = prefix_entry_groups(kv);
+        shares = TierExec::group_shares(kv, cg);
+        for (int32_t g : cg) names.push_back(kv.plan(g)->name);
+    }
+    std::vector<TierExec::GroupShare> shares;
+    std::vector<std::string> names;
+    TierExec::SlotLayout layout;
+    int64_t own_bytes(int rank) const {
+        return layout.rep_bytes + layout.own_bytes[(size_t)rank];
+    }
+};
+
 struct TierPump {
     std::vector<TierJob> copy;
-    std::vector<int>     copy_st;    /* per rank: 0 in flight, 1 landed, negative failed */
+    std::vector<int>     copy_st;    /* per rank of the job: 0 in flight, 1 landed, negative failed */
     int64_t              max_copy = 0;
     int                  slow_budget = 0;   /* capacity drops one plan may make */
 
@@ -152,7 +171,7 @@ struct TierPump {
         bool                  cancelled = false;
         std::vector<TierJob>  jobs;
         std::vector<char>     enqueued_ok;
-        std::vector<int>      rank_st;   /* per rank: 0 in flight, 1 landed, negative failed */
+        std::vector<int>      rank_st;   /* per rank of the job: 0 in flight, 1 landed, negative failed */
         std::vector<uint64_t> waiters;   /* secondary warm requests parked behind this restore */
     };
     std::atomic<bool>                            restore_active{false};
@@ -214,21 +233,21 @@ struct TpGateActive {
 };
 struct TpStepLock {
     std::vector<CardGate*> gates;
-    bool exclusive = false;
     TpStepLock(const std::vector<int>& cards, bool acquire);
     TpStepLock(const TpStepLock&) = delete;
     TpStepLock& operator=(const TpStepLock&) = delete;
     ~TpStepLock();
 };
-/* Pause active GPU steps (both TP=1 and TP>=2) on `cards` around KFD page-table remaps and
- * VMem/pool unmaps (park/unpark vmem_swap, vmem_decommit, dev_settle_maps, engine bring-up /
- * teardown, live promotion, flex unback) so KFD never sends REMOVE_QUEUE/UNMAP_QUEUES to MES
- * while GPU kernels are actively executing on those cards (which can trigger MES(0) REMOVE_QUEUE
- * timeouts and GPU hangs on gfx1201, or AB-BA deadlocks on TP>=2 all-reduce). Writer-preferring
- * so continuous TP=1 traffic cannot starve VMem remaps. No-op when no engine is active on `cards`. */
+/* Pause active GPU steps (both TP=1 and TP>=2) around KFD page-table remaps and VMem/host-pin
+ * map/unmap operations (park/unpark vmem_swap, vmem_decommit, dev_settle_maps, host-pinned
+ * alloc/free, engine bring-up / teardown, live promotion, flex unback) so KFD never sends
+ * REMOVE_QUEUE/UNMAP_QUEUES to MES while GPU kernels are actively executing (which triggers
+ * gfx1201 CWSR wave preemption / MES REMOVE_QUEUE timeouts / GPU faults). Strict FIFO ticket
+ * locking in CardGate ensures fair turn-taking without starving TP=1, TP>=2, or VMem remaps. */
 struct TpCardPause {
     std::vector<int> cards;
     std::vector<CardGate*> gates;
+    bool counted = false;   /* Brilliance: holds a level of the thread's pause depth */
     explicit TpCardPause(const std::vector<int>& c);
     TpCardPause(const TpCardPause&) = delete;
     TpCardPause& operator=(const TpCardPause&) = delete;

@@ -42,8 +42,11 @@ namespace {
 constexpr float kE4m3Max = 448.0f;
 
 bool sdsa_chain_unbounded() {
-    const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
-    return !(e && e[0] == '0' && !e[1]);
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    return on;
 }
 
 typedef __bf16 sdsa_v2bf __attribute__((ext_vector_type(2)));
@@ -309,7 +312,7 @@ void sdsa_idx_k_store_gate_kernel(
 /* =============================================================== 3. layernorm_had_quant_i8g */
 
 template <int DIM, bool WF32, int SUB, class CH>
-__global__ __launch_bounds__((DIM / 256) * 32)
+__global__ __launch_bounds__((DIM / (256 * (DIM == 5632 ? 2 : 1))) * 32)
 void layernorm_had_quant_i8g_kernel(
     const uint16_t* __restrict__ x,
     const void*     __restrict__ w,
@@ -320,7 +323,8 @@ void layernorm_had_quant_i8g_kernel(
     uint32_t M, float eps, int64_t x_ld, int64_t q_ld, int64_t sc_ld, int64_t xo_ld)
 {
     static_assert(DIM == 3072 || DIM == 5632, "DIM must be 3072 or 5632");
-    constexpr int kWaves = DIM / 256;       /* 12 (n=3072) or 22 (n=5632) */
+    constexpr int kSub   = (DIM == 5632) ? 2 : 1;
+    constexpr int kWaves = DIM / (256 * kSub);  /* 12 (n=3072) or 11 (n=5632, 2 sub-chunks/wave) */
     constexpr float kInvDim = 1.0f / (float)DIM;
     if constexpr (CH::on) r4d_chain_wait_vec();
 
@@ -330,20 +334,23 @@ void layernorm_had_quant_i8g_kernel(
     const uint32_t tid  = threadIdx.x;
     const int      wave = (int)(tid >> 5);
     const int      lane = (int)(tid & 31u);
-    const uint32_t c0   = tid * 8u;
 
     for (uint32_t row = blockIdx.x; row < M; row += gridDim.x) {
-        const uint4 xv = *(const uint4*)(x + (int64_t)row * x_ld + c0);
-        const uint32_t xw[4] = { xv.x, xv.y, xv.z, xv.w };
-        float v[8];
+        float v[kSub][8];
         float s = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float f0 = bf16_to_f32((uint16_t)xw[j]);
-            const float f1 = bf16_to_f32((uint16_t)(xw[j] >> 16));
-            v[2 * j]     = f0;
-            v[2 * j + 1] = f1;
-            s += f0 + f1;
+        for (int sub = 0; sub < kSub; ++sub) {
+            const uint32_t c0 = ((uint32_t)(wave * kSub + sub) * 32u + (uint32_t)lane) * 8u;
+            const uint4 xv = *(const uint4*)(x + (int64_t)row * x_ld + c0);
+            const uint32_t xw[4] = { xv.x, xv.y, xv.z, xv.w };
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float f0 = bf16_to_f32((uint16_t)xw[j]);
+                const float f1 = bf16_to_f32((uint16_t)(xw[j] >> 16));
+                v[sub][2 * j]     = f0;
+                v[sub][2 * j + 1] = f1;
+                s += f0 + f1;
+            }
         }
         s = s_wave_sum_f(s);
         if (lane == 0) s_sum[wave] = s;
@@ -355,9 +362,12 @@ void layernorm_had_quant_i8g_kernel(
 
         float vv = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            v[j] -= mean;
-            vv = fmaf(v[j], v[j], vv);
+        for (int sub = 0; sub < kSub; ++sub) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                v[sub][j] -= mean;
+                vv = fmaf(v[sub][j], v[sub][j], vv);
+            }
         }
         vv = s_wave_sum_f(vv);
         if (lane == 0) s_var[wave] = vv;
@@ -367,41 +377,46 @@ void layernorm_had_quant_i8g_kernel(
         for (int q = 0; q < kWaves; ++q) vtot += s_var[q];
         const float inv = rsqrtf(vtot * kInvDim + eps);
 
-        uint16_t ob[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const uint32_t c = c0 + (uint32_t)j;
-            float y = v[j] * inv * s_ldw<WF32>(w, c);
-            if (b) y += s_ldw<WF32>(b, c);
-            const uint16_t hb = s_rne_bf16(y);
-            ob[j] = hb;
-            v[j]  = bf16_to_f32(hb);
-        }
-        if (xo) {
-            const uint4 ou = make_uint4(
-                (uint32_t)ob[0] | ((uint32_t)ob[1] << 16),
-                (uint32_t)ob[2] | ((uint32_t)ob[3] << 16),
-                (uint32_t)ob[4] | ((uint32_t)ob[5] << 16),
-                (uint32_t)ob[6] | ((uint32_t)ob[7] << 16));
-            *(uint4*)(xo + (int64_t)row * xo_ld + c0) = ou;
-        }
+        for (int sub = 0; sub < kSub; ++sub) {
+            const int sub_wave = wave * kSub + sub;
+            const uint32_t c0 = ((uint32_t)sub_wave * 32u + (uint32_t)lane) * 8u;
+            uint16_t ob[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t c = c0 + (uint32_t)j;
+                float y = v[sub][j] * inv * s_ldw<WF32>(w, c);
+                if (b) y += s_ldw<WF32>(b, c);
+                const uint16_t hb = s_rne_bf16(y);
+                ob[j]     = hb;
+                v[sub][j] = bf16_to_f32(hb);
+            }
+            if (xo) {
+                const uint4 ou = make_uint4(
+                    (uint32_t)ob[0] | ((uint32_t)ob[1] << 16),
+                    (uint32_t)ob[2] | ((uint32_t)ob[3] << 16),
+                    (uint32_t)ob[4] | ((uint32_t)ob[5] << 16),
+                    (uint32_t)ob[6] | ((uint32_t)ob[7] << 16));
+                *(uint4*)(xo + (int64_t)row * xo_ld + c0) = ou;
+            }
 
-        s_fwht128_8(v, lane);
-        float mx = 0.0f;
+            s_fwht128_8(v[sub], lane);
+            float mx = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) mx = fmaxf(mx, fabsf(v[j]));
-        if constexpr (SUB == 2) mx = s_wave_max_f(mx);
-        else                    mx = s_halfwave_max_f(mx);
-        const float sc   = (mx > 0.0f) ? (mx * (1.0f / 127.0f)) : 1.0f;
-        const float qinv = __fdiv_rn(1.0f, sc);
-        if constexpr (SUB == 2) {
-            if (lane == 0) s8[(int64_t)row * sc_ld + wave] = sc;
-        } else {
-            if ((lane & 15) == 0) s8[(int64_t)row * sc_ld + wave * 2 + (lane >> 4)] = sc;
+            for (int j = 0; j < 8; ++j) mx = fmaxf(mx, fabsf(v[sub][j]));
+            if constexpr (SUB == 2) mx = s_wave_max_f(mx);
+            else                    mx = s_halfwave_max_f(mx);
+            const float sc   = (mx > 0.0f) ? (mx * (1.0f / 127.0f)) : 1.0f;
+            const float qinv = __fdiv_rn(1.0f, sc);
+            if constexpr (SUB == 2) {
+                if (lane == 0) s8[(int64_t)row * sc_ld + sub_wave] = sc;
+            } else {
+                if ((lane & 15) == 0) s8[(int64_t)row * sc_ld + sub_wave * 2 + (lane >> 4)] = sc;
+            }
+            const uint32_t pk0 = q8_pack4<true>(v[sub][0], v[sub][1], v[sub][2], v[sub][3], qinv);
+            const uint32_t pk1 = q8_pack4<true>(v[sub][4], v[sub][5], v[sub][6], v[sub][7], qinv);
+            *(uint2*)(q8 + (int64_t)row * q_ld + c0) = make_uint2(pk0, pk1);
         }
-        const uint32_t pk0 = q8_pack4<true>(v[0], v[1], v[2], v[3], qinv);
-        const uint32_t pk1 = q8_pack4<true>(v[4], v[5], v[6], v[7], qinv);
-        *(uint2*)(q8 + (int64_t)row * q_ld + c0) = make_uint2(pk0, pk1);
         if (row + gridDim.x < M) lds_barrier();
     }
 
@@ -440,10 +455,13 @@ struct SdsaPrepArgs {
     unsigned int*   ctr;
     int   M, idx_k, bs, topk, nseq, nb;
     float eps;
+    int   _pad;
     int64_t  kvin_ld, csm_s, ckv_p, ckv_t, ckv_slots;
     int64_t  x_ld, wkw_ld, kw_ld, ism_s, ikv_p, ikv_t, ikv_pages;
     int64_t  bt_rs, bt_cs, pos_s, cu_s, o_ld, len_s;
 };
+static_assert((sizeof(SdsaPrepArgs) % 8u) == 0u && sizeof(SdsaPrepArgs) < RAD_CHAIN_KARG_OFF,
+              "SdsaPrepArgs must be 8-byte aligned without padding holes and below chain offset");
 
 template <bool WF32, class CH>
 __global__ __launch_bounds__(kPrepThr, 4)
@@ -890,7 +908,7 @@ extern "C" int r4d_rad_nemo_layernorm_had_quant_i8g(const RadArgs* a, RadStream 
     const bool wf32 = (tw->dtype == RAD_F32);
     const bool ch   = r4d_geti_or(a, "chain", 0) != 0;
     const bool ch_cap = ch && !sdsa_chain_unbounded();
-    const uint32_t waves = (uint32_t)(n / 256);
+    const uint32_t waves = (n == 5632) ? 11u : (uint32_t)(n / 256);
     const dim3 grid(ch_cap ? std::min<uint32_t>((uint32_t)M, 384u / waves)
                            : (ch ? (uint32_t)M : r4d_cliff_rows((uint32_t)M, 1u, waves)));
     const dim3 blk(waves * 32u);
@@ -1063,7 +1081,8 @@ extern "C" int r4d_rad_nemo_sdsa_dense_prep(const RadArgs* a, RadStream s) {
         ((uintptr_t)tikv->data & 3u)  || (ikv_p & 3L) || (ikv_t & 3L))
         return R4D_NO(RAD_E_ALIGN);
 
-    SdsaPrepArgs p{};
+    SdsaPrepArgs p;
+    std::memset(&p, 0, sizeof(p));
     p.kv_in     = (const uint16_t*)tkvin->data;
     p.core_sm   = (const int32_t*)tcsm->data;
     p.core_kv   = (uint8_t*)tckv->data;
@@ -1107,8 +1126,9 @@ extern "C" int r4d_rad_nemo_sdsa_dense_prep(const RadArgs* a, RadStream s) {
     p.len_s     = (tlen->stride[0] > 0) ? (int64_t)tlen->stride[0] : 1L;
 
     const bool wf32 = (tknw->dtype == RAD_F32);
-    const bool ch   = r4d_geti_or(a, "chain", 0) != 0;
     const dim3 grid(kPrepWkwWgs + 2u * (uint32_t)M);
+    const bool ch   = (r4d_geti_or(a, "chain", 0) != 0) &&
+                      (sdsa_chain_unbounded() || (long long)grid.x * kPrepWaves <= 384);
     const hipStream_t st = (hipStream_t)s;
 
     if (wf32) {

@@ -41,6 +41,10 @@ TEST(selected_handle_wins_over_a_loaded_namesake_and_private_exports) {
         CHECK_EQ(hooks->defaults[0](0, 0, 0, 0), 3);
         CHECK_EQ(hooks->defaults[1](0, 0, 0, 0), 1);
         CHECK_EQ(hooks->open_gates(), 1);
+        /* A plugin's own gates: every kernel plugin's, in load order. */
+        REQUIRE_EQ(hooks->plugin_gates.size(), 2u);
+        CHECK_EQ(hooks->plugin_gates[0](), 13);
+        CHECK_EQ(hooks->plugin_gates[1](), 11);
         CHECK_EQ(hooks->abort_ref(), 4);
         CHECK_EQ(hooks->ranges(nullptr, 0), 1);
         CHECK_EQ(hooks->dump(nullptr, 0), 1);
@@ -64,7 +68,7 @@ TEST(selected_handle_wins_over_a_loaded_namesake_and_private_exports) {
     CHECK_EQ(transport::poll(nullptr, 0), 2);
     CHECK(!hooks->traffic && hooks->defaults.empty());
     CHECK(!hooks->capture && !hooks->ranges && !hooks->dump && !hooks->counters);
-    CHECK(!hooks->open_gates && !hooks->abort_ref);
+    CHECK(!hooks->open_gates && !hooks->abort_ref && hooks->plugin_gates.empty());
 }
 
 TEST(host_reference_only_has_no_device_hooks) {

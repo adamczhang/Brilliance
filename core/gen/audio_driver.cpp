@@ -193,6 +193,12 @@ void AudioDriver::fini_extra() {
     audio_host_ = nullptr;
 }
 
+void AudioDriver::host_arrays(std::vector<StagedArray>* out) const {
+    for (const auto* v : { &h_lane_, &h_last_, &h_frame_, &h_wlane_, &h_flags_, &h_widx_, &h_wf0_,
+                           &h_wnf_, &h_lcu_, &h_rcu_, &h_rfrm_, &h_rlen_ })
+        add_array(out, *v);
+}
+
 /* ================================================================== requests */
 /* A branch's rows for the whole piece: its prompt and every frame, but never past the context the
  * cache is sized for (RadArchProbe::gen_ctx), which a model whose prompt and frames share one cap

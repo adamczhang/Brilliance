@@ -1116,6 +1116,30 @@ TEST(json_schema_refuses_what_it_cannot_actually_enforce) {
     CHECK(gbnf.find("root ::=") != std::string::npos);
 }
 
+TEST(json_schema_refuses_unique_items_it_cannot_enforce) {
+    for (const char* bad : {
+             R"({"type":"array","items":{"type":"string"},"uniqueItems":true})",
+             R"({"items":{"type":"string"},"uniqueItems":true})",
+             R"({"type":"array","uniqueItems":true})",
+             R"({"minItems":1,"uniqueItems":true})",
+             R"({"type":"object","properties":{"values":{"type":"array","items":{"type":"string"},"uniqueItems":true}}})",
+         }) {
+        std::string gbnf, err;
+        CHECK(grammar_from_json_schema(bad, "root", &gbnf, &err) < 0);
+        CHECK(err.find("uniqueItems") != std::string::npos);
+    }
+
+    /* false and an omitted keyword have identical semantics and must not be rejected. */
+    std::string with_false, without, err;
+    CHECK_OK(grammar_from_json_schema(
+        R"({"type":"array","items":{"enum":["a","b"]},"minItems":2,"maxItems":2})",
+        "root", &without, &err));
+    CHECK_OK(grammar_from_json_schema(
+        R"({"type":"array","items":{"enum":["a","b"]},"minItems":2,"maxItems":2,"uniqueItems":false})",
+        "root", &with_false, &err));
+    CHECK_EQ(with_false, without);
+}
+
 /* ================================================================== speculative acceptance */
 
 TEST(greedy_acceptance_stops_at_the_first_disagreement) {
@@ -1640,9 +1664,11 @@ int declare_sampler_only(Registry& reg, Sampler& s, const SamplerConfig& cfg,
 }
 
 Request bind_couple_req(HostChain& ch, uint64_t id, std::vector<int32_t> prompt,
-                        const int32_t* draft, int n_draft, RadMtpCoupleState* out_bound = nullptr) {
+                        const int32_t* draft, int n_draft, RadMtpCoupleState* out_bound = nullptr,
+                        int top_k = 0) {
     SamplingParams sp;
     sp.temp = 1.0f;
+    sp.top_k = top_k;
     Request r = make_req(id, std::move(prompt), sp);
     r.draft = draft;
     r.n_draft = n_draft;
@@ -4036,6 +4062,99 @@ TEST(ppc_replays_the_leaders_five_draft_traversal_without_follower_requests) {
     batch.n_out = 1;
     REQUIRE_OK(follower.s.load_packet(packet.data(), plain, 3, &skip, &batch));
     CHECK(!follower.s.staged_any_couple());
+}
+
+/* Process per card, every way to verify a coupled draft: token by token, a whole block, and the
+ * traversal. The follower has no requests and draws the leader's tokens from the packet alone. */
+TEST(ppc_replays_a_coupled_step_whichever_verify_it_has) {
+    for (int verify = 0; verify < 3; ++verify) {
+        HostChain leader(64, 2, 3, nullptr, 8, "spechub.so", true, verify == 1, verify == 2);
+        HostChain follower(64, 2, 3, nullptr, 8, "spechub.so", true, verify == 1, verify == 2);
+        NEED_CHAIN(leader)
+        NEED_CHAIN(follower)
+        leader.s.set_peer_windows({ follower.s.window() });
+        Request plain = make_req(6, { 1 }, greedy_params());
+        const int32_t draft[] = { 21, 22, 23 };
+        Request r = bind_couple_req(leader, 7, { 1, 2, 3 }, draft, 3);
+        std::vector<float> logits(5 * 64, 0.0f);
+        for (int i = 0; i < 5; ++i) logits[(size_t)(i * 64 + 20 + i)] = 20.0f;
+        std::vector<int32_t> expected, actual;
+        REQUIRE_OK(leader.step({ &plain, &r }, logits, &expected));
+        REQUIRE(leader.s.staged_any_couple());
+        std::vector<uint8_t> packet((size_t)leader.s.packet_bound(0));
+        const int64_t n = leader.s.write_packet(0, packet.data(), (int64_t)packet.size(), 1, 0, RAD_OK);
+        REQUIRE(n > 0);
+        ppc::SampHdr h{};
+        std::memcpy(&h, packet.data(), sizeof h);
+        CHECK_EQ((int)h.coupled, verify == 2 ? 3 : 1);
+        RadBatch batch{};
+        batch.n_out = 5;
+        bool skip = false;
+        REQUIRE_OK(follower.s.load_packet(packet.data(), n, 1, &skip, &batch));
+        CHECK(!skip && !follower.s.has_request(r.id));
+        REQUIRE_OK(follower.run_staged(logits, &actual));
+        CHECK(actual == expected);
+        CHECK_EQ(follower.s.staged_couple_issued_step(), 0);
+        for (int i = 0; i < 5; ++i)
+            CHECK_EQ(std::memcmp(&leader.s.staged_couple(i), &follower.s.staged_couple(i),
+                                 sizeof(RadMtpCoupleState)), 0);
+
+        /* A serial head's pass samples its drafting rows greedily, in a build of its own. */
+        REQUIRE_OK(leader.s.build_greedy(2));
+        const int64_t g = leader.s.write_packet(0, packet.data(), (int64_t)packet.size(), 2, 0, RAD_OK);
+        REQUIRE(g > 0);
+        batch.draft_pass = 1;
+        batch.n_out = 2;
+        REQUIRE_OK(follower.s.load_packet(packet.data(), g, 2, &skip, &batch));
+        CHECK(!follower.s.staged_any_couple());
+    }
+}
+
+/* The narrow merge (compact_traversal) gathers fewer candidates across the cards when every row of
+ * the step is a bound chain's. The ranks gather together, so each must choose it alike: a follower
+ * counts the bound rows and their requests from the packet, having no request to count. */
+TEST(ppc_ranks_choose_the_narrow_merge_alike) {
+    HostChain leader(64, 2, 3, nullptr, 8, "spechub.so", true, false, true);
+    HostChain follower(64, 2, 3, nullptr, 8, "spechub.so", true, false, true);
+    NEED_CHAIN(leader)
+    NEED_CHAIN(follower)
+    leader.s.set_peer_windows({ follower.s.window() });
+    const int32_t d1[] = { 21, 22, 23 }, d2[] = { 11, 12, 13 };
+    Request a = bind_couple_req(leader, 7, { 1, 2, 3 }, d1, 3, nullptr, 8);
+    Request b = bind_couple_req(leader, 9, { 4, 5 }, d2, 3, nullptr, 8);
+    REQUIRE_OK(leader.s.build_step({ &a, &b }, 0));
+    std::vector<uint8_t> packet((size_t)leader.s.packet_bound(0));
+    const int64_t n = leader.s.write_packet(0, packet.data(), (int64_t)packet.size(), 1, 0, RAD_OK);
+    REQUIRE(n > 0);
+    RadBatch batch{};
+    batch.n_out = 8;
+    bool skip = false;
+    REQUIRE_OK(follower.s.load_packet(packet.data(), n, 1, &skip, &batch));
+    const auto narrow = [](Sampler& s) {
+        int64_t rows = 0;
+        const DeviceSampleParams* p = s.staged_params(&rows);
+        return Sampler::compact_traversal(p, rows, s.couple_build().rows, s.couple_build().seqs.size());
+    };
+    CHECK(narrow(leader.s));
+    CHECK(narrow(follower.s));
+    CHECK_EQ(follower.s.couple_build().step, leader.s.couple_build().step);
+    CHECK_EQ(follower.s.couple_build().rows, (int64_t)6);
+    CHECK(follower.s.couple_build().seqs == leader.s.couple_build().seqs);
+
+    /* One request without a bound draft: both take the full width. */
+    Request c = make_req(12, { 1 }, greedy_params());
+    std::string err;
+    REQUIRE_OK(leader.s.begin_request(c.id, c.sp, &err));
+    a.n_draft = 0;
+    REQUIRE_OK(leader.s.build_step({ &a, &c }, 1));
+    const int64_t m = leader.s.write_packet(0, packet.data(), (int64_t)packet.size(), 2, 1, RAD_OK);
+    REQUIRE(m > 0);
+    batch.step = 1;
+    batch.n_out = 2;
+    REQUIRE_OK(follower.s.load_packet(packet.data(), m, 2, &skip, &batch));
+    CHECK(!narrow(leader.s));
+    CHECK(!narrow(follower.s));
+    CHECK_EQ(follower.s.couple_build().rows, (int64_t)0);
 }
 
 /* The planes are sized for the rows a step can sample: one per token the step carries, so never

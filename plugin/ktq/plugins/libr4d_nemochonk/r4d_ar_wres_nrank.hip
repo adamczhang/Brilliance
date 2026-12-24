@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance kernelcommon/rad_gpu_ar_wide.h and libr4d_nemochonk/r4d_ar_wres_write.hip, modified for Flash-422B TP4/TP8.
-// Modified for Brilliance on Windows (LLP64: `long` is int64_t).
+// Modified for Brilliance on Windows (LLP64: `long` is int64_t; no __HIP__ guard: gpu_kernel_audit).
 /* r4d_ar_wres_nrank.hip: Chained TP4 and TP8 P2P + host-mailbox exact BF16 collectives
  * for NemoChonk Nano (n = 3072, n_lat = 768) and Flash-422B (n = 5632, n_lat = 1536),
  * streams = 3, world_size in {4, 8}.
@@ -39,6 +39,26 @@
 #include "r4d_emit.h"
 #include "r4d_q8.h"
 #include "r4d_flash_nrank_decl.h"
+#include "../../common/r4d/r4d_ppc_section.h"  /* Brilliance: the meeting under one process per card */
+
+/* Entry scalar D-cache flush for pre-wait peer-table and coefficient preload under GFX12
+ * kernarg-ring reuse. Splits the entry basic block on an opaque uniform SGPR predicate so LLVM
+ * sinks all kernarg s_loads from s[0:1] behind s_dcache_inv + s_wait_kmcnt 0x0 (Rule 1). */
+#if !defined(R4D_CHAIN_SURVEY_NO_SCALAR)
+#if defined(__GFX12__)
+#define ARN_CHAIN_PREWAIT_FLUSH()                                              \
+    do {                                                                       \
+        r4d_chain_flush_scalar();                                              \
+        unsigned r4d_z_ = 0u;                                                  \
+        asm volatile("" : "+s"(r4d_z_));                                       \
+        if (__builtin_expect(r4d_z_ != 0u, 0)) return;                         \
+    } while (0)
+#else
+#define ARN_CHAIN_PREWAIT_FLUSH() do { r4d_chain_flush_scalar(); } while (0)
+#endif
+#else
+#define ARN_CHAIN_PREWAIT_FLUSH() do {} while (0)
+#endif
 
 namespace {
 
@@ -86,19 +106,25 @@ inline bool arn_chain_unbounded() {
 }
 
 inline long long arn_slot_cap_bytes() {
-    if (const char* e = std::getenv("RADIANCE_NEMO_AR_SLOT_MIB")) {
-        const long long mb = std::atoll(e);
-        if (mb >= 1 && mb <= 64) return mb << 20;
-    }
-    return kSlotCapBytes;
+    static const long long cap = []() {
+        if (const char* e = std::getenv("RADIANCE_NEMO_AR_SLOT_MIB")) {
+            const long long mb = std::atoll(e);
+            if (mb >= 1 && mb <= 64) return mb << 20;
+        }
+        return kSlotCapBytes;
+    }();
+    return cap;
 }
 
 inline int arn_max_blocks_cfg() {
-    if (const char* e = std::getenv("R4D_AR_MAX_BLOCKS")) {
-        const int cap = std::atoi(e);
-        if (cap > 0 && cap < kArMaxBlocks) return cap;
-    }
-    return kArMaxBlocks;
+    static const int cap = []() {
+        if (const char* e = std::getenv("R4D_AR_MAX_BLOCKS")) {
+            const int v = std::atoi(e);
+            if (v > 0 && v < kArMaxBlocks) return v;
+        }
+        return kArMaxBlocks;
+    }();
+    return cap;
 }
 
 inline void nrank_row_slice(int64_t M, int world, int r, int64_t* r0, int64_t* rn) {
@@ -143,11 +169,14 @@ int64_t arn_host_alloc(int64_t size) {
 void arn_host_free(int64_t p) { if (p) (void)hipHostFree((void*)(uintptr_t)p); }
 
 bool arn_p2p_disabled_env() {
-    const char* e = std::getenv("RAD_P2P_OFF");
-    if (e && *e && *e != '0') return true;
-    const char* p = std::getenv("RADIANCE_P2P");
-    if (p && (!std::strcmp(p, "off") || !std::strcmp(p, "0"))) return true;
-    return false;
+    static const bool off = []() {
+        const char* e = std::getenv("RAD_P2P_OFF");
+        if (e && *e && *e != '0') return true;
+        const char* p = std::getenv("RADIANCE_P2P");
+        if (p && (!std::strcmp(p, "off") || !std::strcmp(p, "0"))) return true;
+        return false;
+    }();
+    return off;
 }
 
 int arn_enable_peer(int peer) {
@@ -176,6 +205,9 @@ struct NemoArNrankInst {
     int64_t       my_flags       = 0;
     int64_t       my_seq         = 0;
     int64_t       peer_tab       = 0;
+#if defined(KTQ_PPC_SECTIONS)
+    ktq_ppc::Meeting* sec        = nullptr;   /* owns my_scratch and my_flags when set */
+#endif
     int64_t       wht6_loc       = 0;
     int64_t       wht6_loc_slot  = 0;
     std::mutex wht6_mu;
@@ -257,6 +289,13 @@ struct ArnRvGuard {
 
 void arn_free_inst(NemoArNrankInst* in) {
     if (!in) return;
+#if defined(KTQ_PPC_SECTIONS)
+    if (in->sec) {
+        ktq_ppc::leave(in->sec);
+        in->sec = nullptr;
+        in->my_scratch = in->my_flags = 0;
+    }
+#endif
     if (in->host) {
         arn_host_free(in->my_scratch);
         arn_host_free(in->my_flags);
@@ -285,6 +324,43 @@ int arn_build_inst(NemoArNrankInst* in, long long group, int world, int rank,
     in->slot_bytes = align16(slot_bytes);
     in->slot16     = in->slot_bytes / 16L;
     in->max_blocks = kArMaxBlocks;
+
+#if defined(KTQ_PPC_SECTIONS)
+    /* Brilliance: one process per card. The peers are other processes, so the ranks meet in a named
+     * section (r4d_ppc_section.h) in place of the table of pointers below. */
+    if (ktq_ppc::on()) {
+        if (!host) {
+            std::fprintf(stderr, "[libr4d_nemochonk] process-per-card: a n-rank collective over peer access cannot hold "
+                         "between processes; set p2p: off or auto\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        const int64_t fl = (int64_t)in->max_blocks * (int64_t)world * 4L + kWakeBytes;
+        const int jrc = ktq_ppc::join(&in->sec, "libr4d_nemochonk", "nrank", group, world, rank,
+                                      in->slot_bytes, 2L * (int64_t)world * in->slot_bytes, fl,
+                                      in->max_blocks, ktq_ppc::hip_registrar());
+        if (jrc != RAD_OK) return jrc;
+        in->my_scratch = in->sec->scratch(rank);
+        in->my_flags   = in->sec->flags(rank);
+        NemoArNrankPeerTab htab{};
+        for (int r = 0, p = 0; r < world; ++r) {
+            if (r == rank) continue;
+            htab.scratch[p] = reinterpret_cast<int4*>((uintptr_t)in->sec->scratch(r));
+            htab.flags[p]   = reinterpret_cast<unsigned int*>((uintptr_t)in->sec->flags(r));
+            htab.rank[p++]  = r;
+        }
+        try {
+            in->my_seq   = arn_ipc_alloc(seq_words(in->max_blocks) * 4L, 0);
+            in->peer_tab = arn_ipc_alloc((int64_t)sizeof(NemoArNrankPeerTab), 0);
+            ARN_HIPOK(hipMemcpy((void*)(uintptr_t)in->peer_tab, &htab, sizeof(htab), hipMemcpyHostToDevice));
+            ARN_HIPOK(hipStreamSynchronize(nullptr));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[libr4d_nemochonk] ar_nrank init failed (w=%d r=%d): %s\n", world, rank,
+                         e.what());
+            return RAD_E_DEVICE;
+        }
+        return RAD_OK;
+    }
+#endif
 
     ArnRendezvous& rv = arn_rv_for(group, world, host, in->slot_bytes);
     ArnRvGuard guard(rv, rank);
@@ -499,27 +575,37 @@ __device__ __forceinline__ void arn_seq_take(unsigned int* __restrict__ ctrs,
 }
 
 template <int WS>
-__device__ __forceinline__ void arn_link_wake(const NemoArNrankPeerTab* __restrict__ ptab) {
+__device__ __forceinline__ void arn_ptab_preload(const NemoArNrankPeerTab* __restrict__ src,
+                                                 NemoArNrankPeerTab& dst, uint32_t tid) {
+    if (tid < (uint32_t)(WS - 1)) {
+        dst.scratch[tid] = src->scratch[tid];
+        dst.flags[tid]   = src->flags[tid];
+        dst.rank[tid]    = src->rank[tid];
+    }
+}
+
+template <int WS>
+__device__ __forceinline__ void arn_link_wake(const NemoArNrankPeerTab& ptab) {
     if (threadIdx.x != 0u) return;
 #pragma unroll 1
     for (int p = 0; p < WS - 1; ++p)
-        __hip_atomic_store(&ptab->flags[p][(size_t)WS * (size_t)kArMaxBlocks], blockIdx.x,
+        __hip_atomic_store(&ptab.flags[p][(size_t)WS * (size_t)kArMaxBlocks], blockIdx.x,
                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 /* Constant wake payload variant: avoids a divergent blockIdx.x PHI across tid == 0 in LLVM. */
 template <int WS>
-__device__ __forceinline__ void arn_link_wake_const(const NemoArNrankPeerTab* __restrict__ ptab) {
+__device__ __forceinline__ void arn_link_wake_const(const NemoArNrankPeerTab& ptab) {
     if (threadIdx.x != 0u) return;
 #pragma unroll 1
     for (int p = 0; p < WS - 1; ++p)
-        __hip_atomic_store(&ptab->flags[p][(size_t)WS * (size_t)kArMaxBlocks], 1u,
+        __hip_atomic_store(&ptab.flags[p][(size_t)WS * (size_t)kArMaxBlocks], 1u,
                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 /* System-scope pub=1/drain=1 release/acquire N-rank barrier (safe across PCIe, XGMI, host). */
 template <int WS>
-__device__ __forceinline__ void arn_handshake(const NemoArNrankPeerTab* __restrict__ ptab,
+__device__ __forceinline__ void arn_handshake(const NemoArNrankPeerTab& ptab,
                                               unsigned int* __restrict__ my_flags,
                                               unsigned int b, int rank, unsigned int val) {
     __threadfence_system();
@@ -529,13 +615,13 @@ __device__ __forceinline__ void arn_handshake(const NemoArNrankPeerTab* __restri
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
 #pragma unroll
         for (int p = 0; p < WS - 1; ++p) {
-            __hip_atomic_store(&ptab->flags[p][(size_t)b * (size_t)WS + (size_t)rank],
+            __hip_atomic_store(&ptab.flags[p][(size_t)b * (size_t)WS + (size_t)rank],
                                val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         }
     }
     if (tid < (unsigned int)(WS - 1)) {
         const unsigned int* const f =
-            &my_flags[(size_t)b * (size_t)WS + (size_t)ptab->rank[tid]];
+            &my_flags[(size_t)b * (size_t)WS + (size_t)ptab.rank[tid]];
         unsigned long long z = 0ull, t0 = 0ull;
         while ((int)(__hip_atomic_load(f, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) - val) < 0) {
             __builtin_amdgcn_s_sleep(2);
@@ -682,9 +768,9 @@ void ar_nrank_wres_write_kernel(
     unsigned int* __restrict__ my_flags,
     unsigned int* __restrict__ seq_ctrs,
     size_t slot_stride16, unsigned int nbw, int rank) {
-    if constexpr (CH::on) r4d_chain_wait();
-    arn_link_wake<WS>(ptab);
+    if constexpr (CH::on) ARN_CHAIN_PREWAIT_FLUSH();
 
+    __shared__ NemoArNrankPeerTab s_ptab;
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_beta[kMaxStreams], s_gamma[kMaxStreams];
 
@@ -693,11 +779,15 @@ void ar_nrank_wres_write_kernel(
     const uint32_t wpr = n >> 3;
     const uint32_t total_words = M * wpr;
 
+    arn_ptab_preload<WS>(ptab, s_ptab, tid);
     if (tid < (uint32_t)ns) {
         s_beta[tid]  = arn_rnd_bf16(2.0f * arn_sigm_f32(arn_coef_f32(wl, w_bf16, w_st, (int)tid)));
         const float fg = mf * arn_sigm_f32(-arn_coef_f32(rl, r_bf16, r_st, (int)tid));
         s_gamma[tid] = arn_rnd_bf16(1.0f - fg);
     }
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    lds_barrier();
+    arn_link_wake<WS>(s_ptab);
 
     arn_seq_take(seq_ctrs, nbw, s_seq, s_slot);
     const unsigned int sq = s_seq;
@@ -718,10 +808,10 @@ void ar_nrank_wres_write_kernel(
             v = arn_fold2_bf16(v, make_int4((int)u2p.x, (int)u2p.y, (int)u2p.z, (int)u2p.w));
         }
 #pragma unroll 1
-        for (int p = 0; p < WS - 1; ++p) (ptab->scratch[p] + peer_off)[k] = v;
+        for (int p = 0; p < WS - 1; ++p) (s_ptab.scratch[p] + peer_off)[k] = v;
     }
 
-    arn_handshake<WS>(ptab, my_flags, bk, rank, sq);
+    arn_handshake<WS>(s_ptab, my_flags, bk, rank, sq);
 
     for (uint32_t k = k0 + tid; k < k1; k += kLoopThr) {
         const uint32_t row = k / wpr;
@@ -813,9 +903,9 @@ void ar_nrank_wres_write_read_i8g_kernel(ArnWrRdKargs a0) {
     constexpr int      kWaves = arn_trunk_waves(N_DIM);
     constexpr uint32_t kWpr   = arn_trunk_wpr(N_DIM);
 
-    if constexpr (CH::on) r4d_chain_wait();
-    arn_link_wake<WS>(a0.ptab);
+    if constexpr (CH::on) ARN_CHAIN_PREWAIT_FLUSH();
 
+    __shared__ NemoArNrankPeerTab s_ptab;
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_beta[kMaxStreams], s_gamma[kMaxStreams];
     __shared__ float s_f1[kMaxStreams], s_f2[kMaxStreams];
@@ -826,8 +916,8 @@ void ar_nrank_wres_write_read_i8g_kernel(ArnWrRdKargs a0) {
     const uint32_t tid  = threadIdx.x;
     const int      wave = (int)(tid >> 5);
     const int      lane = (int)(tid & 31u);
-    const long long gword = arn_link_word(a0.link_gate, tid);
 
+    arn_ptab_preload<WS>(a0.ptab, s_ptab, tid);
     if (tid < (uint32_t)a0.ns) {
         s_beta[tid]  = arn_rnd_bf16(2.0f * arn_sigm_f32(arn_coef_f32(a0.wl, a0.w_bf16, (int64_t)a0.w_st, (int)tid)));
         const float fg = a0.mf * arn_sigm_f32(-arn_coef_f32(a0.rl, a0.r_bf16, (int64_t)a0.r_st, (int)tid));
@@ -836,6 +926,10 @@ void ar_nrank_wres_write_read_i8g_kernel(ArnWrRdKargs a0) {
         if constexpr (PORTS == 2)
             s_f2[tid] = arn_rnd_bf16(arn_sigm_f32(arn_coef_f32(a0.r2_l, a0.r2_bf16, (int64_t)a0.r2_st, (int)tid)));
     }
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    lds_barrier();
+    arn_link_wake<WS>(s_ptab);
+    const long long gword = arn_link_word(a0.link_gate, tid);
 
     const uint32_t n_iters = (a0.M + nb - 1u) / nb;
     const uint32_t c_sub0  = (uint32_t)wave * (uint32_t)(256 * kSub) + (uint32_t)lane * 8u;
@@ -890,13 +984,13 @@ void ar_nrank_wres_write_read_i8g_kernel(ArnWrRdKargs a0) {
         if (live) {
 #pragma unroll 1
             for (int p = 0; p < WS - 1; ++p) {
-                int4* const dst = kp0->ptab->scratch[p] + peer_off;
+                int4* const dst = s_ptab.scratch[p] + peer_off;
                 dst[ki0] = v0;
                 if constexpr (kSub == 2) dst[ki1] = v1;
             }
         }
 
-        arn_handshake<WS>(kp0->ptab, kp0->my_flags, bk, kp0->rank, sq);
+        arn_handshake<WS>(s_ptab, kp0->my_flags, bk, kp0->rank, sq);
         if (it + 1u == n_iters) arn_link_landed(kp0->link_gate, gword, kp0->gate_ctr, nb, tid);
 
         const ArnWrRdKargs* const kp1 = arn_karg_reload<ArnWrRdKargs>();
@@ -1056,9 +1150,9 @@ void ar_nrank_wres_write_readout_rmsnorm_kernel(
     constexpr int      kWaves = arn_trunk_waves(N_DIM);
     constexpr uint32_t kWpr   = arn_trunk_wpr(N_DIM);
 
-    if constexpr (CH::on) r4d_chain_wait();
-    arn_link_wake<WS>(ptab);
+    if constexpr (CH::on) ARN_CHAIN_PREWAIT_FLUSH();
 
+    __shared__ NemoArNrankPeerTab s_ptab;
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_beta[kMaxStreams], s_gamma[kMaxStreams], s_fo[kMaxStreams];
     __shared__ float s_ss[kWaves];
@@ -1068,14 +1162,18 @@ void ar_nrank_wres_write_readout_rmsnorm_kernel(
     const uint32_t tid  = threadIdx.x;
     const int      wave = (int)(tid >> 5);
     const int      lane = (int)(tid & 31u);
-    const long long gword = arn_link_word(link_gate, tid);
 
+    arn_ptab_preload<WS>(ptab, s_ptab, tid);
     if (tid < (uint32_t)ns) {
         s_beta[tid]  = arn_rnd_bf16(2.0f * arn_sigm_f32(arn_coef_f32(wl, w_bf16, w_st, (int)tid)));
         const float fg = mf * arn_sigm_f32(-arn_coef_f32(rl, r_bf16, r_st, (int)tid));
         s_gamma[tid] = arn_rnd_bf16(1.0f - fg);
         s_fo[tid]    = arn_rnd_bf16(arn_sigm_f32(arn_coef_f32(ro_l, ro_bf16, ro_st, (int)tid)));
     }
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    lds_barrier();
+    arn_link_wake<WS>(s_ptab);
+    const long long gword = arn_link_word(link_gate, tid);
 
     const uint32_t n_iters = (M + nb - 1u) / nb;
     const uint32_t c_sub0  = (uint32_t)wave * (uint32_t)(256 * kSub) + (uint32_t)lane * 8u;
@@ -1128,13 +1226,13 @@ void ar_nrank_wres_write_readout_rmsnorm_kernel(
         if (live) {
 #pragma unroll 1
             for (int p = 0; p < WS - 1; ++p) {
-                int4* const dst = ptab->scratch[p] + peer_off;
+                int4* const dst = s_ptab.scratch[p] + peer_off;
                 dst[ki0] = v0;
                 if constexpr (kSub == 2) dst[ki1] = v1;
             }
         }
 
-        arn_handshake<WS>(ptab, my_flags, bk, rank, sq);
+        arn_handshake<WS>(s_ptab, my_flags, bk, rank, sq);
         if (it + 1u == n_iters) arn_link_landed(link_gate, gword, gate_ctr, nb, tid);
 
         float rd[kSub][8];
@@ -1257,10 +1355,10 @@ void ar_nrank_moe_gather_rmsnorm_had_quant_i8g_kernel(
     constexpr uint32_t kLWpr     = (uint32_t)(N_LAT >> 3); /* 96 or 192 */
     constexpr int      kSubWaves = N_LAT / 256;            /* 3 or 6 */
 
-    if constexpr (CH::on) r4d_chain_wait();
-    arn_link_wake_const<WS>(ptab);
+    if constexpr (CH::on) ARN_CHAIN_PREWAIT_FLUSH();
 
     constexpr uint32_t NT = RPB * kLWpr;
+    __shared__ NemoArNrankPeerTab s_ptab;
     __shared__ unsigned int s_seq, s_slot_p2p;
     __shared__ long long s_gword;
     __shared__ int32_t s_slot[RPB][kLatMaxTopK];
@@ -1270,6 +1368,10 @@ void ar_nrank_moe_gather_rmsnorm_had_quant_i8g_kernel(
     const uint32_t bk   = blockIdx.x;
     const uint32_t nb   = gridDim.x;
     const uint32_t tid  = threadIdx.x;
+    arn_ptab_preload<WS>(ptab, s_ptab, tid);
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    lds_barrier();
+    arn_link_wake_const<WS>(s_ptab);
     if (tid == 0u) s_gword = arn_link_word(link_gate, 0u);
     const uint32_t row0 = bk * RPB;
     const uint32_t nrow = (row0 < M) ? ((M - row0 < RPB) ? (M - row0) : RPB) : 0u;
@@ -1340,10 +1442,10 @@ void ar_nrank_moe_gather_rmsnorm_had_quant_i8g_kernel(
 
     if (live) {
 #pragma unroll 1
-        for (int p = 0; p < WS - 1; ++p) (ptab->scratch[p] + peer_off)[ki] = v;
+        for (int p = 0; p < WS - 1; ++p) (s_ptab.scratch[p] + peer_off)[ki] = v;
     }
 
-    arn_handshake<WS>(ptab, my_flags, bk, rank, sq);
+    arn_handshake<WS>(s_ptab, my_flags, bk, rank, sq);
     arn_link_landed(link_gate, (tid == 0u) ? s_gword : 0LL, gate_ctr, nb, tid);
 
     float rd[8];
@@ -1419,9 +1521,9 @@ void ar_nrank_wres_write_read_moe_gather_i8g_kernel(ArnPackKargs a0) {
     constexpr uint32_t kPThr    = arn_pack_thr(N_DIM);     /* 480 or 448 */
     constexpr uint32_t kWprTot  = (uint32_t)((N_DIM + N_LAT) >> 3); /* 480 or 896 */
 
-    if constexpr (CH::on) r4d_chain_wait();
-    arn_link_wake<WS>(a0.ptab);
+    if constexpr (CH::on) ARN_CHAIN_PREWAIT_FLUSH();
 
+    __shared__ NemoArNrankPeerTab s_ptab;
     __shared__ unsigned int s_seq, s_slot_p2p;
     __shared__ float   s_beta[kMaxStreams], s_gamma[kMaxStreams], s_f1[kMaxStreams];
     __shared__ int32_t s_slot[kLatMaxTopK];
@@ -1440,14 +1542,18 @@ void ar_nrank_wres_write_read_moe_gather_i8g_kernel(ArnPackKargs a0) {
     const uint32_t c_sub1  = c_sub0 + 256u;
     const uint32_t ki0     = bk * kWprTot + (uint32_t)wave * (uint32_t)(32 * kSub) + (uint32_t)lane;
     const uint32_t ki1     = ki0 + 32u;
-    const long long gword  = arn_link_word(a0.link_gate, tid);
 
+    arn_ptab_preload<WS>(a0.ptab, s_ptab, tid);
     if (tid < (uint32_t)a0.ns) {
         s_beta[tid]  = arn_rnd_bf16(2.0f * arn_sigm_f32(arn_coef_f32(a0.wl, a0.w_bf16, (int64_t)a0.w_st, (int)tid)));
         const float fg = a0.mf * arn_sigm_f32(-arn_coef_f32(a0.rl, a0.r_bf16, (int64_t)a0.r_st, (int)tid));
         s_gamma[tid] = arn_rnd_bf16(1.0f - fg);
         s_f1[tid]    = arn_rnd_bf16(arn_sigm_f32(arn_coef_f32(a0.r1_l, a0.r1_bf16, (int64_t)a0.r1_st, (int)tid)));
     }
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    lds_barrier();
+    arn_link_wake<WS>(s_ptab);
+    const long long gword  = arn_link_word(a0.link_gate, tid);
 
     const uint32_t n_iters = (a0.M + nb - 1u) / nb;
 
@@ -1539,13 +1645,13 @@ void ar_nrank_wres_write_read_moe_gather_i8g_kernel(ArnPackKargs a0) {
         if (live) {
 #pragma unroll 1
             for (int p = 0; p < WS - 1; ++p) {
-                int4* const dst = kp1->ptab->scratch[p] + peer_off;
+                int4* const dst = s_ptab.scratch[p] + peer_off;
                 dst[ki0] = v0;
                 if constexpr (kSub == 2) dst[ki1] = v1;
             }
         }
 
-        arn_handshake<WS>(kp1->ptab, kp1->my_flags, bk, kp1->rank, sq);
+        arn_handshake<WS>(s_ptab, kp1->my_flags, bk, kp1->rank, sq);
         if (it + 1u == n_iters) arn_link_landed(kp1->link_gate, gword, kp1->gate_ctr, nb, tid);
 
         const ArnPackKargs* const kp2 = arn_karg_reload<ArnPackKargs>();
@@ -1684,14 +1790,19 @@ void sdsa_tp_nrank_q_exchange_kernel(
     unsigned int* __restrict__ my_flags,
     unsigned int* __restrict__ seq_ctrs,
     size_t slot_stride16, unsigned int nbw, int rank) {
-    if constexpr (CH::on) r4d_chain_wait();
-    arn_link_wake<WS>(ptab);
+    if constexpr (CH::on) ARN_CHAIN_PREWAIT_FLUSH();
 
+    __shared__ NemoArNrankPeerTab s_ptab;
     __shared__ unsigned int s_seq, s_slot;
     const uint32_t bk  = blockIdx.x;
     const uint32_t nb  = gridDim.x;
     const uint32_t tid = threadIdx.x;
     const uint32_t wpr = local_q >> 3;
+
+    arn_ptab_preload<WS>(ptab, s_ptab, tid);
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    lds_barrier();
+    arn_link_wake<WS>(s_ptab);
 
     uint32_t my_r0 = 0u, my_rn = 0u;
     arn_row_slice_dev(M, WS, rank, my_r0, my_rn);
@@ -1717,13 +1828,13 @@ void sdsa_tp_nrank_q_exchange_kernel(
 
 #pragma unroll 1
         for (int p = 0; p < WS - 1; ++p) {
-            const int dst_r = ptab->rank[p];
+            const int dst_r = s_ptab.rank[p];
             uint32_t d_r0 = 0u, d_rn = 0u;
             arn_row_slice_dev(M, WS, dst_r, d_r0, d_rn);
             const uint32_t crn = (c_off < d_rn) ? min(max_rn_chunk, d_rn - c_off) : 0u;
             const uint32_t rb  = (uint32_t)(((uint64_t)bk * crn) / nb);
             const uint32_t re  = (uint32_t)(((uint64_t)(bk + 1u) * crn) / nb);
-            int4* const dst_buf = ptab->scratch[p] + peer_off;
+            int4* const dst_buf = s_ptab.scratch[p] + peer_off;
             for (uint32_t r = rb; r < re; ++r) {
                 const int4* const src = (const int4*)(q_in + (int64_t)(d_r0 + c_off + r) * qin_ld);
                 int4*       const dst = dst_buf + (size_t)r * (size_t)wpr;
@@ -1731,14 +1842,14 @@ void sdsa_tp_nrank_q_exchange_kernel(
             }
         }
 
-        arn_handshake<WS>(ptab, my_flags, bk, rank, sq);
+        arn_handshake<WS>(s_ptab, my_flags, bk, rank, sq);
 
         const uint32_t my_crn = (c_off < my_rn) ? min(max_rn_chunk, my_rn - c_off) : 0u;
         const uint32_t rrb    = (uint32_t)(((uint64_t)bk * my_crn) / nb);
         const uint32_t rre    = (uint32_t)(((uint64_t)(bk + 1u) * my_crn) / nb);
 #pragma unroll 1
         for (int p = 0; p < WS - 1; ++p) {
-            const int src_r = ptab->rank[p];
+            const int src_r = s_ptab.rank[p];
             const int64_t src_col_off = (int64_t)src_r * (int64_t)local_q;
             const int4* const src_buf = my_slot + (size_t)src_r * slot_stride16;
             for (uint32_t r = rrb; r < rre; ++r) {
@@ -1767,9 +1878,9 @@ void sdsa_tp_nrank_o_exchange_i8g_kernel(
     unsigned int* __restrict__ my_flags,
     unsigned int* __restrict__ seq_ctrs,
     size_t slot_stride16, unsigned int nbw, int rank) {
-    if constexpr (CH::on) r4d_chain_wait();
-    arn_link_wake<WS>(ptab);
+    if constexpr (CH::on) ARN_CHAIN_PREWAIT_FLUSH();
 
+    __shared__ NemoArNrankPeerTab s_ptab;
     __shared__ unsigned int s_seq, s_slot;
     const uint32_t bk     = blockIdx.x;
     const uint32_t nb     = gridDim.x;
@@ -1777,6 +1888,11 @@ void sdsa_tp_nrank_o_exchange_i8g_kernel(
     const uint32_t qwpr   = local_q >> 4;
     const uint32_t swpr   = ng >> 2;
     const uint32_t rwords = qwpr + swpr;
+
+    arn_ptab_preload<WS>(ptab, s_ptab, tid);
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    lds_barrier();
+    arn_link_wake<WS>(s_ptab);
 
     uint32_t my_r0 = 0u, my_rn = 0u;
     arn_row_slice_dev(M, WS, rank, my_r0, my_rn);
@@ -1809,10 +1925,10 @@ void sdsa_tp_nrank_o_exchange_i8g_kernel(
         const uint32_t se     = (uint32_t)(((uint64_t)(bk + 1u) * my_crn) / nb);
 #pragma unroll 1
         for (int p = 0; p < WS - 1; ++p) {
-            const int dst_r = ptab->rank[p];
+            const int dst_r = s_ptab.rank[p];
             const int64_t dst_qoff = (int64_t)dst_r * (int64_t)local_q;
             const int64_t dst_soff = (int64_t)dst_r * (int64_t)ng;
-            int4* const dst_buf = ptab->scratch[p] + peer_off;
+            int4* const dst_buf = s_ptab.scratch[p] + peer_off;
             for (uint32_t r = sb; r < se; ++r) {
                 const uint32_t rr = c_off + r;
                 int4* const db = dst_buf + (size_t)r * (size_t)rwords;
@@ -1823,11 +1939,11 @@ void sdsa_tp_nrank_o_exchange_i8g_kernel(
             }
         }
 
-        arn_handshake<WS>(ptab, my_flags, bk, rank, sq);
+        arn_handshake<WS>(s_ptab, my_flags, bk, rank, sq);
 
 #pragma unroll 1
         for (int p = 0; p < WS - 1; ++p) {
-            const int src_r = ptab->rank[p];
+            const int src_r = s_ptab.rank[p];
             uint32_t s_r0 = 0u, s_rn = 0u;
             arn_row_slice_dev(M, WS, src_r, s_r0, s_rn);
             const uint32_t crn = (c_off < s_rn) ? min(max_rn_chunk, s_rn - c_off) : 0u;
@@ -1875,8 +1991,9 @@ void mtp_ar_nrank_enorm_hnorm_had_quant_i8g_kernel(
     constexpr int      kWaves = arn_trunk_waves(N_DIM);
     constexpr uint32_t kWpr   = arn_trunk_wpr(N_DIM);
 
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) ARN_CHAIN_PREWAIT_FLUSH();
 
+    __shared__ NemoArNrankPeerTab s_ptab;
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_ss[kWaves];
 
@@ -1898,7 +2015,12 @@ void mtp_ar_nrank_enorm_hnorm_had_quant_i8g_kernel(
                                                : (uint32_t)(N_DIM / 128)) : 0u;
     const bool do_ar = (half == 0u || fixed_half >= 0);
 
-    if (do_ar) arn_link_wake<WS>(ptab);
+    if (do_ar) arn_ptab_preload<WS>(ptab, s_ptab, tid);
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    if (do_ar) {
+        lds_barrier();
+        arn_link_wake<WS>(s_ptab);
+    }
 
     for (uint32_t it = 0u; it < n_iters; ++it) {
         const uint32_t row  = bk + it * nb;
@@ -1929,12 +2051,12 @@ void mtp_ar_nrank_enorm_hnorm_had_quant_i8g_kernel(
             if (live) {
 #pragma unroll 1
                 for (int p = 0; p < WS - 1; ++p) {
-                    int4* const dst = ptab->scratch[p] + peer_off;
+                    int4* const dst = s_ptab.scratch[p] + peer_off;
                     dst[ki0] = v0;
                     if constexpr (kSub == 2) dst[ki1] = v1;
                 }
             }
-            arn_handshake<WS>(ptab, my_flags, bk, rank, sq);
+            arn_handshake<WS>(s_ptab, my_flags, bk, rank, sq);
             if (live) {
                 if (half == 0u) {
                     const int4 s0 = arn_vsum_bf16_8<WS>(my_slot, slot_stride16, v0, rank, (size_t)ki0);
@@ -2029,9 +2151,9 @@ void mtp_ar_nrank_join_norm_had_quant_i8g_kernel(
     constexpr int      kWaves = arn_trunk_waves(N_DIM);
     constexpr uint32_t kWpr   = arn_trunk_wpr(N_DIM);
 
-    if constexpr (CH::on) r4d_chain_wait();
-    arn_link_wake<WS>(ptab);
+    if constexpr (CH::on) ARN_CHAIN_PREWAIT_FLUSH();
 
+    __shared__ NemoArNrankPeerTab s_ptab;
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_ss_r[kWaves];
     __shared__ float s_ss_x[kWaves];
@@ -2046,6 +2168,11 @@ void mtp_ar_nrank_join_norm_had_quant_i8g_kernel(
     const uint32_t ki0     = bk * kWpr + (uint32_t)wave * (uint32_t)(32 * kSub) + (uint32_t)lane;
     const uint32_t ki1     = ki0 + 32u;
     const uint32_t n_iters = (M + nb - 1u) / nb;
+
+    arn_ptab_preload<WS>(ptab, s_ptab, tid);
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    lds_barrier();
+    arn_link_wake<WS>(s_ptab);
 
     for (uint32_t it = 0u; it < n_iters; ++it) {
         const uint32_t row  = bk + it * nb;
@@ -2076,12 +2203,12 @@ void mtp_ar_nrank_join_norm_had_quant_i8g_kernel(
         if (live) {
 #pragma unroll 1
             for (int p = 0; p < WS - 1; ++p) {
-                int4* const dst = ptab->scratch[p] + peer_off;
+                int4* const dst = s_ptab.scratch[p] + peer_off;
                 dst[ki0] = v0;
                 if constexpr (kSub == 2) dst[ki1] = v1;
             }
         }
-        arn_handshake<WS>(ptab, my_flags, bk, rank, sq);
+        arn_handshake<WS>(s_ptab, my_flags, bk, rank, sq);
 
         float rf[kSub][8];
         float xf[DUAL ? kSub : 1][8];
@@ -2181,9 +2308,9 @@ void mtp_ar_nrank_add2_rmsnorm_quant_i8_kernel(
     constexpr int      kWaves = arn_trunk_waves(N_DIM);
     constexpr uint32_t kWpr   = arn_trunk_wpr(N_DIM);
 
-    if constexpr (CH::on) r4d_chain_wait();
-    arn_link_wake<WS>(ptab);
+    if constexpr (CH::on) ARN_CHAIN_PREWAIT_FLUSH();
 
+    __shared__ NemoArNrankPeerTab s_ptab;
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_ss[kWaves];
     __shared__ float s_mx[kWaves];
@@ -2198,6 +2325,11 @@ void mtp_ar_nrank_add2_rmsnorm_quant_i8_kernel(
     const uint32_t ki0     = bk * kWpr + (uint32_t)wave * (uint32_t)(32 * kSub) + (uint32_t)lane;
     const uint32_t ki1     = ki0 + 32u;
     const uint32_t n_iters = (M + nb - 1u) / nb;
+
+    arn_ptab_preload<WS>(ptab, s_ptab, tid);
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    lds_barrier();
+    arn_link_wake<WS>(s_ptab);
 
     for (uint32_t it = 0u; it < n_iters; ++it) {
         const uint32_t row  = bk + it * nb;
@@ -2232,12 +2364,12 @@ void mtp_ar_nrank_add2_rmsnorm_quant_i8_kernel(
         if (live) {
 #pragma unroll 1
             for (int p = 0; p < WS - 1; ++p) {
-                int4* const dst = ptab->scratch[p] + peer_off;
+                int4* const dst = s_ptab.scratch[p] + peer_off;
                 dst[ki0] = v0;
                 if constexpr (kSub == 2) dst[ki1] = v1;
             }
         }
-        arn_handshake<WS>(ptab, my_flags, bk, rank, sq);
+        arn_handshake<WS>(s_ptab, my_flags, bk, rank, sq);
 
         float x[kSub][8];
         float ss = 0.0f;
@@ -3598,9 +3730,9 @@ void ar_nrank_rmsnorm_had_quant_i8g_kernel(ArnRmsHqKargs a0) {
     constexpr uint32_t kLWpr     = (uint32_t)(N_LAT >> 3); /* 96 or 192 */
     constexpr int      kLatWaves = N_LAT / 256;            /* 3 or 6 */
 
-    if constexpr (CH::on) r4d_chain_wait();
-    arn_link_wake<WS>(a0.ptab);
+    if constexpr (CH::on) ARN_CHAIN_PREWAIT_FLUSH();
 
+    __shared__ NemoArNrankPeerTab s_ptab;
     __shared__ unsigned int s_seq, s_slot;
     __shared__ long long    s_gword;
     __shared__ float        s_ss[kLatWaves];
@@ -3611,6 +3743,11 @@ void ar_nrank_rmsnorm_had_quant_i8g_kernel(ArnRmsHqKargs a0) {
     const int      wave = (int)(tid >> 5);
     const int      lane = (int)(tid & 31u);
     const uint32_t c0   = tid * 8u;
+
+    arn_ptab_preload<WS>(a0.ptab, s_ptab, tid);
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    lds_barrier();
+    arn_link_wake<WS>(s_ptab);
     if (tid == 0u) s_gword = arn_link_word(a0.link_gate, 0u);
 
     const uint32_t M_tot      = a0.M;
@@ -3636,10 +3773,10 @@ void ar_nrank_rmsnorm_had_quant_i8g_kernel(ArnRmsHqKargs a0) {
             if (single) self_one = v;
             const size_t ki = (size_t)lr * (size_t)kLWpr + (size_t)tid;
 #pragma unroll 1
-            for (int p = 0; p < WS - 1; ++p) (kp0->ptab->scratch[p] + peer_off)[ki] = v;
+            for (int p = 0; p < WS - 1; ++p) (s_ptab.scratch[p] + peer_off)[ki] = v;
         }
 
-        arn_handshake<WS>(kp0->ptab, kp0->my_flags, bk, kp0->rank, sq);
+        arn_handshake<WS>(s_ptab, kp0->my_flags, bk, kp0->rank, sq);
         if (c_base + chunk_step >= M_tot)
             arn_link_landed(kp0->link_gate, (tid == 0u) ? s_gword : 0LL, kp0->gate_ctr, nb, tid);
 

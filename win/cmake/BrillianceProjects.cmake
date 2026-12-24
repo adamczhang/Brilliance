@@ -13,6 +13,9 @@ function(brl_add_projects)
   # Pearcenator's RadianceTP4-Lab NemoChonk Flash architecture in its own home, for the IQ3R-S
   # container; chosen only by its profile directive (plugin/tp4lab/UPSTREAM.md).
   add_subdirectory(plugin/tp4lab)
+  # radiance-mesh's NemoChonk architecture and its kernels in their own home, for the Flash containers whose
+  # expert width varies by layer; chosen only by its profile directive (plugin/radiance-mesh/UPSTREAM.md).
+  add_subdirectory(plugin/radiance-mesh)
   # freqmodn's Cascade 3 architecture, for the containers that name it (plugin/nemotronnano/UPSTREAM.md).
   add_subdirectory(plugin/nemotronnano/arch/nemotronnano)
   add_subdirectory(plugin/gguf-on-radiance)

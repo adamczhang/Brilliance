@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <sstream>
 #include <string>
 
@@ -1632,6 +1633,65 @@ TEST(a_dotted_integer_is_an_index_as_in_jinja2) {
     ChatPrompt p;
     CHECK_OK(first.apply(msgs, json(), ChatOptions{}, &p));
     CHECK_EQ(p.prompt, std::string("hi|assistant"));
+}
+
+/* Jinja2 reads `a < b <= c` as `a < b and b <= c`, each operand evaluated once, left to right, up to
+ * the first false. The engine read it as `(a < b) <= c` and threw, a boolean having no order. */
+TEST(a_chain_of_ordering_operators_reads_as_in_jinja2) {
+    static const char* const kOps[] = { "<", "<=", ">", ">=" };
+    static const char* const kText[] = { "1", "2", "2.0", "2.5" };
+    static const double kValue[] = { 1, 2, 2, 2.5 };
+    auto holds = [](double a, int op, double b) {
+        return op == 0 ? a < b : op == 1 ? a <= b : op == 2 ? a > b : a >= b;
+    };
+    /* Every operator beside every other, over every triple, then every three operators over four. */
+    std::string src, want;
+    auto add = [&](std::initializer_list<int> v, std::initializer_list<int> o) {
+        const int* val = v.begin();
+        std::string expr = kText[*val];
+        bool truth = true;
+        for (int op : o) {
+            truth = truth && holds(kValue[val[0]], op, kValue[val[1]]);
+            expr += std::string(" ") + kOps[op] + " " + kText[*++val];
+        }
+        src += "{{ '1' if " + expr + " else '0' }}";
+        want += truth ? '1' : '0';
+    };
+    for (int o = 0; o < 16; ++o)
+        for (int v = 0; v < 64; ++v) add({ v / 16, v / 4 % 4, v % 4 }, { o / 4, o % 4 });
+    CHECK_EQ(render_inline(src), want);
+    CHECK_EQ(want.size(), (size_t)1024);
+    src.clear();
+    want.clear();
+    for (int o = 0; o < 64; ++o)
+        for (int v = 0; v < 81; ++v)    /* 1, 2 and 2.5 */
+            add({ v / 27 + (v / 27 == 2), v / 9 % 3 + (v / 9 % 3 == 2), v / 3 % 3 + (v / 3 % 3 == 2),
+                  v % 3 + (v % 3 == 2) }, { o / 16, o / 4 % 4, o % 4 });
+    CHECK_EQ(render_inline(src), want);
+    CHECK_EQ(want.size(), (size_t)5184);
+
+    auto render = [](const char* expr) { return render_inline(std::string("{{ ") + expr + " }}"); };
+    CHECK_EQ(render("1 < 2 < 3 < 4 < 5"), std::string("True"));
+    CHECK_EQ(render("1 < 2 < 3 < 4 < 4"), std::string("False"));
+    CHECK_EQ(render("not 1 < 3 < 2"), std::string("True"));
+    CHECK_EQ(render("1 + 1 <= 2 * 1 < 7 - 4 and 5 > 4 > 3"), std::string("True"));
+    CHECK_EQ(render("3 < 2 < raise_exception('evaluated')"), std::string("False"));
+    CHECK_EQ(render_inline("{% set l = [1, 2, 3, 9] %}{{ l.pop(0) < l.pop(0) < l.pop(0) }}{{ l }}"),
+             std::string("True[9]"));
+
+    /* What has no order is still refused, and a chain with ==, != or `in` is still grouped from the
+     * left, unlike jinja2: a template may render that way today. */
+    const json msgs = json::array({ { { "role", "user" }, { "content", "hi" } } });
+    for (const char* bad : { "1 < 2 < raise_exception('evaluated')", "1 < 2 < none", "1 < 2 < 'a'",
+                             "none < 2 < 3", "(1 < 2) < 3", "1 < 2 < 3 == true" }) {
+        ChatTemplate t;
+        ChatPrompt p;
+        const std::string tmpl = std::string("{{ ") + bad + " }}";
+        if (!(t.load(tmpl, "", "") < 0 || t.apply(msgs, json(), ChatOptions(), &p) < 0))
+            ::radtest::fail(__FILE__, __LINE__, std::string(bad) + " was not refused");
+    }
+    CHECK_EQ(render("1 < 2 == true"), std::string("True"));
+    CHECK_EQ(render("'a' in 'apple' == true"), std::string("True"));
 }
 
 /* jinja2's unique: first occurrences in order, strings folded unless case_sensitive, by attribute

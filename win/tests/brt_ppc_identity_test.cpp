@@ -38,8 +38,10 @@ constexpr auto sections = L"BRILLIANCE_MAILBOX_SECTIONS=1";
 TEST(ppc_identity_environment) {
     d::Environment a, b;
     REQUIRE(d::parse_environment(block({home, sections, L"R4D_A=x=y", L"HIP_VISIBLE_DEVICES=2",
-                                        L"BRILLIANCE_PPC_RANK=0", L"BRILLIANCE_PPC_LOG=a"}), a));
+                                        L"BRILLIANCE_PPC_RANK=0", L"BRILLIANCE_PPC_RANK_CARD=0",
+                                        L"BRILLIANCE_PPC_LOG=a"}), a));
     REQUIRE(d::parse_environment(block({L"BRILLIANCE_PPC_RANK=1", L"HIP_VISIBLE_DEVICES=4",
+                                        L"BRILLIANCE_PPC_RANK_CARD=3",
                                         L"BRILLIANCE_STOP_LOG=b", L"R4D_A=x=y", sections, home}), b));
     CHECK(a.digest == b.digest);
     CHECK(a.legacy == b.legacy);

@@ -95,14 +95,14 @@ if [ -n "$WIN" ]; then
   sdk_dir=$(cat "$W/sdk/sdk-dir.txt")
   mkdir -p "$W/vanilla"
   if cmake -S "$S/tests/oot_sdk" -B "$W/sdk" -G "$GEN" -DSDK_PREFIX="$W/vanilla" > "$W/logs/stale-sdk.log" 2>&1 ||
-     ! grep -q 'Expected Brilliance SDK ABI 2 (Radiance 52)' "$W/logs/stale-sdk.log"; then
+     ! grep -q 'Expected Brilliance SDK ABI 2 (Radiance 53)' "$W/logs/stale-sdk.log"; then
     fail "cached radiance_DIR outside the requested prefix was accepted"
   fi
   cp "$sdk_dir/radiance-config-version.cmake" "$W/vanilla/"
-  echo 'set(RADIANCE_ABI_VERSION 52)' > "$W/vanilla/radiance-config.cmake"
+  echo 'set(RADIANCE_ABI_VERSION 53)' > "$W/vanilla/radiance-config.cmake"
   if cmake -S "$S/tests/oot_sdk" -B "$W/bad-sdk" -G "$GEN" -DSDK_PREFIX="$W/vanilla" > "$W/logs/bad-sdk.log" 2>&1 ||
-     ! grep -q 'Expected Brilliance SDK ABI 2 (Radiance 52)' "$W/logs/bad-sdk.log"; then
-    fail "vanilla Radiance 52 prefix did not trigger Brilliance SDK refusal"
+     ! grep -q 'Expected Brilliance SDK ABI 2 (Radiance 53)' "$W/logs/bad-sdk.log"; then
+    fail "vanilla Radiance 53 prefix did not trigger Brilliance SDK refusal"
   fi
 fi
 

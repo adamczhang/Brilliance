@@ -517,12 +517,12 @@ struct ErnieHca {
         qkv_multi_has_comp = false;
         if (multi_ok && !c.calib_skip_kv_store && w.in.q8_fed && w.in.q8_rot &&
             w.in.g8 == RAD_I8_GROUP_WIDE &&
-            q_down.i8_rot && !q_down.iqr && !q_down.op_q && !q_down.viewed &&
-            kv_proj.i8_rot && !kv_proj.iqr && !kv_proj.op_q && !kv_proj.viewed &&
+            q_down.i8_rot && !q_down.iqr && !q_down.op_q &&
+            kv_proj.i8_rot && !kv_proj.iqr && !kv_proj.op_q &&
             rad_op_declared(b, "gemm_nt_q_multi")) {
             const int64_t m_hi = std::min<int64_t>(T, multi_max_m());
             const bool comp_ok = c.ratio > 0 && comp_proj.i8_rot && !comp_proj.iqr &&
-                                 !comp_proj.op_q && !comp_proj.viewed;
+                                 !comp_proj.op_q;
             if (comp_ok) {
                 const rad_op o = RAD_OP_OPT(
                     b, "gemm_nt_q_multi",
@@ -1060,8 +1060,8 @@ struct ErnieHca {
             for (int p = 0; p < og_count / 2; ++p) {
                 const LinearQ& w0 = wo_a[2 * p];
                 const LinearQ& w1 = wo_a[2 * p + 1];
-                if (w0.i8_rot && !w0.iqr && !w0.op_q && !w0.viewed &&
-                    w1.i8_rot && !w1.iqr && !w1.op_q && !w1.viewed) {
+                if (w0.i8_rot && !w0.iqr && !w0.op_q &&
+                    w1.i8_rot && !w1.iqr && !w1.op_q) {
                     const rad_op o = RAD_OP_OPT(
                         b, "gemm_nt_q_multi",
                         RAD_PARAMS(RAD_RANGE("M", 1, m_hi), RAD_INT("K", kOGroupIn),

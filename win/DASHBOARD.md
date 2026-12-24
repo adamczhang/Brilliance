@@ -137,10 +137,13 @@ section on Welcome contains the optional developer instructions.
    If the engine port is unavailable, enter a different port and retry. Changes apply on the next load.
    Each profile remembers its GPUs, context, parallel requests and drafting from its last load, and
    restores them when you select it again, also after a restart. API mode is chosen for each load.
-   Pipeline profiles (`experimental/*-pp2tp2`) run on two GPU pairs and start only with
+   Pipeline profiles (`*-pp2tp2`) run on two GPU pairs and start only with
    `tools\serve-pipe.ps1`, so Desktop doesn't load them. Selecting one shows its command in place of
    the load controls, with this PC's first and last GPU pairs and the model file when it is here
    (placeholders otherwise), and **Copy command**. Run it in PowerShell from the Brilliance folder.
+   On multiple cards, use `serve.ps1 <profile> -Advise` to compare the pinned pool,
+   ordinary RAM and file reads for each process layout. The estimate does not
+   predict speed. See [expert streaming](MEMORY.md#4-one-process-a-card).
 5. To check memory before loading, select a built-in one-GPU profile with its detected model
    or a scanned file from **My models**. Choose one discrete GPU explicitly by PCI bus. Stop any running model, open **Memory** and click
    **Estimate GPU memory**. **Planned GPU memory** shows the weights pool and KV cache budgets

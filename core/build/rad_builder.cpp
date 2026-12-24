@@ -13,9 +13,6 @@
 #include "kvstream/bringup.h"
 #include "lora/lora.h"
 #include "../device/device.h"
-#if defined(_WIN32)
-#include "ppc/ctl.h"
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -419,6 +416,20 @@ int Builder::weight_pad_cols(const char* name, int64_t stored_cols) {
     return RAD_OK;
 }
 
+bool Builder::same_bf16_matrix(const char* a, const char* b, int64_t rows, int64_t cols) {
+    if (!a || !b || rows <= 0 || cols <= 0 || rows > INT64_MAX / 2 / cols ||
+        (lora_targets_ && !lora_targets_->empty())) return false;
+    const uint64_t bytes = (uint64_t)rows * cols * 2;
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    auto matrix = [&](const char* name, WeightSource& w) {
+        return lookup_source(scoped(name), &w) == RAD_OK && w.data && w.bytes == bytes &&
+               w.rank == 2 && w.shape[0] == rows && w.shape[1] == cols &&
+               rad_enc_equal(&w.enc, &plain);
+    };
+    WeightSource x, y;
+    return matrix(a, x) && matrix(b, y) && !std::memcmp(x.data, y.data, bytes);
+}
+
 int Builder::weight_encoding(const char* source, RadEncoding* out, int64_t* shape,
                              uint32_t* rank) {
     if (!source || !*source || !out) return RAD_E_INVAL;
@@ -659,22 +670,8 @@ void Builder::resolve_bands(OpInfo& oi) {
      * goes to the bf16 GEMM instead of being refused by the fp8 one, and one declaration serves a
      * checkpoint and its quantised container. Hookless host rows are libref, which reads
      * canonically and is gated elsewhere. */
-    // Ling EXL3 splits the shared expert into unequal 128-wide slices.
-    // Some slices qualify for libr4d's M16 alias and others only for M64.
-    // Resolve all four through the common row, including its normal shape
-    // and layout checks. Keep the PPC program comparison exact.
-#if defined(_WIN32)
-    const bool common_gemm = oi.op == "gemm_nt" && prog_.ctx.world_size == 4 &&
-        prog_.meta.arch_id && !std::strcmp(prog_.meta.arch_id, "bailinghybrid") &&
-        prog_.meta.quant && !std::strcmp(prog_.meta.quant, "exl3") && ppc::link_ctl();
-#else
-    constexpr bool common_gemm = false;
-#endif
     const Registry::RowFilter accept = [&](const KernelRow& r, const Geometry& g) -> std::string {
         const RadKernelInfo* ki = r.info;
-        if (common_gemm && r.plugin == "libr4d" && ki && ki->name &&
-            !std::strcmp(ki->name, "gemm_bf16_nt_m16"))
-            return "Ling EXL3 TP4 PPC requires a common GEMM row across shared expert slices";
         for (size_t wi = 0; wi < oi.weights.size(); ++wi) {
             const rad_weight h = oi.weights[wi];
             if (h == 0 || h >= prog_.weights.size()) continue;
@@ -690,7 +687,7 @@ void Builder::resolve_bands(OpInfo& oi) {
         return std::string();
     };
     oi.bands = reg_.build_bands(oi.op, oi.ranged_key, oi.range_lo, oi.range_hi, oi.base,
-                                oi.weights.empty() && !common_gemm ? nullptr : &accept);
+                                oi.weights.empty() ? nullptr : &accept);
 
     if (oi.bands.empty()) {
         /* No rows for this op at all; add one band so the miss report names it. */
@@ -2121,6 +2118,36 @@ int Builder::audio_kind(int32_t kind) {
     return RAD_OK;
 }
 
+int Builder::audio_voices(const char* const* voices, int32_t n_voices, int32_t voice_free) {
+    if (finished_) { err(RAD_E_STATE, "audio_voices after declare finished"); return RAD_E_STATE; }
+    if (!prog_.is_audio_generator()) {
+        err(RAD_E_STATE, "audio_voices before an audio generator is declared");
+        return RAD_E_STATE;
+    }
+    /* A `voice` reaches the prompt only through a {voice} slot. */
+    const auto& s = prog_.agen_str;
+    bool voice_slot = false;
+    for (const std::string* t : { &s.tmpl, &s.tmpl_plain, &s.tmpl_ref, &s.tmpl_ref_instruct })
+        voice_slot = voice_slot || t->find("{voice}") != std::string::npos;
+    std::vector<std::string> names;
+    bool ok = n_voices >= 0 && (n_voices == 0 || voices) && (voice_free == 0 || voice_free == 1) &&
+              voice_slot;
+    for (int32_t i = 0; ok && i < n_voices; ++i) {
+        const char* v = voices[i];
+        ok = v && *v && std::find(names.begin(), names.end(), v) == names.end();
+        if (ok) names.emplace_back(v);
+    }
+    if (!ok) {
+        err(RAD_E_INVAL, "audio_voices (%d named, voice_free %d): needs a {voice} slot in a "
+                         "template, distinct non-empty names and voice_free 0 or 1",
+            (int)n_voices, (int)voice_free);
+        return RAD_E_INVAL;
+    }
+    prog_.agen_str.voices = std::move(names);
+    prog_.audio_voice_free = voice_free;
+    return RAD_OK;
+}
+
 /* Validated at declare for the reasons the other generators are: an output buffer too small for
  * the largest chunk or the longest soundtrack, or a geometry whose frame count does not follow
  * from its chunks, would otherwise show at the first request. */
@@ -2655,6 +2682,29 @@ int Builder::drafter_shared_kv(int pos_offset) {
     }
     prog_.drafter_shared_kv  = true;
     prog_.drafter_pos_offset = pos_offset;
+    return RAD_OK;
+}
+
+int Builder::video_long(int64_t max_long_chunks, int32_t long_overlap_chunks,
+                        int32_t keyframes_with_refs) {
+    if (finished_) { err(RAD_E_STATE, "video_long after declare finished"); return RAD_E_STATE; }
+    if (!prog_.is_video_generator()) {
+        err(RAD_E_STATE, "video_long before a video generator is declared");
+        return RAD_E_STATE;
+    }
+    const RadVideoGenDecl& d = prog_.video_gen;
+    if (max_long_chunks < 0 || long_overlap_chunks < 0 ||
+        (keyframes_with_refs != 0 && keyframes_with_refs != 1) ||
+        (max_long_chunks > d.max_chunks &&
+         (d.frames_tail < 0 || long_overlap_chunks >= d.max_chunks))) {
+        err(RAD_E_INVAL, "video_long: rolling-window settings out of range (max_long_chunks %lld, "
+                         "long_overlap_chunks %d, keyframes_with_refs %d)",
+            (long long)max_long_chunks, (int)long_overlap_chunks, (int)keyframes_with_refs);
+        return RAD_E_INVAL;
+    }
+    prog_.video_long.max_long_chunks = max_long_chunks;
+    prog_.video_long.long_overlap_chunks = long_overlap_chunks;
+    prog_.video_long.keyframes_with_refs = keyframes_with_refs;
     return RAD_OK;
 }
 
@@ -3346,6 +3396,10 @@ rad_weight rad_decl_weight(RadBuilder* b, const char* name, const RadWeightDecl*
     return B(b)->decl_weight(name, d);
 }
 
+int rad_same_bf16_matrix(RadBuilder* b, const char* lhs, const char* rhs, int64_t rows, int64_t cols) {
+    return b && B(b)->same_bf16_matrix(lhs, rhs, rows, cols);
+}
+
 int rad_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape,
                         uint32_t* rank) {
     if (!b) return RAD_E_INVAL;
@@ -3586,9 +3640,21 @@ int rad_audio_kind(RadBuilder* b, int32_t kind) {
     return B(b)->audio_kind(kind);
 }
 
+int rad_audio_voices(RadBuilder* b, const char* const* voices, int32_t n_voices,
+                     int32_t voice_free) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->audio_voices(voices, n_voices, voice_free);
+}
+
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_video_generator(d);
+}
+
+int rad_video_long(RadBuilder* b, int64_t max_long_chunks, int32_t long_overlap_chunks,
+                   int32_t keyframes_with_refs) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->video_long(max_long_chunks, long_overlap_chunks, keyframes_with_refs);
 }
 
 int rad_gen_recommend(RadBuilder* b, int64_t min_steps, int64_t max_steps, double min_cfg,

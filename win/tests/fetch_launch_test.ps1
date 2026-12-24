@@ -233,8 +233,29 @@ try {
       Check ($r.Rc -eq 0 -and (Sha (Join-Path $gd65001 'm.rad')) -eq (Sha $src) -and -not ((HubLog) -match ' bad')) "a gated repo under code page 65001: no byte-order mark reaches curl:`n$($r.Out)"
     } finally { [Console]::InputEncoding = $keepEnc }
   } else { Write-Host '  (no console to set code page 65001 on: that case is skipped)' }
+  # Radiance 2.12.1's hfget.sh hardening, in its Windows twin: a token that would end curl's config line,
+  # and a repo or revision that is not the hub's own characters, are refused before the hub is asked.
+  $env:HF_TOKEN = $tok + '"'
+  $r = Run $hfget @('brl-test/one', (Join-Path $tmp 'dest refused'), 'main', 'm.rad')
+  Check ($r.Rc -eq 2 -and (Has $r.Out 'HF_TOKEN contains invalid characters') -and -not (Has $r.Out $tok)) "a token holding a quote is refused, and not printed:`n$($r.Out)"
   $env:HF_TOKEN = $null
   Stop-Hub; Start-Hub
+  foreach ($bad in @(@('brl-test', 'main', 'repo-id'), @('brl-test/../one', 'main', 'repo-id'), @('brl-test/one?x', 'main', 'repo-id'),
+                     @('brl-test/one', '../main', 'revision'), @('brl-test/one', 'main?x', 'revision'), @('brl-test/one', '/main', 'revision'))) {
+    $r = Run $hfget @($bad[0], (Join-Path $tmp 'dest refused'), $bad[1], 'm.rad')
+    Check ($r.Rc -eq 2 -and (Has $r.Out "invalid $($bad[2])")) "$($bad[0]) @ $($bad[1]) is refused:`n$($r.Out)"
+  }
+  Check (-not (HubLog) -and -not (Test-Path -LiteralPath (Join-Path $tmp 'dest refused'))) "the refusals asked the hub for nothing and created nothing:`n$(HubLog)"
+  # A symbolic link where the file goes is not written through (it needs Developer Mode or elevation).
+  $ld = Join-Path $tmp 'dest linked'
+  [void][IO.Directory]::CreateDirectory($ld)
+  $victim = Join-Path $tmp 'linked-to'
+  $made = $true
+  try { New-Item -ItemType SymbolicLink -Path (Join-Path $ld 'm.rad') -Target $victim -ErrorAction Stop | Out-Null } catch { $made = $false }
+  if ($made) {
+    $r = Run $hfget @('brl-test/one', $ld, 'main', 'm.rad')
+    Check ($r.Rc -eq 1 -and (Has $r.Out 'refusing to write through symlink') -and -not (Test-Path -LiteralPath $victim)) "a symbolic link is not written through:`n$($r.Out)"
+  } else { Write-Host '  (no right to create a symbolic link: that case is skipped)' }
 
   # ======================================================================= a file another process holds
   # A file changed upstream is fetched again whole, but not while another process holds the local
@@ -741,7 +762,7 @@ try {
          (Has $r.Out 'kernels nano_r4d,libr4d,libgeneric,libavx,libref (server.kernels)') -and
          (Transfers $nanoFile) -eq 1 -and (Transfers 'nemochonk-nano-native.rad') -eq 0) "Nano fetch selects the IQ8R TP2 file and kernel order:`n$($r.Out)"
 
-  # Each experimental profile pins one text container. A neighbouring file
+  # Each profile in this group pins one text container. A neighbouring file
   # must not turn the launch into a repository-wide download.
   foreach ($nemo in @(
     @{ Route = 'nemochonk-nano-ktq'; Cards = 2; Repo = 'keptn\nemochonk-nano-95B-a7b-preview-ktq'
@@ -759,7 +780,7 @@ try {
     Start-Hub -commit $nemo.Revision
     $leaf = "$($nemo.Route)-$($nemo.Cards)card.yaml"
     $profilePath = Join-Path $tmp $leaf
-    $sourcePath = Join-Path $win "profiles\experimental\$leaf"
+    $sourcePath = Join-Path $win "profiles\$leaf"
     [IO.File]::WriteAllText($profilePath, [IO.File]::ReadAllText($sourcePath).Replace('D:/models/hf/', 'C:/brl-no-such-root/hf/'))
     $expected = Join-Path $nanoStore "$($nemo.Repo)\$($nemo.File)"
     $r = Run $serve @($profilePath, '-Fetch', '-ModelDir', $nanoStore, '-Check', '-Exe', $Exe)
@@ -780,6 +801,8 @@ try {
   $estore = Join-Path $tmp 'ernie store'
   # The shipped profile with its D:\models\hf paths moved to a root that is not there, as on a machine
   # without D:\models\hf (on the test machine the shipped path exists, and would rightly win).
+  # This shipped profile needs its routing recording beside the copied YAML.
+  Copy-Item -LiteralPath (Join-Path $win 'profiles\ernie55-expert-profile.json') -Destination $tmp
   $eprof = Join-Path $tmp 'ernie55-4card-iq3rs-ppc-dspark.yaml'
   [IO.File]::WriteAllText($eprof, [IO.File]::ReadAllText((Join-Path $win 'profiles\ernie55-4card-iq3rs-ppc-dspark.yaml')).Replace('D:/models/hf/', 'C:/brl-no-such-root/hf/'))
   $r = Run $serve @($eprof, '-Fetch', '-ModelDir', $estore, '-Check', '-Exe', $Exe)

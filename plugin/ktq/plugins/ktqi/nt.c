@@ -113,8 +113,11 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
  * (gfx1201, T 24..64, K2, slices swept per shape: within 5 % of each shape's best; down 290 -> 164 us, attn_k / v
  * 75 -> 31, gate_up's two slices 302 -> 272). Cached env overrides (parsed once in rad_plugin_open):
  *   KTQI_NARROW_MIN_BLOCKS (1..16, default 2): min K blocks/slice when cbs <= 2 (4 restores legacy)
- *   KTQI_DEC_MIN_BLOCKS    (1..16, default 6): min K blocks/slice for wide decode N/128 >= 16 (4 lifts K=2048 o_proj 2 -> 4)
+ *   KTQI_DEC_MIN_BLOCKS    (2..16, default 6): min K blocks/slice for wide decode N/128 >= 16
  *   KTQI_KS_OVERRIDE       (1..32, default 0): force global K-split slices (1 disables K-split)
+ *   KTQI_T2_CHUNK_MB       (16..192, default 192): T2 decoded weight chunk bytes (lower e.g. 32 saves 160 MiB VRAM for KV)
+ *   KTQI_T2_GROUP          (0..128, default 0=auto -> 8): T2 M-block swizzle group size
+ *   KTQI_F16_BM128         (0..1, default 0): opt-in BM=128 (NPW=1, MT=8) F16 nt_pass for T = 65..128
  * The test pin KTQI_PIN_KSPLIT takes precedence over env overrides and forces n slices (1: off). The partial sums take
  * ksn T N f32 past the GSCR region. */
 #define KTQI_KS_WG 512
@@ -124,11 +127,15 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
 #define KTQI_KS_DEC_WIDE 16
 #define KTQI_KS_NARROW_BLOCKS 2
 #define KTQI_KS_NARROW_MAX_CBS 2
+#define KTQI_T2_CHUNK_DEFAULT_MB 192LL
 
 static int g_ks_env_ready = 0;
 static int g_ks_narrow_min_blocks = KTQI_KS_NARROW_BLOCKS;
 static int g_ks_dec_min_blocks = KTQI_KS_DEC_BLOCKS;
 static int g_ks_override = 0;
+static int64_t g_t2_chunk_bytes = KTQI_T2_CHUNK_DEFAULT_MB << 20;
+static int g_t2_group = 0;
+static int g_f16_bm128 = 0;
 
 static int ks_parse_env_int(const char* name, int lo, int hi, int def) {
     const char* s = getenv(name);
@@ -139,15 +146,36 @@ static int ks_parse_env_int(const char* name, int lo, int hi, int def) {
     return (int)v;
 }
 
+static int64_t ks_parse_env_clamped(const char* name, int64_t lo, int64_t hi, int64_t def) {
+    const char* s = getenv(name);
+    if (!s || !*s) return def;
+    char* end = NULL;
+    const long long v = strtoll(s, &end, 10);
+    if (end == s || *end != '\0') return def;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return (int64_t)v;
+}
+
 static void ks_env_load(void) {
+    const int64_t t2_max_mb = KTQR4D_T2_CHUNK_BYTES / (1024LL * 1024LL);
+    const int64_t t2_def_mb = KTQI_T2_CHUNK_DEFAULT_MB < t2_max_mb ? KTQI_T2_CHUNK_DEFAULT_MB : t2_max_mb;
+    const int64_t t2_mb = ks_parse_env_clamped("KTQI_T2_CHUNK_MB", 16, t2_max_mb, t2_def_mb);
     __atomic_store_n(&g_ks_narrow_min_blocks,
                      ks_parse_env_int("KTQI_NARROW_MIN_BLOCKS", 1, 16, KTQI_KS_NARROW_BLOCKS),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_ks_dec_min_blocks,
-                     ks_parse_env_int("KTQI_DEC_MIN_BLOCKS", 1, 16, KTQI_KS_DEC_BLOCKS),
+                     (int)ks_parse_env_clamped("KTQI_DEC_MIN_BLOCKS", 2, 16, KTQI_KS_DEC_BLOCKS),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_ks_override,
                      ks_parse_env_int("KTQI_KS_OVERRIDE", 1, 32, 0),
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&g_t2_chunk_bytes, t2_mb << 20, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_t2_group,
+                     (int)ks_parse_env_clamped("KTQI_T2_GROUP", 0, 128, 0),
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&g_f16_bm128,
+                     ks_parse_env_int("KTQI_F16_BM128", 0, 1, 0),
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_ks_env_ready, 1, __ATOMIC_RELEASE);
 }
@@ -156,8 +184,28 @@ void ktqi_ks_env_init(void) {
     if (!__atomic_load_n(&g_ks_env_ready, __ATOMIC_ACQUIRE)) ks_env_load();
 }
 
+__attribute__((visibility("default")))
 void ktqi_ks_env_reload_for_test(void) {
     ks_env_load();
+}
+
+int64_t ktqi_t2_chunk_bytes(void) {
+    if (!__atomic_load_n(&g_ks_env_ready, __ATOMIC_ACQUIRE)) ks_env_load();
+    return __atomic_load_n(&g_t2_chunk_bytes, __ATOMIC_RELAXED);
+}
+
+int ktqi_t2_group_for(int nmb, int K) {
+    (void)K;
+    if (!__atomic_load_n(&g_ks_env_ready, __ATOMIC_ACQUIRE)) ks_env_load();
+    if (nmb <= 1) return 1;
+    const int ov = __atomic_load_n(&g_t2_group, __ATOMIC_RELAXED);
+    const int g = ov > 0 ? ov : 8;
+    return g < nmb ? g : nmb;
+}
+
+int ktqi_f16_bm128_on(void) {
+    if (!__atomic_load_n(&g_ks_env_ready, __ATOMIC_ACQUIRE)) ks_env_load();
+    return __atomic_load_n(&g_f16_bm128, __ATOMIC_RELAXED);
 }
 
 static int ks_slices(int64_t T, int64_t N, int64_t K) {
@@ -192,6 +240,13 @@ static int ks_slices(int64_t T, int64_t N, int64_t K) {
     }
     if (s > nkb / min_blocks) s = nkb / min_blocks;
     if (s > 32) s = 32;
+    /* Guard every final slice count against the RDNA 4 2048-wave cliff ([2017..2048] mod 2048),
+     * e.g. Gemma 4 12B down_proj (cbs=30, s=17 -> 2040 waves -> step down to s=16, 1920 waves). */
+    while (s > 1 && cbs > 0) {
+        const uint64_t w = ((uint64_t)cbs * (uint64_t)s * 4ull) % 2048ull;
+        if (w != 0ull && w <= 2016ull) break;
+        --s;
+    }
     return s < 2 ? 1 : (int)s;
 }
 
@@ -248,7 +303,8 @@ static int fill(const RadArgs* a, KtqiGemm* q, int* cb) {
     d->xr = a->scratch;
     {
         const int64_t xr_bytes = ((int64_t)x->shape[0] * 2 * g.K * 2 + 255) / 256 * 256;
-        d->raw = x->shape[0] >= KTQR4D_T2_MIN && a->scratch_bytes >= xr_bytes + KTQR4D_T2_CHUNK_BYTES
+        const int64_t t2_chunk = ktqi_t2_chunk_bytes();
+        d->raw = x->shape[0] >= KTQR4D_T2_MIN && a->scratch_bytes >= xr_bytes + t2_chunk
                      ? (float*)((char*)a->scratch + xr_bytes) : 0;
     }
     ks_attach(q, a, x->shape[0], g.N, g.K, region_bytes(x->shape[0], g.K));
@@ -548,7 +604,7 @@ int64_t ktqi_nt_scratch(const RadArgs* a) {
         }
         return ks_scratch(&g, pl.total);
     }
-    return ks_scratch(&g, region_bytes(g.M, g.K) + (g.M >= KTQR4D_T2_MIN ? KTQR4D_T2_CHUNK_BYTES : 0));
+    return ks_scratch(&g, region_bytes(g.M, g.K) + (g.M >= KTQR4D_T2_MIN ? ktqi_t2_chunk_bytes() : 0));
 }
 
 /* ------------------------------------------------------------------ the layout hooks */
@@ -677,7 +733,9 @@ int ktqi_aq_launch(const RadArgs* a, RadStream s) {
     int rc = ktqi_aq_parse(a->p, a->n_p, &M, &K, &planes, &pre);
     if (rc != RAD_OK) return rc;
     const int form = ktqi_aq_form_parse(rad_param_gets(a->p, a->n_p, "form", 0));
-    const int64_t rowb = form == KTQI_AQ_FORM_XB ? ktqi_aq_xb_row_bytes(K, planes) : ktqi_aq_row_bytes(K, planes);
+    const int64_t row_min = form == KTQI_AQ_FORM_XB  ? ktqi_aq_xb_row_bytes(K, planes)
+                          : form == KTQI_AQ_FORM_F16 ? ktqi_aq_f16_row_elems(K, planes)
+                                                     : ktqi_aq_row_bytes(K, planes);
     if (a->n_t < KTQI_AQ_N_OPD_MIN) return RAD_E_INVAL;
     const RadTensor* x = rad_arg_in(a, KTQI_AQ_X);
     const RadTensor* o = rad_arg_in(a, KTQI_AQ_OUT);
@@ -691,16 +749,22 @@ int ktqi_aq_launch(const RadArgs* a, RadStream s) {
     if (!x || !o || !x->data || !o->data) return RAD_E_INVAL;
     if (x->dtype != RAD_BF16 && x->dtype != RAD_F16) return RAD_E_DTYPE;
     if (pre != KTQI_AQ_PRE_NONE && x->dtype != RAD_BF16) return RAD_E_DTYPE;
-    if (rad_dtype_bytes(o->dtype, 1) != 1) return RAD_E_DTYPE;
+    if (form == KTQI_AQ_FORM_F16) {
+        if (o->dtype != RAD_F16) return RAD_E_DTYPE;
+    } else if (rad_dtype_bytes(o->dtype, 1) != 1) {
+        return RAD_E_DTYPE;
+    }
     const int64_t xw = flat_width(x), T = x->shape[0];
     const int stacked_pre = (pre == KTQI_AQ_PRE_SILU_MUL || pre == KTQI_AQ_PRE_GELU_MUL ||
                              pre == KTQI_AQ_PRE_SWIGLU_CLAMPED);
     const int x2_pre = (pre == KTQI_AQ_PRE_MUL || pre == KTQI_AQ_PRE_SIGMOID_MUL);
+    const int64_t stride_align = form == KTQI_AQ_FORM_XB ? 256 : form == KTQI_AQ_FORM_F16 ? 8 : 4;
     if (xw < (stacked_pre ? 2 * K : K) || T < 1 || o->rank != 2 || o->shape[0] < T ||
-        o->stride[0] < rowb || o->stride[0] % (form == KTQI_AQ_FORM_XB ? 256 : 4) ||
+        o->stride[0] < row_min || o->stride[0] % stride_align ||
         (form == KTQI_AQ_FORM_XB && T > KTQI_AQ_XB_MAX_ROWS))
         return RAD_E_SHAPE;
-    if (!rad_ptr_aligned(x->data, 8) || (x->stride[0] * 2) % 8 || !rad_ptr_aligned(o->data, form == KTQI_AQ_FORM_XB ? 256 : 16))
+    if (!rad_ptr_aligned(x->data, 8) || (x->stride[0] * 2) % 8 ||
+        !rad_ptr_aligned(o->data, form == KTQI_AQ_FORM_XB ? 256 : 16))
         return RAD_E_ALIGN;
     KtqiAqArgs q;
     memset(&q, 0, sizeof q);
@@ -771,7 +835,7 @@ int ktqi_aq_launch(const RadArgs* a, RadStream s) {
     q.x = x->data;
     q.out = (uint8_t*)o->data;
     q.x_pitch = x->stride[0];
-    q.out_ld = o->stride[0];
+    q.out_ld = form == KTQI_AQ_FORM_F16 ? o->stride[0] * 2 : o->stride[0];
     q.M = (int32_t)T;
     q.K = (int32_t)K;
     q.planes = planes;
@@ -876,11 +940,16 @@ int ktqi_aq_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     }
     else if (operand == KTQI_AQ_OUT) {
         const int form = ktqi_aq_form_parse(rad_param_gets(p, n_p, "form", 0));
-        const int64_t rb = form == KTQI_AQ_FORM_XB
-                               ? ktqi_aq_xb_row_bytes(K, planes)
-                               : ((ktqi_aq_row_bytes(K, planes) + 15) & ~15LL);
-        out->dtype = RAD_U8; out->rank = 2; out->shape[0] = M;
-        out->shape[1] = rb;
+        if (form == KTQI_AQ_FORM_F16) {
+            out->dtype = RAD_F16; out->rank = 2; out->shape[0] = M;
+            out->shape[1] = ktqi_aq_f16_row_elems(K, planes);
+        } else {
+            const int64_t rb = form == KTQI_AQ_FORM_XB
+                                   ? ktqi_aq_xb_row_bytes(K, planes)
+                                   : ((ktqi_aq_row_bytes(K, planes) + 15) & ~15LL);
+            out->dtype = RAD_U8; out->rank = 2; out->shape[0] = M;
+            out->shape[1] = rb;
+        }
     }
     else {
         out->dtype = RAD_F16; out->rank = 1; out->shape[0] = K; out->fill = RAD_FILL_NORMAL;

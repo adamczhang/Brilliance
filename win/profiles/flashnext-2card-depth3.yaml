@@ -2,7 +2,7 @@
 # experts tiered between the cards and host memory (placement: expert_tiered, a 16 GiB host pool).
 # 256K tokens of context (262,144), eight requests at once, an int8 KV cache, a 4 GiB prefix cache,
 # adaptive MTP with the original implicit greedy depth cap of 3.
-# One stream ran faster here than at cap 2. Total throughput was lower at four and eight streams.
+# Compatibility name for flashnext-2card with the same adaptive draft settings.
 #   .\serve.ps1 flashnext-2card-depth3 -Bus 3,9
 # The model file: StillDeadcode/qwen3.8-next-flash-iqr-v4 on Hugging Face (revision 679c9432),
 # qwen3.8-next-flash-iqr-v4.rad, 113.32 GiB, SHA-256

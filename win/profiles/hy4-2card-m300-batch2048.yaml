@@ -36,5 +36,8 @@ models:
     draft-depth-load-from: 1
     draft-suffix: on
     ngram-placement: disk
-    mm-max-patches: 0
+    # Warm the disk table in reclaimable cache when enough host memory is free.
+    ngram-warm: true
+    vision-tower-placement: ram
+    mm-max-patches: 4096
     deterministic: true

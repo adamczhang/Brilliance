@@ -3087,6 +3087,33 @@ TEST(a_non_overdue_preempted_prefill_reclaims_cache_blocks_beside_a_runner_when_
     f.commit_plain();
 }
 
+TEST(overdue_recompute_does_not_charge_a_new_waiter_for_an_old_admission) {
+    Fixture f(/*blocks=*/26, /*states=*/64);
+    f.cfg.preempt_wait_ms = 0;
+    f.cfg.max_seqs = 3;
+    CHECK_OK(f.start());
+
+    const uint64_t b = f.submit(287, 64, /*priority=*/0);
+    const uint64_t a = f.submit(128, 64, /*priority=*/5);
+    f.step_commit();
+    f.step_commit();  /* preempts B and skips the admission walk */
+    REQUIRE_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+    CHECK_OK(f.sch.cancel(a));
+    CHECK_OK(f.sch.reap(a));
+
+    /* Positions 0 and 1 were admitted together. Both indices are in range
+     * again, but now name B and a picture still waiting for its encoder.
+     * B fits alone. Charging the picture too would needlessly evict cache. */
+    std::shared_ptr<mm::Item> image;
+    REQUIRE(f.submit_unencoded(160, 8, &image) != 0);
+    const auto before = f.pc.evict_calls;
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+    CHECK_EQ(f.pc.evict_calls, before);
+    CHECK(f.sch.encodes_pending());
+    f.commit_plain();
+}
+
 /* A leaked state slot (held by nobody, missing from the free list) would make can_grow false
  * forever once nothing was running. The overdue pass puts the slot back and admits. */
 TEST(an_idle_overdue_prefill_reclaims_a_leaked_state_slot) {
@@ -8596,6 +8623,53 @@ TEST(a_built_batch_names_its_own_sequences_in_row_order) {
     CHECK(f.sch.step_seqs(nullptr) == nullptr);
 }
 
+/* Under uncovered KV streaming, mixing decode rows into a prefill step forces the whole batch onto
+ * KVView::Stage and re-stages every decoding sequence's history on every layer. The scheduler must
+ * keep prefill chunks and decode steps separate (never RAD_PHASE_MIXED), hold step_next() while
+ * decoders sat out a prefill step, and fall back to decoding if a waiter cannot be admitted. */
+TEST(uncovered_kv_streaming_separates_prefill_from_decode_steps) {
+    Fixture f(/*blocks=*/4096, /*states=*/64);
+    f.cfg.max_tok = 64;
+    alignas(16) uint8_t mirror[0x100]{};
+    alignas(16) int32_t dummy[16]{};
+    f.kv.streams = true;
+    f.kv.stream.host        = mirror;
+    f.kv.stream.res         = dummy;
+    f.kv.stream.slot_block  = dummy;
+    f.kv.stream.slot_state  = dummy;
+    f.kv.stream.ctl         = dummy;
+    f.kv.stream.block_bytes = 64;
+    f.kv.stream.slots       = 8;  /* FakeKV::held_top_blocks returns INT64_MAX -> uncovered */
+    CHECK_OK(f.start());
+
+    /* Bring request 1 into steady decode. */
+    f.submit(32, 20);
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK_EQ(b->phase, RAD_PHASE_PREFILL);
+    CHECK_OK(f.commit(0, 0));
+
+    /* Submit a multi-chunk prompt (160 tokens at max_tok=64 -> 3 chunks) beside decoder 1. */
+    f.submit(160, 10);
+    int prefill_steps = 0, decode_steps = 0, mixed_steps = 0;
+    for (int step = 0; step < 30; ++step) {
+        b = f.sch.step();
+        if (!b) break;
+        if (b->phase == RAD_PHASE_MIXED) ++mixed_steps;
+        else if (b->phase == RAD_PHASE_PREFILL) {
+            ++prefill_steps;
+            /* Decoder 1 sat out this prefill step, so step_next() must not issue ahead without it. */
+            CHECK(f.sch.step_next() == nullptr);
+        } else {
+            ++decode_steps;
+        }
+        CHECK_OK(f.commit(0, 0));
+    }
+    CHECK_EQ(mixed_steps, 0);
+    CHECK(prefill_steps >= 3);
+    CHECK(decode_steps >= 10);
+}
+
 /* A streamed group's residency map and ring bookkeeping live in each rank's KV pool,
  * but the manager the builder is given is rank 0's, so its pointers are rank 0's addresses. A
  * two-rank batch must name rank r's own copies or device r resolves through device 0's memory
@@ -12162,6 +12236,38 @@ TEST(media_rows_are_staged_by_chunk_at_the_tokens_that_take_them) {
             f.sch.serial_end(0);
         }
         f.commit_plain();
+    }
+}
+
+/* Process per card: a follower has the builder's replica and no scheduler, so what the draft passes'
+ * advances need to know of a serial head must come with the builder's own arguments. A head without
+ * a cache of its own (rad_drafter_shared_kv) puts its rows elsewhere, on every card alike. */
+TEST(a_followers_advance_knows_the_serial_heads_shape) {
+    for (int shape = 0; shape < 3; ++shape) {
+        Fixture f;
+        f.prog.drafter_shared_kv = shape > 0;
+        f.prog.drafter_pos_offset = shape == 2 ? 1 : 0;
+        f.start_serial_drafter(3);
+        BatchBuilder replica;
+        f.init_batch_builder(replica);
+        CHECK_OK(f.kv.add_sequence(1));
+        CHECK_OK(f.kv.ensure(1, 80));
+        StepPlan p;
+        p.reset();
+        StepEntry e;
+        e.seq = 1;
+        e.card = 0;
+        e.n_tokens = 1;
+        e.ctx_len = 79;
+        p.e.push_back(e);
+        p.n_tok = 1;
+        REQUIRE(replica.build(p, f.kv, 0) != nullptr);
+        const AdvanceArgs lead = f.sch.advance_args(0), follow = replica.advance_args(0);
+        CHECK_EQ(lead.shared_kv, shape > 0 ? 1 : 0);
+        CHECK_EQ(lead.rot_shift, shape == 2 ? 1 : 0);
+        CHECK_EQ(follow.shared_kv, lead.shared_kv);
+        CHECK_EQ(follow.rot_shift, lead.rot_shift);
+        replica.fini();
     }
 }
 
@@ -15926,4 +16032,105 @@ TEST(idle_reset_prefix_cache_expires_step_epoch_before_clearing) {
     f.commit_plain(1);
     CHECK_EQ(f.sch.reset_prefix_cache(), 0ll);
     CHECK_EQ(f.pc.begin_steps_at_reset, after_step + 1);
+}
+
+/* Non-final prefill chunks do not wait on the device in collect_step(). Crediting them at
+ * enqueue time piled K chunks onto the 0.5 s window floor (K * chunk / 0.5) and froze that
+ * inflated rate while the final chunk waited on the GPU. With async completion events, chunks
+ * enter prefill_tps only as their device events complete (polled live by observed_metrics())
+ * or when a subsequent synced step drains the stream. */
+TEST(async_prefill_chunks_credit_prefill_tps_only_when_events_complete) {
+    struct FakeEv { bool done = false; };
+    struct QueryGuard {
+        QueryGuard() {
+            g_fake_event_query_fn = [](RadEvent e) -> int {
+                return e && static_cast<const FakeEv*>(e)->done ? 1 : 0;
+            };
+        }
+        ~QueryGuard() { g_fake_event_query_fn = nullptr; }
+    } guard;
+
+    Fixture f(4096, 64, /*max_tok=*/512, /*max_ctx=*/4096);
+    CHECK_OK(f.start());
+    REQUIRE(f.submit(1024, 4) != 0);   /* four 256-token chunks */
+
+    FakeEv evs[3];
+    for (int i = 0; i < 3; ++i) {
+        f.step_commit();
+        f.sch.step_finished(&evs[i], /*synced=*/false);
+    }
+    f.sch.publish(/*idle=*/false);
+
+    /* All three non-final chunks are still queued on the GPU: prefill_tps must not spike. */
+    CHECK_EQ(f.sch.metrics().prefill_tps, 0.0f);
+    CHECK_EQ(f.sch.observed_metrics().prefill_tps, 0.0f);
+    RadEvent retired[8] = {};
+    CHECK_EQ(f.sch.take_retired_tps_events(retired, 8), 0);
+
+    /* Open the final chunk (simulates collect_step blocking on step_end_). While no event has
+     * completed, observed_metrics() still reads 0. */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.observed_metrics().prefill_tps, 0.0f);
+
+    /* Chunk 1 completes on the GPU while the final chunk is still open: observed_metrics()
+     * polls it live, credits only chunk 1's 256 tokens, and retires evs[0] for reclamation. */
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    evs[0].done = true;
+    const float after_c1 = f.sch.observed_metrics().prefill_tps;
+    CHECK(after_c1 > 0.0f);
+    CHECK(after_c1 <= 256.0f / 0.5f + 1.0f);
+    CHECK_EQ(f.sch.take_retired_tps_events(retired, 8), 1);
+    CHECK(retired[0] == static_cast<RadEvent>(&evs[0]));
+
+    /* Final chunk commits and syncs: remaining pending chunks (evs[1], evs[2]) fold in with
+     * chunk 4 and retire together. */
+    f.commit_plain();
+    f.sch.step_finished();
+    CHECK_EQ(f.sch.take_retired_tps_events(retired, 8), 2);
+    CHECK(retired[0] == static_cast<RadEvent>(&evs[1]));
+    CHECK(retired[1] == static_cast<RadEvent>(&evs[2]));
+    CHECK(f.sch.observed_metrics().prefill_tps > 0.0f);
+}
+
+TEST(async_prefill_flush_clear_and_zero_step_allocs) {
+    struct FakeEv { bool done = false; int queries = 0; };
+    struct QueryGuard {
+        QueryGuard() {
+            g_fake_event_query_fn = [](RadEvent e) -> int {
+                auto* fe = static_cast<FakeEv*>(e);
+                if (!fe) return 0;
+                ++fe->queries;
+                return fe->done ? 1 : 0;
+            };
+        }
+        ~QueryGuard() { g_fake_event_query_fn = nullptr; }
+    } guard;
+
+    Fixture f(4096, 64, /*max_tok=*/512, /*max_ctx=*/4096);
+    CHECK_OK(f.start());
+    REQUIRE(f.submit(1024, 4) != 0);
+
+    FakeEv ev0, ev1;
+    f.step_commit();
+    g_allocs = 0;
+    g_counting = true;
+    f.sch.step_finished(&ev0, /*synced=*/false);
+    (void)f.sch.observed_metrics();
+    f.sch.flush_tps_pending();
+    RadEvent retired[4] = {};
+    const int n_ret = f.sch.take_retired_tps_events(retired, 4);
+    g_counting = false;
+    CHECK_EQ(g_allocs, 0l);
+    CHECK_EQ(n_ret, 1);
+    CHECK(retired[0] == static_cast<RadEvent>(&ev0));
+    CHECK(f.sch.observed_metrics().prefill_tps > 0.0f);
+
+    /* clear_tps_pending() drops handles without querying them (used before event teardown). */
+    f.step_commit();
+    f.sch.step_finished(&ev1, /*synced=*/false);
+    const int queries_before = ev1.queries;
+    f.sch.clear_tps_pending();
+    (void)f.sch.observed_metrics();
+    CHECK_EQ(ev1.queries, queries_before);
+    CHECK_EQ(f.sch.take_retired_tps_events(retired, 4), 0);
 }

@@ -575,10 +575,8 @@ def check_plugins(pkg, rep):
         return
     have = {plugin_stem(path).lower() for path in expected & actual if PLUGIN_FILES[path]["kind"] == "kernels"}
     profiles, named = 0, set()
-    for sub in ("profiles", "profiles/experimental"):
-        folder = os.path.join(pkg, sub)
-        if not os.path.isdir(folder):
-            continue
+    folder = os.path.join(pkg, "profiles")
+    if os.path.isdir(folder):
         for f in sorted(os.listdir(folder)):
             if not f.endswith(".yaml"):
                 continue
@@ -589,10 +587,15 @@ def check_plugins(pkg, rep):
             for name in (m.group(1).split(",") if m else []):
                 if not name.strip():
                     continue
+                # The RX 7900 source-build profile also ships as a configuration example.
+                # Only its gfx11 kernel is absent from a gfx12-only package.
+                if (f == "ds-v4-pro-qwen35-9b-heretic-1card.yaml" and name.strip() == "libr3d"
+                        and not any(chip.startswith("gfx11") for chip in docs_check.PACKAGE_GPU_TARGETS)):
+                    continue
                 named.add(name.strip())
                 if plugin_stem(name).lower() not in have:
                     rep.err("plugins", "%s/%s names the kernel plugin %s in kernels:, and no plugin home in the "
-                            "package has it" % (sub, f, name.strip()))
+                            "package has it" % ("profiles", f, name.strip()))
     if len(rep.errors) == before:
         rep.ok("plugins", "%d profiles name %d kernel plugins (%s), all present; %d expected plugin files present"
                % (profiles, len(named), ", ".join(sorted(named)), len(expected)))

@@ -76,7 +76,7 @@ class FitTests(unittest.TestCase):
 
     def test_a_pipeline_profile_counts_stages_times_tp(self):
         # PP2xTP2: two TP2 stages on four cards, so the weights split four ways (113.32 / 4 = 28.3 GiB a card).
-        pipe = entry("experimental/flashnext-pp2tp2", tp=2, download_gib=113.32, source="Experimental", pipeline=True)
+        pipe = entry("flashnext-pp2tp2", tp=2, download_gib=113.32, source="Built-in", pipeline=True)
         four = [{**R9700, "bus": bus} for bus in (3, 6, 9, 32)]
         fit = profile_fit(pipe, four)
         self.assertEqual((fit["state"], fit["cards_needed"]), ("fits", 4))
@@ -105,7 +105,7 @@ class SharedFileTests(unittest.TestCase):
         self.assertEqual(best_profile([G16, DF2], [RX7600])["profile"], best_profile([DF2, G16], [RX7600])["profile"])
 
     def test_pipeline_and_unrecommended_rank_last(self):
-        pipe = entry("experimental/qwen4-pp2tp2", tp=2, download_gib=39.85, source="Experimental", pipeline=True)
+        pipe = entry("qwen4-pp2tp2", tp=2, download_gib=39.85, source="Built-in", pipeline=True)
         other = entry("qwen4-35b-1card-df2-fixed", download_gib=39.85, recommended=False)
         cards = [R9700, {**R9700, "bus": 9}]
         self.assertEqual(best_profile([pipe, other, DF2], cards, 64 * GIB)["profile"], "qwen4-35b-1card-df2")
@@ -118,7 +118,7 @@ def package(profiles):
     with tempfile.TemporaryDirectory(dir=os.environ.get("RAD_TEST_TMPDIR")) as scratch:
         root = Path(scratch)
         win = root / "package"
-        (win / "profiles/experimental").mkdir(parents=True)
+        (win / "profiles").mkdir(parents=True)
         (win / "libexec/brilliance").mkdir(parents=True)
         for name, text in profiles.items():
             (win / f"profiles/{name}.yaml").write_text(text, encoding="utf-8")
@@ -152,21 +152,21 @@ class CatalogTests(unittest.TestCase):
 
     def test_catalog_reads_the_gpu_cap_and_pipeline_marker(self):
         with package({"qwen4-35b-1card-df2": FULL, "qwen4-35b-1card-16g": SMALL,
-                      "experimental/qwen4-35b-pp2tp2": PIPE}) as (root, win):
+                      "qwen4-35b-pp2tp2": PIPE}) as (root, win):
             with patch.dict(os.environ, {"BRILLIANCE_HF_CACHE": str(root / "store")}):
                 items = {item["profile"]: item for item in Catalog(win, root / "user").list()["profiles"]}
         self.assertEqual(items["qwen4-35b-1card-16g"]["gpu_memory_mib"], 14336)
         self.assertIsNone(items["qwen4-35b-1card-df2"]["gpu_memory_mib"])
-        self.assertTrue(items["experimental/qwen4-35b-pp2tp2"]["pipeline"])
+        self.assertTrue(items["qwen4-35b-pp2tp2"]["pipeline"])
         self.assertFalse(items["qwen4-35b-1card-df2"]["pipeline"])
         # Two TP2 stages: four GPUs (catalog.profile_gpus); a plain profile uses its tp.
-        self.assertEqual((items["experimental/qwen4-35b-pp2tp2"]["gpus"], items["qwen4-35b-1card-df2"]["gpus"]), (4, 1))
+        self.assertEqual((items["qwen4-35b-pp2tp2"]["gpus"], items["qwen4-35b-1card-df2"]["gpus"]), (4, 1))
 
 
 class DashboardTests(unittest.TestCase):
     def setUp(self):
         self.stack = package({"qwen4-35b-1card-df2": FULL, "qwen4-35b-1card-16g": SMALL,
-                              "experimental/qwen4-35b-pp2tp2": PIPE})
+                              "qwen4-35b-pp2tp2": PIPE})
         self.root, self.win = self.stack.__enter__()
         self.addCleanup(self.stack.__exit__, None, None, None)
         self.model = self.root / "store" / REPO / FILE
@@ -181,9 +181,10 @@ class DashboardTests(unittest.TestCase):
                                                 "LOCALAPPDATA": str(self.root / "local")})):
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.app = Dashboard(SimpleNamespace(desktop=True, user_dir=self.root / "user", state_dir=self.root / "runs",
-                                             observe=None, engine_port=18338, port=1, exe=None,
-                                             goose="missing-goose-acp.exe", model_dir=[]))
+        self.opts = SimpleNamespace(desktop=True, user_dir=self.root / "user", state_dir=self.root / "runs",
+                                    observe=None, engine_port=18338, port=1, exe=None,
+                                    goose="missing-goose-acp.exe", model_dir=[])
+        self.app = Dashboard(self.opts)
         self.addCleanup(self.app.chat.shutdown)
         self.launched = []
         patcher = patch.object(Dashboard, "launch", lambda app, args, log, download=None, first_start=None, generation=None: self.launched.append(args))
@@ -241,7 +242,7 @@ class DashboardTests(unittest.TestCase):
 
     def test_pipeline_profiles_and_wrong_gpu_counts_are_refused(self):
         with self.assertRaisesRegex(ValueError, "serve-pipe"):
-            self.app.launch_options(self.body(profile="experimental/qwen4-35b-pp2tp2"))
+            self.app.launch_options(self.body(profile="qwen4-35b-pp2tp2"))
         with self.assertRaisesRegex(ValueError, "runs on 1 GPU. Choose 1"):
             self.app.launch_options(self.body(buses="3,9"))
         self.assertEqual(self.app.launch_options(self.body(buses="0x03"))[4], "3")
@@ -272,8 +273,100 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(models["selected"]["path"], str(other.resolve()))
         self.assertEqual(self.app.catalog_view()["load_settings"]["qwen4-35b-1card-df2"]["context"], None)
 
+    def test_legacy_profile_names_canonicalize_in_launch_and_start(self):
+        for legacy in ("experimental/qwen4-35b-1card-df2", "experimental\\qwen4-35b-1card-df2"):
+            with self.subTest(legacy=legacy):
+                options = self.app.launch_options(self.body(profile=legacy))
+                self.assertEqual(options[0], "qwen4-35b-1card-df2")
+        self.start(profile="experimental\\qwen4-35b-1card-df2", context=4096)
+        self.assertEqual(self.app.profile_name, "qwen4-35b-1card-df2")
+        saved = self.app.catalog_view()["load_settings"]
+        self.assertEqual(saved, {"qwen4-35b-1card-df2":
+                                 {"buses": "", "context": 4096, "parallel": None, "drafting": "default"}})
+        models = json.loads((self.root / "user/dashboard/models.json").read_text(encoding="utf-8"))
+        self.assertEqual(models["selected"]["profile"], "qwen4-35b-1card-df2")
+        self.assertEqual(models["recent"], [{"profile": "qwen4-35b-1card-df2", "path": ""}])
+
+    def test_download_stores_canonicalize_and_reset_to_default(self):
+        base = self.app.catalog.download_root
+        chosen, older = str(self.root / "chosen store"), str(self.root / "older store")
+        stores_file = self.app.stores_file
+        stores_file.parent.mkdir(parents=True, exist_ok=True)
+        stores_file.write_text(json.dumps({
+            "schema": 1,
+            "profiles": {
+                "qwen4-35b-1card-df2": {"base": base, "folder": chosen},
+                # Legacy spellings after the canonical key must not override it.
+                "experimental/qwen4-35b-1card-df2": {"base": base, "folder": older},
+                "experimental\\qwen4-35b-1card-16g": {"base": base, "folder": older},
+                "experimental/hy4-2card-m300-batch2048": {"base": base, "folder": chosen},
+            }}), encoding="utf-8")
+        restarted = Dashboard(self.opts)
+        self.addCleanup(restarted.chat.shutdown)
+        self.assertEqual(set(restarted.catalog.stores), {
+            "qwen4-35b-1card-df2", "qwen4-35b-1card-16g", "hy4-2card-m300-batch2048-legacy"})
+        self.assertEqual(Path(restarted.catalog.store_for("qwen4-35b-1card-df2")), Path(chosen).resolve())
+        self.assertEqual(Path(restarted.catalog.store_for("qwen4-35b-1card-16g")), Path(older).resolve())
+        self.assertEqual(Path(restarted.catalog.store_for("hy4-2card-m300-batch2048-legacy")), Path(chosen).resolve())
+
+        # Resetting a custom folder to default through a legacy name removes it, and it never resurfaces.
+        # The default keeps the configured drive letter, including a subst drive.
+        restarted.remember_store("experimental\\qwen4-35b-1card-df2", base)
+        self.assertEqual(Path(restarted.catalog.store_for("qwen4-35b-1card-df2")), Path(base))
+        on_disk = json.loads(stores_file.read_text(encoding="utf-8"))["profiles"]
+        self.assertNotIn("qwen4-35b-1card-df2", on_disk)
+        self.assertFalse(any(k.startswith("experimental") for k in on_disk))
+        again = Dashboard(self.opts)
+        self.addCleanup(again.chat.shutdown)
+        self.assertEqual(Path(again.catalog.store_for("qwen4-35b-1card-df2")), Path(base))
+
+        # A fresh write under a legacy name replaces any entry and persists only the canonical key.
+        newer = str(self.root / "newer store")
+        restarted.remember_store("experimental/qwen4-35b-1card-16g", newer)
+        on_disk = json.loads(stores_file.read_text(encoding="utf-8"))["profiles"]
+        self.assertEqual(on_disk.get("qwen4-35b-1card-16g"), {"base": base, "folder": newer})
+        self.assertFalse(any(k.startswith("experimental") for k in on_disk))
+
 
 class UserDataTests(unittest.TestCase):
+    def test_legacy_profile_names_normalize_on_read_and_write(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("RAD_TEST_TMPDIR")) as scratch:
+            folder = Path(scratch)
+            path = folder / "models.json"
+            good = lambda c: {"buses": "", "context": c, "parallel": None, "drafting": "default"}
+            path.write_text(json.dumps({
+                "schema": 1,
+                "selected": {"profile": "experimental\\qwen4-35b-1card-df2", "path": ""},
+                "recent": [{"profile": "experimental/qwen4-35b-1card-df2", "path": ""},
+                           {"profile": "qwen4-35b-1card-df2", "path": ""}],
+                "settings": {
+                    "qwen4-35b-1card-df2": good(8192),
+                    # Both legacy spellings after the canonical key must not overwrite it.
+                    "experimental/qwen4-35b-1card-df2": good(1024),
+                    "experimental\\qwen4-35b-1card-df2": good(2048),
+                    "experimental/hy4-2card-m300-batch2048": good(4096),
+                }}), encoding="utf-8")
+            data = UserData(folder)
+            models = data.read()["models"]
+            self.assertEqual(models["selected"], {"profile": "qwen4-35b-1card-df2", "path": ""})
+            self.assertEqual(models["recent"], [{"profile": "qwen4-35b-1card-df2", "path": ""}])
+            self.assertEqual(data.load_settings(), {
+                "qwen4-35b-1card-df2": good(8192),
+                "hy4-2card-m300-batch2048-legacy": good(4096),
+            })
+
+            # New writes win over legacy entries and persist only canonical keys and profiles.
+            data.remember_load({"profile": "experimental\\qwen4-35b-1card-df2", "path": "p.rad"}, good(16384))
+            data.remember("models", {"profile": "experimental/legacy-only", "path": ""})
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["selected"], {"profile": "legacy-only", "path": ""})
+            self.assertFalse(any(k.startswith("experimental") or "\\" in k for k in saved["settings"]))
+            self.assertEqual(saved["settings"]["qwen4-35b-1card-df2"], good(16384))
+            self.assertEqual(saved["recent"], [{"profile": "legacy-only", "path": ""},
+                                                {"profile": "qwen4-35b-1card-df2", "path": "p.rad"},
+                                                {"profile": "qwen4-35b-1card-df2", "path": ""}])
+            self.assertEqual(data.load_settings()["qwen4-35b-1card-df2"], good(16384))
+
     def test_damaged_saved_settings_are_dropped(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("RAD_TEST_TMPDIR")) as scratch:
             data = UserData(Path(scratch))

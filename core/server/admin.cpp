@@ -375,9 +375,9 @@ HttpResponse Server::handle_props(const HttpRequest& req) {
     gen["params"] = std::move(params);
 
     json modal;
-    modal["vision"] = lim_.media_refusal.empty() && deps_.mm && deps_.mm->accepts(MediaKind::Image);
-    modal["video"]  = lim_.media_refusal.empty() && deps_.mm && deps_.mm->accepts(MediaKind::Video);
-    modal["audio"]  = lim_.media_refusal.empty() && deps_.mm && deps_.mm->accepts(MediaKind::Audio);
+    modal["vision"] = deps_.mm && deps_.mm->accepts(MediaKind::Image);
+    modal["video"]  = deps_.mm && deps_.mm->accepts(MediaKind::Video);
+    modal["audio"]  = deps_.mm && deps_.mm->accepts(MediaKind::Audio);
 
     json o;
     o["default_generation_settings"] = std::move(gen);
@@ -478,9 +478,9 @@ json Server::capabilities() const {
                         !(deps_.speech && deps_.speech->aligns());
     if (rerank) caps["rerank"] = true;
     if (is_classifier(deps_.embed)) caps["classify"] = true;
-    caps["image"]     = lim_.media_refusal.empty() && deps_.mm && deps_.mm->accepts(MediaKind::Image);
-    caps["video"]     = !img && lim_.media_refusal.empty() && deps_.mm && deps_.mm->accepts(MediaKind::Video);
-    caps["audio"]     = !img && lim_.media_refusal.empty() && deps_.mm && deps_.mm->accepts(MediaKind::Audio);
+    caps["image"]     = deps_.mm && deps_.mm->accepts(MediaKind::Image);
+    caps["video"]     = !img && deps_.mm && deps_.mm->accepts(MediaKind::Video);
+    caps["audio"]     = !img && deps_.mm && deps_.mm->accepts(MediaKind::Audio);
     caps["logprobs"]  = opt_.supports_logprobs;
     caps["documents"] = !rerank && deps_.chat && docs_ != nullptr;
     /* An image or video request may name adapters in `loras`, and GET /v1/loras lists them. */
@@ -494,6 +494,10 @@ json Server::capabilities() const {
     caps["image_edit"]       = deps_.images != nullptr && deps_.images->info().max_refs > 0;
     caps["image_edit_mask"]  = deps_.images != nullptr && deps_.images->info().max_refs > 0 &&
                                (deps_.images->info().cond_opts & RAD_GEN_COND_INPAINT);
+    caps["image_edit_mask_feather"] = caps["image_edit_mask"].get<bool>();
+    caps["image_edit_mask_crop"] = caps["image_edit_mask"].get<bool>();
+    caps["image_edit_strength"] = deps_.images != nullptr && deps_.images->info().max_refs > 0 &&
+                                  (deps_.images->info().cond_opts & RAD_GEN_COND_INIT);
     if (deps_.images) {
         const ImageGenInfo& info = deps_.images->info();
         caps["image_max_batch"] = info.max_lanes;

@@ -102,6 +102,13 @@ add_test(NAME zone_mark_launch_test
                  -File "${CMAKE_CURRENT_SOURCE_DIR}/zone_mark_launch_test.ps1")
 set_tests_properties(zone_mark_launch_test PROPERTIES LABELS unit TIMEOUT 300 SKIP_RETURN_CODE 77)
 
+# Every test of the build has a hub address nothing answers and a model cache under the build tree
+# (brl_keep_tests_local, win/cmake/BrillianceTests.cmake); this one fails when one has not.
+add_test(NAME tests_stay_local_test
+         COMMAND ${CMAKE_COMMAND} "-DBUILD=${CMAKE_BINARY_DIR}" "-DCTEST=${CMAKE_CTEST_COMMAND}"
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests_stay_local_test.cmake")
+set_tests_properties(tests_stay_local_test PROPERTIES LABELS unit TIMEOUT 60)
+
 # radiance's own subcommands for what the scripts compiled into PowerShell before (issue #7):
 # --list-cards with no card shown (count 0), its --out/--for-pid file; --send-ctrl-break's command
 # line, and a real Ctrl-Break through tools\stop-server.ps1 to a stand-in in a hidden console of its

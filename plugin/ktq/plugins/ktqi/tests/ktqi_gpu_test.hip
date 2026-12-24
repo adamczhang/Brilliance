@@ -447,9 +447,10 @@ static void test_shapes() {
                 "padded pitch, stacked, GDN 3-D), %d failed\n", n, bad);
 }
 
-// ============================================================================= D: T2 and nt_pass byte-identical
+// ============================================================================= D: T2 vs nt_pass parity
 static void test_t2() {
     int n = 0, bad = 0;
+    double worst = 0;
     for (int m : { 8, 36, 40, 64, 100, 128 })
         for (int cb : { KTQI_CB_MAD }) {
             const uint64_t seed = RNG;
@@ -460,11 +461,27 @@ static void test_t2() {
             test_pin(KTQI_PIN_T2_OFF, 1);
             const bool b = gemm_case(m, cb, 512, 512, cb == KTQI_CB_MAD, Run{600, RAD_F16, RAD_BF16, 0, false}, &yb);
             test_pin(KTQI_PIN_T2_OFF, 0);
-            const bool same = a && b && ya == yb;
-            if (!same) fail("D m " + std::to_string(m) + " cb " + std::to_string(cb) + ": T2 and nt_pass differ");
-            bad += !same; ++n;
+            // T2 decodes exact fp16 codebook values in wdec while nt_pass uses DQ (grid q scaled once after K loop).
+            double mx = 0, ref = 0;
+            bool ok = a && b && ya.size() == yb.size() && !ya.empty();
+            if (ok) {
+                for (size_t i = 0; i < ya.size() / 2; ++i) {
+                    uint16_t ua, ub;
+                    std::memcpy(&ua, ya.data() + 2 * i, 2);
+                    std::memcpy(&ub, yb.data() + 2 * i, 2);
+                    const double fa = bf2f(ua), fb = bf2f(ub);
+                    if (!std::isfinite(fa) || !std::isfinite(fb)) { ok = false; break; }
+                    mx = std::max(mx, std::fabs(fa - fb));
+                    ref = std::max(ref, std::fabs(fa));
+                }
+                const double rel = ref > 0 ? mx / ref : 0.0;
+                worst = std::max(worst, rel);
+                ok = ok && mx <= ref / 128.0;
+            }
+            if (!ok) fail("D m " + std::to_string(m) + " cb " + std::to_string(cb) + ": T2 and nt_pass exceed DQ bound");
+            bad += !ok; ++n;
         }
-    std::printf("D T2 vs nt_pass at M 600: %d pairs, %d not byte-identical\n", n, bad);
+    std::printf("D T2 vs nt_pass at M 600: %d pairs, %d failed (worst rel %.3g, DQ vs wdec)\n", n, bad, worst);
 }
 
 // ============================================================================= G: TP slices
@@ -611,8 +628,8 @@ static void test_refusals() {
 static void test_chain_parity() {
     int n = 0, bad = 0;
     const int N = 256, K = 512;
-    const int rates[] = { 32, 40, 64 };
-    const int heights[] = { 1, 4, 16, 64, 65, 128 };
+    const int rates[] = { 32, 40, 48, 64, 112 };
+    const int heights[] = { 1, 4, 16, 64, 65, 127, 128 };
     const struct { uint32_t xdt, ydt; } dtypes[] = {
         { RAD_BF16, RAD_BF16 },
         { RAD_F16,  RAD_F16  },
@@ -659,7 +676,93 @@ static void test_chain_parity() {
             }
         }
     }
-    std::printf("H chain parity (f16 + a8g128, M=1..128): %d cases, %d failed\n", n, bad);
+    // Cliff-padded lm_head shape (N=65536 -> ncb=512 -> 2048 waves on 4-wave decode -> padded to 513):
+    // verifies both nt_pass (f16) and ktqi_mad_gemv (a8g128) with chain=0/1 and K=3 JOIN.
+    {
+        const int cN = 65536, cK = 256, cm = 48;
+        Weight w = make_weight(cm, KTQI_CB_MAD, cN, cK, false, true);
+        Params base_f16(1, cN, cK, rate_s(cm).c_str(), "mad", "f16");
+        Dev d;
+        if (store_weight(w, base_f16, &d) != RAD_OK) {
+            fail("H cliff lm_head store_weight failed");
+            ++bad;
+        } else {
+            Run r{ 1, RAD_BF16, RAD_F32, 0, false };
+            void* dx = nullptr;
+            const std::vector<float> xf = make_x(r, cK, &dx);
+            for (int use_a8 : { 0, 1 }) {
+                Plugin P_sel = PI;
+                P_sel.row = use_a8 ? PI.row_a8 : PI.row;
+                const char* act = use_a8 ? "a8g128" : "f16";
+                Params p0(1, cN, cK, rate_s(cm).c_str(), "mad", act);
+                p0.p.push_back(RAD_INT("chain", 0));
+                Params p1(1, cN, cK, rate_s(cm).c_str(), "mad", act);
+                p1.p.push_back(RAD_INT("chain", 1));
+                std::vector<char> y0, y1;
+                const int rc0 = launch(P_sel, p0, w, d.rec, d.suh, nullptr, d.svh, r, dx, &y0,
+                                       KTQI_DT_TILES, cN / 16, ktqi_row_words(cK, cm));
+                const int rc1 = launch(P_sel, p1, w, d.rec, d.suh, nullptr, d.svh, r, dx, &y1,
+                                       KTQI_DT_TILES, cN / 16, ktqi_row_words(cK, cm));
+                ++n;
+                bool ok = rc0 == RAD_OK && rc1 == RAD_OK && y0 == y1;
+                if (ok && !use_a8) ok = check_y(w, xf, r, y0, "H cliff lm_head f16");
+                if (!ok) {
+                    fail(std::string("H cliff lm_head ") + act + " failed");
+                    ++bad;
+                }
+            }
+            dfree(dx);
+        }
+    }
+    std::printf("H chain parity (f16 + a8g128, M=1..128 + N=65536 cliff): %d cases, %d failed\n", n, bad);
+}
+
+// ============================================================================= I: shared suh/suh1 pointer with a8g128
+// Regression for issue #466: a stacked weight binding suh1 == suh must match separate buffers with identical scales
+// across both the byte-sum GEMV (M=2..8, ktqi_mad.hip.h) and int8 verify (M=20..32, ktqi_nt.hip.h) launch paths.
+static void test_shared_suh_a8() {
+    int n = 0, bad = 0;
+    const int N = 256, K = 512;
+    const int rates[] = { 32, 40 };   // K 2.0 and K 2.5
+    const int heights[] = { 2, 4, 8, 20, 32 };
+    PIN(KTQI_PIN_MAD_GEMV_T, 8);
+    PIN(KTQI_PIN_INT8_VERIFY, 1);
+    Plugin P_a8 = PI;
+    P_a8.row = PI.row_a8;
+    for (int m : rates) {
+        Weight w = make_weight(m, KTQI_CB_MAD, N, K, true, false);
+        w.suh1 = w.suh;   // identical values in separate device buffers vs shared pointer
+        Params base(1, N, K, rate_s(m).c_str(), "mad", "a8g128");
+        Dev d;
+        if (store_weight(w, base, &d) != RAD_OK) {
+            fail("I shared suh store_weight failed");
+            ++bad;
+            continue;
+        }
+        for (int M : heights) {
+            Run r{ M, RAD_BF16, RAD_BF16, 0, false };
+            void* dx = nullptr;
+            make_x(r, K, &dx);
+            Params p(M, N, K, rate_s(m).c_str(), "mad", "a8g128");
+            std::vector<char> y_sep, y_shared;
+            const int rc_sep = launch(P_a8, p, w, d.rec, d.suh, d.suh1, d.svh, r, dx, &y_sep,
+                                      KTQI_DT_TILES, N / 16, ktqi_row_words(K, m));
+            const int rc_sh  = launch(P_a8, p, w, d.rec, d.suh, d.suh,  d.svh, r, dx, &y_shared,
+                                      KTQI_DT_TILES, N / 16, ktqi_row_words(K, m));
+            dfree(dx);
+            ++n;
+            if (rc_sep != RAD_OK || rc_sh != RAD_OK || y_sep != y_shared) {
+                char buf[160];
+                std::snprintf(buf, sizeof buf, "I shared suh/suh1 a8g128 m=%d M=%d rc=%d/%d",
+                              m, M, rc_sep, rc_sh);
+                fail(buf);
+                ++bad;
+            }
+        }
+    }
+    PIN(KTQI_PIN_MAD_GEMV_T, 0);
+    PIN(KTQI_PIN_INT8_VERIFY, 0);
+    std::printf("I shared suh/suh1 a8g128 (GEMV M=2..8 + int8 verify M=20..32): %d cases, %d failed\n", n, bad);
 }
 
 int main(int argc, char** argv) {
@@ -681,6 +784,7 @@ int main(int argc, char** argv) {
     test_tp_slices();
     test_refusals();
     test_chain_parity();
+    test_shared_suh_a8();
     std::printf("KTQI GPU TEST %s", FAILS ? "FAIL" : "PASS");
     if (FAILS) std::printf(" (%d)", FAILS);
     std::printf("\n");

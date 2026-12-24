@@ -27,8 +27,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -57,6 +59,10 @@ enum { REF_MAX_RANKS = 8 };
  * into the slot), barrier, read every slot, barrier -- so the sums keep ascending rank order and
  * every rank gets the same bits as the threaded host backend.
  *
+ * A process holds one group for each model it serves, keyed by init's `tp_group` and the world: a
+ * job may serve several models, over different numbers of cards, and may load one again. The name
+ * ends in `-g<tp_group>-w<world>` when a group is given. The last instance of a group closes it.
+ *
  * On when BRILLIANCE_PPC_JOB names a job (the supervisor's contract, core/ppc/job.h) and the
  * collective is wider than world 1. Slots hold BRILLIANCE_PPC_HOSTCOLL_MIB MiB a rank (default 32);
  * a larger operand is refused (RAD_E_SHAPE) with a line saying so. Bounded by the same timeout as
@@ -76,40 +82,48 @@ static_assert(sizeof(XHdr) <= 4096, "the cross-process group's header fits its 4
 constexpr uint64_t kXMagic = 0x4c4f434854534f48ull;   /* "HOSTCOLL" */
 
 struct XGroup {
-    std::mutex m;
-    bool       tried = false;
-    bool       on = false;
+    long long  key = -1;         /* init's tp_group; -1: none was given */
     int        world = 0;
+    int        members = 0;      /* instances not yet finalised */
+    void*      map = nullptr;
     XHdr*      hdr = nullptr;
     char*      slots = nullptr;
     int64_t    slot_bytes = 0;
 };
-static XGroup& xgroup() { static XGroup g; return g; }
+/* The job's groups this process has open. An instance holds its group's address, so a group is
+ * freed only by its last instance. */
+static std::mutex& xgroups_mu() { static std::mutex m; return m; }
+static std::vector<std::unique_ptr<XGroup>>& xgroups() {
+    static std::vector<std::unique_ptr<XGroup>> g;
+    return g;
+}
 
 static const char* job_env() {
     const char* j = std::getenv("BRILLIANCE_PPC_JOB");
     return j && *j ? j : nullptr;
 }
 
-/* Maps the job's section for `world` ranks, once a process. RAD_OK with the group off when no job
- * is named. */
-static int xopen(int world) {
-    XGroup& x = xgroup();
-    std::lock_guard<std::mutex> lk(x.m);
-    if (x.tried) {
-        if (x.on && x.world != world) return RAD_E_INVAL;
-        return RAD_OK;
-    }
-    x.tried = true;
+/* This rank's instance of the job's group (`key`, `world`): opened by the first, shared by the
+ * rest. Null with RAD_OK when no job is named. */
+static int xjoin(long long key, int world, XGroup** out) {
+    *out = nullptr;
     const char* job = job_env();
     if (!job) return RAD_OK;
+    std::lock_guard<std::mutex> lk(xgroups_mu());
+    for (auto& g : xgroups())
+        if (g->key == key && g->world == world) {
+            ++g->members;
+            *out = g.get();
+            return RAD_OK;
+        }
 #if defined(_WIN32)
     int64_t mib = 32;
     if (const char* v = std::getenv("BRILLIANCE_PPC_HOSTCOLL_MIB"))
         if (std::atoll(v) > 0) mib = std::atoll(v);
     const int64_t slot = mib << 20;
     const int64_t total = 4096 + (int64_t)world * slot;
-    const std::string name = std::string("Local\\Brilliance-") + job + "-hostcoll";
+    std::string name = std::string("Local\\Brilliance-") + job + "-hostcoll";
+    if (key >= 0) name += "-g" + std::to_string(key) + "-w" + std::to_string(world);
     HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
                                   (DWORD)((uint64_t)total >> 32), (DWORD)((uint64_t)total & 0xffffffffu),
                                   name.c_str());
@@ -123,7 +137,6 @@ static int xopen(int world) {
         CloseHandle(h);
         return RAD_E_DEVICE;
     }
-    /* The handle stays open for the process's life (the section outlives every rank's view). */
     XHdr* hd = (XHdr*)base;
     /* The first mapper stamps the header; every later one checks it. A race between two first
      * mappers writes the same values. */
@@ -136,24 +149,42 @@ static int xopen(int world) {
         std::fprintf(stderr, "E libref: process-per-card: %s holds world %d with %lld-byte slots; "
                      "this rank expects world %d with %lld (BRILLIANCE_PPC_HOSTCOLL_MIB differs?)\n",
                      name.c_str(), hd->world, (long long)hd->slot_bytes, world, (long long)slot);
+        UnmapViewOfFile(base);
+        CloseHandle(h);
         return RAD_E_INVAL;
     }
-    x.hdr = hd;
-    x.slots = base + 4096;
-    x.slot_bytes = slot;
-    x.world = world;
-    x.on = true;
+    auto g = std::make_unique<XGroup>();
+    g->key = key;
+    g->world = world;
+    g->members = 1;
+    g->map = h;
+    g->hdr = hd;
+    g->slots = base + 4096;
+    g->slot_bytes = slot;
+    *out = g.get();
+    xgroups().push_back(std::move(g));
     return RAD_OK;
 #else
-    (void)world;
+    (void)key; (void)world;
     return RAD_E_UNSUPPORTED;
 #endif
 }
 
-static bool xon() {
-    XGroup& x = xgroup();
-    std::lock_guard<std::mutex> lk(x.m);
-    return x.on;
+/* True when `inst` was one of the job's groups; its last instance closes the section's view. */
+static bool xleave(void* inst) {
+    std::lock_guard<std::mutex> lk(xgroups_mu());
+    auto& all = xgroups();
+    for (size_t i = 0; i < all.size(); ++i) {
+        if (all[i].get() != inst) continue;
+        if (--all[i]->members > 0) return true;
+#if defined(_WIN32)
+        UnmapViewOfFile(all[i]->hdr);
+        CloseHandle((HANDLE)all[i]->map);
+#endif
+        all.erase(all.begin() + (long)i);
+        return true;
+    }
+    return false;
 }
 
 }  /* namespace */
@@ -165,8 +196,8 @@ namespace {
 
 /* A sense-reversing barrier on the section's words. False on timeout or a broken group; a rank
  * that gives up breaks the group, since an arrival cannot be withdrawn safely across processes. */
-static bool xbarrier() {
-    XHdr* h = xgroup().hdr;
+static bool xbarrier(XGroup& x) {
+    XHdr* h = x.hdr;
     if (h->broken.load(std::memory_order_acquire)) return false;
     const uint32_t g = h->gen.load(std::memory_order_acquire);
     if (h->arrived.fetch_add(1, std::memory_order_acq_rel) + 1 == (uint32_t)h->world) {
@@ -192,8 +223,7 @@ static bool xbarrier() {
 }
 
 /* Copies this rank's operand into its slot and waits for every rank's. */
-static int xpublish(int rank, int world, const RadTensor* x, int64_t nel, int64_t esz_bits) {
-    XGroup& g = xgroup();
+static int xpublish(XGroup& g, int rank, int world, const RadTensor* x, int64_t nel, int64_t esz_bits) {
     if (world != g.world || rank < 0 || rank >= world) return RAD_E_INVAL;
     const int64_t bytes = (nel * esz_bits + 7) / 8;
     if (bytes > g.slot_bytes) {
@@ -206,15 +236,14 @@ static int xpublish(int rank, int world, const RadTensor* x, int64_t nel, int64_
     std::memcpy(g.slots + (int64_t)rank * g.slot_bytes, x->data, (size_t)bytes);
     g.hdr->nel[rank] = nel;
     g.hdr->dt[rank] = x->dtype;
-    if (!xbarrier()) return RAD_E_DEVICE;
+    if (!xbarrier(g)) return RAD_E_DEVICE;
     for (int r = 0; r < world; ++r) {
         if (g.hdr->nel[r] != nel) return RAD_E_SHAPE;
         if (g.hdr->dt[r] != x->dtype) return RAD_E_DTYPE;
     }
     return RAD_OK;
 }
-static const void* xslot(int r) {
-    XGroup& g = xgroup();
+static const void* xslot(const XGroup& g, int r) {
     return g.slots + (int64_t)r * g.slot_bytes;
 }
 
@@ -344,15 +373,23 @@ int ref_collective_init(const RadParam* p, int n_p, int rank, int world_size,
     /* The geometry's world size wins: declare states it and RadBuildCtx divided the model by it
      * (spec §9). */
     int ws = world_size;
-    for (int i = 0; i < n_p; ++i)
-        if (p[i].key && std::strcmp(p[i].key, "world_size") == 0 && p[i].kind == RAD_P_INT)
-            ws = (int)p[i].ival;
+    long long key = -1;
+    for (int i = 0; i < n_p; ++i) {
+        if (!p[i].key || p[i].kind != RAD_P_INT) continue;
+        if (std::strcmp(p[i].key, "world_size") == 0) ws = (int)p[i].ival;
+        else if (std::strcmp(p[i].key, "tp_group") == 0) key = (long long)p[i].ival;
+    }
     if (out) *out = nullptr;
     if (ws <= 1) return RAD_OK;
     if (rank == test_init_nomem_rank()) return RAD_E_NOMEM;   /* Brilliance: the test stand-in */
     /* PPC-1: a job's ranks meet in the job's section instead (above). */
-    RAD_REF_TRY(xopen(ws));
-    if (xon()) return RAD_OK;
+    XGroup* x = nullptr;
+    RAD_REF_TRY(xjoin(key, ws, &x));
+    if (x) {
+        if (out) *out = x;
+        else (void)xleave(x);
+        return RAD_OK;
+    }
     /* Brilliance: the test stand-in's other ranks, in one process (above). */
     if (test_init_nomem_rank() >= 0 && test_init_nomem_rank() < ws) return RAD_E_STATE;
     RAD_REF_TRY(join(rank, ws, true));
@@ -362,22 +399,20 @@ int ref_collective_init(const RadParam* p, int n_p, int rank, int world_size,
 
 /* Pairs with an init that joined (its instance is the group); one that did not has none. */
 void ref_collective_fini(void* inst) {
-    if (!inst) return;
+    if (!inst || xleave(inst)) return;
     Group& g = *static_cast<Group*>(inst);
     std::lock_guard<std::mutex> lk(g.m);
     if (g.members > 0) --g.members;
 }
 
 /* Brilliance, PPC-1 (ppc4-engine): the job's abort, exported beside the ABI entry points. Breaks
- * the cross-process group, so every rank waiting in a host collective returns RAD_E_DEVICE at once
- * instead of at the timeout (the host backend's counterpart of libr4d's r4d_ar_open_gates). 1 when
- * a group was broken, 0 when this process has none. */
+ * every cross-process group this process has open, so every rank waiting in a host collective returns
+ * RAD_E_DEVICE at once instead of at the timeout (the host backend's counterpart of libr4d's
+ * r4d_ar_open_gates). 1 when a group was broken, 0 when this process has none. */
 extern "C" int ref_collective_abort(void) {
-    XGroup& x = xgroup();
-    std::lock_guard<std::mutex> lk(x.m);
-    if (!x.on || !x.hdr) return 0;
-    x.hdr->broken.store(1, std::memory_order_release);
-    return 1;
+    std::lock_guard<std::mutex> lk(xgroups_mu());
+    for (auto& g : xgroups()) g->hdr->broken.store(1, std::memory_order_release);
+    return xgroups().empty() ? 0 : 1;
 }
 
 /* Test hook, exported beside the ABI entry points: how long a rank waits for its peers before
@@ -412,19 +447,18 @@ int ref_all_reduce(const RadArgs* a, RadStream) {
         return RAD_OK;
     }
     if (job_env()) {
-        RAD_REF_TRY(xopen(world));
-        if (xon()) {
-            RAD_REF_TRY(xpublish(a->rank, world, x, nel, rad_dtype_bits(x->dtype)));
-            float* acc = staging(a, nel);
-            for (int64_t i = 0; i < nel; ++i) {
-                float s = 0.0f;
-                for (int r = 0; r < world; ++r) s += ld_dt(x->dtype, xslot(r), i);
-                acc[i] = s;
-            }
-            if (!xbarrier()) return RAD_E_DEVICE;
-            for (int64_t i = 0; i < nel; ++i) stt(dst, offlin(dst, i), acc[i]);
-            return RAD_OK;
+        XGroup* const g = static_cast<XGroup*>(a->instance);
+        if (!g) return RAD_E_STATE;
+        RAD_REF_TRY(xpublish(*g, a->rank, world, x, nel, rad_dtype_bits(x->dtype)));
+        float* acc = staging(a, nel);
+        for (int64_t i = 0; i < nel; ++i) {
+            float s = 0.0f;
+            for (int r = 0; r < world; ++r) s += ld_dt(x->dtype, xslot(*g, r), i);
+            acc[i] = s;
         }
+        if (!xbarrier(*g)) return RAD_E_DEVICE;
+        for (int64_t i = 0; i < nel; ++i) stt(dst, offlin(dst, i), acc[i]);
+        return RAD_OK;
     }
     RAD_REF_TRY(publish(a->rank, world, x, nel));
     Group& g = group(world);
@@ -470,13 +504,13 @@ int ref_all_gather(const RadArgs* a, RadStream) {
 
     const void* const* peers = nullptr;
     const void* xs[REF_MAX_RANKS] = {};
+    XGroup* job_group = nullptr;
     if (job_env()) {
-        RAD_REF_TRY(xopen(world));
-        if (xon()) {
-            RAD_REF_TRY(xpublish(a->rank, world, x, nel, esz * 8));
-            for (int r = 0; r < world; ++r) xs[r] = xslot(r);
-            peers = xs;
-        }
+        job_group = static_cast<XGroup*>(a->instance);
+        if (!job_group) return RAD_E_STATE;
+        RAD_REF_TRY(xpublish(*job_group, a->rank, world, x, nel, esz * 8));
+        for (int r = 0; r < world; ++r) xs[r] = xslot(*job_group, r);
+        peers = xs;
     }
     if (!peers) {
         RAD_REF_TRY(publish(a->rank, world, x, nel));
@@ -498,7 +532,7 @@ int ref_all_gather(const RadArgs* a, RadStream) {
 
     /* y is separate from x, but ranks must not start the next collective while a peer still reads
      * this one's input; the barrier also keeps call sequences paired. */
-    if (peers == xs) return xbarrier() ? RAD_OK : RAD_E_DEVICE;
+    if (job_group) return xbarrier(*job_group) ? RAD_OK : RAD_E_DEVICE;
     if (!barrier(group(world))) return RAD_E_DEVICE;
     return RAD_OK;
 }

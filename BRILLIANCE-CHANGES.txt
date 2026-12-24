@@ -2,12 +2,12 @@ Brilliance: what this tree changes in Radiance
 
 Brilliance is a fork of Radiance (https://codeberg.org/StillDeadcode/radiance), under the
 Apache License 2.0 (LICENSE; NOTICE credits Radiance's authors). This tree is upstream's
-commit 45bdf760b6269c60f172a84ff5cad84107717569 plus the Windows port.
+commit fdf733d9307ee462d1ac270973b7b7c18fde8609 plus the Windows port.
 As section 4(b) of the licence asks, this file states which of upstream's files Brilliance
-has changed: the 760 listed under "Modified" carry changes made for Brilliance. Files under
+has changed: the 793 listed under "Modified" carry changes made for Brilliance. Files under
 "Added" are Brilliance's own. Every other file is upstream's, unchanged.
 
-Modified (760)
+Modified (793)
 
   .gitignore
   CMakeLists.txt
@@ -21,6 +21,7 @@ Modified (760)
   abi/rad_op_schemas.h
   abi/rad_runtime.h
   arch/CMakeLists.txt
+  arch/clef4/CMakeLists.txt
   arch/common/rad_arch.h
   arch/common/rad_block_attn_gated_q.h
   arch/common/rad_block_attn_q.h
@@ -52,6 +53,7 @@ Modified (760)
   arch/inkling2/inkling2.cpp
   arch/ltx2/ltx2.cpp
   arch/minimaxh3/minimaxh3.cpp
+  arch/museglimmer/museglimmer.cpp
   arch/nemotron35_embed/nemotron35_embed.cpp
   arch/nemotronh/nemotronh.cpp
   arch/qwen35_fp8/qwen35_fp8.cpp
@@ -84,10 +86,13 @@ Modified (760)
   core/engine_diag.cpp
   core/engine_diagnose.cpp
   core/engine_draft.cpp
+  core/engine_gen.cpp
   core/engine_hostmem.cpp
   core/engine_hostmem.h
+  core/engine_kld.cpp
   core/engine_kv.cpp
   core/engine_load.cpp
+  core/engine_lora.cpp
   core/engine_mm.cpp
   core/engine_priv.h
   core/engine_probe.cpp
@@ -110,16 +115,32 @@ Modified (760)
   core/format/table_copy.h
   core/format/table_share.cpp
   core/format/tunecache.cpp
+  core/gen/audio_driver.cpp
+  core/gen/audio_driver.h
+  core/gen/driver.cpp
+  core/gen/driver.h
+  core/gen/driver_base.h
+  core/gen/filter_driver.cpp
+  core/gen/filter_driver.h
+  core/gen/pass.h
+  core/gen/video_driver.cpp
+  core/gen/video_driver.h
   core/hf_model.cpp
+  core/hf_model.h
   core/kld.cpp
+  core/kvstream/bringup.cpp
+  core/kvstream/bringup.h
   core/kvstream/stage.cpp
   core/lora/library.cpp
+  core/lora/lora.cpp
+  core/lora/lora.h
   core/main.cpp
   core/mem/ckpt_store.cpp
   core/mem/ckpt_store.h
   core/mem/kv.cpp
   core/mem/kv.h
   core/mem/kvtier.cpp
+  core/mem/kvtier.h
   core/mem/pools.cpp
   core/mem/pools.h
   core/mem/prefix.cpp
@@ -448,6 +469,7 @@ Modified (760)
   libr3d/r3d_gemm_inta8_wmma.hip
   libr3d/r3d_gemm_mxfp4a8.hip
   libr3d/r3d_gemm_nt_q_w2a8.hip
+  libr3d/r3d_gemm_w4a8_skinny.hip
   libr3d/r3d_gemm_w8a8_nt_m64.hip
   libr3d/r3d_gemm_wa16_nt_m64.hip
   libr3d/r3d_kv_store_i4r.hip
@@ -471,7 +493,6 @@ Modified (760)
   libr3d/r3dh_args.h
   libr3d/r3dh_attn_args.h
   libr3d/r3dh_attn_wide.hip
-  libr3d/r3dh_attn_window.hip
   libr3d/r3dh_fp8_args.h
   libr3d/r3dh_gdn_recurrent_update.hip
   libr3d/r3dh_gdn_step.h
@@ -493,6 +514,7 @@ Modified (760)
   libr4d/isa/wmmamix.hip
   libr4d/isa/wmmapeak.hip
   libr4d/r4d.h
+  libr4d/r4d_ar_arc.h
   libr4d/r4d_ar_arc2.h
   libr4d/r4d_ar_coded_w.h
   libr4d/r4d_ar_entry.hip
@@ -643,6 +665,8 @@ Modified (760)
   tests/abi_layout_test.cpp
   tests/arch_fakes.h
   tests/arch_test.cpp
+  tests/async_dma_guard_test.cpp
+  tests/audio_gen_test.cpp
   tests/avx_subset_plugin.cpp
   tests/build_test.cpp
   tests/cdna_lora_device_test.cpp
@@ -678,6 +702,7 @@ Modified (760)
   tests/gdp_device_test.cpp
   tests/gen/mk_sdsa_golden.py
   tests/gen_lora_test.cpp
+  tests/gen_test.cpp
   tests/generator_lora_engine_test.cpp
   tests/glm5next_test.cpp
   tests/glm_device_test.cpp
@@ -697,6 +722,7 @@ Modified (760)
   tests/mistrallarge5_moe_test.cpp
   tests/mistrallarge5_sdsa_test.cpp
   tests/mistrallarge5_test.cpp
+  tests/mistrallarge5_vision_test.cpp
   tests/mm_test.cpp
   tests/mtp_rrs_test.cpp
   tests/museglimmer_test.cpp
@@ -714,12 +740,14 @@ Modified (760)
   tests/r3d_iqr_selection_test.cpp
   tests/r3d_moe_iqr_gpu.cpp
   tests/r3d_moe_iqr_host.cpp
+  tests/r3d_sample_topk_ab.cpp
   tests/r4d_ar_links_test.cpp
   tests/r4d_bf16_capacity_test.cpp
   tests/rad_export_test.py
   tests/rad_test.h
   tests/recipe_test.cpp
   tests/ref_test.cpp
+  tests/relayout_iqr_test.cpp
   tests/relayout_parity_test.cpp
   tests/restoration_edits_test.cpp
   tests/runtime_test.cpp
@@ -742,10 +770,12 @@ Modified (760)
   tests/trigger_test.cpp
   tests/util_test.cpp
   tests/vhead_test.py
+  tests/video_gen_test.cpp
   tests/videos_test.cpp
   tests/voxcpm2_arch_test.cpp
   tests/wire_test.cpp
   tests/work_counter.h
+  tests/xstats_test.cpp
   tools/CMakeLists.txt
   tools/chatparse_serve.cpp
   tools/dashboard_embed.py
@@ -768,9 +798,12 @@ Modified (760)
   tools/vhead.py
   vendor/SHA256SUMS
   vendor/UPSTREAM
+  vendor/llama/common/jinja/parser.cpp
+  vendor/llama/common/jinja/runtime.cpp
+  vendor/llama/common/jinja/runtime.h
   vendor/llama/src/unicode.cpp
 
-Added (1447)
+Added (1527)
 
   .gitattributes
   .github/ISSUE_TEMPLATE/bug_report.yml
@@ -795,6 +828,7 @@ Added (1447)
   arch/qwen4exp_fp8/loop/looper_types.inc.h
   arch/qwen4exp_fp8/pipe_link_impl.cpp
   core/build/declare_meta.h
+  core/device/before_start.h
   core/device/host_budget.h
   core/device/host_policy.h
   core/device/pin_cap.h
@@ -803,8 +837,11 @@ Added (1447)
   core/diag/linkprobe.h
   core/engine_linkprobe.cpp
   core/engine_ppc.cpp
+  core/engine_rows.cpp
   core/format/table_warm.cpp
   core/format/table_warm.h
+  core/gen/replica.cpp
+  core/gen/replica.h
   core/mem/disk_tower.h
   core/mem/tower_share.cpp
   core/mem/tower_share.h
@@ -826,12 +863,27 @@ Added (1447)
   core/plugin/testplugin/sdk_fixture.cc
   core/ppc/advise.cpp
   core/ppc/advise.h
+  core/ppc/auto.cpp
+  core/ppc/auto.h
+  core/ppc/choose.cpp
+  core/ppc/choose.h
   core/ppc/ctl.cpp
   core/ppc/ctl.h
   core/ppc/job.cpp
   core/ppc/job.h
   core/ppc/life.cpp
   core/ppc/life.h
+  core/ppc/load_share.cpp
+  core/ppc/load_share.h
+  core/ppc/loan.h
+  core/ppc/refusals.cpp
+  core/ppc/refusals.h
+  core/ppc/rows.cpp
+  core/ppc/rows.h
+  core/ppc/session.cpp
+  core/ppc/session.h
+  core/ppc/stats.cpp
+  core/ppc/stats.h
   core/ppc/supervise.cpp
   core/ppc/supervise.h
   core/ppc/wire.cpp
@@ -1012,10 +1064,12 @@ Added (1447)
   plugin/ktq/common/r4d/r4d_dt16.h
   plugin/ktq/common/r4d/r4d_emit.h
   plugin/ktq/common/r4d/r4d_fwht.h
+  plugin/ktq/common/r4d/r4d_ppc_section.h
   plugin/ktq/common/r4d/r4d_q8.h
   plugin/ktq/common/r4d_chain.h
   plugin/ktq/common/tests/arch_fakes.h
   plugin/ktq/common/tests/ktq_arch_m1_test.cpp
+  plugin/ktq/common/tests/ktq_section_sizes_test.cpp
   plugin/ktq/common/tests/oot_claim_stubs.cpp
   plugin/ktq/common/tests/rad_test.h
   plugin/ktq/plugins/bailing_ktq/CMakeLists.txt
@@ -1178,6 +1232,7 @@ Added (1447)
   plugin/ktq/plugins/nemochonk_ktq/rad_block_latent_moe_ktq.h
   plugin/ktq/plugins/nemochonk_ktq/rad_block_ml5_mtp.h
   plugin/ktq/plugins/nemochonk_ktq/rad_block_sdsa.h
+  plugin/ktq/plugins/nemochonk_ktq/rad_block_vision.h
   plugin/ktq/plugins/nemochonk_ktq/rad_block_wide_resid.h
   plugin/ktq/plugins/nemochonk_ktq/rad_ml5_linear.h
   plugin/ktq/plugins/nemochonk_ktq/tests/nemochonk_ktq_claim_test.cpp
@@ -1252,6 +1307,7 @@ Added (1447)
   plugin/nemosand/CMakeLists.txt
   plugin/nemosand/LICENSE.NemoSand
   plugin/nemosand/UPSTREAM.md
+  plugin/nemosand/dispatch.h
   plugin/nemosand/fast.h
   plugin/nemosand/history.h
   plugin/nemosand/lookup.h
@@ -1260,6 +1316,7 @@ Added (1447)
   plugin/nemosand/sand.cpp
   plugin/nemosand/sand_gpu.hip
   plugin/nemosand/shim.cpp
+  plugin/nemosand/tests/nemosand_test.cpp
   plugin/nemotronnano/UPSTREAM.md
   plugin/nemotronnano/arch/nemotronnano/CMakeLists.txt
   plugin/nemotronnano/arch/nemotronnano/nemotronnano.cpp
@@ -1297,6 +1354,26 @@ Added (1447)
   plugin/qwen4/merge_upstream.py
   plugin/qwen4/overlay.tsv
   plugin/qwen4/overlay_test.py
+  plugin/radiance-mesh/CMakeLists.txt
+  plugin/radiance-mesh/STATUS.md
+  plugin/radiance-mesh/UPSTREAM.md
+  plugin/radiance-mesh/arch/mistrallarge5/CMakeLists.txt
+  plugin/radiance-mesh/arch/mistrallarge5/brl_mesh_compat.h
+  plugin/radiance-mesh/arch/mistrallarge5/chat.h
+  plugin/radiance-mesh/arch/mistrallarge5/mistrallarge5.cpp
+  plugin/radiance-mesh/arch/mistrallarge5/rad_block_gdp.h
+  plugin/radiance-mesh/arch/mistrallarge5/rad_block_latent_moe.h
+  plugin/radiance-mesh/arch/mistrallarge5/rad_block_ml5_mtp.h
+  plugin/radiance-mesh/arch/mistrallarge5/rad_block_sdsa.h
+  plugin/radiance-mesh/arch/mistrallarge5/rad_block_vision.h
+  plugin/radiance-mesh/arch/mistrallarge5/rad_block_wide_resid.h
+  plugin/radiance-mesh/libr4d/CMakeLists.txt
+  plugin/radiance-mesh/libr4d/r4d_attn_mqa_sparse_h256.hip
+  plugin/radiance-mesh/libr4d/r4d_gdp.hip
+  plugin/radiance-mesh/libr4d/r4d_nemochonk_elem_bf16.hip
+  plugin/radiance-mesh/libr4d/r4d_quant_pow2_e4m3.hip
+  plugin/radiance-mesh/libr4d/r4d_rows.cpp
+  plugin/radiance-mesh/libr4d/r4d_wres_wrn.h
   plugin/relicy2k/UPSTREAM.md
   plugin/tp4lab/CMakeLists.txt
   plugin/tp4lab/STATUS.md
@@ -1311,6 +1388,11 @@ Added (1447)
   tests/data/chat/cascade3/LICENSE
   tests/data/chat/cascade3/NOTICE
   tests/data/chat/cascade3/chat_template.jinja
+  tests/data/chat/deepseek41/LICENSE
+  tests/data/chat/deepseek41/NOTICE
+  tests/data/chat/deepseek41/v1-cd73f9f5.jinja
+  tests/data/chat/deepseek41/v1-dd2852b7.jinja
+  tests/data/chat/deepseek41/v2-50f2f4ff.jinja
   tests/data/chat/hy4flash/LICENSE
   tests/data/chat/hy4flash/NOTICE
   tests/data/chat/hy4flash/chat_template.jinja
@@ -1345,11 +1427,15 @@ Added (1447)
   tests/data/chat/qwen4/SOURCE.md
   tests/data/hy4/gen_dfly_golden.py
   tests/data/hy4/gen_hy4_golden.py
+  tests/deepseek41_chat_test.cpp
   tests/deepseek41_hip_test.cpp
   tests/fixtures/host_budget/differences.txt
   tests/fixtures/host_budget/issue23.json
   tests/fixtures/host_budget/red.json
   tests/gen/mknemochonkgolden.py
+  tests/gen_replica_check.h
+  tests/gen_replica_test.cpp
+  tests/gpu_cpu_defaults_test.cpp
   tests/halo_emu/cfg_host.cpp
   tests/halo_emu/paged_rows.inc
   tests/halo_emu/test_fp8f32.cpp
@@ -1368,6 +1454,7 @@ Added (1447)
   tests/hyv4flash_chat_test.cpp
   tests/hyv4flash_convert_test.cpp
   tests/kld_pin_plan_test.cpp
+  tests/ktq_ppc_section_test.cpp
   tests/link_probe_test.cpp
   tests/media_admission_test.cpp
   tests/media_budget_test.cpp
@@ -1378,9 +1465,11 @@ Added (1447)
   tests/nemochonk_fixture.h
   tests/nemochonk_golden.h
   tests/nemochonk_ktq_h385_test.cpp
+  tests/nemosand_ranks_test.cpp
   tests/nemotronnano_test.cpp
   tests/ngram_auto_test.cpp
   tests/ngram_prefetch_test.cpp
+  tests/ngram_table_arch.cpp
   tests/ngram_warm_test.cpp
   tests/oot_sdk/CMakeLists.txt
   tests/oracle/host_budget_legacy.h
@@ -1388,9 +1477,16 @@ Added (1447)
   tests/pipe_link_test.cpp
   tests/plugin_schema_refusal.cmake
   tests/ppc_advise_test.cpp
+  tests/ppc_choose_test.cpp
   tests/ppc_ctl_test.cpp
   tests/ppc_job_test.cpp
   tests/ppc_lifecycle_test.cpp
+  tests/ppc_load_share_test.cpp
+  tests/ppc_loan_test.cpp
+  tests/ppc_parity_test.cpp
+  tests/ppc_profile_shapes.tsv
+  tests/ppc_refusals_test.cpp
+  tests/ppc_rows_test.cpp
   tests/ppc_supervise_test.cpp
   tests/ppc_wire_test.cpp
   tests/protect_gate_test.cpp
@@ -1438,11 +1534,15 @@ Added (1447)
   tests/r4d_emu/test_pick.cpp
   tests/r4d_emu/test_qsa.cpp
   tests/r4d_emu/test_rel.cpp
+  tests/r4d_emu/test_rowtopk.cpp
   tests/r4d_emu/test_sconv.cpp
   tests/r4d_emu/test_vit.cpp
   tests/r4d_mbsec_test.cpp
   tests/r4d_selftest_modes.sh
+  tests/radiance_mesh_mistrallarge5_test.cpp
   tests/ref_hy4_ops_test.cpp
+  tests/rowtopk_f32_cases.h
+  tests/rowtopk_ids_device_test.cpp
   tests/stoplog_test.cpp
   tests/table_fill_test.cpp
   tests/terms_test.cpp
@@ -1607,6 +1707,7 @@ Added (1447)
   win/cmake/windows-rocm.cmake
   win/compat/include/arpa/inet.h
   win/compat/include/brl_compat.h
+  win/compat/include/brl_gpu_cpu_defaults.h
   win/compat/include/brl_path.h
   win/compat/include/brl_plane_prefetch.h
   win/compat/include/brl_prelude.h
@@ -1846,9 +1947,16 @@ Added (1447)
   win/package.ps1
   win/profiles/DeepSeek-1214-NOTICE.txt
   win/profiles/deepseek41-2card-oneproc.yaml
+  win/profiles/deepseek41-2card-pearcenator.yaml
+  win/profiles/deepseek41-2card-wave4.yaml
   win/profiles/deepseek41-2card.yaml
+  win/profiles/deepseek41-4card-bakon3.yaml
   win/profiles/deepseek41-4card-heat36.yaml
+  win/profiles/deepseek41-4card-pearcenator-v2.yaml
+  win/profiles/deepseek41-4card-pearcenator.yaml
+  win/profiles/deepseek41-4card-pool36.yaml
   win/profiles/deepseek41-4card-wave4.yaml
+  win/profiles/ds-v4-pro-qwen35-9b-heretic-1card.yaml
   win/profiles/ds41-1214-live-expert-profile-43l.json
   win/profiles/embeddinggemma2-1card.yaml
   win/profiles/ernie55-2card-iqr.yaml
@@ -1859,22 +1967,6 @@ Added (1447)
   win/profiles/ernie55-expert-profile.json
   win/profiles/ernie55-u21-2card-verify3.yaml
   win/profiles/ernie55-u21-2card.yaml
-  win/profiles/experimental/deepseek41-2card-pearcenator.yaml
-  win/profiles/experimental/deepseek41-2card-wave4.yaml
-  win/profiles/experimental/deepseek41-4card-bakon3.yaml
-  win/profiles/experimental/deepseek41-4card-pearcenator.yaml
-  win/profiles/experimental/deepseek41-4card-pool36.yaml
-  win/profiles/experimental/flashnext-coder-gguf-1card.yaml
-  win/profiles/experimental/flashnext-pp2tp2.yaml
-  win/profiles/experimental/hy4-2card-m300-batch2048.yaml
-  win/profiles/experimental/nemochonk-flash-4card-mtp.yaml
-  win/profiles/experimental/nemochonk-flash-4card.yaml
-  win/profiles/experimental/nemochonk-flash-iq3r-4card.yaml
-  win/profiles/experimental/nemochonk-nano-ktq-2card-mtp.yaml
-  win/profiles/experimental/nemochonk-nano-ktq-2card.yaml
-  win/profiles/experimental/qwen4-35b-1card-ktq-m464.yaml
-  win/profiles/experimental/qwen4-35b-iq6r-1card-mtp.yaml
-  win/profiles/experimental/qwen4-35b-pp2tp2.yaml
   win/profiles/flashnext-1card.yaml
   win/profiles/flashnext-2card-512k.yaml
   win/profiles/flashnext-2card-depth3.yaml
@@ -1882,6 +1974,8 @@ Added (1447)
   win/profiles/flashnext-2card.yaml
   win/profiles/flashnext-4card-looper.yaml
   win/profiles/flashnext-4card.yaml
+  win/profiles/flashnext-coder-gguf-1card.yaml
+  win/profiles/flashnext-pp2tp2.yaml
   win/profiles/flux3-klein-1card.yaml
   win/profiles/gemma4-12b-1card.yaml
   win/profiles/gemma4-31b-1card.yaml
@@ -1891,6 +1985,7 @@ Added (1447)
   win/profiles/glm53-flash-4card-ppc.yaml
   win/profiles/glm53-flash-4card.yaml
   win/profiles/gpt-oss-120b-iq4r-v4-4card.yaml
+  win/profiles/hy4-2card-m300-batch2048-legacy.yaml
   win/profiles/hy4-2card-m300-batch2048-verify3.yaml
   win/profiles/hy4-2card-m300-batch2048.yaml
   win/profiles/hy4-2card-m300-verify3.yaml
@@ -1919,12 +2014,26 @@ Added (1447)
   win/profiles/muse-glimmer-1.5-30b-2card.yaml
   win/profiles/muse-glimmer-1.5-30b-ktq-1card.yaml
   win/profiles/muse-glimmer-1.5-30b-ktq-2card-h700.yaml
+  win/profiles/muse-glimmer-1.5-30b-ktq-2card-m555.yaml
   win/profiles/muse-glimmer-1.5-30b-ktq-2card.yaml
   win/profiles/muse-glimmer-1.5-30b-u5-1card.yaml
   win/profiles/muse-glimmer-30b-2card.yaml
+  win/profiles/nemochonk-flash-4card-mtp.yaml
+  win/profiles/nemochonk-flash-4card.yaml
+  win/profiles/nemochonk-flash-expert-profile.json
+  win/profiles/nemochonk-flash-iq3r-4card.yaml
+  win/profiles/nemochonk-flash-pruned-4card.yaml
+  win/profiles/nemochonk-flash-pruned-iq3r-gptq-4card.yaml
   win/profiles/nemochonk-nano-2card.yaml
+  win/profiles/nemochonk-nano-iq2r-xl-df2-1card.yaml
+  win/profiles/nemochonk-nano-iq2r-xl-df2-2card.yaml
+  win/profiles/nemochonk-nano-ktq-2card-mtp.yaml
+  win/profiles/nemochonk-nano-ktq-2card.yaml
+  win/profiles/nemosand-nano-2card-long.yaml
   win/profiles/nemosand-nano-2card-no-draft.yaml
   win/profiles/nemosand-nano-2card.yaml
+  win/profiles/nemosand-nano-4card-no-draft.yaml
+  win/profiles/nemosand-nano-4card.yaml
   win/profiles/nemotron-bolt-74b-2card-fixed.yaml
   win/profiles/nemotron-bolt-74b-2card.yaml
   win/profiles/nemotron-bolt-e4b-a4-1card.yaml
@@ -1950,15 +2059,18 @@ Added (1447)
   win/profiles/qwen4-35b-1card-df2-fixed.yaml
   win/profiles/qwen4-35b-1card-df2-hc-cascade.yaml
   win/profiles/qwen4-35b-1card-df2.yaml
+  win/profiles/qwen4-35b-1card-ktq-m464.yaml
   win/profiles/qwen4-35b-1card-mtp.yaml
   win/profiles/qwen4-35b-2card-df2-fixed-ctl.yaml
   win/profiles/qwen4-35b-2card-df2-fixed-q4p.yaml
   win/profiles/qwen4-35b-2card-df2-fixed.yaml
   win/profiles/qwen4-35b-2card-df2.yaml
   win/profiles/qwen4-35b-iq4r-2card.yaml
+  win/profiles/qwen4-35b-iq6r-1card-mtp.yaml
   win/profiles/qwen4-35b-iq6r-2card-mtp.yaml
   win/profiles/qwen4-35b-iq8r-2card.yaml
   win/profiles/qwen4-35b-iq8r-df2-2card.yaml
+  win/profiles/qwen4-35b-pp2tp2.yaml
   win/profiles/relic-y2k-20b-iq8r-v4-1card.yaml
   win/profiles/sandbox.yaml
   win/profiles/sdxl-1card.yaml
@@ -2134,6 +2246,7 @@ Added (1447)
   win/tests/support_report_test.ps1
   win/tests/terms_check.ps1
   win/tests/test_log_test.ps1
+  win/tests/tests_stay_local_test.cmake
   win/tests/thread_timer_test.cpp
   win/tests/transport_binding_test.cpp
   win/tests/transport_fixture.cpp
@@ -2220,6 +2333,7 @@ Added (1447)
   win/upstream/upstream-paths.tsv
   win/upstream/upstream-rules.tsv
 
-Removed from upstream (1)
+Removed from upstream (2)
 
   arch/nemotron35_embed/pixtral.h
+  libr4d/r4d_ar_twoshot_coded.h

@@ -1,0 +1,45 @@
+# Brilliance profile: NemoChonk Flash 422B-A24B Preview, pruned IQ3R-S with Pixtral
+# Four 32 GiB RDNA4 cards. Allow at least 100 GiB available host RAM.
+# One 32K session, MTP3, each expert split across four cards and a pinned image tower.
+# Mistral 5 Ecosystem Open-Weight License. See docs/NEMOCHONK.md.
+# SHA-256 af066553a9ea84a1e4af39ea7128d9f81286cd1f864f66927671a4186679225e
+# brilliance-fetch: gostar77/NemoChonk-Flash-422B-IQ3R-Pruned-RAD a9a26d7b790a1c94ff9f315a5e392419c22c1d29 nemochonk-flash-422b-iq3r-s-pruned.rad
+# brilliance-plugin: mesh
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d_mesh,nano_r4d,libr4d,libgeneric,libavx,libref
+  process-per-card: true
+memory:
+  gpu-headroom-mib: 384
+scheduler:
+  load-timeout: 1200s
+models:
+  nemochonk-flash-iq3r:
+    model: D:/models/hf/gostar77/NemoChonk-Flash-422B-IQ3R-Pruned-RAD/nemochonk-flash-422b-iq3r-s-pruned.rad
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 53248
+    expert-ram-mib: 0
+    weights-disk-tier: false
+    max-model-len: 32768
+    max-num-seqs: 1
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 3
+    draft-window: fixed
+    draft-suffix: on
+    draft-expert-placement: vram
+    # Faster on the three 5K prompts. Set true for fixed placement and more repeatable text.
+    deterministic: false
+    weight-prefetch: off
+    plugin-options: {mistrallarge5: {expert-split: width}}
+    expert-profile: nemochonk-flash-expert-profile.json
+    mm-max-patches: 12100
+    vision-tower-placement: ram
+    temp: 0.7
+    top-p: 0.95
+    reasoning-effort: low
+    reasoning-effort-budgets: {"low":{"max-tokens":128}}

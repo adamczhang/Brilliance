@@ -115,7 +115,11 @@ function Resolve-BrlActivation($Selection, $Bin, $Inherited, $Profile, [bool]$Pr
   }
   foreach ($name in $Selection.Kernels) {
     if ($have.ContainsKey((Get-BrlKernelStem $name))) { continue }
-    $why = "profile $Profile needs the kernel plugin $name ($name.dll in its kernels: list), which is not in this Brilliance's plugin homes ($($kernelDirs -join '; ')). Extract the whole Brilliance ZIP again into a new folder; security software may have removed the file"
+    if ((Get-BrlKernelStem $name) -eq 'r3d' -and $have.ContainsKey('r4d')) {
+      $why = "profile $Profile requires libr3d.dll for Radeon RX 7900. Use a separate gfx1100 source build (see README). The RDNA4 ZIP contains gfx12 kernels."
+    } else {
+      $why = "profile $Profile needs the kernel plugin $name ($name.dll in its kernels: list), which is not in this Brilliance's plugin homes ($($kernelDirs -join '; ')). Extract the whole Brilliance ZIP again into a new folder; security software may have removed the file"
+    }
     if (-not $Preview) { throw $why }
     Write-Warning "$why; a start would stop here"
   }

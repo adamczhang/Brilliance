@@ -21,6 +21,7 @@ int r4d_ar_fault_poll(char*, int) { return FIXTURE_ID; }
 int r4d_ar_traffic_rank(int, long long*, int, long long*, int, long long*) { return FIXTURE_ID; }
 int r4d_win_mailbox_default(long long, int, long long, long long) { return FIXTURE_ID; }
 int r4d_ar_open_gates() { return FIXTURE_ID; }
+int rad_ppc_open_gates() { return 10 + FIXTURE_ID; }
 int r4d_ar_mailbox_counters(long long*, int) { return FIXTURE_ID; }
 int r4d_win_mailbox_ranges(long long*, int) { return FIXTURE_ID; }
 void r4d_win_capture_ranges(const long long*, const char* const*, int) {}

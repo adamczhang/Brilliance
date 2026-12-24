@@ -71,8 +71,10 @@ void kvstream_host_add(KVStreamHostUse* use, const KVManager& kv);
  * context of the group per sequence per rank (or --kv-host-tokens of it in all), the largest host
  * allocation after the experts' pool, so it is checked against everything still to be pinned after
  * it (`still`). A refusal names --kv-host-tokens, --max-model-len and --max-num-seqs, which size
- * it; --host-pool-mib sizes the experts' pool and cannot make room here. */
-int kvstream_host_gate(const KVStreamHostUse& use, int n_ranks, int64_t still, int64_t headroom);
+ * it; --host-pool-mib sizes the experts' pool and cannot make room here.
+ * `ram_only` (Brilliance, PPC-1): mirrors several processes pin, so no process's pin limit applies. */
+int kvstream_host_gate(const KVStreamHostUse& use, int n_ranks, int64_t still, int64_t headroom,
+                       bool ram_only = false);
 
 /* After the carve: fill the maps on a bring-up stream and drain it. */
 int kvstream_fill(KVManager& kv);

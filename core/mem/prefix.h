@@ -46,6 +46,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -265,6 +266,9 @@ struct SessionRelease {
     int64_t kept_shared = 0;     /* blocks beyond that on another stored session's chain */
     int64_t kept_live = 0;       /* blocks a running or waiting request holds */
 };
+
+/* PrefixCache::entry_groups() for a planned cache, before one is configured (the pin plan). */
+std::vector<int32_t> prefix_entry_groups(const KVManager& kv);
 
 /* ------------------------------------------------------------------ the cache */
 class PrefixCache {
@@ -617,8 +621,27 @@ public:
     void finish_save(SaveSnapshot* snap, HostArena* ck_store) const;
     int save(const std::string& path, const std::string& identity, const HostArena* ck_store,
              FileStats* out) const;
+    /* `where`, when set, gets the slot each saved record went to. */
+    struct SlotList;
     int load(const std::string& path, const std::string& identity, HostArena* ck_store,
-             FileStats* out);
+             FileStats* out, SlotList* where = nullptr);
+    /* Undoes a load, before anything is served: every entry, snapshot and session goes. */
+    void drop_loaded();
+
+    /* Brilliance, one process per card: a slot there holds this rank's shard alone, so every other
+     * rank writes a file of its own beside rank 0's, the same records in the same order. */
+    struct SlotList {
+        uint64_t set = 0;                 /* marks one save: a share of another is refused */
+        std::vector<int32_t> ents, cks;   /* host-tier slots, then snapshot slots; -1 skips one */
+    };
+    static SlotList slot_list(const SaveSnapshot& snap);
+    /* `stop` ends either early, as a failure. */
+    static int write_share(const std::string& path, const std::string& identity, const SlotList& l,
+                           const HostArena& host, const HostArena* ck_store,
+                           const std::function<bool()>& stop, int64_t* bytes);
+    static int read_share(const std::string& path, const std::string& identity, const SlotList& l,
+                          HostArena& host, HostArena* ck_store, const std::function<bool()>& stop,
+                          int64_t* bytes);
 
     /* ---------------- linear checkpoints ---------------- */
     /* The next position strictly after `pos` at which the scheduler must split a chunk so that a

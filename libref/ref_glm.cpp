@@ -82,8 +82,7 @@ bool pick_topk(const float* scores, float* select, const bool* keep, int64_t ne,
 /* The shared body: scores from the logits, the correction bias picks top_k experts (optionally
  * swapped per-row via vl/mask, or restricted to topk_group best groups), the unbiased scores of
  * the picks are the weights, renormalised (+1e-20) when `norm`, times route_scale. */
-int router_topk_scored(const RadArgs* a, Score score, bool has_vl = false, bool grouped = false,
-                       bool bias_on_logits = false) {
+int router_topk_scored(const RadArgs* a, Score score, bool has_vl = false, bool grouped = false) {
     if (!have(a, has_vl ? 6 : 4)) return RAD_E_INVAL;
     const auto &lg = a->t[0], &bias = a->t[1];
     const RadTensor* vl = has_vl ? &a->t[2] : nullptr;
@@ -122,7 +121,7 @@ int router_topk_scored(const RadArgs* a, Score score, bool has_vl = false, bool 
         }
         for (int64_t e = 0; e < ne; ++e) {
             if (score == Score::Softmax) scores[e] /= den;
-            const float base = bias_on_logits || score == Score::SigmoidLogit ? raw[e] : scores[e];
+            const float base = score == Score::SigmoidLogit ? raw[e] : scores[e];
             select[e] = base + ldt(bsel, e * laststride(bsel));
         }
         bool keep[512] = {};
@@ -188,12 +187,15 @@ int swiglu_clamped_impl(const RadArgs* a, bool post_clamp, bool oss = false) {
 }
 
 int ref_router_sigmoid_topk(const RadArgs* a, RadStream) {
-    const char* bs = p_str(a, "bias_space", "score");
-    bool logit;
-    if (!std::strcmp(bs, "score")) logit = false;
-    else if (!std::strcmp(bs, "logit")) logit = true;
-    else return RAD_E_UNSUPPORTED;
-    return router_topk_scored(a, Score::Sigmoid, false, false, logit);
+    /* Upstream's `logit_bias` (int) and Brilliance's `bias_space` ("score" or "logit") name one
+     * switch: rank on the raw logit plus the bias, the weights the unbiased sigmoid scores either
+     * way. A call that carries both must say the same thing twice. */
+    const char* bs = p_str(a, "bias_space", nullptr);
+    const int64_t lb = p_int(a, "logit_bias", -1);
+    if (bs && std::strcmp(bs, "score") && std::strcmp(bs, "logit")) return RAD_E_UNSUPPORTED;
+    const bool logit = bs ? !std::strcmp(bs, "logit") : lb > 0;
+    if (bs && lb >= 0 && logit != (lb != 0)) return RAD_E_INVAL;
+    return router_topk_scored(a, logit ? Score::SigmoidLogit : Score::Sigmoid);
 }
 
 /* router_sigmoid_topk with the score function named: "sigmoid", "sqrtsoftplus" (DeepSeek-V4's

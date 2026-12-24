@@ -365,6 +365,7 @@ struct MoverConfig {
      * that sizes the turnover itself gets what it set. */
     bool turnover_adaptive = false;
     int  turnover_floor = RAD_PLACE_SHADOW_SLOTS;
+    int  shadow_ref = RAD_PLACE_SHADOW_SLOTS;
 
     /* Copyless-resident experts: every movable expert keeps a host copy (a pool slot) for life,
      * seeded from the slab at load if resident, so a demotion is a copyless drop -- no D2H. The
@@ -416,6 +417,9 @@ struct MoverStats {
     /* Host copies given to budgeted victims (Mover::donor_slot); donors moved rather than
      * dropped by a recall or shrink; recalls that found no free slot for a donor. */
     uint64_t donated = 0, relocated = 0, stranded = 0;
+    /* Brilliance: recalls that had to empty lent slots (Mover::reclaim), from the KV cache's
+     * loan and from any other (the activation arena's). The lent slots they emptied, and how often the cache's loan changed. */
+    uint64_t recalls_kv = 0, recalls_arena = 0, recalled_slots = 0, loan_changes = 0;
     /* Promotions publish_landed() published before the pass that followed their copy, rather than
      * behind it. Pacing (MoverConfig::pace_units): promotion copies sent from a routed layer's
      * mark, the marks that sent any, and copies still held when the pass ended (sent unpaced). */
@@ -465,7 +469,8 @@ struct MoverStats {
 struct MoverCounters {
     Relaxed<uint64_t> dispatches, promotions, demotions, h2d_bytes, d2h_bytes, prefetched,
                       prefetch_bytes, no_record, starved_slab, starved_pool, quarantined, dropped,
-                      donated, relocated, stranded, ssd_reads, ssd_bytes, stage_layers,
+                      donated, relocated, stranded, recalls_kv, recalls_arena, recalled_slots,
+                      loan_changes, ssd_reads, ssd_bytes, stage_layers,
                       staged_units, staged_bytes, stage_overflow, stage_copies, ssd_staging_bytes,
                       ssd_promotions, ssd_promoted_bytes, ssd_deposits, ssd_deposit_bytes,
                       pool_evictions, ssd_layers, ssd_units, ssd_read_bytes, ssd_preads,
@@ -492,6 +497,10 @@ struct MoverCounters {
         s.donated            = donated;
         s.relocated          = relocated;
         s.stranded           = stranded;
+        s.recalls_kv         = recalls_kv;
+        s.recalls_arena      = recalls_arena;
+        s.recalled_slots     = recalled_slots;
+        s.loan_changes       = loan_changes;
         s.ssd_reads          = ssd_reads;
         s.ssd_bytes          = ssd_bytes;
         s.stage_layers       = stage_layers;

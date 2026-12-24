@@ -6,6 +6,7 @@
 using namespace sched_fake;
 
 #include "gen/driver.h"
+#include "gen_replica_check.h"
 #include "gen/gen.h"
 
 #include <cmath>
@@ -14,6 +15,8 @@ using namespace sched_fake;
 #include <vector>
 
 using namespace rad;
+
+using gen_replica_check::crossed;
 
 namespace {
 
@@ -306,19 +309,19 @@ TEST(a_discrete_step_carries_its_sampler_and_each_entrys_geometry) {
     r->ticket = std::make_shared<gen::Ticket>();
     std::string why;
     REQUIRE_EQ(drv.submit(std::move(r), &why), (int)RAD_OK);
-    const RadBatch* b = drv.next(0);
+    const RadBatch* b = crossed(drv, 0);
     REQUIRE(b != nullptr);
     REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_COND);
     REQUIRE(b->gen_b->tokens_h != nullptr);
     CHECK_EQ(b->gen_b->tokens_h[76], (int32_t)5);
     CHECK_OK(drv.done());
-    REQUIRE(drv.next(1) != nullptr);
+    REQUIRE(crossed(drv, 1) != nullptr);
     CHECK_OK(drv.done());
     gen::DiscreteTable t;
     REQUIRE_EQ(gen::discrete_table(d, &t, &why), (int)RAD_OK);
     const std::vector<float> s = gen::schedule_discrete(d, t, RAD_GEN_SCHED_KARRAS, 3);
     for (int step = 0; step < 3; ++step) {
-        b = drv.next(2 + step);
+        b = crossed(drv, 2 + step);
         REQUIRE(b != nullptr);
         REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_DENOISE);
         const RadGenBatch* G = b->gen_b;
@@ -351,6 +354,20 @@ TEST(a_discrete_step_carries_its_sampler_and_each_entrys_geometry) {
     r2->pos.tokens.assign(77, 5);
     r2->ticket = std::make_shared<gen::Ticket>();
     CHECK_EQ(drv2.submit(std::move(r2), &why), (int)RAD_E_INVAL);
+    /* So is `beta`, a flow-matching schedule a discrete table has no case for: taking it would
+     * fall through to schedule_discrete's `normal` and render a normal-schedule image the caller
+     * did not ask for. */
+    d.samplers = (1u << RAD_GEN_SAMPLER_COUNT) - 1;
+    gen::Driver drv3;
+    REQUIRE_EQ(drv3.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+    auto r3 = std::make_unique<gen::Request>();
+    r3->width = 64;
+    r3->height = 32;
+    r3->sampler = RAD_GEN_SAMPLER_EULER;
+    r3->scheduler = RAD_GEN_SCHED_BETA;
+    r3->pos.tokens.assign(77, 5);
+    r3->ticket = std::make_shared<gen::Ticket>();
+    CHECK_EQ(drv3.submit(std::move(r3), &why), (int)RAD_E_INVAL);
 }
 
 /* ================================================================== the sequence */
@@ -552,7 +569,7 @@ TEST(a_request_runs_its_conditioning_its_steps_its_previews_and_its_images_in_or
     std::string kinds;
     std::vector<gen::Image> got;
     for (int i = 0; i < 20 && !t->finished(); ++i) {
-        const RadBatch* b = f.drv.next(i);
+        const RadBatch* b = crossed(f.drv, i);
         REQUIRE(b != nullptr);
         kinds += b->gen == RAD_GEN_PASS_COND ? 'C' : b->gen == RAD_GEN_PASS_DENOISE ? 'S'
                                                    : b->gen == RAD_GEN_PASS_DECODE ? 'D' : '?';
@@ -573,7 +590,7 @@ TEST(a_request_runs_its_conditioning_its_steps_its_previews_and_its_images_in_or
     CHECK_EQ(t->status(), (int)RAD_OK);
     /* Every lane is free again: a request for all four images is admitted at once. */
     CHECK_OK(f.drv.submit(f.req(64, 64, 4), &why));
-    const RadBatch* b = f.drv.next(20);
+    const RadBatch* b = crossed(f.drv, 20);
     CHECK(b != nullptr && b->gen == RAD_GEN_PASS_COND);
     CHECK_EQ(f.drv.running(), (int64_t)1);
     CHECK_EQ(f.drv.queued(), (int64_t)0);
@@ -592,7 +609,7 @@ TEST(the_generator_admits_in_order_and_shutdown_answers_every_ticket) {
     CHECK_OK(f.drv.submit(std::move(a), &why));
     CHECK_OK(f.drv.submit(std::move(b), &why));
     CHECK_OK(f.drv.submit(std::move(c), &why));
-    const RadBatch* p = f.drv.next(0);                /* A's conditioning */
+    const RadBatch* p = crossed(f.drv, 0);                /* A's conditioning */
     CHECK(p != nullptr);
     CHECK_EQ(f.drv.running(), (int64_t)1);            /* A holds 3 of 4 lanes */
     CHECK_EQ(f.drv.queued(), (int64_t)2);             /* B needs 2; C, behind it, waits too */
@@ -609,7 +626,7 @@ TEST(the_generator_admits_in_order_and_shutdown_answers_every_ticket) {
         CHECK_EQ(t->why(), std::string("the engine stopped"));
     }
     CHECK_EQ(f.drv.submit(f.req(64, 64), &why), (int)RAD_E_UNSUPPORTED);
-    CHECK(f.drv.next(1) == nullptr);
+    CHECK(crossed(f.drv, 1) == nullptr);
 }
 
 /* A request whose conditioning the KV cache cannot hold with nothing else running is refused as
@@ -626,7 +643,7 @@ TEST(the_generator_refuses_a_request_the_idle_kv_cache_cannot_hold) {
     r->neg.tokens = { 1 };
     auto t = r->ticket;
     CHECK_OK(f.drv.submit(std::move(r), &why));
-    CHECK(f.drv.next(0) == nullptr);
+    CHECK(crossed(f.drv, 0) == nullptr);
     CHECK(t->finished());
     CHECK_EQ(t->status(), (int)RAD_E_INVAL);
     CHECK(has(t->why(), "the KV cache cannot hold this prompt"));
@@ -641,13 +658,13 @@ TEST(the_generator_admits_a_higher_priority_ahead_of_the_waiting_ones) {
     CHECK_OK(f.start());
     std::string why;
     CHECK_OK(f.drv.submit(f.req(64, 64, 3), &why));
-    CHECK(f.drv.next(0) != nullptr);                  /* A holds 3 of 4 lanes */
+    CHECK(crossed(f.drv, 0) != nullptr);                  /* A holds 3 of 4 lanes */
     auto b = f.req(64, 64, 2), c = f.req(64, 64, 1);
     c->priority = 1;
     CHECK_OK(f.drv.submit(std::move(b), &why));
     CHECK_OK(f.drv.submit(std::move(c), &why));
     CHECK_OK(f.drv.done());
-    CHECK(f.drv.next(1) != nullptr);
+    CHECK(crossed(f.drv, 1) != nullptr);
     CHECK_EQ(f.drv.running(), (int64_t)2);            /* A and C */
     CHECK_EQ(f.drv.queued(), (int64_t)1);             /* B */
 }
@@ -681,7 +698,7 @@ TEST(a_long_prompt_is_cut_and_its_padding_sits_at_its_own_positions) {
         r->ticket = std::make_shared<gen::Ticket>();
         std::string why;
         REQUIRE_EQ(drv.submit(std::move(r), &why), (int)RAD_OK);
-        const RadBatch* b = drv.next(0);
+        const RadBatch* b = crossed(drv, 0);
         REQUIRE(b != nullptr);
         REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_COND);
         CHECK_EQ(b->gen_b->valid_cu[1], (int32_t)5);      /* the dropped token and four more */
@@ -766,7 +783,7 @@ TEST(the_joint_layout_carries_the_conditioning_in_every_step) {
     REQUIRE_EQ(drv.submit(std::move(r), &why), (int)RAD_OK);
 
     /* The positive conditioning: 4 text rows padded to 8, then the picture's 2 x 2 tokens. */
-    const RadBatch* b = drv.next(0);
+    const RadBatch* b = crossed(drv, 0);
     REQUIRE(b != nullptr);
     REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_COND);
     const RadGenBatch* G = b->gen_b;
@@ -785,14 +802,14 @@ TEST(the_joint_layout_carries_the_conditioning_in_every_step) {
     CHECK_EQ(G->rope_f[3 * 12 + 9], -1.0f);           /* the picture: l = -1 */
     CHECK_EQ(G->rope_f[2 * 12 + 9], 0.5f);            /* its token (0, 1): w = 0.5 */
     CHECK_OK(drv.done());
-    b = drv.next(1);
+    b = crossed(drv, 1);
     REQUIRE(b != nullptr);
     CHECK_EQ(b->gen_b->branch, (int32_t)1);
     CHECK_EQ(b->gen_b->rows, (int64_t)12);            /* one token padded to 8, the picture */
     CHECK_OK(drv.done());
 
     /* A step: four entries (two images, each with its negative), 12 + 8 rows each. */
-    b = drv.next(2);
+    b = crossed(drv, 2);
     REQUIRE(b != nullptr);
     REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_DENOISE);
     G = b->gen_b;
@@ -856,7 +873,7 @@ TEST(a_second_tokenizers_ids_ride_in_each_conditioning) {
     CHECK_EQ(drv.submit(mk({ 1, 2, 3, 4, 5, 6, 7 }, { 1 }), &why), (int)RAD_E_INVAL);
     REQUIRE_EQ(drv.submit(mk({ 7, 8, 1 }, { 1 }), &why), (int)RAD_OK);
 
-    const RadBatch* b = drv.next(0);
+    const RadBatch* b = crossed(drv, 0);
     REQUIRE(b != nullptr);
     REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_COND);
     const RadGenBatch* G = b->gen_b;
@@ -866,13 +883,13 @@ TEST(a_second_tokenizers_ids_ride_in_each_conditioning) {
     CHECK_EQ(G->aux_cu[0], (int32_t)0);
     CHECK_EQ(G->aux_cu[1], (int32_t)3);
     CHECK_OK(drv.done());
-    b = drv.next(1);
+    b = crossed(drv, 1);
     REQUIRE(b != nullptr);
     REQUIRE_EQ(b->gen_b->n_aux, (int64_t)1);
     CHECK_EQ(b->gen_b->aux_ids[0], (int32_t)1);
     CHECK_EQ(b->gen_b->aux_cu[1], (int32_t)1);
     CHECK_OK(drv.done());
-    b = drv.next(2);
+    b = crossed(drv, 2);
     REQUIRE(b != nullptr);
     REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_DENOISE);
     CHECK_EQ(b->gen_b->n_aux, (int64_t)0);
@@ -918,13 +935,13 @@ TEST(conditioning_options_ride_in_the_cond_passes_the_generator_declared) {
     REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
     REQUIRE_EQ(drv.submit(mk(RAD_GEN_COND_REBALANCE), &why), (int)RAD_OK);
     for (int branch = 0; branch < 2; ++branch) {
-        const RadBatch* b = drv.next(branch);
+        const RadBatch* b = crossed(drv, branch);
         REQUIRE(b != nullptr);
         REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_COND);
         CHECK_EQ(b->gen_b->cond_opts, (int32_t)RAD_GEN_COND_REBALANCE);
         CHECK_OK(drv.done());
     }
-    const RadBatch* b = drv.next(2);
+    const RadBatch* b = crossed(drv, 2);
     REQUIRE(b != nullptr);
     REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_DENOISE);
     CHECK_EQ(b->gen_b->cond_opts, (int32_t)0);
@@ -938,6 +955,63 @@ TEST(conditioning_options_ride_in_the_cond_passes_the_generator_declared) {
     CHECK(has(said, "conditioning options 0x80"));
 }
 
+
+/* A request with strength below 1 runs its steps over the end of a schedule of steps / strength
+ * (ComfyUI's denoise) and its first step starts from its picture (RAD_GEN_F_INIT); a fixed
+ * schedule runs its last strength part; a model without RAD_GEN_COND_INIT refuses it. */
+TEST(strength_starts_the_image_from_its_picture_partway_down_the_schedule) {
+    Program prog;
+    prog.generator = decl_base();
+    RadGeneratorDecl& d = prog.generator;
+    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    d.cond_rows = 16;
+    d.pad_multiple = 16;
+    d.pad_token = 99;
+    d.cond_opts = RAD_GEN_COND_INPAINT;
+    prog.ctx.max_tok = 2048;
+    prog.ctx.max_seqs = 8;
+    prog.kv_groups.emplace_back();
+    auto mk = [](double strength) {
+        auto r = std::make_unique<gen::Request>();
+        r->width = 64;
+        r->height = 64;
+        r->steps = 4;
+        r->strength = strength;
+        r->pos.tokens = { 1, 2, 3 };
+        r->inpaint = true;
+        r->inp_src.w = 64;
+        r->inp_src.h = 64;
+        r->inp_src.bf16.assign((size_t)64 * 64 * 4, 0);
+        r->inp_mask.assign(16, 1.0f);
+        r->cond_opts = RAD_GEN_COND_INPAINT | RAD_GEN_COND_INIT;
+        r->ticket = std::make_shared<gen::Ticket>();
+        return r;
+    };
+    std::string why;
+    {
+        gen::Driver drv;
+        REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+        CHECK_EQ(drv.submit(mk(0.5), &why), (int)RAD_E_INVAL);
+    }
+    d.cond_opts = RAD_GEN_COND_INPAINT | RAD_GEN_COND_INIT;
+    gen::Driver drv;
+    REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+    CHECK_EQ(drv.submit(mk(0.0), &why), (int)RAD_E_INVAL);
+    REQUIRE_EQ(drv.submit(mk(0.5), &why), (int)RAD_OK);
+    REQUIRE(drv.next(0) != nullptr);
+    CHECK_OK(drv.done());
+    const float want[] = { 0.5f, 0.375f, 0.25f, 0.125f, 0.0f };
+    for (int step = 0; step < 4; ++step) {
+        const RadBatch* b = drv.next(1 + step);
+        REQUIRE(b != nullptr);
+        REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_DENOISE);
+        CHECK_EQ(b->gen_b->sigma[0], want[step]);
+        CHECK_EQ(b->gen_b->sigma_next[0], want[step + 1]);
+        CHECK_EQ(b->gen_b->flags[0] & (RAD_GEN_F_FIRST | RAD_GEN_F_INIT),
+                 step ? 0 : (int32_t)(RAD_GEN_F_FIRST | RAD_GEN_F_INIT));
+        CHECK_OK(drv.done());
+    }
+}
 
 TEST(guidance_requires_enough_simultaneous_entries_at_submission) {
     for (const int entries : {1, 2}) {
@@ -1018,7 +1092,7 @@ TEST(grounded_joint_edit_stages_two_distinct_references_in_both_branches) {
     req->pos.tokens.pop_back();
     REQUIRE_EQ(drv.submit(std::move(req), &why), RAD_OK);
     for (int branch = 0; branch < 2; ++branch) {
-        const RadBatch* b = drv.next(branch);
+        const RadBatch* b = crossed(drv, branch);
         REQUIRE(b && b->gen == RAD_GEN_PASS_COND);
         CHECK_EQ(b->enc_n_seg, 2);
         CHECK_EQ(b->enc_n_patch, 12);
@@ -1032,7 +1106,7 @@ TEST(grounded_joint_edit_stages_two_distinct_references_in_both_branches) {
         CHECK_EQ(b->gen_b->px_cu[3], 8);
         CHECK_OK(drv.done());
     }
-    const RadBatch* b = drv.next(2);
+    const RadBatch* b = crossed(drv, 2);
     REQUIRE(b && b->gen == RAD_GEN_PASS_DENOISE);
     REQUIRE_EQ(b->n_seq, 2);
     const auto& g = *b->gen_b;
@@ -1107,7 +1181,7 @@ TEST(registered_outfill_uses_comfyui_flux_schedule_and_zero_reference_timestep) 
         boosted->ref_log_bias = 1.0f;
         CHECK_EQ(drv.submit(std::move(boosted), &why), RAD_E_INVAL);
         REQUIRE_EQ(drv.submit(std::move(req), &why), RAD_OK);
-        const RadBatch* cond = drv.next(0);
+        const RadBatch* cond = crossed(drv, 0);
         REQUIRE(cond && cond->gen == RAD_GEN_PASS_COND);
         const RadGenBatch& g = *cond->gen_b;
         REQUIRE_EQ(g.rows, 6);
@@ -1117,7 +1191,7 @@ TEST(registered_outfill_uses_comfyui_flux_schedule_and_zero_reference_timestep) 
         CHECK_OK(drv.done());
         CHECK_EQ(ticket->steps, (int32_t)want.size() - 1);
         for (size_t i = 0; i + 1 < want.size(); ++i) {
-            const RadBatch* step = drv.next((int64_t)i + 1);
+            const RadBatch* step = crossed(drv, (int64_t)i + 1);
             REQUIRE(step && step->gen == RAD_GEN_PASS_DENOISE);
             CHECK_EQ(step->gen_b->ref_log_bias[0], -INFINITY);
             CHECK_NEAR(step->gen_b->mode_sigma[0], want[i], 2e-7);
@@ -1209,7 +1283,7 @@ TEST(qwen_edit_plus_relaxes_ref_bound_stages_enc_segs_and_avoids_double_shift) {
     if (sub_st != RAD_OK) std::fprintf(stderr, "submit failed: %s\n", why.c_str());
     REQUIRE_EQ(sub_st, RAD_OK);
 
-    const RadBatch* cond = drv.next(0);
+    const RadBatch* cond = crossed(drv, 0);
     REQUIRE(cond && cond->gen == RAD_GEN_PASS_COND);
     REQUIRE(cond->enc_n_seg == 1);
     REQUIRE(cond->enc_seg_h != nullptr);
@@ -1218,7 +1292,7 @@ TEST(qwen_edit_plus_relaxes_ref_bound_stages_enc_segs_and_avoids_double_shift) {
     CHECK_EQ(cond->enc_seg_w[0], 6);
     CHECK_OK(drv.done());
 
-    const RadBatch* den = drv.next(1);
+    const RadBatch* den = crossed(drv, 1);
     REQUIRE(den && den->gen == RAD_GEN_PASS_DENOISE);
     CHECK(den->enc_seg_h == nullptr);
     CHECK(den->enc_seg_w == nullptr);
@@ -1334,18 +1408,18 @@ TEST(generator_waits_for_fleet_flex_kv_instead_of_refusing_prompt) {
     REQUIRE_EQ(f.drv.submit(std::move(r1), &why), RAD_OK);
 
     /* Fleet room not yet available: driver waits rather than failing the ticket. */
-    CHECK(f.drv.next(0) == nullptr);
+    CHECK(crossed(f.drv, 0) == nullptr);
     CHECK(!t1->finished());
 
     /* Fleet flex room opens: next tick admits and starts conditioning. */
     f.kv.free_sequence(999);
     f.kv.waiting_for_fleet = false;
-    const RadBatch* b = f.drv.next(1);
+    const RadBatch* b = crossed(f.drv, 1);
     REQUIRE(b != nullptr);
     CHECK_EQ(b->gen, (int)RAD_GEN_PASS_COND);
     CHECK_OK(f.drv.done());
     t1->cancel.store(true, std::memory_order_release);
-    CHECK(f.drv.next(2) == nullptr);
+    CHECK(crossed(f.drv, 2) == nullptr);
 
     /* Non-flex shortage with nothing running still fails immediately with RAD_E_INVAL. */
     REQUIRE_EQ(f.kv.add_sequence(1000), RAD_OK);
@@ -1354,7 +1428,7 @@ TEST(generator_waits_for_fleet_flex_kv_instead_of_refusing_prompt) {
     r2->pos.tokens.assign(35, 7);
     auto t2 = r2->ticket;
     REQUIRE_EQ(f.drv.submit(std::move(r2), &why), RAD_OK);
-    CHECK(f.drv.next(3) == nullptr);
+    CHECK(crossed(f.drv, 3) == nullptr);
     CHECK(t2->finished());
     CHECK_EQ(t2->status(), (int)RAD_E_INVAL);
     f.kv.free_sequence(1000);
@@ -1502,7 +1576,7 @@ TEST(the_joint_layout_places_qwen_positions) {
     std::string why;
     REQUIRE_EQ(drv.submit(std::move(r), &why), (int)RAD_OK);
 
-    const RadBatch* b = drv.next(0);
+    const RadBatch* b = crossed(drv, 0);
     REQUIRE(b != nullptr);
     REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_COND);
     const RadGenBatch* G = b->gen_b;
@@ -1518,7 +1592,7 @@ TEST(the_joint_layout_places_qwen_positions) {
     }
     CHECK_OK(drv.done());
 
-    b = drv.next(1);
+    b = crossed(drv, 1);
     REQUIRE(b != nullptr);
     REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_DENOISE);
     G = b->gen_b;

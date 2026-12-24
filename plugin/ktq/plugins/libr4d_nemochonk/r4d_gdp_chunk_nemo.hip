@@ -95,7 +95,10 @@ struct NemoGdpChunkArgs {
     int o_aligned;
     float decay_lb;
     int has_decay_lb;
+    int _pad;
 };
+static_assert((sizeof(NemoGdpChunkArgs) % 8u) == 0u,
+              "NemoGdpChunkArgs must have zero tail padding for replay memcmp");
 
 struct GdpScr {
     uint16_t* tw;
@@ -104,6 +107,8 @@ struct GdpScr {
     float* eq;
     int S, T;
 };
+static_assert((sizeof(GdpScr) % 8u) == 0u,
+              "GdpScr must have zero tail padding for replay memcmp");
 
 struct GdpScrLayout {
     long long tw, pt, fac, eq, total;
@@ -1807,7 +1812,8 @@ extern "C" int r4d_rad_nemo_gdp_chunk(const RadArgs* a, RadStream s) {
         n < 2 || n > kGmaxN || H < 1 || H > 65535 || chunk != kGcl)
         return R4D_NO(RAD_E_SHAPE);
 
-    NemoGdpChunkArgs g{};
+    NemoGdpChunkArgs g;
+    std::memset(&g, 0, sizeof(g));
     g.scale = (float)r4d_getf(a, "scale", 1.0);
     g.eps   = (float)r4d_getf(a, "l2_eps", 1e-6);
     if (!std::isfinite(g.scale) || !std::isfinite(g.eps) || g.eps <= 0.0f)
@@ -1889,7 +1895,8 @@ extern "C" int r4d_rad_nemo_gdp_chunk(const RadArgs* a, RadStream s) {
     g.o_aligned = (chunk_al(o->data, 16u) && (op % 8) == 0) ? 1 : 0;
 
     char* base = (char*)a->scratch;
-    GdpScr sc{};
+    GdpScr sc;
+    std::memset(&sc, 0, sizeof(sc));
     sc.tw  = (uint16_t*)(base + L.tw);
     sc.pt  = (uint16_t*)(base + L.pt);
     sc.fac = (float2*)(base + L.fac);

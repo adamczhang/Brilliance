@@ -2,19 +2,14 @@
 // SPDX-FileCopyrightText: Copyright 2026 C_Tamas
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_upstream_tamas.hip: Upstream decode/verify kernel ports from StillDeadcode/radiance.
+/* r4d_upstream_tamas.hip: Upstream decode/verify kernel port from StillDeadcode/radiance.
  *   - PR #1455 (C_Tamas): verify_had_rows (wave-local Hadamard-128 INT8 quant, extended to g=256).
- *   - PR #1456 (C_Tamas): dsp8_merge (1-wave M=1 R=8 row_topk_merge) and proposal_wave
- *     (parallelized M=1 mtp_couple_propose).
  */
 
 #include <hip/hip_runtime.h>
-#include <rad_spechub.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
-#include <cstring>
 
 #include "r4d_args.h"
 #include "../../common/r4d_chain.h"
@@ -24,8 +19,6 @@
 #include "r4d_plugin.h"
 
 namespace {
-
-/* ====================================================== 1. verify_had_rows (PR #1455) */
 
 /* Hadamard-128 INT8: one 32-lane wave per independent 128-wide block. Whole groups only.
  * No cross-wave reduction and no changed normalization or integer rounding. */
@@ -152,200 +145,6 @@ int verify_had_send(bool ch, const RadTensor* x, const RadTensor* q, const RadTe
     }
 }
 
-/* ========================================================= 2. dsp8_merge (PR #1456) */
-
-__device__ __forceinline__ unsigned long long tk_key_f32(float v, unsigned id) {
-    unsigned u = __float_as_uint(v);
-    u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-    return ((unsigned long long)u << 32) | (unsigned)(0xFFFFFFFFu - id);
-}
-
-__device__ __forceinline__ float tk_val(unsigned long long k) {
-    unsigned u = (unsigned)(k >> 32);
-    u = (u & 0x80000000u) ? (u & 0x7FFFFFFFu) : ~u;
-    return __uint_as_float(u);
-}
-
-__device__ __forceinline__ int tk_idx(unsigned long long k) {
-    return (int)(0xFFFFFFFFu - (unsigned)(k & 0xFFFFFFFFull));
-}
-
-template <int N>
-__device__ __forceinline__ unsigned long long tk_xor_max(unsigned long long m) {
-    const unsigned long long p = r4d_xor_lane_u64<N>(m);
-    return p > m ? p : m;
-}
-
-template <int PT>
-__device__ __forceinline__ void tk_insert(unsigned long long* t, unsigned long long k) {
-    if (k > t[PT - 1]) {
-        unsigned long long c = k;
-#pragma unroll
-        for (int q = 0; q < PT; ++q) {
-            const unsigned long long hi = t[q] > c ? t[q] : c;
-            c = t[q] > c ? c : t[q];
-            t[q] = hi;
-        }
-    }
-}
-
-template <int PT>
-__device__ __forceinline__ unsigned long long tk_round(unsigned long long* t) {
-    unsigned long long m = t[0];
-    m = tk_xor_max<16>(m);
-    m = tk_xor_max<8>(m);
-    m = tk_xor_max<4>(m);
-    m = tk_xor_max<2>(m);
-    m = tk_xor_max<1>(m);
-    if (m && t[0] == m) {
-#pragma unroll
-        for (int q = 0; q < PT - 1; ++q) t[q] = t[q + 1];
-        t[PT - 1] = 0ull;
-    }
-    return m;
-}
-
-/* Up to eight shards of eight candidates span at most two slots in each lane.
- * Keep the original wave rounds, including the simultaneous retirement
- * of identical winners held by multiple lanes on duplicate-id inputs. */
-template <class CH>
-__global__ __launch_bounds__(32)
-void dsp8_merge(unsigned count, const float* __restrict__ G,
-                float* __restrict__ OV, int* __restrict__ OI) {
-    if constexpr (CH::on) r4d_chain_wait_vec();
-    const unsigned lane = threadIdx.x;
-    unsigned long long t[2] = { 0ull, 0ull };
-    for (unsigned i = lane; i < count; i += 32u) {
-        int id;
-        __builtin_memcpy(&id, G + 2u * i, sizeof(int));
-        if (id >= 0) tk_insert<2>(t, tk_key_f32(G[2u * i + 1u], (unsigned)id));
-    }
-    unsigned long long out = 0ull;
-#pragma unroll
-    for (unsigned i = 0; i < 8u; ++i) {
-        const auto k = tk_round<2>(t);
-        if (i == lane) out = k;
-    }
-    if (lane < 8u) {
-        OI[lane] = out ? tk_idx(out) : -1;
-        OV[lane] = out ? tk_val(out) : -INFINITY;
-    }
-    if constexpr (CH::on) r4d_chain_done();
-}
-
-/* ====================================================== 3. proposal_wave (PR #1456) */
-
-/* Keep every ordered floating-point operation of the reference proposal.
- * Parallelize the eight independent exponentials and divisions around the
- * two fixed-order sums. Keep runtime-indexed arrays out of private scratch. */
-struct DspProposal {
-    RadMtpCoupleState state;
-    int32_t ids[8], live_ids[8];
-    float logits[8], live_logits[8];
-    double weights[8], probability[8], denom;
-    float top;
-    int live;
-};
-
-__device__ __forceinline__ void dsp_prep(DspProposal& b, const RadMtpCoupleDraw& draw, int32_t card,
-                                         int round, int64_t vocab) {
-    auto& s = b.state;
-    s.draw   = draw;
-    s.pos    = 0;
-    s.status = 0;
-    s.round  = round;
-    s.x      = b.ids[0];
-    s.count  = 0;
-    s.nkids  = 0;
-    s.scheme = 0;
-    s.blk    = 0;
-    s.pad_   = 0;
-    for (int j = 0; j < 8; ++j) {
-        s.ids[j] = -1;
-        s.q[j]   = 0.;
-    }
-    b.live = 0;
-    if ((draw.mode & 0xffu) != 1u) return;
-    s.status = -1;
-    if (draw.card != card) return;
-    int n = 0;
-    float top = -INFINITY;
-    for (int j = 0; j < 8; ++j) {
-        const int id = b.ids[j];
-        if (id < 0) continue;
-        const float v = b.logits[j];
-        if (id >= vocab || v != v || v == INFINITY) return;
-        if (v == -INFINITY) continue;
-        for (int k = 0; k < n; ++k)
-            if (b.live_ids[k] == id) return;
-        b.live_ids[n]    = id;
-        b.live_logits[n++] = v;
-        if (v > top) top = v;
-    }
-    b.live = n;
-    b.top  = top;
-}
-
-__device__ __forceinline__ void dsp_normalize(DspProposal& b) {
-    double sum = 0.;
-    for (int j = 0; j < b.live; ++j) sum += b.weights[j];
-    b.denom = sum;
-}
-
-__device__ __forceinline__ void dsp_choose(DspProposal& b) {
-    auto& s = b.state;
-    for (int j = 0; j < b.live; ++j) {
-        const double q = b.probability[j];
-        if (q > 0.) {
-            s.ids[s.count] = b.live_ids[j];
-            s.q[s.count++] = q;
-        }
-    }
-    if (s.count > 0) {
-        const double u =
-            rad_spechub_uniform(s.draw.seed, s.draw.base, RAD_MTP_COUPLE_KEY_DRAFT + (uint64_t)s.round);
-        s.x = s.ids[rad_mtp_couple_pick(s, u)];
-        s.status = 1;
-    }
-}
-
-template <class CH>
-__global__ __launch_bounds__(64)
-void proposal_wave(int32_t* idx, const float* val, const int32_t* card,
-                   const uint32_t* draw, uint32_t* state, int64_t vocab,
-                   int64_t st_round, int round, float q_temp,
-                   int32_t* tokens, int32_t* prev) {
-    if constexpr (CH::on) r4d_chain_wait();
-    const unsigned t = threadIdx.x;
-    __shared__ DspProposal b;
-    if (t < 8u) {
-        const float value = val[t];
-        const auto mode = reinterpret_cast<const RadMtpCoupleDraw*>(draw)->mode;
-        q_temp = rad_mtp_couple_eff_temp(mode, q_temp);
-        b.ids[t]    = idx[t];
-        b.logits[t] = q_temp == 1.f ? value : value / q_temp;
-    }
-    lds_barrier();
-    if (t == 0u) dsp_prep(b, *reinterpret_cast<const RadMtpCoupleDraw*>(draw), *card, round, vocab);
-    lds_barrier();
-    if (t < (unsigned)b.live) b.weights[t] = ::exp((double)b.live_logits[t] - b.top);
-    lds_barrier();
-    if (t == 0u) dsp_normalize(b);
-    lds_barrier();
-    if (t < (unsigned)b.live) b.probability[t] = b.weights[t] / b.denom;
-    lds_barrier();
-    if (t == 0u) {
-        dsp_choose(b);
-        if (b.state.status == 1) idx[0] = b.state.x;
-        if (tokens) *tokens = b.state.x;
-        if (prev)   *prev   = b.state.x;
-    }
-    lds_barrier();
-    for (unsigned j = t; j < (unsigned)RAD_MTP_COUPLE_STATE_WORDS; j += 64u)
-        state[(round - 1) * st_round + j] = reinterpret_cast<const uint32_t*>(&b.state)[j];
-    if constexpr (CH::on) r4d_chain_done();
-}
-
 }  /* namespace */
 
 extern "C" int r4d_rad_nemo_verify_had_quant_i8g(const RadArgs* a, RadStream stream) {
@@ -390,84 +189,4 @@ extern "C" int r4d_rad_nemo_verify_had_quant_i8g(const RadArgs* a, RadStream str
                                                  (uint32_t)xp, (uint32_t)qp, (uint32_t)sp, stream);
     return verify_had_send<2, false>(ch, x, q, sc, (uint32_t)M, (uint32_t)nkb,
                                      (uint32_t)xp, (uint32_t)qp, (uint32_t)sp, stream);
-}
-
-extern "C" int r4d_rad_nemo_dsp8_merge(const RadArgs* a, RadStream stream) {
-    if (!a || a->n_t < 3) return R4D_NO(RAD_E_INVAL);
-    const RadTensor* g   = r4d_opt(a, 0);
-    const RadTensor* idx = r4d_opt(a, 1);
-    const RadTensor* val = r4d_opt(a, 2);
-    if (!g || !idx || !val || !g->data || !idx->data || !val->data) return R4D_NO(RAD_E_INVAL);
-    if (g->dtype != RAD_F32 || idx->dtype != RAD_I32 || val->dtype != RAD_F32)
-        return R4D_NO(RAD_E_DTYPE);
-
-    const long long M = r4d_geti_or(a, "M", g->rank >= 1 ? (long long)g->shape[0] : 0);
-    const long long R = r4d_geti_or(a, "R", 0);
-    const long long W = r4d_geti_or(a, "world_size", 0);
-    if (M != 1 || R != 8 || W < 1 || W > 8) return R4D_NO(RAD_E_SHAPE);
-    if (!r4d_contig(g) || !r4d_contig(idx) || !r4d_contig(val)) return R4D_NO(RAD_E_STRIDE);
-    if (r4d_numel(g) < W * R * 2 || r4d_numel(idx) < R || r4d_numel(val) < R)
-        return R4D_NO(RAD_E_SHAPE);
-
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
-    if (ch)
-        return R4D_EMIT(stream, (dsp8_merge<r4dchain>), dim3(1), dim3(32), 0,
-                        (unsigned)(W * R), (const float*)g->data,
-                        (float*)val->data, (int*)idx->data);
-    return R4D_EMIT(stream, (dsp8_merge<R4dUnchained>), dim3(1), dim3(32), 0,
-                    (unsigned)(W * R), (const float*)g->data,
-                    (float*)val->data, (int*)idx->data);
-}
-
-extern "C" int r4d_rad_nemo_proposal_wave(const RadArgs* a, RadStream stream) {
-    if (!a || a->n_t < 5) return R4D_NO(RAD_E_INVAL);
-    const RadTensor* tidx  = r4d_opt(a, 0);
-    const RadTensor* tval  = r4d_opt(a, 1);
-    const RadTensor* tcard = r4d_opt(a, 2);
-    const RadTensor* tdraw = r4d_opt(a, 3);
-    const RadTensor* tst   = r4d_opt(a, 4);
-    const RadTensor* ttok  = (a->n_t > 5) ? r4d_opt(a, 5) : nullptr;
-    const RadTensor* tprev = (a->n_t > 6) ? r4d_opt(a, 6) : nullptr;
-    if (!tidx || !tval || !tcard || !tdraw || !tst ||
-        !tidx->data || !tval->data || !tcard->data || !tdraw->data || !tst->data)
-        return R4D_NO(RAD_E_INVAL);
-    if (tidx->dtype != RAD_I32 || tval->dtype != RAD_F32 || tcard->dtype != RAD_I32 ||
-        tdraw->dtype != RAD_U32 || tst->dtype != RAD_U32 ||
-        (ttok && ttok->data && ttok->dtype != RAD_I32) ||
-        (tprev && tprev->data && tprev->dtype != RAD_I32))
-        return R4D_NO(RAD_E_DTYPE);
-
-    const long long M          = r4d_geti_or(a, "M", (long long)tidx->shape[0]);
-    const long long vocab      = r4d_geti_or(a, "n_vocab", 0);
-    const long long round      = r4d_geti_or(a, "round", 0);
-    const long long max_rounds = r4d_geti_or(a, "max_rounds", 0);
-    const float q_temp         = (float)r4d_getf(a, "q_temp", 1.0);
-    if (M != 1 || vocab < 1 || round < 1 || max_rounds < round ||
-        max_rounds > RAD_MTP_COUPLE_MAX_ROUNDS || !(q_temp > 0.0f) || q_temp > 1e6f)
-        return R4D_NO(RAD_E_SHAPE);
-    if (tidx->rank != 2 || tidx->shape[0] < 1 || tidx->shape[1] != 8 || tidx->stride[1] != 1 ||
-        tval->rank != 2 || tval->shape[0] < 1 || tval->shape[1] != 8 || tval->stride[1] != 1 ||
-        tcard->rank < 1 || tcard->shape[0] < 1 ||
-        tdraw->rank != 2 || tdraw->shape[0] < 1 ||
-        tdraw->shape[1] != (int64_t)RAD_MTP_COUPLE_DRAW_WORDS || tdraw->stride[1] != 1 ||
-        tst->rank != 3 || tst->shape[0] < max_rounds || tst->shape[1] < 1 ||
-        tst->shape[2] != (int64_t)RAD_MTP_COUPLE_STATE_WORDS || tst->stride[2] != 1)
-        return R4D_NO(RAD_E_SHAPE);
-    if (((uintptr_t)tdraw->data & 7u) || ((uintptr_t)tst->data & 7u) || (tst->stride[0] & 1))
-        return R4D_NO(RAD_E_ALIGN);
-
-    int32_t* const tok_ptr  = (ttok && ttok->data)   ? (int32_t*)ttok->data  : nullptr;
-    int32_t* const prev_ptr = (tprev && tprev->data) ? (int32_t*)tprev->data : nullptr;
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
-    if (ch)
-        return R4D_EMIT(stream, (proposal_wave<r4dchain>), dim3(1), dim3(64), 0,
-                        (int32_t*)tidx->data, (const float*)tval->data,
-                        (const int32_t*)tcard->data, (const uint32_t*)tdraw->data,
-                        (uint32_t*)tst->data, (int64_t)vocab, (int64_t)tst->stride[0],
-                        (int)round, q_temp, tok_ptr, prev_ptr);
-    return R4D_EMIT(stream, (proposal_wave<R4dUnchained>), dim3(1), dim3(64), 0,
-                    (int32_t*)tidx->data, (const float*)tval->data,
-                    (const int32_t*)tcard->data, (const uint32_t*)tdraw->data,
-                    (uint32_t*)tst->data, (int64_t)vocab, (int64_t)tst->stride[0],
-                    (int)round, q_temp, tok_ptr, prev_ptr);
 }

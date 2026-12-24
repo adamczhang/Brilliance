@@ -80,11 +80,15 @@ int run_hfget(const std::string& script, const std::string& repo, const std::str
 #else
 /* Brilliance: the Windows fetcher, win/libexec/hfget.ps1, which the build and the install put in
  * <exe>\..\libexec\brilliance\. It is hfget.sh's twin, exit code for exit code, on the curl.exe and
- * PowerShell Windows ships. */
+ * PowerShell Windows ships. The process-per-card supervisor of the package is in runtime\brt, one
+ * folder deeper than bin. */
 std::string hfget_path() {
-    const fs::path p = fs::path(os::exe_dir()) / ".." / "libexec" / "brilliance" / "hfget.ps1";
-    std::error_code ec;
-    return fs::is_regular_file(p, ec) ? p.lexically_normal().string() : std::string();
+    for (const char* up : { "..", "../.." }) {
+        const fs::path p = fs::path(os::exe_dir()) / up / "libexec" / "brilliance" / "hfget.ps1";
+        std::error_code ec;
+        if (fs::is_regular_file(p, ec)) return p.lexically_normal().string();
+    }
+    return std::string();
 }
 
 /* The script's exit status, or -1 when it could not be run; started in a job that dies with this
@@ -123,6 +127,30 @@ int run_hfget(const std::string& script, const std::string& repo, const std::str
 }
 #endif  /* !_WIN32 */
 
+#if !defined(_WIN32)   /* Brilliance: hf_default_download_dir's Windows branch asks neither */
+/* Nearest existing ancestor is writable and traversable by the effective user. Used to detect
+ * unwritable $HOME values such as HOME=/ in non-root containers before hfget.sh fails with EACCES. */
+bool path_creatable_or_writable(const fs::path& p) {
+    std::error_code ec;
+    fs::path cur = p;
+    while (!cur.empty()) {
+        if (fs::exists(cur, ec))
+            return ::access(cur.c_str(), W_OK | X_OK) == 0;
+        const fs::path parent = cur.parent_path();
+        if (parent == cur) break;
+        cur = parent;
+    }
+    return false;
+}
+#endif  /* !_WIN32 */
+
+std::string join_subpath(const char* base, const char* sub) {
+    std::string b(base);
+    while (b.size() > 1 && b.back() == '/') b.pop_back();
+    if (b == "/") return std::string(sub);
+    return b + sub;
+}
+
 }  /* namespace */
 
 bool hf_repo_id(const std::string& s) {
@@ -143,15 +171,23 @@ std::string hf_default_download_dir() {
      * operator's, as Brilliance 0.2.2 read it); then XDG_CACHE_HOME as upstream reads it; then
      * %LOCALAPPDATA%\radiance\hf, Windows' per-user cache, where Linux would use ~/.cache. */
     if (const char* b = std::getenv("BRILLIANCE_HF_CACHE"); b && *b) return std::string(b);
-    if (const char* x = std::getenv("XDG_CACHE_HOME"); x && *x) return std::string(x) + "/radiance/hf";
+    if (const char* x = std::getenv("XDG_CACHE_HOME"); x && *x) return join_subpath(x, "/radiance/hf");
     if (const std::string l = os::local_app_data(); !l.empty()) return l + "/radiance/hf";
     return std::string();
-#endif
+#else
     if (const char* x = std::getenv("XDG_CACHE_HOME"); x && *x)
-        return std::string(x) + "/radiance/hf";
-    if (const char* h = std::getenv("HOME"); h && *h)
-        return std::string(h) + "/.cache/radiance/hf";
+        return join_subpath(x, "/radiance/hf");
+    if (const char* h = std::getenv("HOME"); h && *h) {
+        const std::string dir = join_subpath(h, "/.cache/radiance/hf");
+        if (path_creatable_or_writable(dir)) return dir;
+        const char* tmp = std::getenv("TMPDIR");
+        const char* base = (tmp && *tmp) ? tmp : "/tmp";
+        const std::string fallback = join_subpath(base, "/radiance/hf");
+        if (path_creatable_or_writable(fallback)) return fallback;
+        return dir;
+    }
     return std::string();
+#endif
 }
 
 std::string hf_served_path(const std::string& dir, std::string* why) {
@@ -190,6 +226,24 @@ std::string hf_served_path(const std::string& dir, std::string* why) {
 bool resolve_hf_model(Config& c) {
     if (!hf_repo_id(c.model)) return true;
     const std::string repo = c.model;
+    /* Brilliance: one process of a process-per-card job fetches. Ranks fetching into one folder at
+     * once meet in its files, and a rank that finds one in use ends the job. */
+    if (c.ppc_model) {
+        const std::string path = *c.ppc_model;
+        c.ppc_model.reset();
+        if (path.empty()) {
+            RAD_ERR("--model %s: it could not be fetched before the ranks started (above)", repo.c_str());
+            return false;
+        }
+        c.model = path;
+        RAD_INFO("model: serving %s", c.model.c_str());
+        return true;
+    }
+    if (c.ppc_rank > 0) {
+        RAD_ERR("--model %s: rank %d of a process-per-card job does not fetch a repository, and it was "
+                "not told where the fetched copy is", repo.c_str(), c.ppc_rank);
+        return false;
+    }
     const std::string root = c.download_dir.empty() ? hf_default_download_dir() : c.download_dir;
     if (root.empty()) {
         RAD_ERR("--model %s: no download directory -- neither XDG_CACHE_HOME nor HOME is set; "
@@ -264,6 +318,11 @@ bool hf_fetch_vectors(const Config& c, std::string* out_dir) {
     }
     std::error_code ec;
     const bool cached = fs::is_regular_file(dest + "/.hfget-manifest", ec);
+    /* Brilliance: a follower rank takes what the leader fetched (resolve_hf_model). */
+    if (c.ppc_rank > 0) {
+        if (cached && out_dir) *out_dir = dest;
+        return cached;
+    }
     const std::string script = hfget_path();
     if (script.empty()) {
         if (cached) {

@@ -1,5 +1,6 @@
 /* job.cpp -- see job.h. Pure functions: no HIP, no Win32. */
 #include "ppc/job.h"
+#include "ppc/wire.h"   /* fnv1a */
 
 #include "device/pin_cap.h"
 #if defined(_WIN32)
@@ -11,6 +12,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include "os/os.h"
+#endif
 
 namespace rad {
 namespace ppc {
@@ -28,6 +40,26 @@ bool valid_job_id(const std::string& job) {
 
 std::string make_job_id(uint32_t pid, uint64_t tick) {
     return "j" + std::to_string(pid) + "-" + std::to_string(tick % 100000000ull);
+}
+
+uint64_t file_stamp(const std::string& path) {
+#if defined(_WIN32)
+    const HANDLE h = CreateFileW(os::widen(path).c_str(), FILE_READ_ATTRIBUTES,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                 FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION i{};
+    const bool ok = GetFileInformationByHandle(h, &i) != 0;
+    CloseHandle(h);
+    if (!ok) return 0;
+    const uint64_t v[] = { i.dwVolumeSerialNumber, i.nFileIndexHigh, i.nFileIndexLow, i.nFileSizeHigh,
+                           i.nFileSizeLow, i.ftLastWriteTime.dwHighDateTime, i.ftLastWriteTime.dwLowDateTime };
+    const uint64_t s = fnv1a(v, sizeof v);
+    return s ? s : 1;
+#else
+    (void)path;
+    return 0;
+#endif
 }
 
 bool ppc_wanted(bool yaml_on, const char* env, std::string* said, std::string* bad) {
@@ -155,7 +187,7 @@ std::string gib_text(int64_t b) {
 }
 
 #if defined(_WIN32)
-static hb::JobVerdict admit_rank_charges(const JobAdmitIn& in) {
+static hb::JobVerdict admit_rank_charges(const JobAdmitIn& in, int64_t avail) {
     std::vector<hb::RankCharges> claims;
     claims.reserve(in.ranks.size());
     for (const auto& rank : in.ranks) {
@@ -170,7 +202,7 @@ static hb::JobVerdict admit_rank_charges(const JobAdmitIn& in) {
     }
     hb::Policy policy;
     policy.floor = in.floor;
-    return hb::admit_job(claims, in.shared, hb::from_pin_limit(in.limit), hb::reading(in.avail), policy);
+    return hb::admit_job(claims, in.shared, hb::from_pin_limit(in.limit), hb::reading(avail), policy);
 }
 #endif
 
@@ -185,17 +217,22 @@ JobAdmitOut admit_job(const JobAdmitIn& in) {
     /* What each process has pinned already (its mailbox registrations: Windows charges a section
      * once to EVERY process that registers it, ppc3's finding) counts toward the job's pins, but not
      * toward the new host peak: it is resident already, so Available has already dropped by it. */
-    int64_t pins = in.shared, peak = in.shared;
+    int64_t pins = in.shared, peak = in.shared, held = 0, misc = 0;
     for (const RankPlan& rank : in.ranks) {
         pins += rank.pinned_now + rank.pool + rank.pinned_other;
         peak += rank.pool + rank.pinned_other + rank.ram_store + rank.scratch + rank.misc;
+        held += rank.held;
+        misc += rank.misc;
     }
+    /* The processes' allowances only: what else a rank plans under `misc` is still to come. */
+    o.taken = allowance_taken(in.before, in.avail, held, std::min(misc, kLeaderMisc + (n - 1) * kFollowerMisc));
+    const int64_t avail = in.avail >= 0 ? in.avail + o.taken : -1;
     o.pins = pins;
     o.peak = peak;
-    o.left = in.avail >= 0 ? in.avail - peak : -1;
+    o.left = avail >= 0 ? avail - peak : -1;
 
 #if defined(_WIN32)
-    const auto verdict = admit_rank_charges(in);
+    const auto verdict = admit_rank_charges(in, avail);
     o.max_pool = hb::to_legacy_cap(verdict.max_equal_pool);
     if (verdict.why == hb::Reason::UnknownBudget) {
         o.what = hb::reason_code(verdict.why);
@@ -223,9 +260,9 @@ JobAdmitOut admit_job(const JobAdmitIn& in) {
         if (rank.pool > room && failed_rank < 0) failed_rank = index;
     }
     if (in.limit >= 0) bound((in.limit - other) / n);
-    if (in.avail >= 0) bound((in.avail - in.floor - beside) / n);
+    if (avail >= 0) bound((avail - in.floor - beside) / n);
     const bool job_short = in.limit >= 0 && pins > in.limit;
-    const bool host_short = in.avail >= 0 && peak > in.avail - in.floor;
+    const bool host_short = avail >= 0 && peak > avail - in.floor;
 #endif
     const int64_t most = o.max_pool;
     const std::string fits = most > 0
@@ -258,8 +295,9 @@ JobAdmitOut admit_job(const JobAdmitIn& in) {
         o.what = "host-floor";
         o.why = "process-per-card: the " + std::to_string(n) + " ranks together need " + gib_text(peak) +
                 " of host memory (pins, RAM stores, loader transients and each process's allowance), " +
-                "which would leave " + gib_text(in.avail - peak) + " of the " + gib_text(in.avail) +
-                " available, under the " + gib_text(in.floor) + " floor; " + fits;
+                "which would leave " + gib_text(o.left) + " of the " + gib_text(in.avail) + " available" +
+                (o.taken ? " and the " + gib_text(o.taken) + " the ranks have already taken" : std::string()) +
+                ", under the " + gib_text(in.floor) + " floor; " + fits;
         return o;
     }
     o.ok = true;

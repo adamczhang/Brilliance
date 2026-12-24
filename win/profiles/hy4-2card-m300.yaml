@@ -1,7 +1,7 @@
 # Brilliance profile: Hy4-flash EXL3-V3 m300 (keptn's Tencent Hy4-flash with EXL3-V3 `mad` trellis
 # routed experts at 3.00 bits a weight on average, mixed by layer; the IQR files' u5 trellis / int8
 # trunk, E4M3 Engram tables and IQ8R DFly2 drafter) on two Radeon AI PRO R9700s, tensor parallel
-# (TP2), with the file's DFly2 block drafter. The recommended Hy4 profile for two cards since 0.4.1.
+# (TP2), with the file's DFly2 block drafter.
 # Two cards cannot hold all the routed experts: each rank keeps the hottest on its card (by keptn's
 # expert profile, beside this file) and the rest in its share of a pinned host pool. Preview: it
 # loads, serves chat, tools and streaming, gives the same text on repeated greedy requests and stops
@@ -39,7 +39,7 @@
 #                                 peer-to-peer on Windows). The iHC junction runs unfused on Windows.
 #   ngram-placement: disk         the 60.24 GiB Engram tables stay in the container's file mapping
 #                                 (above the pin limit); each step reads the rows it needs.
-#   mm-max-patches: 0             text only: the vision tower is not served.
+#   Pictures and video use the vision tower in host RAM, up to 4,096 patches per pass.
 #   kernels: libr4d,libavx,ktqi,spechub  the card kernels, the host library, the EXL3-V3 expert
 #                                 kernels, and the drafter's coupling.
 #
@@ -88,5 +88,8 @@ models:
     draft-depth-load-from: 1
     draft-suffix: on
     ngram-placement: disk
-    mm-max-patches: 0
+    # Warm the disk table in reclaimable cache when enough host memory is free.
+    ngram-warm: true
+    vision-tower-placement: ram
+    mm-max-patches: 4096
     deterministic: true

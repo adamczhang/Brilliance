@@ -1,0 +1,5 @@
+Three published versions of the DeepSeek-V4.1-Flash 1214 chat template (deepseek41-1214-minja.jinja), unchanged:
+v1-cd73f9f5.jinja and v1-dd2852b7.jinja are from Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD, revisions
+cd73f9f5c06d1c2306aa2d1e39595fd897af76db and dd2852b70d3de2297a9b8531d12c3f62cfe3d338; v2-50f2f4ff.jinja is from
+Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD, revision 50f2f4ff3e0e54f6613e276d434c31243bd34371.
+They are ports of DeepSeek's own prompt encoder and are distributed under the MIT License in LICENSE next to them.

@@ -67,5 +67,8 @@ record, ready, fixture = map(Path, sys.argv[1:])
 responses = json.loads(fixture.read_bytes())
 with HTTPServer(("127.0.0.1", 0), Handler) as httpd:
     httpd.saved = None
-    ready.write_text(str(httpd.server_port), encoding="ascii")
+    # The test reads the file as soon as it exists, so it appears whole and closed.
+    partial = ready.with_name(ready.name + ".tmp")
+    partial.write_text(str(httpd.server_port), encoding="ascii")
+    partial.replace(ready)
     httpd.serve_forever()

@@ -8,6 +8,17 @@ import tempfile
 import threading
 from contextlib import contextmanager
 
+from catalog import canonical_profile, canonical_profile_map
+
+
+def canonical_choice(choice):
+    """A saved model selection with its profile name in canonical form."""
+    if isinstance(choice, dict) and isinstance(choice.get("profile"), str):
+        name = canonical_profile(choice["profile"])
+        if name != choice["profile"]:
+            return {**choice, "profile": name}
+    return choice
+
 
 class UnsupportedSchema(ValueError):
     """A newer app owns this data. Leave the file intact."""
@@ -106,7 +117,18 @@ class UserData:
             data = load_json(path, defaults)
             if "recent" in defaults and not isinstance(data.get("recent"), list):
                 raise ValueError("Invalid recent selections.")
-            return {**defaults, **data}
+            data = {**defaults, **data}
+            if name == "models":
+                data["selected"] = canonical_choice(data.get("selected"))
+                recent = []
+                for item in data["recent"]:
+                    item = canonical_choice(item)
+                    if item not in recent:
+                        recent.append(item)
+                data["recent"] = recent
+                if isinstance(data.get("settings"), dict):
+                    data["settings"] = canonical_profile_map(data["settings"])
+            return data
         except UnsupportedSchema:
             raise
         except ValueError:
@@ -203,18 +225,22 @@ class UserData:
 
     def remember_load(self, choice, settings):
         """The model selection and that profile's load settings, in one write. Keeps the 64 most recent."""
+        profile = canonical_profile(choice["profile"])
+        choice = {**choice, "profile": profile}
         with disk_lock(self.folder):
             value = self.load("models")
             recent = [item for item in value["recent"] if item != choice]
             value["selected"] = choice
             value["recent"] = [choice, *recent][:10]
-            saved = value.get("settings") if isinstance(value.get("settings"), dict) else {}
-            saved.pop(choice["profile"], None)
-            saved[choice["profile"]] = settings
+            saved = canonical_profile_map(value.get("settings"))
+            saved.pop(profile, None)
+            saved[profile] = settings
             value["settings"] = dict(list(saved.items())[-64:])
             store_json(self.folder / "models.json", value)
 
     def remember(self, name, choice):
+        if name == "models":
+            choice = canonical_choice(choice)
         with disk_lock(self.folder):
             value = self.load(name)
             recent = [item for item in value["recent"] if item != choice]

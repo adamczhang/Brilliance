@@ -4,6 +4,7 @@
 #include "engine_priv.h"
 #include "place/expert_memory.h"
 #include "gen/pass.h"
+#include "ppc/ctl.h"
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -90,6 +91,37 @@ struct EngineMemoryTestAccess {
         tier.gi_.resize(1); tier.gi_[0].g = 1;
         return RAD_OK;
     }
+#if defined(_WIN32)
+    /* Brilliance: rank 0 of a two-rank job, with a copy to host memory under way. */
+    static int lead_job(Engine& e, ppc::Ctl* ctl) {
+        RAD_TRY(init(e, 1));
+        RAD_TRY(tier_stream(e, 0));
+        e.cfg_.tp = 2;
+        e.cfg_.ppc_rank = 0;
+        e.ppc_ = ctl;
+        e.seam_links_.resize(2);
+        e.seam_links_[1] = std::make_unique<Engine::SeamLink>();
+        e.pump_ = std::make_unique<TierPump>();
+        e.pump_->copy.resize(1);
+        e.pump_->copy_st.assign(2, 0);
+        return RAD_OK;
+    }
+    static void leave_job(Engine& e) { e.ppc_ = nullptr; e.pump_.reset(); }
+    static void pass_open(Engine& e, bool open) { e.seam_open_.store(open); }
+    static uint64_t records(Engine& e) { return e.seam_links_[1]->cmd_seq; }
+    static bool may_wait(Engine& e) { return e.ppc_may_wait("a test"); }
+    static bool flush(Engine& e) { return e.flush_copies(); }
+    static int drain_tiers(Engine& e) { return e.ppc_drain_tiers(); }
+    static bool restored(Engine& e) {
+        std::vector<TierJob> jobs(1);
+        jobs[0].blocks = { 1 };
+        std::vector<char> ok(1, 1);
+        e.ppc_restore(jobs, false, &ok);
+        return ok[0] != 0;
+    }
+    static int send_file(Engine& e) { return e.ppc_prefix_send(false, PrefixCache::SlotList{}); }
+    static int take_back(Engine& e) { return e.ppc_take_back(0); }
+#endif
     static int64_t free_blocks(Engine& e) { return e.ranks_[0]->kv.free_blocks(1); }
 
     static VMem& backing(Engine& e, int rank) { return e.ranks_[rank]->xflex; }
@@ -680,4 +712,36 @@ TEST(save_checkpoints_skips_cancelled_request_and_preserves_existing_slot) {
         if (slot0[i] != 0xA5) ++corrupted;
     CHECK_EQ(corrupted, 0);
 }
+
+#if defined(_WIN32)
+/* Brilliance: rank 0 never waits for another card, for lent blocks or for the host tier, while a pass it
+ * has published lacks its own share: the other card may be waiting for that share. It asks nothing
+ * either. The follower's answers are there beforehand, so a wait that is made returns at once. */
+TEST(rank_0_asks_no_card_for_anything_while_its_share_of_a_pass_is_open) {
+    const std::string id = "guard" + std::to_string(rad::rad_mono_ns());
+    rad::ppc::Ctl sup, job;   /* the supervisor's, and rank 0's own */
+    REQUIRE_OK(sup.create(id, 2, 1 << 20, 77));
+    REQUIRE_OK(job.open(id, 0, 2));
+    job.status(1)->tier_copy.store(rad::ppc::TierWord::pack(0, 1));
+    job.status(1)->tier_drain.store(rad::ppc::TierWord::pack(1, 1));
+    Engine e(rad::Config{});
+    REQUIRE_OK(Access::lead_job(e, &job));
+
+    Access::pass_open(e, true);
+    CHECK(!Access::may_wait(e));
+    CHECK(!Access::flush(e));
+    CHECK(!Access::restored(e));
+    CHECK_EQ(Access::drain_tiers(e), RAD_E_STATE);
+    CHECK_EQ(Access::send_file(e), RAD_E_STATE);
+    CHECK_EQ(Access::take_back(e), RAD_E_FULL);
+    CHECK_EQ(Access::records(e), (uint64_t)0);
+    CHECK(!job.aborted());
+
+    Access::pass_open(e, false);
+    CHECK(Access::may_wait(e));
+    CHECK_OK(Access::drain_tiers(e));
+    CHECK_EQ(Access::records(e), (uint64_t)1);
+    Access::leave_job(e);
+}
+#endif
 RAD_TEST_MAIN()

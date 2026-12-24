@@ -1,8 +1,8 @@
 # Writing a plugin
 
-Brilliance on Windows requires **Brilliance SDK ABI 2** on **Radiance ABI 52**. Rebuild every
-older Brilliance DLL: one reporting 51 was built against Radiance 2.10 headers, and one reporting
-50 lacks the Windows SDK identity. Use one installation's
+Brilliance on Windows requires **Brilliance SDK ABI 2** on **Radiance ABI 53**. Rebuild every
+older Brilliance DLL: one reporting 52 was built against Radiance 2.11 or 2.12 headers, one reporting
+51 against Radiance 2.10 headers, and one reporting 50 lacks the Windows SDK identity. Use one installation's
 engine, headers and plugins together. New DLLs with older engines are unsupported.
 
 Three kinds of plugin extend the engine, each a shared object that exports a few C symbols and
@@ -521,15 +521,15 @@ needs its own kernel library and architecture plugin.
 ```cmake
 cmake_minimum_required(VERSION 3.21)
 project(mykernels LANGUAGES CXX HIP)   # CXX alone for a host-only plugin
-find_package(radiance 50 CONFIG REQUIRED PATHS "${SDK_PREFIX}" NO_DEFAULT_PATH)
+find_package(radiance 53 CONFIG REQUIRED PATHS "${SDK_PREFIX}" NO_DEFAULT_PATH)
 if(WIN32)
   file(REAL_PATH "${SDK_PREFIX}" prefix)
   file(REAL_PATH "${radiance_DIR}" config)
   cmake_path(IS_PREFIX prefix "${config}" NORMALIZE matched)
   if(NOT matched OR NOT BRILLIANCE_WINDOWS_SDK OR
-     NOT "${BRILLIANCE_PLUGIN_ABI_VERSION}" STREQUAL "1" OR
-     NOT "${RADIANCE_ABI_VERSION}" STREQUAL "50")
-    message(FATAL_ERROR "Expected Brilliance SDK ABI 2 (Radiance 50) under ${prefix}")
+     NOT "${BRILLIANCE_PLUGIN_ABI_VERSION}" STREQUAL "2" OR
+     NOT "${RADIANCE_ABI_VERSION}" STREQUAL "53")
+    message(FATAL_ERROR "Expected Brilliance SDK ABI 2 (Radiance 53) under ${prefix}")
   endif()
 endif()
 rad_plugin_defaults()                  # C++20, an optimising build type unless one was asked for
@@ -547,7 +547,7 @@ builds inside the tree or on its own.
 
 On Windows, [RadianceOpenCast](../plugin/opencast/UPSTREAM.md) is an example of a kernel
 plugin with host and HIP rows for existing operations. Its `RAD_PLUGIN_ABI_LAYOUT_EXPORT`
-uses the Brilliance SDK ABI 2 headers (Radiance ABI 52). Build it against the installed SDK,
+uses the Brilliance SDK ABI 2 headers (Radiance ABI 53). Build it against the installed SDK,
 not a stock ABI 49 binary. Set `RAD_PLUGIN_INSTALL_HOME` to a separate home when building
 it standalone. The packaged home and activation steps are in [Windows plugins](../win/PLUGINS.md#27-radianceopencast-code000).
 

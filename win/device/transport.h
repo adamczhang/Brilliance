@@ -21,6 +21,9 @@ struct Hooks {
     TrafficFn traffic = nullptr;
     std::vector<DefaultFn> defaults;
     GateFn open_gates = nullptr;
+    /* Kernel plugins with collectives of their own that wait for other processes export
+     * rad_ppc_open_gates; the job's abort calls each beside libr4d's. */
+    std::vector<GateFn> plugin_gates;
     GateFn abort_ref = nullptr;
     CountFn counters = nullptr;
     CountFn ranges = nullptr;

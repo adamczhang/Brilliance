@@ -262,6 +262,50 @@ class GatherTests(unittest.TestCase):
 
 
 class BadgeTests(unittest.TestCase):
+    def test_rank_all_exact_files_and_gate_remote_downloads(self):
+        repo = "keptn/muse-glimmer-1.5-30b-ktq"
+        files = ["h650.rad", "m500.rad", "m555.rad"]
+        profiles = [profile(name, repo, name, tp, recommended=i > 0)
+                    for i, (name, tp) in enumerate(zip(files, (2, 1, 2)))]
+        row = normalize(entry(repo, files, sizes=dict.fromkeys(files, 25 * GIB)))
+        for cards, expected in [(1, "m500.rad"), (2, "m555.rad")]:
+            got = describe(row, profiles, PLUGINS, CARDS[:cards])
+            self.assertEqual((got["file"], got["action"]["profile"]), (expected, expected))
+        row["gated"] = True
+        got = describe(row, profiles, PLUGINS, CARDS)
+        self.assertIsNone(got["action"]["mode"])
+        self.assertIn("gated", got["action"]["reason"])
+        profiles[0]["entries"][0]["detected"] = "D:/h650.rad"
+        self.assertTrue(describe(row, profiles, PLUGINS, CARDS)["action"]["detected"])
+
+    def test_checkout_catalog_fit_and_capabilities(self):
+        import catalog
+        win = Path(__file__).resolve().parents[1]
+        self.assertIn("nemosand", discover.shipped_plugins(win))
+        self.assertEqual(family("ornith-1.5-35b-a3b-w4a8")["key"], "ornith-1.5")
+        with tempfile.TemporaryDirectory() as user:
+            cat = catalog.Catalog(win, Path(user))
+            rows = {p["profile"]: p for p in cat.list(budget=None, reading="unavailable")["profiles"]}
+        for name, row in rows.items():
+            if name.endswith("-16g"):
+                self.assertGreater(row["download_gib"] or 0, 0, name)
+        for name in ("flux3-klein-1card", "krea2-turbo-1card", "ideogram-46-dev-iq8r-v4-1card"):
+            self.assertEqual(rows[name]["entries"][0]["capability"], "Images")
+            if not name.startswith("ideogram"):
+                self.assertFalse(rows[name]["downloads"])
+        self.assertEqual(rows["muse-glimmer-1.5-30b-ktq-2card"]["family"],
+                         rows["muse-glimmer-1.5-30b-ktq-2card-m555"]["family"])
+        for path in (win / "profiles").rglob("*.yaml"):
+            for line in path.read_text(encoding="utf-8-sig").splitlines():
+                if line.lstrip().startswith("expert-profile:"):
+                    recording = catalog.scalar(line.split(":", 1)[1])
+                    self.assertTrue((path.parent / recording).is_file(), str(path))
+        item = rows["flashnext-2card-512k"]
+        self.assertEqual((item["host_pool_mib"], item["prefix_cache_mib"]), (18432, 8192))
+        item.update(pin_room=12 * GIB, pin_ranks=2)
+        self.assertIn("13312 MiB", discover.profile_fit(item, CARDS)["reason"])
+
+
     def test_fit_rule(self):
         self.assertEqual(fit(None, CARDS)["state"], "unknown")
         self.assertEqual(fit(10 * GIB, [])["state"], "unknown")
@@ -354,11 +398,11 @@ class BadgeTests(unittest.TestCase):
     def test_pipeline_rows_count_stages_times_tp(self):
         # flashnext-pp2tp2 is two TP2 stages (tools\serve-pipe.ps1): four GPUs, about 28 GiB of weights a card.
         repo, file = "StillDeadcode/qwen3.8-next-flash-iqr-v4", "qwen3.8-next-flash-iqr-v4.rad"
-        pipe = {**profile("experimental/flashnext-pp2tp2", repo, file, tp=2, title="Qwen3.8-Flash-Next",
-                          source="Experimental"), "pipeline": True, "gpus": 4}
+        pipe = {**profile("flashnext-pp2tp2", repo, file, tp=2, title="Qwen3.8-Flash-Next",
+                          source="Built-in"), "pipeline": True, "gpus": 4}
         pipe["entries"][0]["detected_bytes"] = int(113.32 * GIB)   # on this PC: the profile's own fit applies
         row = describe(normalize(entry(repo, [file], sizes={file: int(113.32 * GIB)})), [pipe], PLUGINS, CARDS)
-        self.assertEqual(row["action"]["profile"], "experimental/flashnext-pp2tp2")
+        self.assertEqual(row["action"]["profile"], "flashnext-pp2tp2")
         self.assertEqual((row["badge"], row["fit"]["source"], row["fit"]["cards_needed"]), ("fits", "profile", 4))
         fit4 = discover.profile_fit(pipe, CARDS)
         self.assertEqual((fit4["state"], fit4["cards_needed"]), ("fits", 4))
@@ -525,7 +569,7 @@ class DashboardDiscoverTests(DashboardFixture):
         selected = self.app.launch_options({"profile": name})[3]
         self.assertEqual(Path(selected["entries"][0]["detected"]), local)
 
-    def test_nemochonk_experiments_only_offer_the_pinned_text_profiles(self):
+    def test_nemochonk_profiles_only_offer_the_pinned_profiles(self):
         cases = (
             ("nemochonk-nano-ktq", 2, "NemoChonk Nano KTQ", "nemochonk_ktq",
              "keptn/nemochonk-nano-95B-a7b-preview-ktq", "65e6540f35e0cd196385f21a917ae71ea6d92256",
@@ -538,22 +582,23 @@ class DashboardDiscoverTests(DashboardFixture):
         )
         win = Path(__file__).resolve().parents[1]
         package = self.root / "package"
-        (package / "profiles/experimental").mkdir()
         for route, cards, label, arch, repo, revision, file, size, digest in cases:
-            name = f"experimental/{route}-{cards}card"
+            name = f"{route}-{cards}card"
             relative = f"profiles/{name}.yaml"
             source = (win / relative).read_text(encoding="utf-8")
             self.assertIn(digest, source)
             mtp_name = name + "-mtp"
             mtp_file = f"profiles/{mtp_name}.yaml"
             mtp = (win / mtp_file).read_text(encoding="utf-8")
+            depth, window = (4, "adaptive") if arch == "nemochonk_ktq" else (2, "fixed")
             expected = source.replace("num-speculative-tokens: 0",
-                                      "num-speculative-tokens: 2\n    draft-window: fixed")
+                                      f"num-speculative-tokens: {depth}\n    draft-window: {window}")
             self.assertEqual(mtp.split("server:", 1)[1], expected.split("server:", 1)[1])
             self.assertIn(digest, mtp)
             (package / mtp_file).write_text(mtp.replace("D:/models/hf/", "absent/"), encoding="utf-8")
             for key, value in (("process-per-card", "false"), ("tp-wire", "exact"),
-                               ("num-speculative-tokens", "0"), ("mm-max-patches", "0")):
+                               ("num-speculative-tokens", "0"),
+                               ("mm-max-patches", "12100" if arch == "nemochonk_ktq" else "0")):
                 self.assertRegex(source, rf"(?m)^ +{key}: +{value}[ \t]*(?:#.*)?$")
             (package / relative).write_text(source.replace("D:/models/hf/", "absent/"), encoding="utf-8")
             (package / f"share/radiance/architectures/{arch}.dll").touch()
@@ -564,7 +609,7 @@ class DashboardDiscoverTests(DashboardFixture):
             self.assertFalse(alternate["recommended"])
             self.assertEqual(alternate["gpus"], cards)
             self.assertEqual((item["source"], item["recommended"], item["gpus"], item["pin_ranks"]),
-                             ("Experimental", False, cards, 1))
+                             ("Built-in", False, cards, 1))
             model, = item["entries"]
             self.assertEqual((model["id"], model["capability"]), (route, None))
             download, = item["downloads"]
@@ -585,6 +630,42 @@ class DashboardDiscoverTests(DashboardFixture):
             local.touch()
             selected = self.app.launch_options({"profile": name})[3]
             self.assertEqual(Path(selected["entries"][0]["detected"]), local)
+
+    def test_pruned_flash_requires_the_mesh_architecture_and_kernels(self):
+        package = self.root / "package"
+        name = "nemochonk-flash-pruned-4card"
+        path = f"profiles/{name}.yaml"
+        source = (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf-8")
+        (package / path).write_text(source.replace("D:/models/hf/", "absent/"), encoding="utf-8")
+        profiles = self.app.catalog_view()["profiles"]
+        hub = normalize(entry("gostar77/NemoChonk-Flash-422B-IQ3R-Pruned-RAD",
+                              ["nemochonk-flash-422b-iq3r-s-pruned.rad"]))
+        (package / "share/radiance/architectures/mistrallarge5.dll").touch()
+        mesh = package / "share/radiance-mesh"
+        for file in ("architectures/mistrallarge5.dll", "kernels/libr4d_mesh.dll"):
+            row = describe(hub, profiles, discover.shipped_plugins(package), CARDS)
+            self.assertIsNone(row["action"]["mode"])
+            self.assertIn("mesh", row["action"]["reason"])
+            (mesh / file).parent.mkdir(parents=True)
+            (mesh / file).touch()
+        row = describe(hub, profiles, discover.shipped_plugins(package), CARDS)
+        self.assertEqual((row["action"]["mode"], row["action"]["profile"]), ("profile", name))
+
+    def test_mesh_drafter_and_pruned_gptq_need_both_dlls(self):
+        package = self.root / "package"
+        for name in ("nemochonk-nano-iq2r-xl-df2-1card", "nemochonk-nano-iq2r-xl-df2-2card",
+                     "nemochonk-flash-pruned-iq3r-gptq-4card"):
+            path = f"profiles/{name}.yaml"
+            src = (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf-8")
+            (package / path).write_text(src.replace("D:/models/hf/", "absent/"), encoding="utf-8")
+            profiles = [p for p in self.app.catalog_view()["profiles"] if p["profile"] == name]
+            model = profiles[0]["downloads"][0]
+            hub = normalize(entry(model["repo"], [model["file"]]))
+            missing = describe(hub, profiles, {"mistrallarge5"}, CARDS)
+            self.assertIn("mesh", missing["action"]["reason"])
+            self.assertIsNone(missing["action"]["mode"])
+            ready = describe(hub, profiles, {"radiance-mesh"}, CARDS)
+            self.assertEqual(ready["action"]["profile"], name)
 
     def test_archived_source_needs_a_local_copy(self):
         note = "Not downloadable: the source repository is archived. Use a local copy."

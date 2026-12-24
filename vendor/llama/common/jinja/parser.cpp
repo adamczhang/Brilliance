@@ -35,9 +35,11 @@ public:
     // template; the throw is the same parser_exception a malformed template already raises,
     // which the chat loader catches as a clean refusal of that template.
     static constexpr int k_max_nesting = 128;
+    static constexpr size_t k_max_ast_nodes = 131072;
 
 private:
     int nesting = 0;
+    size_t ast_nodes = 0;
 
 public:
     struct nest_guard {
@@ -62,6 +64,9 @@ public:
     // NOTE: start_pos is the token index, used for error reporting
     template<typename T, typename... Args>
     std::unique_ptr<T> mk_stmt(size_t start_pos, Args&&... args) {
+        if (++ast_nodes > k_max_ast_nodes) {
+            throw std::runtime_error("Template exceeds maximum AST node budget");
+        }
         auto ptr = std::make_unique<T>(std::forward<Args>(args)...);
         assert(start_pos < tokens.size());
         ptr->pos = tokens[start_pos].pos;
@@ -360,6 +365,7 @@ private:
     }
 
     statement_ptr parse_if_expression() {
+        nest_guard nest{ nesting };
         auto a = parse_logical_or_expression();
         if (is_identifier("if")) {
             // Ternary expression
@@ -403,6 +409,7 @@ private:
     statement_ptr parse_logical_negation_expression() {
         // Try parse unary operators
         if (is_identifier("not")) {
+            nest_guard nest{ nesting };
             size_t start_pos = current;
             auto op = next();
             return mk_stmt<unary_expression>(start_pos, op, parse_logical_negation_expression());
@@ -413,7 +420,11 @@ private:
     statement_ptr parse_comparison_expression() {
         // NOTE: membership has same precedence as comparison
         // e.g., ('a' in 'apple' == 'b' in 'banana') evaluates as ('a' in ('apple' == ('b' in 'banana')))
-        auto left = parse_additive_expression();
+        statements operands;
+        std::vector<token> ops;
+        std::vector<size_t> op_pos;
+        operands.push_back(parse_additive_expression());
+        bool ordered = true; // only < <= > >= so far
         while (true) {
             token op;
             size_t start_pos = current;
@@ -426,7 +437,20 @@ private:
             } else if (is(token::comparison_binary_operator)) {
                 op = next();
             } else break;
-            left = mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_additive_expression());
+            ordered = ordered && (op.value == "<" || op.value == "<=" || op.value == ">" || op.value == ">=");
+            ops.push_back(std::move(op));
+            op_pos.push_back(start_pos);
+            operands.push_back(parse_additive_expression());
+        }
+        // BRILLIANCE: chained comparison, e.g. 1 <= x <= 100 (llama.cpp #32072). Only a chain of ordering
+        // operators, which always failed before (no order between a boolean and anything): one with
+        // ==, != or `in` keeps its old grouping, so no template that renders today changes.
+        if (ops.size() > 1 && ordered) {
+            return mk_stmt<comparison_chain_expression>(op_pos[0], std::move(operands), std::move(ops));
+        }
+        auto left = std::move(operands[0]);
+        for (size_t i = 0; i < ops.size(); ++i) {
+            left = mk_stmt<binary_expression>(op_pos[i], ops[i], std::move(left), std::move(operands[i + 1]));
         }
         return left;
     }
@@ -510,6 +534,7 @@ private:
     }
 
     statement_ptr parse_call_expression(statement_ptr callee) {
+        nest_guard nest{ nesting };
         size_t start_pos = current;
         auto expr = mk_stmt<call_expression>(start_pos, std::move(callee), parse_args());
         auto member = parse_member_expression(std::move(expr)); // foo.x().y

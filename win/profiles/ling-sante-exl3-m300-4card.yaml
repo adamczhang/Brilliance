@@ -3,7 +3,7 @@
 # All routed experts are resident in VRAM.
 # 65,536 tokens of context, 8 concurrent requests, BF16 KV and fixed native MTP depth 3.
 # Exact BF16 tensor-parallel exchanges use the Windows host transport.
-# Measured with ling-sante-exl3-m300-4card-b32, which reserves extra space on the fourth card.
+# Measured with extra space reserved on the fourth card.
 #
 # Windows speed card, R9700 at -20% power, -50 mV and 2518 MHz VRAM:
 # 125.8 tok/s for one request, 543.4 tok/s total at 8;

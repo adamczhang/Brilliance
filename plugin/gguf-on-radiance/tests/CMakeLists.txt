@@ -46,9 +46,13 @@ add_test(NAME q4g_layout_sb2 COMMAND q4g_layout_hook_test 1)
 set_tests_properties(q4g_rerank_ref_test q4g_sb2_roundtrip q4g_layout_plain
                      q4g_layout_sb2 PROPERTIES LABELS "host;unit;fast")
 
+# pack_blocks.cpp is a Windows program (windows.h, wmain, LoadLibraryExW): it checks the Windows
+# ggufimport ABI and has nothing to build elsewhere.
+if(WIN32)
 q4g_add_check(q4g_pack_blocks pack_blocks.cpp)
 add_dependencies(q4g_pack_blocks ggufimport)
-if(EXISTS "${CMAKE_SOURCE_DIR}/.toolchain/python/python.exe")
+endif()
+if(WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/.toolchain/python/python.exe")
   add_test(NAME q4g_pack_windows COMMAND "${CMAKE_SOURCE_DIR}/.toolchain/python/python.exe"
            -I -B "${CMAKE_CURRENT_SOURCE_DIR}/pack_windows_test.py"
            --native $<TARGET_FILE:q4g_pack_blocks> $<TARGET_FILE:ggufimport>)

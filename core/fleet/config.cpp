@@ -27,7 +27,9 @@ namespace rad::fleet {
 bool valid_name(const std::string& n) {
     if (n.empty()) return false;
     for (unsigned char ch : n)
-        if (ch == ':' || std::isspace(ch) || std::iscntrl(ch)) return false;
+        if (ch == ':' || ch == '<' || ch == '>' || ch == '"' || ch == '\'' || ch == '&' ||
+            std::isspace(ch) || std::iscntrl(ch))
+            return false;
     return true;
 }
 
@@ -137,6 +139,7 @@ size_t edit_distance(const std::string& a, const std::string& b) {
 
 /* " (did you mean X?)" when a candidate is within a third of the key's length, else "". */
 std::string suggest(const std::string& key, const std::vector<std::string>& candidates) {
+    if (key.size() > 128) return "";
     std::string best;
     size_t      best_d = SIZE_MAX;
     for (const std::string& c : candidates) {
@@ -151,8 +154,9 @@ std::string suggest(const std::string& key, const std::vector<std::string>& cand
 
 class Reader {
 public:
-    Reader(const std::string& origin, ryml::Parser& parser, const ryml::Tree& tree)
-        : origin_(origin), parser_(parser), tree_(tree) {
+    Reader(const std::string& origin, ryml::Parser& parser, const ryml::Tree& tree,
+           bool dry_run = false)
+        : origin_(origin), parser_(parser), tree_(tree), dry_run_(dry_run) {
         size_t n = 0;
         const ConfigFlag* f = config_flags(&n);
         for (size_t i = 0; i < n; ++i) {
@@ -174,6 +178,7 @@ private:
     const std::string& origin_;
     ryml::Parser&      parser_;
     const ryml::Tree&  tree_;
+    bool               dry_run_ = false;
     std::map<std::string, const ConfigFlag*> flags_;
 
     std::vector<std::string> shared_args_;              /* server flags, in file order */
@@ -1268,7 +1273,7 @@ int Reader::build_model(const std::string& name, Node at, const std::vector<Item
     for (std::string& a : argv_store) argv.push_back(a.data());
     argv.push_back(nullptr);
     Config cfg;
-    if (config_parse((int)argv_store.size(), argv.data(), &cfg) != RAD_OK) {
+    if (config_parse((int)argv_store.size(), argv.data(), &cfg, dry_run_) != RAD_OK) {
         return fail(at, "models." + name + " refused by the line above (YAML keys are the options it names, "
                         "without the leading --)");
     }
@@ -1477,7 +1482,7 @@ bool parse_duration_ms(const std::string& s, int64_t* out_ms) {
     return true;
 }
 
-int parse(const std::string& text, const std::string& origin, FleetConfig* out) {
+int parse(const std::string& text, const std::string& origin, FleetConfig* out, bool dry_run) {
     ryml::Callbacks cb;
     cb.set_error_basic(&on_basic).set_error_parse(&on_parse).set_error_visit(&on_visit);
     FleetConfig fc;
@@ -1539,7 +1544,7 @@ int parse(const std::string& text, const std::string& origin, FleetConfig* out) 
             RAD_ERR("%s: the file is empty; it must name at least one model under models:", origin.c_str());
             return RAD_E_INVAL;
         }
-        Reader r(origin, parser, tree);
+        Reader r(origin, parser, tree, dry_run);
         if (int s = r.run(&fc); s < 0) return s;
     } catch (const YamlError& e) {
         if (e.line != ryml::npos) RAD_ERR("%s:%zu: %s", origin.c_str(), e.line + 1, e.what());
@@ -1638,8 +1643,8 @@ void print_reference(FILE* to) {
         "\ncards: all | [N, ...]                  the cards models may use\n"
         "\nmemory:\n"
         "  host-mib: N                          pinned host RAM the process may hold\n"
-        "  queue-reserve: N                     hardware queues each card keeps ready for its next\n"
-        "                                       stream, 1 to 24 (8). Each costs about 41 MiB of the\n"
+        "  queue-reserve: N                     hardware queues reserved on each selected card at\n"
+        "                                       load time, 1 to 24 (8). Each costs about 41 MiB of the\n"
         "                                       card; lower it to give a model claiming a whole card\n"
         "                                       the room, and do not lower it on a fleet that parks\n"
         "  disk-tier: DIR                       the prefix-cache disk tier and park files\n"
@@ -1763,13 +1768,18 @@ std::string yaml_from_args(int argc, char** argv) {
         }
         const std::string key = a.substr(2);
         std::string v;
-        if (t->second->arg) {
+        const char* bare = t->second->bare;
+        const bool alone = bare && (i + 1 >= argc || argv[i + 1][0] == '-');
+        if (alone) {
+            v = bare;
+        } else if (t->second->arg) {
             if (i + 1 >= argc) break;
             v = argv[++i];
         }
         if (key == "served-model-name") { name = v; continue; }
         std::vector<Kv>& to = in(kServerKeys, key) ? server : in(kMemoryFlagKeys, key) ? memory : model;
-        put(to, key, t->second->arg ? &v : nullptr);
+        /* `true` is written as the switch it was, unquoted. */
+        put(to, key, t->second->arg && !(bare && v == "true") ? &v : nullptr);
         /* JSON is YAML's flow style, so a JSON argument is written as it stands, unquoted. */
         if (t->second->arg && !std::strcmp(t->second->arg, "JSON")) {
             const rad::Json j = rad::Json::parse(v, nullptr, false);
@@ -1896,6 +1906,44 @@ std::map<int, int64_t> card_headroom_for(const std::map<int, int64_t>& level, co
 
 std::map<int, int64_t> card_headroom_for(const FleetConfig& fc, const ModelEntry& m) {
     return card_headroom_for(fc.card_headroom_mib, m);
+}
+
+const std::vector<int>& cards_for(const FleetConfig& fc, const ModelEntry& m) {
+    return m.cards.empty() ? fc.cards : m.cards;
+}
+
+std::vector<Config> job_configs(const FleetConfig& fc) {
+    std::vector<Config> out;
+    for (const ModelEntry& m : fc.models) {
+        out.push_back(m.cfg);
+        out.back().served_model_name = m.name;
+        out.back().ppc_preload = m.preloads(fc.models.size());
+        out.back().devices = cards_for(fc, m);
+        out.back().card_headroom_mib = card_headroom_for(fc, m);
+    }
+    return out;
+}
+
+int64_t pool_bytes(const Config& cfg) {
+    return cfg.host_pool_mib * ((int64_t)1 << 20) * std::max(cfg.tp, 1);
+}
+
+void keep_rank_card(FleetConfig* fc, int card) {
+    auto keep = [card](std::map<int, int64_t>* by_card) {
+        const auto it = by_card->find(card);
+        const bool named = it != by_card->end();
+        const int64_t mib = named ? it->second : 0;
+        by_card->clear();
+        if (named) (*by_card)[0] = mib;
+    };
+    auto own = [](std::vector<int>* list) { if (!list->empty()) list->assign(1, 0); };
+    keep(&fc->card_headroom_mib);
+    own(&fc->cards);
+    for (ModelEntry& m : fc->models) {
+        keep(&m.card_headroom_mib);
+        own(&m.cards);
+        m.cfg.ppc_card = card;
+    }
 }
 
 }  // namespace rad::fleet

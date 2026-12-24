@@ -1,11 +1,14 @@
 # Brilliance profile: Ling 3.0 Flash Sante EXL3-V3 m300 on two Radeon AI PRO R9700s.
 # The bailing_ktq architecture uses the ktqi and libr4d_bailing kernels for this EXL3 container.
 # All routed experts are resident in VRAM.
-# 98,304 tokens of context, 4 concurrent requests, BF16 KV and fixed native MTP depth 3.
+# 98,304 tokens of context, 4 concurrent requests, BF16 KV and fixed native MTP depth 2.
+# Depth 2 decoded 192.7 tok/s against 184.5 at depth 3 for one request, and 8.9% more in total at four
+# (2026-12-15, both orders). What it gives up: the wording depth 3 gave (19 of 30 greedy replies
+# changed) and the third draft, on text that is easy to guess.
 # Exact BF16 tensor-parallel exchanges use the Windows host transport.
 # Peak VRAM was 29.02 GiB per card. Available host RAM fell by 5.29 GiB.
 #
-# Windows speed card, R9700 at -20% power, -50 mV and 2518 MHz VRAM:
+# Windows speed card at depth 3, R9700 at -20% power, -50 mV and 2518 MHz VRAM:
 # 169.1 tok/s for one request, 372.6 tok/s total at 4;
 # cold prefill 5,425 tok/s at 2K and 4,308 at 8K.
 #
@@ -34,7 +37,7 @@ models:
     max-num-seqs: 4
     max-num-batched-tokens: 2048
     kv-cache-dtype: bf16
-    num-speculative-tokens: 3
+    num-speculative-tokens: 2
     draft-window: fixed
     mm-max-patches: 0
     temp: 1.0

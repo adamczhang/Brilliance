@@ -17,8 +17,8 @@
 #include <stdint.h>
 
 /* T2 (the two-pass prefill form, ktqi_nt.hip.h): the dense op takes it from KTQR4D_T2_MIN rows when its scratch holds
- * the decoded weight chunk past the GSCR region (nt.c sizes it; the chunk pointer travels in the argument block's
- * `raw`, which the dense op does not otherwise use). */
+ * the decoded weight chunk past the GSCR region (nt.c sizes it, overridable via KTQI_T2_CHUNK_MB in [16, 192] MiB;
+ * the chunk pointer travels in the argument block's `raw`, which the dense op does not otherwise use). */
 #ifndef KTQR4D_T2_MIN
 #define KTQR4D_T2_MIN 512
 #endif

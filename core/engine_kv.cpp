@@ -117,6 +117,14 @@ StartupStatus Engine::configure_kv() {
     if (!ranks_.empty())
         RAD_TRY(kvstream_configure(cfg_, cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train,
                                    ranks_[0]->program.kv_groups, ranks_[0]->program, &stream));
+    if (ppc_ && cfg_.kv_resident > 0) {
+        /* Rank 0's answer is every rank's, as in one process: the one block table is over it. */
+        const int64_t mine[2] = { stream.group, stream.ring_tokens };
+        std::vector<int64_t> all((size_t)cfg_.tp * 2);
+        RAD_TRY(ppc_->agree_all("kv.stream", mine, (int64_t)sizeof mine, all.data()));
+        stream.group = (int32_t)all[0];
+        stream.ring_tokens = all[1];
+    }
 #if defined(_WIN32)
     if (guard && stream.group >= 0) return RAD_E_STATE;
 #endif
@@ -170,6 +178,7 @@ StartupStatus Engine::configure_kv() {
 #endif
     KVStreamHostUse stream_host;
     for (auto& r : ranks_) kvstream_host_add(&stream_host, r->kv);
+    int64_t stream_still = 0;   /* what this process pins after its mirror */
     if (stream_host.sum.host_bytes > 0) {
 #if defined(_WIN32)
         int64_t slot = 0;
@@ -180,10 +189,12 @@ StartupStatus Engine::configure_kv() {
         }
         const int64_t still = pending_kv_pins(slot, std::max<int64_t>(0, cfg_.checkpoint_slots));
         if (still < 0) return RAD_E_INVAL;
-        RAD_TRY(kvstream_host_gate(stream_host, (int)ranks_.size(), still, host_margin_bytes()));
+        stream_still = still;
+        if (!ppc_)
+            RAD_TRY(kvstream_host_gate(stream_host, (int)ranks_.size(), still, host_margin_bytes()));
 #else
         const int64_t MiB = (int64_t)1 << 20;
-        int64_t still = cfg_.prefix_cache_mib * MiB + late_step_host_bytes_;
+        int64_t still = prefix_tier_pins() + late_step_host_bytes_;
         for (auto& r : ranks_) still += arena_host_bytes(r->program);
         if (cfg_.checkpoint_slots > 0) {
             int64_t slot = 0;
@@ -195,8 +206,23 @@ StartupStatus Engine::configure_kv() {
         /* The handoff pool is pinned in the next block; reserve its configured room here so a
          * mirror gate cannot hand that memory to the mirror only for the pool to fail later. */
         if (cfg_.handoff_pool_mib > 0) still += (int64_t)cfg_.handoff_pool_mib << 20;
-        RAD_TRY(kvstream_host_gate(stream_host, (int)ranks_.size(), still, host_headroom_bytes()));
+        stream_still = still;
+        if (!ppc_)
+            RAD_TRY(kvstream_host_gate(stream_host, (int)ranks_.size(), still, host_headroom_bytes()));
 #endif
+    }
+    if (ppc_ && cfg_.kv_resident > 0) {
+        /* PPC-1: this process's pins against its own limit, the job's against the one host's memory,
+         * before any rank pins, and one verdict. */
+        bool ok = kvstream_host_gate(stream_host, 1, stream_still, host_margin_bytes()) >= 0;
+        RAD_TRY(ppc_agree_sum("kv.mirror", &stream_host.sum.host_bytes));
+        RAD_TRY(ppc_agree_sum("kv.mirror_maps", &stream_host.sum.map_bytes));
+        RAD_TRY(ppc_agree_sum("kv.mirror_groups", &stream_host.sum.groups));
+        RAD_TRY(ppc_agree_max("kv.mirror_rank", &stream_host.max_rank_bytes));
+        RAD_TRY(ppc_agree_sum("kv.mirror_still", &stream_still));
+        ok = kvstream_host_gate(stream_host, cfg_.tp, stream_still, host_margin_bytes(), true) >= 0 && ok;
+        RAD_TRY(ppc_agree_all_true("kv.mirror_fits", &ok));
+        if (!ok) return RAD_E_NOMEM;
     }
     for (auto& r : ranks_) {
         LogRank lr(r->index);
@@ -329,7 +355,11 @@ StartupStatus Engine::configure_kv() {
          * (audit KV9); auto sizing reads this process's free memory, so the job takes the least
          * count any rank resolved, and rank 0's prefix cache hands out ids below it. */
         if (ppc_) {
+            const int64_t own = n;
             RAD_TRY(ppc_agree_min("kv.ck_slots", &n));
+            if (n < own && ppc_->rank() == 0)
+                RAD_INFO("checkpoint slots: %lld instead of %lld: another card's process has room for no more",
+                         (long long)n, (long long)own);
             cfg_.checkpoint_slots = n;
         }
 #if defined(_WIN32) && defined(BRL_BRT_THREADED)
@@ -506,8 +536,17 @@ StartupStatus Engine::configure_kv() {
         std::vector<const KVManager*> rank_kv;
         for (auto& r : ranks_) rank_kv.push_back(&r->kv);
         TierExec::SlotLayout layout;
+        if (ppc_) {
+            PpcTier t(ranks_[0]->kv);
+            RAD_TRY(ppc_tier_layout(&t));
+            layout = t.layout;
+        } else
         RAD_TRY(TierExec::slot_layout(rank_kv, cg, &layout));
         const std::vector<int64_t>& entry_off = layout.own_off;
+        /* Brilliance, PPC-1: a rank process holds [the replicated groups][its own shard] of each
+         * slot, in an arena of its own. */
+        const int64_t ppc_slot =
+            ppc_ ? layout.rep_bytes + layout.own_bytes[(size_t)cfg_.ppc_rank] : -1;
         const int64_t entry_bytes = layout.entry_bytes, slot_bytes = layout.slot_bytes;
 
         /* Snapshots live in the checkpoint store (--checkpoint-slots); --prefix-cache-mib is for
@@ -532,10 +571,12 @@ StartupStatus Engine::configure_kv() {
 #endif
             rad_dev_props(ranks_[0]->device, &tprops);
             const bool need_host_tier = !cfg_.prefix_cache_save.empty() || cfg_.handoff_pool_mib > 0;
-            const bool unified_collapse = tprops.unified && !need_host_tier;
+            bool unified_collapse = tprops.unified && !need_host_tier;
+            RAD_TRY(ppc_agree_any("tier.unified", &unified_collapse));
             tc.host_cap_bytes  = unified_collapse ? 0 : (cfg_.prefix_cache_mib << 20);
             tc.unified_off     = unified_collapse && cfg_.prefix_cache_mib > 0;
             tc.entry_bytes     = slot_bytes;
+            tc.slot_bytes      = ppc_slot;
             tc.ckpt_bytes      = ck_slot_bytes;
             tc.ckpt_slots      = ck_store_.capacity();
             tc.block_tokens    = ranks_[0]->prefix.block_size();
@@ -553,12 +594,26 @@ StartupStatus Engine::configure_kv() {
             // IdleTiers returns success even when its arena could not open.
             if (guard && tier_asked && !T.host_on()) return RAD_E_NOMEM;
 #endif
+            /* One switch for the job: a rank that could not pin its share turns every rank's off. */
+            if (ppc_ && tc.host_cap_bytes > 0) {
+                bool on = T.host_on();
+                RAD_TRY(ppc_tier_agree("tier.arena", &on, on ? "" : slot_bytes > tc.host_cap_bytes
+                    ? fmt("--prefix-cache-mib %lld is less than one entry (%s)",
+                          (long long)cfg_.prefix_cache_mib, humanb(slot_bytes).c_str())
+                    : fmt("no pinned host memory for its %s (%s)",
+                          humanb(tc.host_cap_bytes / slot_bytes * ppc_slot).c_str(),
+                          rad_dev_last_error())));
+                if (!on && T.host_on()) {
+                    tc.host_cap_bytes = 0;
+                    RAD_TRY(T.configure(tc));
+                }
+            }
             T.set_model(meta_.name && meta_.name[0] ? meta_.name : "(unnamed)");
             if (T.host_on()) {
                 /* A conversation longer than the tier keeps only its start on the host; the rest
                  * is prefilled again once VRAM gives it up, which on a card whose experts do not
                  * fit is right after the turn. */
-                const int64_t held = T.arena().capacity() * tc.block_tokens;
+                const int64_t held = T.capacity() * tc.block_tokens;
                 const int64_t ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train;
                 if (layout.rep_bytes > 0 && ranks_.size() > 1) {
                     /* What the slot would be with every rank's copy of the replicated groups. */
@@ -573,6 +628,20 @@ StartupStatus Engine::configure_kv() {
                              humanb(slot_bytes).c_str(), humanb(each).c_str(),
                              (long long)cfg_.prefix_cache_mib, (long long)held,
                              (long long)(tc.host_cap_bytes / each * tc.block_tokens));
+                }
+                if (ppc_leader()) {
+                    /* What the separate arenas cost: the one process holds each slot once. */
+                    const int64_t n = T.capacity(), whole = n * slot_bytes;
+                    const int64_t again = n * layout.rep_bytes * (int64_t)(cfg_.tp - 1);
+                    std::string each;
+                    for (int q = 0; q < cfg_.tp; ++q)
+                        each += fmt("%s%s", q ? ", " : "",
+                                    humanb(n * (layout.rep_bytes + layout.own_bytes[(size_t)q])).c_str());
+                    RAD_INFO("kv tiers: process-per-card: ranks 0 to %d pin %s for the host tier, %s "
+                             "in all; one process would pin %s. %s of it is the other ranks' own "
+                             "copies of cache groups that are the same on every rank",
+                             cfg_.tp - 1, each.c_str(), humanb(whole + again).c_str(),
+                             humanb(whole).c_str(), humanb(again).c_str());
                 }
                 if (held < ctx)
                     RAD_WARN("kv tiers: --prefix-cache-mib %lld holds %lld tokens of context (%s "
@@ -612,12 +681,14 @@ StartupStatus Engine::configure_kv() {
                     RAD_TRY(rad_dev_set(r->device));
                     if (r->tierx.configure(reg_.get(), &r->kv, &T, cg,
                                            max_batch, max_copy, max_chain,
-                                           /*leader=*/&r == &ranks_[0],
+                                           /*leader=*/&r == &ranks_[0] && !ppc_follower(),
                                            r->device,
-                                           entry_off[(size_t)(&r - &ranks_[0])],
+                                           ppc_ ? layout.rep_bytes
+                                                : entry_off[(size_t)(&r - &ranks_[0])],
                                            /*shared=*/rad_xp_supported(r->device)
                                                ? nullptr
-                                               : r->mover.transfer_stream())
+                                               : r->mover.transfer_stream(),
+                                           /*own_arena=*/ppc_ != nullptr)
                             != RAD_OK) {
                         all = false;
                         break;
@@ -630,6 +701,12 @@ StartupStatus Engine::configure_kv() {
                     (!all || !guard->finish_prefix(ranks_[0]->tierx, device_pin_counters())))
                     return RAD_E_STATE;
 #endif
+                {
+                    const std::string& why = ranks_[0]->tierx.staging_failure();
+                    RAD_TRY(ppc_tier_agree("tier.staging", &all,
+                                           all ? "" : why.empty() ? "no transfer for its cache groups"
+                                                                  : why));
+                }
                 if (!all) {
                     /* Brilliance (issue #4): which rank, which allocation, how large and why, and
                      * the ranks configured before it give their staging back. */
@@ -1100,7 +1177,7 @@ StartupStatus Engine::configure_kv() {
     if (guard && !guard->prefix_ready()) return RAD_E_STATE;
 #endif
     RAD_INFO("kv: %s", ranks_[0]->kv.report().c_str());
-    kvstream_report(stream, stream_host, (int)ranks_.size());
+    kvstream_report(stream, stream_host, ppc_ ? cfg_.tp : (int)ranks_.size());
     /* The prefix cache's report: on or off, groups covered and skipped. It names the two things
      * that silently disable caching on a hybrid model: a windowed group cannot be served a prefix,
      * and a linear model with no checkpoint interval replays from zero. */

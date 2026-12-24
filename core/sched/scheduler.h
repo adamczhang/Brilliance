@@ -273,17 +273,14 @@ public:
     }
     /* PPC-1 (ppc4-engine): the last build for a follower process; see BatchBuilder::span_record. */
     int      span_record(std::vector<uint8_t>* out) const { return builder_.span_record(out); }
+    std::vector<BatchBuilder::MediaPiece> media_pieces() const { return builder_.media_pieces(); }
+    int      encoder_record(ppc::SecEncoder* out) const { return builder_.encoder_record(out); }
     /* See BatchBuilder::step_seqs. */
     const std::vector<uint64_t>* step_seqs(const RadBatch* b) const { return builder_.step_seqs(b); }
     const std::vector<int32_t>*  step_seq_ctx(const RadBatch* b) const { return builder_.step_seq_ctx(b); }
-    /* The advance's view of that build on one rank; see BatchBuilder::advance_args. Also carries
-     * the serial head's shape, which only the draft passes' modes read. */
-    AdvanceArgs advance_args(int rank) const {
-        AdvanceArgs a = builder_.advance_args(rank);
-        a.shared_kv = serial_shared_ ? 1 : 0;
-        a.rot_shift = serial_rot_shift_;
-        return a;
-    }
+    /* The advance's view of that build on one rank; see BatchBuilder::advance_args. Brilliance:
+     * the serial head's shape is set there, where a follower process's replica reads it too. */
+    AdvanceArgs advance_args(int rank) const { return builder_.advance_args(rank); }
     void fini();
 
     /* ---------------------------------------------------------- off the step path */
@@ -639,8 +636,21 @@ public:
     int             commit(StepResult& r);
     /* Ends the step for timing; call once per loop iteration that ran a step, after the drafter,
      * so the draft rounds are charged to the step (see the definition). Without it the counters
-     * stay correct but there is no timing. */
-    void            step_finished();
+     * stay correct but there is no timing. When the step has not synchronised with the device
+     * (a non-final prefill chunk with no sampled row), pass `synced = false` and a local event
+     * recorded after the chunk on rank 0's stream: its tokens enter the throughput window only
+     * once the device completes the event (polled non-blockingly by metrics/observers or flushed
+     * on the next synchronised step), so back-to-back async chunks cannot inflate prefill_tps. */
+    static constexpr int kTpsPendingCap = 128;
+    void            step_finished(RadEvent done_ev = nullptr, bool synced = true);
+    /* Non-blocking poll of pending async throughput events; retires completed handles. */
+    void            poll_tps_pending();
+    /* Called after the engine drains all device streams: credits any pending async chunks now. */
+    void            flush_tps_pending();
+    /* Drops pending and retired event handles without querying them (before destroying events). */
+    void            clear_tps_pending();
+    /* Reclaims completed event handles retired by poll/flush so the engine can reuse them. */
+    int             take_retired_tps_events(RadEvent* out, int max);
     /* Feed the open mixed step a completed service time, as step_finished does. Visible for
      * deterministic scheduler tests and timed host simulations. */
     void            note_mixed_step_cost(int64_t ns);
@@ -857,6 +867,11 @@ public:
      * ends at. 0 everywhere else, a whole trunk. The stager paces its early staged layers on this
      * base, so a slice that starts at layer L stages [L, L + lead) paced on the layers before it. */
     int32_t next_prefill_first_layer(bool next_plan = false) const;
+    /* Whether any running sequence still has prompt tokens left to prefill. Caller holds mu_. */
+    bool    prefill_active_locked() const;
+    /* Whether a prefill of up to `pf_tok` tokens beside decode rows would leave a streamed KV
+     * group's ring. Caller holds mu_. */
+    bool    stream_uncovered_locked(int64_t pf_tok) const;
     /* Visible for tests: the most a prefill chunk at `n_computed` of a `n_target`-token sequence
      * may take of `budget` when `reserve` tokens of other work are still to be planned in the step
      * and `shared` says rows are already planned ahead of it. Returns `budget` when
@@ -1367,6 +1382,7 @@ private:
      * chunk is planned while the card runs rather than in the waiters' time to first token. */
     int64_t interleave_left_ = 0;
     int64_t held_prefill_ = 0;
+    int64_t held_decode_ = 0;
     /* Whether a planned step leaves a prompt to prefill with the step not its last chunk (so a
      * hold is armed over the decoders of its group), and whether it carried a chunk at all. */
     bool interleave_continues(const StepPlan& P, bool* any_prefill) const;  // PP2XTP2: hugypufy
@@ -1389,9 +1405,40 @@ private:
      * prompt tail, a policy or checkpoint-limited chunk is representative feedback. */
     bool            mixed_target_prefill_continues_ = false;
     void            mixed_target_observe_locked(int64_t ns);
-    /* The throughput window (step_finished): each kind's tokens and the wall time the steps
-     * covered, both decayed with the same time constant, so their ratio is tokens over time. */
-    double  tps_win_prefill_ = 0.0, tps_win_decode_ = 0.0, tps_win_time_ = 0.0;
+    /* The throughput window (step_finished / observed_metrics): each kind's GPU-completed tokens
+     * and the wall time they covered, decayed with one time constant, so their ratio is tokens
+     * over time. Protected by its own leaf lock `tps_mu_` so observed_metrics() can poll async
+     * prefill completions live without contending on `mu_`. Fixed-size rings avoid step-path
+     * allocation. */
+    struct TpsPending {
+        RadEvent ev = nullptr;
+        int64_t  prefill_tok = 0;
+        int64_t  decode_tok = 0;
+        std::chrono::steady_clock::time_point start{};
+    };
+    mutable std::mutex tps_mu_;
+    mutable TpsPending tps_pending_[kTpsPendingCap] = {};
+    mutable int        tps_pend_head_ = 0;
+    mutable int        tps_pend_count_ = 0;
+    mutable int64_t    tps_overflow_prefill_ = 0;
+    mutable int64_t    tps_overflow_decode_ = 0;
+    mutable std::chrono::steady_clock::time_point tps_overflow_start_{};
+    mutable RadEvent   tps_retired_[kTpsPendingCap] = {};
+    mutable int        tps_retired_n_ = 0;
+    mutable double  tps_win_prefill_ = 0.0, tps_win_decode_ = 0.0, tps_win_time_ = 0.0;
+    mutable float   tps_prefill_ = 0.0f, tps_decode_ = 0.0f;
+    mutable std::chrono::steady_clock::time_point last_tps_at_{};
+    void tps_observe_locked(int64_t prefill_tok, int64_t decode_tok,
+                            std::chrono::steady_clock::time_point start,
+                            std::chrono::steady_clock::time_point done) const;
+    void poll_tps_locked(std::chrono::steady_clock::time_point now) const;
+    void flush_tps_pending_locked(int64_t extra_prefill, int64_t extra_decode,
+                                  std::chrono::steady_clock::time_point extra_start,
+                                  bool has_extra,
+                                  std::chrono::steady_clock::time_point done) const;
+    void read_tps_locked(float* prefill_tps, float* decode_tps, bool open,
+                         std::chrono::steady_clock::time_point open_start,
+                         std::chrono::steady_clock::time_point now) const;
     bool    step_open_ = false;
     /* The step just committed: its sequences' committed length and liveness, in plan order. */
     std::vector<CommittedSeq> committed_;

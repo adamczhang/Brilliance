@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "../device/before_start.h"
 #include "../device/host_policy.h"
 
 namespace rad {
@@ -51,9 +52,29 @@ constexpr const char* kEnvJob        = "BRILLIANCE_PPC_JOB";
 constexpr const char* kEnvRank       = "BRILLIANCE_PPC_RANK";
 constexpr const char* kEnvWorld      = "BRILLIANCE_PPC_WORLD";
 constexpr const char* kEnvSupervisor = "BRILLIANCE_PPC_SUPERVISOR";
+/* The rank's card by the number the configuration knows it by (what one process would see). The
+ * BRILLIANCE_PPC_RANK prefix keeps it out of the settings the ranks compare (Engine::ppc_agree_config). */
+constexpr const char* kEnvRankCard   = "BRILLIANCE_PPC_RANK_CARD";
+/* Every process's card by process (the leader's first), and every card the supervisor could have used,
+ * both in the configuration's numbers: from them each process works out the same placement of every
+ * model (supervise.h, plan_job), at the start and at a reload. Unset for a bound launch. */
+constexpr const char* kEnvCards      = "BRILLIANCE_PPC_CARDS";
+constexpr const char* kEnvUsable     = "BRILLIANCE_PPC_USABLE";
+/* Where the models that a file names by Hugging Face repository are on this disk, one line a model:
+ * its name, the repository and the path, or no path when it could not be fetched. The supervisor
+ * fetches once, before any rank starts (supervise.h, fetch_job_models). */
+constexpr const char* kEnvModels     = "BRILLIANCE_PPC_MODELS";
 /* The operator's switches. BRILLIANCE_PPC: 1/on turns the job on over the YAML, 0/off keeps one
  * process whatever the YAML says; unset leaves it to `process-per-card`. */
 constexpr const char* kEnvPpc        = "BRILLIANCE_PPC";
+/* Why the server has the shape it has, in words, from the process that decided to the one that serves
+ * (/server_info). Not for operators. */
+constexpr const char* kEnvShape      = "BRILLIANCE_PPC_SHAPE";
+/* What a first process that began as the one-process server still holds on each card, for the rank that
+ * plans it (mem/vram_others.h, StayedCard). Not for operators. */
+constexpr const char* kEnvStayed     = "BRILLIANCE_PPC_STAYED";
+/* 0: no plan is kept for the next start, and none kept before is read (supervise.h, plan_kept). */
+constexpr const char* kEnvPlans      = "BRILLIANCE_PPC_PLANS";
 constexpr const char* kEnvPinLimit   = "BRILLIANCE_PPC_PIN_LIMIT_GIB";
 /* Raises the job's host-RAM floor (never lowers it below kDefaultFloor). */
 constexpr const char* kEnvRamFloor   = "BRILLIANCE_PPC_RAM_FLOOR_GIB";
@@ -62,6 +83,10 @@ constexpr const char* kEnvRingMib    = "BRILLIANCE_PPC_RING_MIB";
 /* Where follower logs go: `<base>.rank<r>.log` (default: beside the supervisor's stdout file, or
  * `radiance-ppc-<job>` in the working directory). */
 constexpr const char* kEnvLogBase    = "BRILLIANCE_PPC_LOG";
+
+/* Which file `path` is now: its volume, file number, size and last write, hashed. 0 when it cannot be
+ * opened. Ranks of one job read the same disk, so equal stamps are one file, unchanged. */
+uint64_t file_stamp(const std::string& path);
 
 /* `Local\Brilliance-<job>-<what>`. */
 std::string object_name(const std::string& job, const std::string& what);
@@ -88,6 +113,18 @@ constexpr int64_t kFollowerMisc = 2 * kGiB;
 /* What Windows itself keeps, for the advisor's room figure (est.). */
 constexpr int64_t kWindowsReserve = 4 * kGiB;
 constexpr int64_t kDefaultRingBytes = 4 * kMiB;
+/* The rows section (rows.h): one area every follower reads, and one lane and one reply cell back from
+ * each. Pageable, and its size follows from the world alone, never from a request. */
+constexpr int64_t kRowsDownBytes = 32 * kMiB;
+constexpr int64_t kRowsUpBytes   = 8 * kMiB;
+constexpr int64_t kRowsReplyBytes = 4096;
+constexpr int64_t rows_section_bytes(int world) {
+    return world < 2 ? 0 : 4096 + kRowsDownBytes + (int64_t)(world - 1) * (kRowsUpBytes + kRowsReplyBytes);
+}
+/* What a job plans beside its ranks' pools and stores: each rank's allowance and the section. */
+constexpr int64_t job_misc(int world) {
+    return kLeaderMisc + (int64_t)(world > 1 ? world - 1 : 0) * kFollowerMisc + rows_section_bytes(world);
+}
 
 /* What one process that sees `n_cards` cards may pin: the shared-memory budget / n - 2 GiB, by the
  * runtime's own arithmetic (core/device/pin_cap.h, choose_pin_limit). 0 when nothing (no room, not
@@ -134,10 +171,11 @@ PinLimit resolve_pin_limit(const PinLimitIn& in);
  *   - a rank past its own process cap (pinned_now + pool + pinned_other > proc_cap);
  *   - the job past its pin limit (sum of every rank's pins + the shared sections > limit);
  *   - the job's combined host peak past Available - floor (ONE floor for all ranks: four ranks each
- *     checking their own peak would not hold the floor between them).
+ *     checking their own peak would not hold the floor between them), by the reading taken before any
+ *     rank started and by the one at the agreement (device/before_start.h).
  * A refusal names the largest pool a rank that fits every rule (the first Brilliance's af266df0
  * shape), with the ranks' pools taken as equal. */
-struct RankPlan {               /* 64 B, posted as-is in the PINS agreement */
+struct RankPlan {               /* 80 B, posted as-is in the PINS agreement */
     int64_t pool = 0;           /* the pinned expert pool */
     int64_t pinned_other = 0;   /* other pins: checkpoint store, staging, sampler, arenas, tables */
     int64_t ram_store = 0;      /* pageable RAM the expert RAM store will hold */
@@ -149,8 +187,11 @@ struct RankPlan {               /* 64 B, posted as-is in the PINS agreement */
                                  * section) and kernel tables. Counted in the job's pins and the
                                  * process's cap; not in the host peak (already resident) */
     int64_t avail = -1;         /* this rank's reading of Available RAM (Ctl::agree_pins fills it) */
+    int64_t before = -1;        /* the leader's: Available RAM before any rank started (the ledger's
+                                 * reading, while it is fresh); -1: none */
+    int64_t held = 0;           /* every pin this process holds now, for device/before_start.h */
 };
-static_assert(sizeof(RankPlan) == 64, "RankPlan is posted in an agreement");
+static_assert(sizeof(RankPlan) == 80, "RankPlan is posted in an agreement");
 
 struct JobAdmitIn {
     std::vector<RankPlan> ranks;
@@ -159,13 +200,17 @@ struct JobAdmitIn {
                                  * in each rank's pinned_now) */
     int64_t limit = -1;         /* the job pin limit (resolve_pin_limit); < 0: none, 0: no room */
     int64_t avail = -1;         /* Available RAM; < 0: unknown, which refuses */
+    int64_t before = -1;        /* Available RAM before any rank started; < 0: unknown. What the ranks
+                                 * took of their own allowances since (kLeaderMisc, kFollowerMisc) is
+                                 * then not subtracted from `avail` a second time */
     int64_t floor = kDefaultFloor;
 };
 struct JobAdmitOut {
     bool        ok = false;
     int64_t     pins = 0;       /* every rank's pins + shared */
     int64_t     peak = 0;       /* the job's new host footprint: pins + stores + scratch + misc */
-    int64_t     left = -1;      /* avail - peak; -1 unknown */
+    int64_t     taken = 0;      /* of the allowances, gone from `avail` already (allowance_taken) */
+    int64_t     left = -1;      /* avail + taken - peak; -1 unknown */
     int64_t     max_pool = -1;  /* the largest equal pool a rank that fits; 0: none; -1: unbounded */
     int         rank = -1;      /* the rank a per-process refusal names */
     std::string what;           /* "", "proc-cap", "job-limit", "host-floor", "unknown-ram" */

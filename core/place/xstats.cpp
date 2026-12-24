@@ -239,6 +239,75 @@ void XsTally::snapshot_into(XsSnapshot* s, const std::vector<int32_t>& token_ran
     s->rank_dropped[(size_t)rank_] = dropped_;
 }
 
+/* Every figure of the tally, in the order of the class. The ring is not one of them: it only files
+ * steps this rank has yet to credit. */
+template <class F> void XsTally::each_figure(F f) {
+    for (int k = 0; k < kXsKinds; ++k) {
+        for (std::vector<uint64_t>* v : { &counts_[k], &hist_[k], &passes_[k], &tok_[k], &sel_[k] })
+            for (uint64_t& x : *v) f(x);
+        f(steps_[k]);
+        f(tokens_[k]);
+    }
+    for (uint64_t* x : { &mixed_decode_, &draft_passes_, &draft_rows_, &credited_, &unmapped_,
+                         &unclassified_, &dropped_ })
+        f(*x);
+}
+
+std::vector<uint64_t> XsTally::save() {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<uint64_t> v = { (uint64_t)rank_, (uint64_t)top_k_.size() };
+    for (int32_t k : top_k_) v.push_back((uint64_t)k);
+    each_figure([&](uint64_t& x) { v.push_back(x); });
+    return v;
+}
+
+bool XsTally::load(const std::vector<uint64_t>& v) {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t n = 2 + top_k_.size();
+    each_figure([&](uint64_t&) { ++n; });
+    if (v.size() != n || v[0] != (uint64_t)rank_ || v[1] != top_k_.size()) return false;
+    size_t at = 2;
+    for (int32_t& k : top_k_) k = (int32_t)v[at++];
+    each_figure([&](uint64_t& x) { x = v[at++]; });
+    return true;
+}
+
+/* ------------------------------------------------------------------ a rank's part */
+
+namespace {
+
+/* {magic, final, words, FNV-1a of the words}, then the tally's words. */
+constexpr uint64_t kPartMagic = 0x3154524150535852ull;   /* "RXSPART1" */
+
+uint64_t words_hash(const uint64_t* p, size_t n) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; }
+    return h;
+}
+
+}  /* namespace */
+
+std::string xs_part_path(const std::string& path, int rank) {
+    return path + ".rank" + std::to_string(rank) + ".part";
+}
+
+bool ExpertStats::read_part(int rank) {
+    FILE* f = std::fopen(xs_part_path(path_, rank).c_str(), "rb");
+    if (!f) return false;
+    uint64_t h[4] = {};
+    std::vector<uint64_t> v;
+    /* Bounded by what this map's tally can be, whatever the header says. */
+    const size_t most = tallies_[(size_t)rank]->save().size();
+    const bool ok = std::fread(h, sizeof h[0], 4, f) == 4 && h[0] == kPartMagic && h[2] == most;
+    if (ok) {
+        v.resize(most);
+        if (std::fread(v.data(), sizeof v[0], most, f) != most) v.clear();
+    }
+    std::fclose(f);
+    if (v.empty() || words_hash(v.data(), v.size()) != h[3]) return false;
+    return tallies_[(size_t)rank]->load(v) && h[1] != 0;
+}
+
 /* ------------------------------------------------------------------ the file */
 
 namespace {
@@ -357,9 +426,10 @@ int xs_write_atomic(const std::string& path, const std::string& text) {
 /* ------------------------------------------------------------------ the engine's side */
 
 int ExpertStats::init(const std::string& path, const XsMap& map, XsSnapshot info,
-                      double interval_s) {
-    if (path.empty() || map.n_rank <= 0) return RAD_E_INVAL;
+                      double interval_s, int only) {
+    if (path.empty() || map.n_rank <= 0 || only >= map.n_rank) return RAD_E_INVAL;
     path_ = path;
+    only_ = only;
     map_ = map;
     info_ = std::move(info);
     interval_s_ = interval_s > 0.0 ? interval_s : 30.0;
@@ -419,6 +489,17 @@ XsSnapshot ExpertStats::snapshot() {
 
 int ExpertStats::write(bool final_) {
     std::lock_guard<std::mutex> lk(file_mu_);
+    if (only_ > 0) {
+        if (!counts(only_)) return RAD_OK;
+        std::vector<uint64_t> v = tallies_[(size_t)only_]->save();
+        const uint64_t h[4] = { kPartMagic, final_ ? 1u : 0u, v.size(), words_hash(v.data(), v.size()) };
+        v.insert(v.begin(), h, h + 4);
+        return xs_write_atomic(xs_part_path(path_, only_),
+                               std::string((const char*)v.data(), v.size() * sizeof v[0]));
+    }
+    if (only_ == 0)
+        for (int r = 1; r < map_.n_rank; ++r)
+            if (counts(r)) (void)read_part(r);
     XsSnapshot s = snapshot();
     s.final_ = final_;
     const int st = xs_write_atomic(path_, xs_json(s));
@@ -433,8 +514,33 @@ int ExpertStats::write(bool final_) {
                  (unsigned long long)s.tokens[kXsPrefill], (unsigned long long)s.tokens[kXsDecode],
                  (unsigned long long)s.tokens[kXsMixed], (unsigned long long)s.draft_passes,
                  path_.c_str());
+        /* The parts are in it now. */
+        for (int r = 1; only_ == 0 && r < map_.n_rank; ++r)
+            if (counts(r)) (void)::unlink(xs_part_path(path_, r).c_str());
     }
     return st;
+}
+
+std::vector<int> ExpertStats::collect(const std::function<bool(int)>& left, int bound_ms) {
+    std::vector<int> missing;
+    if (only_ != 0) return missing;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(bound_ms);
+    for (int r = 1; r < map_.n_rank; ++r) {
+        if (!counts(r)) continue;
+        for (;;) {
+            /* Whether it has left is read first: its part was written before that. */
+            const bool last = left(r) || std::chrono::steady_clock::now() >= end;
+            bool done;
+            {
+                std::lock_guard<std::mutex> lk(file_mu_);
+                done = read_part(r);
+            }
+            if (done) break;
+            if (last) { missing.push_back(r); break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    return missing;
 }
 
 void ExpertStats::start() {

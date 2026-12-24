@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 C_Tamas
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-// Modified for Brilliance on Windows (SDK stock schemas, mtp_couple_propose declared, build target, no KFD sysfs).
+// Modified for Brilliance on Windows (SDK stock schemas, build target, serialized init rows, no KFD sysfs).
 /* r4d_rows.cpp: Op schemas, kernel rows, and ABI 52 exports for libr4d_nemochonk.
  *
  * Host C++ only (no HIP runtime header). Declares exact stock ABI 52 schemas for overridden
@@ -39,7 +39,7 @@
 #define C_IN(k, s)   { (k), RAD_C_IN,  0, (s) }
 #define C_P2P        C_EQ(RAD_FACT_P2P, 1)
 
-static_assert(RAD_ABI_VERSION == 52u, "Requires Radiance ABI 52");
+static_assert(RAD_ABI_VERSION == 53u, "Requires Radiance ABI 53");
 static_assert(sizeof(void*) == 8, "Requires a 64-bit host");
 
 /* ==================================================================================== schemas */
@@ -140,23 +140,6 @@ static const RadOperandSpec oRelu2I8g[] = {
     { "q",        RAD_OPD_OUT, 0 },
     { "scale",    RAD_OPD_OUT, 0 },
     { "out_bf16", RAD_OPD_OUT, 1 },
-};
-
-static const RadParamSpec pRelu2Fp8[] = {
-    P_INT("M"),
-    P_INT("n"),
-    P_F64("limit"),
-    P_INTO("round"),
-    P_INT("group"),
-    P_INTO("ue8m0"),
-    P_STR("dtype"),
-};
-static const RadOperandSpec oRelu2Fp8[] = {
-    { "x",           RAD_OPD_IN,  0 },
-    { "q",           RAD_OPD_OUT, 0 },
-    { "scale",       RAD_OPD_OUT, 0 },
-    { "out_bf16",    RAD_OPD_OUT, 1 },
-    { "active_rows", RAD_OPD_IN,  1 },
 };
 
 static const RadParamSpec pWresReadI8g[] = {
@@ -640,26 +623,6 @@ static const RadOperandSpec oSdsaDensePrep[] = {
     { "slots",   RAD_OPD_OUT,    0 },
     { "length",  RAD_OPD_OUT,    0 },
 };
-/* Brilliance: the stock coupled-MTP proposal schema (abi/rad_op_schemas.h `mtp_couple_propose`). Upstream
- * Radiance's libr4d declares it; on Windows only spechub does, and a NemoChonk profile does not load spechub,
- * so this library declares it itself for its `nemo_mtp_couple_proposal_wave` row (the export below returns
- * the SDK's schema). */
-static const RadParamSpec pMtpCouplePropose[] = {
-    P_INT("M"),
-    P_INT("n_vocab"),
-    P_INT("round"),
-    P_INT("max_rounds"),
-    { "q_temp", RAD_P_F64, RAD_OPTIONAL, 0 },
-};
-static const RadOperandSpec oMtpCouplePropose[] = {
-    { "idx",     RAD_OPD_INOUT, 0 },
-    { "val",     RAD_OPD_IN,    0 },
-    { "seq_ids", RAD_OPD_IN,    0 },
-    { "draw",    RAD_OPD_IN,    0 },
-    { "state",   RAD_OPD_INOUT, 0 },
-    { "tokens",  RAD_OPD_OUT,   1 },
-    { "prev",    RAD_OPD_OUT,   1 },
-};
 
 static const RadParamSpec pArWresWriteReadMoeGather[] = {
     P_INT("world_size"),
@@ -734,17 +697,6 @@ static const RadOperandSpec oGemmNtQRelu2HadI8g[] = {
     { "scale",    RAD_OPD_OUT,    0 },
     { "out_bf16", RAD_OPD_OUT,    1 },
 };
-static const RadParamSpec pGdpClampA[] = {
-    P_INT("M"),
-    P_INT("heads"),
-    P_F64("decay_lower_bound"),
-    P_STR("dtype"),
-};
-static const RadOperandSpec oGdpClampA[] = {
-    { "a",       RAD_OPD_INOUT,  0 },
-    { "A_log",   RAD_OPD_WEIGHT, 0 },
-    { "dt_bias", RAD_OPD_WEIGHT, 0 },
-};
 static const RadParamSpec pRouterSigmTopk[] = {
     P_INT("M"),
     P_INT("n_expert"),
@@ -793,6 +745,22 @@ static const RadOperandSpec oMtpJoinSingleHq[] = {
     { "fs8",  RAD_OPD_OUT,    0 },
     { "fx",   RAD_OPD_OUT,    1 },
 };
+static const RadParamSpec pRmsNormHadQuantI8g[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_F64("eps"),
+    P_INT("group"),
+    P_STR("dtype"),
+    P_F64O("wadd"),
+};
+static const RadOperandSpec oRmsNormHadQuantI8g[] = {
+    { "x",        RAD_OPD_IN,     0 },
+    { "residual", RAD_OPD_INOUT,  1 },
+    { "w",        RAD_OPD_WEIGHT, 0 },
+    { "q",        RAD_OPD_OUT,    0 },
+    { "scale",    RAD_OPD_OUT,    0 },
+    { "out_bf16", RAD_OPD_OUT,    1 },
+};
 static const RadOpSchema kSchemas[] = {
     SCHEMA("gemm_nt_f32", pGemmNtF32, oGemmNtF32,
            "y = a @ b^T in f32 output over bf16 inputs"),
@@ -802,8 +770,6 @@ static const RadOpSchema kSchemas[] = {
            "Fused silu(z)*core + per-head RMSNorm(head_v=64) + gain + FWHT128 + int8 quant"),
     SCHEMA("relu2_clamped_had_quant_i8g", pRelu2I8g, oRelu2I8g,
            "Fused tanh-clamped ReLU^2 + FWHT128 + symmetric int8 quant"),
-    SCHEMA("relu2_clamped_quant_fp8", pRelu2Fp8, oRelu2Fp8,
-           "Fused tanh-clamped ReLU^2 + per-32 UE8M0 E4M3 FP8 quant with optional active_rows cap"),
     SCHEMA("wres_read_norm_had_quant_i8g", pWresReadI8g, oWresReadI8g,
            "Fused wide-residual read + RMSNorm + FWHT128 + symmetric int8 quant"),
     SCHEMA("wres_read2_norm_had_quant_i8g", pWresRead2I8g, oWresRead2I8g,
@@ -856,8 +822,6 @@ static const RadOpSchema kSchemas[] = {
            "TP2 P2P all-reduce + wide-residual write + WideReadout + final RMSNorm"),
     SCHEMA("sdsa_dense_prep", pSdsaDensePrep, oSdsaDensePrep,
            "Fused SDSA dense-bypass kv_store_fp8ds + idx_wkw[0..127] + k_norm/store + dense_slots"),
-    SCHEMA("mtp_couple_propose", pMtpCouplePropose, oMtpCouplePropose,
-           "Linear MTP round: x~Q over the final top8 (stock schema; Brilliance declares it here)"),
     SCHEMA("ar_wres_write_read_moe_gather_norm_had_quant_i8g",
            pArWresWriteReadMoeGather, oArWresWriteReadMoeGather,
            "Packed 3840-elem TP2 AR(u[3072] + MoE gather[768]) + wres_write + 1-port read/i8g + latent RMSNorm/i8g"),
@@ -877,8 +841,6 @@ static const RadOpSchema kSchemas[] = {
            "Sparse MQA over per-row token slots with optional fused Hadamard-128 int8 output"),
     SCHEMA("dsa_token_score", pDsaTokenScore, oDsaTokenScore,
            "Score causal remote indexer tokens via multi-head FP8 WMMA with ReLU and per-head gates."),
-    SCHEMA("nemo_gdp_clamp_a", pGdpClampA, oGdpClampA,
-           "In-place upper clamp of GDP decay logits a so log_decay >= decay_lower_bound in gdp_chunk"),
     SCHEMA("nemo_router_sigmoid_topk", pRouterSigmTopk, oRouterSigmTopk,
            "OOT sigmoid router top-k supporting score-space (bias_logit=0) and logit-space (bias_logit=1)"),
     SCHEMA("nemo_router_sigmoid_topk_scatter", pRouterSigmTopkScatter, oRouterSigmTopkScatter,
@@ -893,6 +855,8 @@ static const RadOpSchema kSchemas[] = {
            "TP4/TP8 AR(br[src]) + optional gather + r1=x0+br + single-port RMSNorm/FWHT128/i8g"),
     SCHEMA("ar_rmsnorm_had_quant_i8g", pArRmsNormHadQuantI8g, oArRmsNormHadQuantI8g,
            "the two-rank all-reduce of x and rmsnorm_had_quant_i8g after it, in one kernel; either wire, as ar_rmsnorm_quant_fp8."),
+    SCHEMA("rmsnorm_had_quant_i8g", pRmsNormHadQuantI8g, oRmsNormHadQuantI8g,
+           "RMS norm with optional residual add, width-group Hadamard rotation, and per-group symmetric int8 quant."),
     SCHEMA("nemo_gdp_chunk", pGdpChunk, oGdpChunk,
            "OOT chunked WY gated DeltaProduct prefill with optional inline decay_lower_bound clamp"),
 };
@@ -968,12 +932,6 @@ static const RadConstraint cRelu2I8g256[] = {
 static const RadConstraint cRelu2I8g128[] = {
     C_GE("M", 1),
     C_EQ("group", 128), C_GE("n", 128), C_DIV("n", 128),
-    C_IN("dtype", "bf16"),
-};
-
-static const RadConstraint cRelu2Fp8[] = {
-    C_GE("M", 1),
-    C_EQ("group", 32), C_GE("n", 128), C_DIV("n", 128),
     C_IN("dtype", "bf16"),
 };
 
@@ -1189,17 +1147,6 @@ static const RadConstraint cVerifyHadI8g256[] = {
     C_GE("M", 1), C_LE("M", 64),
     C_EQ("group", 256), C_GE("n", 256), C_DIV("n", 256),
     C_IN("dtype", "bf16"),
-};
-static const RadConstraint cDsp8Merge[] = {
-    C_EQ("M", 1),
-    C_EQ("R", 8),
-    C_GE("world_size", 1), C_LE("world_size", 8),
-    C_IN("dtype", "f32"),
-};
-static const RadConstraint cProposalWave[] = {
-    C_EQ("M", 1),
-    C_GE("round", 1), C_LE("round", 15),
-    C_GE("max_rounds", 1), C_LE("max_rounds", 15),
 };
 static const RadConstraint cSdsaDensePrep[] = {
     C_GE("M", 1), C_LE("M", 64),
@@ -1420,11 +1367,6 @@ static const RadConstraint cDsaTokenScoreH8Fast[] = {
     C_GE("block_size", 1),
     C_GE("seqs", 1),
     C_IN("dtype", "fp8_e4m3"),
-};
-static const RadConstraint cGdpClampA[] = {
-    C_GE("M", 1),
-    C_GE("heads", 1), C_LE("heads", 65535),
-    C_IN("dtype", "bf16"),
 };
 static const RadConstraint cRouterSigmTopk[] = {
     C_GE("M", 1),
@@ -1672,28 +1614,28 @@ static const RadConstraint cMtpArHeadI8Nrank[] = {
 static const RadConstraint cArWresWriteReadWht6Nrank256[] = {
     C_GE("world_size", 4), C_LE("world_size", 8), C_DIV("world_size", 4),
     C_P2P,
-    C_GE("M", 65), C_LE("M", 65535),
+    C_GE("M", 1), C_LE("M", 65535),
     C_EQ("n", 5632), C_GE("streams", 1), C_LE("streams", 8), C_EQ("group", 256),
     C_IN("dtype", "bf16"),
 };
 static const RadConstraint cArWresWriteReadWht6Nrank128[] = {
     C_GE("world_size", 4), C_LE("world_size", 8), C_DIV("world_size", 4),
     C_P2P,
-    C_GE("M", 65), C_LE("M", 65535),
+    C_GE("M", 1), C_LE("M", 65535),
     C_EQ("n", 5632), C_GE("streams", 1), C_LE("streams", 8), C_EQ("group", 128),
     C_IN("dtype", "bf16"),
 };
 static const RadConstraint cArWresWriteReadoutWht6Nrank[] = {
     C_GE("world_size", 4), C_LE("world_size", 8), C_DIV("world_size", 4),
     C_P2P,
-    C_GE("M", 65), C_LE("M", 65535),
+    C_GE("M", 1), C_LE("M", 65535),
     C_EQ("n", 5632), C_GE("streams", 1), C_LE("streams", 8),
     C_IN("dtype", "bf16"),
 };
 static const RadConstraint cArWresWriteReadWht6Nrank256Ov[] = {
     C_GE("world_size", 4), C_LE("world_size", 8), C_DIV("world_size", 4),
     C_P2P,
-    C_GE("M", 65), C_LE("M", 65535),
+    C_GE("M", 1), C_LE("M", 65535),
     C_EQ("n", 5632), C_GE("streams", 1), C_LE("streams", 8), C_EQ("group", 256),
     C_EQ("overlap", 1),
     C_IN("dtype", "bf16"),
@@ -1701,7 +1643,7 @@ static const RadConstraint cArWresWriteReadWht6Nrank256Ov[] = {
 static const RadConstraint cArWresWriteReadWht6Nrank128Ov[] = {
     C_GE("world_size", 4), C_LE("world_size", 8), C_DIV("world_size", 4),
     C_P2P,
-    C_GE("M", 65), C_LE("M", 65535),
+    C_GE("M", 1), C_LE("M", 65535),
     C_EQ("n", 5632), C_GE("streams", 1), C_LE("streams", 8), C_EQ("group", 128),
     C_EQ("overlap", 1),
     C_IN("dtype", "bf16"),
@@ -1709,7 +1651,7 @@ static const RadConstraint cArWresWriteReadWht6Nrank128Ov[] = {
 static const RadConstraint cArWresWriteReadoutWht6NrankOv[] = {
     C_GE("world_size", 4), C_LE("world_size", 8), C_DIV("world_size", 4),
     C_P2P,
-    C_GE("M", 65), C_LE("M", 65535),
+    C_GE("M", 1), C_LE("M", 65535),
     C_EQ("n", 5632), C_GE("streams", 1), C_LE("streams", 8),
     C_EQ("overlap", 1),
     C_IN("dtype", "bf16"),
@@ -1959,15 +1901,6 @@ static const RadKernelInfo kKernels[] = {
       ROW(cRelu2I8g128), NOTUNE,
       nullptr, nullptr, r4d_rad_nemo_relu2_clamped_had_quant_i8g, nullptr,
       nullptr, nullptr, r4d_shape_nemo_relu2_clamped_had_quant_i8g, nullptr, nullptr, 0 },
-    /* 8 */
-    { "nemo_relu2_clamped_quant_fp8_g32", "relu2_clamped_quant_fp8", "act",
-      "Fused clamped ReLU^2 + per-32 UE8M0 E4M3 FP8 quant",
-      "group=32, n % 128 == 0, bf16 input, f8e4m3/f32 outputs",
-      "Zero-LDS zero-barrier 4x8-lane sub-group fusion for MXFP4 routed experts",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
-      ROW(cRelu2Fp8), NOTUNE,
-      nullptr, nullptr, r4d_rad_nemo_relu2_clamped_quant_fp8, nullptr,
-      nullptr, nullptr, r4d_shape_nemo_relu2_clamped_quant_fp8, nullptr, nullptr, 0 },
     /* 9 */
     { "nemo_wres_read_norm_had_quant_i8g256", "wres_read_norm_had_quant_i8g", "norm",
       "Register-cached fused wide-residual read + RMSNorm + FWHT128 + int8 g=256 (n=3072)",
@@ -2310,24 +2243,6 @@ static const RadKernelInfo kKernels[] = {
       ROW(cVerifyHadI8g256), NOTUNE,
       nullptr, nullptr, r4d_rad_nemo_verify_had_quant_i8g, nullptr,
       nullptr, nullptr, r4d_shape_nemo_verify_had_quant_i8g, nullptr, nullptr, 0 },
-    /* 45 */
-    { "nemo_dsp8_rowtopk_merge", "row_topk_merge", "select",
-      "1-wave M=1 R=8 register top-k merge for TP shortlist gather (PR #1456)",
-      "M=1, R=8, world_size 1..8, f32 pairs -> i32/f32",
-      "Exact 2-slot/lane wave butterfly merge with r4d_chain_wait_vec",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
-      ROW(cDsp8Merge), NOTUNE,
-      nullptr, nullptr, r4d_rad_nemo_dsp8_merge, nullptr,
-      nullptr, nullptr, r4d_shape_nemo_dsp8_merge, nullptr, nullptr, 0 },
-    /* 46 */
-    { "nemo_mtp_couple_proposal_wave", "mtp_couple_propose", "draft",
-      "Parallelized M=1 coupled MTP proposal wave (PR #1456)",
-      "M=1, round 1..15, max_rounds 1..15",
-      "Parallelizes 8 FP64 exp/div ops while keeping fixed-order sums and exact state",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
-      ROW(cProposalWave), NOTUNE,
-      nullptr, nullptr, r4d_rad_nemo_proposal_wave, nullptr,
-      nullptr, nullptr, r4d_shape_nemo_proposal_wave, nullptr, nullptr, 0 },
     /* 47 */
     { "nemo_sdsa_dense_prep", "sdsa_dense_prep", "attn",
       "Chained 4-in-1 SDSA dense-bypass prep (kv_store_fp8ds + idx_wkw + k_store + slots)",
@@ -2723,14 +2638,6 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_nemo_dsa_token_score_h4, nullptr,
       nullptr, nullptr, r4d_shape_nemo_dsa_token_score, nullptr, nullptr, 0 },
     /* Flash-422B compute, local n=5632, and TP4/TP8 collective rows. */
-    { "nemo_gdp_clamp_a_bf16", "nemo_gdp_clamp_a", "attn",
-      "Chained in-place GDP decay logit upper clamp for bounded softplus decay in gdp_chunk",
-      "M >= 1, heads 1..65535, bf16 a, f32 A_log/dt_bias, decay_lower_bound < 0",
-      "Exact inverse softplus clamp rounded toward -inf in BF16; leaves unclamped tokens untouched",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
-      ROW(cGdpClampA), NOTUNE,
-      nullptr, nullptr, r4d_rad_nemo_gdp_clamp_a, nullptr,
-      nullptr, nullptr, r4d_shape_nemo_gdp_clamp_a, nullptr, nullptr, 0 },
     { "nemo_gdp_chunk_k128_c64_bf16", "nemo_gdp_chunk", "attn",
       "OOT chunk-64 WY gated DeltaProduct prefill with inline decay_lower_bound clamp",
       "M >= 1, head_k == 128, head_v in {32,64,96,128}, householder 2..4, bf16",
@@ -3265,10 +3172,10 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_ar_nrank_init, r4d_rad_nemo_ar_nrank_fini,
       r4d_rad_nemo_mtp_ar_nrank_add2_rmsnorm_quant_i8, nullptr,
       nullptr, nullptr, r4d_shape_nemo_mtp_ar_add2_rmsnorm_quant_i8, nullptr, nullptr, 0 },
-    /* Flash-422B N-rank WHT6 coded prefill wide-residual collectives (unchained, auto-twinned). */
+    /* Flash-422B N-rank WHT6 coded wide-residual collectives (unchained, auto-twinned). */
     { "nemo_ar_wres_write_read_wht6_nrank_i8g256", "ar_wres_write_read_wht6_had_quant_i8g", "ar",
-      "TP4/TP8 WHT6 coded P2P AR + wide-residual write + 1-port read/RMSNorm/FWHT128/i8 g=256 (M >= 65)",
-      "world_size in {4,8}, M >= 65, n=5632, streams 1..8, group=256, bf16",
+      "TP4/TP8 WHT6 coded P2P AR + wide-residual write + 1-port read/RMSNorm/FWHT128/i8 g=256 (M >= 1)",
+      "world_size in {4,8}, M 1..65535, n=5632, streams 1..8, group=256, bf16",
       "Row-partitioned 2-shot WHT64 6-bit coded exchange (-60.9% wire vs BF16) + NT S streaming",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
       ROW(cArWresWriteReadWht6Nrank256), NOTUNE,
@@ -3276,8 +3183,8 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_ar_nrank_wres_write_read_wht6_i8g, nullptr,
       nullptr, nullptr, r4d_shape_nemo_ar_wres_write_read_i8g, nullptr, nullptr, 0 },
     { "nemo_ar_wres_write_read_wht6_nrank_i8g128", "ar_wres_write_read_wht6_had_quant_i8g", "ar",
-      "TP4/TP8 WHT6 coded P2P AR + wide-residual write + 1-port read/RMSNorm/FWHT128/i8 g=128 (M >= 65)",
-      "world_size in {4,8}, M >= 65, n=5632, streams 1..8, group=128, bf16",
+      "TP4/TP8 WHT6 coded P2P AR + wide-residual write + 1-port read/RMSNorm/FWHT128/i8 g=128 (M >= 1)",
+      "world_size in {4,8}, M 1..65535, n=5632, streams 1..8, group=128, bf16",
       "Row-partitioned 2-shot WHT64 6-bit coded exchange (-60.9% wire vs BF16) + NT S streaming",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
       ROW(cArWresWriteReadWht6Nrank128), NOTUNE,
@@ -3285,8 +3192,8 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_ar_nrank_wres_write_read_wht6_i8g, nullptr,
       nullptr, nullptr, r4d_shape_nemo_ar_wres_write_read_i8g, nullptr, nullptr, 0 },
     { "nemo_ar_wres_write_read2_wht6_nrank_i8g256", "ar_wres_write_read2_wht6_had_quant_i8g", "ar",
-      "TP4/TP8 WHT6 coded P2P AR + wide-residual write + 2-port read/RMSNorm/FWHT128/i8 g=256 (M >= 65)",
-      "world_size in {4,8}, M >= 65, n=5632, streams 1..8, group=256, bf16",
+      "TP4/TP8 WHT6 coded P2P AR + wide-residual write + 2-port read/RMSNorm/FWHT128/i8 g=256 (M >= 1)",
+      "world_size in {4,8}, M 1..65535, n=5632, streams 1..8, group=256, bf16",
       "Row-partitioned 2-shot WHT64 6-bit coded exchange + dual-port norm and quant",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
       ROW(cArWresWriteReadWht6Nrank256), NOTUNE,
@@ -3294,8 +3201,8 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_ar_nrank_wres_write_read2_wht6_i8g, nullptr,
       nullptr, nullptr, r4d_shape_nemo_ar_wres_write_read2_i8g, nullptr, nullptr, 0 },
     { "nemo_ar_wres_write_read2_wht6_nrank_i8g128", "ar_wres_write_read2_wht6_had_quant_i8g", "ar",
-      "TP4/TP8 WHT6 coded P2P AR + wide-residual write + 2-port read/RMSNorm/FWHT128/i8 g=128 (M >= 65)",
-      "world_size in {4,8}, M >= 65, n=5632, streams 1..8, group=128, bf16",
+      "TP4/TP8 WHT6 coded P2P AR + wide-residual write + 2-port read/RMSNorm/FWHT128/i8 g=128 (M >= 1)",
+      "world_size in {4,8}, M 1..65535, n=5632, streams 1..8, group=128, bf16",
       "Row-partitioned 2-shot WHT64 6-bit coded exchange + dual-port norm and quant",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
       ROW(cArWresWriteReadWht6Nrank128), NOTUNE,
@@ -3303,8 +3210,8 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_ar_nrank_wres_write_read2_wht6_i8g, nullptr,
       nullptr, nullptr, r4d_shape_nemo_ar_wres_write_read2_i8g, nullptr, nullptr, 0 },
     { "nemo_ar_wres_write_readout_wht6_nrank_rmsnorm", "ar_wres_write_readout_wht6_rmsnorm", "ar",
-      "TP4/TP8 WHT6 coded P2P AR + wide-residual write + WideReadout + final RMSNorm (M >= 65)",
-      "world_size in {4,8}, M >= 65, n=5632, streams 1..8, bf16",
+      "TP4/TP8 WHT6 coded P2P AR + wide-residual write + WideReadout + final RMSNorm (M >= 1)",
+      "world_size in {4,8}, M 1..65535, n=5632, streams 1..8, bf16",
       "Row-partitioned 2-shot WHT64 6-bit coded exchange + final RMSNorm",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
       ROW(cArWresWriteReadoutWht6Nrank), NOTUNE,
@@ -3313,8 +3220,8 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_shape_nemo_ar_wres_write_readout_rmsnorm, nullptr, nullptr, 0 },
     /* Flash-422B N-rank WHT6 overlap=1 CU-capped prefill collectives (concurrent=1, auto-twinned). */
     { "nemo_ar_wres_write_read_wht6_nrank_i8g256_ov", "ar_wres_write_read_wht6_had_quant_i8g", "ar",
-      "CU-capped overlap=1 TP4/TP8 WHT6 P2P AR + wres_write + 1-port read/i8 g=256 (M >= 65)",
-      "world_size in {4,8}, M >= 65, n=5632, streams 1..8, group=256, overlap=1, bf16",
+      "CU-capped overlap=1 TP4/TP8 WHT6 P2P AR + wres_write + 1-port read/i8 g=256 (M >= 1)",
+      "world_size in {4,8}, M 1..65535, n=5632, streams 1..8, group=256, overlap=1, bf16",
       "8-block CU-capped 2-shot WHT64 coded exchange safe for concurrent lane-0 MoE/GEMM overlap",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK + 1,
       ROW(cArWresWriteReadWht6Nrank256Ov), NOTUNE,
@@ -3322,8 +3229,8 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_ar_nrank_wres_write_read_wht6_i8g, nullptr,
       nullptr, nullptr, r4d_shape_nemo_ar_wres_write_read_i8g, nullptr, nullptr, 0 },
     { "nemo_ar_wres_write_read_wht6_nrank_i8g128_ov", "ar_wres_write_read_wht6_had_quant_i8g", "ar",
-      "CU-capped overlap=1 TP4/TP8 WHT6 P2P AR + wres_write + 1-port read/i8 g=128 (M >= 65)",
-      "world_size in {4,8}, M >= 65, n=5632, streams 1..8, group=128, overlap=1, bf16",
+      "CU-capped overlap=1 TP4/TP8 WHT6 P2P AR + wres_write + 1-port read/i8 g=128 (M >= 1)",
+      "world_size in {4,8}, M 1..65535, n=5632, streams 1..8, group=128, overlap=1, bf16",
       "8-block CU-capped 2-shot WHT64 coded exchange safe for concurrent lane-0 MoE/GEMM overlap",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK + 1,
       ROW(cArWresWriteReadWht6Nrank128Ov), NOTUNE,
@@ -3331,8 +3238,8 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_ar_nrank_wres_write_read_wht6_i8g, nullptr,
       nullptr, nullptr, r4d_shape_nemo_ar_wres_write_read_i8g, nullptr, nullptr, 0 },
     { "nemo_ar_wres_write_read2_wht6_nrank_i8g256_ov", "ar_wres_write_read2_wht6_had_quant_i8g", "ar",
-      "CU-capped overlap=1 TP4/TP8 WHT6 P2P AR + wres_write + 2-port read/i8 g=256 (M >= 65)",
-      "world_size in {4,8}, M >= 65, n=5632, streams 1..8, group=256, overlap=1, bf16",
+      "CU-capped overlap=1 TP4/TP8 WHT6 P2P AR + wres_write + 2-port read/i8 g=256 (M >= 1)",
+      "world_size in {4,8}, M 1..65535, n=5632, streams 1..8, group=256, overlap=1, bf16",
       "8-block CU-capped 2-shot WHT64 coded exchange + dual-port norm and quant",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK + 1,
       ROW(cArWresWriteReadWht6Nrank256Ov), NOTUNE,
@@ -3340,8 +3247,8 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_ar_nrank_wres_write_read2_wht6_i8g, nullptr,
       nullptr, nullptr, r4d_shape_nemo_ar_wres_write_read2_i8g, nullptr, nullptr, 0 },
     { "nemo_ar_wres_write_read2_wht6_nrank_i8g128_ov", "ar_wres_write_read2_wht6_had_quant_i8g", "ar",
-      "CU-capped overlap=1 TP4/TP8 WHT6 P2P AR + wres_write + 2-port read/i8 g=128 (M >= 65)",
-      "world_size in {4,8}, M >= 65, n=5632, streams 1..8, group=128, overlap=1, bf16",
+      "CU-capped overlap=1 TP4/TP8 WHT6 P2P AR + wres_write + 2-port read/i8 g=128 (M >= 1)",
+      "world_size in {4,8}, M 1..65535, n=5632, streams 1..8, group=128, overlap=1, bf16",
       "8-block CU-capped 2-shot WHT64 coded exchange + dual-port norm and quant",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK + 1,
       ROW(cArWresWriteReadWht6Nrank128Ov), NOTUNE,
@@ -3349,8 +3256,8 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_ar_nrank_wres_write_read2_wht6_i8g, nullptr,
       nullptr, nullptr, r4d_shape_nemo_ar_wres_write_read2_i8g, nullptr, nullptr, 0 },
     { "nemo_ar_wres_write_readout_wht6_nrank_rmsnorm_ov", "ar_wres_write_readout_wht6_rmsnorm", "ar",
-      "CU-capped overlap=1 TP4/TP8 WHT6 P2P AR + wres_write + WideReadout RMSNorm (M >= 65)",
-      "world_size in {4,8}, M >= 65, n=5632, streams 1..8, overlap=1, bf16",
+      "CU-capped overlap=1 TP4/TP8 WHT6 P2P AR + wres_write + WideReadout RMSNorm (M >= 1)",
+      "world_size in {4,8}, M 1..65535, n=5632, streams 1..8, overlap=1, bf16",
       "8-block CU-capped 2-shot WHT64 coded exchange + final RMSNorm",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK + 1,
       ROW(cArWresWriteReadoutWht6NrankOv), NOTUNE,

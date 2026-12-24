@@ -511,9 +511,12 @@ struct DeviceBackend {
                                  int n_after, const RadEvent* done, int n_done, RadStream s);
     /* ---- rad_xp_after. Null where xp_list is, or RAD_E_UNSUPPORTED with nothing submitted. */
     int     (*xp_after)(int device, RadEvent ev);
-    /* ---- rad_event_dma_complete; null wherever event_dma is. Last, so a backend that fills this
-     * table by position leaves it null. */
+    /* ---- rad_event_dma_complete; null wherever event_dma is. */
     int     (*event_dma_complete)(RadEvent e, RadStream s);
+    /* ---- dev_trim_idle. Null on a backend that keeps no idle card resources. */
+    bool    (*trim_idle)(int device);
+    /* Like vram_used, but only this process's allocations. Null without a process counter. */
+    int     (*process_vram)(int device, int64_t* out);
     /* ---- Brilliance (after upstream's fields, so upstream's positional initializers still line
      * up): see dev_coll_fault_poll and dev_coll_counters. Null on a backend whose collectives keep
      * no fault records. */
@@ -549,6 +552,7 @@ int     dev_peer_access(int self, int peer);
 
 /* The current backend's DeviceBackend::vram_used. */
 int     dev_vram_used(int device, int64_t* out);
+int     dev_process_vram(int device, int64_t* out);
 
 #if defined(_WIN32) && defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
 /* Read the cached adapter without entering HIP. Negative means no usable observation. */
@@ -656,6 +660,8 @@ struct HostCopy {
     void*       host = nullptr;   /* pinned, `bytes` rounded up to the direct-I/O block */
     int64_t     bytes = 0;
     std::string file;             /* the disk tier's copy, when written */
+    uint64_t    file_dev = 0;     /* st_dev recorded at creation, checked on load */
+    uint64_t    file_ino = 0;     /* st_ino recorded at creation, checked on load */
     bool        on_disk = false;  /* `file` holds exactly what `host` holds (or held) */
 
     int64_t ram() const { return host ? bytes : 0; }
@@ -905,6 +911,9 @@ void    dev_stream_counts(int device, int* open, int* idle);
  * caller sees to it that nothing is launched on the card during the call: destroying a queue
  * beside a busy one can reset the card. */
 int     dev_stream_trim(int device, int keep);
+/* Release cached queues, mappings and kernel code. Only after the last engine (including
+ * parked engines) has left, with placement excluded. False if work still needs to drain. */
+bool    dev_trim_idle(int device);
 /* The device this thread last selected with rad_dev_set. */
 int     dev_current();
 /* The container at `path`, by an id for dev_page_source (the same path gives the same id). */
@@ -939,7 +948,9 @@ int dev_page_in_cleared(int owner);
  * mappings with nothing of the engine in flight (Engine::run_quiet). Returns the bytes moved, 0
  * when none is left, or an error (no device memory for them: the rest stays in host memory). */
 int64_t dev_page_promote(int owner, int64_t max_bytes,
-                         const std::function<int(const std::function<int()>&)>& quiet);
+                         const std::function<int(const std::function<int()>&)>& quiet,
+                         const std::function<int(const std::function<int()>&)>& pause = {},
+                         const std::function<int(const std::function<int()>&)>& copy_guard = {});
 /* Bytes of `owner`'s chunks served from host memory in place, on `device` (-1: all). */
 int64_t dev_page_live_bytes(int owner, int device = -1);
 /* Host memory all parked and kept copies hold (they are host-backed mappings, not pinned
@@ -987,6 +998,8 @@ void rad_dev_flush_stamps(void);
  * which kernels are compiled; this decides whether there is a card to run them. */
 #if !defined(_WIN32)
 const DeviceBackend* hip_backend_if_present(void);
+/* Passive amdgpu counters, in bytes (DRM card total and KFD process allocation). */
+int     read_vram_counter(int fd, int64_t* out);
 /* The HIP backend with streams, events, copies and fills replaced by AQL packets the engine writes
  * itself (aql.cpp). Aborts with the reason on a machine it cannot run on. */
 const DeviceBackend* aql_backend_if_present(void);

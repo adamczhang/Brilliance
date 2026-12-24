@@ -447,10 +447,11 @@ class ReadinessTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing"):
                 app.check_switch(body)
             check.return_value = SimpleNamespace(returncode=0, stdout=b"")
-            memory.return_value = {"available": (21 << 30) - 1}
+            need = (21 << 30) + (40 << 20)  # with the 40 MiB a job of two shares (catalog.PPC_ROWS_MIB)
+            memory.return_value = {"available": need - 1}
             with self.assertRaisesRegex(ValueError, "21.0 GiB"):
                 app.check_switch(body)
-            memory.return_value = {"available": 21 << 30}
+            memory.return_value = {"available": need}
             with patch("dashboard.check_engine_port") as probe:
                 app.check_switch(body)
                 probe.assert_not_called()
@@ -3425,7 +3426,7 @@ class LocalPathTests(unittest.TestCase):
             profile.parent.mkdir()
             profile.touch()
             catalog = Catalog(root, root / "user")
-            self.assertEqual(catalog.recommendations(), {"minicpm5-2b-1card": first})
+            self.assertEqual(catalog.recommendations(), {"minicpm5-2b-1card": {**first, "first_test": True}})
             self.assertEqual(catalog.profiles()["minicpm5-2b-1card"].title, "MiniCPM5-2B")
 
     def test_desktop_store_follows_install_and_explicit_config(self):

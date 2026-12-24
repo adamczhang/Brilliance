@@ -1,12 +1,12 @@
 {#-
-  NemoChonk-Nano-95B-A7B-Preview (Mistral Tekken v15) text chat template for Brilliance.
+  NemoChonk-Nano-95B-A7B-Preview (Mistral Tekken v15) chat template for Radiance.
 
   The release ships no Jinja template: vLLM renders with mistral_common (InstructTokenizerV15 and
   InstructRequestNormalizerV15). This reproduces that rendering, read from mistral_common's source
   (tokens/tokenizers/instruct.py, protocol/instruct/normalize.py, tokens/tokenizers/
   model_settings_builder.py) and its generated test template
-  tests/data/chat_templates/v15_reasoning_effort_image_think.jinja. Brilliance accepts
-  text and reasoning chunks only.
+  tests/data/chat_templates/v15_reasoning_effort_image_think.jinja. docs/ARCHITECTURES.md
+  (NemoChonk notes) lists each rule with its source.
 
     <s>
     [SYSTEM_PROMPT]system[/SYSTEM_PROMPT]                  every system message, where it stands
@@ -54,19 +54,38 @@
 {%- set available_tools = '[AVAILABLE_TOOLS]' ~ (ns_t.tools | tojson) ~ '[/AVAILABLE_TOOLS]' -%}
 {%- endif -%}
 
-{#- Join text chunks without a separator. Reject unsupported parts instead of
-    dropping them or emitting a placeholder that the text plugin cannot expand. -#}
-{%- macro render_content(content) -%}
+{#- A message's text, its parts joined as mistral_common's v15 normalizer joins chunks (with no
+    separator). User and tool content may carry images: a single trailing image after text moves
+    first (InstructTokenizerV3._maybe_put_image_first) and is written as [IMG]; the expansion to
+    [IMG]..[IMG_BREAK]..[IMG_END] rows belongs to the vision path. -#}
+{%- macro render_content(content, images) -%}
 {%- if content is string -%}
 {{- content -}}
 {%- elif content is not none -%}
+{%- set ns_i = namespace(blocks=content, img=none, texts=[], ok=true) -%}
+{%- if images -%}
 {%- for b in content -%}
 {%- if b['type'] == 'text' -%}
+{%- if ns_i.img is not none -%}{%- set ns_i.ok = false -%}{%- else -%}{%- set ns_i.texts = ns_i.texts + [b] -%}{%- endif -%}
+{%- elif b['type'] in ['image', 'image_url'] and ns_i.img is none -%}
+{%- set ns_i.img = b -%}
+{%- else -%}
+{%- set ns_i.ok = false -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if ns_i.ok and ns_i.img is not none and ns_i.texts | length > 0 -%}
+{%- set ns_i.blocks = [ns_i.img] + ns_i.texts -%}
+{%- endif -%}
+{%- endif -%}
+{%- for b in ns_i.blocks -%}
+{%- if b['type'] == 'text' -%}
 {{- b['text'] -}}
+{%- elif images and b['type'] in ['image', 'image_url'] -%}
+{{- '[IMG]' -}}
 {%- elif b['type'] == 'thinking' -%}
 {{- '[THINK]' ~ b['thinking'] ~ '[/THINK]' -}}
 {%- else -%}
-{{- raise_exception('NemoChonk-Nano supports text only.') -}}
+{{- raise_exception('Unsupported NemoChonk content part for this role.') -}}
 {%- endif -%}
 {%- endfor -%}
 {%- endif -%}
@@ -88,7 +107,7 @@
 {%- endif -%}
 {%- set ns_u = namespace(parts=[]) -%}
 {%- for u in ns.users -%}
-{%- set text = render_content(u['content']) -%}
+{%- set text = render_content(u['content'], true) -%}
 {%- if text != '' -%}{%- set ns_u.parts = ns_u.parts + [text] -%}{%- endif -%}
 {%- endfor -%}
 {{- '[INST]' ~ (ns_u.parts | join('\n\n')) ~ '[/INST]' -}}
@@ -103,7 +122,7 @@
 {%- set ns_a.out = ns_a.out ~ '[THINK]' ~ r ~ '[/THINK]' -%}
 {%- set ns_a.text = false -%}
 {%- endif -%}
-{%- set body = render_content(a['content'] if 'content' in a else none) -%}
+{%- set body = render_content(a['content'] if 'content' in a else none, false) -%}
 {%- if body != '' -%}
 {%- set ns_a.out = ns_a.out ~ ('\n\n' if ns_a.text else '') ~ body -%}
 {%- set ns_a.text = true -%}
@@ -133,13 +152,13 @@
 {%- for t in ns.tools -%}
 {%- if 'id' in tc and 'tool_call_id' in t and t['tool_call_id'] == tc['id'] and loop.index0 not in ns_o.done -%}
 {%- set ns_o.done = ns_o.done + [loop.index0] -%}
-{{- '[TOOL_RESULTS]' ~ render_content(t['content']) ~ '[/TOOL_RESULTS]' -}}
+{{- '[TOOL_RESULTS]' ~ render_content(t['content'], true) ~ '[/TOOL_RESULTS]' -}}
 {%- endif -%}
 {%- endfor -%}
 {%- endfor -%}
 {%- for t in ns.tools -%}
 {%- if loop.index0 not in ns_o.done -%}
-{{- '[TOOL_RESULTS]' ~ render_content(t['content']) ~ '[/TOOL_RESULTS]' -}}
+{{- '[TOOL_RESULTS]' ~ render_content(t['content'], true) ~ '[/TOOL_RESULTS]' -}}
 {%- endif -%}
 {%- endfor -%}
 {%- set ns.calls = [] -%}
@@ -150,7 +169,7 @@
 {%- set ns.asst = [] -%}
 {%- set ns.tools = [] -%}
 {%- if role == 'system' -%}
-{{- '[SYSTEM_PROMPT]' ~ render_content(message['content']) ~ '[/SYSTEM_PROMPT]' -}}
+{{- '[SYSTEM_PROMPT]' ~ render_content(message['content'], false) ~ '[/SYSTEM_PROMPT]' -}}
 {%- elif role == 'user' -%}
 {%- set ns.users = [message] -%}
 {%- elif role == 'assistant' -%}

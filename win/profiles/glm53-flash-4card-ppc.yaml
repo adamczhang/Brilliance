@@ -1,7 +1,7 @@
 # Brilliance profile: GLM-5.3-Flash (animusnull's Radiance container: IQR-V4 routed experts, an IQ8R
 # trunk) on FOUR Radeon AI PRO R9700s, tensor parallel (TP4), ONE PROCESS A CARD (process-per-card),
-# every off-card expert pinned, the decode-hot experts on the cards. Text and tools; a request with a
-# picture is refused under process-per-card (HTTP 400 naming it): for pictures use glm53-flash-4card.
+# every off-card expert pinned, the decode-hot experts on the cards. Text, tools and pictures.
+# The vision tower runs from host RAM on each rank. Allow 86 GiB available.
 # Faster than glm53-flash-4card in decode and prefill; for long answers to short prompts,
 # glm53-flash-4card-ppc-decode decodes faster. Speeds: README and SUPPORT.md.
 #
@@ -19,13 +19,14 @@
 #
 # Preview. Checked on the test machine (2026-12-01): the golden chat prompts twice (identical), a
 # 4,779-token prompt twice (the second a prefix hit, identical), a raw completion, a tool call,
-# streaming equal to the whole answer, a picture refused with 400 while text still serves, and
+# streaming equal to the whole answer, and
 # Ctrl-Break stops (every process gone in about 3 s). The hot-first placement and the prefill stager
 # are bit-identical with each off. Not checked: concurrency (one request at a time), soaks, stops
 # under load.
 #
 # What the settings do (only those that differ from glm53-flash-4card are explained at length):
-#   process-per-card: true        a supervisor that never loads the GPU runtime, and four rank
+#   one process a card            chosen by the server (process-per-card: auto), as one process may not
+#                                 pin this pool: a supervisor that never loads the GPU runtime, and four rank
 #                                 processes (one a card, rank 0 serves HTTP and logs to -Log; rank r
 #                                 to <log without .log>.rank<r>.log). Stop it as any server:
 #                                 tools\stop-server.ps1 with the supervisor's process id.
@@ -33,7 +34,7 @@
 #                                 the test machine). It only lowers: where the default (the ranks'
 #                                 caps, and Available RAM less the floor) is lower, that holds, with a
 #                                 warning (on the test machine about 82-88 GiB). The job pins about
-#                                 49.2 GiB.
+#                                 65.4 GiB including startup allocations.
 #   kernels: glm,libr4d,libavx,libref   GLM's own kernel library first (its int8 latent-cache
 #                                 attention). Keep the order.
 #   tp: 4                         attention on every rank; every expert split by width.
@@ -53,17 +54,17 @@
 #                                 card, out of the experts' VRAM, into which a prompt step of more
 #                                 than 1,024 tokens copies each layer's pinned experts ahead of it.
 #                                 Bit-identical with it off.
-#   mm-max-patches: 0             text only: the vision tower is not loaded (process-per-card refuses
-#                                 pictures anyway), and its 1.05 GiB a card goes to experts.
+#   mm-max-patches: 4096          image input with a pinned vision tower on each rank.
 #   max-model-len 65536 x 1       one request of up to 65,536 tokens, an int8 latent cache.
 #   kv-cache-dtype: i8
 #   max-num-batched-tokens: 2048  prefill steps of up to 2,048 tokens.
-#   prefix-cache-mib: (unset)     the prefix cache's host tier is not carried between processes yet,
-#                                 so process-per-card refuses it; the prefix cache on the cards stays.
+#   prefix-cache-mib: (unset)     no host tier for the prefix cache: one process a card carries it, but this
+#                                 profile was not measured with it. The prefix cache on the cards stays.
 #   num-speculative-tokens: 0     the container has no MTP layer.
-#   deterministic: true           placement is fixed at load (process-per-card requires it).
-#   tp-wire: exact, p2p: off      the collectives carry exact bf16 through pinned host memory (the
-#                                 only wire process-per-card carries).
+#   deterministic: true           the experts stay where the start placed them, as every check here ran.
+#                                 Without it they move by use, as in one process; not measured here.
+#   tp-wire: exact, p2p: off      the collectives carry exact bf16 through pinned host memory (a one-card
+#                                 process cannot reach a peer card, so p2p: on is refused).
 #   Thinking: as glm53-flash-4card (the template always thinks; reasoning_effort: low is the
 #   nearest to off).
 #
@@ -71,7 +72,7 @@
 # measurements. On the test machine (2026-12-01): listening about 72 s after the start from a warm
 # file cache. Available
 # host memory fell from about 106 GiB to about 48 GiB while it served; the job is refused before
-# anything is pinned if its peak (about 63 GiB) would leave less than 6 GiB available.
+# anything is pinned if its peak (about 79.5 GiB with vision) would leave less than 6 GiB available.
 #
 #   .\serve.ps1 glm53-flash-4card-ppc
 #   .\serve.ps1 glm53-flash-4card-ppc -Advise   plan it on this machine (no weights loaded) and print
@@ -90,7 +91,6 @@ server:
   host: 127.0.0.1
   port: 8000
   kernels: glm,libr4d,libavx,libref
-  process-per-card: true
   ppc-pin-limit-gib: 100
 scheduler:
   load-timeout: 1200s
@@ -108,10 +108,10 @@ models:
     max-model-len: 65536
     max-num-batched-tokens: 2048
     kv-cache-dtype: i8
-    mm-max-patches: 0
+    mm-max-patches: 4096
+    vision-tower-placement: ram
     num-speculative-tokens: 0
     deterministic: true
     prefill-stage: on
     expert-profile: glm53-expert-profile.json
-    # weight-prefetch off: the setting glm53-flash-4card was checked with; not measured under process-per-card.
     weight-prefetch: off

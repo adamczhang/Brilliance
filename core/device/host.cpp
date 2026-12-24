@@ -35,6 +35,13 @@
 #include "os/os.h"   /* Brilliance: aligned allocation and the Windows VMM (win/os) */
 #include <algorithm>
 #include <intrin.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>   /* a named section (h_map_shared) */
 #endif
 
 namespace rad {
@@ -344,7 +351,19 @@ int64_t physical_ram() {
 
 /* The fake per-device VRAM budget. Read on every call so a test can change it. Default: half of
  * physical RAM, split across the fake devices so their sum is loadable. */
-int64_t host_vram_bytes() {
+int64_t host_vram_bytes(int device) {
+#ifdef RAD_ENABLE_RANK_STOP_TEST_HOOK
+    /* Brilliance, host test builds only: RAD_E2E_HOST_CARDS_MIB=512,768 gives each card its own size.
+     * A process-per-card rank's one device is the card the supervisor numbered. */
+    if (const char* v = std::getenv("RAD_E2E_HOST_CARDS_MIB"); v && *v) {
+        int64_t card = env_i64("BRILLIANCE_PPC_RANK_CARD", device);
+        for (; card > 0 && (v = std::strchr(v, ',')); --card) ++v;
+        const long long own = v ? std::strtoll(v, nullptr, 10) : 0;
+        if (own > 0) return (int64_t)own << 20;
+    }
+#else
+    (void)device;
+#endif
     int64_t mib = env_i64("RADIANCE_HOST_VRAM_MIB", 0);
     if (mib > 0) return mib << 20;
     return (physical_ram() / 2) / host_count();
@@ -421,7 +440,7 @@ int h_props(int device, RadDeviceProps* out) {
     /* A host lane is one element wide. */
     out->warp_size = 1;
 
-    out->vram_bytes = host_vram_bytes();
+    out->vram_bytes = host_vram_bytes(device);
     int64_t used = g_used[device].load(std::memory_order_relaxed);
     out->vram_free = out->vram_bytes > used ? out->vram_bytes - used : 0;
 
@@ -491,6 +510,47 @@ void* h_alloc(int64_t bytes, int kind) {
     return p;
 }
 
+#if defined(_WIN32)
+/* Brilliance: rad_dev_map_shared, a named section both of a job's processes see. Nothing is pinned
+ * here; the view goes back with rad_dev_free, like any allocation. */
+std::map<void*, HANDLE>& shared_views() { static std::map<void*, HANDLE> m; return m; }
+
+void* h_map_shared(const char* name, int64_t bytes, int* created) {
+    if (created) *created = 0;
+    if (!name || !*name || bytes <= 0) {
+        device_set_error("rad_dev_map_shared: a name and a positive size are needed");
+        return nullptr;
+    }
+    const uint64_t len = (uint64_t)align_up(bytes, kAlign);
+    const HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, (DWORD)(len >> 32),
+                                          (DWORD)(len & 0xffffffffu), name);
+    const DWORD made = GetLastError();
+    void* p = sec ? MapViewOfFile(sec, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, (SIZE_T)len) : nullptr;
+    if (!p) {
+        device_set_error("rad_dev_map_shared(%s, %s): error %lu", name, humanb(bytes).c_str(), GetLastError());
+        if (sec) CloseHandle(sec);
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lk(alloc_mutex());
+        shared_views()[p] = sec;
+    }
+    alloc_note(p, bytes, RAD_MEM_HOST_MAPPED, t_device);
+    if (created) *created = made != ERROR_ALREADY_EXISTS;
+    return p;
+}
+
+bool unmap_shared(void* p) {
+    std::lock_guard<std::mutex> lk(alloc_mutex());
+    auto it = shared_views().find(p);
+    if (it == shared_views().end()) return false;
+    UnmapViewOfFile(p);
+    CloseHandle(it->second);
+    shared_views().erase(it);
+    return true;
+}
+#endif
+
 void h_free(void* p, int kind) {
     if (!p) return;
     AllocRec r;
@@ -504,7 +564,8 @@ void h_free(void* p, int kind) {
         RAD_WARN("rad_dev_free(%p): freed as kind %d, allocated as kind %d", p, kind, r.kind);
     if (r.kind == RAD_MEM_DEVICE) g_used[r.device].fetch_sub(r.bytes, std::memory_order_relaxed);
 #if defined(_WIN32)
-    os::aligned_free(p);   /* Brilliance: os::aligned_alloc's own free */
+    if (r.kind != RAD_MEM_HOST_MAPPED || !unmap_shared(p))
+        os::aligned_free(p);   /* Brilliance: os::aligned_alloc's own free */
 #else
     std::free(p);
 #endif
@@ -879,7 +940,19 @@ int64_t h_gate_room(RadStream st) {
  * passes here does not strand memory on a card. */
 constexpr int64_t kVmemGranule = RAD_ALIGN_POOL;
 
-int64_t h_vmem_granularity(void) { return kVmemGranule; }
+/* Brilliance, host test builds only (core/CMakeLists.txt): RAD_E2E_HOST_NO_VMEM=1 is a device with
+ * no virtual memory management, which is how several cards in one process, and every rank of a
+ * process-per-card job, run by default (win/brt/hip_device.cpp). */
+int64_t h_vmem_granularity(void) {
+#ifdef RAD_ENABLE_RANK_STOP_TEST_HOOK
+    static const bool off = [] {
+        const char* v = std::getenv("RAD_E2E_HOST_NO_VMEM");
+        return v && *v == '1';
+    }();
+    if (off) return 0;
+#endif
+    return kVmemGranule;
+}
 
 /* Each reservation's card, recorded at reserve: the thread that later commits into a pool, or
  * releases it at teardown, may have selected another card, and the pages count against the card
@@ -1191,6 +1264,14 @@ const DeviceBackend g_host = {
     nullptr, nullptr,            /* peer_launch, cards_claim */
     nullptr, nullptr,            /* stream_counts, stream_trim */
     h_memcpy_2d_cvt_async,
+    nullptr, nullptr, nullptr,   /* memcpy_list_event, xp_after, event_dma_complete: no DMA queue */
+    nullptr, nullptr,            /* trim_idle, process_vram */
+    nullptr, nullptr, nullptr,   /* Brilliance: coll_fault_poll, coll_counters, alloc_host_readonly */
+#if defined(_WIN32)
+    h_map_shared,
+#else
+    nullptr,
+#endif
 };
 
 }  /* namespace */

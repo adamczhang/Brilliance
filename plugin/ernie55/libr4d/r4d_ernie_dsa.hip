@@ -97,6 +97,7 @@ struct TokenScoreMeta {
     int  kiter;   /* key tiles a block */
     int  _pad;    /* explicit zeroed tail pad for AQL PassTape kernarg memcmp */
 };
+static_assert(sizeof(TokenScoreMeta) == 13 * 8 + 12 * 4, "TokenScoreMeta carries no padding");
 
 template <class CH = R4dUnchained>
 __global__ __launch_bounds__(64) void dsa_rebase_cu_kernel(const int32_t* __restrict__ cu,
@@ -794,6 +795,7 @@ struct MlaSparseMeta {
     float scale;
     int  _pad1;
 };
+static_assert(sizeof(MlaSparseMeta) == 8 * 8 + 6 * 4 + 13 * 8 + 2 * 4, "MlaSparseMeta carries no padding");
 
 __device__ __forceinline__ void mla_load16(const uint16_t* p, float out[16]) {
     if (((uintptr_t)p & 15u) == 0u) {
@@ -1000,6 +1002,8 @@ struct MlaSparseSrc {
         int  rows, bs, bs_shift, bs_mask, max_sel, max_slots;
         long long kv_p, kv_t, sl_r, sl_c, ln_s;
     };
+    static_assert(sizeof(Meta) == sizeof(r4d_lmqa::Common) + 3 * 8 + 6 * 4 + 5 * 8,
+                  "MlaSparseSrc::Meta carries no padding");
     const int32_t* row = nullptr;
     __device__ int init(const Meta& M, int r) {
         row = M.slots + (long long)r * M.sl_r;

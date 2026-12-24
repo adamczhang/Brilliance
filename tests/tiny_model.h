@@ -251,6 +251,14 @@ struct Qwen35 {
     /* At 0 or more, Matilda Quokka 1's form (`quokka`): the bare text model's names
      * (`model.layers.*`) and an f32 relay W x + b on the residual stream after this layer. */
     int64_t relay_after = -1;
+    /* With `mtp`, the release's own draft head under `mtp.`: one more full-attention layer behind a
+     * linear that joins the next token's embedding with the trunk's hidden state (rad_block_mtp_q.h).
+     * Its 2-bit projection (a recipe's `mtp.draft_head.weight`) needs `hidden` a multiple of 128. */
+    bool mtp = false;
+    /* Over 1: the head's rows of the tokens `a` to `h` are this much larger, so most of any model's
+     * probability is on a few of them, a draft head's that reads the same rows included: drafts of an
+     * untrained head are then accepted often. */
+    float favoured = 1.0f;
 };
 
 inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
@@ -276,6 +284,7 @@ inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
                              { "partial_rotary_factor", s.rotary } };
     c["full_attention_interval"] = s.interval;
     c["layer_types"] = types;
+    if (s.mtp) c["mtp_num_hidden_layers"] = 1;
     c["linear_num_key_heads"] = s.lin_k_heads;
     c["linear_num_value_heads"] = s.lin_v_heads;
     c["linear_key_head_dim"] = s.lin_k_dim;
@@ -324,11 +333,149 @@ inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
     }
     ts.push_back(noise(m + "norm.weight", { H }, r, 0.1f));
     ts.push_back(linear("lm_head.weight", s.vocab, H, r, s.head));
+    if (s.favoured != 1.0f)
+        for (int64_t i = 'a' * H; i < ('h' + 1) * H; ++i) {
+            void* at = ts.back().bytes.data();
+            rad_store_f32(at, RAD_BF16, i, s.favoured * rad_load_f32(at, RAD_BF16, i));
+        }
     if (quokka) {
         ts.push_back(noise(m + "relay.weight", { H, H }, r, std::sqrt(3.0f / (float)H), 0.0f,
                            "F32"));
         ts.push_back(noise(m + "relay.bias", { H }, r, 0.5f, 0.0f, "F32"));
     }
+    if (s.mtp) {
+        const std::string p = "mtp.layers.0.";
+        ts.push_back(linear("mtp.fc.weight", H, 2 * H, r));
+        for (const char* n : { "mtp.pre_fc_norm_hidden.weight", "mtp.pre_fc_norm_embedding.weight",
+                               "mtp.norm.weight", "mtp.layers.0.input_layernorm.weight",
+                               "mtp.layers.0.post_attention_layernorm.weight" })
+            ts.push_back(noise(n, { H }, r, 0.1f));
+        ts.push_back(linear(p + "self_attn.q_proj.weight", 2 * q, H, r));
+        ts.push_back(linear(p + "self_attn.k_proj.weight", kv, H, r));
+        ts.push_back(linear(p + "self_attn.v_proj.weight", kv, H, r));
+        ts.push_back(linear(p + "self_attn.o_proj.weight", H, q, r, s.branch));
+        ts.push_back(noise(p + "self_attn.q_norm.weight", { s.head_dim }, r, 0.1f));
+        ts.push_back(noise(p + "self_attn.k_norm.weight", { s.head_dim }, r, 0.1f));
+        ts.push_back(linear(p + "mlp.gate_proj.weight", s.ffn, H, r));
+        ts.push_back(linear(p + "mlp.up_proj.weight", s.ffn, H, r));
+        ts.push_back(linear(p + "mlp.down_proj.weight", H, s.ffn, r, s.branch));
+    }
+    return write_checkpoint(dir, c, ts);
+}
+
+/* ------------------------------------------------------------------ qwen4_exp: sparse attention */
+
+/* Qwen4-Exp (`qwen4_exp`, served by qwen4exp_fp8), plain bf16: gated attention with the sparse
+ * indexer every `interval`-th layer and gated delta nets between, routed experts and a shared one,
+ * and a gated residual connection of `hc` streams around every block. No n-gram layer and no MTP
+ * head. The one tiny model whose attention cache can stream. Where the ranks can split neither
+ * `kv_heads` nor `heads`, the ones left over hold no attention and more of the delta net (at 2 and
+ * at 4 ranks with six heads over three KV heads, for one). */
+struct Qwen4Exp {
+    int64_t layers = 4, hidden = 128, heads = 4, kv_heads = 4, head_dim = 128;
+    int64_t vocab = 320, ctx = 131072, interval = 2;
+    int64_t hc = 4, lowrank = 16;
+    int64_t experts = 12, top_k = 2, ffn = 128, ffn_shared = 512;
+    int64_t lin_k_heads = 4, lin_v_heads = 4, lin_dim = 64, conv = 4;
+    int64_t budget = 64, ratio = 4, index_heads = 2, index_dim = 128;   /* dense to budget + ratio - 1 tokens */
+    float    branch = 0.5f, head = 2.0f;        /* see Gains */
+    uint64_t seed = 41;
+};
+
+inline bool write_qwen4exp(const std::string& dir, const Qwen4Exp& s) {
+    Rng r(s.seed);
+    Json types = Json::array();
+    for (int64_t l = 0; l < s.layers; ++l)
+        types.push_back((l + 1) % s.interval == 0 ? "full_attention" : "linear_attention");
+    Json c;
+    c["architectures"] = { "Qwen4ExpForCausalLM" };
+    c["model_type"] = "qwen4_exp";
+    c["vocab_size"] = s.vocab;
+    c["hidden_size"] = s.hidden;
+    c["num_hidden_layers"] = s.layers;
+    c["num_attention_heads"] = s.heads;
+    c["num_key_value_heads"] = s.kv_heads;
+    c["head_dim"] = s.head_dim;
+    c["max_position_embeddings"] = s.ctx;
+    c["rms_norm_eps"] = 1e-6;
+    c["hidden_act"] = "silu";
+    c["rope_parameters"] = { { "rope_type", "default" }, { "rope_theta", 10000.0 },
+                             { "partial_rotary_factor", 0.25 } };
+    c["full_attention_interval"] = s.interval;
+    c["layer_types"] = types;
+    c["linear_num_key_heads"] = s.lin_k_heads;
+    c["linear_num_value_heads"] = s.lin_v_heads;
+    c["linear_key_head_dim"] = s.lin_dim;
+    c["linear_value_head_dim"] = s.lin_dim;
+    c["linear_conv_kernel_dim"] = s.conv;
+    c["output_gate_type"] = "sigmoid";
+    c["hc_count"] = s.hc;
+    c["hc_lowrank"] = s.lowrank;
+    c["num_experts"] = s.experts;
+    c["num_experts_per_tok"] = s.top_k;
+    c["moe_intermediate_size"] = s.ffn;
+    c["shared_expert_intermediate_size"] = s.ffn_shared;
+    c["indexer_budget"] = s.budget;
+    c["indexer_compress_ratio"] = s.ratio;
+    c["indexer_n_heads"] = s.index_heads;
+    c["indexer_head_dim"] = s.index_dim;
+    c["mtp_num_hidden_layers"] = 0;
+    c["tie_word_embeddings"] = false;
+    c["eos_token_id"] = (int)kEndOfText;
+
+    const int64_t H = s.hidden, HN = s.hc * H, q = s.heads * s.head_dim, kv = s.kv_heads * s.head_dim;
+    const int64_t kdim = s.lin_k_heads * s.lin_dim, vdim = s.lin_v_heads * s.lin_dim;
+    const int64_t conv_dim = 2 * kdim + vdim;
+    const std::string m = "model.language_model.";
+    std::vector<Tensor> ts;
+    auto connection = [&](const std::string& p, bool inject) {
+        /* Every norm here is an offset from 1, but the delta net's. */
+        ts.push_back(noise(p + "hc_norm.weight", { HN }, r, 0.1f));
+        ts.push_back(linear(p + "input_mix_weight_down.weight", s.lowrank, HN, r));
+        ts.push_back(linear(p + "input_mix_weight_up.weight", HN, s.lowrank, r));
+        if (inject) ts.push_back(linear(p + "block_inject_weight.weight", s.hc, HN, r));
+    };
+    ts.push_back(noise(m + "embed_tokens.weight", { s.vocab, H }, r, 1.0f));
+    for (int64_t l = 0; l < s.layers; ++l) {
+        const std::string p = m + "layers." + std::to_string(l) + ".";
+        connection(p + "attn_hyper_connection.", true);
+        if ((l + 1) % s.interval == 0) {
+            const std::string a = p + "self_attn.";
+            ts.push_back(linear(a + "q_proj.weight", 2 * q, H, r));   /* query and gate, per head */
+            ts.push_back(linear(a + "k_proj.weight", kv, H, r));
+            ts.push_back(linear(a + "v_proj.weight", kv, H, r));
+            ts.push_back(linear(a + "o_proj.weight", H, q, r, s.branch));
+            ts.push_back(noise(a + "q_norm.weight", { s.head_dim }, r, 0.1f));
+            ts.push_back(noise(a + "k_norm.weight", { s.head_dim }, r, 0.1f));
+            ts.push_back(linear(a + "indexer.index_qk_proj.weight", (s.index_heads + 1) * s.index_dim, H, r));
+            ts.push_back(noise(a + "indexer.q_layernorm.weight", { s.index_dim }, r, 0.1f));
+            ts.push_back(noise(a + "indexer.k_layernorm.weight", { s.index_dim }, r, 0.1f));
+        } else {
+            const std::string a = p + "linear_attn.";
+            ts.push_back(linear(a + "in_proj_qkv.weight", conv_dim, H, r));
+            ts.push_back(linear(a + "in_proj_z.weight", vdim, H, r));
+            ts.push_back(linear(a + "in_proj_a.weight", s.lin_v_heads, H, r));
+            ts.push_back(linear(a + "in_proj_b.weight", s.lin_v_heads, H, r));
+            ts.push_back(noise(a + "conv1d.weight", { conv_dim, 1, s.conv }, r, 0.5f));
+            ts.push_back(noise(a + "A_log", { s.lin_v_heads }, r, 1.0f, 1.0f, "F32"));
+            ts.push_back(noise(a + "dt_bias", { s.lin_v_heads }, r, 0.5f, 1.0f, "F32"));
+            ts.push_back(noise(a + "norm.weight", { s.lin_dim }, r, 0.1f, 1.0f));
+            ts.push_back(linear(a + "out_proj.weight", H, vdim, r, s.branch));
+        }
+        connection(p + "mlp_hyper_connection.", true);
+        ts.push_back(linear(p + "mlp.gate.weight", s.experts, H, r));
+        auto expert = [&](const std::string& e, int64_t width) {
+            ts.push_back(linear(e + "gate_proj.weight", width, H, r));
+            ts.push_back(linear(e + "up_proj.weight", width, H, r));
+            ts.push_back(linear(e + "down_proj.weight", H, width, r, s.branch));
+        };
+        for (int64_t e = 0; e < s.experts; ++e)
+            expert(p + "mlp.experts." + std::to_string(e) + ".", s.ffn);
+        expert(p + "mlp.shared_expert.", s.ffn_shared);
+        ts.push_back(linear(p + "mlp.shared_expert_gate.weight", 1, H, r));
+    }
+    connection(m + "hyper_connection_mixer.", false);
+    ts.push_back(linear("lm_head.weight", s.vocab, H, r, s.head));
     return write_checkpoint(dir, c, ts);
 }
 
@@ -891,8 +1038,10 @@ inline bool write_gemma4(const std::string& dir, const Gemma4& s) {
  * grouped dynamic convolution around each sublayer (a prepare and a finish half, `conv_kernel`
  * taps a group of `conv_group` channels) and a candidate selector. It ships no embedding or head:
  * it reads the target's. rad-convert merges it (--draft-model) into a container the 31B's plugin
- * serves (gemma4_bf16, under the w4a8 DFlash2 recipe). */
+ * serves (gemma4_bf16, under the w4a8 DFlash2 recipe). With `speculators` off the configuration is
+ * in the layout z-lab's checkpoints have, which the Qwen3.5 plugins read; the tensors are the same. */
 struct DFlash2 {
+    bool    speculators = true;
     int64_t layers = 2, hidden = 256, heads = 4, kv_heads = 2, head_dim = 64, ffn = 512;
     int64_t window = 64, block = 8, conv_group = 16, conv_kernel = 2, rank = 16, top_k = 16;
     int64_t vocab = 320, ctx = 4096, mask_id = 4;
@@ -955,6 +1104,22 @@ inline bool write_dflash2(const std::string& dir, const DFlash2& s) {
     c["speculators_model_type"] = "dflash2";
     c["tie_word_embeddings"] = false;
     c["transformer_layer_config"] = t;
+    if (!s.speculators) {
+        Json d;
+        d["block_size"] = s.block;
+        d["conv_group_size"] = s.conv_group;
+        d["conv_kernel_size"] = s.conv_kernel;
+        d["mask_token_id"] = s.mask_id;
+        d["selector_rank"] = s.rank;
+        d["selector_top_k"] = s.top_k;
+        d["target_layer_ids"] = s.taps;
+        c = t;
+        c["architectures"] = { "DFlash2DraftModel" };
+        c["block_size"] = s.block;
+        c["dflash_config"] = d;
+        c["dtype"] = "bfloat16";
+        c["tie_word_embeddings"] = false;
+    }
 
     /* The convolution's coefficients: a prepare and a finish half, each conv_kernel taps for every
      * group of conv_group channels. */
@@ -1217,6 +1382,126 @@ inline bool write_qwen3asr(const std::string& dir, const Qwen3Asr& s) {
     return write_checkpoint(dir, c, ts,
                             { "<|audio_start|>", "<|audio_end|>", "<|audio_pad|>", "<asr_text>" }) &&
            write_text(dir + "/processor_config.json", fe.dump(2));
+}
+
+/* ------------------------------------------------------------------ qwen3vl: pictures */
+
+/* Qwen3-VL (`qwen3_vl`, served by qwen3vl): a dense Qwen3 decoder with interleaved M-RoPE and the
+ * Qwen vision tower, two of whose blocks also feed the decoder's first layers (deepstack), so a
+ * picture gives a step both the embedding rows and the auxiliary planes. It splits over two cards.
+ * A patch is 32 pixels a side, so a few hundred patches are megabytes of input. The placeholders are
+ * specials after the tokenizer's own; a chat template that writes them is in the checkpoint. */
+enum : int32_t { kVlStart = kTokenizerSize, kVlEnd, kVlImage, kVlVideo };
+
+struct Qwen3Vl {
+    int64_t layers = 4, hidden = 128, heads = 4, kv_heads = 2, head_dim = 32, ffn = 256;
+    int64_t vocab = 320, ctx = 4096;
+    int64_t v_depth = 3, v_width = 64, v_heads = 2, v_ffn = 128, patch = 32, merge = 2, v_side = 4;
+    float    branch = 0.5f, head = 2.0f;        /* see Gains */
+    uint64_t seed = 13;
+};
+
+inline bool write_qwen3vl(const std::string& dir, const Qwen3Vl& s) {
+    Rng r(s.seed);
+    const int64_t H = s.hidden, q = s.heads * s.head_dim, kv = s.kv_heads * s.head_dim;
+    const int64_t W = s.v_width, M = s.merge * s.merge * W, half = s.head_dim / 2, sec = half / 3;
+    Json c;
+    c["architectures"] = { "Qwen3VLForConditionalGeneration" };
+    c["model_type"] = "qwen3_vl";
+    c["text_config"] = { { "model_type", "qwen3_vl_text" }, { "vocab_size", s.vocab },
+                         { "hidden_size", H }, { "intermediate_size", s.ffn },
+                         { "num_hidden_layers", s.layers }, { "num_attention_heads", s.heads },
+                         { "num_key_value_heads", s.kv_heads }, { "head_dim", s.head_dim },
+                         { "max_position_embeddings", s.ctx }, { "rms_norm_eps", 1e-6 },
+                         { "rope_theta", 5000000.0 }, { "hidden_act", "silu" },
+                         { "rope_scaling", { { "mrope_interleaved", true },
+                                             { "mrope_section", { half - 2 * sec, sec, sec } },
+                                             { "rope_type", "default" } } } };
+    c["vision_config"] = { { "model_type", "qwen3_vl" }, { "depth", s.v_depth }, { "hidden_size", W },
+                           { "num_heads", s.v_heads }, { "intermediate_size", s.v_ffn },
+                           { "patch_size", s.patch }, { "temporal_patch_size", 2 },
+                           { "in_channels", 3 }, { "spatial_merge_size", s.merge },
+                           { "out_hidden_size", H },
+                           { "num_position_embeddings", s.v_side * s.v_side },
+                           { "deepstack_visual_indexes", { 0, 1 } },
+                           { "hidden_act", "gelu_pytorch_tanh" } };
+    c["tie_word_embeddings"] = false;
+    c["vision_start_token_id"] = (int)kVlStart;
+    c["vision_end_token_id"] = (int)kVlEnd;
+    c["image_token_id"] = (int)kVlImage;
+    c["video_token_id"] = (int)kVlVideo;
+    c["eos_token_id"] = (int)kImEnd;
+
+    std::vector<Tensor> ts;
+    const std::string m = "model.language_model.", v = "model.visual.";
+    ts.push_back(noise(m + "embed_tokens.weight", { s.vocab, H }, r, 1.0f));
+    for (int64_t l = 0; l < s.layers; ++l) {
+        const std::string p = m + "layers." + std::to_string(l) + ".";
+        ts.push_back(noise(p + "input_layernorm.weight", { H }, r, 0.1f, 1.0f));
+        ts.push_back(linear(p + "self_attn.q_proj.weight", q, H, r));
+        ts.push_back(linear(p + "self_attn.k_proj.weight", kv, H, r));
+        ts.push_back(linear(p + "self_attn.v_proj.weight", kv, H, r));
+        ts.push_back(linear(p + "self_attn.o_proj.weight", H, q, r, s.branch));
+        ts.push_back(noise(p + "self_attn.q_norm.weight", { s.head_dim }, r, 0.1f, 1.0f));
+        ts.push_back(noise(p + "self_attn.k_norm.weight", { s.head_dim }, r, 0.1f, 1.0f));
+        ts.push_back(noise(p + "post_attention_layernorm.weight", { H }, r, 0.1f, 1.0f));
+        ts.push_back(linear(p + "mlp.gate_proj.weight", s.ffn, H, r));
+        ts.push_back(linear(p + "mlp.up_proj.weight", s.ffn, H, r));
+        ts.push_back(linear(p + "mlp.down_proj.weight", H, s.ffn, r, s.branch));
+    }
+    ts.push_back(noise(m + "norm.weight", { H }, r, 0.1f, 1.0f));
+    ts.push_back(linear("lm_head.weight", s.vocab, H, r, s.head));
+
+    /* A biased linear and a LayerNorm of the tower. */
+    auto lin = [&](const std::string& n, int64_t out, int64_t in, float gain = 1.0f) {
+        ts.push_back(linear(n + ".weight", out, in, r, gain));
+        ts.push_back(noise(n + ".bias", { out }, r, 0.1f));
+    };
+    auto norm = [&](const std::string& n, int64_t w) {
+        ts.push_back(noise(n + ".weight", { w }, r, 0.1f, 1.0f));
+        ts.push_back(noise(n + ".bias", { w }, r, 0.1f));
+    };
+    ts.push_back(noise(v + "patch_embed.proj.weight", { W, 3, 2, s.patch, s.patch }, r,
+                       std::sqrt(3.0f / (float)(6 * s.patch * s.patch))));
+    ts.push_back(noise(v + "patch_embed.proj.bias", { W }, r, 0.1f));
+    ts.push_back(noise(v + "pos_embed.weight", { s.v_side * s.v_side, W }, r, 0.5f));
+    for (int64_t l = 0; l < s.v_depth; ++l) {
+        const std::string p = v + "blocks." + std::to_string(l) + ".";
+        norm(p + "norm1", W);
+        lin(p + "attn.qkv", 3 * W, W);
+        lin(p + "attn.proj", W, W, s.branch);
+        norm(p + "norm2", W);
+        lin(p + "mlp.linear_fc1", s.v_ffn, W);
+        lin(p + "mlp.linear_fc2", W, s.v_ffn, s.branch);
+    }
+    norm(v + "merger.norm", W);
+    lin(v + "merger.linear_fc1", M, M);
+    lin(v + "merger.linear_fc2", H, M);
+    for (int t = 0; t < 2; ++t) {
+        const std::string p = v + "deepstack_merger_list." + std::to_string(t) + ".";
+        norm(p + "norm", M);
+        lin(p + "linear_fc1", M, M);
+        lin(p + "linear_fc2", H, M);
+    }
+
+    Json pre;
+    pre["image_processor_type"] = "Qwen2VLImageProcessorFast";
+    pre["size"] = { { "shortest_edge", 4096 }, { "longest_edge", 16777216 } };
+    pre["patch_size"] = s.patch;
+    pre["temporal_patch_size"] = 2;
+    pre["merge_size"] = s.merge;
+    pre["image_mean"] = { 0.5, 0.5, 0.5 };
+    pre["image_std"] = { 0.5, 0.5, 0.5 };
+    const char* chat =
+        "{% for m in messages %}<|im_start|>{{ m['role'] }}\n"
+        "{% if m['content'] is string %}{{ m['content'] }}{% else %}{% for p in m['content'] %}"
+        "{% if p['type'] == 'text' %}{{ p['text'] }}"
+        "{% else %}<|vision_start|><|image_pad|><|vision_end|>{% endif %}{% endfor %}{% endif %}"
+        "<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+    return write_checkpoint(dir, c, ts,
+                            { "<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>" }) &&
+           write_text(dir + "/preprocessor_config.json", pre.dump(2)) &&
+           write_text(dir + "/chat_template.jinja", chat);
 }
 
 /* ------------------------------------------------------------------ PEFT LoRA adapters */

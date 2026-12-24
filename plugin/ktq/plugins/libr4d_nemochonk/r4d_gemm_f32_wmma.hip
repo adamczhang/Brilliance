@@ -16,6 +16,7 @@
 #include "r4d_args.h"
 #include "r4d_common.h"
 #include "r4d_dt16.h"
+#include "r4d_emit.h"
 #include "r4d_plugin.h"
 
 namespace {
@@ -345,20 +346,18 @@ extern "C" int r4d_rad_nemo_gemm_nt_f32_wmma(const RadArgs* a, RadStream s) {
 
     if (tb->dtype == RAD_F32) {
         const bool b_al4 = (((uintptr_t)tb->data & 15u) == 0u) && ((b_ld & 3) == 0);
-        hipLaunchKernelGGL(nemo_gemm_nt_f32_w32_wmma_kernel, grid, dim3(kThreads), 0, (hipStream_t)s,
-                           (const uint16_t*)ta->data, (const float*)tb->data, (float*)ty->data,
-                           (int)M, (int)N, (int)K,
-                           (int64_t)a_ld, (int64_t)b_ld, (int64_t)y_ld,
-                           a_al8, b_al4);
-        return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+        return R4D_EMIT((hipStream_t)s, nemo_gemm_nt_f32_w32_wmma_kernel, grid, dim3(kThreads), 0,
+                        (const uint16_t*)ta->data, (const float*)tb->data, (float*)ty->data,
+                        (int)M, (int)N, (int)K,
+                        (int64_t)a_ld, (int64_t)b_ld, (int64_t)y_ld,
+                        a_al8, b_al4);
     }
     if (tb->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
 
     const bool b_al8 = (((uintptr_t)tb->data & 15u) == 0u) && ((b_ld & 7) == 0);
-    hipLaunchKernelGGL(nemo_gemm_nt_f32_wmma_kernel, grid, dim3(kThreads), 0, (hipStream_t)s,
-                       (const uint16_t*)ta->data, (const uint16_t*)tb->data, (float*)ty->data,
-                       (int)M, (int)N, (int)K,
-                       (int64_t)a_ld, (int64_t)b_ld, (int64_t)y_ld,
-                       a_al8, b_al8);
-    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+    return R4D_EMIT((hipStream_t)s, nemo_gemm_nt_f32_wmma_kernel, grid, dim3(kThreads), 0,
+                    (const uint16_t*)ta->data, (const uint16_t*)tb->data, (float*)ty->data,
+                    (int)M, (int)N, (int)K,
+                    (int64_t)a_ld, (int64_t)b_ld, (int64_t)y_ld,
+                    a_al8, b_al8);
 }

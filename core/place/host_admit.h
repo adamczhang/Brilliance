@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include "../device/before_start.h"
 #include "../device/host_policy.h"
 #if defined(_WIN32)
 #include "../device/host_budget.h"
@@ -28,6 +29,8 @@ constexpr int64_t kHostRamFloor = hb::kDefaultHostFloor;
 
 struct HostAdmitIn {
     int64_t avail = -1;          /* physical memory available now; -1 when unreadable */
+    int64_t taken = 0;           /* of misc's loader and system allowance, what this start has taken
+                                  * already: gone from `avail` (device/before_start.h) */
     int64_t commit_avail = -1;   /* commit room now (RAM plus page file); -1 when unreadable */
     int64_t pin_cap = -1;        /* what this process may pin for its cards; -1: no limit, 0: no room */
     int64_t pinned_now = 0;      /* what it holds pinned already (mailboxes, kernel tables) */
@@ -41,7 +44,7 @@ struct HostAdmitIn {
 struct HostAdmitOut {
     bool        ok = false;
     int64_t     peak = 0;        /* new physical footprint: pins, store, scratch and misc */
-    int64_t     left = -1;       /* available less the peak; -1 when availability is unknown */
+    int64_t     left = -1;       /* available and taken less the peak; -1 when availability is unknown */
     std::string why;             /* the refusal, or "" */
 };
 
@@ -55,7 +58,7 @@ inline std::string host_admit_gib(int64_t b) {
 #if defined(_WIN32)
 inline HostAdmitOut host_admit(const HostAdmitIn& in, hb::Cap cap) {
     hb::Snapshot machine;
-    machine.ram_avail = hb::reading(in.avail);
+    machine.ram_avail = hb::reading(in.avail < 0 ? in.avail : in.avail + in.taken);
     machine.commit_avail = hb::reading(in.commit_avail);
     machine.job_object = hb::Bytes::unbounded();
     hb::Charges claim;
@@ -70,7 +73,7 @@ inline HostAdmitOut host_admit(const HostAdmitIn& in, hb::Cap cap) {
     HostAdmitOut result;
     result.peak = claim.pins_new + claim.pageable_new + claim.misc;
     result.ok = verdict.ok;
-    if (in.avail >= 0) result.left = in.avail - result.peak;
+    if (in.avail >= 0) result.left = in.avail + in.taken - result.peak;
     if (!result.ok) result.why = hb::refusal(verdict.why, verdict.text);
     return result;
 }
@@ -101,7 +104,7 @@ inline HostAdmitOut host_admit(const HostAdmitIn& in) {
                 host_admit_gib(in.floor) + " floor cannot be shown to hold";
         return o;
     }
-    o.left = in.avail - o.peak;
+    o.left = in.avail + in.taken - o.peak;
     if (o.left < in.floor) {
         o.why = "the peak (" + host_admit_gib(in.pins) + " pinned pools, " +
                 host_admit_gib(in.ram_store) + " expert RAM, " + host_admit_gib(in.relay_scratch) +

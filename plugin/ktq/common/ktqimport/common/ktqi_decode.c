@@ -35,6 +35,7 @@ int ktqi_codebook_q(uint32_t state, int cb) {
 }
 
 static uint16_t g_mad_lut[65536];
+static float g_mad_lut_f32[65536];
 static int g_pos_tr[256];
 static int g_pos_tc[256];
 
@@ -45,6 +46,7 @@ static void ktqi_build_luts(void) {
     for (s = 0; s < 65536u; ++s) {
         const int q = (int)ktqi_mad_sum(s) - 126;
         g_mad_lut[s] = ktq_half_from_double((double)((float)q * s4));
+        g_mad_lut_f32[s] = ktq_half_to_float(g_mad_lut[s]);
     }
     for (p = 0; p < 256; ++p) ktq_pos_to_tile(p, &g_pos_tr[p], &g_pos_tc[p]);
 }
@@ -82,20 +84,21 @@ uint16_t ktqi_codebook_value(uint32_t state, int cb) {
 
 int ktqi_decode_tile(const uint32_t* words, int m, int cb, uint16_t values[256], uint16_t* states) {
     const int ka = m / 16, mask = ktqi_mask(m % 16), nw = m / 2, R = 32 * nw;
-    int i, S = 0;
+    int i, start = R - 16;
     if (!words || !values || !ktqi_rate_ok(m) || !ktqi_codebook_name(cb)) return -1;
     if (cb == KTQI_CB_MAD) ktqi_init_luts();
     for (i = 0; i < 256; ++i) {
         const int d = ka + ((mask >> (i & 15)) & 1);
-        int start, wi, o;
+        int wi, wi1, o;
         uint64_t w2;
         uint32_t st;
-        S += d;
-        start = (S - 16) % R;
-        if (start < 0) start += R;
+        start += d;
+        if (start >= R) start -= R;
         wi = start >> 5;
+        wi1 = wi + 1;
+        if (wi1 == nw) wi1 = 0;
         o = start & 31;
-        w2 = ((uint64_t)words[wi] << 32) | (uint64_t)words[(wi + 1) % nw];
+        w2 = ((uint64_t)words[wi] << 32) | (uint64_t)words[wi1];
         st = (uint32_t)((w2 >> (48 - o)) & 0xFFFFu);
         if (states) states[i] = (uint16_t)st;
         values[i] = cb == KTQI_CB_MAD ? g_mad_lut[d ? st : (st ^ salt16(i))]
@@ -151,6 +154,85 @@ static int decode_block(const KtqiView* v, int64_t b0, float* blk, float* col) {
     return 0;
 }
 
+/* Exact single-row decode for MAD: processes 128-column groups in a stack-resident 128x128 tile
+ * buffer and reduces only row j along the column Hadamard tree (bit-for-bit identical to decode_block
+ * without allocating a 128-row matrix or running full column transforms on unused rows). */
+static int decode_one_row_mad(const KtqiView* v, int64_t row0, float* out) {
+    const float inv_s128 = 0.08838834764831844055f;
+    const int64_t K = v->cols, b0 = (row0 / 128) * 128;
+    const int j = (int)(row0 - b0);
+    const int m = v->m, ka = m / 16, mask = ktqi_mask(m % 16), nw = m / 2, R = 32 * nw;
+    const int64_t rw = (K / 16) * nw;
+    uint8_t wi_tbl[256], wi1_tbl[256], sh_tbl[256], z_tbl[256];
+    float blk[128][128];
+    float su_f[128];
+    const uint16_t* su;
+    float sv;
+    int i, start = R - 16;
+    int64_t g;
+    if (!ktqi_rate_ok(m)) return -1;
+    ktqi_init_luts();
+    for (i = 0; i < 256; ++i) {
+        const int d = ka + ((mask >> (i & 15)) & 1);
+        int wi, wi1;
+        z_tbl[i] = (uint8_t)(d == 0);
+        start += d;
+        if (start >= R) start -= R;
+        wi = start >> 5;
+        wi1 = wi + 1;
+        if (wi1 == nw) wi1 = 0;
+        wi_tbl[i] = (uint8_t)wi;
+        wi1_tbl[i] = (uint8_t)wi1;
+        sh_tbl[i] = (uint8_t)(48 - (start & 31));
+    }
+    su = (v->suh1 && row0 >= v->rows / 2) ? v->suh1 : v->suh;
+    sv = ktq_half_to_float(v->svh[row0]);
+    for (g = 0; g < K; g += 128) {
+        int st, t, r, k, s, cnt;
+        for (k = 0; k < 128; ++k) su_f[k] = ktq_half_to_float(su[g + k]);
+        for (st = 0; st < 8; ++st) {
+            const uint32_t* row_rec = v->record + (b0 / 16 + st) * rw;
+            for (t = 0; t < 8; ++t) {
+                const uint32_t* words = row_rec + (g / 16 + t) * nw;
+                if (ka >= 1) {
+                    for (i = 0; i < 256; ++i) {
+                        const uint64_t w2 = ((uint64_t)words[wi_tbl[i]] << 32) | (uint64_t)words[wi1_tbl[i]];
+                        const uint32_t idx = (uint32_t)((w2 >> sh_tbl[i]) & 0xFFFFu);
+                        blk[st * 16 + g_pos_tc[i]][t * 16 + g_pos_tr[i]] = g_mad_lut_f32[idx];
+                    }
+                } else {
+                    for (i = 0; i < 256; ++i) {
+                        const uint64_t w2 = ((uint64_t)words[wi_tbl[i]] << 32) | (uint64_t)words[wi1_tbl[i]];
+                        uint32_t idx = (uint32_t)((w2 >> sh_tbl[i]) & 0xFFFFu);
+                        if (z_tbl[i]) idx ^= salt16(i);
+                        blk[st * 16 + g_pos_tc[i]][t * 16 + g_pos_tr[i]] = g_mad_lut_f32[idx];
+                    }
+                }
+            }
+        }
+        for (r = 0; r < 128; ++r) {
+            ktq_had128(blk[r], 128);
+            for (k = 0; k < 128; ++k) blk[r][k] *= su_f[k];
+        }
+        cnt = 128;
+        for (s = 0; s < 7; ++s) {
+            const int half = cnt >> 1;
+            if (!((j >> s) & 1)) {
+                for (r = 0; r < half; ++r)
+                    for (k = 0; k < 128; ++k)
+                        blk[r][k] = blk[2 * r][k] + blk[2 * r + 1][k];
+            } else {
+                for (r = 0; r < half; ++r)
+                    for (k = 0; k < 128; ++k)
+                        blk[r][k] = blk[2 * r][k] - blk[2 * r + 1][k];
+            }
+            cnt = half;
+        }
+        for (k = 0; k < 128; ++k) out[g + k] = (blk[0][k] * inv_s128) * sv;
+    }
+    return 0;
+}
+
 int ktqi_decode_rows(const KtqiView* v, int64_t row0, int64_t n, float* out) {
     float col[128];
     float* blk;
@@ -161,6 +243,7 @@ int ktqi_decode_rows(const KtqiView* v, int64_t row0, int64_t n, float* out) {
         n < 0 || n > v->rows || row0 > v->rows - n)
         return -2;
     if (n == 0) return 0;
+    if (n == 1 && v->cb == KTQI_CB_MAD) return decode_one_row_mad(v, row0, out);
     if ((uint64_t)v->cols > (uint64_t)SIZE_MAX / ((size_t)128 * sizeof *blk)) return -3;
     blk = (float*)malloc((size_t)128 * (size_t)v->cols * sizeof *blk);
     if (!blk) return -3;

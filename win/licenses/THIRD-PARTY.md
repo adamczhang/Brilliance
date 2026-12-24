@@ -276,6 +276,18 @@ Radiance v2.11.0's, byte for byte, with no notice of its own. `NOTICE`, one dire
 The source tree also keeps the fork's `data/recipes/nemochonk-flash-iq3r-s.recipe` unchanged, under
 `plugin/tp4lab`. The recipe is not in the package.
 
+The core placement controls `place-shadow-slots` and `place-turnover-floor` adapt
+the [planner and mover settings](https://github.com/Pearcenator/RadianceTP4-Lab/tree/f616a54bfd90550b3a5f205cbee4af0cbcc7a4f6)
+from a later revision of the same project under Apache-2.0. See `NOTICE`.
+
+## radiance-mesh
+
+`share\radiance-mesh\architectures\mistrallarge5.dll` and `share\radiance-mesh\kernels\libr4d_mesh.dll`,
+the second experimental plugin for NemoChonk Flash 422B, are ported from constantix's radiance-mesh
+(https://github.com/constantix/radiance-mesh, branch `feat/ml5-pp2-r212` at
+`5a03e2d0a1fb90f158ed6a696d2b247ab7fa2d9d`), Apache-2.0. The fork is based on Radiance v2.12.1. Its `LICENSE` is
+the same text as the `LICENSE` one directory up. `NOTICE`, one directory up, credits it.
+
 ## NemoSand
 
 The NemoSand component adapts RNA4219's M4-Sparse design from
@@ -293,7 +305,7 @@ https://github.com/turboderp-org/exllamav3).
 
 Since 0.4.1 the package ships `ktqi` (`share\radiance\kernels\ktqi.dll`), the KTQ / EXL3-V3 trellis
 kernels that serve keptn's Hy4-flash EXL3 files, built from keptn42's radiance-ktq
-(https://codeberg.org/keptn42/radiance-ktq, mapped sources at tag `ktq-2.12.0-r0.7.4`, `e5c733622c9eb50baf719bba44bae3d60b66697d`), Apache-2.0: `radiance-ktq.LICENSE`
+(https://codeberg.org/keptn42/radiance-ktq, mapped sources at tag `ktq-2.13.0-r0.7.7`, `9747abe5c3be30357ddd803d462affb33ec116ae`), Apache-2.0: `radiance-ktq.LICENSE`
 and its notice `radiance-ktq.NOTICE` (Copyright 2026 keptn42 and the radiance contributors; its
 routed-expert rows derive from radiance-exl3, Copyright 2026 Dylan Johnston; its decode is a
 clean-room transcription of exllamav3's EXL3 format), with exllamav3's MIT text as

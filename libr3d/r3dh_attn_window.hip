@@ -1465,12 +1465,6 @@ R3DH_WIN_DEF(512, 1) R3DH_WIN_DEF(512, 2) R3DH_WIN_DEF(512, 4)
 R3DH_WIN_DEF2(128, 16) R3DH_WIN_DEF2(512, 16)
 #undef R3DH_WIN_DEF2
 
-/* Qwen4 DFlash2 stores int8 KV. Keep the dedicated BF16 prefill fallback above. */
-int r3dh_rad_attn_window_h128_gqa8_i8(const RadArgs* a, RadStream s) {
-    return r3dh_win::launch_attn<128, 8, 2>(a, s);
-}
-int64_t r3dh_rad_attn_window_h128_scratch(const RadArgs*) { return r3dh_win::scratch_need<128>(); }
-
 /* A tree verify: the same kernel with TREE, which reads the ninth operand (spec_parent) and masks
  * each row to itself and its ancestors. The scratch is the geometry's own shared one. */
 #define R3DH_WIN_TREE_DEF(HD, G)                                                                   \

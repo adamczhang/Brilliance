@@ -268,6 +268,80 @@ TEST(the_file_is_json_written_at_boot_and_replaced_through_a_rename) {
     CHECK(bad.init(radtest::tmp_path("no/such/dir/x.json"), m, XsSnapshot{}) < 0);
 }
 
+/* One process a card: each rank counts in its own ExpertStats, a follower leaves its tally in a part
+ * and the leader writes the file. It is the file one process writes, and a part that is missing,
+ * damaged or another map's changes nothing. */
+TEST(a_jobs_parts_make_one_processs_file) {
+    /* Layer 0 is split over three ranks, layer 1 is held by all (counted on rank 0), layer 2 is a
+     * draft head only ranks 1 and 2 hold. */
+    const Ids ids = { { { 0, 1 }, { 0, 1, 2 }, {} },
+                      { { 2, 3 }, { 0, 1, 2 }, { 0, 1 } },
+                      { { 4, 5 }, { 0, 1, 2 }, { 2 } } };
+    XsMap m;
+    CHECK_OK(xs_map_build(ids, { 6, 3, 0 }, 2, &m));
+    XsSnapshot info;
+    info.model = "job";
+    ExpertStats one, job[3];
+    const std::string p1 = radtest::tmp_path("one.json"), pj = radtest::tmp_path("job.json");
+    CHECK_OK(one.init(p1, m, info));
+    for (int r = 2; r >= 0; --r) CHECK_OK(job[r].init(pj, m, info, 30.0, r));
+    for (int r = 0; r < 3; ++r)
+        for (int q = 0; q < 3; ++q) CHECK_EQ(job[r].tally(q) != nullptr, q == r && one.tally(q) != nullptr);
+
+    auto count = [&](ExpertStats& xs, int step) {
+        issued_all(xs, 3, step, 0, 2, step % 3, 7, step % 3);
+        issued_all(xs, 3, step, 1, 2, 2, 5, 5);
+        credit_all(xs, ids, 0, step, { 1, 0, step, 2, 0, 3 }, 1, 2);
+        credit_all(xs, ids, 1, step, { 4, step, 1 }, 1, 4);
+        credit_all(xs, ids, 2, step, { 1, 2, 3 }, 2, 1);
+        for (int r = 0; r < 3; ++r)
+            if (XsTally* t = xs.tally(r)) {
+                std::lock_guard<std::mutex> lk(t->mutex());
+                t->note_dropped((uint64_t)(step * 10 + r));
+            }
+    };
+    auto same = [&](bool final_) {
+        CHECK_OK(one.write(final_));
+        for (int r = 2; r >= 0; --r) CHECK_OK(job[r].write(final_));
+        Json a = Json::parse(read_file(p1), nullptr, false), b = Json::parse(read_file(pj), nullptr, false);
+        REQUIRE(a.is_object() && b.is_object());
+        for (Json* j : { &a, &b }) { (*j)["uptime_s"] = 0; (*j)["written_unix"] = 0; }
+        CHECK_EQ(a.dump(), b.dump());
+    };
+    for (int step = 0; step < 5; ++step) {
+        count(one, step);
+        for (ExpertStats& x : job) count(x, step);
+    }
+    same(false);
+
+    /* A damaged part keeps the figures read last; the next good one is read again. */
+    const std::string before = read_file(pj), part = xs_part_path(pj, 2);
+    std::string bytes = read_file(part);
+    REQUIRE(bytes.size() > 64);
+    bytes[bytes.size() - 1] ^= 1;
+    CHECK_OK(xs_write_atomic(part, bytes));
+    CHECK_OK(job[0].write(false));
+    CHECK(Json::parse(read_file(pj))["counts"].dump() == Json::parse(before)["counts"].dump());
+    CHECK_OK(xs_write_atomic(part, bytes.substr(0, 40)));
+    CHECK_OK(job[0].write(false));
+    CHECK(Json::parse(read_file(pj))["counts"].dump() == Json::parse(before)["counts"].dump());
+
+    /* The end: the leader waits for the parts marked last, and names a rank that left without one. */
+    count(one, 5);
+    for (ExpertStats& x : job) count(x, 5);
+    CHECK_OK(job[1].write(true));
+    CHECK(job[0].collect([](int r) { return r == 2; }, 60000) == std::vector<int>({ 2 }));
+    CHECK(job[0].collect([](int) { return false; }, 50) == std::vector<int>({ 2 }));
+    std::thread late([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK_OK(job[2].write(true));
+    });
+    CHECK(job[0].collect([](int) { return false; }, 60000).empty());
+    late.join();
+    same(true);
+    for (int r = 1; r < 3; ++r) CHECK(read_file(xs_part_path(pj, r)).empty());
+}
+
 /* The profile file is local data with a contract, and its tmp name is predictable. These pin
  * the loader's refusals -- a negative count (which read unsigned would wrap into a share near
  * 100%), an n_trunk_layers that truncates through int32 into exactly the "another model" match -- and
@@ -327,15 +401,17 @@ TEST(the_profile_file_and_its_tmp_name_keep_their_contracts) {
                               &out, nullptr) < 0);
     }
 
-    /* The tmp name is the destination's plus this process's PID -- public. Planted as a
-     * symlink, it must be cleared and re-created, never written through. */
+    /* Atomic writes use an exclusive unique temp name rather than following a predictable
+     * <dest>.tmp.<pid> symlink. Planted as a symlink, the victim must stay untouched and the
+     * unique temp file must be renamed onto dest without leaving any .tmp.* sibling behind. */
     const std::string victim = radtest::tmp_path("xs_victim.txt");
     if (FILE* v = std::fopen(victim.c_str(), "w")) { std::fputs("keep", v); std::fclose(v); }
     const std::string dest = radtest::tmp_path("xs_stats.json");
     const std::string tmp = dest + ".tmp." + std::to_string((long long)getpid());
     ::unlink(tmp.c_str());
     if (::symlink(victim.c_str(), tmp.c_str()) != 0) SKIP("cannot plant a symlink here");
-    CHECK_EQ(xs_write_atomic(dest, "{\"format\":\"radiance-expert-stats/1\"}\n"), RAD_OK);
+    const std::string body = "{\"format\":\"radiance-expert-stats/1\"}\n";
+    CHECK_EQ(xs_write_atomic(dest, body), RAD_OK);
     std::string kept;
     if (FILE* v = std::fopen(victim.c_str(), "r")) {
         char buf[16];
@@ -344,7 +420,23 @@ TEST(the_profile_file_and_its_tmp_name_keep_their_contracts) {
         std::fclose(v);
     }
     CHECK_EQ(kept, std::string("keep"));
-    CHECK(::access(tmp.c_str(), F_OK) != 0);   /* renamed away, not left behind */
+    std::string written;
+    if (FILE* d = std::fopen(dest.c_str(), "r")) {
+        char buf[64];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, d)) > 0) written.append(buf, n);
+        std::fclose(d);
+    }
+    CHECK_EQ(written, body);
+    ::unlink(tmp.c_str());
+    int stray_tmps = 0;
+    if (DIR* dir = ::opendir(radtest::tmpdir().c_str())) {
+        while (struct dirent* de = ::readdir(dir)) {
+            if (std::string(de->d_name).rfind("xs_stats.json.tmp.", 0) == 0) ++stray_tmps;
+        }
+        ::closedir(dir);
+    }
+    CHECK_EQ(stray_tmps, 0);   /* renamed away, not left behind */
 }
 
 RAD_TEST_MAIN()

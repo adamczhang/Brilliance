@@ -1,0 +1,33 @@
+# Brilliance profile: Hy4-flash M300, legacy text-only layout with 2,048-token prefill batches.
+# For pictures and video choose hy4-2card-m300-batch2048.
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,libavx,ktqi,spechub
+scheduler:
+  load-timeout: 1200s
+models:
+  hy4-flash:
+    model: D:/models/hf/keptn/hy4-flash-exl3/hy4-flash-exl3-v3-m300.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    placement: expert_tiered
+    host-pool-mib: 17408
+    expert-profile: hy4-expert-profile.json
+    max-model-len: 32768
+    max-num-seqs: 2
+    max-num-batched-tokens: 2048
+    checkpoint-interval: 2048
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 5
+    draft-window: fixed
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-load: on
+    draft-depth-load-from: 1
+    draft-suffix: on
+    ngram-placement: disk
+    mm-max-patches: 0
+    deterministic: true

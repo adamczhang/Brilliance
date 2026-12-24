@@ -160,7 +160,29 @@ function(brl_finalize_tests)
   # one slot. Its stop journal holds every stop step to the engine's bounds (core/util/stoplog.h:
   # 1-2 s for the loop exit, history join and stream probe), which a starved server misses.
   if(TEST engine_e2e_test)
-    set_tests_properties(engine_e2e_test PROPERTIES PROCESSORS 4)
+    set_tests_properties(engine_e2e_test PROPERTIES PROCESSORS 4 TIMEOUT 600)   # it has taken 251 s beside a full suite
+  endif()
+  # It reads the process-per-card sources; the compiler maps __FILE__ away from them.
+  # gen_replica_test reads the ABI header the same way, ppc_choose_test the shipped profiles.
+  foreach(t ppc_refusals_test gen_replica_test ppc_choose_test)
+    if(TARGET ${t})
+      target_compile_definitions(${t} PRIVATE RAD_PPC_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+    endif()
+  endforeach()
+  # The same for ppc_parity_test, whose servers are two ranks in one process or a job of two.
+  # Every shard tests/CMakeLists.txt registers, so that a new one does not keep the unit limit.
+  if(RAD_TEST_SHARDS_ppc_parity_test)
+    math(EXPR last "${RAD_TEST_SHARDS_ppc_parity_test} - 1")
+    foreach(k RANGE ${last})
+      if(TEST ppc_parity_test_shard${k})
+        set_tests_properties(ppc_parity_test_shard${k} PROPERTIES LABELS "e2e" TIMEOUT 300 PROCESSORS 4)
+        # Long concurrent requests with streamed experts and prefix restores.
+        # Eight of these at once can starve a server past the 300 s limit.
+        if(k GREATER_EQUAL 19 AND k LESS_EQUAL 27)
+          set_tests_properties(ppc_parity_test_shard${k} PROPERTIES PROCESSORS 12)
+        endif()
+      endif()
+    endforeach()
   endif()
 
   # Brilliance: hf_model_test's Windows cases start powershell.exe for each fetch, and one of them
@@ -170,6 +192,29 @@ function(brl_finalize_tests)
   if(TEST hf_model_test)
     set_tests_properties(hf_model_test PROPERTIES TIMEOUT 300)
   endif()
+endfunction()
+
+# Brilliance: no test asks the real Hugging Face or writes into a machine's model store. An engine with
+# control vectors and no file named, or a model named by its repository, fetches from HF_ENDPOINT into
+# BRILLIANCE_HF_CACHE (core/hf_model.cpp), and a developer's machine sets the second for its own models. So
+# every test of the build gets an address nothing answers and a folder of the build tree; a test with a
+# stand-in hub sets its own over them. Called once every directory has its tests (brl_windows_finalize).
+# The perf_ entries are registered by ctest itself (tests/perf_entries.cmake) and have both from RAD_TEST_ENV.
+# win/tests/tests_stay_local_test.cmake checks it.
+function(brl_keep_tests_local dir)
+  get_property(_tests DIRECTORY "${dir}" PROPERTY TESTS)
+  foreach(t ${_tests})
+    get_property(_env TEST ${t} DIRECTORY "${dir}" PROPERTY ENVIRONMENT)
+    foreach(e "HF_ENDPOINT=http://127.0.0.1:9" "BRILLIANCE_HF_CACHE=${CMAKE_BINARY_DIR}/tmp/hf-cache")
+      if(NOT "${e}" IN_LIST _env)
+        set_property(TEST ${t} DIRECTORY "${dir}" APPEND PROPERTY ENVIRONMENT "${e}")
+      endif()
+    endforeach()
+  endforeach()
+  get_property(_subs DIRECTORY "${dir}" PROPERTY SUBDIRECTORIES)
+  foreach(s ${_subs})
+    brl_keep_tests_local("${s}")
+  endforeach()
 endfunction()
 
 # Brilliance: extra rad-kbench arguments for the replay of one model fixture, kbench_model_<leaf>

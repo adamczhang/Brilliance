@@ -41,6 +41,7 @@ int convert(const std::string& ckpt, const std::vector<std::string>& args, std::
     a.insert(a.end(), args.begin(), args.end());
     std::string out;
     const int st = tiny::run(a, convert_env(env), &out);
+    std::erase(out, '\r');   /* a Windows child ends its lines with \r\n */
     if (log) *log = out;
     return st;
 }
@@ -876,6 +877,7 @@ TEST(lora_strips_wrapper_prefixes_and_scales_by_alpha) {
     std::string log;
     REQUIRE_EQ(convert(w.ckpt, { "-o", d / "merged.rad", "--recipe", w.recipe,
                                  "--lora", d / "lora.safetensors" }, &log), 0);
+    CHECK(has(log, "merged at strength 1, effective scale 2\n"));
     REQUIRE(copy_ckpt_raised(w, d / "ref", target, 0.5f * 0.25f * 2.f * 2.f));
     REQUIRE_EQ(convert(d / "ref", { "-o", d / "ref.rad", "--recipe", w.recipe }, nullptr), 0);
     RadFile m, rf;

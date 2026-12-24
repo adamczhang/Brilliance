@@ -2,8 +2,8 @@
 # Radeon AI PRO R9700s, one process a card, with the bundled DSpark drafter and adaptive draft window.
 #
 # This uses ernie55-4card-iq3rs-dspark's model and drafter with a supervisor and one process per card.
-# See ernie55-4card-ppc for how to start and stop it. The test machine validated the source-only
-# ernie55-4card-iq3rs-ppc-dspark-b32 variant, which reserves 1,120 MiB more on each card.
+# See ernie55-4card-ppc for how to start and stop it. The test machine reserved
+# 1,120 MiB more on each card.
 # In that run, each rank kept about 24.4 GiB of routed experts on its card and the rest in its own
 # pinned pool (about 0.7 GiB with drafting off). The drafter's verify widens nothing on the host.
 #
@@ -22,19 +22,20 @@
 #                                 embedding; the job pins about 33.5 GiB with the loader's own staging.
 #   expert-ram-mib: 0, weights-disk-tier: false
 #                                 nothing in ordinary RAM or read from the drive.
-#   prefix-cache-mib: (unset)     the prefix cache's host tier is not carried between processes.
+#   prefix-cache-mib: (unset)     no host tier for the prefix cache: one process a card carries it, but this
+#                                 profile was not measured with it. The prefix cache on the cards stays.
 #   expert-split: (unset)         ERNIE's port splits the routed experts by width at TP4 (every rank holds a
 #                                 quarter of each expert's columns): faster decode, slower start. Each rank
 #                                 reads about 62.7 GiB of the container, so the server is ready in about 76-80 s.
 #                                 expert-split: 128,128,128,128 gives each rank whole experts (0.4.5's split):
 #                                 ready in about 26 s (32.8 GiB read a rank), but decode about 9% slower. A/B on
 #                                 the test machine (2026-12-13, the 0.4.6 build, the speed card, two loads each,
-#                                 the -b32 layout): one request 75.1 against 68.3 tok/s; best total at 4 streams
+#                                 extra headroom): one request 75.1 against 68.3 tok/s; best total at 4 streams
 #                                 148.1 against 136.1.
 #
 # Greedy identity (2026-12-06, Brilliance 0.4.1, the golden 8 and a long prompt pair, tokens and
-# log-probabilities): byte-identical, 10 of 10, to ernie55-4card-iq3rs-dspark in one process (its -b32
-# layout), with drafting on and with it off; that compared the layouts, not drafting on against off.
+# log-probabilities): byte-identical, 10 of 10, to ernie55-4card-iq3rs-dspark in one process (with extra
+# headroom), with drafting on and with it off; that compared the layouts, not drafting on against off.
 # Drafting on against off (2026-12-13, this build): greedy wording parts at a near-tie (a prose answer
 # at its 10th token, 0.22 nat), also with BRILLIANCE_EXACT_VERIFY=1; the answers stay correct
 # (SUPPORT.md, known issue 5). For plain decoding's text, use -Draft off.
@@ -55,6 +56,8 @@ server:
   host: 127.0.0.1
   port: 8000
   kernels: libr4d_ernie55,libr4d
+  # Keep true: in one process on four cards this container hung while starting (2026-12-22, one start of one, in the
+  # HIP call that creates a stream), as another ERNIE 5.5 container had (2026-12-12, two of two). Cause unknown.
   process-per-card: true
   ppc-pin-limit-gib: 100
 scheduler:
@@ -76,7 +79,8 @@ models:
     # brilliance-fetch-template: gostar77/ernie-5.5-flash-iq8r-dspark-radiance c5ed006bd22b94e3162513807f0399b931117da0 ernie55-chat-template.jinja
     num-speculative-tokens: 7
     draft-window: adaptive
-    deterministic: true
+    # Move experts with demand. Set true for fixed placement.
+    deterministic: false
     shard-trunk: on
     shard-attn: on
     prefill-stage: on

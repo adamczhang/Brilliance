@@ -238,6 +238,38 @@ TEST(issue30_shared_process_charges_are_bounded_only_with_credible_adapter_evide
     CHECK_EQ(vram_held_call(kCap9070, kCap9070 - kHeld22, display).hidden, 1772 * MiB);
 }
 
+/* The first process of a launch that changed its shape holds a little of each card: counted once, whether
+ * the free reading has it or not. An R9700: 0.86 GiB no counter names, this rank 183 MiB, that process 190. */
+TEST(the_first_process_of_a_launch_that_changed_its_shape_is_counted) {
+    const int64_t cap = 32625 * MiB, reserve = 881 * MiB, own = 183 * MiB, first = 190 * MiB;
+    VramHolders h;
+    h.known = true;
+    h.self = own;
+    h.procs = { { 77, "radiance.exe", first } };
+    const StayedCard c{ "0000:20:00.0", first, reserve };
+    const auto with = vram_held_call(cap, cap - reserve - own - first, h);
+    const auto without = vram_held_call(cap, cap - reserve - own, h);
+    CHECK_EQ(with.hidden, (int64_t)0);
+    CHECK_EQ(without.hidden, (int64_t)0);   /* too small for the sizes to say */
+    CHECK_EQ(stayed_unseen(c, with), (int64_t)0);
+    CHECK_EQ(stayed_unseen(c, without), first);
+    /* Counted already with everything else the reading left out. */
+    h.procs.push_back({ 78, "firefox.exe", 2000 * MiB });
+    const auto display = vram_held_call(cap, cap - reserve - own, h);
+    CHECK_EQ(display.hidden, 2190 * MiB);
+    CHECK_EQ(stayed_unseen(c, display), (int64_t)0);
+    CHECK_EQ(stayed_unseen({ c.bdf, 0, reserve }, without), (int64_t)0);
+    /* The words between the two processes. */
+    const auto back = stayed_parse(stayed_text({ c, { "0000:03:00.0", 5, 6 } }) + ";junk;0000:06:00.0=7;=1/2;x=1/2z;x=-1/2");
+    REQUIRE_EQ(back.size(), (size_t)2);
+    CHECK_EQ(back[0].bdf, c.bdf);
+    CHECK_EQ(back[0].held, first);
+    CHECK_EQ(back[0].base, reserve);
+    CHECK_EQ(back[1].bdf, std::string("0000:03:00.0"));
+    CHECK_EQ(back[1].base, (int64_t)6);
+    CHECK(stayed_parse("").empty());
+}
+
 TEST(issue30_the_process_sum_is_diagnostic_and_only_the_bounded_charge_reaches_the_budget) {
     auto h = issue30_capture();
     Config cfg;

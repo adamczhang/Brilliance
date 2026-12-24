@@ -77,6 +77,15 @@ int main(int argc, char** argv) {
                 std::puts("ppc-probe total=1 cards=0 buses=3 bdfs=0000:03:00.0");
             return 0;
         }
+        // A probe with no list would show the runtime cards the operator left out.
+        if (visible.empty()) return receipt("unlisted", "-") ? 8 : 9;
+        // The second probe of a list out of order: the same cards, in rising order.
+        if (visible == "2,5" && GetFileAttributesA("probe.seen") != INVALID_FILE_ATTRIBUTES) {
+            if (!receipt("whole", visible)) return 8;
+            if (!env("FIXTURE_SLOW_WHOLE").empty()) Sleep(8000);
+            std::puts("ppc-probe total=2 cards=0,1 buses=3,9 bdfs=0000:03:00.0,0000:09:00.0");
+            return env("FIXTURE_BAD_WHOLE").empty() ? 0 : 9;
+        }
         if (!receipt("probe", visible)) return 8;
         std::puts("ppc-probe total=2 cards=0,1 buses=3,9 bdfs=0000:03:00.0,0000:09:00.0");
         return env("FIXTURE_BAD_PROBE").empty() ? 0 : 9;
@@ -93,6 +102,11 @@ int main(int argc, char** argv) {
     const auto policy = env("FIXTURE_OMP");
     if (!policy.empty() && policy != env("OMP_NUM_THREADS") + "/" + env("OMP_WAIT_POLICY") +
                                       "/" + env("KMP_BLOCKTIME") + "/" + env("KMP_LIBRARY")) return 16;
-    const auto report = job + " " + env("BRILLIANCE_PPC_SUPERVISOR") + " " + visible;
+    const auto resort = env("FIXTURE_LAST_RESORT");
+    if (!resort.empty() && resort != env("BRILLIANCE_PPC_LAST_RESORT") + "/") return 17;
+    const auto fetched = env("FIXTURE_FETCHED");
+    if (!fetched.empty() && fetched != env("BRILLIANCE_PPC_MODELS")) return 18;
+    const auto report = job + " " + env("BRILLIANCE_PPC_SUPERVISOR") + " " + visible +
+                        " " + env("BRILLIANCE_PPC_RANK_CARD");
     return receipt("rank" + rank, report) ? 0 : 13;
 }

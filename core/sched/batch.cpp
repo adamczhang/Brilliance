@@ -9,6 +9,7 @@
 #include "device/device.h"
 #include "kvstream/bind.h"
 #include "util/simd.h"
+#include "ppc/refusals.h"   /* Brilliance: what process-per-card refuses */
 #include "rad_reasoning_rows.h"
 
 #include <algorithm>
@@ -1748,7 +1749,9 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
      * such entry gives one row, so the step is scored only when they account for all n_out: a
      * mid-prefill chunk's KLD rows or an entry's own hidden rows still need the lm_head. */
     int32_t score_only = 0;
-    if (n_out > 0 && n_dout == 0 && !plan.draft_pass && ranks_.size() == 1 &&
+    /* Brilliance: `tp`, not this process's ranks -- a process-per-card job's leader holds one rank of
+     * several, and the head table's other rows are on the other cards. */
+    if (n_out > 0 && n_dout == 0 && !plan.draft_pass && ranks_.size() == 1 && cfg_.tp <= 1 &&
         prog_->score_hidden != RAD_NULL_HANDLE && prog_->score_table != RAD_NULL_HANDLE) {
         int64_t scored = 0;
         for (const StepEntry& e : plan.e)
@@ -1950,6 +1953,7 @@ struct SpanHdr {
     int64_t  n_seq, n_tok;
     uint64_t lead_dev0, lead_span, lead_kv, lead_kvmax;
     int64_t  dev_bytes, n_kvmax, batch_bytes, kv_bytes;
+    int64_t  n_reasoning;      /* a byte a token row when the step has reasoning rows, else 0 */
 };
 }  /* namespace */
 
@@ -1958,7 +1962,7 @@ int BatchBuilder::span_record(std::vector<uint8_t>* out) const {
     const Out& o = out_[out_last_];
     if (o.batch.empty() || o.kv.empty()) return RAD_E_STATE;
     const RadBatch& B = o.batch[0];
-    if (B.enc != 0) return RAD_E_UNSUPPORTED;   /* an encoder pass is refused under PPC (media) */
+    if (B.enc != 0) return RAD_E_STATE;   /* an encoder pass crosses by encoder_record */
     SpanHdr h{};
     h.magic = kSpanMagic;
     h.build = builds_;
@@ -1981,9 +1985,10 @@ int BatchBuilder::span_record(std::vector<uint8_t>* out) const {
     h.n_kvmax = B.kv_used_max_h ? (int64_t)o.kv_used_max_h.size() : 0;
     h.batch_bytes = (int64_t)sizeof(RadBatch);
     h.kv_bytes = (int64_t)sizeof(RadKVGroupBatch);
+    h.n_reasoning = o.reasoning_live ? B.n_tok : 0;
     const size_t n = sizeof h + sizeof(RadBatch) + o.kv[0].size() * sizeof(RadKVGroupBatch) +
                      (size_t)h.n_kvmax * sizeof(int32_t) + derived_.size() * sizeof(int64_t) +
-                     (size_t)h.used;
+                     o.kv[0].size() * sizeof(int64_t) + (size_t)h.used + (size_t)h.n_reasoning;
     out->resize(n);
     uint8_t* p = out->data();
     auto put = [&](const void* src, size_t k) { if (k) std::memcpy(p, src, k); p += k; };
@@ -1992,7 +1997,90 @@ int BatchBuilder::span_record(std::vector<uint8_t>* out) const {
     put(o.kv[0].data(), o.kv[0].size() * sizeof(RadKVGroupBatch));
     put(o.kv_used_max_h.data(), (size_t)h.n_kvmax * sizeof(int32_t));
     for (const Derived& d : derived_) { const int64_t v = d.produced; put(&v, sizeof v); }
+    /* What this build decided of each streamed group's ring; the view itself is each rank's own. */
+    for (const RadKVGroupBatch& g : o.kv[0]) { const int64_t v = g.stream ? g.stream->covered : 0; put(&v, sizeof v); }
     put(ring_.host + last_off_, (size_t)h.used);
+    put(o.reasoning.data(), (size_t)h.n_reasoning);
+    return RAD_OK;
+}
+
+/* ---- the media of a build, for a follower */
+std::vector<BatchBuilder::MediaPiece> BatchBuilder::media_pieces() const {
+    std::vector<MediaPiece> out;
+    if (!mm_on_ || out_last_ < 0 || out_[out_last_].batch.empty()) return out;
+    const RadBatch& B = out_[out_last_].batch[0];
+    if (B.enc != 0) {
+        const int64_t w = (int64_t)sizeof(int32_t);
+        const RadEncoderDecl& e = (uint32_t)B.enc & prog_->audio_encoder.modalities ? prog_->audio_encoder
+                                                                                    : prog_->encoder;
+        out.push_back({ ppc::kRowsEncPixels, enc_pix_host_,
+                        B.enc_n_patch * e.patch_dim * (int64_t)sizeof(uint16_t), 0 });
+        out.push_back({ ppc::kRowsEncCoords, enc_coord_host_, 4 * B.enc_n_patch * w, 0 });
+        out.push_back({ ppc::kRowsEncBounds, enc_cu_host_, (B.enc_n_seg + 1) * w, 0 });
+        out.push_back({ ppc::kRowsEncSegH, enc_seg_h_host_.data(), B.enc_n_seg * w, 0 });
+        out.push_back({ ppc::kRowsEncSegW, enc_seg_w_host_.data(), B.enc_n_seg * w, 0 });
+    } else if (B.n_mm_rows > 0) {
+        const int64_t row = n_embd_ * (int64_t)sizeof(uint16_t);
+        for (int32_t tap = 0; tap < mm_aux_count_; ++tap) {
+            const int64_t at = (int64_t)(tap + 1) * mm_plane_ * row;
+            out.push_back({ ppc::kRowsMmPlanes, reinterpret_cast<const char*>(mm_host_) + at,
+                            B.n_mm_rows * row, at });
+        }
+    }
+    return out;
+}
+
+char* BatchBuilder::media_dst(uint32_t to, int64_t* room, int* st) {
+    *room = 0;
+    *st = RAD_OK;
+    if (!mm_on_) { *st = RAD_E_STATE; return nullptr; }
+    if (to == ppc::kRowsMmPlanes) {
+        if (mm_ev_live_) {
+            for (const RadEvent ev : mm_ev_)
+                if ((*st = rad_event_sync(ev)) < 0) return nullptr;
+            mm_ev_live_ = false;
+        }
+        *room = (int64_t)(1 + mm_aux_count_) * mm_plane_ * n_embd_ * (int64_t)sizeof(uint16_t);
+        return reinterpret_cast<char*>(mm_host_);
+    }
+    if (enc_up_live_) {
+        if ((*st = rad_stream_sync(ranks_[0].stream)) < 0) return nullptr;
+        enc_up_live_ = false;
+    }
+    const int64_t w = (int64_t)sizeof(int32_t);
+    switch (to) {
+    case ppc::kRowsEncPixels:
+        *room = enc_pix_elems_ * (int64_t)sizeof(uint16_t);
+        return reinterpret_cast<char*>(enc_pix_host_);
+    case ppc::kRowsEncCoords:
+        *room = 4 * enc_patches_ * w;
+        return reinterpret_cast<char*>(enc_coord_host_);
+    case ppc::kRowsEncBounds:
+        *room = (enc_segs_ + 1) * w;
+        return reinterpret_cast<char*>(enc_cu_host_);
+    case ppc::kRowsEncSegH:
+    case ppc::kRowsEncSegW: {
+        std::vector<int32_t>& v = to == ppc::kRowsEncSegH ? enc_seg_h_host_ : enc_seg_w_host_;
+        v.resize((size_t)enc_segs_);
+        *room = enc_segs_ * w;
+        return reinterpret_cast<char*>(v.data());
+    }
+    default: break;
+    }
+    *st = RAD_E_STATE;
+    return nullptr;
+}
+
+int BatchBuilder::encoder_record(ppc::SecEncoder* out) const {
+    if (out_last_ < 0 || out_[out_last_].batch.empty()) return RAD_E_STATE;
+    const RadBatch& B = out_[out_last_].batch[0];
+    if (B.enc == 0) return RAD_E_STATE;
+    *out = ppc::SecEncoder{};
+    out->step = B.step;
+    out->enc = B.enc;
+    out->n_patch = B.enc_n_patch;
+    out->n_seg = B.enc_n_seg;
+    out->max_seg = B.enc_max_seg;
     return RAD_OK;
 }
 
@@ -2018,7 +2106,9 @@ const RadBatch* BatchBuilder::apply_span(const uint8_t* rec, int64_t bytes, uint
         return fail("a SPAN section whose span does not fit this rank's ring");
     const int64_t want = (int64_t)sizeof h + (int64_t)sizeof(RadBatch) +
                          h.n_kv * (int64_t)sizeof(RadKVGroupBatch) + h.n_kvmax * 4 +
-                         h.n_derived * 8 + h.used;
+                         h.n_derived * 8 + h.n_kv * 8 + h.used + h.n_reasoning;
+    if (h.n_reasoning < 0 || h.n_reasoning > (reasoning_rows_on_ ? max_tok_ : 0))
+        return fail("the leader's reasoning rows do not fit this rank's program");
     if (bytes != want) return fail("a SPAN section of the wrong length");
     const uint8_t* p = rec + sizeof h;
     RadBatch B;
@@ -2034,6 +2124,8 @@ const RadBatch* BatchBuilder::apply_span(const uint8_t* rec, int64_t bytes, uint
     if (h.n_kvmax) std::memcpy(o.kv_used_max_h.data(), p, (size_t)h.n_kvmax * 4);
     p += (size_t)h.n_kvmax * 4;
     for (Derived& d : derived_) { std::memcpy(&d.produced, p, 8); p += 8; }
+    const uint8_t* const covered = p;
+    p += (size_t)h.n_kv * 8;
 
     /* The span, at the leader's ring offset: the ring is the same size and the leader reserved
      * from the same head, so the same flights clash. */
@@ -2043,6 +2135,8 @@ const RadBatch* BatchBuilder::apply_span(const uint8_t* rec, int64_t bytes, uint
         return fail(fmt("the span at %lld could not be placed in this rank's ring", (long long)h.off));
     char* const span = ring_.host + off;
     std::memcpy(span, p, (size_t)h.used);
+    if (h.n_reasoning) std::memcpy(o.reasoning.data(), p + h.used, (size_t)h.n_reasoning);
+    o.reasoning_live = h.n_reasoning > 0;
     carve(set_, span);
     const RankIO& io = ranks_[0];
     const RadCopyRange* rng = reinterpret_cast<const RadCopyRange*>(span + h.rng_at);
@@ -2089,21 +2183,43 @@ const RadBatch* BatchBuilder::apply_span(const uint8_t* rec, int64_t bytes, uint
     REL(checkpoint_slot); REL(draft_out_ids); REL(rope_pos); REL(mm_rows); REL(plugin_words);
     REL(plugin_cu); REL(plugin_words_h); REL(plugin_cu_h); REL(positions_h); REL(bidi_row);
     REL(bidi_n); REL(bidi_seq); REL(bidi_used); REL(anchor_rows); REL(ckpt_cu); REL(vl_mask);
-    REL(prefill_tail_h);
+    REL(prefill_tail_h); REL(mm_cu);
 #undef REL
-    /* What PPC-1 does not carry: media rows and towers, generators. */
-    if (B.mm_embd || B.enc_pixels || B.enc_coord || B.enc_cu || B.enc_seg_h || B.enc_seg_w ||
-        B.gen_b || B.agen_b || B.vgen_b || B.sgen_b)
-        return fail("the leader's batch carries media or generator inputs, which PPC-1 does not carry");
-    for (int k = 0; k < B.n_mm_aux && k < RAD_ENCODER_MAX_AUX; ++k)
-        if (B.mm_aux[k]) return fail("the leader's batch carries media rows");
-    for (RadKVGroupBatch& g : kv) {
+    if (B.enc_pixels || B.enc_coord || B.enc_cu || B.enc_seg_h || B.enc_seg_w || B.gen_b || B.agen_b ||
+        B.vgen_b || B.sgen_b)
+        return fail("a SPAN section of an encoder or generator pass (an internal fault)");
+    B.mm_embd = nullptr;
+    std::fill(std::begin(B.mm_aux), std::end(B.mm_aux), nullptr);
+    if (B.n_mm_rows > 0) {
+        /* The step's encoder rows, as build() gives them to a rank other than the first: zeros, so
+         * the vocabulary reduction counts each row once, and the auxiliary planes, which media_dst
+         * holds by now. */
+        if (!mm_on_ || B.n_mm_rows > mm_plane_ || B.n_mm_aux != mm_aux_count_)
+            return fail("the leader's encoder rows do not fit this rank's program");
+        const int64_t row = n_embd_ * (int64_t)sizeof(uint16_t), n = B.n_mm_rows * row;
+        char* const dev = static_cast<char*>(mm_dev_[0]);
+        mm_ev_live_ = true;
+        st = rad_memset_async(dev, 0, n, io.stream);
+        for (int32_t tap = 0; tap < mm_aux_count_ && st >= 0; ++tap) {
+            const int64_t at = (int64_t)(tap + 1) * mm_plane_ * row;
+            st = rad_memcpy_async(dev + at, reinterpret_cast<const char*>(mm_host_) + at, n, io.stream);
+            B.mm_aux[tap] = dev + at;
+        }
+        if (st >= 0) st = rad_event_record(mm_ev_[0], io.stream);
+        if (st < 0) return fail(fmt("the encoder rows' upload failed: %s", rad_strerror(st)));
+        B.mm_embd = dev;
+    }
+    for (size_t gi = 0; gi < kv.size(); ++gi) {
+        RadKVGroupBatch& g = kv[gi];
         g.slot_mapping = (int32_t*)rel(g.slot_mapping, "kv.slot_mapping");
         g.block_table  = (int32_t*)rel(g.block_table, "kv.block_table");
         g.seqused      = (int32_t*)rel(g.seqused, "kv.seqused");
         g.state_index  = (int32_t*)rel(g.state_index, "kv.state_index");
         g.seqused_h    = (const int32_t*)rel(g.seqused_h, "kv.seqused_h");
-        if (g.stream) return fail("the leader's batch streams a KV group, which PPC-1 does not carry");
+        /* This rank's own ring and mirror, as build() binds them; null where it holds none. */
+        g.stream = kvstream_step_view(&o.stream[0][gi], io.kv_streams ? io.kv_streams[gi] : nullptr, true,
+                                      nullptr, nullptr);
+        if (g.stream) std::memcpy(&o.stream[0][gi].covered, covered + gi * 8, 8);
     }
     if (!bad.empty()) return fail(fmt("the leader's '%s' points outside its slab and span", bad.c_str()));
     B.kv = (uintptr_t)B.kv == (uintptr_t)h.lead_kv ? kv.data() : nullptr;
@@ -2165,6 +2281,14 @@ AdvanceArgs BatchBuilder::advance_args(int rank) const {
     a.parent_off = last_tree_ ? off(s.d_parent) : -1;
     a.row_pitch = (int32_t)max_seqs_;
     a.grp_off  = off(s.d_grp);
+    /* The serial head's shape, which only the draft passes' modes read (ADV_HIST, ADV_ROUND). From
+     * the rank's own program, so a process-per-card follower, which has this builder's replica and
+     * no scheduler, places the head's rows as rank 0 does. */
+    if (const Program* p = ranks_[(size_t)rank].prog;
+        p && p->drafter.kind == RAD_DRAFT_SERIAL && p->drafter_shared_kv) {
+        a.shared_kv = 1;
+        a.rot_shift = p->drafter_pos_offset;
+    }
     if (mm_on_) {
         a.rope_off   = off(s.d_rope);
         a.rope_pitch = (int32_t)last_n_tok_;
@@ -2291,6 +2415,52 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
     uploads.handoff();  // run_encodes takes all local streams on a non-null return.
 #endif
     return &o.batch[0];
+}
+
+/* build_encoder's batch on a follower, from the staging media_dst filled. */
+const RadBatch* BatchBuilder::apply_encoder(const ppc::SecEncoder& e, std::string* why) {
+    auto fail = [&](const std::string& w) -> const RadBatch* {
+        if (why) *why = w;
+        return nullptr;
+    };
+    if (!mm_on_ || ranks_.size() != 1) return fail("this rank's program has no encoder");
+    const RadEncoderDecl& enc = (uint32_t)e.enc & prog_->audio_encoder.modalities ? prog_->audio_encoder
+                                                                                  : prog_->encoder;
+    if (e.enc == 0 || ((uint32_t)e.enc & ~enc.modalities) || e.n_patch <= 0 || e.n_patch > enc.max_patches ||
+        e.n_seg <= 0 || e.n_seg > enc_segs_ || (int64_t)enc_seg_h_host_.size() < e.n_seg ||
+        (int64_t)enc_seg_w_host_.size() < e.n_seg || enc_cu_host_[e.n_seg] != e.n_patch)
+        return fail("the leader's encoder pass does not fit this rank's program");
+    const RadStream stream = ranks_[0].stream;
+    const int64_t w = (int64_t)sizeof(int32_t);
+    enc_up_live_ = true;
+    int st = rad_memcpy_async(enc_pix_dev_[0], enc_pix_host_,
+                              e.n_patch * enc.patch_dim * (int64_t)sizeof(uint16_t), stream);
+    if (st >= 0) st = rad_memcpy_async(enc_coord_dev_[0], enc_coord_host_, 4 * e.n_patch * w, stream);
+    if (st >= 0) st = rad_memcpy_async(enc_cu_dev_[0], enc_cu_host_, (e.n_seg + 1) * w, stream);
+    if (st < 0) return fail(fmt("the encoder pass's upload failed: %s", rad_strerror(st)));
+    Out& o = out_[out_next_];
+    if (o.batch.empty() || o.kv.empty()) return fail("this rank's builder has no batch slot");
+    o.has_seqs = false;
+    o.seqs.clear();
+    o.reasoning_live = false;
+    RadBatch& B = o.batch[0];
+    B = RadBatch{};
+    B.phase = RAD_PHASE_PREFILL;
+    B.step = e.step;
+    B.n_kv_groups = (int)o.kv[0].size();
+    B.kv = o.kv[0].data();
+    B.enc = e.enc;
+    B.enc_n_patch = e.n_patch;
+    B.enc_pixels = enc_pix_dev_[0];
+    B.enc_coord = static_cast<const int32_t*>(enc_coord_dev_[0]);
+    B.enc_n_seg = e.n_seg;
+    B.enc_cu = static_cast<const int32_t*>(enc_cu_dev_[0]);
+    B.enc_max_seg = e.max_seg;
+    B.enc_seg_h = enc_seg_h_host_.data();
+    B.enc_seg_w = enc_seg_w_host_.data();
+    out_last_ = out_next_;
+    out_next_ = (out_next_ + 1) % kOut;
+    return &B;
 }
 
 }  /* namespace rad */

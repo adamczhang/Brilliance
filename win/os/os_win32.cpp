@@ -181,6 +181,13 @@ File& File::operator=(File&& o) noexcept {
     return *this;
 }
 
+// Whether a handle opened with FILE_FLAG_OPEN_REPARSE_POINT is a symbolic link or a junction itself.
+static bool is_link(HANDLE h) {
+    FILE_ATTRIBUTE_TAG_INFO t{};
+    return GetFileInformationByHandleEx(h, FileAttributeTagInfo, &t, sizeof t) &&
+           (t.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(t.ReparseTag);
+}
+
 File File::open(const std::string& path, unsigned flags) {
     File f;
     DWORD access = 0;
@@ -199,6 +206,7 @@ File File::open(const std::string& path, unsigned flags) {
     if (flags & DeleteOnClose) attrs |= FILE_FLAG_DELETE_ON_CLOSE;
     if (flags & Random) attrs |= FILE_FLAG_RANDOM_ACCESS;
     if (flags & Sequential) attrs |= FILE_FLAG_SEQUENTIAL_SCAN;
+    if (flags & NoFollow) attrs |= FILE_FLAG_OPEN_REPARSE_POINT;
 
     OwnerOnlySd sd(false);
     HANDLE h = CreateFileW(widen(path).c_str(), access,
@@ -206,6 +214,11 @@ File File::open(const std::string& path, unsigned flags) {
                            (flags & Private) ? sd.get() : nullptr, disp, attrs, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         fail();
+        return f;
+    }
+    if ((flags & NoFollow) && is_link(h)) {
+        CloseHandle(h);
+        errno = ELOOP;
         return f;
     }
     f.h_ = h;
@@ -761,12 +774,7 @@ int create_private_fd(const std::string& path) {
     return fd;
 }
 
-bool owner_only_file(int fd) {
-    const HANDLE h = (HANDLE)_get_osfhandle(fd);
-    if (h == INVALID_HANDLE_VALUE) {
-        errno = EBADF;
-        return false;
-    }
+static bool owner_only_handle(HANDLE h) {
     PSID owner = nullptr;
     PACL dacl = nullptr;
     PSECURITY_DESCRIPTOR sd = nullptr;
@@ -842,6 +850,15 @@ bool owner_only_file(int fd) {
         return false;
     }
     return true;
+}
+
+bool owner_only_file(int fd) {
+    const HANDLE h = (HANDLE)_get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return false;
+    }
+    return owner_only_handle(h);
 }
 
 void futex_wait(volatile uint32_t* addr, uint32_t v, long ms) {
@@ -1131,17 +1148,25 @@ namespace rad::os {
 int open_shared_fd(const std::string& path, bool write, bool create) {
     const std::wstring w = widen(path);
     const DWORD access = GENERIC_READ | (write ? GENERIC_WRITE : 0);
+    OwnerOnlySd sd(false);
+    if (create && !sd.get()) return fail(GetLastError());
     HANDLE h = INVALID_HANDLE_VALUE;
     for (int tries = 0;; ++tries) {
         h = CreateFileW(w.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                        nullptr, create ? OPEN_ALWAYS : OPEN_EXISTING,
-                        create ? FILE_ATTRIBUTE_TEMPORARY : FILE_ATTRIBUTE_NORMAL, nullptr);
+                        create ? sd.get() : nullptr, create ? OPEN_ALWAYS : OPEN_EXISTING,
+                        (create ? FILE_ATTRIBUTE_TEMPORARY : FILE_ATTRIBUTE_NORMAL) |
+                            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (h != INVALID_HANDLE_VALUE) break;
         const DWORD e = GetLastError();
         // STATUS_DELETE_PENDING arrives as ERROR_ACCESS_DENIED: a file deleted without POSIX
         // semantics, at its name until the last handle on it closes (os.h). 40 x 50 ms.
         if (!create || e != ERROR_ACCESS_DENIED || tries >= 40) return fail(e);
         Sleep(50);
+    }
+    if (is_link(h)) {
+        CloseHandle(h);
+        errno = ELOOP;
+        return -1;
     }
     const int fd = _open_osfhandle((intptr_t)h, (write ? _O_RDWR : _O_RDONLY) | _O_BINARY | _O_NOINHERIT);
     if (fd < 0) {
@@ -1238,6 +1263,31 @@ bool stamp_of(HANDLE h, FileStamp* out) {
     return true;
 }
 }   // namespace
+
+static bool owned_regular_handle(HANDLE h, uint64_t* device, uint64_t* inode) {
+    FileStamp st;
+    if (!stamp_of(h, &st)) return false;
+    DWORD fs = 0;
+    const bool no_acls = GetVolumeInformationByHandleW(h, nullptr, 0, nullptr, nullptr, &fs, nullptr, 0) &&
+                         !(fs & FILE_PERSISTENT_ACLS);
+    if (!no_acls && !owner_only_handle(h)) return false;
+    if (device) *device = st.device;
+    if (inode) *inode = st.inode;
+    return true;
+}
+
+bool File::owned_regular(uint64_t* device, uint64_t* inode) const {
+    if (!h_) {
+        errno = EBADF;
+        return false;
+    }
+    return owned_regular_handle((HANDLE)h_, device, inode);
+}
+
+bool owned_regular_fd(int fd) {
+    const HANDLE h = brl::osfhandle(fd);
+    return h != INVALID_HANDLE_VALUE && owned_regular_handle(h, nullptr, nullptr);
+}
 
 bool file_stamp_fd(int fd, FileStamp* out) {
     const HANDLE h = brl::osfhandle(fd);
@@ -1739,9 +1789,22 @@ std::string reload_event_name(long long pid, bool global) {
     return std::string(global ? "Global\\" : "Local\\") + "Brilliance-Reload-" + std::to_string(pid);
 }
 
+bool ask_reload(long long pid) {
+    for (const bool global : { true, false })
+        if (HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, widen(reload_event_name(pid, global)).c_str())) {
+            const bool set = SetEvent(ev) != 0;
+            CloseHandle(ev);
+            return set;
+        }
+    return false;
+}
+
 void on_reload(void (*fn)(int sig)) {
     static std::atomic<bool> started{false};
-    if (!fn || started.exchange(true)) return;
+    static std::atomic<void (*)(int)> now{nullptr};
+    if (!fn) return;
+    now.store(fn);
+    if (started.exchange(true)) return;
     // Global first, so a service in session 0 can be reached from an administrator's console;
     // creating a Global name needs SeCreateGlobalPrivilege, which a service has and a user's console
     // process does not, so a console server falls back to its session's Local name. Auto-reset: one
@@ -1750,10 +1813,10 @@ void on_reload(void (*fn)(int sig)) {
     HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, widen(reload_event_name(pid, true)).c_str());
     if (!ev) ev = CreateEventW(nullptr, FALSE, FALSE, widen(reload_event_name(pid, false)).c_str());
     if (!ev) return;
-    std::thread([ev, fn] {
+    std::thread([ev] {
         for (;;) {
             if (WaitForSingleObject(ev, INFINITE) != WAIT_OBJECT_0) return;
-            fn(1 /* SIGHUP's number on Linux */);
+            now.load()(1 /* SIGHUP's number on Linux */);
         }
     }).detach();
 }

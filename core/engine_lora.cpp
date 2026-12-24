@@ -4,7 +4,9 @@
  * A load packs the adapter for each rank (lora::load_adapter, host only), refuses a module no rank
  * placed, copies each rank's bytes into the slot on a stream of its own, waits, and only then
  * publishes the name. A request can name the adapter only after the publish, so no step reads a
- * slot while it is written.
+ * slot while it is written. In a process-per-card job each process packs and copies its own rank's
+ * share: at startup every rank loads the same adapters together, and while serving the leader asks
+ * the followers (lora_ask) and publishes once every one has answered.
  *
  * A generator keeps its adapter files in a library instead (--lora, --lora-dir, the load
  * endpoint), and a slot holds one combination of them at given strengths, named by the
@@ -14,6 +16,10 @@
 #include "engine_hostmem.h"
 #include "lora/library.h"
 #include "lora/lora.h"
+#include "ppc/ctl.h"
+#include "ppc/life.h"
+#include "ppc/rows.h"
+#include "ppc/wire.h"
 #include "rad_plugin.h"
 
 #include "util/json.h"
@@ -36,11 +42,18 @@ namespace {
  * with the flag that does. */
 int read_targets(const std::string& dir, std::set<std::string>* out, std::string* err) {
     const std::string path = dir + "/adapter_config.json";
-    std::ifstream f(path);
-    if (!f) { *err = "cannot read " + path; return RAD_E_NOTFOUND; }
-    Json j;
-    try { f >> j; } catch (const std::exception& e) {
-        *err = path + ": " + e.what();
+    std::string text;
+    const int rrc = read_text_file(path, text, kMaxContainerFile);
+    if (rrc == RAD_E_FORMAT) { *err = path + ": exceeds maximum container file size"; return RAD_E_INVAL; }
+    if (rrc != RAD_OK) { *err = "cannot read " + path; return RAD_E_NOTFOUND; }
+    bool over = false, deep = false;
+    const Json j = Json::parse_container(text, &over, &deep);
+    if (over || deep) {
+        *err = path + ": " + Json::bound_why(over, deep);
+        return RAD_E_INVAL;
+    }
+    if (j.is_discarded() || !j.is_object()) {
+        *err = path + ": not a valid JSON object";
         return RAD_E_INVAL;
     }
     const auto it = j.find("target_modules");
@@ -127,8 +140,9 @@ int Engine::lora_start() {
                 cfg_.lora.slots(), cfg_.lora.adapters.size());
         return RAD_E_INVAL;
     }
-    size_t n_sites = 0;
-    for (const auto& r : ranks_) n_sites += r->program.lora_sites.size();
+    int64_t n_sites = 0;
+    for (const auto& r : ranks_) n_sites += (int64_t)r->program.lora_sites.size();
+    if (ppc_) RAD_TRY(ppc_->agree_sum("lora.sites", n_sites, &n_sites));
     if (n_sites == 0) {
         std::string t;
         for (const std::string& x : lora_targets_) t += (t.empty() ? "" : ",") + x;
@@ -144,6 +158,18 @@ int Engine::lora_start() {
             for (const lora::Site& site : r->lora_sites)
                 for (const lora::SiteSource& src : site.sources)
                     if (src.targeted) carried.insert(src.module.substr(src.module.rfind('.') + 1));
+        if (ppc_) {
+            /* Every rank has the same targets, in the same order. */
+            std::vector<char> mine, all(lora_targets_.size() * (size_t)cfg_.tp);
+            for (const std::string& x : lora_targets_) mine.push_back(carried.count(x) != 0);
+            RAD_TRY(ppc_->agree_all("lora.targets", mine.data(), (int64_t)mine.size(), all.data()));
+            size_t i = 0;
+            for (const std::string& x : lora_targets_) {
+                for (size_t q = 0; q < (size_t)cfg_.tp; ++q)
+                    if (all[q * mine.size() + i]) carried.insert(x);
+                ++i;
+            }
+        }
         for (const std::string& x : lora_targets_)
             if (!carried.count(x)) {
                 RAD_ERR("lora: the target module '%s' is no trunk linear of this model, so no "
@@ -172,12 +198,14 @@ int Engine::lora_start() {
             slot_bytes += 2 * p.R * p.K + 2 * p.N * p.R + 4 * p.N + 4 * p.R;
         std::string t;
         for (const std::string& x : lora_targets_) t += (t.empty() ? "" : ",") + x;
-        RAD_INFO("lora: %zu GEMMs over %zu weights carry adapters on rank 0 (%s); %d slots of rank "
-                 "%d, %s a slot, %s on the card", P.lora_sites.size(), P.lora_pools.size(), t.c_str(),
+        RAD_INFO("lora: %zu GEMMs over %zu weights carry adapters on rank %d (%s); %d slots of rank "
+                 "%d, %s a slot, %s on the card", P.lora_sites.size(), P.lora_pools.size(),
+                 ranks_[0]->index, t.c_str(),
                  cfg_.lora.slots(), cfg_.lora.rank(lora_gen_), humanb(slot_bytes).c_str(),
                  humanb(slot_bytes * cfg_.lora.slots()).c_str());
     }
     if (lora_gen_) return gen_lora_start();
+    if (ppc_) RAD_TRY(lora_gather_modules());
     for (const auto& [name, dir] : cfg_.lora.adapters) {
         std::string err;
         const int s = lora_load(name, dir, &err);
@@ -186,16 +214,137 @@ int Engine::lora_start() {
             return s;
         }
     }
+    lora_started_ = true;
     return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ one process a card */
+
+/* The modules any rank of the job carries adapters on, so that this process can tell a module no
+ * rank placed (lora::check_placed) from one another card holds. Kept only when the ranks differ. */
+int Engine::lora_gather_modules() {
+    std::set<uint64_t> mine;
+    for (const lora::Site& site : ranks_[0]->lora_sites)
+        for (const lora::SiteSource& src : site.sources)
+            if (src.targeted) mine.insert(ppc::fnv1a(src.module.data(), src.module.size()));
+    std::vector<uint64_t> v(mine.begin(), mine.end());
+    const uint64_t h = ppc::fnv1a(v.data(), v.size() * sizeof(uint64_t));
+    std::vector<uint64_t> hs((size_t)cfg_.tp);
+    RAD_TRY(ppc_->agree_all("lora.modules", &h, (int64_t)sizeof h, hs.data()));
+    if (std::all_of(hs.begin(), hs.end(), [&](uint64_t x) { return x == hs[0]; })) return RAD_OK;
+    int64_t n = (int64_t)v.size();
+    RAD_TRY(ppc_agree_max("lora.module_count", &n));
+    v.resize((size_t)n, 0);
+    std::vector<uint64_t> all((size_t)(n * cfg_.tp));
+    RAD_TRY(ppc_->agree_all("lora.module_names", v.data(), n * (int64_t)sizeof(uint64_t), all.data()));
+    lora_job_modules_.insert(all.begin(), all.end());
+    lora_job_modules_.erase(0);
+    return RAD_OK;
+}
+
+/* What an adapter is: ranks that read one directory at two moments compare it. */
+static uint64_t lora_digest(const lora::AdapterInfo& a) {
+    uint64_t h = ppc::fnv1a(&a.rslora, sizeof a.rslora);
+    for (const lora::AdapterInfo::Module& m : a.modules) {
+        h = ppc::fnv1a(m.name.data(), m.name.size() + 1, h);
+        h = ppc::fnv1a(&m.rank, sizeof m.rank, h);
+        h = ppc::fnv1a(&m.alpha, sizeof m.alpha, h);
+    }
+    return h;
+}
+
+/* The leader, on the thread that asked for the load: every follower packs `dir` into `slot`, and this
+ * returns when each has answered. The record goes out between two steps, so a follower has applied
+ * every step written before it. The wait has no clock: a follower that dies ends it through the
+ * job's abort, a stop ends it too, and one that is still reading a slow disk is waited for as this
+ * process's own read is. Nothing else waits meanwhile, and giving up would free a slot that is
+ * being written. */
+int Engine::lora_ask(int slot, const std::string& dir, uint64_t digest, std::string* err) {
+    const uint64_t id = ++lora_ask_id_;
+    bool written = false;
+    const int s = run_quiet([&]() -> int {
+        written = true;
+        for (size_t i = 1; i < seam_links_.size(); ++i) seam_links_[i]->pending.lora(id, digest, slot, dir);
+        return seam_write(ppc::kCmdPost, nullptr);
+    });
+    if (!written) {
+        *err = "the engine is stopping, or not serving; nothing was loaded";
+        return RAD_E_STATE;
+    }
+    if (s < 0) {
+        /* Some followers may have the record and others not. */
+        *err = fmt("the other cards could not be asked to load it: %s", rad_strerror(s));
+        if (!ppc_->aborted()) (void)ppc_fault(s, -1);
+        return s;
+    }
+    int st = RAD_OK;
+    for (int f = 1; f < cfg_.tp; ++f) {
+        int fs = RAD_OK;
+        std::string why;
+        while (!rows_.answered(f, id, &fs, &why)) {
+            if (ppc_->aborted() || stopping_.load(std::memory_order_acquire)) {
+                *err = "the engine stopped while the adapter was loading";
+                return RAD_E_STATE;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        /* Every answer is waited for, also past a failure: the slot is free for the next load. */
+        if (fs < 0 && st >= 0) {
+            st = fs;
+            *err = fmt("rank %d: ", f) + (why.empty() ? std::string(rad_strerror(fs)) : why);
+        }
+    }
+    return st;
+}
+
+/* A follower's half, from the record. Packing reads a file and may take seconds, so it runs beside
+ * the step loop, as it does beside the leader's. The steps applied before this record may still be on
+ * the card and read the slot: the copy waits for them. */
+int Engine::lora_follow(Rank& r, const ppc::SecLora& q, const std::string& dir) {
+    if (!cfg_.lora.enabled() || lora_gen_ || q.slot >= cfg_.lora.slots()) return RAD_E_STATE;
+    lora_follow_join();   /* the leader sends the next only after this rank answered the last */
+    if (!lora_follow_ev_ &&
+        rad_event_create_as(&lora_follow_ev_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT) < 0)
+        return RAD_E_DEVICE;
+    RAD_TRY(rad_event_record(lora_follow_ev_, r.ctx.stream()));
+    lora_follow_th_ = std::thread([this, &r, q, dir] {
+        EngineScope es(owner_, cfg_.served_model_name.c_str());
+        std::string err;
+        int st = RAD_OK;
+        try {
+            lora::AdapterInfo info;
+            std::vector<std::vector<lora::PackedSite>> packed(1);
+            st = lora::load_adapter(dir, r.lora_sites, cfg_.lora.rank(false), &info, &packed[0], &err);
+            if (st >= 0 && lora_digest(info) != q.digest) {
+                err = "'" + dir + "' changed while it was being loaded";
+                st = RAD_E_STATE;
+            }
+            if (st >= 0 && (rad_dev_set(r.device) < 0 || rad_event_sync(lora_follow_ev_) < 0)) {
+                err = "waiting for the card's earlier steps failed";
+                st = RAD_E_DEVICE;
+            }
+            if (st >= 0) st = lora_copy(q.slot, packed, &err);
+        } catch (const std::exception& e) {
+            err = e.what();
+            st = RAD_E_NOMEM;
+        }
+        if (st < 0) RAD_ERR("lora: rank %d, slot %d: %s", r.index, (int)q.slot, err.c_str());
+        rows_.answer(q.id, st, err);
+    });
+    return RAD_OK;
+}
+
+void Engine::lora_follow_join() {
+    if (lora_follow_th_.joinable()) lora_follow_th_.join();
 }
 
 int Engine::lora_load(const std::string& name, const std::string& dir, std::string* err) {
     std::lock_guard<std::mutex> lk(lora_mu_);
     if (!cfg_.lora.enabled()) { *err = "the engine was started without adapters"; return RAD_E_STATE; }
     if (name.empty()) { *err = "an adapter needs a name"; return RAD_E_INVAL; }
+    if (!lora::valid_name(name)) { *err = "'" + name + "' is not an adapter name"; return RAD_E_INVAL; }
     if (lora_gen_) {
         /* A generator's adapter goes into the library; a slot takes it when a request asks. */
-        if (!lora::valid_name(name)) { *err = "'" + name + "' is not an adapter name"; return RAD_E_INVAL; }
         {
             std::lock_guard<std::mutex> lk2(lora_lib_mu_);
             if (lora_lib_.count(name)) { *err = "an adapter named '" + name + "' is already loaded"; return RAD_E_INVAL; }
@@ -254,14 +403,32 @@ int Engine::lora_load(const std::string& name, const std::string& dir, std::stri
         const int s = lora::load_adapter(dir, ranks_[ri]->lora_sites, cfg_.lora.rank(false), &infos[ri],
                                          &packed[ri], err);
         if (s < 0) {
-            if (ranks_.size() > 1) *err = fmt("rank %zu: ", ri) + *err;
+            if (ppc_ || ranks_.size() > 1) *err = fmt("rank %d: ", ppc_ ? cfg_.ppc_rank : (int)ri) + *err;
             return s;
         }
+    }
+    if (!lora_job_modules_.empty()) {
+        lora::AdapterInfo others;   /* the modules another process's rank took */
+        for (const lora::AdapterInfo::Module& m : infos[0].modules)
+            for (const std::string& s : lora::base_spellings(m.name))
+                if (lora_job_modules_.count(ppc::fnv1a(s.data(), s.size()))) {
+                    others.modules.push_back({ m.name, s, m.rank, m.alpha, m.scale, 0 });
+                    break;
+                }
+        infos.push_back(std::move(others));
     }
     {
         const int s = lora::check_placed(infos, err, &ranks_[0]->program, &lora_targets_);
         if (s < 0) return s;
     }
+    if (ppc_ && !lora_started_) {
+        int who = -1;
+        if (ppc_->agree_equal("lora.adapter", lora_digest(infos[0]), &who) < 0) {
+            *err = fmt("rank %d read another adapter from '%s' than rank 0", who, dir.c_str());
+            return RAD_E_STATE;
+        }
+    }
+    if (ppc_leader() && lora_started_) RAD_TRY(lora_ask(slot, dir, lora_digest(infos[0]), err));
 
     RAD_TRY(lora_copy(slot, packed, err));
 
@@ -627,7 +794,14 @@ int Engine::snapshot_gen_adapter(const std::string& path,
     }
     /* A pageable copy read while the model serves: it keeps this engine's headroom, not the fleet's
      * floor for loads, which the fleet fills host memory down to when it places a large model. */
-    if (!lockable_room(static_cast<int64_t>(revision.bytes), 0, host_headroom_bytes(), false, err)) return RAD_E_NOMEM;
+    const int64_t need = static_cast<int64_t>(revision.bytes);
+    const int64_t margin = host_headroom_bytes();
+    if (!lockable_room(need, 0, margin, false, err)) {
+        if (!broker_) return RAD_E_NOMEM;
+        const bool reclaimed = broker_->reclaim_host_room(need, margin);
+        if (!lockable_room(need, 0, margin, false, err) || !reclaimed) return RAD_E_NOMEM;
+        if (err) err->clear();
+    }
     auto source = std::make_shared<lora::AdapterFile>();
     const int status = source->open_snapshot(path, revision.bytes, err, expected);
     if (status == RAD_E_FULL) return RAD_E_STATE; // File grew after stat, no slot wait can help.
@@ -869,7 +1043,7 @@ int Engine::gen_lora_slot(const std::vector<LoraUse>& uses_in, int32_t* slot,
         const int s = lora::pack_modules(ranks_[ri]->lora_sites, rank, mods, &placement[ri], &packed[ri], err,
                                          /*compact=*/true);
         if (s < 0) {
-            if (ranks_.size() > 1) *err = fmt("rank %zu: ", ri) + *err;
+            if (ppc_ || ranks_.size() > 1) *err = fmt("rank %d: ", ppc_ ? cfg_.ppc_rank : (int)ri) + *err;
             return s;
         }
         /* Pools past the last one a site names hold nothing (lora_declare's dropped GEMMs). */

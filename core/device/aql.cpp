@@ -46,6 +46,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <linux/kfd_ioctl.h>
 #include <time.h>
@@ -209,6 +210,7 @@ struct Module {
     std::unordered_map<std::string, ModuleImage> image;   /* by isa, guarded by meta_mu */
     std::mutex  dev_mu[kMaxDevices];
     hsa_executable_t exec[kMaxDevices] = {};              /* guarded by dev_mu[ord] */
+    hsa_code_object_reader_t reader[kMaxDevices] = {};    /* must outlive its executable */
     bool        loaded[kMaxDevices] = {};
     std::string load_err[kMaxDevices];
 };
@@ -230,7 +232,7 @@ struct Registry {
     std::vector<Module*> order;
 };
 
-/* Moves when a stub comes to name another kernel, which empties every thread's stub cache. */
+/* Invalidate every thread's stub cache when a stub changes or a card releases its code. */
 std::atomic<uint64_t> g_stub_epoch{0};
 
 Registry& reg() {
@@ -247,6 +249,7 @@ struct Dev {
     hsa_amd_memory_pool_t vram{};
     bool        has_vram = false;
     uint32_t    kfd_id = 0;             /* the driver's gpu_id: its sysfs and ioctls name it so */
+    int         process_vram_fd = -1;   /* passive KFD counter, held for the backend's lifetime */
     uint32_t    n_cu = 0;               /* compute unit count (HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT) */
     bool        host_kargs = false;     /* no large BAR: the argument ring lives in host memory */
     /* The card's host data path flush register (HSA_AMD_AGENT_INFO_HDP_FLUSH), where the host
@@ -427,6 +430,10 @@ bool init_devices() {
     if (hipGetDeviceCount(&n) != hipSuccess || n <= 0) { g.why = "no HIP devices"; return false; }
     if (n > kMaxDevices) { g.why = "more devices than the backend tracks"; return false; }
     g.dev.resize((size_t)n);
+    /* KFD names processes by host PID. In a PID namespace getpid() can name a different
+     * process on the host. PID_NS_INIT_INO is not in older Linux userspace headers. */
+    struct stat ns{};
+    const bool host_pid = ::stat("/proc/self/ns/pid", &ns) == 0 && ns.st_ino == 0xeffffffcU;
     for (int i = 0; i < n; ++i) {
         char bus[64] = {0};
         unsigned dom = 0, b = 0, d = 0, f = 0;
@@ -457,6 +464,13 @@ bool init_devices() {
         if (!found || !g.dev[(size_t)i].has_vram) {
             g.why = fmt("HIP device %d (%s) has no matching HSA agent with a VRAM pool", i, bus);
             return false;
+        }
+        Dev& dev = g.dev[(size_t)i];
+        if (host_pid && dev.kfd_id) {
+            char path[128];
+            std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/proc/%ld/vram_%u",
+                          (long)getpid(), dev.kfd_id);
+            dev.process_vram_fd = ::open(path, O_RDONLY | O_CLOEXEC);
         }
         /* The host writes every dispatch's arguments (a_stream_create), in VRAM when the BAR
          * spans it. A smaller BAR makes the runtime map VRAM for the CPU PROT_NONE, which would
@@ -533,18 +547,20 @@ bool module_load(Module* m, int ord, const void* co, size_t size, std::string* w
     }
     m->loaded[ord] = true;
     const Dev& d = G().dev[(size_t)ord];
-    hsa_code_object_reader_t rd;
-    hsa_executable_t ex;
-    if (hsa_code_object_reader_create_from_memory(co, size, &rd) != HSA_STATUS_SUCCESS ||
-        hsa_executable_create_alt(HSA_PROFILE_FULL, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT, nullptr,
-                                  &ex) != HSA_STATUS_SUCCESS) {
+    auto& rd = m->reader[ord];
+    auto& ex = m->exec[ord];
+    if (hsa_code_object_reader_create_from_memory(co, size, &rd) != HSA_STATUS_SUCCESS) {
+        m->load_err[ord] = "could not create a code object reader";
+    } else if (hsa_executable_create_alt(HSA_PROFILE_FULL, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT,
+                                         nullptr, &ex) != HSA_STATUS_SUCCESS) {
+        hsa_code_object_reader_destroy(rd);
         m->load_err[ord] = "could not create an executable for the code object";
     } else if (hsa_executable_load_agent_code_object(ex, d.agent, rd, nullptr, nullptr) !=
                    HSA_STATUS_SUCCESS ||
                hsa_executable_freeze(ex, nullptr) != HSA_STATUS_SUCCESS) {
+        hsa_executable_destroy(ex);
+        hsa_code_object_reader_destroy(rd);
         m->load_err[ord] = "the code object did not load on " + d.isa;
-    } else {
-        m->exec[ord] = ex;
     }
     if (!m->load_err[ord].empty()) { *why = m->load_err[ord]; return false; }
     return true;
@@ -648,6 +664,38 @@ KernelRec* kernel_for(const void* stub, int ord, std::string* why) {
     if (!k) { *why = fn->name + ": " + fn->err[ord]; return nullptr; }
     c = { stub, ord, k, epoch };
     return k;
+}
+
+/* No engine, tape or stream can use this card until the fleet admits another load. A launch
+ * on another card may still resolve a stub: touch only this ordinal and do not hold the
+ * registry lock across driver calls. The bundles and parsed metadata stay for the next load. */
+void release_code(int ord) {
+    std::vector<Module*> loaded;
+    {
+        Registry& r = reg();
+        std::lock_guard<std::mutex> lk(r.mu);
+        for (Module* m : r.order) {
+            if (!m->loaded[ord]) continue;
+            m->loaded[ord] = false;
+            if (m->load_err[ord].empty()) loaded.push_back(m);
+            else m->load_err[ord].clear();
+        }
+        std::lock_guard<std::mutex> nl(g_names_mu);
+        for (const auto& [stub, fn] : r.by_stub) {
+            fn->err[ord].clear();
+            if (KernelRec* k = fn->rec[ord].exchange(nullptr)) {
+                g_names.erase(k->object);
+                delete k;
+            }
+        }
+        if (!loaded.empty()) g_stub_epoch.fetch_add(1, std::memory_order_release);
+    }
+    for (Module* m : loaded) {
+        hsa_executable_destroy(m->exec[ord]);
+        hsa_code_object_reader_destroy(m->reader[ord]);
+        m->exec[ord] = {};
+        m->reader[ord] = {};
+    }
 }
 
 /* ------------------------------------------------------------------ streams */
@@ -2941,6 +2989,7 @@ struct Stamps {
     std::mutex   mu;
     int          every = 0;
     std::string  path;
+    bool         default_path = false;
     FILE*        out = nullptr;
     bool         out_failed = false;
     bool         full_told = false;
@@ -2961,7 +3010,10 @@ Stamps& stamps() {
         const char* n = std::getenv("RADIANCE_AQL_STAMP");
         x->every = n ? std::max(0, std::atoi(n)) : 0;
         const char* o = std::getenv("RADIANCE_AQL_STAMP_OUT");
-        x->path = o && *o ? std::string(o) : fmt("/tmp/radiance-stamps-%d.csv", (int)getpid());
+        x->default_path = !(o && *o);
+        x->path = o && *o
+            ? std::string(o)
+            : fmt("/tmp/radiance-stamps-%d-%llu.csv", (int)getpid(), (unsigned long long)rad_mono_ns());
         if (x->every) {
             RAD_WARN("device: RADIANCE_AQL_STAMP times every dispatch of one pass in %d on card 0, "
                      "into %s", x->every, x->path.c_str());
@@ -2975,7 +3027,19 @@ Stamps& stamps() {
 bool stamps_file(Stamps& st) {
     if (st.out) return true;
     if (st.out_failed) return false;
-    st.out = std::fopen(st.path.c_str(), "a");
+    int flags = O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC;
+    if (st.default_path) flags |= O_EXCL;
+    const int fd = ::open(st.path.c_str(), flags, 0600);
+    if (fd >= 0) {
+        struct stat sb{};
+        if (::fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+            ::close(fd);
+            errno = EINVAL;
+        } else {
+            st.out = ::fdopen(fd, "a");
+            if (!st.out) ::close(fd);
+        }
+    }
     if (!st.out) {
         st.out_failed = true;
         RAD_WARN("device: RADIANCE_AQL_STAMP: %s cannot be opened (%s); the times are dropped",
@@ -3704,14 +3768,13 @@ void dma_close(int ord, DmaQueue* q) {
     const volatile uint32_t* fp = __atomic_load_n(&q->fin, __ATOMIC_ACQUIRE);
     if (fp && *fp != q->lists) return;
     if (!fp && q->rptr && *q->rptr != q->w) return;
+    /* Queue id zero is valid. Keep the ring mapped if the driver did not release it. */
+    kfd_ioctl_destroy_queue_args d{};
+    d.queue_id = q->qid;
+    if (ioctl(G().kfd, AMDKFD_IOC_DESTROY_QUEUE, &d) < 0) return;
     q->ok.store(false, std::memory_order_release);
     __atomic_store_n(&q->fin, (volatile uint32_t*)nullptr, __ATOMIC_RELEASE);
-    if (q->qid) {
-        kfd_ioctl_destroy_queue_args d{};
-        d.queue_id = q->qid;
-        ioctl(G().kfd, AMDKFD_IOC_DESTROY_QUEUE, &d);
-        q->qid = 0;
-    }
+    q->qid = 0;
     if (q->db_map) {
         munmap(q->db_map, kDoorbellPage);
         q->db_map = nullptr;
@@ -4726,6 +4789,11 @@ int64_t card_available(int ord) {
     return (int64_t)a.available;
 }
 
+int a_process_vram(int ord, int64_t* out) {
+    if (!out || ord < 0 || ord >= (int)G().dev.size()) return RAD_E_INVAL;
+    return read_vram_counter(G().dev[(size_t)ord].process_vram_fd, out);
+}
+
 /* Processes holding VRAM on card `ord`, largest first. The driver lists host pids, which differ
  * from this process's numbering inside a container, so this process is named only when they
  * agree. */
@@ -5306,9 +5374,12 @@ int a_vmem_swap(void* a, void* b, int64_t bytes) {
         device_set_error("vmem: a swap of %lld bytes at %p and %p failed", (long long)bytes, a, b);
         return RAD_E_DEVICE;
     }
-    std::lock_guard<std::mutex> lk(g_vres_mu);
-    g_vmaps[(uintptr_t)a] = mb;
-    g_vmaps[(uintptr_t)b] = ma;
+    {
+        std::lock_guard<std::mutex> lk(g_vres_mu);
+        g_vmaps[(uintptr_t)a] = mb;
+        g_vmaps[(uintptr_t)b] = ma;
+    }
+    loc_forget();
     G().dev[(size_t)da].host_epoch.fetch_add(1, std::memory_order_acq_rel);
     if (db != da) G().dev[(size_t)db].host_epoch.fetch_add(1, std::memory_order_acq_rel);
     return RAD_OK;
@@ -5353,6 +5424,7 @@ int a_vmem_decommit(void* addr, int64_t bytes) {
         std::lock_guard<std::mutex> lk(g_vres_mu);
         for (const uintptr_t k : keys) g_vmaps.erase(k);
     }
+    loc_forget();
     /* Card memory is kept as spares (see "spare device memory"), except on a card that shares
      * the host's; host memory goes back. */
     const int dev = vres_ord(addr);
@@ -5370,6 +5442,22 @@ int64_t a_vmem_trim(int ord) {
     for (int d = 0; d < kMaxDevices; ++d)
         if (ord < 0 || ord == d) n += release_spares(d);
     return n;
+}
+
+/* Unlike a stream trim for a tight grant, this is the last engine leaving. A reference to
+ * that engine may still be draining, and an SDMA list can outlive the last compute queue. */
+bool a_trim_idle(int ord) {
+    if (ord < 0 || ord >= (int)G().dev.size()) return false;
+    if (g_card_claims[ord].load() != 0) return false;
+    int open = 0, idle = 0;
+    a_stream_counts(ord, &open, &idle);
+    if (open != idle || a_stream_trim(ord, 0) != open) return false;
+    if (g_dma[ord].ok.load() || g_dma_xp[ord].ok.load()) return false;
+    const int64_t bytes = a_vmem_trim(ord);
+    release_code(ord);
+    RAD_INFO("device: card %d idle, closed %d queue(s), released %s of cached mappings",
+             ord, open, humanb(bytes).c_str());
+    return true;
 }
 
 /* The runtime's figures, with the spares counted as free: they are this process's to map again,
@@ -5861,6 +5949,7 @@ void a_free(void* p, int kind) {
     note_free(p);
     if (pinned_kind(kind)) unpin_pieces(p);
     else if (g_hip_free) g_hip_free(p, kind);
+    loc_forget();
 }
 
 /* A pinned range has the same address on host and device, interior addresses included. */
@@ -6097,6 +6186,8 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.vmem_trim = a_vmem_trim;
         g_aql.stream_counts = a_stream_counts;
         g_aql.stream_trim = a_stream_trim;
+        g_aql.trim_idle = a_trim_idle;
+        g_aql.process_vram = a_process_vram;
         g_aql.alloc = a_alloc;
         g_aql.map_file = a_map_file;
         g_aql.free = a_free;
@@ -6294,8 +6385,8 @@ void __hipRegisterTexture(void** modules, void* var, char* host_var, char* devic
 }
 
 void __hipUnregisterFatBinary(void** modules) {
-    /* The module's executables and records stay: a process unloading a kernel plugin is exiting,
-     * and a late launch would dereference them. Never forward a synthetic handle to HIP. */
+    /* Unregistration cannot prove that launches have drained. Only idle-card cleanup can
+     * release executables and kernel records. Never forward a synthetic handle to HIP. */
     if (!is_synthetic_handle(modules) && real().unreg_fat) real().unreg_fat(modules);
 }
 

@@ -1,4 +1,4 @@
-# Brilliance profile for NemoSand Nano KTQ H385 G128 with Q8_0 Engram.
+# Brilliance profile: NemoSand Nano H385 Q8_0 on two cards.
 # Requires the NemoSand runtime and the joined RAD file. See docs/SUPPORT.md and share/doc/radiance/third_party/NemoSand.LICENSE.
 # Two 32 GiB gfx1201 cards, eight text slots, 4096 tokens per slot. No prefix reuse.
 # Drafting off for a baseline or non-speculative decoding.

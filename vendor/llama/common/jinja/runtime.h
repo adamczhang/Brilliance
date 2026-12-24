@@ -53,9 +53,13 @@ struct context {
 
     bool is_get_stats = false; // whether to collect stats
     int call_depth = 0;        // macro call nesting depth
+    std::shared_ptr<int64_t> exec_steps; // shared statement step budget across scopes/macros
+    static constexpr int64_t kMaxExecSteps = 4000000;
 
     // src is optional, used for error reporting
-    context(std::string src = "") : src(std::make_shared<std::string>(std::move(src))) {
+    context(std::string src = "")
+        : src(std::make_shared<std::string>(std::move(src))),
+          exec_steps(std::make_shared<int64_t>(0)) {
         env = mk_val<value_object>();
         env->has_builtins = false; // context object has no builtins
         env->insert("true",  mk_val<value_bool>(true));
@@ -75,6 +79,7 @@ struct context {
         is_get_stats = parent.is_get_stats;
         call_depth = parent.call_depth;
         src = parent.src;
+        exec_steps = parent.exec_steps;
     }
 
     context(const context & caller, const value_object & base_env) : context() {
@@ -85,6 +90,7 @@ struct context {
         is_get_stats = caller.is_get_stats;
         call_depth = caller.call_depth + 1;
         src = caller.src;
+        exec_steps = caller.exec_steps;
     }
 
     value_object shared_env() const { return env; }
@@ -424,6 +430,23 @@ struct binary_expression : public expression {
         chk_type<expression>(this->right);
     }
     std::string type() const override { return "BinaryExpression"; }
+    value execute_impl(context & ctx) override;
+};
+
+/**
+ * Two or more comparisons in a row, e.g. `a < b <= c`
+ * It is the same as `a < b and b <= c`, but each operand is executed only one time.
+ */
+struct comparison_chain_expression : public expression {
+    statements operands;
+    std::vector<token> ops;
+
+    comparison_chain_expression(statements && operands, std::vector<token> && ops)
+        : operands(std::move(operands)), ops(std::move(ops)) {
+        assert(this->operands.size() == this->ops.size() + 1);
+        for (const auto & operand : this->operands) chk_type<expression>(operand);
+    }
+    std::string type() const override { return "ComparisonChainExpression"; }
     value execute_impl(context & ctx) override;
 };
 

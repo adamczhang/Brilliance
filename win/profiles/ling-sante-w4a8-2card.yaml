@@ -1,11 +1,13 @@
 # Brilliance profile: Ling 3.0 Flash Sante W4A8 on two Radeon AI PRO R9700s.
 # The stock bailing_hybrid architecture serves the W4A8 routed experts.
 # The 16 GiB pinned host pool holds the experts that exceed VRAM.
-# 65,536 tokens of context, 1 concurrent request, BF16 KV and fixed native MTP depth 3.
+# 65,536 tokens of context, 1 concurrent request, BF16 KV and fixed native MTP depth 2.
+# Depth 2 decoded 129.6 tok/s against 119.2 at depth 3, with the same six replies (2026-12-15, two
+# loads each way, both orders). What it gives up: the third draft, on text that is easy to guess.
 # Exact BF16 tensor-parallel exchanges use the Windows host transport.
 # Peak VRAM was 29.53 GiB per card. Available host RAM fell by 20.05 GiB.
 #
-# Windows speed card, R9700 at -20% power, -50 mV and 2518 MHz VRAM:
+# Windows speed card at depth 3, R9700 at -20% power, -50 mV and 2518 MHz VRAM:
 # 120.0 tok/s for one request, 120.0 tok/s total at 1;
 # cold prefill 5,002 tok/s at 2K and 4,108 at 8K.
 #
@@ -34,7 +36,7 @@ models:
     max-num-seqs: 1
     max-num-batched-tokens: 2048
     kv-cache-dtype: bf16
-    num-speculative-tokens: 3
+    num-speculative-tokens: 2
     draft-window: fixed
     mm-max-patches: 0
     temp: 1.0

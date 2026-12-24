@@ -432,7 +432,10 @@ struct RecordedAdmission {
  *   pins       f.pins + staging_pins;  misc  kHostMiscAllowance + f.prefix_tier
  *   relayout   in.relay_scratch
  *   store      before the pools the figures' budget (f.ram_store); from the plans the sum of the
- *              ranks' allocated store (PlanInputs::store, every rank recorded)
+ *              ranks' allocated store (PlanInputs::store, every rank recorded). Bring-up charges
+ *              what its placement holds before the pools too, so an early refusal of a placement
+ *              under its budget is not comparable here; its candidate was refused already, no rank
+ *              being recorded as planned
  *   readings   the snapshot's Available and commit, its live pins (engine plus library), its planning
  *              cap under `policy` (bytes and reason) and the policy's floor
  * Anything else, a negative figure or a sum past int64 is not comparable, with `why`, and compare()

@@ -168,19 +168,35 @@ def main() -> int:
             print("  mistral_common:", json.dumps(want, ensure_ascii=False))
             if not ok:
                 print("  template:      ", json.dumps(got, ensure_ascii=False))
-    # The Windows plugin accepts text parts and rejects unsupported media.
+    # Tekken v15 moves a single trailing image first, preserving interleaved images.
     chunks = [{"type": "text", "text": "Hel"}, {"type": "text", "text": "lo"}]
     if jinja_render([{"role": "user", "content": chunks}]) != mc_render(**CASES["single"]):
         print("FAIL text chunks were not joined")
         bad += 1
-    for kind in ("image", "image_url", "input_audio"):
+    for kind in ("image", "image_url"):
+        image = {"type": kind}
+        for parts, expected in ((chunks + [image], "[IMG]Hello"),
+                                ([image] + chunks, "[IMG]Hello"),
+                                ([chunks[0], image, chunks[1]], "Hel[IMG]lo"),
+                                ([image] + chunks + [image], "[IMG]Hello[IMG]")):
+            got = jinja_render([{"role": "user", "content": parts}])
+            if got != mc_render([{"role": "user", "content": expected}]):
+                print(f"FAIL {kind} order for {parts!r}")
+                bad += 1
+        history = CASES["tools_parallel"]["messages"]
+        got = jinja_render(history[:-1] + [dict(history[-1], content=chunks + [image])])
+        if "[TOOL_RESULTS][IMG]Hello[/TOOL_RESULTS]" not in got:
+            print(f"FAIL {kind} tool result")
+            bad += 1
+    for role, kind in (("user", "input_audio"), ("user", "video_url"),
+                       ("system", "image"), ("assistant", "image_url")):
         try:
-            jinja_render([{"role": "user", "content": chunks + [{"type": kind}]}])
+            jinja_render([{"role": role, "content": chunks + [{"type": kind}]}])
         except ValueError as exc:
-            if "supports text only" not in str(exc):
+            if "Unsupported NemoChonk content part" not in str(exc):
                 raise
         else:
-            print(f"FAIL {kind} was accepted")
+            print(f"FAIL {kind} was accepted for {role}")
             bad += 1
     # The template refuses a level mistral_common refuses.
     for word in ("none", "medium", "xhigh"):

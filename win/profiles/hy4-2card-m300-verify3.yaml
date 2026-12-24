@@ -31,5 +31,7 @@ models:
     draft-depth-load-from: 1
     draft-suffix: on
     ngram-placement: disk
-    mm-max-patches: 0
+    ngram-warm: true
+    vision-tower-placement: ram
+    mm-max-patches: 4096
     deterministic: true

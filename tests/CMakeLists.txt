@@ -25,13 +25,13 @@ include_directories(${CMAKE_SOURCE_DIR}/plugin/ktq/common/ktqimport/include ${CM
 # depending on core/build/'s builder. With the archive linked, a new ABI call missing from the fake
 # would pull in rad_builder.cpp.o and collide on every rad_decl_* symbol; without it the error is a
 # single undefined reference.
-set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test laguna_arch_test nemotronh_test nemotronnano_test tp4lab_mistrallarge5_test voxcpm2_arch_test moe_calib_rows_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test nemochonk_ktq_h385_test relicy2k_test qwen25_vit_test zimage_arch_test seedvr2_test flashvsr_arch_test hyv4flash_arch_test hyv4flash_calib_test mossimage_arch_test kandinskyimagesr_arch_test)
+set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test laguna_arch_test nemotronh_test nemotronnano_test tp4lab_mistrallarge5_test radiance_mesh_mistrallarge5_test voxcpm2_arch_test moe_calib_rows_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test nemochonk_ktq_h385_test nemosand_ranks_test relicy2k_test qwen25_vit_test zimage_arch_test seedvr2_test flashvsr_arch_test hyv4flash_arch_test hyv4flash_calib_test mossimage_arch_test kandinskyimagesr_arch_test)
 
 # Pure header-only / standalone host tests grouped into rad_suite_standalone (zero rad_core link).
 set(RAD_SUITE_STANDALONE_TESTS
     wan_patch_test wan_unipc_test convert_work_queue_test r4d_bf16_gemm_rows_test
     expert_restore_test protect_gate_test r4d_ar_links_test r4d_ar_rv_test
-    v20_signed_iqr_test rank_cards_test calib_rows_test)
+    v20_signed_iqr_test rank_cards_test calib_rows_test philox_dist_test)
 
 # Shared core/util/rad_util.cpp object compiled once for all no-core tests and standalone GPU helpers.
 add_library(rad_test_util OBJECT ${CMAKE_SOURCE_DIR}/core/util/rad_util.cpp)
@@ -51,7 +51,7 @@ set(RAD_SUITE_CORE_TESTS
     yarn_test calib_rows_device_test)
 set(RAD_SUITE_TEXT_TESTS
     adversarial_input_test chat_test chatparse_harmony_test ernie55_chat_test json_test
-    cascade3_chat_test mistrallarge5_chat_test museglimmer15_chat_test
+    cascade3_chat_test deepseek41_chat_test mistrallarge5_chat_test museglimmer15_chat_test
     precompiled_test readout_test spark25_chat_test text_split_test text_test tokenizer_regex_test
     trigger_test wire_test)
 set(RAD_SUITE_FORMAT_TESTS
@@ -70,7 +70,7 @@ set(RAD_SUITE_SCHED_TESTS
     audio_gen_test gen_test sched_test shape_test video_gen_test)
 set(RAD_SUITE_E2E_TESTS
     engine_e2e_test convert_test clef_decision_test laya_decision_test readout_decision_test
-    spark25_convert_test modernbert_e2e_test)
+    spark25_convert_test modernbert_e2e_test ppc_parity_test)
 set(RAD_SUITE_LEGACY_TESTS
     chatparse_test chatparse_gemma4_test chatparse_inkling2_test)
 set(RAD_SUITE_TOOLS_TESTS
@@ -112,7 +112,7 @@ set(RAD_TESTS_WITH_LEGACY "")
 
 # relayout_parity_test and relayout_iqr_test check libr4d's host-only layout sources compiled once
 # in rad_test_r4d_host with -ffp-contract=off (grouped into rad_suite_r4d_host).
-set(RAD_TESTS_WITH_R4D_HOST r4d_mbsec_test r4d_ar4_weights_test)
+set(RAD_TESTS_WITH_R4D_HOST r4d_mbsec_test r4d_ar4_weights_test ktq_ppc_section_test)
 add_executable(r3d_moe_iqr_host r3d_moe_iqr_host.cpp ../libr3d/r3dh_moe_iqr_layout.cpp)
 target_link_libraries(r3d_moe_iqr_host PRIVATE radiance::abi)
 add_test(NAME r3d_moe_iqr_host COMMAND r3d_moe_iqr_host)
@@ -179,6 +179,9 @@ include(${CMAKE_SOURCE_DIR}/cmake/RadSimdLevels.cmake)
 rad_simd_level_objects(r4d_hsimd_test ${CMAKE_SOURCE_DIR}/libr4d/r4d_hsimd_kernels.cpp
                        R4D_HSIMD_TEST_OBJS DEFINE R4D_HSIMD_LEVEL
                        INCLUDES ${CMAKE_SOURCE_DIR}/libr4d)
+rad_simd_level_objects(r3dh_hsimd_test ${CMAKE_SOURCE_DIR}/libr3d/r3dh_hsimd_kernels.cpp
+                       R3DH_HSIMD_TEST_OBJS DEFINE R3DH_HSIMD_LEVEL
+                       INCLUDES ${CMAKE_SOURCE_DIR}/libr3d)
 add_library(rad_test_r4d_host STATIC
   ${CMAKE_SOURCE_DIR}/libr4d/r4d_layout.cpp
   ${CMAKE_SOURCE_DIR}/libr4d/r4d_fp8_layout.cpp
@@ -221,6 +224,9 @@ set_target_properties(harness_fixture PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAK
 # cases run in parallel and no entry is the fast tier's long pole.
 set(RAD_TEST_SHARDS_gbnf_test 4)
 set(RAD_TEST_SHARDS_mtp_block_test 4)
+if(WIN32)
+  set(RAD_TEST_SHARDS_ppc_parity_test 32)  # Brilliance: two server starts a case, some past two minutes beside other tests
+endif()
 set(RAD_TEST_SHARDS_mtp_rrs_test 14)  # chi-square statistics: ~5 CPU minutes in all (unit;slow)
 
 # ------------------------------------------------------------------ the environment of every test
@@ -271,6 +277,9 @@ if(WIN32)
   # for AMD's encoder; a unit test writes its MP4s and round trips through h264_mf, Windows' own
   # software encoder, instead (core/mm/mp4.h). h264_amf is checked on a card.
   list(APPEND RAD_TEST_ENV "BRILLIANCE_H264_ENCODER=h264_mf")
+  # Brilliance: here for the perf_ entries, which ctest registers itself; every other test is covered by
+  # brl_keep_tests_local (win/cmake/BrillianceTests.cmake), which says why.
+  list(APPEND RAD_TEST_ENV "HF_ENDPOINT=http://127.0.0.1:9" "BRILLIANCE_HF_CACHE=${CMAKE_BINARY_DIR}/tmp/hf-cache")
 endif()
 
 # Binaries that need more CPU than the default budget, and what costs it. Lower an entry when its
@@ -457,11 +466,14 @@ if(NOT RAD_HIP_FOUND)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel|vsa|gdp|sdsa)_device_test\\.cpp$")
   list(FILTER RAD_TESTS EXCLUDE REGEX "/deepseek41_hip_test\\.cpp$")
 endif()
-# Brilliance: Radiance 2.11's NemoChonk tower test compiles arch/mistrallarge5, which Brilliance does
-# not build (plugin/nemochonk is its NemoChonk home and has no Pixtral tower yet).
-list(FILTER RAD_TESTS EXCLUDE REGEX "/mistrallarge5_vision_test\\.cpp$")
+# Brilliance: exercise the native plugin with the recording builder and the real host tower.
+list(APPEND RAD_TESTS_NO_CORE mistrallarge5_vision_test)
+# Brilliance: nemosand_ranks_test compiles the source plugin/nemosand generates from the KTQ bundle.
+if(NOT TARGET nemosand)
+  list(FILTER RAD_TESTS EXCLUDE REGEX "/nemosand_ranks_test\\.cpp$")
+endif()
 # A card test takes a plugin's path and is registered below, on the card only.
-list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|l2clip|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4|r3d_attn_kv_sink|r3d_vsa|r3d_qsa_union|cdna_ink_fused|r2d_moe|r4d_ds41_pf_small)_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|l2clip|rowtopk_ids|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4|r3d_attn_kv_sink|r3d_vsa|r3d_qsa_union|cdna_ink_fused|r2d_moe|r4d_ds41_pf_small)_device_test\\.cpp$")
 # CMake initializes HIP_ARCHITECTURES from CMAKE_HIP_ARCHITECTURES even on host-only targets when
 # HIP is enabled; query spechub's own compile definition so non-gfx11/gfx12 builds stay host-only.
 set(_spechub_with_device OFF)
@@ -479,6 +491,10 @@ foreach(t ${RAD_TESTS})
     continue()
   elseif(n IN_LIST RAD_TESTS_NO_CORE)
     add_executable(${n} ${t} $<TARGET_OBJECTS:rad_test_util>)
+    if(n STREQUAL "nemosand_ranks_test")
+      target_include_directories(${n} PRIVATE ${CMAKE_BINARY_DIR}/plugin/nemosand
+        ${CMAKE_SOURCE_DIR}/plugin/nemosand ${CMAKE_SOURCE_DIR}/plugin/ktq/plugins/nemochonk_ktq)
+    endif()
     if(n STREQUAL "flashvsr_arch_test")
       # The parity case reads the release itself.
       target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/core/format/safetensors.cpp
@@ -494,7 +510,11 @@ foreach(t ${RAD_TESTS})
                                  ${CMAKE_SOURCE_DIR}/core/mm/media.cpp
                                  ${CMAKE_SOURCE_DIR}/core/format/safetensors.cpp)
       target_compile_options(${n} PRIVATE -ffunction-sections -fdata-sections)
-      target_link_options(${n} PRIVATE -Wl,--gc-sections)
+      if(WIN32)
+        target_link_options(${n} PRIVATE -Wl,/OPT:REF)
+      else()
+        target_link_options(${n} PRIVATE -Wl,--gc-sections)
+      endif()
       target_link_libraries(${n} PRIVATE rad_json rad_simd ${CMAKE_DL_LIBS})
       add_dependencies(${n} libref)
     endif()
@@ -537,7 +557,9 @@ foreach(t ${RAD_TESTS})
     target_link_libraries(${n} PRIVATE radiance::abi)
   elseif(n STREQUAL "r3d_iqr_test")
     add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr3d/r3d_iqr_layout.cpp
-                             ${CMAKE_SOURCE_DIR}/libr3d/r3dh_iqr_layout.cpp)
+                             ${CMAKE_SOURCE_DIR}/libr3d/r3dh_iqr_layout.cpp
+                             ${CMAKE_SOURCE_DIR}/libr3d/r3dh_hsimd.cpp
+                             ${R3DH_HSIMD_TEST_OBJS})
     target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr3d)
   elseif(n STREQUAL "r3d_iqr_selection_test")
     if(WIN32 AND TARGET libr3d)
@@ -905,6 +927,22 @@ rad_plugin_device_test(posemb_device_test NEEDS_LIBREF
   R4D_ARGS  ${RAD_PLUGIN_OUT}/kernels/libref.so
   HALO_ARGS ${RAD_PLUGIN_OUT}/kernels/libref.so --hw-only)
 
+# rowtopk_ids_device_test: libgeneric's row_topk over f32 with and without a shortlist's `ids` table
+# (upstream #1596), against a plain scan.
+if(RAD_HIP_FOUND AND TARGET libgeneric)
+  add_executable(rowtopk_ids_device_test ${CMAKE_CURRENT_SOURCE_DIR}/rowtopk_ids_device_test.cpp)
+  set_target_properties(rowtopk_ids_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_link_libraries(rowtopk_ids_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(rowtopk_ids_device_test libgeneric)
+  add_test(NAME rowtopk_ids_device_test_card
+           COMMAND rowtopk_ids_device_test ${RAD_PLUGIN_OUT}/kernels/libgeneric.so)
+  set_tests_properties(rowtopk_ids_device_test_card PROPERTIES
+    LABELS gpu
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
+
 # v20_attn_dense_device_test: live gfx906 (MI50/MI60) parity & guard check against libref.
 if(RAD_HIP_FOUND AND TARGET libv20 AND TARGET libref)
   add_executable(v20_attn_dense_device_test ${CMAKE_CURRENT_SOURCE_DIR}/v20_attn_dense_device_test.cpp)
@@ -1053,6 +1091,14 @@ set(RAD_E2E_DEPS mistrallarge5 spechub radiance rad-convert rad-sidecar libref l
 if(TARGET libavx)
   list(APPEND RAD_E2E_DEPS libavx)
 endif()
+if(WIN32)
+  # Brilliance: ppc_parity_test's architecture with an n-gram table. A home of its own beside the shipped
+  # plugins, which that one case adds to its search path, and never installed.
+  set(RAD_PLUGIN_INSTALL OFF)
+  rad_add_plugin(ngram_table_arch testarch/ngram/architectures SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/ngram_table_arch.cpp)
+  unset(RAD_PLUGIN_INSTALL)
+  list(APPEND RAD_E2E_DEPS ngram_table_arch)
+endif()
 if(TARGET hyv4flash_calib_test)
   target_compile_definitions(hyv4flash_calib_test PRIVATE
     RAD_CALIB_ST2GRAM="${CMAKE_SOURCE_DIR}/tools/calib_st2gram.py")
@@ -1106,7 +1152,7 @@ if(TARGET deepseek41_hip_test)
   endforeach()
   set_tests_properties(deepseek41_hip_test PROPERTIES LABELS gpu)
 endif()
-foreach(t arch_test breeze_arch_test voxcpm2_arch_test flashvsr_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test nemotronnano_test tp4lab_mistrallarge5_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test nemochonk_ktq_h385_test relicy2k_test)
+foreach(t arch_test breeze_arch_test voxcpm2_arch_test flashvsr_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test nemotronnano_test tp4lab_mistrallarge5_test radiance_mesh_mistrallarge5_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test nemochonk_ktq_h385_test nemosand_ranks_test relicy2k_test)
   if(TARGET libref AND TARGET ${t})
     add_dependencies(${t} libref)
   endif()
@@ -1125,6 +1171,11 @@ endif()
 if(TARGET libr4d_qwen4)
   add_dependencies(shipped_plugins_test libr4d_qwen4)
   target_compile_definitions(shipped_plugins_test PRIVATE RAD_TEST_HAS_LIBR4D_QWEN4=1)
+endif()
+# Brilliance: libr4d_mesh (plugin/radiance-mesh), radiance-mesh's NemoChonk kernels, in their own plugin home.
+if(TARGET libr4d_mesh)
+  add_dependencies(shipped_plugins_test libr4d_mesh)
+  target_compile_definitions(shipped_plugins_test PRIVATE RAD_TEST_HAS_LIBR4D_MESH=1)
 endif()
 if(TARGET opencast)
   add_dependencies(shipped_plugins_test opencast)
@@ -1741,6 +1792,13 @@ endif()
 if(WIN32)
   brl_finalize_tests()
 else()
+# Brilliance: brl_finalize_tests gives these two the source root on Windows. They are compiled here
+# too, so give it here as well; without it the Linux host build stops on an undeclared name.
+foreach(t ppc_refusals_test gen_replica_test)
+  if(TARGET ${t})
+    target_compile_definitions(${t} PRIVATE RAD_PPC_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+  endif()
+endforeach()
 add_test(NAME vendor_sums
          COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/vendor_sums.sh ${CMAKE_SOURCE_DIR})
 set_tests_properties(vendor_sums PROPERTIES LABELS "unit" TIMEOUT ${RAD_TEST_TIMEOUT})

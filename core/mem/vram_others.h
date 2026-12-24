@@ -106,6 +106,23 @@ struct VramHeldCall {
 };
 VramHeldCall vram_held_call(int64_t capacity, int64_t free, const VramHolders& h);
 
+/* The first process of a launch that began as the one-process server and went on as one process per card
+ * (ppc/auto.h, OneCheck) keeps its GPU runtime, and that holds some of each card until it exits. It is one
+ * of vram_held_call's `others`, and too small for the sizes above to say whether the free reading had it.
+ * So that process hands on both figures, and the rank's plan makes sure of them:
+ *   held   what it still has on the card, per Windows' counters;
+ *   base   what else its own free reading accounted for (the driver's reserve, other programs). */
+struct StayedCard {
+    std::string bdf;
+    int64_t     held = 0, base = 0;
+};
+/* "0000:03:00.0=191889408/922746880;...", and back; an entry that does not read is left out. */
+std::string stayed_text(const std::vector<StayedCard>& cards);
+std::vector<StayedCard> stayed_parse(const std::string& text);
+/* What the rank's budget adds for it: nothing when the counters' figure was counted or the free reading
+ * grew by at least half of `held` since, else all of `held`. */
+int64_t stayed_unseen(const StayedCard& c, const VramHeldCall& now);
+
 /* Brilliance #29: RAD_E_NOMEM also covers host admission, pins and staging.
  * Ordinary status returns (including RAD_TRY) carry no evidence of a VRAM shortage.
  * Only the operation which ran out of card memory can supply that evidence. */

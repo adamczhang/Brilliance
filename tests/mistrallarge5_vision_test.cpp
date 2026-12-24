@@ -9,15 +9,15 @@
  *       counts. Checked here on libref's host kernels.
  *   <golden>/dumps/vision_small{,_bf16}.{json,bin}  `vision_ref.py real`: the released tower on a
  *       70 x 50 picture. Run only with RAD_TEST_NEMOCHONK_VISION=1 (it reads ~3.2 GB of weights
- *       from RAD_TEST_NEMOCHONK_SRC, default /home/patrick/models/nemochonk-nano-src, and the dumps
- *       from RAD_TEST_NEMOCHONK_GOLDEN, default /home/patrick/repo/nemochonk-ref/golden/dumps).
+ *       from the directory in RAD_TEST_NEMOCHONK_SRC and reference dumps from the directory
+ *       in RAD_TEST_NEMOCHONK_GOLDEN). Set both paths when enabling this test.
  * CTest never runs Python. */
 #define RAD_ARCH_NO_EXPORTS 1
 
 #include "arch_fakes.h"
 #include "plugin_loader.h"
 
-#include "../arch/mistrallarge5/mistrallarge5.cpp"
+#include "../plugin/nemochonk/arch/mistrallarge5/mistrallarge5.cpp"
 #include "format/safetensors.h"
 #include "mm/processor.h"
 #include "util/json.h"
@@ -378,6 +378,7 @@ TEST(mistrallarge5_vision_declares_the_tower_on_the_released_geometry) {
             CHECK_EQ(hi, sub + 30);
         }
         CHECK_EQ(b.encoder_name, std::string("vision"));
+        CHECK_EQ(b.encoder.modalities, (uint32_t)RAD_MM_IMAGE);
         CHECK_EQ(b.encoder.patch_dim, (int64_t)588);
         CHECK_EQ(b.encoder.merge, (int64_t)4);
         CHECK_EQ(b.encoder.max_patches, (int64_t)16384);
@@ -388,8 +389,10 @@ TEST(mistrallarge5_vision_declares_the_tower_on_the_released_geometry) {
                 for (const auto& p : o.p)
                     if (p.key == "scale") CHECK_NEAR(p.dval, 1 / std::sqrt(128.0), 1e-12);
     }
+    /* --mm-max-patches 0 on a vision checkpoint must give the ordinary text graph. */
+    uint64_t text_graph = 0;
     for (bool with_pass : { false, true }) {
-        auto plain = chonk(!with_pass ? true : false);
+        auto plain = chonk(!with_pass);
         RadBuilder b;
         native_encs(b);
         RadBuildCtx ctx = build_ctx();
@@ -399,6 +402,14 @@ TEST(mistrallarge5_vision_declares_the_tower_on_the_released_geometry) {
         CHECK_EQ(count_ops(b, "pixtral_rope"), 0);
         CHECK_EQ(count_ops(b, "scatter_rows"), 0);
         CHECK(b.encoder_name.empty());
+        if (!with_pass) text_graph = graph_hash(b);
+        else CHECK_EQ(graph_hash(b), text_graph);
+        RadBatch eb{};
+        eb.enc = RAD_MM_IMAGE;
+        RadCtx ec{ .b = &b, .batch = &eb };
+        mistrallarge5::step(&ec, &eb);
+        CHECK(!ec.step_fail.empty());
+        CHECK(ec.issues.empty());
     }
 }
 
@@ -543,16 +554,85 @@ TEST(mistrallarge5_vision_steps_encoder_and_scatter_passes) {
     }
 }
 
+/* 1337Hero a917529abc keeps the tower in BF16 alongside the 128-column int8 trunk and
+ * MTP projections. The core shifts the image positions for history, just like its tokens. */
+TEST(mistrallarge5_vision_iq8r_mtp_scatters_the_history_rows_before_reduce) {
+    auto kv = chonk(true);
+    kv.m.quant = "w8a8_fwht128";
+    kv.set("mtp.n_layers", "1").set("mtp.depth", "3").set("mtp.shortcut_moe", "1");
+    const RadEncoding head = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    RadEncoding rotated = head;
+    rad_enc_copy_str(rotated.transform, "fwht128");
+    for (int rank : { 0, 1 }) {
+        RadBuilder b;
+        native_encs(b);
+        b.encs.insert(b.encs.begin(), { "=output.weight", head });
+        for (const char* name : { "gdp_in.", "gdp_out.", "attn_qkv.", "attn_output.",
+                                  "attn_idx_wq_b.", "ffn_up.", "ffn_down.", "ffn_latent_in.",
+                                  "ffn_latent_out.", "ffn_up_shexp.", "ffn_down_shexp.",
+                                  "=mtp.eh_proj.weight" })
+            b.encs.emplace(b.encs.begin(), name, rotated);
+        RadBuildCtx ctx = build_ctx(rank, 2);
+        ctx.max_spec = 2;
+        ctx.max_enc_patches = 64;
+        REQUIRE_EQ(mistrallarge5::declare(&b, kv.meta(), &ctx), RAD_OK);
+        const auto& m = *mistrallarge5::models[rank];
+        REQUIRE(m.trunk_i8 && m.have_mtp && m.mtp.eh.i8_rot && m.vision.on);
+        CHECK_EQ(count_ops(b, "scatter_rows"), 2);
+        auto trunk = kit(b, {}, { 8 });
+        auto history = history_pass(b, *trunk);
+        auto round = round_pass(b, 1, 2);
+        std::vector<uint16_t> rows(2 * 3072, 0);
+        int32_t at[] = { 2, 3 }, shifted[] = { 1, 2 };
+        trunk->b.mm_rows = at;
+        history->b.mm_rows = shifted;
+        for (auto* pass : { trunk.get(), history.get() }) {
+            pass->b.n_mm_rows = 2;
+            pass->b.mm_embd = rows.data();
+        }
+        auto v = run_passes(b, mistrallarge5::step, { trunk.get(), history.get(), round.get() },
+                            rank, 2);
+        CHECK_PASSES(b, v);
+        for (size_t p : { 0, 1 }) {
+            const auto ops = issued_ops(b, *v[p]);
+            REQUIRE_EQ(count_issued(ops, "scatter_rows"), 1);
+            const size_t i = std::find(ops.begin(), ops.end(), "scatter_rows") - ops.begin();
+            REQUIRE(i > 0 && i + 1 < ops.size());
+            CHECK(ops[i - 1] == "embed_lookup" && ops[i + 1] == "all_reduce");
+            const auto& issue = v[p]->issues[i];
+            REQUIRE_EQ(issue.opd.size(), (size_t)3);
+            CHECK(issue.opd[0].raw == rows.data());
+            CHECK(issue.opd[1].raw == (p ? shifted : at));
+            CHECK_EQ(issue.opd[2].handle, p ? m.mtp.embedding : m.embd);
+        }
+        CHECK_EQ(count_issued(issued_ops(b, *v[2]), "scatter_rows"), 0);
+        history->b.mm_embd = nullptr;
+        auto bad = run_passes(b, mistrallarge5::step, { history.get() }, rank, 2);
+        CHECK(!bad[0]->step_fail.empty() && bad[0]->issues.empty());
+    }
+}
+
 TEST(mistrallarge5_vision_probe_and_refusals) {
     auto kv = chonk(true);
     RadArchProbe pb{};
     REQUIRE_EQ(mistrallarge5::probe(kv.meta(), &pb), RAD_OK);
     CHECK_EQ(pb.enc_merge, 4);
     CHECK_EQ(pb.shape_probe_ok, 1);
+    CHECK_EQ(pb.chain_pays, RAD_CHAIN_NONE);
     auto none = chonk(false);
     RadArchProbe pn{};
     REQUIRE_EQ(mistrallarge5::probe(none.meta(), &pn), RAD_OK);
     CHECK_EQ(pn.enc_merge, 0);
+    auto wrong_merge = chonk(true);
+    wrong_merge.set("vision_encoder.spatial_merge_size", "3");
+    CHECK_EQ(mistrallarge5::probe(wrong_merge.meta(), &pn), RAD_E_UNSUPPORTED);
+    {
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx();
+        ctx.max_enc_patches = 63;
+        CHECK_EQ(mistrallarge5::declare(&b, kv.meta(), &ctx), RAD_E_SHAPE);
+    }
     const char* const bad[][2] = {
         { "vision_encoder.mm_projector_id", "mlp" },
         { "vision_encoder.adapter_bias", "1" },
@@ -732,8 +812,10 @@ TEST(mistrallarge5_vision_released_tower_matches_the_torch_reference) {
     if (!on || std::strcmp(on, "1")) SKIP("set RAD_TEST_NEMOCHONK_VISION=1 to run the released tower");
     const char* sd = std::getenv("RAD_TEST_NEMOCHONK_SRC");
     const char* gd = std::getenv("RAD_TEST_NEMOCHONK_GOLDEN");
-    const std::string srcdir = sd ? sd : "/home/patrick/models/nemochonk-nano-src";
-    const std::string golden = gd ? gd : "/home/patrick/repo/nemochonk-ref/golden/dumps";
+    if (!sd || !*sd || !gd || !*gd)
+        SKIP("set RAD_TEST_NEMOCHONK_SRC and RAD_TEST_NEMOCHONK_GOLDEN to the fixture directories");
+    const std::string srcdir(sd);
+    const std::string golden(gd);
     NEED_ARTIFACT(srcdir + "/consolidated.safetensors.index.json");
     NEED_ARTIFACT(golden + "/vision_small.json");
     json index;

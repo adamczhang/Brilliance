@@ -29,3 +29,5 @@ models:
     checkpoint-draft-window: true
     weight-prefetch: off
     ngram-placement: disk
+    # Match the adaptive profile so only the draft window differs.
+    ngram-warm: true

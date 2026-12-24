@@ -186,6 +186,10 @@ function fileSize(bytes) {
   return `${bytes.toLocaleString()} bytes`;
 }
 function profileByName(name) {
+  if (typeof name === "string" && /^experimental[\\/][a-z0-9][a-z0-9._-]*$/i.test(name)) {
+    name = name.slice(13);
+    if (name === "hy4-2card-m300-batch2048") name += "-legacy";
+  }
   const native = state.catalog?.native_profile;
   return native && name === native.profile ? native : state.catalog?.profiles.find((x) => x.profile === name);
 }
@@ -835,7 +839,7 @@ function renderCatalog() {
     if (inGroup) row.classList.add("in-family");
     append(head, "strong", inGroup ? item.variant || (item.recommended ? "Recommended" : item.title) : item.title);
     if (inGroup) row.title = displayTitle(item);
-    if (item.profile === STARTER && item.recommended) append(head, "span", "Start here: small and quick", "start-here");
+    if (item.profile === STARTER && item.source === "Built-in") append(head, "span", "Start here: small and quick", "start-here");
     fitBadge(head, item.fit);
     append(row, "small", describe(item));
     if (item.fit?.state === "short" && item.fit.reason) append(row, "small", item.fit.reason, "fit-reason");
@@ -1094,7 +1098,8 @@ function loadCatalog() {
       showCatalogStatus("");
       const first = !state.catalog;
       const choices = [...catalog.profiles].sort((a, b) => (a.download_gib ?? Infinity) - (b.download_gib ?? Infinity));
-      const suggested = choices.find((item) => item.recommended && item.entries[0].detected)
+      const suggested = choices.find((item) => item.profile === STARTER && item.entries[0].detected)
+        || choices.find((item) => item.recommended && item.entries[0].detected)
         || choices.find((item) => item.entries[0].detected)
         || choices.find((item) => item.recommended && canDownload(item) && item.download_gib != null);
       const remembered = first ? (await preferences)?.models.selected : null;
@@ -2530,7 +2535,7 @@ function renderFirstRun() {
 function missingCompanions(item) {
   return (item?.missing_companions || []).filter((file) => $("drafting").value !== "off" || file.kind !== "draft");
 }
-// Prefer the saved selection, otherwise the smallest recommended local model that fits.
+// Prefer the saved selection, otherwise the starter or smallest recommended local model that fits.
 function quickLoadChoice() {
   const status = state.status;
   const profiles = state.catalog?.profiles || [];
@@ -2540,7 +2545,7 @@ function quickLoadChoice() {
   const current = selected();
   if (state.discover || (state.localChoice && !current) || current?.pipeline || current?.entries[0].capability) return null;
   if (current && (localFile.value.trim() || current.entries[0].detected)) return current;
-  return [...profiles].filter((item) => item.recommended && usable(item))
+  return [...profiles].filter((item) => (item.recommended || item.profile === STARTER) && usable(item))
     .sort((a, b) => (a.download_gib ?? Infinity) - (b.download_gib ?? Infinity))[0] || null;
 }
 export function renderQuickLoad() {

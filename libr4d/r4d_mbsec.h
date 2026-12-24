@@ -295,7 +295,7 @@ inline void pretouch(char* p, long long bytes) {
  * valid start (GLM's f32 all_gather on bus 32, 2026-12-01 1:29 AM; bus 6, 2026-11-30 8:09 PM).
  * Now:
  *   - the kernel times itself with the card's constant clock (wall_clock64): the first block's start
- *     to the last block's end, after every load has returned, so a launch that ran cannot read 0;
+ *     to the last block's end, after every load has returned;
  *   - the work is size-independent: a fixed 2 MiB window folded onto the region, kChkStartPasses
  *     passes (64 MiB) first, then grown (at most 64 times a step, toward kChkTargetMs) until one
  *     launch takes kChkMinMs or more, so no verdict rests on a launch shorter than that;
@@ -303,7 +303,30 @@ inline void pretouch(char* p, long long bytes) {
  *     the host waited for it) is measured again at the same size, never taken as a verdict, at most
  *     kChkMaxBad times. A coherent region is never grown past what a few milliseconds cover: it
  *     reads 64 MiB in 2-5 ms at link speed, so it stops at the first launch.
- * The threshold and the refusal are unchanged. */
+ * The threshold and the refusal are unchanged.
+ *
+ * WHERE THE STAMPS GO. Each block writes its start, its end and the launch's token into pinned host
+ * memory (chk_marks). Until 2026-12-23 the blocks folded them with 64-bit atomics into 16 bytes of the
+ * card's memory, reset by one kernel and copied back after the launch. Twice in one night (bus 6, then
+ * bus 9) all five launches of one check read 0 there, while the events around them read the usual time
+ * for that mailbox, and none of 8,362 other checks had one such launch: the reads ran and the stamps
+ * were lost, for as long as that buffer and stream lived. A third followed (bus 32). Which part lost
+ * them (the buffer, the atomics, the reset or the copy) is not known. The marks use none of the four.
+ * Card memory that loses writes would matter beyond this check, so the first timed launch still fills
+ * the old stamps as a witness (ChkWitness). It never decides; when it is lost, a probe of the same buffer
+ * is logged that says which part failed.
+ *
+ * WHEN THE CARD'S CLOCK GIVES NO READING. No time between the stamps, or a block without its mark, is a
+ * failed measurement, not yet a failed card. Its raw stamps are logged, and chk_decide goes on:
+ *   1. the same measurement on a fresh stream and buffer;
+ *   2. if that clock gives nothing either, the host's (chk_by_host). The host waited for the whole
+ *      launch, so its wait is never shorter than the reads took, and bytes / wait is a rate the card
+ *      reached or passed. Over the threshold that proves cached pages. What is given up is the exact
+ *      rate, not the check. A figure under the threshold can also be a busy machine, so it is taken
+ *      again after a pause (chk_host_tries), and the start is refused only if every one is under it.
+ * Every reading needs every block's mark, written after its loads returned. A launch by the host's clock
+ * that leaves one out did not run, and the check fails as a card fault. The events never decide (above: they have read too short,
+ * which would pass coherent pages). */
 constexpr double    kChkCachedGbs   = 100.0;       /* the threshold (see r4d_ar_entry.hip) */
 constexpr long long kChkWindow      = 2LL << 20;   /* the virtual window, bytes */
 constexpr int       kChkStartPasses = 32;          /* the first timed launch: 64 MiB */
@@ -313,13 +336,27 @@ constexpr double    kChkTargetMs    = 4.0;         /* a grown launch aims at thi
 constexpr double    kChkMaxGbs      = 50000.0;     /* faster than any card's L2: not a reading */
 constexpr int       kChkMaxBad      = 4;           /* readings measured again, at most */
 constexpr int       kChkMaxLaunches = 12;          /* timed launches in all, at most */
+constexpr int       kChkBlocks      = 256;         /* the launch's blocks */
+constexpr int       kChkMarkWords   = 3;           /* a block's mark: its start, its end, the launch's token */
+constexpr int       kChkHostPasses[] = { 256, 1024, 1024, 1024 };   /* 512 MiB, then 2 GiB: at the
+                                                      threshold 5 and 21 ms, far over a launch's overhead */
+
+/* The pauses before the host's clock is tried again. Five tries over 1.5 s: doubling, so both a short
+ * disturbance (a driver call, a page-in) and one of about a second, as a peer registering its memory,
+ * are outlasted by some try, and far inside the 60 s the peers wait in the section's barrier. */
+constexpr int       kChkHostPauseMs[] = { 100, 200, 400, 800 };
+constexpr int       kChkHostTries     = 1 + (int)(sizeof kChkHostPauseMs / sizeof kChkHostPauseMs[0]);
 
 /* One timed launch, as the device part reports it. */
 struct ChkReading {
     double dev_ms  = 0.0;    /* the card's own clock: first block's start to last block's end */
     double host_ms = -1.0;   /* the host's wait for the launch (an upper bound), or -1 */
     double ev_ms   = -1.0;   /* hipEventElapsedTime around it, for the log only, or -1 */
+    unsigned long long t0 = 0, t1 = 0;   /* the raw stamps dev_ms came from, for the log */
+    int    blocks = kChkBlocks;          /* the blocks that left this launch's mark */
 };
+
+enum class ChkFail { None, Card, NoReading };   /* Card: a HIP error, or a launch that did not run */
 
 struct ChkResult {
     double      gbs = -1.0;   /* the verdict's rate; -1 when there is none (err says why) */
@@ -330,11 +367,17 @@ struct ChkResult {
     int         launches = 0; /* timed launches */
     int         bad = 0;      /* readings measured again */
     std::string err;          /* a HIP error, or why no reading counted */
-    std::string trail;        /* every timed launch: "<passes>p <ms> ms[ ev <ms>][ bad: why]" */
+    std::string trail;        /* every timed launch: "<passes>p <ms> ms[ ev <ms>][ bad: why, stamps a..b]" */
+    ChkFail     fail = ChkFail::None;   /* what `err` is */
+    bool        by_host = false;        /* `gbs` is the least it can be, from the host's clock, and `ms` its wait */
+    std::string witness;      /* the old stamps were lost: chk_witness_text, and the buffer (log only) */
+    std::string first;        /* the launches of the attempts before this one, which gave no reading */
 };
 
 /* Why a reading does not count, or empty when it does. */
 inline std::string chk_bad(const ChkReading& r, long long bytes) {
+    if (r.blocks != kChkBlocks)
+        return "only " + std::to_string(r.blocks) + " of " + std::to_string(kChkBlocks) + " blocks left a mark";
     if (!(r.dev_ms > 0.0) || !std::isfinite(r.dev_ms)) return "no time on the card";
     const double gbs = (double)bytes / (r.dev_ms * 1e-3) / 1e9;
     if (gbs > kChkMaxGbs) return "faster than any card";
@@ -356,6 +399,7 @@ inline ChkResult chk_measure(Read&& read) {
         ++out.launches;
         if (!read(passes, &r, &err)) {
             out.err = err.empty() ? std::string("the coherence check's launch failed") : err;
+            out.fail = ChkFail::Card;
             return out;
         }
         const std::string why = chk_bad(r, bytes);
@@ -363,7 +407,8 @@ inline ChkResult chk_measure(Read&& read) {
         out.trail += one;
         if (r.ev_ms >= 0.0) { std::snprintf(one, sizeof one, " ev %.3f", r.ev_ms); out.trail += one; }
         if (!why.empty()) {
-            out.trail += " bad: " + why;
+            std::snprintf(one, sizeof one, ", stamps 0x%llx..0x%llx", r.t0, r.t1);
+            out.trail += " bad: " + why + one;
             if (++out.bad > kChkMaxBad) break;
             continue;   /* measured again at the same size, never grown on a reading that does not count */
         }
@@ -385,7 +430,154 @@ inline ChkResult chk_measure(Read&& read) {
                   "(%s)", out.bad, out.launches, out.bad > kChkMaxBad ? "too many bad readings" : "too many launches");
     out.err = one;
     out.err += "; " + out.trail;
+    out.fail = ChkFail::NoReading;
     return out;
+}
+
+/* One launch's marks: kChkMarkWords words a block. The blocks that wrote `token`, and the launch's
+ * first start and last end. */
+inline int chk_marks(const unsigned long long* m, unsigned long long token, unsigned long long* t0,
+                     unsigned long long* t1) {
+    int done = 0;
+    *t0 = ~0ull;
+    *t1 = 0ull;
+    for (int b = 0; b < kChkBlocks; ++b, m += kChkMarkWords) {
+        if (m[2] != token) continue;
+        ++done;
+        if (m[0] < *t0) *t0 = m[0];
+        if (m[1] > *t1) *t1 = m[1];
+    }
+    return done;
+}
+
+/* The old stamps of one launch, and a probe of their buffer when they are lost: what the host's copy and
+ * the card's own read (`look`) give after the launch, after two plain stores of kWitPlain and after a
+ * 64-bit atomic min and max that lower the first and raise the second by one. */
+constexpr unsigned long long kWitUnread = 0x5A5A5A5A5A5A5A5Aull;   /* the host's words before a copy */
+constexpr unsigned long long kWitPlain[2] = { 0x1111111111111111ull, 0x2222222222222222ull };
+struct ChkWitness {
+    unsigned long long copy[3][2] = {}, look[3][2] = {};
+    ChkWitness() { for (auto* w : { &copy, &look }) for (auto& p : *w) p[0] = p[1] = kWitUnread; }
+};
+inline bool chk_witness_kept(const unsigned long long* t) {
+    return t[0] != kWitUnread && t[0] != 0 && t[0] != ~0ull && t[1] > t[0];
+}
+/* Which part lost the stamps, from the probe. */
+inline std::string chk_witness_text(const ChkWitness& w) {
+    const auto is = [](const unsigned long long* t, unsigned long long a, unsigned long long b) {
+        return t[0] == a && t[1] == b;
+    };
+    const unsigned long long a = kWitPlain[0], b = kWitPlain[1];
+    const char* part = "every later write and copy is kept, so the loss did not last";
+    if (chk_witness_kept(w.look[0]))              part = "the card has them, so the copy to the host lost them";
+    else if (!is(w.look[1], a, b))                part = "plain stores to the buffer are lost too";
+    else if (!is(w.look[2], a - 1, b + 1))        part = "plain stores are kept and 64-bit atomics are lost";
+    else if (!is(w.copy[1], a, b) || !is(w.copy[2], a - 1, b + 1))
+                                                  part = "the card keeps later writes and the copy to the host does not show them";
+    std::string s = part;
+    static const char* const step[3] = { "launch", "stores", "atomics" };
+    char one[160];
+    for (int i = 0; i < 3; ++i) {
+        std::snprintf(one, sizeof one, "%s%s: copied 0x%llx 0x%llx, on the card 0x%llx 0x%llx", i ? "; " : " [",
+                      step[i], w.copy[i][0], w.copy[i][1], w.look[i][0], w.look[i][1]);
+        s += one;
+    }
+    return s + "]";
+}
+
+/* The check by the host's clock alone: accepted by the first launch whose bytes over the host's wait
+ * pass the threshold. A slow wait proves nothing by itself, so the largest launch is tried again; pages
+ * that never pass are refused as link speed is, at the best rate shown. `read` as in chk_measure. A
+ * launch some block of which left no mark did not run, and is a card fault. */
+template <class Read>
+inline ChkResult chk_by_host(Read&& read) {
+    ChkResult out;
+    char one[160];
+    for (int passes : kChkHostPasses) {
+        const long long bytes = kChkWindow * (long long)passes;
+        ChkReading r;
+        std::string err;
+        ++out.launches;
+        bool ok = read(passes, &r, &err);
+        if (ok && r.blocks != kChkBlocks) {
+            err = "the coherence check's launch returned, but only " + std::to_string(r.blocks) + " of its " +
+                  std::to_string(kChkBlocks) + " blocks ran to their end on the card";
+            ok = false;
+        }
+        if (!ok || !(r.host_ms > 0.0)) {
+            out.gbs = -1.0;
+            out.err = err.empty() ? std::string("the coherence check's launch failed") : err;
+            out.fail = ChkFail::Card;
+            return out;
+        }
+        std::snprintf(one, sizeof one, "%s%dp host %.3f ms", out.trail.empty() ? "" : ", ", passes, r.host_ms);
+        out.trail += one;
+        const double gbs = (double)bytes / (r.host_ms * 1e-3) / 1e9;
+        if (gbs <= out.gbs) continue;
+        out.gbs = gbs;
+        out.ms = r.host_ms;
+        out.ev_ms = r.ev_ms;
+        out.bytes = bytes;
+        out.passes = passes;
+        out.by_host = true;
+        if (gbs >= kChkCachedGbs) break;
+    }
+    return out;
+}
+
+/* The host's clock, tried until a try passes the threshold, `pause(ms)` between two. Every figure is the
+ * least the rate can be, so the best of them is too: coherent pages stay under it however often they
+ * are read. The trail has each try's figure. A card fault ends it. */
+template <class Host, class Pause>
+inline ChkResult chk_host_tries(Host&& host, Pause&& pause) {
+    ChkResult best;
+    std::string trail;
+    int launches = 0;
+    for (int t = 0; t < kChkHostTries; ++t) {
+        if (t) pause(kChkHostPauseMs[t - 1]);
+        ChkResult r = host();
+        launches += r.launches;
+        char one[64];
+        std::snprintf(one, sizeof one, "%stry %d of %d: %.1f GB/s (", t ? "; " : "", t + 1, kChkHostTries, r.gbs);
+        trail += one + r.trail + ")";
+        const bool ends = r.fail != ChkFail::None || r.gbs >= kChkCachedGbs;
+        if (ends || r.gbs > best.gbs) best = r;
+        if (ends) break;
+    }
+    best.trail = trail;
+    best.launches = launches;
+    return best;
+}
+
+/* Why a start is refused when every try by the host's clock stayed under the threshold. */
+inline std::string chk_slow_text(unsigned slot_reg, const ChkResult& r) {
+    char b[700];
+    std::snprintf(b, sizeof b, "REFUSED: slow coherence reading. The card's clock gave no reading, and by the "
+                  "host's clock the slot pages (registered 0x%x) re-read at %.1f GB/s at best in %d tries, under "
+                  "the %.0f GB/s that proves the card caches them. Either they are coherent, the memory type the "
+                  "TP2 hang mitigation forbids for the slots, or every try waited on something else: this clock "
+                  "cannot tell. The card reported no error. Start again; if it repeats, serve in one process "
+                  "(process-per-card: false) with BRILLIANCE_MAILBOX_SECTIONS unset",
+                  slot_reg, r.gbs, kChkHostTries, kChkCachedGbs);
+    return b + (" [" + r.trail + "]");
+}
+
+/* The whole check: `first`, `again` and `host` each make one attempt and return its ChkResult. Only a
+ * missing reading goes on to the next; a card fault ends it, and so does any verdict. */
+template <class First, class Again, class Host, class Pause>
+inline ChkResult chk_decide(First&& first, Again&& again, Host&& host, Pause&& pause) {
+    ChkResult r = first();
+    if (r.fail != ChkFail::NoReading) return r;
+    std::string before = r.trail;
+    const std::string witness = r.witness;
+    r = again();
+    if (r.fail == ChkFail::NoReading) {
+        before += "; again on a fresh stream: " + r.trail;
+        r = chk_host_tries(host, pause);
+    }
+    r.first = before;
+    r.witness = witness;
+    return r;
 }
 
 }  /* namespace r4d_mbsec */

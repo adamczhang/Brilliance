@@ -38,6 +38,7 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -141,7 +142,14 @@ public:
 
     uint64_t credited() const { return credited_; }
 
+    /* The tally as plain numbers, for a rank in a process of its own (ExpertStats::init). load
+     * takes only what save of the same map and rank wrote, and otherwise changes nothing. Both
+     * take the lock. */
+    std::vector<uint64_t> save();
+    bool load(const std::vector<uint64_t>& v);
+
 private:
+    template <class F> void each_figure(F f);
     struct Rec {
         int32_t  step = -1;
         uint8_t  kind = 0;
@@ -169,18 +177,29 @@ std::string xs_json(const XsSnapshot& s);
 /* Writes `text` to `path` through `path`.tmp and a rename, so a reader never sees half a file. */
 int xs_write_atomic(const std::string& path, const std::string& text);
 
+/* Where rank `rank` of a process-per-card job leaves its tally for the leader, beside the file. */
+std::string xs_part_path(const std::string& path, int rank);
+
 /* The engine's side: the map, one tally a rank, and a thread that writes the file every
- * `interval_s` seconds until stop(). */
+ * `interval_s` seconds until stop().
+ *
+ * Brilliance, one process a card: every process holds the whole map and the tally of its own rank
+ * (`only`). A follower's writes go to its part (xs_part_path); the leader reads the parts into the
+ * other ranks' tallies before each write, so the merge and the file are one process's. */
 class ExpertStats {
 public:
     ~ExpertStats();
     /* Writes the file once, empty, so a path that cannot be written fails at boot. */
-    int  init(const std::string& path, const XsMap& map, XsSnapshot info, double interval_s = 30.0);
+    int  init(const std::string& path, const XsMap& map, XsSnapshot info, double interval_s = 30.0,
+              int only = -1);
     /* Null for a rank that counts nothing (every expert it holds a lower rank counts): its rank
      * thread then neither files steps nor drains for the tally. */
     XsTally* tally(int rank) {
-        return rank >= 0 && (size_t)rank < tallies_.size() && counts_on_[(size_t)rank]
-                   ? tallies_[(size_t)rank].get() : nullptr;
+        return counts(rank) && (only_ < 0 || rank == only_) ? tallies_[(size_t)rank].get() : nullptr;
+    }
+    /* Whether that rank counts anything, whichever process holds it. */
+    bool counts(int rank) const {
+        return rank >= 0 && (size_t)rank < counts_on_.size() && counts_on_[(size_t)rank];
     }
     const XsMap& map() const { return map_; }
     const std::string& path() const { return path_; }
@@ -190,8 +209,16 @@ public:
     /* Merges every rank's tally and writes the file. */
     int        write(bool final_);
     XsSnapshot snapshot();
+    /* The leader, before its final write: waits until every other counting rank has left its final
+     * part, `left(rank)` says it is gone, or `bound_ms` has passed. Returns the ranks whose last
+     * counts are missing; the file then has what they wrote before. */
+    std::vector<int> collect(const std::function<bool(int rank)>& left, int bound_ms);
 
 private:
+    /* Reads rank `rank`'s part into its tally; true when it is that rank's last. */
+    bool        read_part(int rank);
+
+    int         only_ = -1;               /* the one rank this process counts; -1: all */
     std::string path_;
     XsMap       map_;
     XsSnapshot  info_;

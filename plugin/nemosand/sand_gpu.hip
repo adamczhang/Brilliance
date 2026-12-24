@@ -2,6 +2,7 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <stdint.h>
+#include "history.h"
 
 namespace {
 constexpr int K=6144, D=3072, pitch=K/32*34;
@@ -75,6 +76,24 @@ __global__ void value(const __half* w,const float* x,uint16_t* trunk,float* fact
         *dst=uint16_t((bits+0x7fff+((bits>>16)&1))>>16);
     }
 }
+// One thread a sequence, on every rank, so a checkpoint of any rank holds its own window.
+__global__ void window(const int32_t* tok,const int32_t* cu,int32_t* state,const int32_t* slots,
+                       const int32_t* accepted,int32_t* past,int n,int pitch,int W,int rows) {
+    int s=blockIdx.x*blockDim.x+threadIdx.x;
+    if(s>=n) return;
+    int slot=slots[s*pitch], a=accepted ? accepted[s] : 0;
+    if(slot<0 || slot>=rows || (accepted && a<1)) {
+        for(int i=0;i<sand_past;i++) past[s*sand_past+i]=-1;
+        return;
+    }
+    sand_roll(tok,cu[s],cu[s+1],a,state+slot*W,W,past+s*sand_past);
+}
+}
+extern "C" int sand_window_device(const int32_t* tok,const int32_t* cu,int32_t* state,
+                                  const int32_t* slots,const int32_t* accepted,int32_t* past,
+                                  int n,int pitch,int W,int rows,void* stream) {
+    window<<<1,32,0,static_cast<hipStream_t>(stream)>>>(tok,cu,state,slots,accepted,past,n,pitch,W,rows);
+    return hipGetLastError()==hipSuccess ? 0 : -1;
 }
 extern "C" int sand_device(const void* w,const float* gain,const uint8_t* raw,float* x,
                            float* keys,float* factors,uint16_t* streams,int n,void* stream) {

@@ -792,8 +792,11 @@ std::mutex g_srg_mu;
 std::map<int, SrgCtrBlock> g_srg_blocks;
 
 inline bool router_chain_unbounded() {
-    const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
-    return !(e && e[0] == '0' && !e[1]);
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    return on;
 }
 
 }  /* namespace */
@@ -976,8 +979,10 @@ extern "C" int r4d_rad_nemo_router_sigmoid_gemm_topk_scatter(const RadArgs* a, R
     }
 
     if (M <= 5 && !w_f32 && (K % 512) == 0 && n_expert >= 128) {
-        const char* e128 = std::getenv("RADIANCE_NEMO_ROUTER_W128");
-        const bool use_128 = !(e128 && e128[0] == '0' && !e128[1]);
+        static const bool use_128 = [] {
+            const char* e128 = std::getenv("RADIANCE_NEMO_ROUTER_W128");
+            return !(e128 && e128[0] == '0' && !e128[1]);
+        }();
         const dim3 ggrid((unsigned)(use_128 ? ((n_expert + 3) / 4) : ((n_expert + 1) / 2)), 1u, 1u);
 #define NEMO_SRG_D2(RM_, EP_, CH_)                                                               \
     emit_rc = R4D_EMIT(stream, (router_sigmoid_bf16_dot2_kernel<RM_, EP_, CH_>),                 \
