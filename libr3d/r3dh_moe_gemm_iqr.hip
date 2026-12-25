@@ -154,7 +154,9 @@ __device__ __forceinline__ T* uniform(T* p) {
  * less 126 times the lane's activation sum, so read as an f32 it is 12582912 plus the lane's sum
  * and one fma folds it; 12582912 times the factors leaves at the end. Returns lane l's share: row
  * m's sum over the wave of tile row red16_row(l), in v[m]. */
-constexpr uint32_t kDotRows = 2;
+/* Up to 4 rows on the zero-LDS, zero-barrier dot path: matches DFlash2 spec=3 (M=4 verify) so
+ * hot experts routed by 3 or 4 draft tokens avoid falling back to the 16-row WMMA LDS transpose. */
+constexpr uint32_t kDotRows = 4;
 template <class F, uint32_t KW, uint32_t NR>
 __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph, uint32_t lane,
                                         const int8_t* const (&xrow)[kDotRows],
@@ -414,29 +416,45 @@ __device__ __forceinline__ void moe_iqr_body(R3DH_MOEIQR_PARAMS) {
     const bool pad = tin * 16u >= fc;
     const uint32_t rt = part * (fc / 16u) + tin, row0 = rt * 16u;
 
-    /* ---- a run of one or two rows: the dot path, no tile. */
+    /* ---- a run of one to four rows: the dot path, no tile or LDS transpose. */
     if (dot) {
         float v[kDotRows];
 #pragma unroll
         for (uint32_t m = 0; m < kDotRows; ++m) v[m] = 0.0f;
         if (!pad) {
-            if (nrows == 1u) dot_run<F, KW, 1u>(c, rt, kph, lane, drow, dsr, ash, v);
-            else             dot_run<F, KW, 2u>(c, rt, kph, lane, drow, dsr, ash, v);
+            if      (nrows == 1u) dot_run<F, KW, 1u>(c, rt, kph, lane, drow, dsr, ash, v);
+            else if (nrows == 2u) dot_run<F, KW, 2u>(c, rt, kph, lane, drow, dsr, ash, v);
+            else if (nrows == 3u) dot_run<F, KW, 3u>(c, rt, kph, lane, drow, dsr, ash, v);
+            else                  dot_run<F, KW, 4u>(c, rt, kph, lane, drow, dsr, ash, v);
         }
-        /* Lanes 0-15 hold row 0's sums and 16-31 the same; the upper half takes row 1's. */
-        float o = r3dh_pick(lane < 16u, v[0], v[1]);
+        /* Lanes 0-15 each hold one output row (red16_row(lane)) for every m in [0, nrows). */
         if constexpr (KW > 1u) {
-            red(wave)[lane] = o;
-            __syncthreads();
-            if (kph != 0u) return;
-            o = 0.0f;
+            if (lane < 16u) {
 #pragma unroll
-            for (uint32_t w = 0; w < KW; ++w) o += red(rtb * KW + w)[lane];
+                for (uint32_t m = 0; m < kDotRows; ++m)
+                    if (m < nrows) red(wave)[m * 16u + lane] = v[m];
+            }
+            __syncthreads();
+            if (kph != 0u || lane >= 16u) return;
+#pragma unroll
+            for (uint32_t m = 0; m < kDotRows; ++m) {
+                if (m >= nrows) break;
+                float o = 0.0f;
+#pragma unroll
+                for (uint32_t w = 0; w < KW; ++w) o += red(rtb * KW + w)[m * 16u + lane];
+                v[m] = o;
+            }
+        } else {
+            if (lane >= 16u) return;
         }
-        const uint32_t m = lane >> 4, q = red16_row(lane);
-        if (m < nrows)
-            Y[(size_t)(rs + m) * y_ld + part * fy + tin * 16u + q] =
-                f32_to_bf16(!pad && dok[m] ? o * row_scale<F>(c, row0 + q) : 0.0f);
+        const uint32_t q = red16_row(lane);
+        const float rsc = !pad ? row_scale<F>(c, row0 + q) : 0.0f;
+#pragma unroll
+        for (uint32_t m = 0; m < kDotRows; ++m) {
+            if (m < nrows)
+                Y[(size_t)(rs + m) * y_ld + part * fy + tin * 16u + q] =
+                    f32_to_bf16(!pad && dok[m] ? v[m] * rsc : 0.0f);
+        }
         return;
     }
 
@@ -580,7 +598,13 @@ constexpr uint32_t kMapTiles = 4;
  * projection (2560 x 384:256, 512 experts, top 10), us a launch at one tile -> two: 10 rows 11.1 ->
  * 11.9 (too few waves to fill the card), 20 rows level, 30 rows 21.1 -> 20.3, 80 rows 48.0 -> 44.1,
  * 160 rows 88.1 -> 78.4, 240 rows 134.8 -> 129.2, and 320 to 480 rows 4-6 % slower again. */
-constexpr uint32_t kTwoTileMinRows = 24, kTwoTileMaxRows = 256;
+/* On 80-CU RX 7900 GRE (2x Strix Halo's 40 CUs) with PCIe 3.0 host-tiered experts, keep full
+ * TPW=1 wave parallelism on narrow-K down projections through DFlash2 spec=3 (T=32 routed rows),
+ * switching to TPW=2 from T=48 (spec=7 / multi-seq) onwards. */
+#ifndef R3DH_MOEIQR_TWO_TILE_MIN
+#define R3DH_MOEIQR_TWO_TILE_MIN 48
+#endif
+constexpr uint32_t kTwoTileMinRows = R3DH_MOEIQR_TWO_TILE_MIN, kTwoTileMaxRows = 256;
 /* The routed rows from which a wide-K tile is one wave's instead of four waves' share: fewer waves
  * pay the run search and the partial sum through LDS, once enough runs fill the card. Flash-Next's
  * gate_up (768:512 x 2560), us a launch at four waves -> one: 10 rows 15.5 -> 16.3, 20 rows 24.8 ->

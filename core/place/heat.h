@@ -112,8 +112,9 @@ struct Swap {
     int32_t demote = -1;
 };
 
-/* One movable unit as step() ranks it: its heat, its layer's resident count, its index. */
-struct HeatRanked { float h; int32_t rc; int32_t unit; };
+/* One movable unit as step() ranks it: its heat, its layer's resident count, its index, and
+ * whether demoting it is a 0-byte copyless drop (already backed by a read-only host copy). */
+struct HeatRanked { float h; int32_t rc; int32_t unit; uint8_t copyless = 0; };
 
 struct HeatStats {
     uint64_t dispatches = 0;
@@ -377,6 +378,7 @@ private:
     /* --expert-pin-top: a decode-hot resident the planner pinned is never a demotion candidate,
      * even where a later pass made its unit movable again. */
     std::vector<uint8_t> pinned_;
+    std::vector<uint8_t> copyless_;
     std::vector<int32_t> layer_of_;
     /* Bit 0: promoted before. Bit 1: demoted before. Feeds the readmit counters. */
     std::vector<uint8_t> ever_;

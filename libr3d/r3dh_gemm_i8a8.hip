@@ -293,7 +293,11 @@ __global__ __launch_bounds__(BW * 32) void r3dh_gemm_i8a8_kernel(
 #define I8V_MAX_M 8
 #define I8V_MAX_K 8192
 #define I8V_D 2               /* groups the weight is issued ahead */
-#define I8V_WAVES 320         /* the split law's target: tiles x splits */
+/* Target split-K waves on narrow int8 trunk GEMVs: 640 aligns with RX 7900 GRE 80 CUs
+ * (80 CUs x 4 SIMDs x 2 waves) vs 320 on 40-CU Strix Halo; tiles >= 256 stays unsplit. */
+#ifndef I8V_WAVES
+#define I8V_WAVES 640
+#endif
 #define I8V_BLOCK_WAVES 4     /* a block's waves before the staging rule widens it */
 
 __device__ __forceinline__ int i8v_dot4(int a, int b, int c) {

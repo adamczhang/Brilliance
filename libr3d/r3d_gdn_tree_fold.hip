@@ -318,6 +318,8 @@ extern "C" int r3d_rad_gdn_conv_recurrent_update_tree(const RadArgs* a, RadStrea
     return gdn_conv_recurrent_entry(a, s, false, true);
 }
 
-/* The `_had_tree` op runs this fold and then the quantiser as two launches
- * (r3d_gdn_conv_recurrent_update_had_tree.hip), so its codes are had_quant_act_i8g's bytes, not
- * this kernel's `had` epilogue. */
+/* Single-launch fused tree verify + FWHT-128 int8 quantisation (NORM == 3 / NORM == 4 in
+ * r3dh_gdn_step.h), bit-identical to tree + had_quant_act_i8g. */
+extern "C" int r3d_rad_gdn_conv_recurrent_update_had_tree_fused(const RadArgs* a, RadStream s) {
+    return gdn_conv_recurrent_entry(a, s, true, true);
+}

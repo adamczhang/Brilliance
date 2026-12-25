@@ -40,7 +40,10 @@ param(
   [switch]$Reconfigure,
   [string[]]$Target,
   [switch]$KeepGoing,
-  [string[]]$GpuTargets
+  [string[]]$GpuTargets,
+  [switch]$VopdOn,
+  [string]$HostArch = '',
+  [ValidateSet('RelWithDebInfo', 'Release')][string]$BuildType = 'RelWithDebInfo'
 )
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -51,7 +54,15 @@ if ($Reconfigure -and (Test-Path (Join-Path $build 'CMakeCache.txt'))) { Remove-
 $hip = $(if ($Flavor -eq 'hip') { 'ON' } else { 'OFF' })
 $cfg = @('-S', $repo, '-B', $build, '-G', 'Ninja',
          "-DCMAKE_TOOLCHAIN_FILE=$repo\win\cmake\windows-rocm.cmake",
-         '-DCMAKE_BUILD_TYPE=RelWithDebInfo', "-DRAD_WITH_HIP=$hip")
+         "-DCMAKE_BUILD_TYPE=$BuildType", "-DRAD_WITH_HIP=$hip")
+if ($VopdOn) {
+  $cfg += '-DRAD_HIP_VOPD_REPEATABLE=ON'
+  Write-Host 'RDNA3 VOPD dual-issue enabled (-DRAD_HIP_VOPD_REPEATABLE=ON)' -ForegroundColor Yellow
+}
+if ($HostArch) {
+  $cfg += "-DRAD_HOST_TUNE_ARCH=$HostArch"
+  Write-Host "Host CPU tune architecture: $HostArch (-DRAD_HOST_TUNE_ARCH=$HostArch)" -ForegroundColor Yellow
+}
 if ($GpuTargets) {
   $env:BRILLIANCE_GPU_TARGETS = (@($GpuTargets | ForEach-Object { "$_" -split '[,; ]+' } | Where-Object { $_ }) -join ';')
   Write-Host "GPU targets for this build: $env:BRILLIANCE_GPU_TARGETS (-GpuTargets)" -ForegroundColor Yellow

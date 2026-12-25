@@ -18,6 +18,7 @@
 #include "r3dh_gdn_args.h"
 #include "r3dh_gdn_wmma.h"
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
 
@@ -76,6 +77,65 @@ void hc_write_kernel(const unsigned short* __restrict__ y, const unsigned short*
                      long long rows, long long n, int hc, long long yrow, long long irow, long long hrow) {
     if (CH::on) r3dh_chain_wait();
     hc_write_kernel_body(y, inj, h, rows, n, hc, yrow, irow, hrow);
+    if (CH::on) r3dh_chain_done();
+}
+
+/* Vectorized hc_enter / hc_write for hc == 4, 16-byte aligned rows, n multiple of 8:
+ * zero LDS, zero __syncthreads(), 8x fewer blocks, 100% 16-byte coalesced uint4 loads/stores,
+ * bit-identical f2bf(bf2f(*p) + g * v) arithmetic. */
+__global__ __launch_bounds__(kThreads)
+void hc_enter_vec4_kernel(const uint4* __restrict__ x, uint4* __restrict__ h,
+                          long long rows, long long n8, long long xrow8, long long hrow8) {
+    const long long r = blockIdx.x;
+    if (r >= rows) return;
+    const long long i = (long long)blockIdx.y * kThreads + threadIdx.x;
+    if (i >= n8) return;
+    const uint4 v = x[r * xrow8 + i];
+    uint4* hp = h + r * hrow8 + i;
+    hp[0 * n8] = v;
+    hp[1 * n8] = v;
+    hp[2 * n8] = v;
+    hp[3 * n8] = v;
+}
+
+template <class CH = HaloUnchained>
+__global__ __launch_bounds__(kThreads)
+void hc_write_vec4_kernel(const uint4* __restrict__ y, const unsigned short* __restrict__ inj,
+                          uint4* __restrict__ h,
+                          long long rows, long long n8, long long yrow8, long long irow, long long hrow8) {
+    if (CH::on) r3dh_chain_wait();
+    const long long r = blockIdx.x;
+    if (r < rows) {
+        const long long i = (long long)blockIdx.y * kThreads + threadIdx.x;
+        if (i < n8) {
+            const unsigned short* ir = inj + r * irow;
+            const float g[4] = { bf2f(ir[0]), bf2f(ir[1]), bf2f(ir[2]), bf2f(ir[3]) };
+            const uint4 yv = y[r * yrow8 + i];
+            const float yf[8] = {
+                bf2f((unsigned short)(yv.x & 0xffffu)), bf2f((unsigned short)(yv.x >> 16)),
+                bf2f((unsigned short)(yv.y & 0xffffu)), bf2f((unsigned short)(yv.y >> 16)),
+                bf2f((unsigned short)(yv.z & 0xffffu)), bf2f((unsigned short)(yv.z >> 16)),
+                bf2f((unsigned short)(yv.w & 0xffffu)), bf2f((unsigned short)(yv.w >> 16)),
+            };
+            uint4* hp = h + r * hrow8 + i;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const float gc = g[c];
+                const uint4 hv = hp[(long long)c * n8];
+                const unsigned lo0 = f2bf(bf2f((unsigned short)(hv.x & 0xffffu)) + gc * yf[0]);
+                const unsigned hi0 = f2bf(bf2f((unsigned short)(hv.x >> 16))      + gc * yf[1]);
+                const unsigned lo1 = f2bf(bf2f((unsigned short)(hv.y & 0xffffu)) + gc * yf[2]);
+                const unsigned hi1 = f2bf(bf2f((unsigned short)(hv.y >> 16))      + gc * yf[3]);
+                const unsigned lo2 = f2bf(bf2f((unsigned short)(hv.z & 0xffffu)) + gc * yf[4]);
+                const unsigned hi2 = f2bf(bf2f((unsigned short)(hv.z >> 16))      + gc * yf[5]);
+                const unsigned lo3 = f2bf(bf2f((unsigned short)(hv.w & 0xffffu)) + gc * yf[6]);
+                const unsigned hi3 = f2bf(bf2f((unsigned short)(hv.w >> 16))      + gc * yf[7]);
+                hp[(long long)c * n8] = make_uint4(
+                    lo0 | (hi0 << 16), lo1 | (hi1 << 16),
+                    lo2 | (hi2 << 16), lo3 | (hi3 << 16));
+            }
+        }
+    }
     if (CH::on) r3dh_chain_done();
 }
 
@@ -154,6 +214,20 @@ extern "C" int r3d_rad_hc_enter(const RadArgs* a, RadStream s) {
     const long long xrow = r3dh_rows_pitch(x, n, &xrows);
     if (xrow < 0 || xrows < rows) return R3DH_NO(RAD_E_STRIDE);
 
+    static const bool vec_on = [] {
+        const char* e = std::getenv("RADIANCE_R3D_HC_WRITE_VEC");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    if (vec_on && hc == 4 && (n & 7) == 0 && (xrow & 7) == 0 && (hrow & 7) == 0 &&
+        (((uintptr_t)x->data | (uintptr_t)h->data) & 15u) == 0) {
+        const long long n8 = n >> 3;
+        const unsigned blocks = (unsigned)((n8 + kThreads - 1) / kThreads);
+        hipLaunchKernelGGL(hc_enter_vec4_kernel, dim3((unsigned)rows, blocks), dim3(kThreads), 0,
+                           (hipStream_t)s, (const uint4*)x->data, (uint4*)h->data,
+                           rows, n8, xrow >> 3, hrow >> 3);
+        return hipGetLastError() == hipSuccess ? RAD_OK : R3DH_NO(RAD_E_DEVICE);
+    }
+
     const unsigned blocks = (unsigned)((n + kThreads - 1) / kThreads);
     hipLaunchKernelGGL(hc_enter_kernel, dim3((unsigned)rows, blocks), dim3(kThreads), 0,
                        (hipStream_t)s, (const unsigned short*)x->data, (unsigned short*)h->data,
@@ -174,6 +248,24 @@ extern "C" int r3d_rad_hc_write(const RadArgs* a, RadStream stream) {
     const long long yrow = r3dh_rows_pitch(y, n, &yrows);
     const long long irow = r3dh_rows_pitch(inj, hc, &irows);
     if (yrow < 0 || irow < 0 || yrows < rows || irows < rows) return R3DH_NO(RAD_E_STRIDE);
+
+    static const bool vec_on = [] {
+        const char* e = std::getenv("RADIANCE_R3D_HC_WRITE_VEC");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    if (vec_on && hc == 4 && (n & 7) == 0 && (yrow & 7) == 0 && (hrow & 7) == 0 &&
+        (((uintptr_t)y->data | (uintptr_t)h->data) & 15u) == 0) {
+        const long long n8 = n >> 3;
+        const unsigned blocks = (unsigned)((n8 + kThreads - 1) / kThreads);
+#define R3DH_HCW4(CH)                                                                             \
+        R3DH_EMIT(stream, hc_write_vec4_kernel<CH>, dim3((unsigned)rows, blocks), dim3(kThreads), 0, \
+                  (const uint4*)y->data, (const unsigned short*)inj->data,                        \
+                  (uint4*)h->data, rows, n8, yrow >> 3, irow, hrow >> 3)
+        const int erc = r3dh_geti_or(a, "chain", 0) != 0 && rows <= 64 ? R3DH_HCW4(r4dchain)
+                                                                       : R3DH_HCW4(HaloUnchained);
+#undef R3DH_HCW4
+        return erc;
+    }
 
     const unsigned blocks = (unsigned)((n + kThreads - 1) / kThreads);
     /* The chained form (r3dh_chain.h) where the row resolved with `chain`. */

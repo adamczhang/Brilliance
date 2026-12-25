@@ -3348,7 +3348,7 @@ int Engine::step_loop() {
             !quiet_pending_.load(std::memory_order_acquire)) {
             bool any_law = false;
             for (int i = 0; i < block_rows_; ++i)
-                any_law |= couple_draw_stage_[(size_t)i].mode == 1;
+                any_law |= (couple_draw_stage_[(size_t)i].mode & 0xFFu) == 1u;
             if (any_law) {
                 const int q = rad_event_query(depth_ev_[0]);
                 if (q < 0) return fail_loop(q);

@@ -81,6 +81,7 @@
  * is U8.
  */
 
+#include <cstdlib>
 #include <hip/hip_runtime.h>
 
 #include "r3d_common.h"
@@ -143,7 +144,7 @@ __device__ __forceinline__ void u2x4_biased(uint32_t w, uint32_t& lo, uint32_t& 
     hi = 0x58005800u + (((w >> 4) & 3u) << 3) + (((w >> 6) & 3u) << 19);
 }
 
-template <int MT>
+template <int MT, bool FAST = false>
 __global__ void __launch_bounds__(kBlockThreads) R3D_WAVES(2)
 gemm_w2a8_kernel(const int8_t* __restrict__ a, const float* __restrict__ sa, int sa_stride,
                  const uint8_t* __restrict__ b, const uint16_t* __restrict__ sb, int sb_rb,
@@ -156,20 +157,15 @@ gemm_w2a8_kernel(const int8_t* __restrict__ a, const float* __restrict__ sa, int
     constexpr int CL = (2048 / MT) / KL;              /* codes per lane per chunk: 64 */
 
     /* The tile: one quad of four codes (two f16x2 dwords) per slot, typed as the quad the staging
-     * writes and the dot reads. It is a `uint2[]`, not a `uint32_t[]` written through a vector
-     * pointer: an f32 tile written through `*(uint4*)&sA[]` at -O2 read back content that was never
-     * written. */
-    __shared__ __align__(16) uint2 sA[kTileQuads];       /* MT rows x CHUNK/2 f16, swizzled */
-    __shared__ float sT[kWaves * 16];        /* each warp's chunk terms: warp*16 + m*CG + j */
+     * writes and the dot reads. FAST uses double-buffered sA[2] + intra-warp __shfl reduction to
+     * cut block barriers from 1 + 3*nchunk down to nchunk (bit-identical ascending-g sum). */
+    __shared__ __align__(16) uint2 sA[FAST ? 2 : 1][kTileQuads];
+    __shared__ float sT[FAST ? 1 : (kWaves * 16)];
     __shared__ float sSa[MT];
 
     const int lane = threadIdx.x & (kWave - 1);
     const int warp = (int)(threadIdx.x / kWave);
     const int n = blockIdx.x * kWaves + warp;
-    /* A wavefront past the last row skips the dot but still stages its share of the block-wide
-     * tile. Only a block whose eight rows are all past N returns early: that test is block-uniform
-     * and cannot strand a barrier, whereas a per-row return would leave tile rows unstaged. The
-     * store is guarded by `live`. */
     const bool live = n < N;
     if ((int)blockIdx.x * kWaves >= N) return;
 
@@ -179,11 +175,17 @@ gemm_w2a8_kernel(const int8_t* __restrict__ a, const float* __restrict__ sa, int
     const int cq = chunk >> 2;                        /* the chunk's code bytes */
     const int nchunk = K / chunk;
 
-    if (lane < MT) sSa[lane] = lane < M ? sa[(long long)lane * sa_stride] : 0.0f;
-    __syncthreads();
+    if constexpr (FAST) {
+        if ((int)threadIdx.x < MT)
+            sSa[threadIdx.x] = (int)threadIdx.x < M ? sa[(long long)threadIdx.x * sa_stride] : 0.0f;
+    } else {
+        if (lane < MT) sSa[lane] = lane < M ? sa[(long long)lane * sa_stride] : 0.0f;
+        __syncthreads();
+    }
 
     float acc = 0.0f;
     for (int ch = 0; ch < nchunk; ++ch) {
+        uint2* const sbuf = sA[FAST ? (ch & 1) : 0];
         /* Stage the chunk's activation rows, widened and step-unpermuted. Cells are four codes:
          * MT * CHUNK/4 = 512 at every MT, two per thread. */
         for (int i = threadIdx.x; i < MT * (chunk >> 2); i += kBlockThreads) {
@@ -195,7 +197,7 @@ gemm_w2a8_kernel(const int8_t* __restrict__ a, const float* __restrict__ sa, int
             const int q = r * (chunk >> 2) + c;
             uint32_t lo, hi;
             i8x4_to_f16x2(w, lo, hi);
-            sA[p_ix(q)] = make_uint2(lo, hi);
+            sbuf[p_ix(q)] = make_uint2(lo, hi);
         }
         __syncthreads();
 
@@ -213,7 +215,7 @@ gemm_w2a8_kernel(const int8_t* __restrict__ a, const float* __restrict__ sa, int
                 for (int b = 0; b < 4; ++b) {
                     uint32_t ql, qh;
                     u2x4_biased((w4[v] >> (8 * b)) & 0xffu, ql, qh);
-                    const uint2 av = sA[p_ix(qb + 4 * v + b)];
+                    const uint2 av = sbuf[p_ix(qb + 4 * v + b)];
                     p = dot4_f16x4(av.x, av.y, ql, qh, p);
                 }
             }
@@ -226,22 +228,26 @@ gemm_w2a8_kernel(const int8_t* __restrict__ a, const float* __restrict__ sa, int
             const float iz = (float)zq[(long long)n * z_rb + g];
             const float sc = f16_to_f32(sb[(long long)n * (sb_rb >> 1) + g]);
             const float term = ((is - iz * as) * sSa[m]) * sc;     /* gemm_zp's parentheses */
-            /* One slot per (row, group-in-chunk); MT*CG is 16 at every MT (64 bytes). Both
-             * half-lanes of a group write the same folded value. */
-            sT[warp * 16 + m * CG + (kl >> 1)] = term;
-        }
-        __syncthreads();
-        /* Groups ch*CG + j, j ascending, into the row's owner lane: f32 adds are not associative
-         * and the reference walks g ascending. This gather is the only cross-k-lane step; a
-         * barrier and a few 64-byte LDS reads are cheaper than a shuffle round-trip. */
-        if (live && kl == 0) {
-
-            /* Group ch*CG + j comes from k-lanes 2j and 2j+1, already folded. */
+            if constexpr (FAST) {
+                /* Intra-warp ascending-g fold via shuffle: bit-identical to sT loop, zero LDS/barrier. */
 #pragma unroll
-            for (int j = 0; j < CG; ++j)
-                if (m < M) acc += sT[warp * 16 + m * CG + j];
+                for (int j = 0; j < CG; ++j) {
+                    const float tj = (CG == 1) ? term : __shfl(term, m + 2 * j * MT, kWave);
+                    if (kl == 0 && m < M) acc += tj;
+                }
+            } else {
+                sT[warp * 16 + m * CG + (kl >> 1)] = term;
+            }
         }
-        __syncthreads();
+        if constexpr (!FAST) {
+            __syncthreads();
+            if (live && kl == 0) {
+#pragma unroll
+                for (int j = 0; j < CG; ++j)
+                    if (m < M) acc += sT[warp * 16 + m * CG + j];
+            }
+            __syncthreads();
+        }
     }
 
     if (live && kl == 0 && m < M) y[(long long)m * y_pitch + n] = f32_to_bf16(acc);
@@ -302,13 +308,24 @@ extern "C" int r3d_gemm_nt_q_w2a8(long long a, long long a_scale, long long b, l
     if (es->rows != N || es->cols != G || ez->rows != N || ez->cols != G) return -2;
     if ((es->row_bytes & 1) || es->row_bytes < 2 * G || ez->row_bytes < G) return -3;
 
+    static const bool w2a8_fast = [] {
+        const char* e = std::getenv("RADIANCE_R3D_W2A8_FAST");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
 #define R3D_W2A8_LAUNCH(MT)                                                                          \
     do {                                                                                             \
         const dim3 grid((N + kWaves - 1) / kWaves), block(kBlockThreads);                             \
-        R3D_KLAUNCH(R3D_KNAME((gemm_w2a8_kernel<MT>)), grid, block, (hipStream_t)stream,             \
-                    (const int8_t*)a, (const float*)a_scale, 1, (const uint8_t*)b,                   \
-                    (const uint16_t*)sp, (int)es->row_bytes, (const uint8_t*)zp, (int)ez->row_bytes, \
-                    (const float*)a_sum, kMpad, (uint16_t*)y, M, N, K, chunk, a_ld, y_ld);           \
+        if (w2a8_fast) {                                                                             \
+            R3D_KLAUNCH(R3D_KNAME((gemm_w2a8_kernel<MT, true>)), grid, block, (hipStream_t)stream,   \
+                        (const int8_t*)a, (const float*)a_scale, 1, (const uint8_t*)b,               \
+                        (const uint16_t*)sp, (int)es->row_bytes, (const uint8_t*)zp, (int)ez->row_bytes, \
+                        (const float*)a_sum, kMpad, (uint16_t*)y, M, N, K, chunk, a_ld, y_ld);       \
+        } else {                                                                                     \
+            R3D_KLAUNCH(R3D_KNAME((gemm_w2a8_kernel<MT, false>)), grid, block, (hipStream_t)stream,  \
+                        (const int8_t*)a, (const float*)a_scale, 1, (const uint8_t*)b,               \
+                        (const uint16_t*)sp, (int)es->row_bytes, (const uint8_t*)zp, (int)ez->row_bytes, \
+                        (const float*)a_sum, kMpad, (uint16_t*)y, M, N, K, chunk, a_ld, y_ld);       \
+        }                                                                                            \
     } while (0)
 
     switch (mt) {

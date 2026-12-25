@@ -151,8 +151,13 @@ __device__ __forceinline__ uint32_t r3dh_qcvt(uint32_t w, float s) {
 }
 
 // ---- the split-KV law (the launch side is at the end of this file) ----------------------------
-#define R3DH_P_SLOTS     20         // workgroups resident at once: one 24-wave workgroup a WGP
-#define R3DH_P_UNITS_MAX 160        // grids this large lose < 1/8 to the last round: never split
+// Aligned to RX 7900 GRE / gfx1100 (80 CU = 40 WGP; upstream libhalo inherited 20 WGP from Strix Halo).
+#ifndef R3DH_P_SLOTS
+#define R3DH_P_SLOTS     40         // workgroups resident at once: one 24-wave workgroup a WGP
+#endif
+#ifndef R3DH_P_UNITS_MAX
+#define R3DH_P_UNITS_MAX (R3DH_P_SLOTS * 8) // grids this large lose < 1/8 to the last round: never split
+#endif
 #define R3DH_P_MIN_TILES 4          // tiles a split walks at least
 #define R3DH_P_MAX_SPLIT 64
 #define R3DH_P_OVH_TILES 4          // a split's fixed cost (query load, partial, merge), in tiles

@@ -2027,7 +2027,10 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
          * stays in the 32 MiB last-level cache between the norm pass that streams it and the two
          * products that read it back in short runs; a whole 2048-row chunk does not, and those
          * runs then go to DRAM (2.8 against 1.6 ms a chunk). */
-        constexpr long long kHcfSlice = 1024;
+        /* On discrete RDNA3 with 64 MB Infinity Cache (RX 7900 GRE), Qwen4-35B-A3B's 2048-row
+         * wide stream (HN=8192 -> 32 MiB bf16) fits wholly in L3, halving prefill hc_read launches
+         * per 2048-token chunk (4 vs 8 x 81 calls); wider streams (HN=10240) keep 1024-row slices. */
+        const long long kHcfSlice = (HN <= 8192) ? 2048 : 1024;
         if (!BF) {
             const long long pu = (long long)HN * (lr / 16);
             hcf_plane_kernel<<<dim3((unsigned)((pu + 255) / 256)), 256, 0, st>>>(upp, uld, Wup, (int)HN,

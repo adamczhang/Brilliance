@@ -12,6 +12,7 @@
  *
  * K is walked in 64-deep tiles (four 16-wide wave-matrix steps); N and K are multiples of 16.
  */
+#include <cstdlib>
 #include <hip/hip_runtime.h>
 
 #include "r3d.h"
@@ -285,6 +286,86 @@ R3D_MBE_BODY
 #undef MBE_KNAME MBE_MR MBE_VGPR MBE_ACC
 #undef R3D_MBE_BODY
 
+/* Fast 80-CU decode kernel for small T (T <= 64, e.g. Qwen4 protected BF16 experts at M=1..8):
+ * launches (N/8, n_expert) blocks (128x4 = 512 blocks on RX 7900 GRE), exits empty experts in
+ * ~2 cycles, and streams each active expert's rows with 100% coalesced 512B (32-lane uint4)
+ * reads and exact FP32 accumulation in chunks of up to 4 run rows per pass (zero VGPR spill). */
+__global__ __launch_bounds__(256) void moe_bf16_dec_kernel(
+    const uint16_t* __restrict__ a,
+    const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, R3dTab tw,
+    uint16_t* __restrict__ y, int T, int N, int K, int a_ld, int y_ld,
+    int n_expert, int top_k, int a_sorted)
+{
+    const int e = (int)blockIdx.y;
+    const int col = (int)blockIdx.x * 8 + (int)(threadIdx.x >> 5);
+    if (col >= N) return;
+    const int lane = (int)(threadIdx.x & 31);
+    if (e >= n_expert) {
+        /* Zero any dropped tail slots [off[n_expert], T) to match moe_bf16_kernel semantics;
+         * exits in ~2 cycles when off[n_expert] >= T (the common no-drop case). */
+        const int rs = off[n_expert];
+        if (rs >= T || lane != 0) return;
+        for (int m = rs; m < T; ++m) y[(size_t)m * y_ld + col] = 0;
+        return;
+    }
+    const int rs = off[e];
+    const int re_raw = off[e + 1];
+    const int re = (re_raw < T) ? re_raw : T;
+    if (rs >= re) return;
+    const int w_ld = tw.ld;
+    const uint16_t* wbase = (const uint16_t*)r3d_tab_at(tw, e) + (size_t)col * w_ld;
+    const int nrun = re - rs;
+
+    for (int r0 = 0; r0 < nrun; r0 += 4) {
+        const int nr = (nrun - r0 < 4) ? (nrun - r0) : 4;
+        int tok[4] = { 0, 0, 0, 0 };
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (i < nr) {
+                const int idx = rs + r0 + i;
+                const int f = (idx < T) ? sorted[idx] : -1;
+                const int s = (f < 0) ? 0 : (a_sorted ? idx : (f / top_k));
+                tok[i] = s < 0 ? 0 : s;
+            }
+        }
+        float acc[4] = { 0.f, 0.f, 0.f, 0.f };
+        for (int k = 0; k < K; k += 256) {
+            const uint4 wv = *(const uint4*)(wbase + k + lane * 8);
+            const float w0 = float_of((wv.x & 0xffffu) << 16);
+            const float w1 = float_of(wv.x & 0xffff0000u);
+            const float w2 = float_of((wv.y & 0xffffu) << 16);
+            const float w3 = float_of(wv.y & 0xffff0000u);
+            const float w4 = float_of((wv.z & 0xffffu) << 16);
+            const float w5 = float_of(wv.z & 0xffff0000u);
+            const float w6 = float_of((wv.w & 0xffffu) << 16);
+            const float w7 = float_of(wv.w & 0xffff0000u);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (i >= nr) break;
+                const uint4 av = *(const uint4*)(a + (size_t)tok[i] * a_ld + k + lane * 8);
+                float v = acc[i];
+                v = fmaf(float_of((av.x & 0xffffu) << 16), w0, v);
+                v = fmaf(float_of(av.x & 0xffff0000u),      w1, v);
+                v = fmaf(float_of((av.y & 0xffffu) << 16), w2, v);
+                v = fmaf(float_of(av.y & 0xffff0000u),      w3, v);
+                v = fmaf(float_of((av.z & 0xffffu) << 16), w4, v);
+                v = fmaf(float_of(av.z & 0xffff0000u),      w5, v);
+                v = fmaf(float_of((av.w & 0xffffu) << 16), w6, v);
+                v = fmaf(float_of(av.w & 0xffff0000u),      w7, v);
+                acc[i] = v;
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (i >= nr) break;
+            float v = acc[i];
+            #pragma unroll
+            for (int mask = 16; mask; mask >>= 1) v += __shfl_xor(v, mask);
+            if (lane == 0) y[(size_t)(rs + r0 + i) * y_ld + col] = f32_to_bf16(v);
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -304,6 +385,19 @@ int r3d_rad_moe_gemm_bf16(const RadArgs* a, RadStream s)
     const int a_ld = (int)mc.a->stride[0];
     const int y_ld = (int)mc.y->stride[0];
     const RadTensor *at = mc.a, *st = mc.sorted, *ot = mc.off, *yt = mc.y;
+
+    static const bool dec_on = [] {
+        const char* e = std::getenv("RADIANCE_R3D_MOE_BF16_DEC");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    if (dec_on && T <= 64 && (K & 255) == 0 && (a_ld & 7) == 0 && (tw.ld & 7) == 0 &&
+        (((uintptr_t)r3d_p(at)) & 15) == 0) {
+        dim3 grid((unsigned)((N + 7) / 8), (unsigned)(n_expert + 1)), blk(256);
+        moe_bf16_dec_kernel<<<grid, blk, 0, (hipStream_t)s>>>(
+            (const uint16_t*)r3d_p(at), (const int32_t*)r3d_p(st), (const int32_t*)r3d_p(ot), tw,
+            (uint16_t*)r3d_wp(yt), (int)T, (int)N, (int)K, a_ld, y_ld, n_expert, top_k, a_sorted);
+        return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
+    }
 
     R3dMoeCfg c; r3d_cfg_moe(a, &c);   // the tune's row count (16, 32 or 64), 64 untuned
 #define R3D_LM(MR, KERN)                                                                            \

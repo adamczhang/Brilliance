@@ -281,15 +281,21 @@ const char* move_kind_name(int k) {
 
 /* ------------------------------------------------------------------ read-only expert pools */
 const char* host_pools_readonly_refusal(const Plan& plan, bool copyless_residents) {
-    if (plan.dynamic)
-        return "a dynamic plan, whose mover rewrites pool slots while serving";
-    if (copyless_residents)
-        return "--copyless-residents, whose host copies the cards write into pool slots";
+    (void)copyless_residents;
     if (plan.file_stage_vram > 0 || plan.ram_units > 0)
         return "the file tier, whose reads deposit experts into pool slots while serving";
     for (const MoveUnit& mu : plan.units)
         if (mu.tier == Tier::SSD)
             return "the file tier, whose reads deposit experts into pool slots while serving";
+    /* Without a file tier or RAM store, non-pooled dynamic / copyless-resident expert pools are
+     * written only at load (CPU) or by GPU rad_memcpy_async (seed / demote) and read only by GPU
+     * kernels / H2D copies, so non-coherent pinned memory stays GPU-coherent without CPU snoops.
+     * Pooled two-frontier host arenas still use CPU std::memcpy compaction, so refuse them. */
+    if (plan.dynamic) {
+        for (const SlabClass& sc : plan.classes)
+            if (sc.pooled)
+                return "a dynamic pooled host arena, which the CPU compacts while serving";
+    }
     return nullptr;
 }
 
@@ -494,36 +500,11 @@ int Mover::init_impl(const Program& prog, const Plan& plan, const MoverConfig& c
         }
     }
 
-    /* Brilliance (0.4.0, GitHub #5): a host pool Pools::configure deferred (a static plan with
-     * --host-pool-noncoherent on) is allocated here, now that the expert pools' size is known: the
-     * pools in read-only memory when nothing writes their slots after the load
-     * (host_pools_readonly_refusal), the rest, or the whole pool otherwise, coherent as before. A
-     * static plan's pools are exactly n_pool slots a class (no spare slots below). The sizes are
-     * the reservations' below, each rounded to the unit as Pool::reserve aligns them. */
-    bool ro_pools = false;
-    if (budget_ && budget_->host_deferred()) {
-        const char* why = host_pools_readonly_refusal(plan, cfg_.copyless_residents);
-        int64_t ro_need = 0;
-        if (!why)
-            for (size_t c = 0; c < plan.classes.size(); ++c)
-                if (n_pool[c] > 0)
-                    ro_need += align_up(n_pool[c] * plan.classes[c].stride, RAD_ALIGN_UNIT);
-        if (!why && ro_need <= 0) why = "no expert is pooled";
-        if (!why && ro_need > budget_->host_pinned().bytes())
-            why = "the expert pools are larger than the host pool";
-        const int rc = budget_->place_host(why ? 0 : ro_need);
-        if (rc < 0) {
-            RAD_ERR("mover: no pinned host memory for the host pool (the refusal is above)");
-            return rc;
-        }
-        ro_pools = budget_->host_readonly().bytes() > 0;
-        if (why) RAD_INFO("%s; not split: %s", budget_->host_line().c_str(), why);
-        else     RAD_INFO("%s", budget_->host_line().c_str());
-    }
-
     /* Spare pinned host pool bytes past what every class initially holds become free slots on
      * movable classes, so initial-VRAM donors can demote under active loans without starving the
-     * pool or bouncing off donor_slot. */
+     * pool or bouncing off donor_slot. Compute per-class extra_pool before place_host() so a
+     * dynamic plan's non-coherent host_pool_ro covers all (n_pool + extra_pool) slots. */
+    std::vector<int64_t> extra_pool_slots(plan.classes.size(), 0);
     int64_t spare_host = 0;
     if (budget_ && plan.dynamic) {
         int64_t planned_pool = 0;
@@ -549,8 +530,44 @@ int Mover::init_impl(const Program& prog, const Plan& plan, const MoverConfig& c
         }
         /* planned_pool already includes the actual file-tier stage slots, read windows, and zero
          * region added above; subtracting plan.file_stage_reserve again would double-count it. */
-        spare_host = std::max<int64_t>(0, budget_->host_pinned().avail() - planned_pool -
-                                              RAD_ALIGN_UNIT);
+        const int64_t host_avail = budget_->host_deferred()
+                                       ? budget_->host_pinned().bytes()
+                                       : budget_->host_pinned().avail();
+        spare_host = std::max<int64_t>(0, host_avail - planned_pool - RAD_ALIGN_UNIT);
+        for (size_t c = 0; c < plan.classes.size(); ++c) {
+            const SlabClass& sc = plan.classes[c];
+            if (!sc.pooled && sc.movable && n_pool[c] > 0 && spare_host >= sc.stride) {
+                extra_pool_slots[c] = std::min<int64_t>(n_slab[c], spare_host / sc.stride);
+                spare_host = std::max<int64_t>(
+                    0, spare_host - extra_pool_slots[c] * sc.stride - RAD_ALIGN_UNIT);
+            }
+        }
+    }
+
+    /* Brilliance (0.4.0, GitHub #5 + RX 7900 GRE dynamic extension): a host pool Pools::configure
+     * deferred (--host-pool-noncoherent on) is allocated here, now that the expert pools' size
+     * (including dynamic extra_pool swap slots) is known. */
+    bool ro_pools = false;
+    if (budget_ && budget_->host_deferred()) {
+        const char* why = host_pools_readonly_refusal(plan, cfg_.copyless_residents);
+        int64_t ro_need = 0;
+        if (!why)
+            for (size_t c = 0; c < plan.classes.size(); ++c) {
+                const int64_t ps = n_pool[c] + extra_pool_slots[c];
+                if (!plan.classes[c].pooled && ps > 0)
+                    ro_need += align_up(ps * plan.classes[c].stride, RAD_ALIGN_UNIT);
+            }
+        if (!why && ro_need <= 0) why = "no expert is pooled";
+        if (!why && ro_need > budget_->host_pinned().bytes())
+            why = "the expert pools are larger than the host pool";
+        const int rc = budget_->place_host(why ? 0 : ro_need);
+        if (rc < 0) {
+            RAD_ERR("mover: no pinned host memory for the host pool (the refusal is above)");
+            return rc;
+        }
+        ro_pools = budget_->host_readonly().bytes() > 0;
+        if (why) RAD_INFO("%s; not split: %s", budget_->host_line().c_str(), why);
+        else     RAD_INFO("%s", budget_->host_line().c_str());
     }
 
     /* ---- Two-frontier opposing-ends arena per pooled expert kind ---------------------------- */
@@ -789,11 +806,7 @@ int Mover::init_impl(const Program& prog, const Plan& plan, const MoverConfig& c
         total_turn += cp.n_turn;
         cp.slab.init(slab_slots, sc.stride);
         total_slab += slab_slots;
-        int64_t extra_pool = 0;
-        if (plan.dynamic && sc.movable && n_pool[c] > 0 && spare_host >= sc.stride) {
-            extra_pool = std::min<int64_t>(n_slab[c], spare_host / sc.stride);
-            spare_host = std::max<int64_t>(0, spare_host - extra_pool * sc.stride - RAD_ALIGN_UNIT);
-        }
+        const int64_t extra_pool = extra_pool_slots[c];
         const int64_t pool_slots = n_pool[c] + extra_pool;
         total_pool += pool_slots;
         if (slab_slots > 0) {

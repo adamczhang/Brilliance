@@ -746,6 +746,12 @@ private:
         bool             touch[2] = { false, false };
         RowPrefetch      rp{};             /* its rows read ahead at every play (rowprefetch.h) */
     };
+    struct TapeHoistTab {
+        int32_t slot = 0;
+        int32_t op = 0;
+        int16_t opd = 0;
+        uint8_t lane = 0;
+    };
     struct PassTape {
         uint64_t key = 0;
         RadTape  dev = nullptr;
@@ -753,6 +759,7 @@ private:
         std::vector<TapeHost>  host;
         std::vector<std::pair<int, RadRouting>> route;
         std::vector<TapeXp> xp;
+        std::vector<TapeHoistTab> hoisted_wtabs;
         /* What the recording added to the Ctx's counters, and the bookkeeping it ended on. */
         int64_t  issues = 0, ar_calls = 0, ar_bytes = 0, stream_waits = 0, host_syncs = 0;
         LinkTraffic traffic;      /* what the recording added to the kernel library's count */

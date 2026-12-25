@@ -9,6 +9,8 @@
 #include "r3d_args.h"
 #include "r3d_plugin.h"
 extern "C" int halo_rad_had_quant_act_i8g(const RadArgs*, RadStream);
+extern "C" int r3dh_rad_gdn_conv_recurrent_update_had(const RadArgs*, RadStream);
+extern "C" int r3d_rad_gdn_conv_recurrent_update_had_tree_fused(const RadArgs*, RadStream);
 
 namespace {
 
@@ -44,14 +46,6 @@ int gdn_conv_had_impl(const RadArgs* a, RadStream s)
 
     RadTensor t[kLastOpd + 1];
     for (int i = 0; i <= kLastOpd; ++i) t[i] = a->t[i];
-    if constexpr (Tree) {
-        t[OPD_HAD_OQ] = RadTensor{};
-        t[OPD_HAD_OS] = RadTensor{};
-    }
-
-    RadArgs u = *a;
-    u.t = t;
-    u.n_t = Tree ? (OPD_HAD_PAR + 1) : (OPD_HAD_O + 1);
     if (!r3d_p(o) || o->dtype != RAD_BF16) {
         const long long T = r3d_geti_or(a, "q_len", 0);
         const long long H = r3d_geti_or(a, "n_head_v", 0);
@@ -67,6 +61,27 @@ int gdn_conv_had_impl(const RadArgs* a, RadStream s)
         sc.stride[0] = H * V; sc.stride[1] = V; sc.stride[2] = 1;
         t[OPD_HAD_O] = sc;
     }
+
+    /* Fast path: single-launch fused conv + recurrent update + FWHT-128 int8 quantisation
+     * (NORM == 3 for group 128, NORM == 4 for group 256 in r3dh_gdn_step.h), eliminating 30
+     * separate quantiser launches and VRAM round-trips of `o` per Qwen4-35B-A3B decode step. */
+    {
+        RadArgs fused = *a;
+        fused.t = t;
+        fused.n_t = kLastOpd + 1;
+        const int frc = Tree ? r3d_rad_gdn_conv_recurrent_update_had_tree_fused(&fused, s)
+                             : r3dh_rad_gdn_conv_recurrent_update_had(&fused, s);
+        if (frc != RAD_E_UNSUPPORTED) return frc;
+    }
+
+    if constexpr (Tree) {
+        t[OPD_HAD_OQ] = RadTensor{};
+        t[OPD_HAD_OS] = RadTensor{};
+    }
+
+    RadArgs u = *a;
+    u.t = t;
+    u.n_t = Tree ? (OPD_HAD_PAR + 1) : (OPD_HAD_O + 1);
 
     const int rc = Tree ? r3d_rad_gdn_conv_recurrent_update_tree(&u, s)
                         : r3dh_rad_gdn_conv_recurrent_update(&u, s);

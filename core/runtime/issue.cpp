@@ -459,6 +459,21 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
      * of the recording, or the first pass carries dispatches a later pass does not and the audit
      * refuses it. */
     const bool tape_table = rec_ && (stager_ || residency_);
+#if defined(_WIN32)
+    static const bool kHoistWtab = [] {
+        const char* e = std::getenv("BRILLIANCE_HIP_GRAPH_HOIST_WTAB");
+        return !e || std::atoi(e) != 0;
+    }();
+    if (tape_table && kHoistWtab && !staging_ && lane_ == 0 && t.checked && !t.full && t.pend.empty()) {
+        TapeHoistTab ht;
+        ht.slot = (int32_t)slot;
+        ht.op = (int32_t)h;
+        ht.opd = (int16_t)operand;
+        ht.lane = (uint8_t)lane_;
+        rec_->hoisted_wtabs.push_back(ht);
+        return weight_table_tensor(h, operand, t, w_tmpl_[first], out);
+    }
+#endif
     if (tape_table) {
         tape_cut();
         TapeStep st;
@@ -1382,6 +1397,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     }
 #endif
     if (peer) rad_dev_peer_launch(1);
+    if (rec_ && !host_paused) tape_before_launch(cur_stream());
     int s;
     if (profiling_ && dom == RAD_DOMAIN_HOST) {
 
@@ -1509,6 +1525,13 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         const int er = rad_event_record(host_touch_ev_[l], cur_stream());
         if (er < 0) return abort_step(h, b, dom, ip, n, er);
         host_touch_pending_[l] = true;
+#if defined(_WIN32)
+        static const bool kHostTouchSubmit = [] {
+            const char* e = std::getenv("RADIANCE_HOST_TOUCH_SUBMIT");
+            return !e || std::atoi(e) != 0;
+        }();
+        if (kHostTouchSubmit && !rec_) rad_dev_submit(cur_stream());
+#endif
     }
     if (horacle) oracle_after(h, *horacle, ip, ip.args.n_t);
     return RAD_OK;

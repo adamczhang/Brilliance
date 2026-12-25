@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace rad {
 
@@ -25,6 +26,7 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     movable_.assign(n, 0u);
     evictable_.assign(n, 0u);
     pinned_.assign(n, 0u);
+    copyless_.assign(n, 0u);
     layer_of_.assign(n, -1);
     bytes_.assign(n, 0);
     ever_.assign(n, 0u);
@@ -91,6 +93,7 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         bytes_[u] = mu.bytes;
         movable_[u] = mu.movable ? 1u : 0u;
         pinned_[u] = mu.pinned ? 1u : 0u;
+        copyless_[u] = mu.copy ? 1u : 0u;
         if (mu.movable) ++movable;
         if (mu.layer < 0) {
             if (mu.movable) other[(size_t)n_layer_].push_back((int32_t)u);
@@ -511,9 +514,25 @@ inline bool hotter(const Ranked& a, const Ranked& b) {
     if (a.rc != b.rc) return a.rc < b.rc;
     return a.unit < b.unit;
 }
-/* Colder first, then the layer with more residents, then the lower index. */
+/* Colder first; on a heat tie prefer 0-byte copyless drops over 1.15 MB D2H evictions, then
+ * the layer with more residents, then the lower index. Optional RADIANCE_HEAT_COPYLESS_BIAS adds
+ * an effective heat cushion to non-copyless residents to curb D2H PCIe contention. */
+inline float copyless_d2h_bias() {
+    static const float b = [] {
+        const char* e = std::getenv("RADIANCE_HEAT_COPYLESS_BIAS");
+        if (!e || !*e) return 0.0f;
+        char* end = nullptr;
+        const float v = std::strtof(e, &end);
+        return (end != e && !*end && v >= 0.0f && v <= 100.0f) ? v : 0.0f;
+    }();
+    return b;
+}
 inline bool colder(const Ranked& a, const Ranked& b) {
-    if (a.h != b.h) return a.h < b.h;
+    const float bias = copyless_d2h_bias();
+    const float ah = a.h + (a.copyless ? 0.0f : bias);
+    const float bh = b.h + (b.copyless ? 0.0f : bias);
+    if (ah != bh) return ah < bh;
+    if (a.copyless != b.copyless) return a.copyless > b.copyless;
     if (a.rc != b.rc) return a.rc > b.rc;
     return a.unit < b.unit;
 }
@@ -592,8 +611,12 @@ int HeatEngine::step(std::vector<Swap>* out) {
         return std::max(t, bar);
     };
     auto cold_bar = [&]() {
+        const float bias = copyless_d2h_bias();
         float t = -INFINITY;
-        for (int c = 0; c < nc; ++c) t = std::max(t, n_cold[c] == k ? cold[c * k + k - 1].h : INFINITY);
+        for (int c = 0; c < nc; ++c)
+            t = std::max(t, n_cold[c] == k
+                ? (cold[c * k + k - 1].h + (cold[c * k + k - 1].copyless ? 0.0f : bias))
+                : INFINITY);
         return t;
     };
     uint8_t pass[kLanes];
@@ -603,12 +626,12 @@ int HeatEngine::step(std::vector<Swap>* out) {
         const float th0 = hot_bar();
         const bool some_hot = end_n_off_[(size_t)sl] > 0 && end_hot_[(size_t)sl] >= th0;
         bool some_cold = end_n_on_[(size_t)sl] > 0;
-        if (some_cold && nc == 1 && n_cold[0] == k) {
+        if (some_cold && nc == 1 && n_cold[0] == k && copyless_d2h_bias() == 0.0f) {
             const Ranked& last = cold[k - 1];
             const float c = end_cold_[(size_t)sl];
             const int32_t rc = sl < n_layer_ ? res_count_[(size_t)sl] : 0;
             some_cold = c < last.h ||
-                        (c == last.h && (rc > last.rc ||
+                        (c == last.h && (!last.copyless || rc > last.rc ||
                                          (rc == last.rc && min_unit_[(size_t)sl] < last.unit)));
         } else if (some_cold) {
             some_cold = end_cold_[(size_t)sl] <= cold_bar();
@@ -630,7 +653,7 @@ int HeatEngine::step(std::vector<Swap>* out) {
                 const int32_t u = unit_at_[(size_t)(b + j)];
                 const int32_t l = layer_of_[(size_t)u];
                 const int32_t c = cls_[(size_t)u];
-                const Ranked r{ hp[b + j], l >= 0 ? res_count_[(size_t)l] : 0, u };
+                const Ranked r{ hp[b + j], l >= 0 ? res_count_[(size_t)l] : 0, u, copyless_[(size_t)u] };
                 if (pass[j] & 2) {
                     if (!layer_can_demote(c, l)) continue;
                     keep_best(cold + c * k, &n_cold[c], k, r, colder);
@@ -658,7 +681,7 @@ int HeatEngine::step(std::vector<Swap>* out) {
                 if (cls_[(size_t)u] != c) continue;
                 const int32_t l = layer_of_[(size_t)u];
                 if (!layer_can_demote(c, l)) continue;
-                const Ranked cand{ hp[pos], l >= 0 ? res_count_[(size_t)l] : 0, u };
+                const Ranked cand{ hp[pos], l >= 0 ? res_count_[(size_t)l] : 0, u, copyless_[(size_t)u] };
                 if (!found || colder(cand, best)) { best = cand; found = true; }
             }
         }

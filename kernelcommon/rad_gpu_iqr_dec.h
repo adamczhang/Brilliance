@@ -286,8 +286,30 @@ struct Dec {
             const uint32_t rp = rt % c.run_tiles == 0u ? rt + c.run_tiles - 1u : rt - 1u;
             const uint32_t* up = (const uint32_t*)(c.W + ((size_t)rp * c.nkb + kb) * ub +
                                                    (size_t)lane * (LANE_BITS / 8u));
+            /* Vectorise adjacent continuation dwords to cut VMEM / PCIe 3.0 request count:
+             * B==3 (IQ3R-S-V4): pdw = {0, 1, 3, 4} -> two global_load_b64 instead of 4x b32;
+             * B==2: pdw = {0, 1, 2, 3} -> one global_load_b128 instead of 4x b32. */
+            if constexpr (B == 3u) {
+                typedef uint32_t v2u __attribute__((ext_vector_type(2)));
+                if (live) {
+                    const v2u a = ldg_dw4<v2u>(up);
+                    const v2u b = ldg_dw4<v2u>(up + 3);
+                    r.p[0] = a.x; r.p[1] = a.y; r.p[2] = b.x; r.p[3] = b.y;
+                } else {
+                    r.p[0] = r.p[1] = r.p[2] = r.p[3] = 0u;
+                }
+            } else if constexpr (B == 2u) {
+                typedef uint32_t v4u __attribute__((ext_vector_type(4)));
+                if (live) {
+                    const v4u a = ldg_dw4<v4u>(up);
+                    r.p[0] = a.x; r.p[1] = a.y; r.p[2] = a.z; r.p[3] = a.w;
+                } else {
+                    r.p[0] = r.p[1] = r.p[2] = r.p[3] = 0u;
+                }
+            } else {
 #pragma unroll
-            for (uint32_t e = 0; e < 4; ++e) r.p[e] = live ? ldg_dw(up + pdw(e)) : 0u;
+                for (uint32_t e = 0; e < 4; ++e) r.p[e] = live ? ldg_dw(up + pdw(e)) : 0u;
+            }
         } else {
             r.p[0] = 0u;
         }

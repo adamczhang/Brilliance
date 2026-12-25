@@ -460,6 +460,13 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     o.kv_repl_ok   = true;
     o.allow_couple = true;
     {
+        static const bool kShortBlock = [] {
+            const char* e = std::getenv("RADIANCE_DF2_SHORT_BLOCK");
+            return !e || std::atoi(e) != 0;
+        }();
+        o.short_block = kShortBlock;
+    }
+    {
         const char* re = std::getenv("RADIANCE_DF2_REPL");
         const bool repl_ok = !(re && re[0] == '0' && !re[1]);
         if (repl_ok && m.g.world > 1 && m.g.n_embd <= 2048) o.repl_layers = true;
@@ -2782,6 +2789,11 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
      * from the slots instead of the embedding and the entry (arch/common/rad_pipe_relay.h). */
     const bool pipe_in = pipe_on(m, batch) && !m.pipe_first;
     if (!pipe_in) {
+    static const bool kPleEarlyIds = [] {
+        const char* e = std::getenv("RADIANCE_PLE_EARLY_IDS");
+        return !e || std::atoi(e) != 0;
+    }();
+    if (kPleEarlyIds && m.ple_layer >= 0 && m.ple_here) m.ple.ids(c, batch);
     RAD_ISSUE(c, m.op_embed,
               praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.a_x.x, T));
     m.mrows.step(c, batch, m.a_x.x, T);
@@ -2791,7 +2803,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE);
     /* The PLE's hash, ahead of every layer: its host gather waits for it, and the layers issued
      * between the two keep the device busy while the host gathers (rad_block_ple.h). */
-    if (m.ple_layer >= 0 && m.ple_here) m.ple.ids(c, batch);  // PP2XTP2: hugypufy
+    if (!kPleEarlyIds && m.ple_layer >= 0 && m.ple_here) m.ple.ids(c, batch);  // PP2XTP2: hugypufy
     m.enter.step(c, T);
     } else {
         if (!pipe_consume(c, m, T)) return;

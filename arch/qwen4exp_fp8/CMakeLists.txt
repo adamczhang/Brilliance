@@ -11,3 +11,8 @@ endif()
 # (arch/common/rad_pipe_link.h), compiled apart because it includes <windows.h>.
 rad_add_plugin(qwen4exp_fp8 architectures SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/qwen4exp_fp8.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/pipe_link_impl.cpp)
+if(RAD_HOST_TUNE_ARCH)
+  target_compile_options(qwen4exp_fp8 PRIVATE
+    $<$<COMPILE_LANGUAGE:C,CXX>:-march=${RAD_HOST_TUNE_ARCH}>
+    $<$<COMPILE_LANGUAGE:C,CXX>:-mtune=${RAD_HOST_TUNE_ARCH}>)
+endif()

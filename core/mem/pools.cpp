@@ -269,7 +269,9 @@ int Pools::configure(const Config& cfg, int64_t vram_capacity,
      * much of it the expert pools take. */
     host_ro_.reset("host_pool_ro", 0, RAD_MEM_HOST_MAPPED, host);
     host_alloc_ = host;
-    host_deferred_ = cfg.host_pool_noncoherent && cfg.deterministic && hp > 0;
+    /* Unlock deferred non-coherent split for dynamic plans too (mover.cpp refuses if any file
+     * tier, RAM store, or CPU-compacted pooled host arena is active). */
+    host_deferred_ = cfg.host_pool_noncoherent && hp > 0;
     if (host_deferred_) host_.reset("host_pool", hp, RAD_MEM_HOST_MAPPED, host);
     else if ((s = host_.init("host_pool", hp, RAD_MEM_HOST_MAPPED, host)) < 0) st = s;
 

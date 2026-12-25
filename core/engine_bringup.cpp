@@ -3617,9 +3617,18 @@ int Engine::declare() {
     /* --draft-short-from auto: a chain keeps its own block, a tree runs its short block from two
      * decoding sequences on. Its nodes are verify rows every drafting sequence pays for, which a
      * wide tree's extra nodes repay at one sequence and not at many. */
+    static const bool kAdaptBlk = [] {
+        const char* e = std::getenv("RADIANCE_DF2_ADAPT_BLOCK");
+        return !e || std::atoi(e) != 0;
+    }();
     short_from_    = cfg_.draft_short_from >= 0 ? cfg_.draft_short_from : (tree_ ? 2 : 0);
-    drafter_short_ = drafter_.kind == RAD_DRAFT_BLOCK && short_from_ > 0
+    drafter_short_ = drafter_.kind == RAD_DRAFT_BLOCK && (short_from_ > 0 || kAdaptBlk)
                    ? p0.drafter_short_block : 0;
+    if (drafter_short_ && short_from_ == 0 && !tree_)
+        RAD_INFO("speculation: adaptive block-size switching enabled for '%s' (full=%lld / short=%lld "
+                 "rows; lossless)", drafter_name_.c_str(),
+                 (long long)(drafter_.block > 0 ? drafter_.block : drafter_.depth + 1),
+                 (long long)drafter_short_);
     if (cfg_.draft_short_from > 0 && drafter_.kind == RAD_DRAFT_NONE)
         RAD_WARN("--draft-short-from %lld: this deployment runs no drafter, so there is no block "
                  "to shorten", (long long)cfg_.draft_short_from);
@@ -3633,7 +3642,7 @@ int Engine::declare() {
                  "row(s), a tree of %lld node(s) over it", (long long)short_from_,
                  drafter_name_.c_str(), (long long)drafter_short_,
                  (long long)std::min<int64_t>(drafter_.depth, drafter_short_ - 1));
-    else if (drafter_short_)
+    else if (drafter_short_ && short_from_ > 0)
         RAD_INFO("speculation: from %lld decoding sequences on, '%s' runs its short block of %lld "
                  "row(s), %lld token(s)", (long long)short_from_,
                  drafter_name_.c_str(),
@@ -6111,7 +6120,7 @@ StartupStatus Engine::plan() {
 #if defined(_WIN32) && defined(BRL_BRT_THREADED)
             if (threaded_) {
                 auto& t = *threaded_;
-                const auto host = rc.host_pool_noncoherent && rc.deterministic
+                const auto host = r->pools.host_deferred()
                     ? 0 : rc.host_pool_total_mib() * kMiB;
                 const auto now = t.pins();
                 if (!t.running() || !r->pools.configured() || r->pools.kv().elastic() ||

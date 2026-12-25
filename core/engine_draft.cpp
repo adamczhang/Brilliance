@@ -1072,6 +1072,24 @@ void Engine::couple_settle(const StepOut& so) {
         }
         depth_stats_.acc[e.n_spec] += (uint64_t)std::max(0, so.accepted[i]);
         ++depth_stats_.acc_n[e.n_spec];
+        if (plan.e.size() == 1) {
+            const int acc = std::max(0, so.accepted[i]);
+            if (adapt_blk_seq_ != e.seq) {
+                adapt_blk_seq_ = e.seq;
+                /* Prior-smoothed init (2.5 for greedy starting in full 8-row; 1.0 for sampled
+                 * starting in short 4-row) so neither mode whipsaws on a single lucky/unlucky step. */
+                const double prior = (dm == 0u) ? 2.5 : 1.0;
+                adapt_blk_ema_ = 0.75 * prior + 0.25 * (double)acc;
+                adapt_blk_steps_ = 1;
+                adapt_blk_hi_streak_ = (acc >= 3) ? 1 : 0;
+                adapt_blk_lo_streak_ = (acc <= 1) ? 1 : 0;
+            } else {
+                adapt_blk_ema_ = 0.75 * adapt_blk_ema_ + 0.25 * (double)acc;
+                ++adapt_blk_steps_;
+                adapt_blk_hi_streak_ = (acc >= 3) ? (adapt_blk_hi_streak_ + 1) : 0;
+                adapt_blk_lo_streak_ = (acc <= 1) ? (adapt_blk_lo_streak_ + 1) : 0;
+            }
+        }
     }
 }
 
@@ -1243,6 +1261,44 @@ int Engine::stage_couple_draws(const Row* rows, int n, int step) {
         RAD_ERR("MTP coupled: %s", why.c_str());
         return stg;
     }
+    /* Optional lossless DFlash2 proposal temperature override (RADIANCE_DF2_QTEMP=<f> or x<mul>):
+     * packs eff_q into draw.mode>>8 for sampled rows; maximal coupling remains mathematically exact. */
+    struct Df2QtempCfg { bool active = false; bool scale = false; float val = 0.6f; };
+    static const Df2QtempCfg qt_cfg = [] {
+        Df2QtempCfg c{};
+        const char* e = std::getenv("RADIANCE_DF2_QTEMP");
+        if (!e || !*e) return c;
+        const char* p = e;
+        if (*p == 'x' || *p == 'X') { c.scale = true; ++p; }
+        char* end = nullptr;
+        const float v = std::strtof(p, &end);
+        if (end != p && !*end && v > 0.01f && v <= 20.0f) {
+            c.active = true;
+            c.val = v;
+            RAD_INFO("DFlash2 coupled q_temp override: RADIANCE_DF2_QTEMP=%s (lossless)", e);
+        }
+        return c;
+    }();
+    if (qt_cfg.active) {
+        const StepPlan& sp = sched_.plan();
+        for (int i = 0; i < n; ++i) {
+            if ((couple_draw_stage_[(size_t)i].mode & 0xFFu) != 1u) continue;
+            float eff = qt_cfg.val;
+            if (qt_cfg.scale) {
+                float rtemp = 1.0f;
+                for (const StepEntry& e : sp.e) {
+                    if (e.req && e.card == rows[i].card && e.seq == rows[i].seq) {
+                        rtemp = e.req->sp.temp;
+                        break;
+                    }
+                }
+                eff = std::max(0.05f, rtemp * qt_cfg.val);
+            }
+            const uint32_t packed = rad_mtp_couple_pack_mode(1, eff);
+            couple_draw_stage_[(size_t)i].mode = packed;
+            couple_by_card_[(size_t)rows[i].card].mode = packed;
+        }
+    }
     for (size_t i = 0; i < ranks_.size(); ++i)
         if (!seam_follower(ranks_[i]->index)) RAD_TRY(upload_couple_draws(i, n));
     if (seam_)
@@ -1356,7 +1412,44 @@ void Engine::block_shape(int* block, int* steps) {
      * fewer proposals as rows. The load is the step just run's, which the next step, the one these
      * proposals are for, mostly repeats (Scheduler::short_block_on). */
     if (drafter_short_ <= 0) return;
-    short_on_ = Scheduler::short_block_on(short_on_, sched_.decoded_seqs(), short_from_);
+    static const bool kAdaptBlk = [] {
+        const char* e = std::getenv("RADIANCE_DF2_ADAPT_BLOCK");
+        return !e || std::atoi(e) != 0;
+    }();
+    if (short_from_ > 0 && (!kAdaptBlk || sched_.decoded_seqs() >= short_from_)) {
+        short_on_ = Scheduler::short_block_on(short_on_, sched_.decoded_seqs(), short_from_);
+    } else if (kAdaptBlk && !tree_ && sched_.decoded_seqs() <= 1) {
+        /* Lossless single-stream adaptive block selection: relies strictly on fixed request
+         * sampling mode (greedy vs sampled) and committed historical acceptance EWMA — never on
+         * any current-step draw or target output. Greedy / high-accept segments use the full
+         * trained block (e.g. 8 rows = 7 drafts); low-accept free prose uses the short block
+         * (4 rows = 3 drafts) to avoid wasted drafter/head compute. */
+        bool found = false, greedy = false;
+        uint64_t seq = 0;
+        for (const StepEntry& e : sched_.plan().e) {
+            if (e.req && e.produces_token) {
+                found = true;
+                greedy = e.req->sp.greedy();
+                seq = e.seq;
+                break;
+            }
+        }
+        if (found) {
+            if (adapt_blk_seq_ != seq) {
+                short_on_ = !greedy;
+            } else if (short_on_) {
+                if ((adapt_blk_steps_ >= 6 && adapt_blk_ema_ >= 2.15) || adapt_blk_hi_streak_ >= 3)
+                    short_on_ = false;
+            } else {
+                if ((adapt_blk_steps_ >= 6 && adapt_blk_ema_ < 1.50) || adapt_blk_lo_streak_ >= 3)
+                    short_on_ = true;
+            }
+        }
+    } else if (short_from_ > 0) {
+        short_on_ = Scheduler::short_block_on(short_on_, sched_.decoded_seqs(), short_from_);
+    } else {
+        short_on_ = false;
+    }
     if (short_on_) {
         /* A tree (rad_drafter_tree) grows a tree of its own over the shorter pass, at most its
          * draft positions of nodes (DFlash2 attends across its block, so the short pass is not the
@@ -1488,6 +1581,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
         if (depth_block_) {
             RAD_TRY(rad_event_record(depth_ev_[0], r0.ctx.stream()));
             block_depth_pending_ = true;
+            block_depth_async_pending_ = false;
             block_early_ = so.early;
         }
     }
@@ -1520,9 +1614,42 @@ int Engine::block_depth_decide() {
      * and the walk's states are not waited for (the wait would hold the next step's issue behind
      * this step's trunk pass and both draft passes). */
     bool any_law = false;
-    for (int i = 0; i < n; ++i) any_law |= couple_draw_stage_[(size_t)i].mode == 1;
+    for (int i = 0; i < n; ++i) any_law |= (couple_draw_stage_[(size_t)i].mode & 0xFFu) == 1u;
     int q = any_law ? rad_event_query(ev) : 1;
     if (q < 0) return q;
+    static const bool async_depth = [] {
+        const char* e = std::getenv("RADIANCE_DF2_DEPTH_ASYNC");
+        return e && e[0] == '1';
+    }();
+    if (async_depth && any_law && q == 0) {
+        const size_t nc = (size_t)(cfg_.max_seqs > 0 ? cfg_.max_seqs : 1);
+        if (block_depth_hist_seq_.size() < nc) {
+            block_depth_hist_seq_.assign(nc, 0);
+            block_depth_hist_val_.assign(nc, std::max(1, depth_cfg_.min));
+        }
+        const int lawless_d = df2_lawless_ > 0 ? df2_lawless_ : depth_cfg_.lawless;
+        depth_last_ = 0;
+        for (int i = 0; i < n; ++i) {
+            const uint32_t dm = couple_draw_stage_[(size_t)i].mode & 0xFFu;
+            int d = 1;
+            if (dm != 1u) {
+                d = std::max(1, std::min(lawless_d, steps));
+            } else {
+                const int32_t card = block_row_[(size_t)i].card;
+                const uint64_t seq = block_row_[(size_t)i].seq;
+                if (card >= 0 && (size_t)card < block_depth_hist_seq_.size() &&
+                    block_depth_hist_seq_[(size_t)card] == seq) {
+                    d = std::max(1, std::min(block_depth_hist_val_[(size_t)card], steps));
+                } else {
+                    d = std::max(1, std::min(depth_cfg_.min, steps));
+                }
+            }
+            depth_of_[(size_t)i] = d;
+            depth_last_ = std::max(depth_last_, d);
+        }
+        block_depth_async_pending_ = true;
+        return RAD_OK;
+    }
     if (!any_law) {
         ++depth_stats_.late;
     } else if (q == 0) {
@@ -1562,14 +1689,18 @@ int Engine::block_depth_decide() {
     for (int i = 0; i < n; ++i) {
         DraftDepthRow& row = depth_row_[(size_t)i];
         const uint32_t dm = couple_draw_stage_[(size_t)i].mode & 0xFFu;
-        draft_depth_begin(depth_cfg_, &row, dm != 0u && dm != 1u);
+        /* Block drafters (DFlash2) emit a law Q only for coupled sampled rows (dm == 1u); greedy
+         * rows (dm == 0u) write status=0 and skip the readback wait above, so they are lawless and
+         * must verify depth_cfg_.lawless (full block) rather than falling through with seen=0. */
+        draft_depth_begin(depth_cfg_, &row, dm != 1u);
         if (row.lawless) continue;
         for (int r = 1; r <= steps && r <= (int)RAD_MTP_COUPLE_MAX_ROUNDS; ++r) {
             const RadMtpCoupleState& cs = couple_readback_[(int64_t)(r - 1) * couple_rows_ + i];
-            if (std::memcmp(&cs.draw, &couple_draw_stage_[(size_t)i], sizeof cs.draw)) break;
-            const double st = draft_depth_stat(cs, r, stat);
-            if (st < 0.0) break;
+            double st = -1.0;
+            if (!std::memcmp(&cs.draw, &couple_draw_stage_[(size_t)i], sizeof cs.draw))
+                st = draft_depth_stat(cs, r, stat);
             draft_depth_observe(&row, r, st);
+            if (st < 0.0) break;
         }
     }
     depth_load_step_ = load;
@@ -1635,6 +1766,41 @@ int Engine::finish_block_drafter(const StepOut& so) {
     if (block_rows_ <= 0) return RAD_OK;
     /* Nothing was issued ahead (or the rows were not chosen yet): the same choice now. */
     RAD_TRY(block_depth_decide());
+    /* Zero-sync async depth: step_end_ has now landed naturally (0 us wait), so harvest this
+     * step's walk laws into the per-card 1-step-lag history for the FOLLOWING step without
+     * altering depth_of_[] (which was already bound into the pipelined step issued ahead). */
+    if (block_depth_async_pending_) {
+        block_depth_async_pending_ = false;
+        const int steps_h = block_steps_;
+        const int stat_h = depth_cfg_.stat;
+        const size_t nc = (size_t)(cfg_.max_seqs > 0 ? cfg_.max_seqs : 1);
+        if (block_depth_hist_seq_.size() < nc) {
+            block_depth_hist_seq_.assign(nc, 0);
+            block_depth_hist_val_.assign(nc, std::max(1, depth_cfg_.min));
+        }
+        for (int i = 0; i < block_rows_; ++i) {
+            const uint32_t dm = couple_draw_stage_[(size_t)i].mode & 0xFFu;
+            if (dm != 1u) continue;
+            DraftDepthRow row{};
+            draft_depth_begin(depth_cfg_, &row, false);
+            for (int r = 1; r <= steps_h && r <= (int)RAD_MTP_COUPLE_MAX_ROUNDS; ++r) {
+                const RadMtpCoupleState& cs = couple_readback_[(int64_t)(r - 1) * couple_rows_ + i];
+                double st = -1.0;
+                if (!std::memcmp(&cs.draw, &couple_draw_stage_[(size_t)i], sizeof cs.draw))
+                    st = draft_depth_stat(cs, r, stat_h);
+                draft_depth_observe(&row, r, st);
+                if (st < 0.0) break;
+            }
+            const int d = df2_lawless_ > 0
+                ? draft_depth_block_stop_capped(depth_cfg_, row, steps_h, df2_lawless_)
+                : draft_depth_block_stop(depth_cfg_, row, steps_h);
+            const int32_t card = block_row_[(size_t)i].card;
+            if (card >= 0 && (size_t)card < block_depth_hist_seq_.size()) {
+                block_depth_hist_seq_[(size_t)card] = block_row_[(size_t)i].seq;
+                block_depth_hist_val_[(size_t)card] = d;
+            }
+        }
+    }
 
     Rank& r0 = *ranks_[0];
     const int steps = block_steps_;

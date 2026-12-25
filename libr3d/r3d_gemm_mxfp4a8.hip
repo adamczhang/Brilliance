@@ -120,7 +120,8 @@ __device__ __forceinline__ void mxfp4_unpack8(uint32_t wv, uint32_t* lo, uint32_
  * where it can read it. */
 __device__ __forceinline__ float e8_scale(uint8_t e)
 {
-    return (e == 0 || e == 255) ? 0.0f : ldexpf(1.0f, (int)e - 127);
+    /* IEEE-754 float32 for 2^(e-127) is bit-identical to (e << 23) for e in [1, 254]. */
+    return (e == 0 || e == 255) ? 0.0f : __uint_as_float((uint32_t)e << 23);
 }
 
 /* ================================================================== the tiled row */

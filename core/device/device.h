@@ -529,6 +529,10 @@ struct DeviceBackend {
     /* ---- Brilliance (0.4.2, the 2xTP2 pipeline prototype): see rad_dev_map_shared. Null on a
      * backend that cannot pin a named section; the call is then refused. */
     void*   (*map_shared)(const char* name, int64_t bytes, int* created);  // PP2XTP2: Brilliance
+    /* ---- Brilliance Windows HIP Graph tape: invoked just before a device kernel launch so
+     * stream capture can start lazily on the stream. Null on backends that intercept launches
+     * directly (AQL). */
+    void    (*tape_before_launch)(RadStream s);
 };
 
 
@@ -546,6 +550,7 @@ int     tape_diff(RadTape a, RadTape b, std::string* why);
 void    tape_destroy(RadTape t);
 int     tape_record(RadTape t, int i, int* kind, uint32_t* queue);
 int     tape_set_overlap(RadTape t, int i, bool on);
+void    tape_before_launch(RadStream s);
 
 /* The current backend's DeviceBackend::peer_access. */
 int     dev_peer_access(int self, int peer);

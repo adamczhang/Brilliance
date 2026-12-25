@@ -238,12 +238,38 @@ __global__ __launch_bounds__(kThreads) void qsa_score_kernel(
 constexpr int kMxWaves = 4;     // waves a workgroup, each on its own block range
 constexpr int kMxQ     = 16;    // query rows a wave: the WMMA tile's N
 constexpr int kMxKS    = 8;     // 16-wide K steps: n = 128, the only width this form is built for
-/* Target grid size in waves for sizing a wave's block range: a couple of rounds of resident
- * capacity (64 CUs x 4 SIMDs x ~6 waves at this form's register count) ... */
-constexpr long long kMxWavesTarget = 4096;
-/* ... and at least this many tiles per wave, since loading the 16 query rows (16 KiB at four
- * heads) would otherwise dominate. */
+/* Target grid size in waves for sizing a wave's block range: ~2 rounds of resident capacity.
+ * RX 7900 GRE (gfx1100) has 80 CUs x 4 SIMDs x 8 waves = 2560 resident waves -> 5120 target. */
+#ifndef HALO_QSA_MX_WAVES_TARGET
+#define HALO_QSA_MX_WAVES_TARGET 5120
+#endif
+constexpr long long kMxWavesTarget = HALO_QSA_MX_WAVES_TARGET;
+/* ... and at least this many tiles per wave on tall prefill batches, since loading the 16 query
+ * rows (16 KiB at four heads) would otherwise dominate. */
 constexpr long long kMxMinTiles    = 4;
+
+/* Bank-conflict-free 16B-chunk XOR swizzle over 16 rows x 128 bf16 (256 B/row = 16 chunks of 16 B).
+ * Both row r (0..15) and chunk c (0..15) are 4-bit indices, so c ^ r is a bijection on 0..15:
+ *   - coalesced 256 B wave write (32 lanes x uint2 = 8 B/lane): 32 distinct banks (0 conflicts);
+ *   - WMMA fragment read (16 lanes x ds_read_b128): all 32 banks hit at peak 128 B/cycle. */
+__device__ __forceinline__ int qsa_lds_u2_idx(int r, int lane) {
+    const int c = (lane >> 1) ^ r;
+    return r * 32 + c * 2 + (lane & 1);
+}
+__device__ __forceinline__ v16bf qsa_lds_frag(const unsigned short* tile, int r, int ks) {
+    const int c0 = (2 * ks) ^ r;
+    const int c1 = (2 * ks + 1) ^ r;
+    union { uint4 w[2]; v16bf f; } u;
+    u.w[0] = *(const uint4*)(tile + r * 128 + c0 * 8);
+    u.w[1] = *(const uint4*)(tile + r * 128 + c1 * 8);
+    return u.f;
+}
+__device__ __forceinline__ uint2 qsa_ld_u2(const unsigned short* p, bool aligned) {
+    if (aligned) return *(const uint2*)p;
+    const uint32_t lo = (uint32_t)p[0] | ((uint32_t)p[1] << 16);
+    const uint32_t hi = (uint32_t)p[2] | ((uint32_t)p[3] << 16);
+    return make_uint2(lo, hi);
+}
 
 template <int HEADS>
 __device__ __forceinline__ void qsa_score_mx_kernel_body(
@@ -252,28 +278,40 @@ __device__ __forceinline__ void qsa_score_mx_kernel_body(
     const int32_t* __restrict__ nc, float* __restrict__ out,
     int M, int nb, int nseq, int tpw, int q_ld, int bk_ld, int bt_ld, int out_ld, int vec) {
 
-    const int lane = threadIdx.x & (kWave - 1), wave = threadIdx.x >> 5;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & (kWave - 1), wave = tid >> 5;
     const int half = lane >> 4, col = lane & 15;
     const int m0 = (int)blockIdx.y * kMxQ;
+    if (m0 >= M || nseq <= 0) return;       /* workgroup-uniform before the s_q barrier */
     const int wb0 = ((int)blockIdx.x * kMxWaves + wave) * tpw * 16;
-    if (m0 >= M || wb0 >= nb) return;       /* wave-uniform, and nothing below synchronises */
     const float inv = rsqrtf((float)(kMxKS * 16));
 
-    /* B operand: query row `col` of the tile, every head and K step. A row past the batch reads
-     * the last row and is never stored. */
-    v16bf qf[HEADS][kMxKS];
-    {
-        const int qr = m0 + col < M ? m0 + col : M - 1;
-        /* gfx1151: the lane holds the whole 16-wide k run, so there is no half-wave k term
-         * (libhalo/halo_wmma.h). */
-        const unsigned short* qp = q + (size_t)qr * q_ld;
-#pragma unroll
-        for (int h = 0; h < HEADS; ++h)
-#pragma unroll
-            for (int ks = 0; ks < kMxKS; ++ks) qf[h][ks] = fragP(qp + h * kMxKS * 16 + ks * 16);
-    }
+    /* RDNA3 (gfx1100/gfx1151) wave32 WMMA takes 16-bf16 v16bf fragments (8 VGPRs each, 2x RDNA4).
+     * Keeping qf[4][8] (256 VGPRs) + kf[8] (64 VGPRs) + acc[4] (32 VGPRs) in VGPRs overflows the
+     * 256-VGPR hardware file and spills ~130 VGPRs to global scratch every block tile.
+     * Staging s_q once for all 4 waves (HEADS x 4 KiB = 16 KiB at HEADS=4) and per-wave coalesced
+     * s_k (4 x 4 KiB = 16 KiB) keeps total LDS <= 32 KiB (2 workgroups = 8 waves/CU on 64 KiB LDS),
+     * drops live VGPRs to ~68 (zero spill), turns scattered 32 B bk loads into coalesced 256 B wave
+     * transactions, and preserves the exact ks=0..7 WMMA accumulation order (bit-identical). */
+    __shared__ __attribute__((aligned(16))) unsigned short s_q[HEADS * kMxQ * 128];
+    __shared__ __attribute__((aligned(16))) unsigned short s_k[kMxWaves * 16 * 128];
 
-    if (nseq <= 0) return;
+    const bool q_u2 = ((q_ld & 3) == 0) && ((((uintptr_t)q) & 7u) == 0);
+    const bool bk_u2 = ((bk_ld & 3) == 0) && ((((uintptr_t)bk) & 7u) == 0);
+
+    /* Cooperatively stage the 16 query rows for all HEADS into XOR-swizzled s_q (one barrier). */
+    for (int idx = wave; idx < HEADS * kMxQ; idx += kMxWaves) {
+        const int h = idx / kMxQ, r = idx - h * kMxQ;
+        const int qr = m0 + r < M ? m0 + r : M - 1;
+        const unsigned short* qp = q + (size_t)qr * q_ld + (size_t)h * 128 + lane * 4;
+        const uint2 v = qsa_ld_u2(qp, q_u2);
+        *((uint2*)(s_q + h * (kMxQ * 128)) + qsa_lds_u2_idx(r, lane)) = v;
+    }
+    __syncthreads();
+
+    if (wb0 >= nb) return;                  /* wave-uniform past the workgroup barrier */
+
+    unsigned short* const skw = s_k + wave * (16 * 128);
     const int mlim = m0 + kMxQ < M ? m0 + kMxQ : M;
     const int row = m0 + col;
     const int cu0 = cu[0];
@@ -292,21 +330,34 @@ __device__ __forceinline__ void qsa_score_mx_kernel_body(
         const int bend = wb0 + tpw * 16 < nbs ? wb0 + tpw * 16 : nbs;
         const int32_t* tab = bt + (size_t)seq * bt_ld;
 
-        /* Read the next tile's page id while this tile's key loads, hiding one dependent latency
+        /* Read the next tile's page id while this tile's keys load, hiding one dependent latency
          * per tile. */
         int pg_next = wb0 + col < bend ? tab[wb0 + col] : -1;
         for (int b0 = wb0; b0 < bend; b0 += 16) {
-            /* A operand: block b0 + col's key. A block past the end or without a page reads page
-             * 0's key (always present) and is masked or skipped at the store. */
             const int b  = b0 + col;
             const int pg = pg_next;
-            const unsigned short* kp = bk + (size_t)(pg >= 0 ? pg : 0) * bk_ld;
-            v16bf kf[kMxKS];
-#pragma unroll
-            for (int ks = 0; ks < kMxKS; ++ks) kf[ks] = fragP(kp + ks * 16);
             pg_next = b + 16 < bend ? tab[b + 16] : -1;
             /* Which of the tile's sixteen blocks have no page: lanes 0-15 each read one. */
             const unsigned absent = (unsigned)__ballot(pg < 0) & 0xFFFFu;
+
+            /* Coalesced 256 B wave loads of all 16 block keys into this wave's private LDS tile
+             * in 4-block pipelined batches (4 x uint2 = 8 VGPRs in flight). */
+#pragma unroll
+            for (int bi0 = 0; bi0 < 16; bi0 += 4) {
+                uint2 kv[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int pgi = __builtin_amdgcn_readlane(pg, bi0 + k);
+                    const unsigned short* kp = bk + (size_t)(pgi >= 0 ? pgi : 0) * bk_ld + lane * 4;
+                    kv[k] = qsa_ld_u2(kp, bk_u2);
+                }
+#pragma unroll
+                for (int k = 0; k < 4; ++k)
+                    *((uint2*)skw + qsa_lds_u2_idx(bi0 + k, lane)) = kv[k];
+            }
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+            __builtin_amdgcn_wave_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
 
             v8f acc[HEADS];
 #pragma unroll
@@ -314,26 +365,62 @@ __device__ __forceinline__ void qsa_score_mx_kernel_body(
 #pragma unroll
                 for (int e = 0; e < 8; ++e) acc[h][e] = 0.0f;
 #pragma unroll
-            for (int ks = 0; ks < kMxKS; ++ks)
+            for (int ks = 0; ks < kMxKS; ++ks) {
+                const v16bf kf = qsa_lds_frag(skw, col, ks);
 #pragma unroll
-                for (int h = 0; h < HEADS; ++h) acc[h] = mma(kf[ks], qf[h][ks], acc[h]);
+                for (int h = 0; h < HEADS; ++h) {
+                    const v16bf qf = qsa_lds_frag(s_q + h * (kMxQ * 128), col, ks);
+                    acc[h] = mma(kf, qf, acc[h]);
+                }
+            }
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+            __builtin_amdgcn_wave_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
 
             /* D[block][query]: this lane holds query `col` against blocks b0 + 2*e + half on
-             * gfx1151 (D[2*e + (lane>>4)][lane & 15], halo_wmma.h) -- the even (or odd) blocks
-             * of the tile, so these are eight strided f32 stores rather than gfx12's two
-             * contiguous float4s. The wave's stores go to sixteen different query rows anyway
-             * (out_ld apart), so the vector width buys nothing here. */
-            (void)vec;
-            if (!live) continue;
-            float* op = out + (size_t)row * out_ld + b0;
+             * gfx11 (D[2*e + (lane>>4)][lane & 15], halo_wmma.h). */
+            if (vec) {
+                /* Coalesced 64B cache-line writeback via per-wave skw LDS (1 KiB of existing 4 KiB;
+                 * 0 extra LDS, 0 __syncthreads(), 0 bank conflicts via col^bb XOR swizzle):
+                 * eliminates 8x-16x scattered-row write amplification at long contexts (128K-512K). */
+                float* const sout = (float*)skw;
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int bb = 2 * e + half;                 /* the block within the tile */
-                if (b0 + bb >= bend) continue;
-                float s = 0.0f;
+                for (int e = 0; e < 8; ++e) {
+                    const int bb = 2 * e + half;
+                    float s = 0.0f;
 #pragma unroll
-                for (int h = 0; h < HEADS; ++h) s += fmaxf(acc[h][e], 0.0f);
-                op[bb] = ((absent >> bb) & 1u) ? -INFINITY : s * inv;
+                    for (int h = 0; h < HEADS; ++h) s += fmaxf(acc[h][e], 0.0f);
+                    sout[col * 16 + (bb ^ col)] = ((absent >> bb) & 1u) ? -INFINITY : s * inv;
+                }
+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+                __builtin_amdgcn_wave_barrier();
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+
+                const bool b_in = (b0 + col) < bend;
+                const int r_lo = (m - m0) & ~1;
+                const int r_hi = mend - m0;
+                for (int r0 = r_lo; r0 < r_hi; r0 += 2) {
+                    const int r = r0 + half;
+                    const int qr = m0 + r;
+                    if (qr >= m && qr < mend && b_in) {
+                        out[(size_t)qr * out_ld + b0 + col] = sout[r * 16 + (col ^ r)];
+                    }
+                }
+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+                __builtin_amdgcn_wave_barrier();
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+            } else {
+                if (!live) continue;
+                float* op = out + (size_t)row * out_ld + b0;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int bb = 2 * e + half;                 /* the block within the tile */
+                    if (b0 + bb >= bend) continue;
+                    float s = 0.0f;
+#pragma unroll
+                    for (int h = 0; h < HEADS; ++h) s += fmaxf(acc[h][e], 0.0f);
+                    op[bb] = ((absent >> bb) & 1u) ? -INFINITY : s * inv;
+                }
             }
         }
         m = mend;
@@ -386,12 +473,19 @@ static int halo_qsa_score_bf16_emit(long long q, long long bk, long long bt, lon
     if (g_qsa_form == 2 && !mx_fits) return HALO_NO(RAD_E_SHAPE);
     const bool mx = g_qsa_form == 1 ? false : mx_fits;
     if (mx) {
-        /* Tiles per wave: about kMxWavesTarget waves in the grid, at least kMxMinTiles each. */
+        /* Tiles per wave: about kMxWavesTarget waves in the grid. On decode/verify (qt == 1,
+         * M <= 8), s_q is only 1-8 KiB in L2, so a 2-tile floor doubles grid occupancy on 80-CU
+         * parts (e.g. RX 7900 GRE) at 12K-64K contexts without hurting query reuse. */
         const long long qt = (M + kMxQ - 1) / kMxQ, tiles = (nb + 15) / 16;
+        const long long min_t = (qt == 1 && M <= 8) ? 2 : kMxMinTiles;
         long long tpw = (tiles * qt + kMxWavesTarget - 1) / kMxWavesTarget;
-        if (tpw < kMxMinTiles) tpw = kMxMinTiles;
+        if (tpw < min_t) tpw = min_t;
         const unsigned gx = (unsigned)((tiles + tpw * kMxWaves - 1) / (tpw * kMxWaves));
-        const int vec = (out_ld % 4 == 0) && ((out & 15) == 0);
+        static const int coalesce_on = [] {
+            const char* e = std::getenv("RADIANCE_HALO_QSA_COALESCE");
+            return (e && e[0] == '0' && !e[1]) ? 0 : 1;
+        }();
+        const int vec = coalesce_on;
 #define RAD_QSA_MX(H)                                                                             \
         emit_rc = HALO_EMIT(stream, (halo_chain_flag() ? qsa_score_mx_kernel<H, r4dchain> : qsa_score_mx_kernel<H, HaloUnchained>), dim3(gx, (unsigned)qt),          \
                            dim3(kMxWaves * kWave), 0, (const unsigned short*)q,                   \

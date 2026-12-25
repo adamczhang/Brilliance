@@ -72,6 +72,7 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <mutex>
 #include <new>
 #include <shared_mutex>
@@ -1417,8 +1418,14 @@ void detach(hipStream_t s) {
     bs.slot_of.erase(it);
 }
 
+/* Forward declarations for hip_tape so beacons and sync/query calls never issue forbidden HIP
+ * runtime operations while a stream is actively capturing a HIP Graph. */
+bool hip_tape_is_capturing();
+void hip_tape_flush_capture();
+
 /* An op the engine issued on `s` (brt_note_launch): a beacon behind every every()-th. */
 void on_launch(hipStream_t s) {
+    if (hip_tape_is_capturing()) return;
     static thread_local BeaconCadence cadence{ every(), 0 };
     if (!cadence.due()) return;
     auto& bs = state();
@@ -1821,6 +1828,7 @@ int n_stream_sync(RadStream s) {
         device_set_error("rad_stream_sync: the null stream (the engine never uses it)");
         return RAD_E_INVAL;
     }
+    beacon::hip_tape_flush_capture();
     stall::Wait w;
     HIP_TRY("stream_sync", hipStreamSynchronize((hipStream_t)s), HipUse::Fence);
     return RAD_OK;
@@ -2368,12 +2376,440 @@ int event_move(NEv* e, int dev) {
     return RAD_OK;
 }
 
+int n_event_record(RadEvent ev, RadStream s);
+int n_event_wait(RadStream s, RadEvent ev);
+
+/* ------------------------------------------------------------------ Windows HIP Graph tape
+ *
+ * Implements DeviceBackend::tape_* over native ROCm 10.2.0 HIP Graphs (hipStreamBeginCapture /
+ * hipStreamEndCapture / hipGraphInstantiate / hipGraphLaunch), collapsing ~900 per-step WDDM
+ * kernel launches into 1-3 graph launches during steady-state decode.
+ *
+ * Each unpaused stretch between Ctx::tape_cut() / tape_pause() boundaries (table refreshes,
+ * host PLE gather, event records/waits) is captured as a hipGraph_t segment and executed
+ * immediately on seal so recording passes produce live outputs and honor host joins. During
+ * replay, Ctx::play_pass merges consecutive clean kTapeTable stretches into a single [from, to)
+ * range; tape_play() caches a merged super-graph (hipGraphAddChildGraphNode) on the second hit
+ * of any multi-segment same-stream range so 39+ clean layers launch in one hipGraphLaunch. */
+namespace hip_tape {
+
+enum class RecKind : uint8_t { Graph = 0, EventRecord = 1, EventWait = 2 };
+
+struct Seg {
+    RecKind        kind = RecKind::Graph;
+    hipStream_t    stream = nullptr;
+    hipGraph_t     graph = nullptr;
+    hipGraphExec_t exec = nullptr;
+    RadEvent       ev = nullptr;
+    size_t         n_nodes = 0;
+    uint64_t       op_hash = 0;
+    uint32_t       launches = 0;
+};
+
+struct SuperEntry {
+    hipGraph_t     graph = nullptr;
+    hipGraphExec_t exec = nullptr;
+    hipStream_t    stream = nullptr;
+    uint32_t       hits = 0;
+    bool           failed = false;
+};
+
+struct Tape {
+    std::vector<Seg>                         segs;
+    std::unordered_map<uint64_t, SuperEntry> supers;
+    std::vector<hipStream_t>                 touched_streams;
+    hipStream_t                              cap_stream = nullptr;
+    bool                                     capturing = false;
+    uint64_t                                 cur_hash = 0xcbf29ce484222325ull;
+    uint32_t                                 cur_launches = 0;
+    std::string                              bad;
+};
+
+thread_local Tape* t_tape = nullptr;
+thread_local int   t_pause = 0;
+
+inline bool active() { return t_tape && t_pause == 0 && t_tape->bad.empty(); }
+inline bool capturing() { return t_tape && t_tape->capturing; }
+
+void touch_stream(Tape* t, hipStream_t s) {
+    if (!s) return;
+    for (hipStream_t x : t->touched_streams) if (x == s) return;
+    t->touched_streams.push_back(s);
+}
+
+inline uint64_t fnv_str(uint64_t h, const char* s) {
+    if (!s) return h ^ 0x55aa55aa55aa55aaull;
+    for (const unsigned char* p = (const unsigned char*)s; *p; ++p) {
+        h ^= (uint64_t)*p;
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+inline uint64_t fnv_u64(uint64_t h, uint64_t v) {
+    h ^= v;
+    h *= 0x100000001b3ull;
+    return h;
+}
+
+void seal_segment(bool execute) {
+    Tape* t = t_tape;
+    if (!t || !t->capturing) return;
+    hipStream_t s = t->cap_stream;
+    t->capturing = false;
+    t->cap_stream = nullptr;
+
+    hipGraph_t g = nullptr;
+    hipError_t e = hipStreamEndCapture(s, &g);
+    if (e != hipSuccess) {
+        clear_sticky(e);
+        if (g) (void)hipGraphDestroy(g);
+        if (t->bad.empty()) {
+            char buf[256];
+            std::snprintf(buf, sizeof buf, "hipStreamEndCapture failed: %s (%s)",
+                          hipGetErrorString(e), hipGetErrorName(e));
+            t->bad = buf;
+            RAD_WARN("hip tape: %s", t->bad.c_str());
+        }
+        return;
+    }
+    if (!g) {
+        /* Keep segment index aligned with any prior tape_mark() promise. */
+        Seg empty{};
+        empty.kind = RecKind::Graph;
+        empty.stream = s;
+        t->segs.push_back(empty);
+        return;
+    }
+    size_t nn = 0;
+    (void)hipGraphGetNodes(g, nullptr, &nn);
+    if (nn == 0) {
+        (void)hipGraphDestroy(g);
+        Seg empty{};
+        empty.kind = RecKind::Graph;
+        empty.stream = s;
+        t->segs.push_back(empty);
+        return;
+    }
+    if (!execute) {
+        (void)hipGraphDestroy(g);
+        return;
+    }
+    hipGraphExec_t ex = nullptr;
+    e = hipGraphInstantiate(&ex, g, nullptr, nullptr, 0);
+    if (e != hipSuccess || !ex) {
+        clear_sticky(e);
+        (void)hipGraphDestroy(g);
+        if (t->bad.empty()) {
+            char buf[256];
+            std::snprintf(buf, sizeof buf, "hipGraphInstantiate failed (%zu nodes): %s (%s)",
+                          nn, hipGetErrorString(e), hipGetErrorName(e));
+            t->bad = buf;
+            RAD_WARN("hip tape: %s", t->bad.c_str());
+        }
+        return;
+    }
+    static const bool kUpload = env_on("BRILLIANCE_HIP_GRAPH_UPLOAD", true);
+    if (kUpload) {
+        const hipError_t ue = hipGraphUpload(ex, s);
+        if (ue != hipSuccess) clear_sticky(ue);
+    }
+    e = hipGraphLaunch(ex, s);
+    if (e != hipSuccess) {
+        clear_sticky(e);
+        (void)hipGraphExecDestroy(ex);
+        (void)hipGraphDestroy(g);
+        if (t->bad.empty()) {
+            char buf[256];
+            std::snprintf(buf, sizeof buf, "hipGraphLaunch(record) failed: %s (%s)",
+                          hipGetErrorString(e), hipGetErrorName(e));
+            t->bad = buf;
+            RAD_WARN("hip tape: %s", t->bad.c_str());
+        }
+        return;
+    }
+    Seg seg{};
+    seg.kind = RecKind::Graph;
+    seg.stream = s;
+    seg.graph = g;
+    seg.exec = ex;
+    seg.n_nodes = nn;
+    seg.op_hash = t->cur_hash;
+    seg.launches = t->cur_launches;
+    t->segs.push_back(seg);
+    touch_stream(t, s);
+}
+
+void before_submit(hipStream_t s) {
+    if (!active() || !s) return;
+    Tape* t = t_tape;
+    if (t->capturing) {
+        if (t->cap_stream == s) return;
+        seal_segment(true);
+        if (!t->bad.empty()) return;
+    }
+    hipError_t e = hipStreamBeginCapture(s, hipStreamCaptureModeThreadLocal);
+    if (e != hipSuccess) {
+        clear_sticky(e);
+        char buf[256];
+        std::snprintf(buf, sizeof buf, "hipStreamBeginCapture failed: %s (%s)",
+                      hipGetErrorString(e), hipGetErrorName(e));
+        t->bad = buf;
+        RAD_WARN("hip tape: %s", t->bad.c_str());
+        return;
+    }
+    t->capturing = true;
+    t->cap_stream = s;
+    t->cur_hash = 0xcbf29ce484222325ull;
+    t->cur_launches = 0;
+}
+
+void note_launch(const char* op, const char* kernel) {
+    if (!active()) return;
+    Tape* t = t_tape;
+    t->cur_hash = fnv_str(t->cur_hash, op);
+    t->cur_hash = fnv_str(t->cur_hash, kernel);
+    ++t->cur_launches;
+}
+
+void note_event(RecKind kind, RadEvent ev, hipStream_t s) {
+    if (!active()) return;
+    Tape* t = t_tape;
+    Seg seg{};
+    seg.kind = kind;
+    seg.stream = s;
+    seg.ev = ev;
+    seg.n_nodes = 1;
+    seg.op_hash = fnv_u64(0xcbf29ce484222325ull, (uint64_t)(uintptr_t)ev);
+    t->segs.push_back(seg);
+    touch_stream(t, s);
+}
+
+void free_tape(Tape* t) {
+    if (!t) return;
+    for (hipStream_t s : t->touched_streams) {
+        (void)hipStreamSynchronize(s);
+    }
+    for (auto& kv : t->supers) {
+        if (kv.second.exec) (void)hipGraphExecDestroy(kv.second.exec);
+        if (kv.second.graph) (void)hipGraphDestroy(kv.second.graph);
+    }
+    for (Seg& seg : t->segs) {
+        if (seg.exec) (void)hipGraphExecDestroy(seg.exec);
+        if (seg.graph) (void)hipGraphDestroy(seg.graph);
+    }
+    delete t;
+}
+
+int begin(void) {
+    if (t_tape) {
+        device_set_error("hip tape: a capture is already open on this thread");
+        return RAD_E_STATE;
+    }
+    t_tape = new (std::nothrow) Tape();
+    t_pause = 0;
+    return t_tape ? RAD_OK : RAD_E_NOMEM;
+}
+
+int mark(void) {
+    if (!t_tape) return RAD_E_STATE;
+    return (int)t_tape->segs.size() + (t_tape->capturing ? 1 : 0);
+}
+
+void pause(int on) {
+    if (!t_tape) return;
+    if (on) {
+        if (t_pause == 0 && t_tape->capturing) seal_segment(true);
+        ++t_pause;
+    } else if (t_pause > 0) {
+        --t_pause;
+    }
+}
+
+RadTape end(int keep) {
+    Tape* t = t_tape;
+    if (!t) return nullptr;
+    if (t->capturing) seal_segment(keep != 0 && t->bad.empty());
+    t_tape = nullptr;
+    t_pause = 0;
+    if (!keep) {
+        free_tape(t);
+        return nullptr;
+    }
+    if (!t->bad.empty()) {
+        device_set_error("hip tape: %s", t->bad.c_str());
+        free_tape(t);
+        return nullptr;
+    }
+    return (RadTape)t;
+}
+
+int len(RadTape rt) {
+    const Tape* t = (const Tape*)rt;
+    return t ? (int)t->segs.size() : RAD_E_INVAL;
+}
+
+int record(RadTape rt, int i, int* kind, uint32_t* queue) {
+    const Tape* t = (const Tape*)rt;
+    if (!t || i < 0 || i >= (int)t->segs.size()) return RAD_E_INVAL;
+    const Seg& seg = t->segs[(size_t)i];
+    if (kind) *kind = (seg.kind == RecKind::Graph) ? 0 : 1;
+    if (queue) *queue = (uint32_t)(((uintptr_t)seg.stream >> 4) & 0xFFFFFFFFu);
+    return RAD_OK;
+}
+
+int set_overlap(RadTape rt, int i, int on) {
+    (void)rt; (void)i; (void)on;
+    return RAD_OK;
+}
+
+int diff(RadTape ra, RadTape rb, char* why, int cap) {
+    const Tape* a = (const Tape*)ra;
+    const Tape* b = (const Tape*)rb;
+    auto say = [&](int at, const char* msg) {
+        if (why && cap > 0) std::snprintf(why, (size_t)cap, "segment %d: %s", at, msg);
+        return at;
+    };
+    if (!a || !b) return say(0, "null tape");
+    const size_t n = std::min(a->segs.size(), b->segs.size());
+    for (size_t i = 0; i < n; ++i) {
+        const Seg& x = a->segs[i];
+        const Seg& y = b->segs[i];
+        if (x.kind != y.kind || x.stream != y.stream || x.n_nodes != y.n_nodes ||
+            x.op_hash != y.op_hash || x.ev != y.ev) {
+            char msg[256];
+            std::snprintf(msg, sizeof msg,
+                          "kind %u vs %u, nodes %zu vs %zu, launches %u vs %u, hash %llx vs %llx",
+                          (unsigned)x.kind, (unsigned)y.kind, x.n_nodes, y.n_nodes,
+                          x.launches, y.launches,
+                          (unsigned long long)x.op_hash, (unsigned long long)y.op_hash);
+            return say((int)i, msg);
+        }
+    }
+    if (a->segs.size() != b->segs.size()) {
+        char msg[128];
+        std::snprintf(msg, sizeof msg, "segment count %zu vs %zu", a->segs.size(), b->segs.size());
+        return say((int)n, msg);
+    }
+    return -1;
+}
+
+int play_range_graphs(Tape* t, int a, int b) {
+    if (a >= b) return RAD_OK;
+    static const bool kSuper = env_on("BRILLIANCE_HIP_GRAPH_SUPER", true);
+    if (kSuper && b - a >= 2) {
+        hipStream_t s0 = nullptr;
+        int non_empty = 0;
+        bool same_stream = true;
+        for (int i = a; i < b; ++i) {
+            const Seg& seg = t->segs[(size_t)i];
+            if (seg.kind != RecKind::Graph) { same_stream = false; break; }
+            if (!seg.graph || !seg.exec) continue;
+            if (!s0) s0 = seg.stream;
+            else if (seg.stream != s0) { same_stream = false; break; }
+            ++non_empty;
+        }
+        if (same_stream && non_empty >= 2 && s0) {
+            const uint64_t key = ((uint64_t)(uint32_t)a << 32) | (uint32_t)b;
+            SuperEntry& se = t->supers[key];
+            if (se.exec) {
+                HIP_TRY("graph_launch_super", hipGraphLaunch(se.exec, se.stream));
+                return RAD_OK;
+            }
+            ++se.hits;
+            if (!se.failed && se.hits >= 2 && t->supers.size() <= 32) {
+                hipGraph_t mg = nullptr;
+                hipError_t e = hipGraphCreate(&mg, 0);
+                if (e == hipSuccess && mg) {
+                    hipGraphNode_t prev = nullptr;
+                    for (int i = a; i < b && e == hipSuccess; ++i) {
+                        const Seg& seg = t->segs[(size_t)i];
+                        if (!seg.graph) continue;
+                        hipGraphNode_t node = nullptr;
+                        e = hipGraphAddChildGraphNode(&node, mg, prev ? &prev : nullptr,
+                                                      prev ? 1 : 0, seg.graph);
+                        prev = node;
+                    }
+                    hipGraphExec_t me = nullptr;
+                    if (e == hipSuccess) e = hipGraphInstantiate(&me, mg, nullptr, nullptr, 0);
+                    if (e == hipSuccess && me) {
+                        se.graph = mg;
+                        se.exec = me;
+                        se.stream = s0;
+                        HIP_TRY("graph_launch_super_new", hipGraphLaunch(se.exec, se.stream));
+                        return RAD_OK;
+                    }
+                    if (me) (void)hipGraphExecDestroy(me);
+                    (void)hipGraphDestroy(mg);
+                }
+                clear_sticky(e);
+                se.failed = true;
+            }
+        }
+    }
+    for (int i = a; i < b; ++i) {
+        const Seg& seg = t->segs[(size_t)i];
+        if (seg.exec) {
+            HIP_TRY("graph_launch", hipGraphLaunch(seg.exec, seg.stream));
+        }
+    }
+    return RAD_OK;
+}
+
+int play(RadTape rt, int from, int to) {
+    Tape* t = (Tape*)rt;
+    if (!t || from < 0 || to > (int)t->segs.size() || from > to) {
+        device_set_error("hip tape: invalid play range [%d, %d)", from, to);
+        return RAD_E_INVAL;
+    }
+    ++t_pause;
+    int rc = RAD_OK;
+    int i = from;
+    while (i < to && rc >= 0) {
+        if (t->segs[(size_t)i].kind == RecKind::Graph) {
+            int j = i + 1;
+            while (j < to && t->segs[(size_t)j].kind == RecKind::Graph) ++j;
+            rc = play_range_graphs(t, i, j);
+            i = j;
+            continue;
+        }
+        const Seg& seg = t->segs[(size_t)i];
+        if (seg.kind == RecKind::EventRecord) {
+            rc = n_event_record(seg.ev, (RadStream)seg.stream);
+        } else if (seg.kind == RecKind::EventWait) {
+            rc = n_event_wait((RadStream)seg.stream, seg.ev);
+        }
+        ++i;
+    }
+    --t_pause;
+    return rc;
+}
+
+void destroy(RadTape rt) {
+    free_tape((Tape*)rt);
+}
+
+void before_launch(RadStream s) {
+    before_submit((hipStream_t)s);
+}
+
+}  // namespace hip_tape
+
+namespace beacon {
+bool hip_tape_is_capturing() { return hip_tape::capturing(); }
+void hip_tape_flush_capture() {
+    if (hip_tape::capturing()) hip_tape::seal_segment(true);
+}
+}  // namespace beacon
+
 int n_event_record(RadEvent ev, RadStream s) {
     auto* e = (NEv*)ev;
     if (!e || !s) {
         device_set_error("rad_event_record: null %s", e ? "stream" : "event");
         return RAD_E_INVAL;
     }
+    const bool tape_ev = hip_tape::active();
+    if (tape_ev) hip_tape::seal_segment(true);
     const hipError_t r = hipEventRecord(e->ev, (hipStream_t)s);
     if (r != hipSuccess) {
         (void)observed("event_record", r, HipUse::Move);
@@ -2393,6 +2829,7 @@ int n_event_record(RadEvent ev, RadStream s) {
     const uint64_t k = slog::note(s, 'R', e, s, 0, 0);
     e->last_serial.store(k, std::memory_order_relaxed);
     e->last_stream.store(s, std::memory_order_release);
+    if (tape_ev) hip_tape::note_event(hip_tape::RecKind::EventRecord, ev, (hipStream_t)s);
     return RAD_OK;
 }
 
@@ -2402,15 +2839,19 @@ int n_event_wait(RadStream s, RadEvent ev) {
         device_set_error("rad_event_wait: null %s", e ? "stream" : "event");
         return RAD_E_INVAL;
     }
+    const bool tape_ev = hip_tape::active();
+    if (tape_ev) hip_tape::seal_segment(true);
     HIP_TRY("stream_wait", hipStreamWaitEvent((hipStream_t)s, e->ev, 0));
     (void)slog::note(s, 'W', e, e->last_stream.load(std::memory_order_acquire),
                      e->last_serial.load(std::memory_order_relaxed), 0);
+    if (tape_ev) hip_tape::note_event(hip_tape::RecKind::EventWait, ev, (hipStream_t)s);
     return RAD_OK;
 }
 
 int n_event_query(RadEvent ev) {
     auto* e = (NEv*)ev;
     if (!e) return RAD_E_INVAL;
+    if (hip_tape::capturing()) hip_tape::seal_segment(true);
     const hipError_t r = hipEventQuery(e->ev);
     if (r == hipSuccess) {
         stall::progress();
@@ -2432,6 +2873,7 @@ int n_event_sync(RadEvent ev) {
         device_set_error("rad_event_sync: the event was made without RAD_EVENT_HOST_WAIT");
         return RAD_E_INVAL;
     }
+    if (hip_tape::capturing()) hip_tape::seal_segment(true);
     stall::Wait w;
     HIP_TRY("event_sync", hipEventSynchronize(e->ev), HipUse::Fence);
     return RAD_OK;
@@ -2478,6 +2920,23 @@ bool vm_elastic(const void* p, int64_t* available = nullptr);
  * the runtime's copies only, for an A/B). */
 constexpr int64_t kKernelCopyMax = 256 << 10;
 
+/* Hybrid SDMA / compute-blit cutoff (BRILLIANCE_SDMA_MIN_KIB, default 4096 KiB = 4 MiB):
+ * With BRILLIANCE_SDMA=1, small copies and decode-sized hot-expert swap lists (<= cutoff) run as
+ * compute-queue blit kernels (brl_hip_copy), eliminating Windows WDDM SDMA cross-queue sync
+ * overhead on decode while preserving full SDMA throughput on bulk prefill/KV staging (> cutoff).
+ * Set BRILLIANCE_SDMA_MIN_KIB=0 to restore legacy 256 KiB / always-SDMA list behavior. */
+int64_t sdma_min_bytes() {
+    static const int64_t lim = [] {
+        const char* v = std::getenv("BRILLIANCE_SDMA_MIN_KIB");
+        if (!v || !*v) return (int64_t)(4096LL << 10);
+        char* end = nullptr;
+        const long long kb = std::strtoll(v, &end, 10);
+        if (end == v || *end || kb < 0) return (int64_t)(4096LL << 10);
+        return kb == 0 ? kKernelCopyMax : (int64_t)kb * 1024LL;
+    }();
+    return lim;
+}
+
 bool copy_kernels() {
     static const bool on = [] {
         const char* v = std::getenv("BRILLIANCE_COPY_KERNELS");
@@ -2493,6 +2952,15 @@ bool copy_kernels() {
         return k;
     }();
     return on;
+}
+
+bool list_copy_kernels_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("BRILLIANCE_SDMA_MIN_KIB");
+        if (!v || !*v) return true;
+        return std::strtoll(v, nullptr, 10) > 0;
+    }();
+    return on && copy_kernels();
 }
 
 /* Whether the card reaches `p` at all, by some address: device memory, or pinned or mapped host
@@ -2592,7 +3060,8 @@ int n_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream s) {
     }
     if (!vm_backed(dst, bytes, "rad_memcpy_async") || !vm_backed(src, bytes, "rad_memcpy_async"))
         return RAD_E_INVAL;
-    if (bytes <= kKernelCopyMax && copy_kernels()) {
+    hip_tape::before_submit((hipStream_t)s);
+    if (bytes <= sdma_min_bytes() && copy_kernels()) {
         /* The kernel's addresses, never a view's host address (kernel_addr); an end the card does
          * not reach (pageable memory) has none, and the copy is the runtime's, as before. */
         bool lost = false;
@@ -2628,6 +3097,7 @@ int n_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
     }
     if (!vm_backed(dst, dext, "rad_memcpy_2d_async") ||
         !vm_backed(src, sext, "rad_memcpy_2d_async")) return RAD_E_INVAL;
+    hip_tape::before_submit((hipStream_t)s);
     if (dext <= kKernelCopyMax && sext <= kKernelCopyMax &&
         copy_kernels()) {
         bool lost = false;
@@ -2729,6 +3199,7 @@ int n_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* 
     if (!vm_backed(dst, dext, "rad_memcpy_2d_cvt_async") ||
         !vm_backed(src, sext, "rad_memcpy_2d_cvt_async"))
         return RAD_E_INVAL;
+    hip_tape::before_submit((hipStream_t)s);
     /* There is no runtime form of this copy: without an address a kernel may be given (device or
      * pinned host memory as it stands, a view by its device address; kernel_addr), it is refused,
      * never launched on a host address the card did not map. */
@@ -2772,6 +3243,7 @@ int n_memset_async(void* dst, int value, int64_t bytes, RadStream s) {
         return RAD_E_UNSUPPORTED;
     }
     if (!vm_backed(dst, bytes, "rad_memset_async")) return RAD_E_INVAL;
+    hip_tape::before_submit((hipStream_t)s);
     HIP_TRY("memset", hipMemsetAsync(dst, value, (size_t)bytes, (hipStream_t)s));
     slog::note_copy(dst, bytes, s, 'M');
     return RAD_OK;
@@ -2868,6 +3340,7 @@ int n_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadC
              !vm_backed(f + ranges[i].src, ranges[i].bytes, "rad_memcpy_ranges_async")))
             return RAD_E_INVAL;
     hipStream_t hs = (hipStream_t)s;
+    hip_tape::before_submit(hs);
     /* The kernel's addresses for both bases and for the range list it reads (kernel_addr): every
      * range was checked against its allocation above, so a view's base stands for all of them. */
     const void* kd = nullptr;
@@ -2942,6 +3415,10 @@ int n_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
         device_set_error("%s", detail);
         return RAD_E_INVAL;
     }
+    int64_t list_bytes = 0;
+    for (int i = 0; i < n; ++i)
+        if (segs[i].bytes > 0) list_bytes += segs[i].bytes;
+    const bool use_blit = list_copy_kernels_on() && list_bytes > 0 && list_bytes <= sdma_min_bytes();
     int64_t total = 0;
     const int status = brl::brt::copy_list(segs, n,
         [checkpoint = brl::brt::CheckpointCopy::active()](const void* p, int64_t bytes) {
@@ -2952,7 +3429,16 @@ int n_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
             }
             return vm_backed(p, bytes, nullptr);
         },
-        [s](const RadCopySeg& g) {
+        [s, use_blit](const RadCopySeg& g) {
+            if (use_blit) {
+                const void* kd = kernel_addr(g.dst, g.bytes, s, false, nullptr);
+                const void* ks = kd ? kernel_addr(g.src, g.bytes, s, false, nullptr) : nullptr;
+                if (kd && ks) {
+                    const int rc = brl_hip_copy(const_cast<void*>(kd), ks, (uint64_t)g.bytes, s);
+                    return observed("copy_segment", rc == 0 ? hipSuccess : static_cast<hipError_t>(-rc),
+                                    HipUse::CopySegment);
+                }
+            }
             return observed("copy_segment", hipMemcpyAsync(g.dst, g.src, (size_t)g.bytes,
                                                            hipMemcpyDefault, (hipStream_t)s), HipUse::CopySegment);
         },
@@ -3670,12 +4156,14 @@ PinCounters brt_pin_counters() {
  * static. Always, the stall watch's progress beacon (beacon::on_launch): a thread-local count per
  * op, and a lock and one hipStreamWriteValue64 every BRILLIANCE_STALL_BEACONS-th. */
 void brt_note_launch(RadStream s, const char* op, const char* kernel) {
+    hip_tape::note_launch(op, kernel);
     static const bool on = env_on("BRILLIANCE_SLOG_LAUNCHES", false);
     if (on) (void)slog::note_launch(s, op, kernel);
     beacon::on_launch((hipStream_t)s);   /* the stall watch's progress beacon, every 64th op */
 }
 
 void brt_submit(RadStream s) {
+    if (hip_tape::capturing()) return;
     struct Ev {
         hipEvent_t ev = nullptr;
         ~Ev() { if (ev) (void)observed("submit_destroy", hipEventDestroy(ev)); }
@@ -3743,6 +4231,22 @@ bool brt_bind_hip(DeviceBackend& ops) {
     ops.stuck_ms = n_stuck_ms;   /* the stall watch, above: reported, never fatal here */
     ops.coll_fault_poll = n_coll_fault_poll;   /* libr4d's fault records, above */
     ops.coll_counters = n_coll_counters;
+
+    if (env_on("BRILLIANCE_HIP_GRAPH", false)) {
+        ops.tape_begin = hip_tape::begin;
+        ops.tape_mark = hip_tape::mark;
+        ops.tape_pause = hip_tape::pause;
+        ops.tape_end = hip_tape::end;
+        ops.tape_len = hip_tape::len;
+        ops.tape_play = hip_tape::play;
+        ops.tape_diff = hip_tape::diff;
+        ops.tape_destroy = hip_tape::destroy;
+        ops.tape_record = hip_tape::record;
+        ops.tape_set_overlap = hip_tape::set_overlap;
+        ops.tape_before_launch = hip_tape::before_launch;
+        RAD_INFO("device: Windows HIP Graph recorded passes enabled (BRILLIANCE_HIP_GRAPH=1, super=%s)",
+                 env_on("BRILLIANCE_HIP_GRAPH_SUPER", true) ? "on" : "off");
+    }
 
     warn_visible_igpu(visible);
     return true;

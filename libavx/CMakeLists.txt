@@ -91,7 +91,11 @@ set(AVX_KERNEL_SRC
 #             integer ops instead of vcvtneps2bf16).
 set(AVX_FLAGS_0 "")
 set(AVX_FLAGS_1 -mavx)
-set(AVX_FLAGS_2 -mavx2 -mfma -mf16c)
+if(RAD_HOST_TUNE_ARCH)
+  set(AVX_FLAGS_2 -march=${RAD_HOST_TUNE_ARCH} -mtune=${RAD_HOST_TUNE_ARCH})
+else()
+  set(AVX_FLAGS_2 -mavx2 -mfma -mf16c)
+endif()
 set(AVX_FLAGS_3 -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx2 -mfma -mf16c)
 
 find_package(OpenMP QUIET)
@@ -143,6 +147,10 @@ endif()
 # Baseline sources. avx_ngram.cpp is also here because it holds the embedding gather's row cache
 # and reader thread, which must exist once per process, not once per level.
 set(AVX_BASELINE_SRC avx_dispatch.cpp avx_registry.cpp avx_ngram.cpp ${AVX_GGML_SRC})
+if(RAD_HOST_TUNE_ARCH)
+  set_source_files_properties(avx_ngram.cpp PROPERTIES COMPILE_OPTIONS
+                              "-march=${RAD_HOST_TUNE_ARCH};-mtune=${RAD_HOST_TUNE_ARCH}")
+endif()
 
 rad_add_plugin(libavx kernels SOURCES ${AVX_BASELINE_SRC} INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
 

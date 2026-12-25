@@ -1292,6 +1292,30 @@ Ctx::LinkTraffic Ctx::traffic() const {
 int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
     *out = PassTape{};
     out->key = key;
+#if defined(_WIN32)
+    static const bool kHoistWtab = [] {
+        const char* e = std::getenv("BRILLIANCE_HIP_GRAPH_HOIST_WTAB");
+        return !e || std::atoi(e) != 0;
+    }();
+    if (kHoistWtab && !staging_ && residency_ && !wtabs_.empty() && !plans_.empty()) {
+        const int l0 = lane_;
+        lane_ = 0;
+        wtab_gather_ = true;
+        int rc = RAD_OK;
+        for (WeightTable& wt : wtabs_) {
+            if (!wt.checked || (!wt.full && wt.pend.empty())) continue;
+            rc = table_refresh((rad_op)0, 0, wt);
+            if (rc < 0) break;
+        }
+        wtab_gather_ = false;
+        if (rc >= 0) rc = wtab_flush();
+        lane_ = l0;
+        if (rc < 0) {
+            if (step_status_ >= 0) step_status_ = rc;
+            return 0;
+        }
+    }
+#endif
     if (tape_begin() < 0) { arch_step_(this, b); return 0; }
     const int64_t i0 = n_issues_, c0 = ar_calls_.load(), y0 = ar_bytes_.load();
     LinkTraffic tr0;
@@ -1482,6 +1506,18 @@ bool Ctx::tapes_agree(const PassTape& a, const PassTape& b, std::string* why) {
             *why = fmt("routing report %zu (layer %d) differs", i, a.route[i].first);
             return false;
         }
+    if (a.hoisted_wtabs.size() != b.hoisted_wtabs.size()) {
+        *why = fmt("%zu hoisted weight tables against %zu", a.hoisted_wtabs.size(), b.hoisted_wtabs.size());
+        return false;
+    }
+    for (size_t i = 0; i < a.hoisted_wtabs.size(); ++i) {
+        const TapeHoistTab& x = a.hoisted_wtabs[i];
+        const TapeHoistTab& y = b.hoisted_wtabs[i];
+        if (x.slot != y.slot || x.op != y.op || x.opd != y.opd || x.lane != y.lane) {
+            *why = fmt("hoisted weight table %zu differs", i);
+            return false;
+        }
+    }
     std::string d;
     if (tape_diff(a.dev, b.dev, &d) >= 0) { *why = d; return false; }
     return true;
@@ -1489,6 +1525,31 @@ bool Ctx::tapes_agree(const PassTape& a, const PassTape& b, std::string* why) {
 
 int Ctx::play_pass(PassTape& t) {
     const int l0 = lane_;
+    if (!t.hoisted_wtabs.empty()) {
+        bool any_dirty = false;
+        for (const TapeHoistTab& ht : t.hoisted_wtabs) {
+            const WeightTable& wt = wtabs_[(size_t)ht.slot];
+            if (wt.full || !wt.pend.empty()) { any_dirty = true; break; }
+        }
+        if (any_dirty) {
+            lane_ = 0;
+            wtab_gather_ = true;
+            int rc = RAD_OK;
+            for (const TapeHoistTab& ht : t.hoisted_wtabs) {
+                WeightTable& wt = wtabs_[(size_t)ht.slot];
+                if (!wt.full && wt.pend.empty()) continue;
+                rc = table_refresh((rad_op)ht.op, ht.opd, wt);
+                if (rc < 0) break;
+            }
+            wtab_gather_ = false;
+            if (rc >= 0) rc = wtab_flush();
+            lane_ = l0;
+            if (rc < 0) {
+                if (step_status_ >= 0) step_status_ = rc;
+                return rc;
+            }
+        }
+    }
     int play_a = -1, play_b = -1;
     auto flush_play = [&]() -> int {
         if (play_a >= play_b) return RAD_OK;
@@ -1704,12 +1765,32 @@ int Ctx::run_pass(const RadBatch* b) {
 
     /* Non-decode keys are recorded on their second sighting, so one-off passes (prefill chunks)
      * cost no recording and do not evict useful tapes. Decode passes recur every step until a
-     * bound crosses its bucket, so they are recorded on first sight. */
+     * bound crosses its bucket, so they are recorded on first sight.
+     * On Windows HIP Graph capture, wait until the second sighting on decode too so first-call
+     * kernel counter hipMalloc/hipMemset initialisations settle live before stream capture begins;
+     * skip prefill capture unless BRILLIANCE_HIP_GRAPH_PREFILL=1. */
+#if defined(_WIN32)
+    static const bool kWinGraphPrefill = [] {
+        const char* e = std::getenv("BRILLIANCE_HIP_GRAPH_PREFILL");
+        return e && std::atoi(e) != 0;
+    }();
+    if (b->phase != RAD_PHASE_DECODE && !kWinGraphPrefill) {
+        bump(pc_unkeyed_);
+        arch_step_(this, b);
+        return RAD_OK;
+    }
+    if (!tape_seen(key)) {
+        bump(pc_first_);
+        arch_step_(this, b);
+        return RAD_OK;
+    }
+#else
     if (b->phase != RAD_PHASE_DECODE && !tape_seen(key)) {
         bump(pc_first_);
         arch_step_(this, b);
         return RAD_OK;
     }
+#endif
 
     bump(pc_recorded_);
     PassTape nt;

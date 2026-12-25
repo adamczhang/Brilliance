@@ -48,6 +48,7 @@ option(RAD_TSAN        "Build host code with ThreadSanitizer"             OFF)
 # LLVM 24's VOPD pairing is not repeatable unless patched (docker/llvm-vopd-pairing.patch); when
 # OFF, pairing is disabled on LLVM 24. See rad_hip_repeatable in cmake/RadAddPlugin.cmake.
 option(RAD_HIP_VOPD_REPEATABLE "The HIP compiler's VOPD pairing is repeatable (the image's LLVM 24 is)" OFF)
+set(RAD_HOST_TUNE_ARCH "" CACHE STRING "Optional host CPU -march/-mtune target for single-machine builds (e.g. znver3)")
 # Default is to embed the path of the build-time ROCm directory as an RPATH in all executables,
 # so it can be found at runtime even if it's in a non-standard location (e.g., /opt/rocm). This
 # is unnecessary when using a system ROCm installation, and some packaging systems (Fedora)

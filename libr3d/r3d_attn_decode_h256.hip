@@ -2157,8 +2157,8 @@ static int decode_ghq_rot(const RadArgs* a, RadStream s) {
     HaloGateQuant gq{};
     const int gqrc = gate_had_quant_args(a, r, &gq);
     if (gqrc != RAD_OK) return gqrc;
-    if constexpr (GQA == 8 && BITS == 4) {
-        const int uc = r3d_g8_union_launch<R3DH_D_OPT | O_KVI4R, 0>(
+    if constexpr (GQA == 8 && (BITS == 4 || BITS == 6)) {
+        const int uc = r3d_g8_union_launch<R3DH_D_OPT | (BITS == 6 ? O_KVI6R : O_KVI4R), 0>(
             &r, a->scratch_bytes, (hipStream_t)s, &gq);
         if (uc <= 0) return uc;
     }
@@ -2171,7 +2171,8 @@ extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa##G##_i4r_scratch(const RadAr
     return G == 8 ? r3d_g8_union_scratch(a, base) : base;                                       \
 }                                                                                               \
 extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa##G##_i6r_scratch(const RadArgs* a) {       \
-    return r3d_rad_attn_decode_h256_gqa##G##_i6r_scratch(a);                                    \
+    const int64_t base = r3d_rad_attn_decode_h256_gqa##G##_i6r_scratch(a);                      \
+    return G == 8 ? r3d_g8_union_scratch(a, base) : base;                                       \
 }                                                                                               \
 extern "C" int r3d_rad_attn_decode_ghq_h256_gqa##G##_i4r(const RadArgs* a, RadStream s) {      \
     return decode_ghq_rot<G, 4>(a, s);                                                          \

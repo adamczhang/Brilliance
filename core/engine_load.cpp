@@ -2249,6 +2249,8 @@ StartupStatus Engine::load_weights() {
                 return RAD_E_STATE;
         }
 #endif
+        const bool was_host_deferred = r->pools.host_deferred();
+        (void)was_host_deferred;
         if (const int st = r->mover.init(r->program, r->plan, mc, &r->pools); st < 0)
             return {st, !r->pools.weights().ok()};
 #if defined(_WIN32) && defined(BRL_BRT_THREADED)
@@ -2256,7 +2258,7 @@ StartupStatus Engine::load_weights() {
                               !brl::brt::rank_tiers::pools_match((*planned_pages)[ri], r->pools.host_pinned(),
                                                                 r->pools.weights(), r->mover)))
             return RAD_E_STATE;
-        if (threaded_ && rank_cfg_[ri].host_pool_noncoherent && rank_cfg_[ri].deterministic) {
+        if (threaded_ && was_host_deferred) {
             const auto actual = threaded_->pins();
             const auto bytes = rank_cfg_[ri].host_pool_total_mib() * kMiB;
             if (pins_before < 0 || actual < pins_before || actual - pins_before != bytes ||

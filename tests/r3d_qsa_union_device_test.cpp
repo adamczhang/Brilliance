@@ -129,15 +129,17 @@ static UselWork usel_work(int64_t NR, int64_t ctx, int kind, uint32_t scramble, 
     }
     return w;
 }
-struct RowCase { const char* rn; bool i8; bool i4r; };
+struct RowCase { const char* rn; bool i8; bool i4r; bool i6r; };
 static int run_row(const KernelPlugin& pl, const RowCase& row) {
     const RadKernelInfo* r = pl.row(row.rn);
     if (!r) { std::printf("FAIL %s: row absent\n", row.rn); return 1; }
     const int64_t nq = 16, nkv = 2, hd = 256, bs = 4;
     const bool i8 = row.i8;
     const bool i4r = row.i4r;
-    const bool bytes = i8 || i4r;
-    const int64_t rowb = i4r ? hd + 4 : i8 ? 2 * hd + 4 : 4 * hd;
+    const bool i6r = row.i6r;
+    const bool rot = i4r || i6r;
+    const bool bytes = i8 || rot;
+    const int64_t rowb = i6r ? (hd * 3) / 2 + 4 : i4r ? hd + 4 : i8 ? 2 * hd + 4 : 4 * hd;
     std::printf("selected row: %s; shape head_dim=%lld q_heads=%lld kv_heads=%lld "
                 "block_size=%lld rows=64,300 selection_pitch=513(union)/600(per-row); "
                 "tolerance rel<=2e-2, int8 codes within 1\n", row.rn, (long long)hd,
@@ -216,7 +218,7 @@ static int run_row(const KernelPlugin& pl, const RowCase& row) {
                                 slot = (int64_t)(rnd >> 8) % 4;
                             }
                         }
-                        if (i4r) page = -1;   /* the rotated query is not built from model-basis K */
+                        if (rot) page = -1;   /* the rotated query is not built from model-basis K */
                         for (int64_t e = 0; e < hd; ++e)
                             hq[(size_t)((rw * nq + h) * hd + e)] =
                                 page < 0 ? st_rand_bf16((uint32_t)((rw * nq + h) * hd + e))
@@ -242,15 +244,16 @@ static int run_row(const KernelPlugin& pl, const RowCase& row) {
                     gate.stride[0] = nq * 2 * hd; gate.stride[1] = 2 * hd;
                     std::vector<RadTensor> ts = {
                         T(d_q, RAD_BF16, {NR, nq, hd}),
-                        i4r ? T(d_c, RAD_I4R, {w.pages, nkv, bs, rowb})
-                            : i8 ? T(d_c, RAD_I8, {w.pages, nkv, bs, rowb})
-                                 : T(d_c, RAD_BF16, {w.pages, nkv, bs, 2 * hd}),
+                        i6r ? T(d_c, RAD_I6R, {w.pages, nkv, bs, rowb})
+                            : i4r ? T(d_c, RAD_I4R, {w.pages, nkv, bs, rowb})
+                                  : i8 ? T(d_c, RAD_I8, {w.pages, nkv, bs, rowb})
+                                       : T(d_c, RAD_BF16, {w.pages, nkv, bs, 2 * hd}),
                         TI32({NR, W}, tab), TI32({NR}, w.used), RadTensor{}, RadTensor{}, RadTensor{},
                         T(d_o, RAD_BF16, {NR, nq * hd}), gate,
                         T(d_q8, RAD_I8, {NR, nq * hd}), T(d_s, RAD_F32, {NR, nq * hd / 128})};
                     std::vector<RadParam> ps = {PI("q_len", 1), PI("head_dim", hd), PI("gqa", nq / nkv),
                         PI("block_size", bs), PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
-                        PS("kv_dtype", i4r ? "i4r" : i8 ? "i8" : "bf16"), PI("n_head", nq), PI("max_seqs", NR),
+                        PS("kv_dtype", i6r ? "i6r" : i4r ? "i4r" : i8 ? "i8" : "bf16"), PI("n_head", nq), PI("max_seqs", NR),
                         PI("max_ctx", W * bs), PI("group", 128), PS("act", "sigmoid")};
                     RadArgs a = make_args(ts, ps);
                     if (r->scratch) {
@@ -345,6 +348,103 @@ static int run_row(const KernelPlugin& pl, const RowCase& row) {
     return failures;
 }
 
+int run_qsa_score_test(const KernelPlugin& r3d) {
+    const auto* r = r3d.row("qsa_score_bf16");
+    if (!r || !r->launch) {
+        std::fprintf(stderr, "FAIL qsa_score_bf16: row missing\n");
+        return 1;
+    }
+    int failures = 0;
+    const int heads_list[] = {1, 2, 4};
+    const int m_list[] = {1, 4, 16, 23};
+    for (int heads : heads_list) {
+        for (int M : m_list) {
+            const int n = 128, nb = 97, pages = 120;
+            const int nseq = M >= 4 ? 2 : 1;
+            const int q_ld = heads * n, bk_ld = (M == 23 ? n + 2 : n), bt_ld = nb, out_ld = nb;
+            std::vector<int32_t> cu(nseq + 1, 0);
+            if (nseq == 1) { cu[1] = M; }
+            else { cu[1] = M / 3 + 1; cu[2] = M; }
+            std::vector<int32_t> nc(nseq);
+            nc[0] = 71;
+            if (nseq > 1) nc[1] = 89;
+            std::vector<int32_t> bt((size_t)(nseq * bt_ld), -1);
+            for (int s = 0; s < nseq; ++s) {
+                for (int b = 0; b < nc[s]; ++b) {
+                    const uint32_t h = st_mix32((uint32_t)(s * 1009 + b * 37 + heads * 7 + M));
+                    bt[(size_t)(s * bt_ld + b)] = (b % 19 == 7) ? -1 : (int32_t)(h % (uint32_t)pages);
+                }
+            }
+            std::vector<uint16_t> hq((size_t)(M * q_ld));
+            std::vector<uint16_t> hbk((size_t)(pages * bk_ld), 0);
+            for (size_t i = 0; i < hq.size(); ++i)
+                hq[i] = st_rand_bf16((uint32_t)i ^ (uint32_t)(heads * 0x9e3779b1u + M));
+            for (int p = 0; p < pages; ++p)
+                for (int e = 0; e < n; ++e)
+                    hbk[(size_t)(p * bk_ld + e)] = st_rand_bf16((uint32_t)(p * 131 + e) ^ 0x51a7c3d5u);
+            std::vector<float> hout((size_t)(M * out_ld), -1234.0f);
+            void* d_q = dput(hq);
+            void* d_bk = dput(hbk);
+            void* d_out = dput(hout);
+            RadTensor t_bk = T(d_bk, RAD_BF16, {pages, n});
+            t_bk.stride[0] = bk_ld;
+            std::vector<RadTensor> ts = {
+                T(d_q, RAD_BF16, {M, q_ld}),
+                t_bk,
+                TI32({nseq, bt_ld}, bt),
+                TI32({nseq + 1}, cu),
+                TI32({nseq}, nc),
+                T(d_out, RAD_F32, {M, out_ld}),
+            };
+            std::vector<RadParam> ps = {
+                PI("M", M), PI("n", n), PI("heads", heads), PI("blocks", nb),
+                PI("seqs", nseq), PS("dtype", "bf16"), PI("ratio", 4),
+            };
+            RadArgs a = make_args(ts, ps);
+            const int rc = r->launch(&a, nullptr);
+            hipcheck(hipDeviceSynchronize(), "qsa_score_bf16");
+            st_memcpy(hout.data(), d_out, hout.size() * sizeof(float), hipMemcpyDeviceToHost);
+            dfree_all();
+            if (rc != RAD_OK) {
+                std::fprintf(stderr, "FAIL qsa_score_bf16 H=%d M=%d rc=%d\n", heads, M, rc);
+                ++failures;
+                continue;
+            }
+            const float inv = 1.0f / std::sqrt((float)n);
+            double max_err = 0.0;
+            int bad = 0;
+            for (int s = 0; s < nseq; ++s) {
+                for (int m = cu[s]; m < cu[s + 1]; ++m) {
+                    for (int b = 0; b < nc[s]; ++b) {
+                        const int pg = bt[(size_t)(s * bt_ld + b)];
+                        const float got = hout[(size_t)(m * out_ld + b)];
+                        if (pg < 0) {
+                            if (!(std::isinf(got) && got < 0.0f)) ++bad;
+                            continue;
+                        }
+                        double sum = 0.0;
+                        for (int h = 0; h < heads; ++h) {
+                            double dot = 0.0;
+                            for (int e = 0; e < n; ++e)
+                                dot += (double)h_bf16(hq[(size_t)(m * q_ld + h * n + e)]) *
+                                       (double)h_bf16(hbk[(size_t)(pg * bk_ld + e)]);
+                            if (dot > 0.0) sum += dot;
+                        }
+                        const double ref = sum * (double)inv;
+                        const double err = std::fabs((double)got - ref);
+                        max_err = std::max(max_err, err);
+                        if (!std::isfinite(got) || err > 1e-3 * (1.0 + std::fabs(ref))) ++bad;
+                    }
+                }
+            }
+            std::printf("  %s  qsa_score_bf16 H=%d M=%d bk_ld=%d max_err=%.3g bad=%d\n",
+                        bad == 0 ? "ok  " : "FAIL", heads, M, bk_ld, max_err, bad);
+            if (bad) ++failures;
+        }
+    }
+    return failures;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -365,9 +465,10 @@ int main(int argc, char** argv) {
     KernelPlugin r3d;
     if (!r3d.open(argv[1], false)) { std::fprintf(stderr, "cannot open %s\n", argv[1]); return 1; }
     const RowCase rows[] = {
-        {"attn_decode_ghq_h256_gqa8_bs4_bf16kv", false, false},
-        {"attn_decode_ghq_h256_gqa8_bs4_i8", true, false},
-        {"attn_decode_ghq_h256_gqa8_bs4_i4r", false, true},
+        {"attn_decode_ghq_h256_gqa8_bs4_bf16kv", false, false, false},
+        {"attn_decode_ghq_h256_gqa8_bs4_i8", true, false, false},
+        {"attn_decode_ghq_h256_gqa8_bs4_i4r", false, true, false},
+        {"attn_decode_ghq_h256_gqa8_bs4_i6r", false, false, true},
     };
     // Exercise the real DLL's declaration-only scratch hooks even on hosts without gfx11.
     for (const char* name : {"attn_kv_sink_h256", "vsa_select_cdf_h64_bf16",
@@ -388,8 +489,7 @@ int main(int argc, char** argv) {
         const int64_t groups = (n + 6) / 7;
         const int64_t plan = ((n * 16 * 520 + 255) & ~255) +
                              4 * (groups * (2 * 7 * 520 + 2) + 1 + n);
-        if (base <= 0 || bytes("attn_decode_ghq_h256_gqa8_bs4_i6r") != base ||
-            (n >= 64 && base >= plan)) return 1;
+        if (base <= 0 || (n >= 64 && base >= plan)) return 1;
         for (const auto& row : rows) {
             if (bytes(row.rn) != (n < 64 ? base : plan)) {
                 std::fprintf(stderr, "FAIL %s scratch at %d rows\n", row.rn, n);
@@ -400,5 +500,6 @@ int main(int argc, char** argv) {
     if (catalogue) return 0;
     int failures = 0;
     for (const RowCase& row : rows) failures += run_row(r3d, row);
+    failures += run_qsa_score_test(r3d);
     return failures ? 1 : 0;
 }

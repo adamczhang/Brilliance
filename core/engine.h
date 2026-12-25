@@ -1553,6 +1553,12 @@ private:
     bool                 short_on_ = false;     /* the short block runs now (block_shape) */
     /* --draft-short-from resolved at bring-up (auto: 0 for a chain, 2 for a tree). */
     int64_t              short_from_ = 0;
+    /* Adaptive single-stream full/short block switching state (committed history only). */
+    uint64_t             adapt_blk_seq_ = 0;
+    double               adapt_blk_ema_ = 0.0;
+    int                  adapt_blk_steps_ = 0;
+    int                  adapt_blk_hi_streak_ = 0;
+    int                  adapt_blk_lo_streak_ = 0;
 
     /* Serial driver (spec §10): `depth` dependent passes after the step commits, each embedding
      * the previous proposal. MTP, EAGLE and Medusa-serial have this shape. */
@@ -1728,6 +1734,11 @@ private:
      * verify with draft_depth_block_cut (a row with no law verifies N drafts). 0: off, verify all
      * drafts the block produced. */
     int                        df2_lawless_ = 0;
+    /* RADIANCE_DF2_DEPTH_ASYNC=1: zero-sync 1-step-lagging adaptive depth for DFlash2 so
+     * issue_ahead() never stalls the GPU waiting for depth_ev_[0] on sampled rows. */
+    bool                       block_depth_async_pending_ = false;
+    std::vector<uint64_t>      block_depth_hist_seq_;
+    std::vector<int32_t>       block_depth_hist_val_;
     int           depth_seen_ = 0;                      /* rounds observed this step */
     static constexpr int64_t kDepthSpinUs = 3000;      /* poll this long for a round, then block */
     struct DepthStats {

@@ -16,7 +16,10 @@
 #define RU_V   128
 #define RU_HK  (RU_K / 2)
 #define RU_THR (RU_V * 2)
-#define WGTARGET 64
+/* Align default non-fused workgroup fill target to RX 7900 GRE 80 CUs (overridable). */
+#ifndef WGTARGET
+#define WGTARGET 80
+#endif
 #define RU_FSTR (4 * RU_K + RU_V + 8)
 #define RU_TMAX 16
 

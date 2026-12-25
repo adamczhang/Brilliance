@@ -14,6 +14,7 @@
 #include "r3dh_enc.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -103,7 +104,7 @@ __device__ __forceinline__ uint4 lm_codes16(const uint8_t* __restrict__ row, uin
 template <uint32_t TB>
 __device__ __forceinline__ long long lm_codes_bytes(long long K) { return TB ? K / 8 * (long long)TB : K; }
 
-template <bool I8, int MT, uint32_t TB = 0>
+template <bool I8, int MT, uint32_t TB = 0, bool VECX = false>
 __global__ void __launch_bounds__(128) logits_kernel(const uint16_t* __restrict__ x,
                                                      const uint8_t* __restrict__ w,
                                                      float* __restrict__ y,
@@ -146,8 +147,29 @@ __global__ void __launch_bounds__(128) logits_kernel(const uint16_t* __restrict_
             if (m >= mt) break;
             const uint16_t* xr = x + (long long)(m0 + m) * a_ld + k0;
             float part = 0.0f;
+            if constexpr (VECX) {
+                const uint4 x0 = *(const uint4*)xr;
+                const uint4 x1 = *(const uint4*)(xr + 8);
+                part = fmaf(wv[0],  bf16_to_f32((uint16_t)(x0.x & 0xffffu)), part);
+                part = fmaf(wv[1],  bf16_to_f32((uint16_t)(x0.x >> 16)),      part);
+                part = fmaf(wv[2],  bf16_to_f32((uint16_t)(x0.y & 0xffffu)), part);
+                part = fmaf(wv[3],  bf16_to_f32((uint16_t)(x0.y >> 16)),      part);
+                part = fmaf(wv[4],  bf16_to_f32((uint16_t)(x0.z & 0xffffu)), part);
+                part = fmaf(wv[5],  bf16_to_f32((uint16_t)(x0.z >> 16)),      part);
+                part = fmaf(wv[6],  bf16_to_f32((uint16_t)(x0.w & 0xffffu)), part);
+                part = fmaf(wv[7],  bf16_to_f32((uint16_t)(x0.w >> 16)),      part);
+                part = fmaf(wv[8],  bf16_to_f32((uint16_t)(x1.x & 0xffffu)), part);
+                part = fmaf(wv[9],  bf16_to_f32((uint16_t)(x1.x >> 16)),      part);
+                part = fmaf(wv[10], bf16_to_f32((uint16_t)(x1.y & 0xffffu)), part);
+                part = fmaf(wv[11], bf16_to_f32((uint16_t)(x1.y >> 16)),      part);
+                part = fmaf(wv[12], bf16_to_f32((uint16_t)(x1.z & 0xffffu)), part);
+                part = fmaf(wv[13], bf16_to_f32((uint16_t)(x1.z >> 16)),      part);
+                part = fmaf(wv[14], bf16_to_f32((uint16_t)(x1.w & 0xffffu)), part);
+                part = fmaf(wv[15], bf16_to_f32((uint16_t)(x1.w >> 16)),      part);
+            } else {
 #pragma unroll
-            for (int e = 0; e < 16; ++e) part = fmaf(wv[e], bf16_to_f32(xr[e]), part);
+                for (int e = 0; e < 16; ++e) part = fmaf(wv[e], bf16_to_f32(xr[e]), part);
+            }
             acc[m] = fmaf(wsc, part, acc[m]);
         }
     }
@@ -392,12 +414,23 @@ void logits_launch(const uint16_t* xp, const uint8_t* wp, float* yp, int M, int 
                    long long stride, long long a_ld, long long c_ld, hipStream_t st) {
     constexpr int MIN_M = I8 ? 4 : 2;
     if (M < MIN_M || (a_ld % 8) || (stride % 16) || ((uintptr_t)xp & 15) || ((uintptr_t)wp & 15)) {
-        if (M <= 32) {
+        static const bool vec_on = [] {
+            const char* e = std::getenv("RADIANCE_R3D_LOGITS_VEC");
+            return !(e && e[0] == '0' && !e[1]);
+        }();
+        const bool can_vec = vec_on && ((a_ld & 7) == 0) && (((uintptr_t)xp & 15u) == 0);
+        if (M <= 4 && can_vec) {
+            const dim3 grid((unsigned)((N + 3) / 4), 1);
+            logits_kernel<I8, 4, TB, true><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
+        } else if (M <= 32) {
             const dim3 grid((unsigned)((N + 3) / 4), (unsigned)((M + 7) / 8));
-            logits_kernel<I8, 8, TB><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
+            if (can_vec)
+                logits_kernel<I8, 8, TB, true><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
+            else
+                logits_kernel<I8, 8, TB, false><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
         } else {
             const dim3 grid((unsigned)((N + 3) / 4), (unsigned)((M + 31) / 32));
-            logits_kernel<I8, 32, TB><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
+            logits_kernel<I8, 32, TB, false><<<grid, 128, 0, st>>>(xp, wp, yp, M, N, K, stride, a_ld, c_ld);
         }
         return;
     }
