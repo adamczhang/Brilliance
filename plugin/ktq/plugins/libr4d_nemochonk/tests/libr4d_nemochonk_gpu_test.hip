@@ -2419,6 +2419,12 @@ void test_mtp_fused(const RadKernelInfo* k_eh, const RadKernelInfo* k_jn) {
                 (int)(gqe0 == gqe1 && gr10 == gr11 && gfq0 == gfq1 && grq0 == grq1));
 }
 
+static bool gpu_test_allow_ranks(int need_ranks, int ndev, const char* what) {
+    if (ndev >= need_ranks) return true;
+    std::printf("  [SKIP] %s (needs %d GPUs, visible=%d)\n", what, need_ranks, ndev);
+    return false;
+}
+
 void test_mtp_ar_fused(const RadKernelInfo* k_eh, const RadKernelInfo* k_jn,
                        const RadKernelInfo* k_hd) {
     const int T = 4, L = 2, n = 3072, grp = 256, spad = 16;
@@ -10533,7 +10539,7 @@ void test_nano_collectives_tp4_tp2(int n_k, const RadKernelInfo* (*ka)(int)) {
     /* Part 6A: Nano TP4 (W=4) full decode + pack=3840 + WHT6 + ar_rmsnorm + MTP (incl. join_dual). */
 #ifdef _WIN32
     /* Brilliance: four ranks on fewer than four cards are a one-GPU loopback (see main). */
-    if (ndev < 4) std::printf("SKIP nano_tp4 part 6A: W=4 on %d GPU(s) (Windows: one rank per card)\n", ndev); else
+    if (gpu_test_allow_ranks(4, ndev, "nano_tp4_collectives"))
 #endif
     {
         const int W = 4;
@@ -11299,16 +11305,18 @@ void test_nano_collectives_tp4_tp2(int n_k, const RadKernelInfo* (*ka)(int)) {
     }
 
     /* Part 6B: Nano TP2 (W=2) overlap=1 WHT6 (n=3072, M=17) & ar_rmsnorm_had_quant_i8g (n=768, wire=0/6, ov=0/1). */
-    run_wht6_n3072(find_kernel(n_k, ka, "nemo_ar_wres_write_read_wht6_i8g256_ov_host"),     2, 0, 0, 1, 17, "nano_tp2_wht6_r1_ov");
-    run_wht6_n3072(find_kernel(n_k, ka, "nemo_ar_wres_write_read2_wht6_i8g256_ov_host"),    2, 1, 1, 1, 17, "nano_tp2_wht6_r2_ov");
-    run_wht6_n3072(find_kernel(n_k, ka, "nemo_ar_wres_write_readout_wht6_rmsnorm_ov_host"), 2, 2, 1, 1, 17, "nano_tp2_wht6_ro_ov");
+    if (gpu_test_allow_ranks(2, ndev, "nano_tp2_collectives")) {
+        run_wht6_n3072(find_kernel(n_k, ka, "nemo_ar_wres_write_read_wht6_i8g256_ov_host"),     2, 0, 0, 1, 17, "nano_tp2_wht6_r1_ov");
+        run_wht6_n3072(find_kernel(n_k, ka, "nemo_ar_wres_write_read2_wht6_i8g256_ov_host"),    2, 1, 1, 1, 17, "nano_tp2_wht6_r2_ov");
+        run_wht6_n3072(find_kernel(n_k, ka, "nemo_ar_wres_write_readout_wht6_rmsnorm_ov_host"), 2, 2, 1, 1, 17, "nano_tp2_wht6_ro_ov");
 
-    run_ar_rmshq(find_kernel(n_k, ka, "nemo_ar_rmsnorm_had_quant_i8g_2rank_n768_host"),         2, 0, 0, 128,  4, "nano_tp2_rmshq_w0_g128");
-    run_ar_rmshq(find_kernel(n_k, ka, "nemo_ar_rmsnorm_had_quant_i8g_2rank_n768_host"),         2, 0, 0, 256,  4, "nano_tp2_rmshq_w0_g256");
-    run_ar_rmshq(find_kernel(n_k, ka, "nemo_ar_rmsnorm_had_quant_i8g_2rank_n768_ov_host"),      2, 0, 1, 128, 17, "nano_tp2_rmshq_w0_ov");
-    run_ar_rmshq(find_kernel(n_k, ka, "nemo_ar_rmsnorm_had_quant_i8g_wht6_2rank_n768_host"),    2, 6, 0, 128,  4, "nano_tp2_rmshq_w6_g128");
-    run_ar_rmshq(find_kernel(n_k, ka, "nemo_ar_rmsnorm_had_quant_i8g_wht6_2rank_n768_host"),    2, 6, 0, 256,  4, "nano_tp2_rmshq_w6_g256");
-    run_ar_rmshq(find_kernel(n_k, ka, "nemo_ar_rmsnorm_had_quant_i8g_wht6_2rank_n768_ov_host"), 2, 6, 1, 128, 17, "nano_tp2_rmshq_w6_ov");
+        run_ar_rmshq(find_kernel(n_k, ka, "nemo_ar_rmsnorm_had_quant_i8g_2rank_n768_host"),         2, 0, 0, 128,  4, "nano_tp2_rmshq_w0_g128");
+        run_ar_rmshq(find_kernel(n_k, ka, "nemo_ar_rmsnorm_had_quant_i8g_2rank_n768_host"),         2, 0, 0, 256,  4, "nano_tp2_rmshq_w0_g256");
+        run_ar_rmshq(find_kernel(n_k, ka, "nemo_ar_rmsnorm_had_quant_i8g_2rank_n768_ov_host"),      2, 0, 1, 128, 17, "nano_tp2_rmshq_w0_ov");
+        run_ar_rmshq(find_kernel(n_k, ka, "nemo_ar_rmsnorm_had_quant_i8g_wht6_2rank_n768_host"),    2, 6, 0, 128,  4, "nano_tp2_rmshq_w6_g128");
+        run_ar_rmshq(find_kernel(n_k, ka, "nemo_ar_rmsnorm_had_quant_i8g_wht6_2rank_n768_host"),    2, 6, 0, 256,  4, "nano_tp2_rmshq_w6_g256");
+        run_ar_rmshq(find_kernel(n_k, ka, "nemo_ar_rmsnorm_had_quant_i8g_wht6_2rank_n768_ov_host"), 2, 6, 1, 128, 17, "nano_tp2_rmshq_w6_ov");
+    }
 
     HIPCHECK(hipSetDevice(0));
 }

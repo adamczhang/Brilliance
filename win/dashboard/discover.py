@@ -120,6 +120,9 @@ FAMILIES = (
     ("llama", "LLaMA", r"llama", ("llama_fp8",)),
     ("spark", "Spark X2.6", r"spark[-_. ]?x?2", ("spark25_bf16",)),
     ("lfm", "LFM", r"lfm[-_. ]?[23]", ("lfm2_bf16", "lfm3_bf16")),
+    # Same architecture, different weights and drafting support. Never offer Hy4's DFly preset for Hy4.1.
+    ("hy41-ktq", "Hy4.1 Flash KTQ", r"^(?=.*ktq).*(?<![a-z])(?:hy[-_. ]?v?|hunyuan[-_. ]?)4[-_. ]?1(?!\d)", ("hyv4flash_ktq",)),
+    ("hy41", "Hy4.1 Flash", r"(?<![a-z])(?:hy[-_. ]?v?|hunyuan[-_. ]?)4[-_. ]?1(?!\d)", ("hyv4flash",)),
     ("hy4", "Hy4-flash", r"(?<![a-z])hy[-_. ]?v?4|hunyuan[-_. ]?4", ("hyv4flash",)),
     ("hy-memory", "Hy-Memory", r"hy[-_. ]?memory|hyv3", ("hyv3",)),
     ("hunyuan3d", "Hunyuan3D", r"hunyuan[-_. ]?3d", ("hunyuan3d2",)),
@@ -370,14 +373,19 @@ def profile_fit(item, adapters, host_total=None):
         size = detected / GIB if type(detected) is int and detected > 0 else None
     if size is None:
         return {**result, "reason": ("Download size unknown. " + result["reason"]).strip()}
-    need = size * GIB / tp
-    result["need_bytes"] = int(size * GIB)
-    if need > 1.5 * smallest:
+    # Disk-backed Engram tables can be larger than all the GPU weights together.
+    # Match the local size, or the pinned revision and filename before download.
+    disk = entry.get("disk_ngram_bytes", 0)
+    weight_bytes = (entry.get("detected_bytes") or entry["container_bytes"]) - disk if disk else int(size * GIB)
+    need = weight_bytes / tp
+    result["need_bytes"] = weight_bytes
+    if need > (smallest if disk else 1.5 * smallest):
         return {**result, "state": "short",
                 "reason": f"Needs more GPU memory: about {round(need / GIB)} GiB of weights per card on {round(smallest / GIB)} GiB cards."}
     if result.get("pin_unknown"):
         return result
-    return {**result, "state": "fits", "reason": smaller}
+    note = f"{disk / GIB:.1f} GiB of lookup tables stay on disk." if disk else ""
+    return {**result, "state": "fits", "reason": " ".join(filter(None, (smaller, note)))}
 
 
 def best_profile(entries, adapters, host_total=None, cards_needed=None):
@@ -422,7 +430,8 @@ def shipped_plugins(win):
         if (win.parent / "plugin/nemosand/sand.cpp").is_file():
             plugins.add("nemosand")
         # Overlay homes are opt-in.
-        for folder, arch in (("nemochonk/arch", "mistrallarge5"), ("ktq/plugins", "nemochonk_ktq")):
+        for folder, arch in (("nemochonk/arch", "mistrallarge5"), ("ktq/plugins", "nemochonk_ktq"),
+                             ("ktq/plugins", "hyv4flash_ktq")):
             if (win.parent / "plugin" / folder / arch).is_dir():
                 plugins.add(arch)
         return plugins

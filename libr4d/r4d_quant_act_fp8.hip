@@ -24,6 +24,7 @@
 #include "r4d_quant_args.h"
 #include "r4d_fp8_wmma.h"
 #include "r4d_fwht.h"
+#include "r4d_q8.h"
 #include "r4d_chain.h"
 
 namespace {
@@ -295,6 +296,33 @@ __device__ __forceinline__ void quant_act_fp8_g32_v8_body(
 #define R4D_QAF32_V8_PARAMS const uint16_t* __restrict__ x, uint8_t* __restrict__ q,             \
     float* __restrict__ s, uint32_t M, QaFastDiv nkb_div, uint32_t x_ld, uint32_t q_ld,          \
     uint32_t s_ld
+
+// Hy4.1 W4A8. A block owns a full latent row or one sorted (token, expert) product.
+// Reduce across waves before emitting any codes, then broadcast the one dequant multiplier
+// into every scale slot the grouped GEMM reads. No rotation or power-of-two rounding.
+__global__ __launch_bounds__(kThreads) void quant_act_fp8_token_kernel(R4D_QAF_PARAMS) {
+    const uint32_t r = blockIdx.x, t = threadIdx.x, lane = t % kWave;
+    if (r >= M) return;
+    const uint16_t* xr = x + (size_t)r * x_ld;
+    __shared__ float maxima[kWaves];
+    float m = 0.0f;
+    for (uint32_t i = t; i < K; i += kThreads)
+        m = fmaxf(m, fabsf(__uint_as_float((uint32_t)xr[i] << 16)));
+    m = r4d_wave_max(m);
+    if (!lane) maxima[t / kWave] = m;
+    __syncthreads();
+    m = r4d_wave_max(lane < kWaves ? maxima[lane] : 0.0f);
+    const float scale = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
+    for (uint32_t i = t; i < nkb; i += kThreads) s[(size_t)r * s_ld + i] = scale;
+    const float inv = 1.0f / scale;
+    for (uint32_t i = t * 4; i < K; i += kThreads * 4) {
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = __uint_as_float((uint32_t)xr[i + j] << 16);
+        *(uint32_t*)(q + (size_t)r * q_ld + i) = q8_pack4<false>(v[0], v[1], v[2], v[3], inv);
+    }
+}
+
 template <bool ROT, bool I8 = false, uint32_t SUB = 1, bool UE8M0 = false>
 __global__ __launch_bounds__(kThreads) void quant_act_fp8_kernel(R4D_QAF_PARAMS) {
     quant_act_fp8_body<ROT, I8, false, SUB, UE8M0>(x, q, s, M, K, nkb, x_ld, q_ld, s_ld);
@@ -522,6 +550,27 @@ static int rad_quant_act_fp8(const RadArgs* a, RadStream stream, bool rot, bool 
 
 extern "C" int r4d_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
     return rad_quant_act_fp8(a, stream, false);
+}
+
+extern "C" int r4d_rad_quant_act_fp8_token(const RadArgs* a, RadStream stream) {
+    const RadTensor *x = r4d_opt(a, QF_X), *q = r4d_opt(a, QF_Q), *s = r4d_opt(a, QF_S);
+    if (!x || !q || !s) return R4D_NO(RAD_E_INVAL);
+    if (x->dtype != RAD_BF16 || q->dtype != RAD_F8E4M3 || s->dtype != RAD_F32)
+        return R4D_NO(RAD_E_DTYPE);
+    const long long M = r4d_dim(x, 0), K = r4d_dim(x, 1);
+    if (x->rank != 2 || M <= 0 || M > 0x7fffffffLL || K <= 0 || K > 0x7fffffffLL ||
+        K % kGroup || r4d_geti_or(a, "group", 0) != kGroup || r4d_geti_or(a, "n", 0) != K ||
+        q->rank != 2 || q->shape[0] != M || q->shape[1] != K ||
+        s->rank != 2 || s->shape[0] != M || s->shape[1] != K / kGroup)
+        return R4D_NO(RAD_E_SHAPE);
+    const long long xp = r4d_row_pitch(x), qp = r4d_row_pitch(q), sp = r4d_row_pitch(s);
+    if (xp < K || qp < K || sp < K / kGroup || xp > UINT32_MAX || qp > UINT32_MAX ||
+        sp > UINT32_MAX || qp % 4) return R4D_NO(RAD_E_STRIDE);
+    if (!r4d_aligned(x->data, 2) || !r4d_aligned(q->data, 4) || !r4d_aligned(s->data, 4))
+        return R4D_NO(RAD_E_ALIGN);
+    return R4D_EMIT(stream, quant_act_fp8_token_kernel, dim3(r4d_cliff_rows((uint32_t)M, 1u, kWaves)),
+                    dim3(kThreads), 0, (const uint16_t*)x->data, (uint8_t*)q->data, (float*)s->data,
+                    M, K, K / kGroup, xp, qp, sp);
 }
 
 /* The int8 pair, for the int8 trunk GEMMs (gemm_i8a8_*). Separate ops for the same reason as the
@@ -827,4 +876,51 @@ extern "C" int r4d_rad_dequant_fp8(const RadArgs* a, RadStream stream) {
                        (const uint8_t*)q->data, (const float*)sc->data, (uint16_t*)y->data, total,
                        (uint32_t)n, (uint32_t)g, (uint32_t)ngrp);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+// Native Hy4.1 logit corrections use signed unrotated nibbles with BF16
+// scales, unlike the dense W4A8 row with F16 scales and an INT8 input.
+// Each lane owns four consecutive columns. One wave produces one dot.
+namespace {
+__global__ void dfly_i4fp8(const uint32_t* x, const float* xs, const uint16_t* w,
+                           const uint16_t* ws, uint16_t* y, int n, int k) {
+    const int lane = threadIdx.x & 31;
+    const int col = blockIdx.x * 8 + threadIdx.x / 32;
+    const int row = blockIdx.y;
+    const int groups = k / 128;
+    float sum = 0;
+    for (int g = 0; g < groups; ++g) {
+        const int ga = row * groups + g;
+        const int gw = col * groups + g;
+        const int a = (int)x[ga * 32 + lane];
+        const auto lo = __builtin_amdgcn_cvt_pk_f32_fp8(a, false);
+        const auto hi = __builtin_amdgcn_cvt_pk_f32_fp8(a, true);
+        const int b = w[gw * 32 + lane] ^ 0x8888;
+        const float dot = lo[0] * ((b & 15) - 8) + lo[1] * (((b >> 4) & 15) - 8) +
+                          hi[0] * (((b >> 8) & 15) - 8) + hi[1] * ((b >> 12) - 8);
+        sum += dot * (xs[ga] * bf16_to_f32(ws[gw]));
+    }
+    for (int step = 16; step; step >>= 1) sum += __shfl_down(sum, step, 32);
+    if (!lane) y[row * n + col] = f32_to_bf16(sum);
+}
+} // namespace
+
+extern "C" int r4d_rad_dfly_i4fp8(const RadArgs* a, RadStream stream) {
+    const RadTensor *x = r4d_opt(a, 0), *xs = r4d_opt(a, 1), *w = r4d_opt(a, 2),
+                    *ws = r4d_opt(a, 3), *y = r4d_opt(a, 4);
+    if (!x || !xs || !w || !ws || !y) return R4D_NO(RAD_E_INVAL);
+    const long long m = r4d_dim(x, 0), n = r4d_geti_or(a, "N", 0), k = r4d_geti_or(a, "K", 0);
+    if (m <= 0 || m > 65535 || n <= 0 || k <= 0 || k % 128 || n % 16 ||
+        n > INT32_MAX / k || m > INT32_MAX / k || m > INT32_MAX / n ||
+        r4d_geti_or(a, "group", 0) != 128) return R4D_NO(RAD_E_SHAPE);
+    auto ok = [](const RadTensor* t, uint32_t dt, long long rows, long long cols, int alignment) {
+        return t->data && t->dtype == dt && t->rank == 2 && t->shape[0] == rows &&
+               t->shape[1] == cols && r4d_contig(t) && r4d_aligned(t->data, alignment);
+    };
+    if (!ok(x, RAD_F8E4M3, m, k, 4) || !ok(xs, RAD_F32, m, k / 128, 4) ||
+        !ok(w, RAD_I4, n, k, 2) || !ok(ws, RAD_BF16, n, k / 128, 2) ||
+        !ok(y, RAD_BF16, m, n, 2)) return R4D_NO(RAD_E_SHAPE);
+    return R4D_EMIT(stream, dfly_i4fp8, dim3((unsigned)n / 8, (unsigned)m), dim3(256), 0,
+                    (const uint32_t*)x->data, (const float*)xs->data, (const uint16_t*)w->data,
+                    (const uint16_t*)ws->data, (uint16_t*)y->data, (int)n, (int)k);
 }

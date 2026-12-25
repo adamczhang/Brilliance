@@ -31,7 +31,7 @@ export function mountModelPicker({ applyChange, setConfiguring }) {
         <datalist id="sandbox-model-options"></datalist>
         <button class="secondary" type="button" data-refresh>Refresh models</button>
         <label data-effort>Thinking effort <select name="effort"></select></label>
-        <p class="hint" data-transfer hidden>Continuing with this provider shares the conversation and compatible attachments with it.</p>
+        <p class="hint" data-transfer hidden>Continuing with this provider shares the conversation and compatible attachments with it. If Memory is enabled, the provider may also receive notes from your working folder and your user-wide Memory.</p>
         <label data-confirm hidden><input type="checkbox" name="confirmed"> Share this conversation with this provider</label>
         <p class="hint" role="status"></p>
         <button class="primary" type="submit">Apply</button>

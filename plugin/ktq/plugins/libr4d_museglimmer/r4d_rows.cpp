@@ -1010,12 +1010,15 @@ static const RadKernelInfo kKernels[] = {
 
 /* ==================================================================================== exports */
 
+#ifndef KTQ_BUILD_TARGET
+#define KTQ_BUILD_TARGET "host"  // schema probe
+#endif
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libr4d_museglimmer",
     "0.2.0",
-    "RDNA4 (gfx1201) OOT delta kernel library for Meta Muse Glimmer 1.0 / 1.5",
-    "gfx1201",
+    "RDNA4 OOT delta kernel library for Meta Muse Glimmer 1.0 / 1.5",
+    KTQ_BUILD_TARGET,
 };
 
 extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }

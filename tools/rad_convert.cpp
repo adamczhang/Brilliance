@@ -16,6 +16,7 @@
  */
 #include "iface.h"
 #include "convert_work_queue.h"
+#include "convert_reuse.h"
 #include "device/device.h"
 #include "format/checkpoint.h"
 #include "format/encoding.h"
@@ -1202,7 +1203,7 @@ int main(int argc, char** argv) {
             const RadNameMap* nm_hit = nullptr;
             for (const auto& nm : prog.name_map)
                 if (nm.declared && name == nm.declared) { nm_hit = &nm; break; }
-            const RadFileEntry* re = nm_hit ? reuse.find(name) : nullptr;
+            const RadFileEntry* re = nm_hit ? convert_reuse_entry(reuse, name, in_place) : nullptr;
             if (re) {
                 bool is_changed = false;
                 if (!changed.empty())
@@ -1853,7 +1854,7 @@ int main(int argc, char** argv) {
          * the same planes, assuming the same checkpoint (the operator's responsibility; neither
          * container records e.g. a Hessian's contents). */
         const RadFileEntry* re =
-            L.reused_stub ? L.reuse_entry : (reuse.is_open() ? reuse.find(ww.name) : nullptr);
+            L.reused_stub ? L.reuse_entry : (reuse.is_open() ? convert_reuse_entry(reuse, ww.name, in_place) : nullptr);
         const bool reads_changed =
             !L.reused_stub && !changed.empty() && ckpt_reads_any(L.src, changed, &changed_read);
         if (re && reads_changed) {
@@ -1912,7 +1913,7 @@ int main(int argc, char** argv) {
         RadFile* rf = re ? &reuse : nullptr;
         for (size_t x = 0; !re && !reads_changed && x < reuse_extra.size(); ++x) {
             RadFile& R = reuse_extra[x];
-            const RadFileEntry* e = R.find(ww.name);
+            const RadFileEntry* e = convert_reuse_entry(R, ww.name, in_place);
             if (!e) continue;
             if (held_same(R, *e, ww)) {
                 re = e;

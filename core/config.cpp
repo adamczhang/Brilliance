@@ -938,8 +938,8 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_custom("--vision-tower-placement", "WHERE",
                 "vram (default) | ram | disk: where the encoder towers live (the\n"
                 "                                    vision tower; the audio encoder too). ram pins them in host\n"
-                "                                    memory outside --host-pool-mib, read over the link once an\n"
-                "                                    image, and gives their VRAM to the KV cache. Ranks and\n"
+                "                                    memory outside --host-pool-mib. The encoder reads them\n"
+                "                                    over the link, leaving more room for KV. Ranks and\n"
                 "                                    models of one process whose towers hold the same bytes\n"
                 "                                    share one copy. disk reads a local .rad into temporary host\n"
                 "                                    pins per vision pass (Windows Qwen4 TP1, expert_tiered)",

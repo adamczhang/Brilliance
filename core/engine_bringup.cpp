@@ -1729,8 +1729,7 @@ StartupStatus Engine::resolve_table_placement(const std::vector<VramFacts>& fact
                  !tw_why.empty()            ? (" (default): " + tw_why).c_str()
                  : tw == TablePlacement::Disk ? ": read from the local container per encoder pass"
                  : tw == TablePlacement::Ram ? ": pinned in host memory once for every rank and "
-                                               "model that holds them, read over the link once an "
-                                               "image, their VRAM the KV cache's"
+                                               "model that holds them, accessed over the link during encoding"
                                              : " (default)");
     decide("--vision-tower-placement", tower_max > 0 ? table_placement_name(tw) : "n/a",
            tower_max == 0 ? std::string("this server declares no encoder tower")
@@ -2166,6 +2165,13 @@ int Engine::read_container_metadata(const RadFile& container) {
     meta_.arch_id = container.str(h.arch_id);
     meta_.name    = container.str(h.model_name);
     meta_.quant   = container.str(h.quant);
+    // Dyluhn's Hy4.1 keeps its BF16 source descriptor. Only its packed Engram
+    // encoding selects the KTQ architecture. Leave older Hy4 EXL3 and INT4 alone.
+    if (meta_.arch_id && !std::strcmp(meta_.arch_id, "hyv4flash") && meta_.quant && !*meta_.quant) {
+        const auto* table = container.find("blk.1.engram_table.weight");
+        if (table && !std::strcmp(container.encoding(*table).scheme, "ktq_eblock"))
+            meta_.quant = "ktq";
+    }
 
     auto geti = [&](const char* k, int64_t d) { int64_t v = d; container.get_i(k, &v); return v; };
     auto getf = [&](const char* k, double d) { double v = d; container.get_f(k, &v); return (float)v; };
@@ -5025,6 +5031,14 @@ StartupStatus Engine::plan() {
         if (cfg_.tower_resolved == TablePlacement::Ram || cfg_.tower_resolved == TablePlacement::Disk)
             for (size_t i = 0; i < facts.size(); ++i)
                 facts[i].statics -= tower_pin_bytes(wfs[i], cfg_.embedding_resolved);
+#if defined(_WIN32)
+        if (cfg_.tower_resolved == TablePlacement::Ram && meta_.arch_id &&
+            std::strcmp(meta_.arch_id, "museglimmer") == 0 && !device_is_host()) {
+            for (auto& fact : facts)
+                if (!brl::brt::detail::extra_add(fact.staging, vision_window_bytes))
+                    return RAD_E_INVAL;
+        }
+#endif
         if (facts.size() == 1 && !broker_ && !ppc_ && !device_is_host() && !vram_others_read_.empty() &&
             !ranks_.front()->program.is_generator() && !ranks_.front()->program.is_audio_generator()) {
             const auto& program = ranks_.front()->program;
@@ -5866,6 +5880,30 @@ StartupStatus Engine::plan() {
         RAD_TRY(ppc_admit(pool_pins, std::max(kLoaderPinBound, later),
                           store_to_hold,
                           expert_tiers ? relay_scratch_bound(1) : 0));
+#if defined(_WIN32)
+        if (!device_is_host()) {
+            // The existing job-object limit can be unbounded even when Windows
+            // has no backing left for a shared staging section (error 1455).
+            // The RAM floor and per-process pin limits remain separate.
+            const auto& r = rank_cfg_.front();
+            const int64_t cards = VMem::supported() ? 0 :
+                (r.vram_weights_mib + r.vram_kv_mib) * kMiB;
+            const ppc::LoadCommit mine{ppc_->rank() == 0 ? ppc::system_commit_available() : -1,
+                                       pool_pins, std::max(kLoaderPinBound, later), cards,
+                                       store_to_hold, ppc_->rank() == 0 ? ngram_ram_bytes_ : 0};
+            std::vector<ppc::LoadCommit> all((size_t)ppc_->world());
+            RAD_TRY(ppc_->agree_all("plan.load_commit", &mine, sizeof mine, all.data()));
+            std::string detail;
+            if (!ppc::load_commit_fits(all, detail)) {
+                plan_fig_.refusal = detail;
+                plan_fig_.job_ok = false;
+                plan_fig_.job_why = detail;
+                RAD_ERR("process-per-card: %s. Stopped before allocating the pools.", detail.c_str());
+                return RAD_E_NOMEM;
+            }
+            if (ppc_->rank() == 0) RAD_INFO("process-per-card: %s", detail.c_str());
+        }
+#endif
     }
     /* B-03: every rank's pinned host pool is allocated inside the configure below; the phase
      * runs from the first rank's configure to the loop's end. */
@@ -7142,6 +7180,10 @@ int Engine::start() {
         LogRank lr(r->index);
         RAD_TRY(rad_dev_set(r->device));   /* allocates on the current device; see plan() */
         CtxDesc d{};
+#if defined(_WIN32)
+        d.stage_vision = cfg_.tower_resolved == TablePlacement::Ram && meta_.arch_id &&
+                         std::strcmp(meta_.arch_id, "museglimmer") == 0;
+#endif
 #if defined(_WIN32) && defined(BRL_BRT_THREADED)
         const auto context_pins = threaded_ ? threaded_->pins() : 0;
 #endif

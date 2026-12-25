@@ -57,8 +57,10 @@ def extract_candidate(archive, destination):
     with ZipFile(archive) as package:
         package.extractall(destination)
     manifest = json.loads((destination / "MANIFEST.json").read_bytes())
-    assert manifest["brilliance"] == "0.4.3" and not manifest["source_dirty"]
-    assert manifest["source_commit"].startswith(archive.name.split("-")[2])
+    name = re.fullmatch(r"Brilliance-(\d+\.\d+\.\d+)-([0-9a-f]{7,40})-win64\.zip", archive.name)
+    assert name, "Expected a versioned Brilliance Desktop ZIP"
+    assert manifest["brilliance"] == name[1] and not manifest["source_dirty"]
+    assert manifest["source_commit"].startswith(name[2])
     print(f"ZIP SHA-256 {digest}, source {manifest['source_commit']}", flush=True)
     return manifest
 

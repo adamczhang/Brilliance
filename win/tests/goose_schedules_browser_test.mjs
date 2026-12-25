@@ -86,6 +86,8 @@ try {
 
   await wait(() => ready(mount + " > .panel-head .primary"), "available schedule pane");
   assert.match(await evaluate(query(mount + " > p") + ".textContent"), /Keep running.*Full Quit/);
+  assert(await evaluate("![..." + query(mount) + ".querySelectorAll('button')" +
+    "].some(b => /Download Goose CLI/.test(b.textContent))"), "native schedules need no CLI download");
   const addSchedule = mount + " > .panel-head .primary";
   const createRecipe = picker + " button[aria-haspopup=dialog]";
   await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
@@ -155,7 +157,7 @@ try {
       await wait(async () => (await text(occurrence)).includes("Invalid cron expression"), "invalid timing preview");
       assert.equal(await evaluate(query(scheduleCron) + '.getAttribute("aria-invalid")'), "true");
       await input(scheduleCron, "0 9 1 * *");
-      await wait(async () => (await text(occurrence)).includes("unavailable"), "unsupported timing preview");
+      await wait(async () => (await text(occurrence)).startsWith("Next occurrence is"), "monthly timing preview");
       assert.equal(await evaluate(query(scheduleCron) + '.getAttribute("aria-invalid")'), null);
       await input(scheduleCron, "0 8 * * MON-FRI");
       await wait(async () => (await text(occurrence)).startsWith("Next occurrence is"), "weekly timing preview");
@@ -203,7 +205,7 @@ try {
   await clickLabel(edit, "Cancel");
   assert.equal((await get("/api/goose/schedules")).jobs[0].cron, "0 8 * * MON-FRI");
   await click(mount + " .schedule-detail button");
-  await wait(async () => (await evaluate(query(".schedule-detail") + ".innerText")).includes("Goose reported completion"),
+  await wait(async () => (await evaluate(query(".schedule-detail") + ".innerText")).includes("Last outcome: Completed"),
     "completed Run now");
   await wait(() => ready(".schedule-run button"), "Run now history");
   await click(".schedule-run button");
@@ -211,6 +213,72 @@ try {
     "read-only native preview");
   assert.equal(await evaluate(query(".schedule-transcript") + ".querySelectorAll('*').length"), 0);
   await clickLabel('dialog[aria-label="Scheduled session preview"]', "Close");
+
+  const jobId = (await get("/api/goose/schedules")).jobs[0].id;
+  const nextRun = "2026-12-24T20:00:00-06:00";
+  const synthetic = {
+    job: {
+      id: jobId, title: "External schedule fixture", cron: "0 8 * * MON-FRI",
+      provider: "Fake external provider", model: "fake-model", provider_enabled: true,
+      paused: false, running: true, next_run: nextRun,
+      last_result: { state: "completed", seconds: 125, message: null, tokens: 1842 }, manual: null,
+    },
+    runs: [
+      { id: "fixture-skip-session", created: "2026-12-24T18:00:00-06:00", state: "skipped",
+        message: "The approved local model was not loaded.", seconds: 0, tokens: null },
+      { id: "fixture-done-session", created: "2026-12-24T19:00:00-06:00", state: "completed",
+        message: null, seconds: 125, tokens: 1842 },
+    ],
+    active: { running: true, session_id: "fixture-active-session", started: "2026-12-24T19:59:00-06:00",
+      seconds: 42, cancelling: false, can_cancel: true },
+    provider_message: null,
+  };
+  await evaluate(`(() => {
+    const original = window.fetch;
+    const state = ${JSON.stringify(synthetic)};
+    const calls = [];
+    window.__scheduleFixture = { state, calls, restore: () => { window.fetch = original; } };
+    window.fetch = async (path, options) => {
+      const url = typeof path === "string" ? path : path.url;
+      if (url === ${JSON.stringify("/api/goose/schedules")}) {
+        return new Response(JSON.stringify({ runtime: { available: true, state: "ready" },
+          timezone: "UTC (UTC+0000)", keep_running: true, jobs: [state.job] }),
+          { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.startsWith(${JSON.stringify("/api/goose/schedules/detail")})) {
+        return new Response(JSON.stringify(state), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url === ${JSON.stringify("/api/goose/schedules/cancel-run")}) {
+        calls.push(JSON.parse(options.body));
+        state.active.cancelling = true;
+        return new Response(JSON.stringify({ cancellation_requested: true, job: state.job }),
+          { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return original(path, options);
+    };
+    window.dispatchEvent(new Event("hashchange"));
+  })()`);
+  const expectedNext = await evaluate("new Date(" + JSON.stringify(nextRun) + ").toLocaleString()");
+  await wait(async () => (await text(".schedule-next-run")) === "Next run " + expectedNext, "next run local time");
+  const detailText = await evaluate(query(".schedule-detail") + ".innerText");
+  assert.match(detailText, /Last outcome: Completed/);
+  assert.match(detailText, /2 min 5 s/);
+  assert.match(detailText, /1,842 tokens/);
+  assert.match(detailText, /The approved local model was not loaded\./);
+  assert.match(detailText, /Running since/);
+  assert.match(detailText, /42 s/);
+  const cancelEnabled = () => evaluate("(() => { const b = [..." + query(".schedule-detail") +
+    ".querySelectorAll('button')].find(b => b.textContent === 'Cancel run'); return !!b && !b.hidden && !b.disabled; })()");
+  await wait(cancelEnabled, "enabled active cancellation");
+  await clickLabel(".schedule-detail", "Cancel run");
+  await wait(async () => (await evaluate("window.__scheduleFixture.calls.length")) === 1, "cancel-run request");
+  const sent = await evaluate("window.__scheduleFixture.calls[0]");
+  assert.equal(sent.id, jobId);
+  assert.equal(sent.session_id, "fixture-active-session");
+  await wait(async () => (await evaluate(query(".schedule-detail") + ".innerText")).includes("Cancellation pending"),
+    "cancellation pending state");
+  await evaluate("(() => { window.__scheduleFixture.restore(); delete window.__scheduleFixture;" +
+    " window.dispatchEvent(new Event('hashchange')); })()");
 
   await evaluate("location.hash = '#benchmarks'");
   await wait(async () => (await text("#bench-results")).includes("Combined decode:") && await evaluate("Boolean(document.querySelector('#bench-profile option'))"),
@@ -228,6 +296,21 @@ try {
   }
   await wait(() => evaluate("location.hash === '#running-model' && document.activeElement.id === 'running-model'"),
     "BetterBench keyboard route to the running model");
+  await click("#open-goose-settings");
+  await wait(() => ready("#goose-default-extensions"), "bundled extensions");
+  await evaluate("document.querySelector('#goose-default-extensions').open=true");
+  const cards = "#goose-default-extensions .goose-extension-card";
+  assert.doesNotMatch(await text("#goose-default-extensions"), /Download Goose CLI/);
+  await evaluate("window.confirm = () => true");
+  for (const name of ["Memory", "Tutorial"]) {
+    const card = "[...document.querySelectorAll(" + JSON.stringify(cards) +
+      ")].find(c => c.querySelector('strong').textContent === " + JSON.stringify(name) + ")";
+    await wait(() => evaluate("!!(" + card + ")"), name + " card");
+    await evaluate("(" + card + ").querySelector('button').click()");
+    await wait(() => evaluate("!!(" + card + ")?.querySelector('input[type=checkbox]')"), name + " installed");
+    assert.equal(await evaluate("(" + card + ").querySelector('input[type=checkbox]').checked"), false);
+  }
+  console.log("RESULT native-extensions-browser pass both installed disabled");
   console.log("RESULT schedules-browser pass 390px and 1050px in dark and light");
 } finally {
   page?.close();

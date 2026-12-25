@@ -14,6 +14,16 @@
 #include "ppc/job.h"
 #include "rad_core.h"
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -382,6 +392,62 @@ TEST(choose_plan_key) {
     more.push_back("BRILLIANCE_PIN_LIMIT_GIB=2");
     CHECK(plan_key(yaml, more, { 1, 2 }) != key);
     CHECK(plan_key("server:\n  api-key: one\nmodels:\n  a: {model: /m/a.rad, tp: 2}\n", env, { 1, 2 }) != key);
+    /* Windows environment names are case-insensitive; values are not, and key material stays out. */
+    const std::vector<std::string> cased = { "PATH=x", "brilliance_model_draft=a=off",
+                                             "hip_visible_devices=0,1" };
+    CHECK(plan_key(yaml, cased, { 1, 2 }) == key);
+    std::vector<std::string> keyed = cased;
+    for (const char* e : { "Brilliance_Server_Api_Key=s", "brilliance_server_host=127.0.0.1",
+                           "BRILLIANCE_SERVER_PORT=8001", "brilliance_ppc=0",
+                           "Brilliance_Plan_Figures=C:/f" }) keyed.push_back(e);
+    CHECK(plan_key(yaml, keyed, { 1, 2 }) == key);
+    CHECK(plan_key(yaml, { "Brilliance_Pin_Limit_Gib=2" }, { 1, 2 }) ==
+          plan_key(yaml, { "brilliance_pin_limit_gib=2" }, { 1, 2 }));
+    CHECK(plan_key(yaml, { "brilliance_model_draft=A=off", "HIP_VISIBLE_DEVICES=0,1" }, { 1, 2 }) != key);
+}
+
+TEST(choose_config_parts_fold_windows_env_names) {
+    struct VarGuard {
+        std::string name;
+        std::string value;
+        bool had = false;
+        VarGuard(const char* n, const char* v) : name(n) {
+            char buf[32768];
+            const DWORD len = GetEnvironmentVariableA(n, buf, (DWORD)sizeof buf);
+            if (len && len < sizeof buf) { value = buf; had = true; }
+            SetEnvironmentVariableA(n, v);
+        }
+        ~VarGuard() { SetEnvironmentVariableA(name.c_str(), had ? value.c_str() : nullptr); }
+    };
+    rad::Config c{};
+    c.model = "/m/a.rad";
+    auto parts = [&](std::vector<std::string>* names = nullptr) {
+        std::vector<std::string> local;
+        return ppc_config_parts(c, names ? names : &local);
+    };
+    VarGuard g("RADIANCE_PPC_CASE_PROBE", "one");
+    std::vector<std::string> upper;
+    const ConfigParts base = parts(&upper);
+    /* Force a lower-case spelling into the environment block: it is the same variable on Windows,
+     * so the agreed parts and the reported name must not change. */
+    SetEnvironmentVariableA("RADIANCE_PPC_CASE_PROBE", nullptr);
+    {
+        VarGuard lower_case("radiance_ppc_case_probe", "one");
+        std::vector<std::string> lower;
+        CHECK(parts(&lower) == base);
+        CHECK(lower == upper);
+        /* Values stay case-sensitive. */
+        SetEnvironmentVariableA("radiance_ppc_case_probe", "ONE");
+        CHECK(!(parts() == base));
+    }
+    /* A lower-case prefix is ours too, and rank-specific exclusions are case-insensitive. */
+    VarGuard low("r4d_ppc_case_probe", "a");
+    const ConfigParts with_low = parts();
+    CHECK(!(with_low == base));
+    VarGuard rank("brilliance_ppc_rank", "1"), vmm("brilliance_vmm", "0"),
+           log("brilliance_ppc_log", "C:/l"), stop("brilliance_stop_log", "C:/s");
+    VarGuard key("Brilliance_Server_Api_Key", "test-value");
+    CHECK(parts() == with_low);
 }
 
 TEST(choose_start_keeps_a_file_the_split_refuses_in_one_process) {

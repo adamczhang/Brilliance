@@ -8,6 +8,7 @@ answer) and counts them, so a test that would reach the network fails instead.
 import copy
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
+import catalog  # noqa: E402
 import discover  # noqa: E402
 from discover import (MAX_CALLS, QUERIES, REFRESH_FLOOR, TTL, Discovery, HubError, containers, describe,  # noqa: E402
                       detail_url, family, fit, listing_url, normalize)
@@ -295,6 +297,11 @@ class BadgeTests(unittest.TestCase):
                 self.assertFalse(rows[name]["downloads"])
         self.assertEqual(rows["muse-glimmer-1.5-30b-ktq-2card"]["family"],
                          rows["muse-glimmer-1.5-30b-ktq-2card-m555"]["family"])
+        for cards in (1, 2):
+            item = rows[f"muse-glimmer-1.5-30b-ktq-{cards}card-m595"]
+            self.assertEqual(item["family"], rows["muse-glimmer-1.5-30b-ktq-2card"]["family"])
+            self.assertEqual(item["entries"][0]["capability"],
+                             rows["muse-glimmer-1.5-30b-ktq-2card-m555"]["entries"][0]["capability"])
         for path in (win / "profiles").rglob("*.yaml"):
             for line in path.read_text(encoding="utf-8-sig").splitlines():
                 if line.lstrip().startswith("expert-profile:"):
@@ -339,6 +346,86 @@ class BadgeTests(unittest.TestCase):
                 self.assertEqual(found and found["key"], key)
         tagged = normalize(entry("x/cyber-frost-35b", ["cyber-frost.rad"], tags=["base_model:Qwen/Qwen4-35B-A3B"]))
         self.assertEqual(discover.repo_family(tagged)["key"], "qwen4-35b")
+
+    def test_hy41_does_not_borrow_a_hy4_drafter(self):
+        old = profile("hy4-4card-m410", "x/hy4-flash", "hy4-flash-exl3.rad", tp=4)
+        for name in ("hy4.1-flash-int4", "hy41-flash", "hunyuan-4.1-flash"):
+            repo = normalize(entry("x/" + name, ["model.rad"], sizes={"model.rad": 80 * GIB}))
+            row = describe(repo, [old], {"hyv4flash"}, CARDS)
+            self.assertEqual((row["family"], row["architecture"]), ("Hy4.1 Flash", "supported"))
+            self.assertIsNone(row["action"]["mode"])
+
+    def test_hy41_ktq_requires_its_own_plugin_and_preset(self):
+        native = profile("hy41-2card", "x/hy4.1-flash-int4", "hy41-flash-int4.rad", tp=2)
+        repo = normalize(entry("x/Hy4.1-flash-KTQ", ["hy41-flash-ktq-m350.rad"]))
+        for plugins, state in [({"hyv4flash"}, "unsupported"), ({"hyv4flash_ktq"}, "supported")]:
+            row = describe(repo, [native], plugins, CARDS)
+            self.assertEqual((row["family"], row["architecture"]), ("Hy4.1 Flash KTQ", state))
+            self.assertIsNone(row["action"]["mode"])
+
+    def test_hy41_ktq_fit_before_download_uses_pinned_container_size(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = Path(catalog.__file__).resolve().parents[1] / "profiles/hy41-ktq-4card.yaml"
+            text = path.read_text(encoding="utf-8")
+            text = re.sub(r"(?m)^    model: .*", "    model: missing.rad", text)
+            item = catalog.Profile(path, "KTQ", "Built-in", None).info([], root, text)
+            self.assertIsNone(item["entries"][0]["detected"])
+            self.assertEqual(discover.profile_fit(item, CARDS)["need_bytes"], 161565141384 - 87136961984)
+            self.assertEqual(item["download_gib"], 150.47)
+
+    def test_hy41_int4_fit_before_download_uses_pinned_container_size(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = Path(catalog.__file__).resolve().parents[1] / "profiles/hy41-4card.yaml"
+            text = path.read_text(encoding="utf-8")
+            text = re.sub(r"(?m)^    model: .*", "    model: missing.rad", text)
+            item = catalog.Profile(path, "INT4", "Built-in", None).info([], root, text)
+            self.assertIsNone(item["entries"][0]["detected"])
+            self.assertEqual(discover.profile_fit(item, CARDS)["need_bytes"], 215406645248 - 126721231872)
+            self.assertEqual(item["download_gib"], 200.61)
+
+    def test_hy41_iqr_fit_before_download_uses_pinned_container_size(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = Path(catalog.__file__).resolve().parents[1] / "profiles/hy41-iqr-4card.yaml"
+            text = path.read_text(encoding="utf-8")
+            text = re.sub(r"(?m)^    model: .*", "    model: missing.rad", text)
+            item = catalog.Profile(path, "IQR", "Built-in", None).info([], root, text)
+            self.assertIsNone(item["entries"][0]["detected"])
+            self.assertEqual(discover.profile_fit(item, CARDS)["need_bytes"], 164831170560 - 64680629280)
+            self.assertEqual(item["download_gib"], 153.51)
+
+    def test_disk_tables_count_toward_file_size_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "model.rad").write_bytes(bytes(200))
+            profile = catalog.Profile(root / "local.yaml", "Local", "Local test", None)
+            source = """# brilliance-disk-ngram: 200 118
+models:
+  hy41-flash-int4:
+    model: model.rad
+    tp: 4
+    placement: all_vram
+    ngram-placement: disk
+"""
+            item = profile.info([root], root, source)
+            self.assertEqual(item["entries"][0]["detected_bytes"], 200)
+            self.assertEqual(discover.profile_fit(item, CARDS)["need_bytes"], 82)
+            packed = source.replace("hy41-flash-int4", "hy41-flash-ktq").replace("    ngram-placement: disk", "")
+            self.assertEqual(discover.profile_fit(profile.info([root], root, packed), CARDS)["need_bytes"], 82)
+            other = packed.replace("hy41-flash-ktq", "hy41-flash-int4")
+            self.assertEqual(discover.profile_fit(profile.info([root], root, other), CARDS)["need_bytes"], 200)
+            for change in ("201 118", "200 201", "200 200", "bad"):
+                mismatch = profile.info([root], root, source.replace("200 118", change))
+                self.assertEqual(discover.profile_fit(mismatch, CARDS)["need_bytes"], 200)
+            ram = profile.info([root], root, source.replace("placement: disk", "placement: ram"))
+            self.assertEqual(discover.profile_fit(ram, CARDS)["need_bytes"], 200)
+            item["entries"][0].update(detected_bytes=200 * GIB, disk_ngram_bytes=118 * GIB)
+            self.assertEqual(discover.profile_fit(item, CARDS)["state"], "fits")
+            self.assertEqual(discover.profile_fit(item, CARDS[:2])["state"], "short")
+            smaller = [dict(card, bytes=16 * GIB) for card in CARDS]
+            self.assertEqual(discover.profile_fit(item, smaller)["state"], "short")
 
     def test_rows_badges_and_download_modes(self):
         rad = lambda repo, files, sizes, **kw: normalize(entry(repo, files, sizes=sizes, **kw))  # noqa: E731

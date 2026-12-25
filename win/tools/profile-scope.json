@@ -114,6 +114,28 @@
         ]
       }
     },
+    "nemochonk-nano-ktq-next-m382": {
+      "file": "ktquant/nemochonk-nano-95B-a7b-preview-ktq/v1-next/nemochonk-nano-95b-a7b-preview-ktq-v1-next-m382.rad",
+      "licence": "mistral-5-ecosystem",
+      "gated": false,
+      "index_row": "NemoChonk Nano 95B-A7B Preview",
+      "use_restrictions": [
+        "Include the copyright and permission notices with copies or substantial portions of the model.",
+        "Section 2 requires a separate commercial licence for Model as a Service businesses and groups exceeding US$1 billion in aggregate revenue over any consecutive 12 months, subject to section 3."
+      ],
+      "terms": {
+        "heading": "NemoChonk Nano and Flash",
+        "required_text": [
+          "Mistral 5 Ecosystem Open-Weight License"
+        ],
+        "quoted_licence_sections": [
+          [
+            "1. The above copyright notice",
+            "THE MODEL AND ANY OUTPUT"
+          ]
+        ]
+      }
+    },
     "nemochonk-flash": {
       "file": "EuLocal-Ai/NemoChonk-Flash-422B-A24B-IQ8R-Radiance/nemochonk-flash-422b-a24b-preview-iq8r.rad",
       "licence": "mistral-5-ecosystem",
@@ -273,6 +295,25 @@
       },
       "muse-glimmer-1.5-30b-ktq-m555": {
         "file": "keptn/muse-glimmer-1.5-30b-ktq/muse-glimmer-1.5-30b-ktq-v1-m555-dflash2.rad",
+        "licence": "apache-2.0",
+        "notices": [
+          "muse-glimmer-usage-policy"
+        ],
+        "gated": false,
+        "index_row": "Muse Glimmer 1.5 30B",
+        "use_restrictions": [
+          "Follow Meta's Muse Glimmer Usage Policy, and do not allow others to use the model for its prohibited uses."
+        ],
+        "terms": {
+          "heading": "Muse Glimmer 30B and 1.5 30B",
+          "required_text": [
+            "By using Muse Glimmer here you agree to follow the Muse Glimmer Usage Policy",
+            "/terms/licenses/muse-glimmer-usage-policy"
+          ]
+        }
+      },
+      "muse-glimmer-1.5-30b-ktq-m595": {
+        "file": "ktquant/muse-glimmer-1.5-30b-ktq/muse-glimmer-1.5-30b-ktq-v1-m595-dflash2.rad",
         "licence": "apache-2.0",
         "notices": [
           "muse-glimmer-usage-policy"
@@ -551,6 +592,51 @@
       "terms": {
         "heading": "Hy4-flash",
         "required_text": ["By using Hy4-flash here you agree to its licence.", "hy_partners@tencent.com"],
+        "quoted_licence_sections": [["10. Additional Commercial Terms.", "END OF TERMS AND CONDITIONS"]]
+      }
+    },
+    "hy41-int4-dfly21": {
+      "file": "dad-vibes/Hy4.1-Flash-INT4-W4A8-FP8-rad-DFLY2/Hy4.1-Flash-INT4-W4A8-FP8-Radiance-DFLY2.rad",
+      "licence": "tencent-hy-1.0",
+      "gated": false,
+      "index_row": "Hy4-flash",
+      "use_restrictions": [
+        "A Model-as-a-Service business needs a separate written licence from Tencent before use when its worldwide revenue exceeds US$50 million in 12 months, or in a product or service with more than 100 million monthly active users, except qualifying internal use.",
+        "Keep the licence, the copyright and attribution notices and the NOTICE file with copies and derivative works."
+      ],
+      "terms": {
+        "heading": "Hy4-flash",
+        "required_text": ["By using Hy4.1 Flash here you agree to its licence.", "hy_partners@tencent.com"],
+        "quoted_licence_sections": [["10. Additional Commercial Terms.", "END OF TERMS AND CONDITIONS"]]
+      }
+    },
+    "hy41-iqr-466": {
+      "file": "Pearcenator/Hy4.1-flash-IQR-V4-4.66bpw-RAD/hy41-flash-iqr-v4-4.66bpw.rad",
+      "licence": "tencent-hy-1.0",
+      "gated": false,
+      "index_row": "Hy4-flash",
+      "use_restrictions": [
+        "A Model-as-a-Service business needs a separate written licence from Tencent before use when its worldwide revenue exceeds US$50 million in 12 months, or in a product or service with more than 100 million monthly active users, except qualifying internal use.",
+        "Keep the licence, the copyright and attribution notices and the NOTICE file with copies and derivative works."
+      ],
+      "terms": {
+        "heading": "Hy4-flash",
+        "required_text": ["By using Hy4.1 Flash here you agree to its licence.", "hy_partners@tencent.com"],
+        "quoted_licence_sections": [["10. Additional Commercial Terms.", "END OF TERMS AND CONDITIONS"]]
+      }
+    },
+    "hy41-ktq-m350": {
+      "file": "Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance/hy41-flash-ktq-m350.rad",
+      "licence": "tencent-hy-1.0",
+      "gated": false,
+      "index_row": "Hy4-flash",
+      "use_restrictions": [
+        "A Model-as-a-Service business needs a separate written licence from Tencent before use when its worldwide revenue exceeds US$50 million in 12 months, or in a product or service with more than 100 million monthly active users, except qualifying internal use.",
+        "Keep the licence, the copyright and attribution notices and the NOTICE file with copies and derivative works."
+      ],
+      "terms": {
+        "heading": "Hy4-flash",
+        "required_text": ["By using Hy4.1 Flash here you agree to its licence.", "hy_partners@tencent.com"],
         "quoted_licence_sections": [["10. Additional Commercial Terms.", "END OF TERMS AND CONDITIONS"]]
       }
     },
@@ -1036,6 +1122,18 @@
         "muse-glimmer-1.5": "muse-glimmer-1.5-30b-ktq-m555"
       }
     },
+    "muse-glimmer-1.5-30b-ktq-2card-m595": {
+      "support": "Preview",
+      "models": {
+        "muse-glimmer-1.5": "muse-glimmer-1.5-30b-ktq-m595"
+      }
+    },
+    "muse-glimmer-1.5-30b-ktq-1card-m595": {
+      "support": "Preview",
+      "models": {
+        "muse-glimmer-1.5": "muse-glimmer-1.5-30b-ktq-m595"
+      }
+    },
     "flux3-klein-1card": {
       "support": "Preview",
       "models": {
@@ -1221,6 +1319,22 @@
       "models": {
         "hy4-flash": "hy4-flash-exl3-m300"
       }
+    },
+    "hy41-4card": {
+      "support": "Preview",
+      "models": {"hy41-flash-int4": "hy41-int4-dfly21"}
+    },
+    "hy41-iqr-4card": {
+      "support": "Preview",
+      "models": {"hy41-flash-iqr": "hy41-iqr-466"}
+    },
+    "hy41-ktq-2card": {
+      "support": "Preview",
+      "models": {"hy41-flash-ktq": "hy41-ktq-m350"}
+    },
+    "hy41-ktq-4card": {
+      "support": "Preview",
+      "models": {"hy41-flash-ktq": "hy41-ktq-m350"}
     },
     "hy4-4card-m410": {
       "support": "Preview",
@@ -1534,8 +1648,6 @@
         "qwen4-35b-1card-ktq-m464": "qwen4-35b-ktq-m464",
         "qwen4-35b-iq6r-1card-mtp": "qwen4-35b-iq6r-mtp",
         "hy4-2card-m300-batch2048-legacy": "hy4-flash-exl3-m300",
-        "nemochonk-nano-ktq-2card": "nemochonk-nano-ktq",
-        "nemochonk-nano-ktq-2card-mtp": "nemochonk-nano-ktq",
         "nemochonk-flash-4card": "nemochonk-flash",
         "nemochonk-flash-4card-mtp": "nemochonk-flash",
         "ling-sante-w4a8-2card": "ling-sante-w4a8",
@@ -1548,11 +1660,6 @@
         "nemotron-bolt-e4b-i8g-1card-fixed": "nemotron-3.5-bolt-e4b-i8g",
         "nemotron-bolt-e4b-i8g-1card-16g": "nemotron-3.5-bolt-e4b-i8g",
         "nemotron-bolt-e4b-a4-1card": "nemotron-3.5-bolt-e4b-a4",
-        "nemosand-nano-2card": "nemosand",
-        "nemosand-nano-2card-long": "nemosand",
-        "nemosand-nano-2card-no-draft": "nemosand",
-        "nemosand-nano-4card": "nemosand",
-        "nemosand-nano-4card-no-draft": "nemosand",
         "nemotron-bolt-74b-2card": "nemotron-3.5-bolt-74b-a9b-w4a8",
         "nemotron-cascade-3-30b-iq6r-1card": "nemotron-cascade-3-30b-iq6r",
         "nemotron-cascade-3-30b-iq4r-1card": "nemotron-cascade-3-30b-iq4r",
@@ -1568,10 +1675,6 @@
         "muse-glimmer-30b-2card": "muse-glimmer-30b",
         "muse-glimmer-1.5-30b-2card": "muse-glimmer-1.5-30b",
         "muse-glimmer-1.5-30b-u5-1card": "muse-glimmer-1.5-30b-u5",
-        "muse-glimmer-1.5-30b-ktq-1card": "muse-glimmer-1.5-30b-ktq-m500",
-        "muse-glimmer-1.5-30b-ktq-2card": "muse-glimmer-1.5-30b-ktq-h650",
-        "muse-glimmer-1.5-30b-ktq-2card-h700": "muse-glimmer-1.5-30b-ktq-h700",
-        "muse-glimmer-1.5-30b-ktq-2card-m555": "muse-glimmer-1.5-30b-ktq-m555",
         "mistral-medium-35-4card": "mistral-medium-3.5-q4km",
         "mistral-medium-35-4card-eagle": "mistral-medium-3.5-q4km",
         "mistral-medium-35-4card-vision": "mistral-medium-3.5-q4km",
@@ -1610,6 +1713,10 @@
         "hy4-2card-m300-verify3": "hy4-flash-exl3-m300",
         "hy4-2card-m300-batch2048": "hy4-flash-exl3-m300",
         "hy4-2card-m300-batch2048-verify3": "hy4-flash-exl3-m300",
+        "hy41-4card": "hy41-int4-dfly21",
+        "hy41-iqr-4card": "hy41-iqr-466",
+        "hy41-ktq-2card": "hy41-ktq-m350",
+        "hy41-ktq-4card": "hy41-ktq-m350",
         "hy4-4card-m410": "hy4-flash-exl3-m410",
         "hy4-4card-dfly-u4": "hy4-flash-iqr-v4-u4",
         "inkling2-mini-iqr-v4-1card": "inkling2-mini-iq4r-v4",
@@ -1729,6 +1836,18 @@
       "support": "Preview",
       "models": {
         "nemochonk-flash-iq3r": "nemochonk-flash-iq3r-pruned"
+      }
+    },
+    "nemochonk-nano-ktq-next-m382-2card": {
+      "support": "Preview",
+      "models": {
+        "nemochonk-nano-ktq-next-m382": "nemochonk-nano-ktq-next-m382"
+      }
+    },
+    "nemochonk-nano-ktq-next-m382-4card": {
+      "support": "Preview",
+      "models": {
+        "nemochonk-nano-ktq-next-m382": "nemochonk-nano-ktq-next-m382"
       }
     },
     "nemochonk-nano-ktq-2card-mtp": {

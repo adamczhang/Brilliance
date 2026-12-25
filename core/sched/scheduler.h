@@ -1240,11 +1240,12 @@ private:
     int32_t forced_group_ = -1;         /* mirror_group: the group the next step() carries */
     bool    admit_all_ = false;         /* with it: the planner already chose the admissions; the mirror admits all that fit */
     bool    mirror_hold_ = false;       /* mirror_group: the plan's step held its prefill rows (--prefill-interleave) */
-    /* What the step planned behind the open one (step_sibling) has made the prefix cache hold
+    /* What the step planned behind the open one (step_next or step_sibling) made the cache hold
      * since step_holds() counted before its planning: its lookups' snapshots and its save targets,
      * which stay protected past step_boundary. Everything the cache held before is released there,
      * as begin_step() would release it: the open step has committed, so its forward has read them. */
     size_t  keep_handed_ = 0, keep_reserved_ = 0;  // PP2XTP2: hugypufy
+    void remember_next_holds(size_t handed, size_t reserved);
     /* The one planner of step() and step_sibling(): the plan into `P` -- plan_, or plan_next_ for
      * `next` -- for `group` (-1: every sequence), with the preamble and the per-step state of a
      * step that opens a cycle only when !next. */
@@ -1534,6 +1535,7 @@ private:
      * (--busy-prefill-chunk; busy_cap); 0 plans the chunk on the whole budget. */
     int  admit_one(SchedReq& s, int64_t budget, int64_t reserve = 0,
                    int64_t mixed_target_shares = 0, bool independent = false);
+    void publish_admission(SchedReq& s);
     /* Positive sentinel from admit_one: the request waits (its context is still being read off
      * disk, or a preempted prefill has no room yet) and the walk may ask the one behind it. */
     static constexpr int kAdmitWait = 1;

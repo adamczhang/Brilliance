@@ -137,6 +137,17 @@ inline constexpr const char* kVisibility = "assuming only the chosen cards are v
  * lower than the default, or unreadable, is reported in `said` and ignored. */
 int64_t ram_floor(const char* env, std::string* said = nullptr);
 
+#if defined(_WIN32)
+// A separate agreement from PINS. Already-resident memory has reduced the
+// machine reading, and each rank posts only the charges still to come.
+struct LoadCommit {
+    int64_t available, pools, staging, cards;
+    int64_t store = 0, table = 0;
+};
+int64_t system_commit_available();
+bool load_commit_fits(const std::vector<LoadCommit>& ranks, std::string& detail);
+#endif
+
 /* ------------------------------------------------------------------ the job pin limit (audit 7)
  *
  * Two limits, both lowering only: each process keeps its own cap (budget / visible cards - 2 GiB,

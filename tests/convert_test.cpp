@@ -8,6 +8,7 @@
 #include "rad_test.h"
 #include "gguf_writer.h"
 #include "tiny_model.h"
+#include "../tools/convert_reuse.h"
 #include "e2e_config.h"
 
 #include "format/checkpoint.h"
@@ -664,6 +665,41 @@ TEST(a_conversion_releases_the_mapped_pages_of_the_weights_it_read) {
 #endif
 
 /* ================================================================== --reuse and --changed */
+
+TEST(reuse_recognises_legacy_mesh_mtp_blocks_only_when_the_new_name_is_absent) {
+    tiny::TempDir d("convert_legacy_mtp");
+    for (const std::string arch : {"mistrallarge5", "llama"}) {
+        const std::string path = d / (arch + ".rad");
+        RadWriter writer;
+        REQUIRE_EQ(writer.begin(path.c_str()), RAD_OK);
+        writer.set_arch(arch);
+        for (const char* name : {"mtp.mtp.blk.0.attn_qkv.weight", "mtp.mtp.blk.0.ffn_latent_in.weight",
+                                 "mtp.blk.0.ffn_latent_in.weight", "mtp.mtp.head.weight"}) {
+            RadWriter::Weight w{};
+            w.name = name;
+            w.rank = 2;
+            w.shape[0] = w.shape[1] = 2;
+            w.enc = rad_enc_plain(RAD_BF16);
+            const int64_t idx = writer.add_weight(w);
+            REQUIRE(idx >= 0);
+            const uint16_t data[4]{};
+            REQUIRE_EQ(writer.write_plane(idx, 0, 0, data, sizeof(data)), RAD_OK);
+        }
+        REQUIRE_EQ(writer.finish(), RAD_OK);
+        RadFile f;
+        REQUIRE_EQ(f.open(path.c_str()), RAD_OK);
+        const auto* old = f.find("mtp.mtp.blk.0.attn_qkv.weight");
+        REQUIRE(old != nullptr);
+        CHECK(convert_reuse_entry(f, "mtp.blk.0.attn_qkv.weight", false) ==
+              (arch == "mistrallarge5" ? old : nullptr));
+        CHECK(!convert_reuse_entry(f, "mtp.blk.0.attn_qkv.weight", true));
+        CHECK(!convert_reuse_entry(f, "mtp.head.weight", false));
+        CHECK(convert_reuse_entry(f, "mtp.blk.0.ffn_latent_in.weight", true) ==
+              f.find("mtp.blk.0.ffn_latent_in.weight"));
+        CHECK(convert_reuse_entry(f, "mtp.blk.0.ffn_latent_in.weight", false) ==
+              f.find("mtp.blk.0.ffn_latent_in.weight"));
+    }
+}
 
 /* --reuse copies every weight converted the same way, which for an unchanged checkpoint is all
  * of them: the result is the same file. */

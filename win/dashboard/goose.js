@@ -2,7 +2,7 @@ import { applyChatChange, chooseWorkingFolder, findModelProfile, json, loadAndCo
 import { SandboxComposer } from "./goose_composer.js";
 import { renderContextMessage, renderContextNotices } from "./goose_context.js";
 import { modelLabel, mountModelPicker } from "./goose_models.js";
-import { createToolTranscript, mountToolPermissionEditor } from "./goose_tools.js";
+import { createToolTranscript, mountToolPermissionEditor, revealApproval } from "./goose_tools.js";
 import { createConversation } from "./goose_conversation.js";
 import { copyButton, renderMarkdown } from "./markdown.js";
 import { createHistory } from "./goose_history.js";
@@ -399,7 +399,7 @@ function updateHistoryActions(locked, available) {
     state.localModels.includes(savedChat.model);
   // A model on this PC with nothing loaded: one click loads it and continues this chat; otherwise Find model.
   const loadable = savedChat && !$("history-load-model").hidden ? loadableProfile(savedChat.model) : null;
-  $("history-load-model").textContent = loadable ? `Load ${modelTitle(savedChat.model)} and continue` : "Find model";
+  $("history-load-model").textContent = loadable ? `Load ${loadable.title || savedChat.model} and continue` : "Find model";
   $("history-load-model").className = loadable ? "primary" : "secondary";
   $("resume-chat").className = loadable ? "secondary" : "primary";
   $("history-load-model").disabled = Boolean(locked && loadable);
@@ -448,6 +448,9 @@ function controls() {
   for (const { row } of attachments) row.querySelector("button").disabled = state.sending;
   $("send").disabled = inputLocked;
   $("send").textContent = chat?.busy ? "Queue draft" : "Send";
+  const awaitingApproval = Boolean(chat?.busy && chat.tools?.some(tool => tool.permission));
+  $("send").classList.toggle("primary", !awaitingApproval);
+  $("send").classList.toggle("secondary", awaitingApproval);
   // The mode choice shows the open chat's mode and switches it, or picks the mode of the next chat.
   if (active && chat.mode && !state.modeSwitching) modeChoice.value = chat.mode_error ? "" : chat.mode;
   modeChoice.disabled = Boolean(state.modeSwitching || (active && (chat.recipe_active || !usable || locked || chat.state !== "ready")));
@@ -539,9 +542,10 @@ function renderMessages(messages) {
     if (message.status && !row.querySelector(".edit-prompt")) {
       const edit = add(row, "button", `Edit ${message.status} prompt`, "secondary edit-prompt");
       edit.type = "button";
-      edit.addEventListener("click", () => {
-        if (hasDraft() && !window.confirm(
-          "Replace your unsent draft, including attachments and references, with this prompt?")) return;
+      edit.addEventListener("click", async () => {
+        const session = state.chat?.session;
+        if (hasDraft() && !await confirmDraftReplacement()) return;
+        if (!edit.isConnected || state.chat?.session !== session || state.sending) return;
         for (const attachment of [...attachments]) removeAttachment(attachment);
         attachmentError = "";
         prompt.value = messageText(message);
@@ -557,8 +561,11 @@ function renderMessages(messages) {
     }
   }
   renderContextNotices(thread, messages, state.chat?.context?.notices || [], rows);
-  toolTranscript.render(state.chat, messages, rows);
-  if (nearEnd) conversation.scrollTop = conversation.scrollHeight;
+  const approval = toolTranscript.render(state.chat, messages, rows);
+  if (nearEnd) {
+    if (approval) revealApproval(approval);
+    else conversation.scrollTop = conversation.scrollHeight;
+  }
 }
 
 function applyChange(path, body) {
@@ -701,7 +708,7 @@ async function showSavedChat(id, { start, anchor } = {}) {
       heading.dataset.sandboxMessage = message.id;
       add(heading, "strong", message.role === "goose" ? "Goose" : "You");
       if (message.display_only) add(row, "span", "Transcript only", "hint");
-      if (message.time) add(row, "small", ` · ${new Date(message.time).toLocaleString()}`, "hint");
+      if (message.time) add(heading, "small", new Date(message.time).toLocaleString(), "hint");
       const content = add(row, "div", "", "formatted");
       if (message.role === "goose" && !message.literal) renderMarkdown(content, message.text);
       else content.textContent = messageText(message);
@@ -729,7 +736,7 @@ async function showSavedChat(id, { start, anchor } = {}) {
     $("saved-title").tabIndex = -1;
     $("saved-title").focus();
     messages.scrollTop = 0;
-    messages.querySelector(".history-hit")?.scrollIntoView({ block: "center" });
+    messages.querySelector(".history-hit")?.scrollIntoView({ block: "nearest" });
     controls();
   } catch (error) {
     if (request === detailRequest && $("history").open) historyStatus(error.message, true);
@@ -925,14 +932,25 @@ async function resumeHistory(body, source) {
   }
 }
 
-// The current conversation is saved in History, so New chat asks only when an unsent draft would be cleared.
+async function confirmDraftChange(dialog, choice) {
+  // Esc removes "open" before the browser delivers close. Keep the first
+  // choice isolated until its close event has actually been consumed.
+  if (dialog.open || dialog.dataset.pending) return false;
+  dialog.returnValue = "";
+  dialog.showModal();
+  dialog.dataset.pending = "true";
+  await new Promise((resolve) => dialog.addEventListener("close", resolve, { once: true }));
+  delete dialog.dataset.pending;
+  return dialog.returnValue === choice;
+}
+
+function confirmDraftReplacement() {
+  return confirmDraftChange($("replace-draft-dialog"), "replace");
+}
+
+// The current conversation is saved in History, so ask only if an unsent draft would be cleared.
 async function confirmNewChat() {
-  if (!hasDraft()) return true;
-  if (newChatDialog.open) return false;
-  newChatDialog.returnValue = "";
-  newChatDialog.showModal();
-  await new Promise((resolve) => newChatDialog.addEventListener("close", resolve, { once: true }));
-  return newChatDialog.returnValue === "start";
+  return !hasDraft() || confirmDraftChange(newChatDialog, "start");
 }
 
 void preferences.then((saved) => {
@@ -1115,6 +1133,9 @@ async function submitDraft(action) {
     }
     if (await composerFeature.act(action, { ...data, attachments: files, run_id: run, expectedSelection: expected }, session)) {
       if (state.chat?.session !== session) return;
+      // An explicit send follows the new turn, even after expanding details on an older reply.
+      // Background updates and queued drafts still respect the reader's scroll position.
+      if (action === "send" && !thread.querySelector(".permission")) conversation.scrollTop = conversation.scrollHeight;
       prompt.value = "";
       for (const attachment of [...attachments]) removeAttachment(attachment);
       composerFeature.clear();

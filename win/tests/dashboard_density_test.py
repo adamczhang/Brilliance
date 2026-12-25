@@ -38,8 +38,13 @@ class CatalogFamilyTests(unittest.TestCase):
         builtins = {item["profile"]: item for item in self.items if item["source"] == "Built-in"}
         self.assertFalse(any("/" in name for name in builtins))
         self.assertFalse(builtins["minicpm5-2b-1card"]["recommended"])
-        self.assertTrue(builtins["nemochonk-nano-ktq-2card-mtp"]["recommended"])
+        self.assertEqual({name for name, item in builtins.items()
+                          if name.startswith("nemochonk-nano-") and item["recommended"]},
+                         {"nemochonk-nano-iq2r-xl-df2-1card", "nemochonk-nano-ktq-next-m382-2card"})
         self.assertFalse(builtins["nemochonk-nano-2card"]["recommended"])
+        for name in ("hy41-ktq-2card", "hy41-4card", "hy41-ktq-4card", "hy41-iqr-4card"):
+            self.assertEqual(builtins[name]["recommended"], name in {"hy41-ktq-2card", "hy41-iqr-4card"})
+            self.assertEqual(builtins[name]["family"], "Hy4.1 Flash")
         self.assertEqual(canonical_profile("experimental/nemochonk-flash-pruned-4card"), "nemochonk-flash-pruned-4card")
         self.assertEqual(canonical_profile("experimental/hy4-2card-m300-batch2048"), "hy4-2card-m300-batch2048-legacy")
         self.assertEqual(canonical_profile("custom/other"), "custom/other")
@@ -69,14 +74,16 @@ class CatalogFamilyTests(unittest.TestCase):
         self.assertEqual(rows["mistral-medium-35-4card-q4ks-eagle"][1], "Q4KS · EAGLE drafter")
         self.assertEqual(rows["mistral-medium-35-4card-vision"][1], "pictures")
 
-    def test_glimmer_m555_is_a_separate_two_card_choice(self):
+    def test_glimmer_m595_recommended_and_m555_still_available(self):
         rows = {item["profile"]: item for item in self.items if item["family"] == "Muse Glimmer 1.5 30B"}
         base = "muse-glimmer-1.5-30b-ktq"
         self.assertEqual({name for name, row in rows.items() if row["recommended"]},
-                         {base + "-1card", base + "-2card-m555"})
+                         {base + "-1card-m595", base + "-2card-m595"})
+        self.assertEqual(rows[base + "-1card"]["variant"], "KTQ · M500")
+        self.assertEqual(rows[base + "-2card"]["variant"], "KTQ · H650")
         item = rows[base + "-2card-m555"]
         self.assertEqual((item["variant"], item["gpus"], item["download_gib"]),
-                         ("", 2, 25.58))
+                         ("KTQ · M555", 2, 25.58))
         model, = item["entries"]
         self.assertEqual(model["id"], "muse-glimmer-1.5")
         download, = item["downloads"]
@@ -84,6 +91,19 @@ class CatalogFamilyTests(unittest.TestCase):
                          ("keptn/muse-glimmer-1.5-30b-ktq", "16fc920c6f5c94c0a53bae26ee6de13d23841b5d",
                           "muse-glimmer-1.5-30b-ktq-v1-m555-dflash2.rad"))
         self.assertTrue(model["configured"].endswith("/" + download["file"]))
+
+    def test_glimmer_m595_shared_download(self):
+        rows = {item["profile"]: item for item in self.items if item["family"] == "Muse Glimmer 1.5 30B"}
+        for cards in (1, 2):
+            item = rows[f"muse-glimmer-1.5-30b-ktq-{cards}card-m595"]
+            self.assertEqual((item["gpus"], item["download_gib"], item["variant"]), (cards, 26.68, ""))
+            entry, = item["entries"]
+            download, = item["downloads"]
+            self.assertEqual(entry["id"], "muse-glimmer-1.5")
+            self.assertEqual((download["repo"], download["revision"], download["file"]),
+                             ("ktquant/muse-glimmer-1.5-30b-ktq", "a2ace7fe31e40f991c7fb1d3c4606fa56e6c86c4",
+                              "muse-glimmer-1.5-30b-ktq-v1-m595-dflash2.rad"))
+            self.assertTrue(entry["configured"].endswith("/" + download["file"]))
 
     def test_pruned_flash_and_deepseek_v2(self):
         by = {row["profile"]: row for row in self.items}
@@ -193,6 +213,13 @@ class CatalogFamilyTests(unittest.TestCase):
         titles = {"big-4card": "Big Model 100B"}
         self.assertEqual(fallback_title("big-4card-eagle", titles), "Big Model 100B")
         self.assertIsNone(fallback_title("other-1card", titles))
+
+    def test_local_vendor_titles_use_the_same_hy41_family(self):
+        entries = [{"profile": "hy41-iqr-4card", "title": "Hy4.1 Flash", "recommended": True},
+                   {"profile": "red/hy41-iqr-4card-b32", "title": "Pearcenator IQR", "recommended": False},
+                   {"profile": "red/hy41-ktq-4card-b32", "title": "Dyluhn KTQ", "recommended": False}]
+        family_and_variant(entries, {"hy41-iqr-4card": {"family": "Hy4.1 Flash"}})
+        self.assertEqual({e["family"] for e in entries}, {"Hy4.1 Flash"})
 
     def test_family_and_variant_on_a_small_set(self):
         entries = [{"profile": "big-4card", "title": "Big", "recommended": True},

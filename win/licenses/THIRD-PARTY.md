@@ -305,7 +305,7 @@ https://github.com/turboderp-org/exllamav3).
 
 Since 0.4.1 the package ships `ktqi` (`share\radiance\kernels\ktqi.dll`), the KTQ / EXL3-V3 trellis
 kernels that serve keptn's Hy4-flash EXL3 files, built from keptn42's radiance-ktq
-(https://codeberg.org/keptn42/radiance-ktq, mapped sources at tag `ktq-2.13.0-r0.7.7`, `9747abe5c3be30357ddd803d462affb33ec116ae`), Apache-2.0: `radiance-ktq.LICENSE`
+(https://git.radiance.stilldeadco.de/ktquant/radiance-ktq, mapped sources at tag `ktq-2.13.0-r0.7.8`, `fb096414ac03af8f3b7a5e671d82fe2584374d4d`), Apache-2.0: `radiance-ktq.LICENSE`
 and its notice `radiance-ktq.NOTICE` (Copyright 2026 keptn42 and the radiance contributors; its
 routed-expert rows derive from radiance-exl3, Copyright 2026 Dylan Johnston; its decode is a
 clean-room transcription of exllamav3's EXL3 format), with exllamav3's MIT text as
@@ -316,7 +316,7 @@ does not build that plugin, but ships the notice whole with ggml's MIT text as
 
 Since 0.4.2 the package also ships `qwen4_ktq` (`share\radiance\architectures\qwen4_ktq.dll`), keptn's
 Qwen4 KTQ architecture plugin from the same radiance-ktq tag, under the same licence and notice.
-`bailing_ktq.dll` in the same directory comes from the same sources (`4d799bfd` plus `cc1ad866`). It serves the legacy Ling EXL3 containers made for
+`bailing_ktq.dll` in the same directory comes from the same tag. It serves the legacy Ling EXL3 containers made for
 `bailing_exl3` at `exl3-2.4.1-r3.1` (`09d77fc18ff38d6928e073b4c6503e548e6fc92a`) under ABI 51.
 Its Apache-2.0 licence and notices are in the same packaged files.
 

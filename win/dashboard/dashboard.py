@@ -29,7 +29,7 @@ from catalog import canonical_profile, canonical_profile_map
 from catalog import (WAIT_FOR_BUDGET, Catalog, Profile, browse, companion_plan, download_info, local_path,
                      machine_snapshot, safe_size, utc_stamp, windows_adapters)
 from discover import Discovery, best_profile, family, profile_fit, scale, shipped_plugins
-from load_failures import explain as explain_failure, pool_refusal
+from load_failures import COMMIT_PLAN, ENGINE_ERROR, explain as explain_failure, pool_refusal
 from goose_chat import GooseChat, goose_command
 from goose_composer import register_composer
 from goose_context import register as register_goose_context
@@ -260,6 +260,9 @@ def plan_file(run):
 def plan_refused(run, plan, returncode):
     """Keep the planner's reason. Missing output alone is not a memory verdict."""
     reason = plan.get("refusal") if isinstance(plan, dict) else None
+    if (isinstance(plan, dict) and not reason and plan.get("job_known") is True
+            and plan.get("job_ok") is False and isinstance(plan.get("job_why"), str)):
+        reason = plan.get("job_why")
     # A refusal before placement, such as malformed YAML, can precede the figures file.
     stderr = tail(run / "plan.stderr.log")
     log_error = re.search(r"(?m)^E(?:\[[^\]\r\n]*\])? +([^\r\n]+)", stderr)
@@ -268,8 +271,8 @@ def plan_refused(run, plan, returncode):
     pool = pool_refusal(stderr.splitlines())
     detail = pool or next((m[1] for m in (log_error, launcher_error) if m), reason)
     # An older engine can append generic card advice to a precise host refusal.
-    if not pool and isinstance(reason, str) and "host memory check [" in reason and (
-            not detail or "out of VRAM with other processes" in detail):
+    if (not pool and isinstance(reason, str) and ("host memory check [" in reason or COMMIT_PLAN.search(reason))
+            and (not detail or "out of VRAM with other processes" in detail or "out of memory" in detail.lower())):
         detail = reason
     if not isinstance(plan, dict):
         return ValueError(f"GPU memory estimate failed. {detail or 'No readable plan.rank0.json was returned.'} "
@@ -734,7 +737,7 @@ def client_api_key(user, source):
         except FileNotFoundError:
             source = ""
         except (OSError, ValueError) as error:
-            raise ValueError("The Brilliance settings could not be read. Enter a key reference for this load.") from error
+            raise ValueError("Could not read user\\settings.json. Enter a key reference for this load.") from error
     if isinstance(source, str) and re.fullmatch(r"env:[A-Za-z_][A-Za-z0-9_]*", source):
         name = source[4:]
         key = "" if name.upper().startswith("BRILLIANCE_DASHBOARD_") else os.environ.get(name, "")
@@ -747,7 +750,7 @@ def client_api_key(user, source):
         except (OSError, ValueError) as error:
             raise ValueError("The local API key file could not be read.") from error
     else:
-        raise ValueError("API mode needs a user-managed key. Enter env:VARIABLE or file:PATH, or set api_key in Brilliance settings.")
+        raise ValueError("API mode needs a user-managed key. Enter env:VARIABLE or file:PATH, or set api_key in user\\settings.json.")
     if not re.fullmatch(r"[!-~]{1,4096}", key):
         raise ValueError("The API key must be a single nonempty line of printable ASCII without spaces.")
     return key
@@ -900,16 +903,6 @@ class CompletionMetrics:
             pass
 
 
-def verified_full_goose_cli():
-    try:
-        from goose_scheduler_runtime import bundled_goose_cli
-    except ModuleNotFoundError as error:
-        if error.name == "goose_scheduler_runtime":
-            return None
-        raise
-    return bundled_goose_cli(WIN)
-
-
 class Dashboard:
     def __init__(self, options):
         self.user = getattr(options, "user_dir", None) or user_dir(WIN)
@@ -985,8 +978,7 @@ class Dashboard:
         self.discovery = Discovery(chat_data)
         self.catalog.model_scan = self.model_scan
         self.chat = GooseChat(goose_command(options.goose, WIN / "tools/goose"),
-                              chat_data / "goose", f"http://{LOOPBACK}:{options.port}", History(chat_data),
-                              full_cli=verified_full_goose_cli)
+                              chat_data / "goose", f"http://{LOOPBACK}:{options.port}", History(chat_data))
         self.scheduler_paths = SchedulerPaths(chat_data / "goose" / "scheduler",
                                               chat_data / "goose" / "scheduler-workspace",
                                               chat_data / "goose" / "scheduler-owner.lock")
@@ -1005,6 +997,7 @@ class Dashboard:
         self.register_feature_route("GET", "/api/goose/extensions", self.chat_extensions)
         self.register_feature_route("POST", "/api/goose/extensions", self.chat_extensions)
         self.register_feature_route("GET", "/api/goose/custom-providers", self.custom_providers)
+
         self.model_routes = ModelRoutes(self)
         register_recipe_runs(self, working_folder)
         register_schedules(self)
@@ -1054,7 +1047,7 @@ class Dashboard:
     def register_goose_runtime(self, runtime, *, on_demand=False):
         # Register during companion startup, before the HTTP loop is accepting work.
         if self.scheduler is not None or self.closing:
-            raise ValueError("A Goose scheduler is already registered or Brilliance is closing.")
+            raise ValueError("A recipe scheduler is already registered or Brilliance is closing.")
         self.scheduler = runtime
         if on_demand:
             runtime.prepare()
@@ -1093,9 +1086,10 @@ class Dashboard:
 
     def start_scheduler(self, port):
         disabled = None if self.desktop and not self.observe else "Schedules require the packaged Brilliance Desktop app."
-        cli = verified_full_goose_cli if disabled is None else None
-        relay = self.scheduler_relay = SchedulerRadianceRelay(self, port) if cli else None
-        runtime = GooseSchedulerRuntime(cli, self.scheduler_paths, relay=relay, disabled=disabled)
+        command = self.chat.command if disabled is None else None
+        lean = Path(command[0]) if command and len(command) == 1 else None
+        relay = self.scheduler_relay = SchedulerRadianceRelay(self, port) if lean else None
+        runtime = GooseSchedulerRuntime(lean, self.scheduler_paths, relay=relay, disabled=disabled)
         self.register_feature_route("GET", "/api/goose/scheduler-runtime", lambda _query, _body: runtime.snapshot())
         self.register_goose_runtime(runtime, on_demand=True)
 
@@ -1361,7 +1355,8 @@ class Dashboard:
                                         stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                         env=self.serve_environment(name), creationflags=subprocess.CREATE_NO_WINDOW)
             try:
-                returncode = launcher.wait(timeout=145)
+                # Allow serve.ps1 its four minutes plus cooperative shutdown.
+                returncode = launcher.wait(timeout=295)
             except subprocess.TimeoutExpired:
                 with self.lock:
                     self.lingering_estimate = launcher
@@ -2084,7 +2079,12 @@ class Dashboard:
             except OSError:
                 return path, None, None
 
-        stamp_key = generation, tuple(map(stamp, logs)), failed
+        # Each Desktop launch has its own directory. Rank zero uses server.log and
+        # only followers have separate logs (core/ppc/job.h, kMaxRanks = 8).
+        followers = ()
+        if failed and logs[-1].name == "server.log":
+            followers = tuple(logs[-1].with_name(f"server.rank{rank}.log") for rank in range(1, 8))
+        stamp_key = generation, tuple(map(stamp, (*logs, *followers))), failed
         with self.lock:
             cached = self._log_cache
             if cached and cached[0] == stamp_key and key == self.key:
@@ -2092,7 +2092,18 @@ class Dashboard:
         recent = "\n\n".join(part for log in logs if (part := tail(log)))
         if key:
             recent = recent.replace(key, "[redacted]")
-        cause = explain_failure(recent) if failed else None
+        # Keep only engine errors from follower tails. A noisy sibling must not
+        # push the leader's evidence past the launcher's line limit.
+        rank_errors = []
+        for path in followers:
+            if path.is_symlink():
+                continue
+            for line in tail(path).splitlines():
+                if ENGINE_ERROR.match(line):
+                    rank_errors.append(f"{path.name}  " + (line.replace(key, "[redacted]") if key else line))
+        cause = explain_failure(recent, rank_errors=rank_errors) if failed else None
+        if rank_errors:
+            recent = (recent + "\n\n" + "\n".join(rank_errors)).strip()
         with self.lock:
             if generation == self.generation and key == self.key:
                 self._log_cache = stamp_key, recent, cause
@@ -2315,6 +2326,9 @@ class Dashboard:
 
     def start_drain(self):
         with self.lock:
+            if self.benchmarks.local_running():
+                print("BetterBench is still running. Close again after it finishes.", file=sys.stderr)
+                return False
             if self.estimate_running():
                 print("GPU memory estimation is still stopping. Close again after it finishes.", file=sys.stderr)
                 return False
@@ -2322,8 +2336,8 @@ class Dashboard:
             self.advance_engine_generation()
             worker = self.worker
             cancelling = self.download and self.download.cancel()
-        if self.scheduler and (not self.scheduler.drain() or not self.schedules.settle() or not self.scheduler.stop()):
-            print("The Goose scheduler is still draining. Close again after it finishes.", file=sys.stderr)
+        if self.scheduler and (not self.scheduler.drain() or not self.scheduler.stop()):
+            print("The recipe scheduler is still draining. Close again after it finishes.", file=sys.stderr)
             return False
         self.recipe_runs.shutdown()
         self.chat.shutdown()
@@ -2447,7 +2461,7 @@ def desktop_control(server, commands, report):
             if server.dashboard.shutdown():
                 server.shutdown()
                 return
-            report("DRAIN_FAILED")
+            report("BENCHMARK_RUNNING" if server.dashboard.benchmarks.local_running() else "DRAIN_FAILED")
     if server.dashboard.shutdown():
         server.shutdown()
     else:
@@ -2647,7 +2661,8 @@ class Handler(BaseHTTPRequestHandler):
             if path.path == "/api/goose/settings":
                 workspace = app.goose_workspace()
                 provider = parse_qs(path.query).get("provider", [""])[0]
-                self.json(200, app.chat.settings.snapshot(provider, workspace))
+                settings = app.chat.settings.snapshot(provider, workspace)
+                self.json(200, settings)
                 return
             if path.path == "/api/browse":
                 self.json(200, browse(parse_qs(path.query).get("folder", [""])[0]))
@@ -2885,7 +2900,7 @@ def main():
     engines.add_argument("--engine-port", type=port, default=18338, help="loopback port for the engine the dashboard starts")
     engines.add_argument("--observe", type=port, help="attach to a server already running on this local port")
     parser.add_argument("--exe", type=Path, help="path to the engine (radiance.exe)")
-    parser.add_argument("--goose", type=Path, help="path to the local goose-acp.exe or goose.exe")
+    parser.add_argument("--goose", type=Path, help="path to the local goose-acp.exe")
     parser.add_argument("--open", action="store_true", help="open the dashboard in your default browser")
     parser.add_argument("--model-dir", action="append", default=[], help="add a folder to model detection")
     parser.add_argument("--state-dir", type=Path, help="folder for temporary profiles and logs")

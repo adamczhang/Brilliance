@@ -2,20 +2,24 @@
  * SPDX-FileCopyrightText: Copyright 2026 keptn42 */
 /* ktq_host_table.h -- shared host-table declaration and issue helper (Issue #326).
  *
- * Supports two unsharded model-level host-table encodings alongside stock BF16 / E4M3 tables:
+ * Supports three unsharded model-level host-table encodings alongside stock BF16 / E4M3 tables:
  *   1. Planes (`embed_lookup_planes`): affine int8/u8/i4/u4 codes + per-row (`block=1x*` where
  *      `block[1] == 0`) or per-group `bf16`/`f32` scale + optional unsigned LUT plane.
  *   2. Packed (`embed_lookup_packed`): self-contained `ktq_hpack` canonical Huffman packed table
  *      (576-byte header, uint64 row offsets, contiguous bitstream, optional scale plane).
+ *   3. EBlock (`embed_lookup_eblock`): lossless `ktq_eblock` BF16 table in fixed-size blocks
+ *      (blocks, 256-byte header, exception vectors).
  *
  * Every plane is declared as a model-level weight (`grp_model()`, `RAD_SHARD_NONE`) read only by
- * `embed_lookup_planes` or `embed_lookup_packed` into a `RAD_DOMAIN_HOST` output buffer, so the
- * Radiance planner pins the table in host memory (`Tier::Mapped` / `Site::Host`) with zero VRAM.
+ * the table's own op into a `RAD_DOMAIN_HOST` output buffer, so the Radiance planner reads the
+ * table in place in the mapped container (`Tier::Mapped` / `Site::Host`) with zero VRAM. The
+ * engine's --ngram-placement moves `embed_lookup_q` and `embed_lookup_planes` tables only.
  */
 #ifndef KTQ_HOST_TABLE_H
 #define KTQ_HOST_TABLE_H
 
 #include <arch/rad_arch.h>
+#include "ktq_eblock.h"
 #include "ktq_hpack.h"
 
 #include <vector>
@@ -28,6 +32,7 @@ struct KtqHostTable {
         None   = 0,
         Planes = 1,
         Packed = 2,
+        EBlock = 3,
     };
 
     Kind       kind         = Kind::None;
@@ -35,6 +40,7 @@ struct KtqHostTable {
     int64_t    width        = 0;
     int64_t    group        = 0;
     int64_t    stream_cap   = 0;
+    int64_t    exc_cap      = 0;
     uint32_t   codes_dtype  = 0;
     uint32_t   scale_dtype  = 0;
     uint32_t   lut_dtype    = 0;
@@ -45,7 +51,8 @@ struct KtqHostTable {
     bool       has_lut      = false;
 
     /* Planes: w0=codes, w1=scale, w2=table(opt)
-     * Packed: w0=header, w1=offsets, w2=stream, w3=scale(opt) */
+     * Packed: w0=header, w1=offsets, w2=stream, w3=scale(opt)
+     * EBlock: w0=codes, w1=header, w2=exc */
     rad_weight w0 = 0;
     rad_weight w1 = 0;
     rad_weight w2 = 0;
@@ -54,10 +61,21 @@ struct KtqHostTable {
     bool active() const { return kind != Kind::None; }
     bool is_planes() const { return kind == Kind::Planes; }
     bool is_packed() const { return kind == Kind::Packed; }
+    bool is_eblock() const { return kind == Kind::EBlock; }
+    /* The rows are the checkpoint's BF16 values, bit for bit. */
+    bool lossless_bf16() const { return is_eblock() || (is_packed() && !has_scale); }
+
+    const char* op_name() const {
+        if (kind == Kind::Planes) return "embed_lookup_planes";
+        if (kind == Kind::Packed) return "embed_lookup_packed";
+        if (kind == Kind::EBlock) return "embed_lookup_eblock";
+        return "none";
+    }
 
     const char* form() const {
         if (kind == Kind::Planes) return "planes (embed_lookup_planes)";
         if (kind == Kind::Packed) return "ktq_hpack (embed_lookup_packed)";
+        if (kind == Kind::EBlock) return "ktq_eblock (embed_lookup_eblock)";
         return "none";
     }
 
@@ -88,6 +106,17 @@ struct KtqHostTable {
             t.has_scale = has_sc != 0;
             t.global_scale = gsc != 0;
             t.scale_dtype = sdt;
+            if (out) *out = t;
+            return true;
+        }
+
+        if (ktq_eblock_encoding_is(&te)) {
+            int64_t enc_cols = 0;
+            if (ktq_eblock_encoding_read(&te, &enc_cols, &t.exc_cap) != RAD_OK ||
+                enc_cols != n_cols)
+                return false;
+            t.kind = Kind::EBlock;
+            t.codes_dtype = RAD_U11;
             if (out) *out = t;
             return true;
         }
@@ -148,6 +177,20 @@ struct KtqHostTable {
             w3 = 0;
             return (w0 && w1 && (!has_lut || w2)) ? RAD_OK : RAD_E_INVAL;
         }
+        if (kind == Kind::EBlock) {
+            w0 = primary_name_is_src
+                     ? decl_view(b, src, nullptr, "codes", codes_dtype, { rows, width },
+                                 RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model())
+                     : decl_view(b, nm.f("%s.codes", stem), src, "codes", codes_dtype,
+                                 { rows, width }, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+            w1 = decl_view(b, nm.f("%s.header", stem), src, "header", RAD_U8,
+                           { 1, KTQ_EBLOCK_HEADER_BYTES }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
+                           grp_model());
+            w2 = decl_view(b, nm.f("%s.exc", stem), src, "exc", RAD_U8, { exc_cap, width + 4 },
+                           RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+            w3 = 0;
+            return (w0 && w1 && w2) ? RAD_OK : RAD_E_INVAL;
+        }
         w0 = decl_view(b, nm.f("%s.header", stem), src, "header", RAD_U8,
                        { 1, KTQ_HPACK_HEADER_BYTES }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                        grp_model());
@@ -170,9 +213,11 @@ struct KtqHostTable {
         return (w0 && w1 && w2 && (!has_scale || w3)) ? RAD_OK : RAD_E_INVAL;
     }
 
+    /* `in_ahead`: the buffer of the ids a later step will look up, which only EBlock reads. */
     rad_op declare_op(RadBuilder* b, int64_t max_rows, const char* dtype, double mult,
-                      rad_buf in_ids, rad_buf out_host) const {
+                      rad_buf in_ids, rad_buf out_host, rad_buf in_ahead = 0) const {
         if (!active() || max_rows <= 0 || !out_host) return 0;
+        if (kind == Kind::EBlock && mult != 1.0) return 0;   /* lossless rows, no scale */
         using namespace rad::arch;
         std::vector<RadParam> ps;
         ps.push_back(RAD_RANGE("M", 1, max_rows));
@@ -187,6 +232,13 @@ struct KtqHostTable {
                                            w2 ? 3 : 2);
             return in_ids ? rw(b, raw, { in_ids }, { out_host }) : rw(b, raw, {}, { out_host });
         }
+        if (kind == Kind::EBlock) {
+            ps.push_back(RAD_STR("dtype", dtype));
+            const rad_weight wt[3] = { w0, w1, w2 };
+            const rad_op raw = rad_decl_op(b, "embed_lookup_eblock", ps.data(), (int)ps.size(), wt, 3);
+            if (in_ids && in_ahead) return rw(b, raw, { in_ids, in_ahead }, { out_host });
+            return in_ids ? rw(b, raw, { in_ids }, { out_host }) : rw(b, raw, {}, { out_host });
+        }
         if (has_scale && !global_scale && group > 0) ps.push_back(RAD_INT("group", group));
         if (mult != 1.0) ps.push_back(RAD_F64("mult", mult));
         ps.push_back(RAD_STR("dtype", dtype));
@@ -197,8 +249,10 @@ struct KtqHostTable {
     }
 
     void issue(RadCtx* c, rad_op op, int64_t n_rows, const RadOperand& ids_opd,
-               const RadOperand& out_opd) const {
-        if (kind == Kind::Planes) {
+               const RadOperand& out_opd, const RadOperand& ahead_opd = RAD_NONE) const {
+        if (kind == Kind::EBlock) {
+            RAD_ISSUE_N(c, op, n_rows, ids_opd, RAD_W(w0), RAD_W(w1), RAD_W(w2), out_opd, ahead_opd);
+        } else if (kind == Kind::Planes) {
             RAD_ISSUE_N(c, op, n_rows, ids_opd, RAD_W(w0), RAD_W(w1),
                         w2 ? RAD_W(w2) : RAD_NONE, out_opd);
         } else if (kind == Kind::Packed) {

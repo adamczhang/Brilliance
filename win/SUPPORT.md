@@ -1,6 +1,6 @@
 # Brilliance support on Windows
 
-This guide covers Brilliance 2026.12.24 with Radiance 2.13.0. For earlier
+This guide covers Brilliance 2026.12.25 with Radiance 2.13.0. For earlier
 versions, use the guides in your ZIP.
 Start with [PREVIEW](PREVIEW.md) for installation, [At a glance](#at-a-glance)
 for profiles and [Known issues](#known-issues) for hardware and model limits.
@@ -22,7 +22,7 @@ In the Windows ZIP, start with `README.txt` or double-click `Brilliance Desktop.
 
 - **Custom plugins.** Rebuild against Brilliance SDK ABI 2 and Radiance ABI 53.
   Keep the executable and plugin DLLs together. The included KTQ build is
-  `ktq-2.13.0-r0.7.7`. See [Plugins](#plugins) for supported combinations.
+  `ktq-2.13.0-r0.7.8`. See [Plugins](#plugins) for supported combinations.
 - **Memory.** The default `server.process-per-card: auto` chooses how many
   processes to use. When Windows limits how much a single process can pin,
   separate processes can keep more experts in RAM. They also need extra host
@@ -46,8 +46,8 @@ setting alone cannot add a missing encoder.
 
 | Input in addition to text | Profiles to try | What to check |
 |---|---|---|
-| Still images | [NemoChonk Nano](../docs/NEMOCHONK.md#pictures-on-nano), pruned NemoChonk Flash, [DeepSeek 1214](#deepseek-v41-flash-1214-iqr-v4-u2fast), Inkling 2 Mini | Nano IQ2R-XL, H385 and rebuilt IQ8R accept pictures. IQ2R-XL and pruned Flash need the mesh plugin and Desktop or the console. Match the DeepSeek template to the model. |
-| Still images and video | [Hy4 EXL3 M300 and M410](#hy4-flash-exl3-v3-m300-and-m410), Ornith 1.5, Muse Glimmer 1.5 KTQ M500, M555 or H650, Qwen4 35B IQ4R with MTP or DFlash2, Qwen4 35B IQ8R with DFlash2, Qwen3.8 Flash-Next, Qwen3.8 27B, Qwen3.6 35B, Muse Glimmer 30B, Bolt 74B | Use the corresponding vision-enabled profile. For Hy4, keep the 4,096-patch budget. |
+| Still images | [NemoChonk Nano](../docs/NEMOCHONK.md#pictures-on-nano), pruned NemoChonk Flash, [DeepSeek 1214](#deepseek-v41-flash-1214-iqr-v4-u2fast), Inkling 2 Mini | Nano IQ2R-XL, M382, H385 and rebuilt IQ8R accept pictures. IQ2R-XL and pruned Flash need the mesh plugin and Desktop or the console. Match the DeepSeek template to the model. |
+| Still images and video | [Hy4.1 IQR-V4](#hy41-flash-iqr-v4), [KTQ](#hy41-flash-ktq-m350) and [INT4](#hy41-flash-int4-with-dfly21), [Hy4 EXL3 M300 and M410](#hy4-flash-exl3-v3-m300-and-m410), Ornith 1.5, Muse Glimmer 1.5 KTQ M500, M555, M595 or H650, Qwen4 35B IQ4R with MTP or DFlash2, Qwen4 35B IQ8R with DFlash2, Qwen3.8 Flash-Next, Qwen3.8 27B, Qwen3.6 35B, Muse Glimmer 30B, Bolt 74B | Use the corresponding vision-enabled profile. For Hy4, keep the 4,096-patch budget. |
 | Still images, video and audio | `nemotron-bolt-e4b-i8g-1card` | Use Bolt E4B for spoken input. Bolt 74B does not offer the same audio input. |
 
 With `vision-tower-placement: ram`, the encoder weights use pinned system memory
@@ -150,7 +150,8 @@ The plugins a profile needs ship in the package and load with no extra steps: un
 | Relic-Y2K-20B-Chat (`relicy2k`) | `relic-y2k-20b-iq8r-v4-1card`, IQ8R-V4 | `share\radiance`, RDNA4 |
 | radiance-mesh (`mistrallarge5`, `libr4d_mesh`) | Nano IQ2R-XL DFlash2 and pruned Flash IQ3R-S or GPTQ | `share\radiance-mesh` plus stock kernels, RDNA4 |
 | NemoChonk Nano (`mistrallarge5`, `nano_r4d`) | `nemochonk-nano-2card`, IQ8R trunk and MXFP4 experts with MTP | `share\radiance`, RDNA4 |
-| radiance-ktq (`ktq-2.13.0-r0.7.7`): `ktqi` kernels, `qwen4_ktq`, `bailing_ktq` with `libr4d_bailing`, `nemochonk_ktq` with `libr4d_nemochonk`, `museglimmer_ktq` with `libr4d_museglimmer` | Hy4-flash EXL3 (`hy4-2card-m300`, `hy4-2card-m300-batch2048`, `hy4-4card-m410`), Ling 3.0 Flash Sante EXL3, Muse Glimmer 1.5 30B KTQ, NemoChonk Nano KTQ and Qwen4-35B KTQ | `share\radiance`, the package's own plugin home |
+| Dyluhn’s additions to radiance-ktq, `hyv4flash_ktq`, `libr4d_hy4flash` and the packed table reader in `ktqi` | Hy4.1 Flash KTQ M350 | Same plugin home as radiance-ktq |
+| radiance-ktq (`ktq-2.13.0-r0.7.8`): `ktqi` kernels, `qwen4_ktq`, `bailing_ktq` with `libr4d_bailing`, `nemochonk_ktq` with `libr4d_nemochonk` and Next's `libr4d_heph`, `museglimmer_ktq` with `libr4d_museglimmer` | Hy4-flash EXL3 (`hy4-2card-m300`, `hy4-2card-m300-batch2048`, `hy4-4card-m410`), Ling 3.0 Flash Sante EXL3, Muse Glimmer 1.5 30B KTQ, NemoChonk Nano KTQ and Qwen4-35B KTQ | `share\radiance`, the package's own plugin home |
 | `libr4d_ernie55` (RadianceErnie55) | every `ernie55-*` profile | `share\radiance-ernie55`, first when selected for ERNIE-5.5 |
 | `opencast` (RadianceOpenCast) | Custom GPU profiles only. Requires a matching `.ocast` bundle and its GGUF/JSON shim. Neither ships. See `docs/REFERENCE.md` in the package, "RadianceOpenCast". | `share\radiance-opencast`, added by `serve.ps1` when `kernels:` names `opencast` |
 | `libr4d_qwen4` (RadianceQwen4) | `qwen4-35b-2card-df2-fixed-q4p` selects it for comparison with `qwen4-35b-2card-df2-fixed-ctl`. Its greedy output can differ from the standard kernels. | `share\radiance-qwen4`, first when selected for a compatible Qwen4 model |
@@ -253,6 +254,7 @@ For current single-request figures, see [Recommended quant](#recommended-quant-o
 | Muse Glimmer 1.5 30B KTQ-v1 h650 + DFlash2 (30.82 GiB) | **Preview** | `muse-glimmer-1.5-30b-ktq-2card` (2) | 10.23 GiB pinned; the cards exchange through host memory | Thinks first, also on media requests; asking for no thinking stops it, or with tools gives the least. Text, tools, pictures and video. Eight 1,048,576-token sessions share 13.01 GiB of BF16 KV a card. Peak 30.99 GiB per R9700. Not soaked | 86.8 · 8 streams: 195.2 total |
 | Muse Glimmer 1.5 30B KTQ-v1 h700 + DFlash2 (32.28 GiB) | **Preview** | `muse-glimmer-1.5-30b-ktq-2card-h700` (2) | The cards exchange through host memory | Thinks first, also on media requests; asking for no thinking stops it, or with tools gives the least. Text, tools, pictures and video. Eight 1,048,576-token sessions, BF16 KV. Peak 30.98 GiB per R9700. Not soaked | - |
 | Muse Glimmer 1.5 30B KTQ-v1 M555 + DFlash2 (25.58 GiB) | **Preview** | `muse-glimmer-1.5-30b-ktq-2card-m555` (2) | The cards exchange through host memory | Text, tools, pictures and video. Eight slots share the BF16 KV cache. | See below |
+| Muse Glimmer 1.5 30B KTQuant v2.2 M595 + DFlash2 (26.68 GiB) | **Preview** | `muse-glimmer-1.5-30b-ktq-1card-m595` (1), `muse-glimmer-1.5-30b-ktq-2card-m595` (2) | Vision in host memory on one card, on the GPUs with two | Text, tools, pictures and video. Eight slots share the cache. | [Measurements](#muse-glimmer-15-30b-ktquant-v22-m595) |
 | Muse Glimmer 1.5 30B IQ8R + DFlash2 (34.04 GiB) | **Preview** | `muse-glimmer-1.5-30b-2card` (2) | Available fell about 12 GiB at start | Thinks first. Text, tools, pictures and video. Eight 262,144-token sessions. Peak 26.3 GiB per R9700. Not soaked | 110.3 · 8 streams: 360.2 total |
 | Muse Glimmer 1.5 30B U5 + DFlash2 (25.73 GiB) | **Preview** | `muse-glimmer-1.5-30b-u5-1card` (1) | 2.50 GiB token embedding pinned; Available fell about 9.3 GiB at start | Thinks first; asking for no thinking stops it, or with tools gives the least. Text, tools and pictures. Sixteen 262,144-token sessions share 767,104 tokens of KV. Peak 31.0 GiB on the R9700. Not soaked | 72.3 · 8 streams: 300.7 total (7 drafts; 15 drafts 74.6 / 303.6) |
 | FLUX.3 [klein] IQ8R (9.35 GiB) | **Preview** | `flux3-klein-1card` (1) | None beyond the card | Non-commercial licence; gated | - |
@@ -310,6 +312,7 @@ may vary between runs. Prompt processing time is excluded.
 
 The Windows source build used Radiance 2.13.0 on 32 GiB Radeon AI PRO R9700s
 at 225 W (−25% board power), −25 mV, −400 MHz core offset and 2518 MHz VRAM.
+Hy4.1 Flash, Nano M382 and DeepSeek 1214 V2 used 255 W (−15% board power), −50 mV, −400 MHz core offset and 2700 MHz VRAM.
 Four-card runs reserved extra VRAM on the fourth card. The 16 GB profile ran
 on an R9700 with a 14 GiB limit. **Avoid this Qwen4 profile on RX 9070 XT**
 while [the startup crash](https://github.com/adamczhang/Brilliance/issues/39) remains unresolved.
@@ -322,7 +325,8 @@ and concurrent throughput. Those results still appear in the At a glance table.
 | Family | Profile (cards) | Container | Decode, tok/s | Notes |
 |---|---|---|---|---|
 | ERNIE-5.5-Flash-Preview | `ernie55-4card-iq3rs-ppc-dspark` (4), `ernie55-2card-iqr` (2, preview); its own server, not in the Sandbox | 4 cards: [gostar77's IQ3R-S](https://huggingface.co/gostar77/ernie-5.5-flash-iq8r-dspark-radiance), `ernie55-iq3rs-iq8r-h8-dspark-experimental.rad`; 2 cards: [eniga's IQR-V4](https://huggingface.co/eniga/ernie-5.5-flash-iqr-v4) | 2 cards — 12.38 · 4 cards — 92.21 | The MXFP4 container (`ernie55-4card-ppc`, `ernie55-4card`): higher fidelity, about 27-29. IQ3R-S's greedy text matched MXFP4 on 4 of 20 prompts; every checkable answer was correct on both |
-| DeepSeek-V4.1-Flash-1214 | `deepseek41-2card` (2), `deepseek41-4card-pearcenator-v2` (4) | 2 cards — [IQR-V4 u2fast](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD), 4 cards — [V2 with DSpark](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD/tree/50f2f4ff3e0e54f6613e276d434c31243bd34371) | 2 cards — 5.06 · 4 cards — 56.94 | Use the template from the same revision as each model. V2 needs 78 GiB available RAM. Wave 4 uses the original file. |
+| DeepSeek-V4.1-Flash-1214 | `deepseek41-2card` (2), `deepseek41-4card-pearcenator-v2` (4) | 2 cards — [IQR-V4 u2fast](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD), 4 cards — [V2 with DSpark](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-IQR-V4-1.83bpw-RAD/tree/50f2f4ff3e0e54f6613e276d434c31243bd34371) | 2 cards — 5.06 · 4 cards — 57.95 | Use the template from the same revision as each model. V2 needs 78 GiB available RAM. Wave 4 uses the original file. |
+| Hy4.1 Flash | `hy41-ktq-2card` (2), `hy41-iqr-4card` (4) | 2 cards — [Dyluhn's KTQ M350](https://huggingface.co/Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance), 4 cards — [Pearcenator's IQR-V4 4.66 bpw V2](https://huggingface.co/Pearcenator/Hy4.1-flash-IQR-V4-4.66bpw-RAD/tree/3a006e789ba65bf03668cd455ec4e477ed02da71) | 2 cards — 87.04 · 4 cards — 144.85 | [DFly2.1, pictures and video](#hy41-flash-iqr-v4). |
 | Hy4-flash | `hy4-4card-m410` (4), `hy4-2card-m300-batch2048` (2) | [keptn's EXL3](https://huggingface.co/keptn/hy4-flash-exl3): `hy4-flash-exl3-v3-m410.rad` (4 cards), `hy4-flash-exl3-v3-m300.rad` (2 cards) | 2 cards — 117.96 · 4 cards — 143.52 | The two-card choice uses 2,048-token prefill batches. Both choices support images and video. |
 | Qwen3.8-Flash-Next | `flashnext-4card` (4), `flashnext-2card` (2) | [IQR-V4](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4) | 2 cards — 171.60 · 4 cards — 216.65 | Swift-1.5 `-tier-l` and `-tier-s`: not run, no profile |
 | Qwen4-35B-A3B | `qwen4-35b-1card-df2` (1), `qwen4-35b-iq8r-df2-2card` (2) | 1 card — [davetha's IQ4R-V4 + DFlash2](https://huggingface.co/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4-DFlash2), 2 cards — [IQ8R + DFlash2](https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn) | 1 card — 218.81 · 2 cards — 269.25 | For two cards the smaller IQ4R also supports a fixed draft window. Its adaptive profile preloads the lookup table when RAM allows. |
@@ -336,11 +340,11 @@ and concurrent throughput. Those results still appear in the At a glance table.
 | Ornith 1.5 35B-A3B | `ornith-1.5-35b-1card` | [keptn's W4A8](https://huggingface.co/keptn/ornith-1.5-35b-a3b-w4a8) | 1 card — 166.76 | 192K context loaded with four slots |
 | Ornith 1.5 122B | `ornith-1.5-122b-4card` | [keptn's W4A8 + DFlash2](https://huggingface.co/keptn/ornith-1.5-122b-w4a8-dflash2) | 4 cards — 162.92 | 224K context and eight slots. |
 | Relic-Y2K-20B-Chat (ChatY2K) | `relic-y2k-20b-iq8r-v4-1card` (1) | [IQ8R-V4](https://huggingface.co/dad-vibes/ChatY2K-IQ8R-V4-Radiance/tree/bfd2e2d36329f412dee3700325c81f053902ef8d) | 1 card — 28.78 | See the profile settings below. |
-| NemoChonk Nano 95B-A7B | `nemochonk-nano-iq2r-xl-df2-1card` (1), `nemochonk-nano-ktq-2card-mtp` (2) | [IQ2R-XL + DFlash2](https://huggingface.co/danielcherubini/NemoChonk-Nano-95B-A7B-Preview-Radiance/tree/11bc838b60d36f8c5e60165e7e9f05cba9570017) (1), [KTQ H385 + MTP](https://huggingface.co/keptn/nemochonk-nano-95B-a7b-preview-ktq/tree/65e6540f35e0cd196385f21a917ae71ea6d92256) | 1 card — 110.94, 2 cards — 204.29 | H385 uses adaptive MTP and Pixtral in RAM. IQ8R with two drafts remains available. |
+| NemoChonk Nano 95B-A7B | `nemochonk-nano-iq2r-xl-df2-1card` (1), `nemochonk-nano-ktq-next-m382-2card` (2) | [IQ2R-XL + DFlash2](https://huggingface.co/danielcherubini/NemoChonk-Nano-95B-A7B-Preview-Radiance/tree/11bc838b60d36f8c5e60165e7e9f05cba9570017) (1), [KTQ V1-Next M382 + MTP](https://huggingface.co/ktquant/nemochonk-nano-95B-a7b-preview-ktq/tree/9974d467bb246b76f7f2783e1abf1f70a88e7268/v1-next) | 1 card — 110.94, 2 cards — 219.71 | M382 uses HEPH, WHT6 transfers and Pixtral in RAM. IQ8R with two drafts remains available. |
 | NemoChonk Flash 422B | `nemochonk-flash-pruned-4card` (4) | [Pruned IQ3R-S](https://huggingface.co/gostar77/NemoChonk-Flash-422B-IQ3R-Pruned-RAD/tree/a9a26d7b790a1c94ff9f315a5e392419c22c1d29) | 4 cards — 69.70 | Allow 100 GiB available RAM. The profile splits experts by width and uses the bundled routing recording. Pixtral runs from RAM. |
 | Ling 3.0 Flash Sante | `ling-sante-exl3-m300-2card` (2), `ling-sante-w4a8-4card` (4) | 2 cards: [EXL3-V3 m300](https://huggingface.co/keptn/ling-3.0-flash-sante-exl3). 4 cards: [W4A8](https://huggingface.co/keptn/ling-3.0-flash-sante-w4a8) | 2 cards — 175.08 · 4 cards — 166.21 | EXL3 backs four 96K sessions. W4A8 on two cards backs one 64K session. |
 | Muse Glimmer 30B | `muse-glimmer-30b-2card` | [StillDeadcode/muse-glimmer-30b-iq8r-dflash](https://huggingface.co/StillDeadcode/muse-glimmer-30b-iq8r-dflash) | 2 cards — 67.84 | See the profile settings below. |
-| Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b-ktq-1card` (1), `muse-glimmer-1.5-30b-ktq-2card-m555` (2) | [keptn's KTQ-v1](https://huggingface.co/keptn/muse-glimmer-1.5-30b-ktq): `muse-glimmer-1.5-30b-ktq-v1-m500-tp1.rad` (1 card), `muse-glimmer-1.5-30b-ktq-v1-m555-dflash2.rad` (2 cards) | 1 card — 69.76 · 2 cards — 110.23 | M555 decoded faster than H650 on two cards. Quantization affects answers. |
+| Muse Glimmer 1.5 30B | `muse-glimmer-1.5-30b-ktq-1card-m595` (1), `muse-glimmer-1.5-30b-ktq-2card-m595` (2) | [KTQuant v2.2 M595](https://huggingface.co/ktquant/muse-glimmer-1.5-30b-ktq): `muse-glimmer-1.5-30b-ktq-v1-m595-dflash2.rad` | 1 card — 71.92 · 2 cards — 118.64 | One file for both layouts. Vision uses system RAM on one card. |
 | Qwen3.6-35B-A3B | `qwen36-35b-2card` | [StillDeadcode/qwen3.6-35b-a3b-iq8r](https://huggingface.co/StillDeadcode/qwen3.6-35b-a3b-iq8r) | 2 cards — 234.35 | See the profile settings below. |
 | GLM-5.3-Flash | `glm53-flash-4card-ppc-decode-mtp` (4) | [IQR-V4 with native MTP](https://huggingface.co/AustinM731/glm-5.3-flash-iqr-v4-mtp) | 4 cards — 41.72 | 64K context, one request, pictures with the vision tower in RAM. |
 | GPT-OSS 120B | `gpt-oss-120b-iq4r-v4-4card` (4) | [IQ4R-V4](https://huggingface.co/AustinM731/gpt-oss-120b-iq4r-v4) | 4 cards — 121.60 | 32K context, reasoning and Harmony tools. |
@@ -484,9 +488,11 @@ profile. Status words are explained in [At a glance](#at-a-glance).
 | DeepSeek V4 Pro Qwen 9B | **Preview** Profiles: `ds-v4-pro-qwen35-9b-heretic-1card` | Contributor layout for an RX 7900 XT source build. |
 | Flash-Next Coder | **Preview** Profiles: `flashnext-coder-gguf-1card` | One card with the GGUF plugin. |
 | Two-stage pipelines | **Preview** Profiles: `flashnext-pp2tp2`, `qwen4-35b-pp2tp2` | Four cards. Start with `tools\serve-pipe.ps1`. |
+| Hy4.1 Flash | **Preview** Profiles: `hy41-ktq-2card`, `hy41-ktq-4card`, `hy41-iqr-4card`, `hy41-4card` | [KTQ, IQR-V4 and INT4](#hy41-flash-iqr-v4) with DFly2.1, pictures and video. |
 | Hy4 M300 legacy | **Preview** Profiles: `hy4-2card-m300-batch2048-legacy` | Text only. Use the current M300 profile for media. |
 | NemoChonk Flash | **Preview** Profiles: `nemochonk-flash-4card`, `nemochonk-flash-4card-mtp`, `nemochonk-flash-iq3r-4card`, `nemochonk-flash-pruned-4card`, `nemochonk-flash-pruned-iq3r-gptq-4card` | Four cards. Both pruned files accept pictures. |
 | NemoChonk Nano IQ2R-XL | **Preview** Profiles: `nemochonk-nano-iq2r-xl-df2-1card`, `nemochonk-nano-iq2r-xl-df2-2card` | One or two cards with DFlash2 and pictures. |
+| NemoChonk Nano KTQ V1-Next M382 | **Preview** Profiles: `nemochonk-nano-ktq-next-m382-2card`, `nemochonk-nano-ktq-next-m382-4card` | [HEPH experts and MTP](../docs/NEMOCHONK.md#nano-ktq-v1-next-m382), pictures in RAM, eight slots. |
 | NemoChonk Nano H385 | **Preview** Profiles: `nemochonk-nano-ktq-2card`, `nemochonk-nano-ktq-2card-mtp` | Two cards with pictures. The MTP profile uses adaptive drafting. |
 | Qwen4 35B | **Preview** Profiles: `qwen4-35b-1card-ktq-m464`, `qwen4-35b-iq6r-1card-mtp` | One card. Check the file and draft head before starting. |
 
@@ -851,7 +857,8 @@ Pass `--max-spec 2` to `rad-convert` to keep the MTP draft head that drafting pr
 `bin\tekken-to-hf.cmd` makes the `tokenizer.json` a Mistral release lacks. See
 [Converting a Nano release yourself](../docs/NEMOCHONK.md#converting-a-nano-release-yourself).
 
-For faster Nano chats with pictures, `nemochonk-nano-ktq-2card-mtp`
+For the current two-card recommendation, use [Nano M382](../docs/NEMOCHONK.md#nano-ktq-v1-next-m382).
+In the earlier speed card, `nemochonk-nano-ktq-2card-mtp`
 reached 196.0 tok/s with the encoder in RAM at the same tuning. H385 and IQ8R
 use different quantizations, so their answers may differ.
 
@@ -1057,17 +1064,36 @@ functional check on two cards with an 8K context and explicit model override.
 
 Not run on 4 cards.
 
+### Muse Glimmer 1.5 30B KTQuant v2.2 M595
+
+**Preview** and recommended on one or two 32 GiB cards. Profiles: `muse-glimmer-1.5-30b-ktq-1card-m595`, `muse-glimmer-1.5-30b-ktq-2card-m595`. Both use the [same 26.68 GiB file](https://huggingface.co/ktquant/muse-glimmer-1.5-30b-ktq/tree/a2ace7fe31e40f991c7fb1d3c4606fa56e6c86c4). The filename still says `ktq-v1`. Revision 2.2 uses a padded output head that needs the bundled radiance-ktq r0.7.8 plugins. The file includes DFlash2 and a BF16 image and video encoder. Apache 2.0 and Meta's Muse Glimmer Usage Policy apply.
+
+On one card the encoder runs in system RAM and the KV cache uses int8. On two cards the encoder stays in VRAM, the cache uses BF16 and the cards exchange data through host memory. Both profiles default to high reasoning effort. Eight slots share the available cache, with a limit of 1,048,576 tokens per request.
+
+**Repeated screenshots.** Glimmer can reuse the encoded rows of an unchanged still image even when the prefix cache ends inside that image. Keep the same HTTP connection or use a stable, distinct session ID per conversation. Reuse requires matching request identity, image data and layout. A changed image, a new anonymous connection or an evicted entry can require a fresh encode. Video follows its usual path. The cache can hold up to 256 MiB per engine by default. Set `RADIANCE_DS41_VISION_MIB=0` to disable it. This budget is separate from the prefix cache.
+
+With vision in RAM, Windows reserves a 32 MiB device buffer per card to stage eligible Glimmer matrices during encoding. Use VRAM when the whole tower fits. Thanks to [mat82429](https://github.com/adamczhang/Brilliance/issues/62) for reporting the stalls and comparing both placements.
+
+Both layouts passed Chat Completions, Responses and Messages, including streaming and tool round trips. They also passed reasoning, an image and both video colour orders. Audio input returns HTTP 501 because this file has no audio encoder.
+
+These measurements predate the 32 MiB staging buffer. One-card KV capacity can now be slightly lower. Measured on Radeon AI PRO R9700 cards at −15% board power, −50 mV, −400 MHz core offset and 2700 MHz VRAM. The recommended table uses median decode after 5,000 input tokens. BetterBench 0.6.1 uses a mix of eight categories. Its eight-user figure combines all streams.
+
+| Cards | 5,000-token decode (tok/s) | BetterBench decode (tok/s) | Eight users (tok/s) | Shared KV tokens | Peak VRAM per card |
+|---|---:|---:|---:|---:|---:|
+| 1 | 71.92 | 95.59 | 235.26 | 1,284,832 | 31.09 GiB |
+| 2 | 118.64 | 153.89 | 322.31 | 2,358,128 | 31.01 GiB |
+
 ### Muse Glimmer 1.5 30B KTQ-v1 m500 and h650, keptn's
 
 `keptn/muse-glimmer-1.5-30b-ktq` (revision `57cac21`), Apache 2.0 and Meta's usage policy: `muse-glimmer-1.5-30b-ktq-v1-m500-tp1.rad` (25.19 GiB) for one card and `muse-glimmer-1.5-30b-ktq-v1-h650-tp2.rad` (30.82 GiB) for two. keptn's KTQ-v1 (EXL3-V3) conversions of Meta's Muse Glimmer 1.5 30B; each file keeps the BF16 vision and video tower, the DFlash2 assistant and a chat template. They need the bundled radiance-ktq plugins, r0.7.0 or newer (`museglimmer_ktq`, `libr4d_museglimmer`, `ktqi`), which ship in the package. keptn's card scores h650 at 0.0010 mean KLD against BF16 on wikitext-2 (IQ8R 0.0009) and m500 at 0.0047.
 
-**Preview** on 1 and 2 cards, with M500 recommended on one card and M555 on two. Profiles: `muse-glimmer-1.5-30b-ktq-1card`, `muse-glimmer-1.5-30b-ktq-2card`. The one-card profile serves m500: int8 KV, the vision tower in host memory, eight sessions up to 1,048,576 tokens each, 2,048-token batches, DFlash2 drafting. The two-card profile serves h650: BF16 KV, the vision tower on the cards, host-memory exchange between the cards (`p2p: off`), the same limits otherwise. These follow keptn's example configurations. Checked on R9700s (2026-12-19, -20% / -20 mV / 2518 MHz; m500 on one card, h650 on two): Chat Completions, Responses and Messages, whole and streamed; typed tool calls and round trips on all three APIs; a picture; video, both colour orders; audio refused with 501; a system role; thinking at `high` and `low`; eight requests at once; a clean stop. m500: peak 31.05 GiB on the card, 9.76 GiB of int8 KV (about 1.5 full-length sessions), 11.64 GiB of pinned host memory (the 2.50 GiB token embedding, the 3.24 GiB vision tower and checkpoints), ready in 9.3 s, 44% of drafted tokens accepted on the check prompts. h650: peak 30.99 GiB per card, 13.01 GiB of BF16 KV a card (about 2.0 full-length sessions), 10.23 GiB of pinned host memory, ready in 10.3 s, 33% of drafted tokens accepted. Speed card (2026-12-19, -20% / -20 mV / 2518 MHz, thinking at the profiles' default, `ktqi` and `libr4d_museglimmer` loaded; m500 on bus 3, h650 on buses 3 and 9): m500 79.0 tok/s for one request, 142.2 total at 2, 192.1 at 4 and 222.1 at 8 (29.1 a stream), 18% of drafted tokens accepted on its story prompts; h650 82.1 for one request, 135.6 at 2, 177.5 at 4 and 195.2 at 8 (26.2 a stream), 12% accepted. On these prompts both are slower than the IQ8R profile (110.3, 360.2 at 8) and, past one request, the U5 profile (72.3, 300.7 at 8); keptn's files are recommended for their quality for the size.
+**Preview** on 1 and 2 cards. For the current recommendation see [M595](#muse-glimmer-15-30b-ktquant-v22-m595). Profiles: `muse-glimmer-1.5-30b-ktq-1card`, `muse-glimmer-1.5-30b-ktq-2card`. The one-card profile serves m500: int8 KV, the vision tower in host memory, eight sessions up to 1,048,576 tokens each, 2,048-token batches, DFlash2 drafting. The two-card profile serves h650: BF16 KV, the vision tower on the cards, host-memory exchange between the cards (`p2p: off`), the same limits otherwise. These follow keptn's example configurations. Checked on R9700s (2026-12-19, -20% / -20 mV / 2518 MHz; m500 on one card, h650 on two): Chat Completions, Responses and Messages, whole and streamed; typed tool calls and round trips on all three APIs; a picture; video, both colour orders; audio refused with 501; a system role; thinking at `high` and `low`; eight requests at once; a clean stop. m500: peak 31.05 GiB on the card, 9.76 GiB of int8 KV (about 1.5 full-length sessions), 11.64 GiB of pinned host memory (the 2.50 GiB token embedding, the 3.24 GiB vision tower and checkpoints), ready in 9.3 s, 44% of drafted tokens accepted on the check prompts. h650: peak 30.99 GiB per card, 13.01 GiB of BF16 KV a card (about 2.0 full-length sessions), 10.23 GiB of pinned host memory, ready in 10.3 s, 33% of drafted tokens accepted. Speed card (2026-12-19, -20% / -20 mV / 2518 MHz, thinking at the profiles' default, `ktqi` and `libr4d_museglimmer` loaded; m500 on bus 3, h650 on buses 3 and 9): m500 79.0 tok/s for one request, 142.2 total at 2, 192.1 at 4 and 222.1 at 8 (29.1 a stream), 18% of drafted tokens accepted on its story prompts; h650 82.1 for one request, 135.6 at 2, 177.5 at 4 and 195.2 at 8 (26.2 a stream), 12% accepted. On these prompts both are slower than the IQ8R profile (110.3, 360.2 at 8) and, past one request, the U5 profile (72.3, 300.7 at 8); keptn's files remain available.
 
 The model reasons before it answers, and its chat template has no switch for it. The profiles set `reasoning-effort: high`, so a request that names no effort reasons at `high`; `reasoning_effort: low` gives shorter reasoning, and `max` maps to `xhigh`, the template's own default. A request that asks for no thinking (`enable_thinking: false` at the top level or in `chat_template_kwargs`, `reasoning_effort: none` or `minimal`, Responses `reasoning.effort: none`, Messages `thinking.type: disabled`) gets the template's lowest level, `low`, and a thinking budget of 0, so the answer follows at once. A budget the request names itself (`thinking_token_budget`) is kept. With tools in the request, an off word lowers the reasoning to the lowest level and does not remove it: closing the reasoning at once opens the reply to the user, and the tool call is lost. `thinking_token_budget: 0` still forces it, so do not send it with tools. In v2026.12.20 the off words got the highest level ([#50](https://github.com/adamczhang/Brilliance/issues/50)). Measured on h650 (2026-12-21, two R9700s, buses 3 and 9, -20% / -20 mV / 2518 MHz, greedy): a one-word question took 11 output tokens with any off word and 215 at the default. With tools, an off word kept all three expected tool requests (one of them two parallel calls) at 44 to 45 reasoning tokens against 91 to 297 at the default; with a budget of 0 as well, all three were answered in text with no call. Answers without reasoning are drafted less well: over three 120-word stories 7% of drafted tokens were accepted against 39% with reasoning, about 60 tok/s against 195, though each story was ready sooner. m500, h700 and U5 have the same levels and were not run with this change. Give a request that reasons a few thousand tokens of `max_tokens`.
 
 **Preview** on two cards. Profile: `muse-glimmer-1.5-30b-ktq-2card-m555`
 
-For faster single chat try M555. On two R9700s (core −400 MHz, board power −25%, −25 mV, VRAM 2518 MHz), eight sequential stories averaged 106.8 tok/s on M555 and 98.6 on H650. Median time to the first token was 142 ms and 157 ms respectively. Both passed image, video order, tool and reasoning checks. These are different quantizations. Keep H650 if you prefer its answers. The M555 file is 25.58 GiB. Eight slots share 2,446,656 tokens of cache in the measured setup, with a limit of 1,048,576 per request.
+M555 and H650 are also available. On two R9700s (core −400 MHz, board power −25%, −25 mV, VRAM 2518 MHz), eight sequential stories averaged 106.8 tok/s on M555 and 98.6 on H650. Median time to the first token was 142 ms and 157 ms respectively. Both passed image, video order, tool and reasoning checks. These are different quantizations. Keep H650 if you prefer its answers. The M555 file is 25.58 GiB. Eight slots share 2,446,656 tokens of cache in the measured setup, with a limit of 1,048,576 per request.
 
 **Preview** on two cards. Profile: `muse-glimmer-1.5-30b-ktq-2card-h700`
 
@@ -1093,7 +1119,7 @@ Not run on 1 or 4 cards. Supported, but no longer recommended: keptn's KTQ-v1 fi
 
 The model reasons first, and Meta's template has no switch for it. The profile sets `reasoning-effort: high`; `reasoning_effort: low` gives shorter reasoning, and `max` maps to `xhigh`, the template's own default. A request that asks for no thinking (`enable_thinking: false` at the top level or in `chat_template_kwargs`, `reasoning_effort: none` or `minimal`, Responses `reasoning.effort: none`, Messages `thinking.type: disabled`) gets the template's lowest level, `low`, and a thinking budget of 0, so the answer follows at once. A budget the request names itself (`thinking_token_budget`) is kept. With tools in the request, an off word lowers the reasoning to the lowest level and does not remove it: closing the reasoning at once opens the reply to the user, and the tool call is lost. `thinking_token_budget: 0` still forces it, so do not send it with tools. In v2026.12.20 the off words got the highest level ([#50](https://github.com/adamczhang/Brilliance/issues/50)). Give a thinking request a few thousand tokens of `max_tokens`. Setting `mm-max-patches: 0` in a copy of the profile would give the vision tower's 3.24 GiB to the KV cache for text-only use.
 
-Not run on 2 or 4 cards. Pictures in, not video (not checked). Supported, but not recommended: keptn's KTQ-v1 m500 is the one-card recommendation.
+Not run on 2 or 4 cards. Pictures in, not video (not checked). For one card we recommend [M595](#muse-glimmer-15-30b-ktquant-v22-m595).
 
 ### FLUX.3 [klein] IQ8R
 
@@ -1142,10 +1168,10 @@ It keeps the DSpark experts in VRAM and lets the engine move other experts
 according to use. It reserves 768 MiB of GPU headroom and refuses to spill routed
 experts to disk. Keep the separate 103 GiB n-gram table on a local SSD.
 
-DSpark proposes five tokens per step. The profile verifies three and processes
-prompts in batches of 1,024 tokens. Median decode on three 5,000-token prompts
-reached 71.14 tok/s, up from 62.71 with five verified and 512-token batches.
-The first token arrived after 4.25 seconds. The profile reuses matching text
+DSpark proposes five tokens. At temperature zero the engine verifies three
+without waiting for confidence scores. With sampling it verifies one to five
+using a 0.55 confidence threshold. Median greedy decode on three 5K prompts
+was 73.09 tok/s with 1,024-token batches. The profile reuses matching text
 for drafts and reserves four slots per size class for moving experts, with a
 floor of eight free slots when borrowing cache space. This keeps more experts
 resident but can delay moves. To restore the usual reserves, remove
@@ -1254,6 +1280,68 @@ at 27.20 GiB instead of 30.00. First-request decode fell from 142.59 to
 Both layouts passed the image and two video-order checks.
 
 Not run on 1 card.
+
+### Hy4.1 Flash IQR-V4
+
+**Four cards** — choose `hy41-iqr-4card` for Pearcenator's IQR-V4 4.66 bpw V2.
+**Two cards** — choose [KTQ M350](#hy41-flash-ktq-m350) with `hy41-ktq-2card`.
+Both support chat, reasoning, tools, pictures and video.
+
+Run `.\serve.ps1 hy41-iqr-4card -Fetch` for [Pearcenator's 4.66 bpw GPTQ conversion](https://huggingface.co/Pearcenator/Hy4.1-flash-IQR-V4-4.66bpw-RAD/tree/3a006e789ba65bf03668cd455ec4e477ed02da71).
+V2 uses the same filename as V1. Before you omit `-Fetch`, verify the file
+with `Get-FileHash`. The 153.51 GiB V2 file has SHA-256
+`b8ebcbfe3d47ad499c1ecef85afc82fa1b91dd325a7987030508d4e677a98338`.
+Use a build with support for the rotated INT8 output layer. The built-in
+Hy4 plugin uses the DFly2.1 drafter in the same file.
+
+The profile admits up to 16 active requests with a 64K limit per request.
+They share the I8 KV cache. Check the startup report for how many full
+contexts fit. A four-card test with 32 GiB R9700s and extra display
+headroom backed about six full contexts. Shorter prompts can run together
+in all 16 slots. The 4,096-token prefill batch runs in two pieces when
+eligible. FP8 index scoring and split prefill can change token choices.
+Use `-Env RADIANCE_HY4_INDEXER=exact,RADIANCE_HY4_PIPE=0` to disable both.
+
+All routed experts stay in VRAM. The vision tower runs from system RAM
+for pictures and video. The 60.24 GiB
+of FP8 Engram tables stay file-backed. At startup Brilliance reads them
+into the Windows file cache when enough RAM is free. Windows can reclaim
+those pages under pressure. Keep the model on a fast local SSD.
+
+### Hy4.1 Flash INT4 with DFly2.1
+
+The [dad-vibes INT4 conversion](https://huggingface.co/dad-vibes/Hy4.1-Flash-INT4-W4A8-FP8-rad-DFLY2/tree/33ce285c5efb83f2dd819afb6ad4d589d76ae9ff) remains available for four cards.
+Run `.\serve.ps1 hy41-4card -Fetch` to download and verify the 21 parts.
+Allow about 402 GiB free during assembly. The joined 200.61 GiB file,
+`Hy4.1-Flash-INT4-W4A8-FP8-Radiance-DFLY2.rad`, includes the drafter.
+The earlier INT4 file lacks its weights. Use a Brilliance build with native
+Hy4.1 INT4 DFly2.1 support. This profile needs no KTQ plugin.
+
+All experts stay on the four GPUs. The vision tower runs in system RAM
+and the 118 GiB of BF16 Engram tables stay on a fast local SSD. The profile
+uses BF16 KV, a 32K context limit, up to eight active requests and four
+adaptive draft tokens. Tests covered short concurrent requests and separate
+5K prompts. For 64K context on four cards, use `hy41-ktq-4card` or
+[`hy41-iqr-4card`](#hy41-flash-iqr-v4).
+
+### Hy4.1 Flash KTQ M350
+
+Use [Dyluhn's KTQ M350](https://huggingface.co/Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance), `hy41-flash-ktq-m350.rad` (150.47 GiB, revision `bbfe74f8`). Brilliance includes the packed
+table reader, kernels and DFly2.1 support. Both profiles accept text, tools,
+images and video. The vision tower runs in system RAM. The four losslessly
+packed tables use 81.15 GiB of the file and are read on demand. Use a fast
+local SSD. The plugin controls this with `ktqi`'s `engram-placement: disk`.
+Windows supports disk placement for these tables. The default works without any plugin options.
+
+- `hy41-ktq-2card` keeps frequently used experts on the cards and streams
+  the rest from a 24 GiB pinned pool. Eight requests share enough KV memory
+  for about 1.3 full 65,536-token sessions on the tested pair.
+- `hy41-ktq-4card` holds all experts in VRAM. The plan fits eight full
+  sessions. Tests used short concurrent requests and separate 5K inputs.
+
+Both use INT8 KV, exact transfers and up to four draft tokens. Adaptive
+verification can change greedy answers. Use `-Ppc` to run one process per
+card if needed. The INT4 conversion without draft weights cannot use this preset.
 
 ### Hy4-flash EXL3-V3 m300 and m410
 
@@ -1537,6 +1625,9 @@ precision (`model:` names the folder).
 | `ltx-2.5-distilled-iq8r.rad` | `StillDeadcode/radiance-ltx-2.5-distilled-iq8r` | 1 card **Qualified** with Windows Media Foundation H.264 (`h264_mf`). AMD AMF encoding is not yet qualified. Profile `ltx-2.5-1card`. [Qualification evidence](#qualification-evidence) | Standalone `/v1/videos` text and image-reference jobs, including in-progress cancellation |
 | `deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad` | [`Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD`](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD) (MIT) with `deepseek41-1214-minja.jinja` | **Runs** on `deepseek41-4card-wave4` (4), `deepseek41-2card` (2), `deepseek41-2card-oneproc` (2, unverified) | 1214 text generation checked on TP2 and TP4 with one process per card |
 | `inkling-2-mini-iq4r-v4.rad` | `StillDeadcode/inkling-2-mini-iq4r-v4` | 1 card: **Preview**, with its DFlash2 drafter. Profile `inkling2-mini-iqr-v4-1card` | Chat Completions, Responses, Messages, streaming, tools, pictures in |
+| `Hy4.1-Flash-INT4-W4A8-FP8-Radiance-DFLY2.rad` | `dad-vibes/Hy4.1-Flash-INT4-W4A8-FP8-rad-DFLY2` | **Preview**. `hy41-4card` (4) | Chat Completions, streaming, tools, pictures and video |
+| `hy41-flash-iqr-v4-4.66bpw.rad` | `Pearcenator/Hy4.1-flash-IQR-V4-4.66bpw-RAD` | **Preview**. `hy41-iqr-4card` (4, recommended) | Chat Completions, streaming, tools, pictures and video |
+| `hy41-flash-ktq-m350.rad` | `Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance` | **Preview**. `hy41-ktq-2card` (2, recommended), `hy41-ktq-4card` (4) | Chat Completions, streaming, tools, pictures and video |
 | `hy4-flash-exl3-v3-m410.rad` | `keptn/hy4-flash-exl3` | 4 cards: **Preview**, recommended. Profiles `hy4-4card-m410`. 2 cards: not run | Chat Completions, streaming, tools |
 | `hy4-flash-exl3-v3-m300.rad` | `keptn/hy4-flash-exl3` | 2 cards: **Preview**, recommended. Profiles `hy4-2card-m300` and `hy4-2card-m300-batch2048`. 4 cards: not run | Chat Completions, streaming, tools |
 | `hy4-flash-exl3-v3-m350.rad`, `hy4-flash-exl3-v3-m450.rad` | `keptn/hy4-flash-exl3` | Not run (no profile) | - |
@@ -1800,7 +1891,7 @@ span multiple tokens have only been checked in host tests.
 | Desktop model switching | [Local Models](DASHBOARD.md#load-a-model) checks the profile, files, API key reference, port and estimated host RAM before stopping a managed server. This does not reserve memory or guarantee GPU placement. |
 | Desktop Discover (Hugging Face lists) | Brilliance's own. [Discover](DASHBOARD.md#discover-models-on-hugging-face) lists the ten most downloaded and ten most liked Hugging Face repos with a `.rad` container. It asks Hugging Face anonymously only when opened or refreshed, and can be turned off in Settings. Repos that its searches don't return are missing. Fit badges are hints from names, tags, plugins and a size rule. Downloads use the usual review. Community containers are marked untested and load with a shipped profile of the same family, drafting off. They aren't qualified by the maintainers and may fail to load. |
 | New in Radiance 2.6: Raon-1 mini, disaggregated prefill (`prefill-model`, handoff parcels), a disk-backed checkpoint store (`checkpoint-dir`), `prefix-cache-save`, copyless residents, a dense layer stager, trunk and attention sharding (`shard-trunk`, `shard-attn`), the CPU tail (`RADIANCE_CPU_TAIL`) | Built, not run on Windows cards; the Windows ports of their file, process and wait calls are built. 2.6's bounded all-reduce scratch is not used on Windows, where the collectives run through Brilliance's host-memory path. libv20 and libcdna (kernel libraries for gfx906 and gfx908) are not built for this package |
-| New in Radiance 2.12: MiniCPM5-15B-A2.5B MoE (`minicpm5moe`), `prefix-cache-ttl-stop`, `prefill-tail-64`, `park: weights`, an image model's `edit-lora` | Built, not run on Windows cards; no Windows profile uses them. `pinned-numa-policy` and `RADIANCE_DS41_VISION_MIB` have no effect on Windows |
+| New in Radiance 2.12: MiniCPM5-15B-A2.5B MoE (`minicpm5moe`), `prefix-cache-ttl-stop`, `prefill-tail-64`, `park: weights`, an image model's `edit-lora` | Built, not run on Windows cards; no Windows profile uses them. `pinned-numa-policy` has no effect on Windows |
 | Linux `scripts/` (measurement, traces, Docker) | Not ported; `win/tools` has the Windows tools (serve, stop, reload, soak, package check, stacks) |
 | gfx1200 (Radeon RX 9060 series) | Preview, in the one package: `win\setup.ps1` sets up the device libraries of both gfx1201 and gfx1200 by default and every GPU module is built for both (`-GpuTarget gfx1201` or `win\build.ps1 -GpuTargets gfx1201` makes a one-chip developer build, which `win\package.ps1` refuses). Community-tested on an RX 9060 XT (the released 0.4.5 package passed the validation kit, [#20](https://github.com/adamczhang/Brilliance/issues/20), and 2026.12.18-r2 passed it with `qwen4-35b-1card-16g` included, [#47](https://github.com/adamczhang/Brilliance/issues/47)); not run by the maintainers |
 | gfx1100 (RX 7900 series) | Source only. Run `win\setup.ps1 -GpuTarget gfx1100` and build HIP in a clean checkout. The ZIP and bundled RDNA4 patches target gfx1201 and gfx1200 only. |
@@ -1859,7 +1950,7 @@ means a measured characteristic or numeric tolerance, not an open defect.
 | Cancelling an active MiniCPM5-2B IQ8R decode on one card is unverified. The local first run and tested text and tool APIs are qualified. | Model qualification | [Qualification evidence](#qualification-evidence) | open | Disconnect a streaming client while generation is still active, confirm the engine records an abort and verify that the next request succeeds. |
 | LTX-2.5 videos are at most 161 frames (6.7 s) on Windows, as in 0.3.0. Upstream Radiance now allows 321 (13.4 s), but the activation arena is sized from that ceiling, and at 321 frames it does not fit beside LTX-2.5 on one 32 GB card, so the Windows build keeps the lower ceiling and `ltx-2.5-1card` starts as before. | Video generation | [Video generation](#upstream-features) | explained | Raise it when the arena is sized per request, or for a card with more memory. |
 | AMD AMF encoding, encoder fallback and refusal with neither encoder available are unverified in the RC4 LTX qualification. Standalone one-card jobs are qualified with Windows Media Foundation H.264. | Video pipeline and packaging | [Qualification evidence](#qualification-evidence), [Video feature checks](#upstream-features) | open | Run the one-card jobs with `h264_amf` selected, then verify the default fallback to `h264_mf` and clean refusal when both encoders are unavailable. |
-| DeepSeek-V4.1-Flash-1214 serves one 32K session. The recommended TP4 profile verifies three of each five DSpark proposals. The recommended TP2 profile keeps drafting off. | DeepSeek model qualification | [DeepSeek profile settings](#deepseek-v41-flash-1214-iqr-v4-u2fast) | preview | Verify same-container parity, cancellation, stop, admission and queue behavior within the one-request limit. |
+| DeepSeek-V4.1-Flash-1214 serves one 32K session. The recommended TP4 profile verifies three DSpark drafts for greedy requests and one to five with sampling. The recommended TP2 profile keeps drafting off. | DeepSeek model qualification | [DeepSeek profile settings](#deepseek-v41-flash-1214-iqr-v4-u2fast) | preview | Verify same-container parity, cancellation, stop, admission and queue behavior within the one-request limit. |
 | DeepSeek TP2 dry planning has a separate verification gap. | Windows launcher and DeepSeek placement | [DeepSeek memory placement contract](https://github.com/adamczhang/Brilliance/blob/main/arch/deepseek41/CONTRACT.md) | open | Check that `--plan-only` prints the complete plan and guard verdict or gives a specific refusal without loading the model. |
 | Flash-Next's lossy `tp-wire: wht6` (set by hand; no shipped profile uses it) and the opt-in two-card pipelining apply to eligible prefill steps only. | GPU collectives and model qualification | [Wire and pipeline checks](#models-and-card-counts) | preview | Repeat the parity and fault-recovery probes on eligible steps and qualify a full serving profile. |
 | Flash-Next layouts at TP3 and TP8 have no Windows run evidence. (One card, `flashnext-1card`, is a preview since 0.3.2.) | Tensor parallel qualification | [Model and card coverage](#models-and-card-counts), [Tensor parallel coverage](#upstream-features) | open | Check admission within the applicable pin and VRAM budgets, then verify serving and stopping at each claimed card count. |
@@ -2251,6 +2342,11 @@ is pinned, the job adds up every process's pools, RAM store and allowance (8 GiB
 for each other) and refuses to start if that peak would leave less than 6 GiB of RAM available
 (`BRILLIANCE_PPC_RAM_FLOOR_GIB` can raise the floor), naming the largest `host-pool-mib` that fits.
 The same limit holds while it serves: a pin past it is refused like one past a process's own cap.
+
+**Windows commit.** A four-card load can fit in physical RAM and still hit
+the system commit limit. Check **Task Manager → Performance → Memory → Committed**
+and the log's `planned Windows commit`. See [page file sizing and error 1455](MEMORY.md#windows-commit-and-the-page-file)
+and [Flash startup and picture follow-ups](../docs/NEMOCHONK.md#flash-startup-and-picture-follow-ups).
 
 What can be pinned, by RAM (Windows' budget rule; the machine report gives the real figures):
 

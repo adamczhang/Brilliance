@@ -232,9 +232,8 @@ public:
     const std::string& job() const { return job_; }
     const CtlLayout& layout() const { return lay_; }
     /* A model's own section inside a job that serves for longer than the model (session.h): pins
-     * stay in the job's one ledger, in this process's row. `held`: what this process had pinned for
-     * its other models when the load began. `job` must outlive this. */
-    void set_home(Ctl* job, int64_t held = 0) { home_ = job; held_ = held; }
+     * stay in the job's one ledger, in this process's row. `job` must outlive this. */
+    void set_home(Ctl* job) { home_ = job; }
     Ctl* home() const { return home_; }
 
     CtlHeader*  header() const;
@@ -311,9 +310,10 @@ public:
      * mailbox sections (ppc3: each process that registers a section is charged for it once, so the
      * job counts it once a rank); it is added to `mine.pinned_now` (do not include it there too)
      * and, once admitted, reserved in the job ledger, where the device layer's pins (which do not
-     * see libr4d's registrations) join it. In a session, `held` (set_home) joins `pinned_now`, and
-     * what processes outside the session have pinned comes off the job's limit. RAD_OK when admitted; RAD_E_NOMEM with `out->why` on
-     * every rank when refused. */
+     * see libr4d's registrations) join it. In a session, this process's live ledger pins of other
+     * models join the planned charges in `pinned_now`, and what
+     * processes outside the session have pinned comes off the job's limit. RAD_OK when admitted;
+     * RAD_E_NOMEM with `out->why` on every rank when refused. */
     int agree_pins(const RankPlan& mine, int64_t mailbox_bytes, JobAdmitOut* out);
 
     /* ---- the job pin ledger (audit 7). This rank reserves `bytes` against the job limit before a
@@ -347,7 +347,6 @@ private:
     char*       base_ = nullptr;
     int         rank_ = -1, world_ = 0;
     bool        owner_ = false;
-    int64_t     held_ = 0;
     bool        agree_bounded_ = true;
     Ctl*        home_ = nullptr;      /* whose ledger counts this process's pins; null: this one's */
     std::string job_;

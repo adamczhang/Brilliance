@@ -506,6 +506,8 @@ struct FakePC : IPrefixCache {
     int64_t drafter_floor = -1;  /* set_drafter_floor's last value, -1 never called */
     int32_t next_slot = 0;
     int32_t reserved = 0;
+    mutable size_t restore_holds = 0;
+    size_t save_holds = 0;
     int64_t evicted = 0, ckpt_evicted = 0;
     int64_t held = 0;            /* what the cache would report holding now */
     int64_t interval = 256;
@@ -620,6 +622,7 @@ struct FakePC : IPrefixCache {
                         if ((int64_t)b.size() > a / 16) b.resize((size_t)(a / 16));
             }
         }
+        if (out && h.checkpoint_slot >= 0) ++restore_holds;
         return h;
     }
     /* What probe() (the throughput policy's queue score) reports per request id: the attention
@@ -715,19 +718,33 @@ struct FakePC : IPrefixCache {
     int64_t begin_step_calls = 0;
     int64_t reset_calls = 0;
     int64_t begin_steps_at_reset = -1;
-    void begin_step() override { ++begin_step_calls; }
+    void step_holds(size_t* handed, size_t* saves) const override {
+        if (handed) *handed = restore_holds;
+        if (saves) *saves = save_holds;
+    }
+    void begin_step_keep(size_t handed, size_t saves) override {
+        ++begin_step_calls;
+        restore_holds = std::min(restore_holds, handed);
+        save_holds = std::min(save_holds, saves);
+    }
+    void begin_step() override { begin_step_keep(0, 0); }
     int64_t reset() override {
         ++reset_calls;
         begin_steps_at_reset = begin_step_calls;
         return 0;
     }
-    void commit_checkpoint(const Request&, int64_t pos) override { committed.push_back(pos); }
+    void commit_checkpoint(const Request&, int64_t pos) override {
+        if (save_holds) --save_holds;
+        committed.push_back(pos);
+    }
     std::vector<std::pair<uint64_t, int64_t>> aborted_checkpoints;
     void abort_checkpoint(const Request& req, int64_t pos) override {
+        if (save_holds) --save_holds;
         aborted_checkpoints.emplace_back(req.id, pos);
     }
     int reserve_checkpoint(const Request&, int64_t, int32_t* slot_out) override {
         ++reserved;
+        ++save_holds;
         *slot_out = next_slot++;
         return RAD_OK;
     }

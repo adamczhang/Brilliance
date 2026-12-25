@@ -130,7 +130,7 @@ def typed_answers(specs, supplied, workspace):
             if (relative.anchor or ".." in relative.parts or ":" in value or not relative.parts
                     or any(part.endswith((" ", ".")) for part in relative.parts)):
                 raise ValueError(f"Choose a relative file within the reviewed working folder for {key}.")
-            path = checked_path(workspace, *relative.parts)
+            path = checked_path(workspace, *relative.parts, cloud_workspace=workspace)
             raw, content = read_input(path, MAX_FILE)
             files.append(InputFile(key, path, hashlib.sha256(raw).hexdigest(), content))
             replacements[key] = content
@@ -213,11 +213,8 @@ def reviewed_extensions(recipe, settings):
             builtin = CATALOG.get(key)
             if builtin is None:
                 raise ValueError(f"Extension {name} is unavailable in this Goose runtime.")
-            if builtin[2] == "cli":
-                cli = settings.extensions.full_cli()
-                if cli is None or not cli.is_file():
-                    raise ValueError(f"Extension {name} needs the packaged Goose CLI.")
-                spec.update(type="stdio", cmd=str(cli), args=["mcp", key], bundled=True)
+            if builtin[2] == "native":
+                spec.update(settings.extensions.native_command(key), bundled=True)
             else:
                 spec["type"] = "platform"
         elif kind == "stdio":
@@ -273,7 +270,7 @@ class BoundRecipe:
 
 def folder_identity(folder):
     try:
-        if folder is None or not folder.is_dir() or checked_path(folder) != folder:
+        if folder is None or not folder.is_dir() or checked_path(folder, cloud_workspace=folder) != folder:
             raise ValueError()
         stat = folder.stat()
         return stat.st_dev, stat.st_ino
@@ -530,6 +527,7 @@ class RecipeRuns:
             consent = secrets.token_hex(16)
             review.stage, review.bound, review.consent = "bound", bound, consent
         return {"consent": consent, "title": recipe["title"], "provider": selection.provider, "model": selection.model,
+                "provider_label": provider.get("label") or selection.provider,
                 "external": not selection.local, "definition": recipe,
                 "workspace": str(workspace or self.chat.stores.chat_root(review.chat_id, "workspace")),
                 "new_workspace": workspace is None, "extensions": native,
@@ -540,9 +538,12 @@ class RecipeRuns:
         self.app.recipes.lookup(review.identifier, expected_digest=bound.digest)
         if bound.workspace is not None and folder_identity(bound.workspace) != bound.folder_identity:
             raise ValueError("The working folder changed. Review it again.")
-        for item in (*bound.files, *child_files(bound.children).values()):
+        # Child recipes live in the private store, outside workspace policy.
+        for item, workspace in ([(file, bound.workspace) for file in bound.files] +
+                                [(file, None) for file in child_files(bound.children).values()]):
             try:
-                raw, _ = read_input(checked_path(item.path.parent, item.path.name), MAX_FILE)
+                path = checked_path(item.path.parent, item.path.name, cloud_workspace=workspace)
+                raw, _ = read_input(path, MAX_FILE)
             except (OSError, ValueError) as error:
                 raise ValueError(f"Referenced input {item.label} is unavailable. Review it again.") from error
             if hashlib.sha256(raw).hexdigest() != item.digest:

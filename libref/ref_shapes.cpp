@@ -1381,6 +1381,11 @@ SHAPE_FN(quant_act_i8g) { return quant_act_g_shape(p, n_p, operand, "quant_act_i
 
 SHAPE_FN(quant_act_fp8) { return quant_act_g_shape(p, n_p, operand, "quant_act_fp8", (uint32_t)RAD_F8E4M3, out); }
 
+SHAPE_FN(quant_act_fp8_token) {
+    if (G("group") != 128 || G("n") % 128 || act_dt(p, n_p) != RAD_BF16) return RAD_E_UNSUPPORTED;
+    return quant_act_g_shape(p, n_p, operand, "quant_act_fp8_token", (uint32_t)RAD_F8E4M3, out);
+}
+
 SHAPE_FN(quant_cols_fp8) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n");

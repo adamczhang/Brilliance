@@ -155,6 +155,7 @@ class ChatHistory:
                                                str(session.selected_workspace) if session.selected_workspace else None,
                                                session.locator, session.messages, expected_generation=session.generation,
                                                title=title, provider=session.provider, local=session.local,
+                                               mode=session.mode, effort=session.effort,
                                                workspace_id=session.workspace_id, working_folder=str(session.workspace))
                         session.generation += 1
                     session.title = title

@@ -129,6 +129,55 @@ class FailureCauseTests(unittest.TestCase):
         self.assertIn("5.95 GiB", result["summary"])
         self.assertIsNone(explain("I example\n" + row))
 
+    def test_windows_commit_refusal_and_reading_failure(self):
+        plan = ("process-per-card: planned Windows commit 191.86 GiB across ranks (host pools, stores and tables "
+                "69.40 GiB, staging or pending pins 12.00 GiB, hipMalloc pools 110.46 GiB). Available system commit ")
+        hint = "\nE process-per-card: rank 2 stopped: out of memory"
+        self.assertEqual(explain(hint)["cause"], "memory")
+        self.assertEqual(explain("I " + plan + "220.24 GiB" + hint)["cause"], "memory")
+        result = explain("E " + plan + "177.22 GiB. Stopped before allocating the pools." + hint)
+        self.assertEqual(result["cause"], "commit")
+        self.assertIn("191.86 GiB", result["summary"])
+        self.assertIn("177.22 GiB", result["summary"])
+        self.assertIn("page file", result["next"])
+        result = explain("E " + plan + "unknown. Stopped before allocating the pools." + hint)
+        self.assertIn("could not be read", result["summary"])
+        self.assertNotIn("page file", result["next"])
+
+    def test_ppc_memory_limits_and_staging(self):
+        incomplete = "E load: 76983 staged weight(s) were never delivered; the model cannot run"
+        self.assertEqual(explain(incomplete)["cause"], "incomplete-load")
+        for cause, line in (
+                ("host-ram", "the 4 ranks together need 120.00 GiB of host memory"),
+                ("pin-cap", "rank 2 would pin 20.00 GiB beside the 3.00 GiB it holds"),
+                ("pin-cap", "the job would pin 80.00 GiB, over the 76.00 GiB job limit"),
+                ("memory-reading", "the machine's available memory could not be read")):
+            self.assertEqual(explain("E process-per-card: the job does not fit: process-per-card: " + line)["cause"],
+                             cause)
+        staging = ("E[2] load: no 64.00 MiB pinned staging window (the load needs 8). At failure: "
+                   "available RAM 15.00 GiB, available Windows commit 0.10 GiB of 288.00 GiB")
+        self.assertEqual(explain(staging + "\n" + incomplete)["cause"], "staging")
+        for error in ("CreateFileMapping: Windows error 1455", "CreateFileMapping failed (error 1455)"):
+            result = explain("E " + error + "\n" + staging)
+            self.assertEqual(result["cause"], "commit")
+            self.assertIn("1455", result["summary"])
+        self.assertEqual(explain("E error 14550\n" + staging)["cause"], "staging")
+
+    def test_allocation_errors_can_mention_vram_without_running_out_of_it(self):
+        pin = ("E rad_dev_alloc(64.00 MiB pinned): out of memory. Now 10.00 GiB of RAM is available "
+               "and 2.00 GiB of commit (RAM + page file, which this process's VRAM is charged to as well)")
+        card = ("E rad_dev_alloc(512.00 MiB): out of memory, though the card had room for it. "
+                "Now 0.25 GiB of commit is available")
+        self.assertEqual(explain(pin)["cause"], "pin")
+        self.assertEqual(explain(card)["cause"], "allocation")
+        for error in (pin, card):
+            self.assertEqual(explain(error + ": commit is what ran short")["cause"], "commit")
+        self.assertEqual(explain("E hipHostRegister: hipErrorOutOfMemory")["cause"], "pin")
+        self.assertEqual(explain("E hipMalloc: hipErrorOutOfMemory")["cause"], "vram")
+        self.assertEqual(explain("E rad_dev_alloc: hipErrorOutOfMemory")["cause"], "memory")
+        self.assertEqual(explain("E rad_dev_alloc(4.00 GiB) on card 0: the driver has 1.00 GiB left to give "
+                                 "on it")["cause"], "vram")
+
     def test_a_missing_plugin_is_named(self):
         """plugload-2612: serve.ps1's plugin checks and the engine's plugin refusals name the plugin."""
         cases = [
@@ -253,6 +302,32 @@ class LoadStatusTests(unittest.TestCase):
         status = app.status()
         self.assertEqual(status["cause"]["cause"], "vram")
         self.assertEqual(status["message"], "The server exited. See the server log.")
+
+    def test_only_current_failed_launch_includes_redacted_follower_errors(self):
+        app = self.dashboard()
+        app.process, app.stage, app.key = None, "failed", "fixture-key"
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder)
+            server = run / "server.log"
+            app.logs = (run / "launcher.log", server)
+            server.write_text("E process-per-card: rank 2 stopped: out of memory\n", encoding="utf-8")
+            (run / "other.rank1.log").write_text("E Windows error 1455", encoding="utf-8")
+            self.assertEqual(app.status()["cause"]["cause"], "memory")
+            follower = run / "server.rank2.log"
+            follower.write_text("I unrelated details\nE load: no 64.00 MiB pinned staging window "
+                                "(the load needs 8); free host memory fixture-key\n"
+                                "E process-per-card: rank 2 stopped: out of memory\n", encoding="utf-8")
+            status = app.status()
+            self.assertEqual(status["cause"]["cause"], "staging")
+            self.assertIn("server.rank2.log", status["cause"]["line"])
+            self.assertNotIn("fixture-key", status["cause"]["line"])
+            self.assertIn("[redacted]", status["log"])
+            self.assertNotIn("unrelated details", status["log"])
+            server.unlink()
+            self.assertEqual(app.status()["cause"]["cause"], "staging")
+            self.assertEqual(app.recent_logs(app.logs, app.key, app.generation, False), ("", None))
+            server.write_text("E CreateFileMapping: Windows error 1455\n", encoding="utf-8")
+            self.assertEqual(app.status()["cause"]["cause"], "commit")
 
 
 def fixture_profile(name, repo, file, tp, extra=""):

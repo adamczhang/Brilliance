@@ -94,7 +94,6 @@ param(
   [string]$GooseAcp = '',
   [string]$GooseLicense = '',
   [string]$BetterBenchDir = '',
-  [string]$GooseServerArchive = '',
   [ValidateSet('Default', 'Fast', 'Store')][string]$ZipCompression = 'Default'
 )
 
@@ -107,12 +106,9 @@ $toolchain = Join-Path $repo '.toolchain\toolchain.json'
 if (-not $WebView2Sdk) { $WebView2Sdk = Join-Path $repo '.toolchain\webview2' }
 if (-not $GooseAcp) { $GooseAcp = Join-Path $repo '.toolchain\goose\goose-acp.exe' }
 if (-not $GooseLicense) { $GooseLicense = Join-Path (Split-Path -Parent $GooseAcp) 'LICENSE.txt' }
-$vendorPins = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'tools\accepted-vendor-paths.json')) | ConvertFrom-Json
-$gooseServer = $vendorPins.'Goose CLI 1.62.0'.'tools/goose/goose.exe'
-if (-not $GooseServerArchive) { $GooseServerArchive = Join-Path $repo ".toolchain\goose\$($gooseServer.archive)" }
 if (-not $BetterBenchDir) { $BetterBenchDir = Join-Path (Split-Path -Parent $repo) 'BetterBench' }
 $BetterBenchDir = (Resolve-Path -LiteralPath $BetterBenchDir).Path
-foreach ($inputPath in $GooseAcp, $GooseLicense, $GooseServerArchive, (Join-Path $WebView2Sdk 'LICENSE.txt'), (Join-Path $WebView2Sdk 'NOTICE.txt')) {
+foreach ($inputPath in $GooseAcp, $GooseLicense, (Join-Path $WebView2Sdk 'LICENSE.txt'), (Join-Path $WebView2Sdk 'NOTICE.txt')) {
   if (-not (Test-Path -LiteralPath $inputPath -PathType Leaf)) {
     throw "Dashboard packaging input is missing: $inputPath. See win/app/README.md for the pinned local inputs."
   }
@@ -122,12 +118,6 @@ $licenseHash = (Get-FileHash -LiteralPath $GooseLicense -Algorithm SHA256).Hash
 if ($gooseHash -ne '453eacd3b61f49ab3734d4e0c69a92912ab75a26984a077536be52d53415ebfc' -or
     $licenseHash -ne '44459b86c2e96fdbfd8a6b5c33d30d4b04b5293fcb2ec96fe4dcc4e0f90b8962') {
   throw 'The Goose ACP executable or license is not the pinned v1.62.0 Windows x64 input.'
-}
-$serverZip = Get-Item -LiteralPath $GooseServerArchive
-if ($serverZip.Length -ne $gooseServer.archive_bytes -or
-    (Get-FileHash -LiteralPath $serverZip.FullName -Algorithm SHA256).Hash -ne $gooseServer.archive_sha256 -or
-    $licenseHash -ne $gooseServer.license_sha256) {
-  throw 'The Goose CLI archive or license is not the pinned v1.62.0 Windows x64 input.'
 }
 $BuildDir = (Resolve-Path $BuildDir).Path
 $cache = Join-Path $BuildDir 'CMakeCache.txt'
@@ -339,9 +329,10 @@ New-Item -ItemType Directory -Force $dashboardDir | Out-Null
 foreach ($file in 'dashboard.py', 'model_plugins.py', 'catalog.py', 'repo_aliases.py', 'model_scan.py', 'goose_chat.py', 'goose_settings.py', 'goose_keyring.py', 'attachments.py',
                   'goose_extensions.py', 'goose_computer_use.py', 'goose_providers_settings.py', 'goose_settings_forms.js', 'goose_settings_forms.css',
                   'history.py', 'goose_acp.py', 'goose_events.py', 'goose_sessions_store.py',
+                  'goose_cron.py', 'goose_schedule_store.py', 'goose_scheduled_run.py',
                   'goose_scheduler_runtime.py', 'goose_scheduler_relay.py',
                   'goose_runtime_contract.py', 'goose_context.py', 'goose_models.py', 'goose_tools.py', 'goose_recipes.py', 'goose_recipe_runs.py', 'goose_schedules.py',
-                  'user_data.py', 'updates.py',
+                  'user_data.py', 'updates.py', 'goose_native_mcp.py', 'goose_memory.py', 'goose_tutorial.py',
                   'goose_history.py', 'goose_session_transfer.py', 'goose_history.js', 'goose_history.css',
                   'goose_composer.py', 'goose_file_refs.py', 'goose_composer.js', 'goose_composer.css',
                   'goose_conversation.py', 'goose_conversation.js', 'goose_conversation.css', 'goose_media_store.py',
@@ -382,20 +373,11 @@ $gooseDir = Join-Path $stage 'tools\goose'
 New-Item -ItemType Directory -Force $gooseDir | Out-Null
 Copy-Item -LiteralPath $GooseAcp -Destination (Join-Path $gooseDir 'goose-acp.exe')
 Copy-Item -LiteralPath $GooseLicense -Destination (Join-Path $gooseDir 'LICENSE.txt')
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$gooseZip = [IO.Compression.ZipFile]::OpenRead($serverZip.FullName)
-try {
-  $zipEntry = $gooseZip.GetEntry($gooseServer.entry)
-  if (-not $zipEntry) { throw 'The pinned Goose archive is missing goose.exe.' }
-  $serverExe = Join-Path $gooseDir 'goose.exe'
-  [IO.Compression.ZipFileExtensions]::ExtractToFile($zipEntry, $serverExe)
-  if ((Get-FileHash -LiteralPath $serverExe -Algorithm SHA256).Hash -ne $gooseServer.sha256) {
-    throw 'The extracted Goose CLI does not match its executable pin.'
-  }
-} finally {
-  $gooseZip.Dispose()
-}
-foreach ($dll in $gooseServer.dlls) {
+# Earlier updaters require tools/goose/goose.exe. It is a tiny notice stub,
+# never the full CLI and never a downloader.
+$gooseLauncher = Join-Path $gooseDir 'goose.exe'
+Copy-Item -LiteralPath (Join-Path $desktopBuild 'bin\goose.exe') -Destination $gooseLauncher
+foreach ($dll in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
   Copy-Item -LiteralPath (Join-Path $bin $dll) -Destination $gooseDir
 }
 New-Item -ItemType Directory -Force (Join-Path $stage 'user') | Out-Null
@@ -445,7 +427,8 @@ foreach ($item in Get-ChildItem -LiteralPath $stageProfiles -Recurse -Force) {
 # EVERY DLL A PACKAGED MODULE IMPORTS IS IN THE PACKAGE OR IN WINDOWS. Delay-loaded imports are left
 # out: a plugin's delay-load of brilliance_host.dll is bound to the running exe by the hook.
 $readobj = Join-Path (Split-Path (Get-Command clang++).Source) 'llvm-readobj.exe'
-$mods = $engineModules + @((Get-Item -LiteralPath (Join-Path $stage 'Brilliance Desktop.exe')),
+$mods = $engineModules + @((Get-Item -LiteralPath $gooseLauncher),
+                           (Get-Item -LiteralPath (Join-Path $stage 'Brilliance Desktop.exe')),
                            (Get-Item -LiteralPath (Join-Path $bin 'BrillianceDashboard.exe')),
                            (Get-Item -LiteralPath (Join-Path $bin 'WebView2Loader.dll')))
 if ($hip) { $mods += @(Get-ChildItem -LiteralPath $rt -File | Where-Object { $_.Extension -in '.dll','.exe' }) }
@@ -495,9 +478,9 @@ $manifest = [ordered]@{
   ffmpeg         = [ordered]@{ archive = $ffFile; sha256 = $ffSha }
   betterbench    = $betterbench
   goose_scheduler = [ordered]@{
-    source = $gooseServer.source
-    archive = $gooseServer.archive
-    archive_sha256 = $gooseServer.archive_sha256
+    delivery = 'bundled-acp'
+    runtime = 'native-acp'
+    launcher_sha256 = $files.'tools/goose/goose.exe'
   }
   hip_runtime    = $hipv
   driver_on_build_machine = $drv

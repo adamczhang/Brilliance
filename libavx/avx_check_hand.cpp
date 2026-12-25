@@ -5377,6 +5377,53 @@ void mqa_sparse_fp8_cases(std::vector<Hand>& hs) {
      .pi("M", 2).pi("heads", 2).pi("head_dim", 4).pi("block_size", 4)
      .pf("scale", 0.0009765625).ps("dtype", "bf16").ps("kv_dtype", "bf16");
     hs.push_back(std::move(r));
+
+    /* Optional fused o_q/o_scale epilogue (operands 5, 6): width-128 Hadamard rotation and
+     * per-128 int8 codes of `out`, byte-identical to a separate had_quant_act_i8g. Both plugin
+     * copies must write these buffers; a kernel that ignored them fails on these outputs. */
+    {
+        const int64_t M = 2, H = 2, D = 256, bs = 4, pages = 2, S = 3;
+        Hand f("fused o_q/o_scale, group 128", "mqa_attn_sparse", 2e-5);
+        f.df(RAD_BF16, { M, H, D }, 901, 0.2f)
+         .df(RAD_BF16, { pages, 1, bs, 2 * D }, 902, 0.5f)
+         .dense(RAD_I32, { M, S }, [](int64_t i) {
+             const int64_t v[] = { 0, 2, 5, 3, 1, -1 }; return (float)v[i];
+         })
+         .idx({ 3, 2 })
+         .z(RAD_BF16, { M, H, D })
+         .z(RAD_I8, { M, H * D })
+         .z(RAD_F32, { M, H * (D / 128) })
+         .pi("M", M).pi("heads", H).pi("head_dim", D).pi("block_size", bs)
+         .pf("scale", 0.0625).ps("dtype", "bf16").ps("kv_dtype", "bf16");
+        hs.push_back(std::move(f));
+    }
+}
+
+/* gdp_chunk's decay floor under both parameter names: KTQ sends canonical `lower_bound`, Nano's
+ * older callers send the compatible alias `decay_lower_bound`. Both must select the same -20
+ * clamp, so the state kept from a large initial value agrees between libref and libavx. */
+void gdp_decay_alias_cases(std::vector<Hand>& hs) {
+    const int64_t H = 1, K = 16, V = 8, n = 1, T = 1, S = 1;
+    for (const char* key : { "lower_bound", "decay_lower_bound" }) {
+        Hand h(key, "gdp_chunk", 1e-5);
+        h.df(RAD_BF16, { T, H, K }, 911, 0.25f)
+         .df(RAD_BF16, { T, H, n, K }, 912, 0.25f)
+         .df(RAD_BF16, { T, H, n, V }, 913, 0.25f)
+         .fc(RAD_BF16, { T, H }, 4.0f)
+         .fc(RAD_BF16, { T, H, n }, 0.5f)
+         .fc(RAD_F32, { H }, 2.5f)
+         .fc(RAD_F32, { H }, 0.0f)
+         .fc(RAD_F32, { S, H, V, K }, 1e9f, true)
+         .fc(RAD_I32, { 1, 1 }, 0.0f)
+         .idx({ 0, T })
+         .idx({ 1 })
+         .z(RAD_BF16, { T, H, V })
+         .pi("M", T).pi("heads", H).pi("head_k", K).pi("head_v", V)
+         .pi("householder", n).pi("chunk", 64)
+         .pf("scale", 0.25).pf("l2_eps", 1e-6).pf(key, -20.0)
+         .ps("dtype", "bf16");
+        hs.push_back(std::move(h));
+    }
 }
 
 }  // namespace
@@ -5913,6 +5960,7 @@ bool hand_cases(const Check& ck) {
     mla_latent_cases(hs);
     mla_sparse_i8_cases(hs);
     mqa_sparse_fp8_cases(hs);
+    gdp_decay_alias_cases(hs);
     format_cases(hs);
     anchor_cases(hs);
     gdn_tree_cases(hs);

@@ -22,6 +22,7 @@
  * objects; issue-ahead's three release kinds are carried; POST rides the next record). */
 #include "engine_priv.h"
 #include "gen/replica.h"
+#include "ppc/auto.h"
 #include "ppc/ctl.h"
 #include "ppc/job.h"
 #include "ppc/advise.h"
@@ -206,16 +207,12 @@ static uint64_t ppc_config_seed(const Config& c) {
     return h;
 }
 
-/* The same facts in parts, so that a job whose ranks disagree says about what. An environment variable
- * falls into one of kEnvParts by its name, and each rank names its own in a part that differs, never
- * their values. */
-struct ConfigParts {
-    static constexpr int kEnvParts = 64;
-    uint64_t model = 0, sizes = 0, settings = 0, env[kEnvParts] = {};
-    bool operator==(const ConfigParts&) const = default;
-};
+namespace ppc {
 
-static ConfigParts ppc_config_parts(const Config& c, std::vector<std::string>* names) {
+/* The same facts in parts, so that a job whose ranks disagree says about what. An environment variable
+ * falls into one of kEnvParts by its folded name, and each rank names its own in a part that differs,
+ * never their values. */
+ConfigParts ppc_config_parts(const Config& c, std::vector<std::string>* names) {
     ConfigParts p;
     p.model = ppc::fnv1a(c.model.data(), c.model.size());
     p.sizes = ppc_config_seed(c);
@@ -225,13 +222,14 @@ static ConfigParts ppc_config_parts(const Config& c, std::vector<std::string>* n
 #if defined(_WIN32)
     char* const block = GetEnvironmentStringsA();
     for (const char* e = block; e && *e; e += std::strlen(e) + 1) {
-        const std::string s = e;
-        const bool ours = !s.compare(0, 9, "RADIANCE_") || !s.compare(0, 4, "R4D_") ||
-                          !s.compare(0, 11, "BRILLIANCE_");
-        if (!ours) continue;
+        std::string s = e;
+        fold_env_name(s);
+        const bool ours = s.starts_with("RADIANCE_") || s.starts_with("R4D_") ||
+                          s.starts_with("BRILLIANCE_");
+        if (!ours || s.starts_with("BRILLIANCE_SERVER_API_KEY=")) continue;
         /* Per rank by design. */
-        if (!s.compare(0, 19, "BRILLIANCE_PPC_RANK") || !s.compare(0, 14, "BRILLIANCE_VMM") ||
-            !s.compare(0, 18, "BRILLIANCE_PPC_LOG") || !s.compare(0, 19, "BRILLIANCE_STOP_LOG"))
+        if (s.starts_with("BRILLIANCE_PPC_RANK") || s.starts_with("BRILLIANCE_VMM") ||
+            s.starts_with("BRILLIANCE_PPC_LOG") || s.starts_with("BRILLIANCE_STOP_LOG"))
             continue;
         env.push_back(s);
     }
@@ -247,14 +245,16 @@ static ConfigParts ppc_config_parts(const Config& c, std::vector<std::string>* n
     return p;
 }
 
+}  /* namespace ppc */
+
 int Engine::ppc_agree_config() {
     std::vector<std::string> names;
-    const ConfigParts mine = ppc_config_parts(cfg_, &names);
-    std::vector<ConfigParts> all((size_t)cfg_.tp);
+    const ppc::ConfigParts mine = ppc::ppc_config_parts(cfg_, &names);
+    std::vector<ppc::ConfigParts> all((size_t)cfg_.tp);
     /* A rank that left is that rank's story: nothing here says the settings differ. */
     RAD_TRY(ppc_->agree_all("ident.config", &mine, sizeof mine, all.data()));
     for (size_t r = 1; r < all.size(); ++r) {
-        const ConfigParts &a = all[0], &b = all[r];
+        const ppc::ConfigParts &a = all[0], &b = all[r];
         if (a == b) continue;
         std::string what, vars;
         auto add = [&](const std::string& s) { what += (what.empty() ? "" : "; ") + s; };
@@ -262,7 +262,7 @@ int Engine::ppc_agree_config() {
         else if (a.sizes != b.sizes) add("tp, the context, the batch, drafting or the cache");
         if (a.settings != b.settings) add("the model's settings in the configuration file");
         bool env = false;
-        for (int i = 0; i < ConfigParts::kEnvParts; ++i) {
+        for (int i = 0; i < ppc::ConfigParts::kEnvParts; ++i) {
             if (a.env[i] == b.env[i]) continue;
             env = true;
             if (!names[(size_t)i].empty()) vars += (vars.empty() ? "" : ", ") + names[(size_t)i];

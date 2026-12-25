@@ -7,6 +7,10 @@ NOTICE.radiance, LICENSE.llama-cpp and THIRD_PARTY.md document the sources,
 including MIT-licensed ggml code. The upstream module version strings can differ
 from the tag.
 
+Windows keeps the stock Qwen4 prefill ordering checks in `qwen4exp_gguf.cpp`.
+Use serial prefill for an interior checkpoint. A failed lane change or join
+fails the step. Keep `tests/qwen4_gguf_pipeline_test.cpp` when updating the port.
+
 ## Windows intake, 2026-12-20
 
 The v0.1.4 delta adds Q2_0, IQ2_XS and IQ3_XXS Flash-Next pack support.

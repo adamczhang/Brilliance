@@ -21,6 +21,7 @@ Codebook: **mad** (computed 16-bit hash codebook on the int8 grid, no lookup tab
 | `embed_ktqi_gather` / `ref_embed_ktqi` | `embed_ktqi` | device / host | Gathers token embeddings from a KTQ trellis table (natural or R16 row order). |
 | `embed_tq_gather` / `ref_embed_tq` | `embed_tq` | device / host | Gathers token embeddings from a table-quantized `fwht128` table. |
 | `host_embed_lookup_packed` | `embed_lookup_packed` | host | Serves per-row lossless Huffman packed host lookup tables (`ktq_hpack`: `i8`/`fp8_e4m3` + scale or bit-exact `bf16`) with zero VRAM. |
+| `host_embed_lookup_eblock` | `embed_lookup_eblock` | host | Serves lossless block-packed BF16 tables (`ktq_eblock`) in place from the mapped container: reads the 2 KiB blocks of a call in parallel, each once, checks every block, and reads ahead for the ids of a later call. Zero VRAM. |
 
 - **INT8 VERIFY (`int8_verify`):** Selected per model by the architecture plugin (`common/ktq_arch/ktq_kernel_opts.h`). When enabled on `mad` + `a8g128` launches of 17 to 128 rows (speculative verify and short prefill), `ktqi_dense` runs `nt_pass_i8` (int8 WMMA over `ktqi_actq` planes from 17 rows upward) instead of the FP16 row (`qwen4_ktq` and `bailing_ktq` default to `on`; `qwen35_ktq`, `gemma4_ktq`, `ricursive_ktq`, and `nemotron35_embed_ktq` enable it automatically up to `5.10 bpw`; other plugins default to `off`).
 - **Codebook and activation validation:** Only codebook `mad` is accepted; any other codebook fails load by name (`RAD_E_DTYPE` / `RAD_E_FORMAT`). Per-weight activation modes come from `ktq.act.<weight>` (`common/ktqimport/include/ktq_act.h`: `f16`, `a8t`, `a8g<N>` with `N` a multiple of 128); unknown values are refused. `rows.c` enforces `K >= 128`, `N >= 128` (`N >= 256` on `gate_up`), 16-byte AQ width padding, and 2 GiB `buffer_rsrc` bounds.
@@ -62,6 +63,7 @@ Key MoE behaviors:
 | `moe-i8-wide-mult` | int | `16` | `0..1024` | `KTQI_MOE_I8_WIDE` | Enable wide `rw = 64` prefill `I8` tiles at `T >= mult * n_expert` (`0` disables). |
 | `moe-ksn` | enum | `auto` | `auto`, `1`, `2`, `4`, `8` | `KTQI_MOE_KSN` | Force MoE decode K-split slice count (`1` disables K-split). |
 | `moe-shared-suh` | enum | `auto` | `auto`, `on`, `off` | `KTQI_MOE_SHARED_SUH` | Auto-detect layer-shared `suh == suh1` on MoE I8 prefill. |
+| `engram-placement` | enum | `auto` | `auto`, `disk` | `RADIANCE_KTQ_EBLOCK_PLACEMENT` | Windows reads packed Engram blocks from the mapped container. Whole-table locking is refused to keep pinned memory within the engine budget. |
 
 Additional process-level tuning env vars: `KTQI_MOE_FORM=decode|prefill` (legacy alias `EXL3I_MOE_FORM`) forces decode or prefill unit form for tests and benchmarks; `KTQI_MOE_BM128_MULT=N` (default `64`, `0` disables) controls the `BM = 128` I8 down prefill threshold. See [docs/ENVIRONMENT.md](../../docs/ENVIRONMENT.md) for the complete table.
 

@@ -65,6 +65,7 @@ function showWorkspace(event) {
   const active = workspaces.find((view) => view.id === name) || workspaces[0];
   const focusedView = document.activeElement?.closest(".view");
   for (const view of workspaces) view.hidden = view !== active;
+  if (active.id === "models" && !runningRoute) revealCatalogSelection();
   for (const link of nav) {
     if (link.hash === `#${active.id}`) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
@@ -322,6 +323,17 @@ function displayTitle(item) {
   return others.some((other) => variantTitle(other) === label) ? `${label} (${countOf(gpusOf(item), "GPU")})` : label;
 }
 
+function revealCatalogSelection() {
+  const list = $("model-list");
+  const row = list.querySelector('[aria-pressed="true"]');
+  if (!row || !list.clientHeight) return;
+  // Scroll only the list. The detail pane and page keep their positions.
+  const bounds = list.getBoundingClientRect();
+  const selected = row.getBoundingClientRect();
+  if (selected.top < bounds.top) list.scrollTop += selected.top - bounds.top;
+  else if (selected.bottom > bounds.bottom) list.scrollTop += selected.bottom - bounds.bottom;
+}
+
 function updateSelection() {
   const item = visibleSelection();
   const model = item?.entries[0];
@@ -364,7 +376,7 @@ function updateSelection() {
   $("profile-summary").textContent = item ? [model.capability, countOf(tp, "GPU"), where,
     $("preset-picker").hidden && path ? displayTitle(item) : ""].filter(Boolean).join(" · ") :
     file ? "Choose a preset or use this file without one." : "Choose a model from the library or open a .rad file.";
-  if (item?.profile_warning) append($("profile-summary"), "strong", " " + item.profile_warning);
+  if (item?.profile_warning) append($("profile-summary"), "strong", " · " + item.profile_warning);
   showNote($("profile-note"), community ? null : item?.note);
   $("file-summary").textContent = manualNative && !manual ? "Browse or paste a path" :
     community ? "Hugging Face" : manual ? "Selected file" : detected ? "Detected" : "Not downloaded";
@@ -377,11 +389,14 @@ function updateSelection() {
     const source = modelSource(item);
     if (source && !source.unavailable) link($("source-links"), "Model files on Hugging Face ↗", source.url);
   }
-  for (const row of $("model-list").querySelectorAll("button")) {
+  const list = $("model-list");
+  const previous = list.querySelector('[aria-pressed="true"]');
+  for (const row of list.querySelectorAll("button")) {
     if (row.dataset.file) row.setAttribute("aria-pressed", String(pathKey(row.dataset.file) ===
       pathKey(state.localChoice || manual || detected || "")));
     else if (row.dataset.profile) row.setAttribute("aria-pressed", String(row.dataset.profile === item?.profile));
   }
+  if (previous !== list.querySelector('[aria-pressed="true"]')) revealCatalogSelection();
   updateBusChoices();
   updateButtons();
   renderFirstRun();
@@ -454,7 +469,7 @@ function updateBusChoices() {
     unverified ? "Windows cannot confirm a unique discrete GPU for each selected PCI bus. Check the selection." :
     capacity && capacity < needed ? `${description} This PC reports fewer eligible adapters than the profile requires.` :
     picked.length ? description :
-    `${description} With none picked, Brilliance uses the cards saved in Brilliance settings, or the first discrete GPUs.`;
+    `${description} Automatic uses the cards configured in user\\settings.json, or the first discrete GPUs.`;
   $("automatic-buses").disabled = !$("buses").value.trim();
   const fingerprint = JSON.stringify([adapters, picked]);
   if (host.dataset.devices === fingerprint) return;
@@ -538,6 +553,7 @@ function recordAttempt(title, message, current) {
   if (current) {
     attempt = message;
     showError(startup, message);
+    if (!$("models").hidden) startup.scrollIntoView({ block: "nearest" });
   }
 }
 
@@ -554,7 +570,8 @@ function updateButtons() {
     target && target === verifiedFile && running.model_path && pathKey(resolvedFile) === pathKey(running.model_path) &&
     !needsPatch() && requestedPatch && running.plugin === requestedPatch);
   const options = launchOptions();
-  const before = isRunning && activeSettings(status);
+  const stopping = status?.stage === "stopping";
+  const before = isRunning && !stopping && activeSettings(status);
   const changes = before ? changedSettings(before, options, item.entries[0].defaults) : [];
   const reload = changes.length > 0;
   const switchable = item && running && status.ready && status.can_stop && (!isRunning || reload);
@@ -562,7 +579,7 @@ function updateButtons() {
   const difference = reload ? `Next load · ${changes.join(" · ")}` : "";
   if ($("changes").textContent !== difference) $("changes").textContent = difference;
   $("discard-settings").hidden = !reload || Boolean(before.custom_key && !before.api_auth);
-  $("reset-preset").hidden = reload || !item || state.discover || !(options.buses || options.context ||
+  $("reset-preset").hidden = stopping || reload || !item || state.discover || !(options.buses || options.context ||
     options.parallel || options.engine_port || options.api || options.drafting === "off" || options.plugin);
   const context = options.context || Number(item?.entries[0].defaults["max-model-len"]);
   $("context-summary").textContent = context ? `${context.toLocaleString()} tokens${options.context ? " · custom" : ""}` : "Automatic";
@@ -588,9 +605,12 @@ function updateButtons() {
   const wrongCount = invalidOrder || picked.length > 0 && picked.length !== needed;
   const pipeline = Boolean(item?.pipeline);
   $("start").hidden = !item || review || pipeline;
-  $("start").textContent = reload ? "Reload with changes" : isRunning ? "Running" : title ? (switchable ? "Switch" : "Load") : "Load model";
+  $("start").textContent = stopping && isRunning ? "Stopping…" : reload ? "Reload with changes" :
+    isRunning ? "Running" : title ? (switchable ? "Switch" : "Load") : "Load model";
   $("start").className = isRunning && !reload ? "secondary" : "primary";
-  $("start").title = reload ? `Reload ${title} with changes` : isRunning ? `${displayTitle(item)} is running` : title ? `${switchable ? "Switch to" : "Load"} ${title}` : "";
+  $("start").title = stopping && isRunning ? `Stopping ${displayTitle(item)}` :
+    reload ? `Reload ${title} with changes` : isRunning ? `${displayTitle(item)} is running` :
+    title ? `${switchable ? "Switch to" : "Load"} ${title}` : "";
   $("start").disabled = state.busy || estimatePending || !item || !local || !(status?.can_start || switchable) ||
     wrongCount || pipeline || Boolean(patchBlock);
   $("review-download").hidden = !review || pipeline;
@@ -615,7 +635,7 @@ function updateButtons() {
   $("open-chat").disabled = state.busy;
   $("open-chat").className = status?.ready && !switchable ? "primary" : "secondary";
   $("start").setAttribute("aria-describedby", needsPatch() ? "patch-status" : "load-blocked changes");
-  $("load-blocked").textContent = pipeline ? "This pipeline profile runs on two GPU pairs, and Desktop can't load it. Start it in PowerShell from the Brilliance folder:" :
+  $("load-blocked").textContent = pipeline ? "This pipeline profile runs on two GPU pairs. To start it, run this command in PowerShell from the Brilliance folder." :
     needsPatch() ? "" :
     patchBlock ? patchBlock :
     unavailable ? unavailable :
@@ -623,7 +643,7 @@ function updateButtons() {
     wrongCount ? `This profile runs on ${countOf(needed, "GPU")}. Choose ${countOf(needed, "GPU")} under GPUs, or use automatic selection.` :
     reload && !switchable ? "These settings take effect after you stop and reload the model." :
     reload && before.custom_key && !before.api_auth && options.api && !options.api_auth ?
-      "Reload will stop the current model and use the key reference from settings. Re-enter your custom reference to keep it." :
+      "Reload will use the key reference from user\\settings.json. Re-enter your custom reference to keep it." :
     reload ? "Brilliance checks the changes first, then stops and reloads this model." :
     switchable && local && !review ? `Switching checks ${title} first, then stops ${running.title} before loading it.` :
     switchable && review ? `Stop ${running.title} to download and load this profile.` : "";
@@ -819,8 +839,13 @@ function renderCatalog() {
   const grouped = state.filter === "all";
   const familyOf = (item) => item.family || item.title;
   const sizes = new Map();
+  const recommendedCounts = new Map();
   if (grouped) {
-    for (const item of choices) sizes.set(familyOf(item), (sizes.get(familyOf(item)) || 0) + 1);
+    for (const item of choices) {
+      const family = familyOf(item);
+      sizes.set(family, (sizes.get(family) || 0) + 1);
+      if (item.recommended) recommendedCounts.set(family, (recommendedCounts.get(family) || 0) + 1);
+    }
     choices.sort((a, b) => familyOf(a).localeCompare(familyOf(b), undefined, { sensitivity: "base" }) ||
       Number(b.recommended) - Number(a.recommended) || a.profile.localeCompare(b.profile));
   }
@@ -837,7 +862,12 @@ function renderCatalog() {
     row.setAttribute("aria-pressed", String(state.profile === item.profile));
     const head = append(row, "span", "", "catalog-head");
     if (inGroup) row.classList.add("in-family");
-    append(head, "strong", inGroup ? item.variant || (item.recommended ? "Recommended" : item.title) : item.title);
+    let label = item.title;
+    if (inGroup && item.recommended) {
+      const detail = item.variant || (recommendedCounts.get(family) > 1 ? displayTitle(item) : "");
+      label = detail ? `Recommended · ${detail}` : "Recommended";
+    } else if (inGroup && item.variant) label = item.variant;
+    append(head, "strong", label);
     if (inGroup) row.title = displayTitle(item);
     if (item.profile === STARTER && item.source === "Built-in") append(head, "span", "Start here: small and quick", "start-here");
     fitBadge(head, item.fit);
@@ -890,9 +920,20 @@ $("open-settings").addEventListener("click", async () => {
   }
 });
 settings.addEventListener("close", () => $("open-settings").focus());
+function savingPreference(control) {
+  const focused = document.activeElement === control;
+  control.disabled = true;
+  return () => {
+    control.disabled = false;
+    // Disabling the control blurs it in WebView2. Respect a later Tab or Close.
+    if (focused && document.activeElement === document.body && control.closest("dialog")?.open) {
+      control.focus({ preventScroll: true });
+    }
+  };
+}
 $("keep-running").addEventListener("change", async ({ currentTarget: box }) => {
   const wanted = box.checked;
-  box.disabled = true;
+  const restore = savingPreference(box);
   showError($("settings-status"), "");
   try {
     const saved = await json("/api/preferences/tray", { enabled: wanted });
@@ -904,12 +945,12 @@ $("keep-running").addEventListener("change", async ({ currentTarget: box }) => {
     box.checked = !wanted;
     showError($("settings-status"), errorText(error));
   } finally {
-    box.disabled = false;
+    restore();
   }
 });
 $("show-discover").addEventListener("change", async ({ currentTarget: box }) => {
   const shown = box.checked;
-  box.disabled = true;
+  const restore = savingPreference(box);
   showError($("settings-status"), "");
   try {
     const saved = await json("/api/preferences/discover", { hidden: !shown });
@@ -919,14 +960,14 @@ $("show-discover").addEventListener("change", async ({ currentTarget: box }) => 
     box.checked = !shown;
     showError($("settings-status"), errorText(error));
   } finally {
-    box.disabled = false;
+    restore();
   }
 });
 systemTheme.addEventListener("change", () => { if (theme.value === "system") applyTheme("system"); });
 theme.addEventListener("change", async () => {
   const value = theme.value;
   applyTheme(value);
-  theme.disabled = true;
+  const restore = savingPreference(theme);
   showError($("settings-status"), "");
   try {
     await json("/api/preferences/theme", { theme: value });
@@ -935,7 +976,7 @@ theme.addEventListener("change", async () => {
     applyTheme(savedTheme);
     showError($("settings-status"), errorText(error));
   } finally {
-    theme.disabled = false;
+    restore();
   }
 });
 const welcome = $("welcome");
@@ -969,7 +1010,9 @@ function updateWelcomePrompt(install) {
   $("welcome-copy-status").textContent = "";
 }
 
-function openWelcome() {
+let welcomeOpener;
+function openWelcome(opener = $("open-welcome")) {
+  welcomeOpener = opener;
   if (welcome.open) return;
   $("welcome-document").hidden = true;
   for (const button of welcomeDocs) button.setAttribute("aria-expanded", "false");
@@ -985,12 +1028,12 @@ function closeWelcome() {
 
 function finishWelcome() {
   closeWelcome();
-  $("open-welcome").focus();
+  welcomeOpener.focus();
 }
 
-$("open-welcome").addEventListener("click", openWelcome);
+$("open-welcome").addEventListener("click", () => openWelcome());
 $("open-help").addEventListener("click", () => {
-  openWelcome();
+  openWelcome($("open-help"));
   void openGuide("dashboard", "glossary");
 });
 $("welcome-start").addEventListener("click", () => {
@@ -1003,14 +1046,14 @@ $("welcome-close").addEventListener("click", finishWelcome);
 welcome.addEventListener("cancel", (event) => { event.preventDefault(); finishWelcome(); });
 welcomeHide.addEventListener("change", async () => {
   const hidden = welcomeHide.checked;
-  welcomeHide.disabled = true;
+  const restore = savingPreference(welcomeHide);
   try {
     await json("/api/preferences/welcome", { hidden });
   } catch (error) {
     welcomeHide.checked = !hidden;
     $("welcome-error").textContent = error.message;
   } finally {
-    welcomeHide.disabled = false;
+    restore();
   }
 });
 $("welcome-copy").addEventListener("click", async () => {
@@ -1071,8 +1114,9 @@ void preferences.then((saved) => {
     const value = saved.preferences.theme;
     savedTheme = ["system", "dark", "light"].includes(value) ? value : "dark";
     applyTheme(savedTheme);
-    copyButton($("welcome-copy-command"), "Copy PowerShell example", () =>
+    const example = copyButton($("welcome-copy-command"), "Copy PowerShell example", () =>
       `& '${saved.install_path.replaceAll("'", "''")}\\Brilliance Server.cmd' minicpm5-2b-1card`);
+    example.className = "secondary";
     updateWelcomePrompt(saved);
     welcomeHide.checked = saved.preferences.welcome_hidden === true;
     welcomeHide.disabled = false;
@@ -1196,14 +1240,21 @@ export async function openDiscoverDownload(row) {
   if (!$("download").open && !$("review-download").hidden) $("review-download").focus();
 }
 
-// A local model's catalog title for Sandbox and History, which know a chat's model by its served ID: the
-// running profile's title, else the title of a profile serving that ID (one on this PC first), else the ID.
+// History stores a served ID. Use the same local variant for display and one-click loading,
+// even while the server is busy and a load can't start.
+function localVariant(matches) {
+  const local = matches.filter((profile) => profile.entries[0].detected && !profile.pipeline);
+  return local.find((profile) => profile.profile === state.profile) ||
+    local.find((profile) => profile.recommended) || local[0] || null;
+}
+
 export function modelTitle(id) {
   if (!id) return "";
   const active = state.status?.active;
   if (active?.model === id && active.title) return active.title;
   const matches = (state.catalog?.profiles || []).filter((profile) => profile.entries[0].id === id);
-  const match = matches.find((profile) => profile.entries[0].detected) || matches.find((profile) => profile.recommended) || matches[0];
+  const match = localVariant(matches) || matches.find((profile) => profile.entries[0].detected) ||
+    matches.find((profile) => profile.recommended) || matches[0];
   return match?.title || id;
 }
 
@@ -1211,10 +1262,7 @@ export function modelTitle(id) {
 // The remembered selection first when it serves that model, then a recommended profile, then any.
 export function loadableProfile(id) {
   if (!id || !state.status?.can_start || state.busy) return null;
-  const matches = (state.catalog?.profiles || []).filter((profile) =>
-    profile.entries[0].id === id && profile.entries[0].detected && !profile.pipeline);
-  return matches.find((profile) => profile.profile === state.profile) || matches.find((profile) => profile.recommended) ||
-    matches[0] || null;
+  return localVariant((state.catalog?.profiles || []).filter((profile) => profile.entries[0].id === id));
 }
 
 // History's "Load <title> and continue": the Sandbox's one-click load, then `then` (the chat's resume) once
@@ -1267,7 +1315,7 @@ function setScanStatus(scan) {
   const models = countOf(scan.found, "local model");
   const messages = {
     scanning: `${scan.cancelling ? "Cancelling scan" : `Scanning ${scan.folder || "local folders"}`} · ${folders} · ${models}`,
-    complete: `Found ${models} in ${folders}.`,
+    complete: `Scan only · Found ${models} in ${folders}.`,
     cancelled: "Scan cancelled · last catalog shown",
     error: scan.error,
   };
@@ -1987,6 +2035,7 @@ function displayMemoryEstimate(item, status) {
     $("estimate-components").replaceChildren();
   }
   let blocked = "";
+  let needsGpu = false;
   $("scan-model-folder").hidden = true;
   if (state.discover) {
     blocked = "Estimates use local files. Download the Discover model first.";
@@ -2009,6 +2058,7 @@ function displayMemoryEstimate(item, status) {
   } else if (status?.active) {
     blocked = "Stop the running model to estimate GPU memory.";
   } else if (invalidBusOrder() || buses.length !== 1 || matching.length !== 1 || matching[0].integrated) {
+    needsGpu = true;
     blocked = "Select one discrete PCI bus under GPUs.";
   } else if (status?.estimating || estimatePending) {
     blocked = "Estimating GPU memory…";
@@ -2044,7 +2094,8 @@ function displayMemoryEstimate(item, status) {
   paintEstimatePlan(budget || refusal ? estimateReply : null);
   $("memory-summary").textContent = summary.reduced ? "Reduced plan" : refusal ? "Estimate refused" : estimateReply?.error ? "Check failed" :
     budget ? $("estimate-state").textContent || "Estimated" :
-    !blocked ? "Estimate available" : !$("scan-model-folder").hidden ? "Scan to estimate" : "Estimate unavailable";
+    !blocked ? "Estimate available" : needsGpu ? "Select a GPU to estimate" :
+    !$("scan-model-folder").hidden ? "Scan to estimate" : "Estimate unavailable";
 }
 
 // One host-only memory reading for the shown estimate: when it arrives and on Check memory now, never on a
@@ -2092,7 +2143,7 @@ async function estimateMemory() {
   updateButtons();
   let reply;
   try {
-    const budget = await json("/api/model-memory-estimate", { ...inputs, generation }, 150_000);
+    const budget = await json("/api/model-memory-estimate", { ...inputs, generation }, 300_000);
     if (budget.generation === generation) reply = { budget, ...estimateDetails(budget) };
   } catch (error) {
     reply = { error: errorText(error), refusal: refusalFacts(error, generation) };
@@ -2361,6 +2412,7 @@ function displayRunningServer(status, phase) {
   $("running-placement").textContent = placement.join(" / ");
   $("running-placement").hidden = !$("running-placement").textContent;
   $("held-term").hidden = !placement.some((line) => line.includes("held by model"));
+  $("running-placement").parentElement.hidden = !placement.length;
   const monitor = active?.monitor || "";
   $("open-monitor").hidden = !monitor;
   $("monitor-access").hidden = !monitor && !placement.length && !limits.budget;
@@ -2744,7 +2796,7 @@ $("recover-previous").addEventListener("click", () => {
   if (previous.custom_key && !previous.api_auth) {
     $("load-settings").open = true;
     $("api-auth").focus();
-    showError(startup, "Re-enter your custom key reference before loading, or use the key in settings.");
+    showError(startup, "Re-enter your custom key reference before loading, or use the reference in user\\settings.json.");
   }
 });
 $("launch").addEventListener("change", updateButtons);

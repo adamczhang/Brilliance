@@ -1866,6 +1866,42 @@ TEST(gdp_decay_lower_bound_clamps_the_log_decay) {
     }
 }
 
+/* KTQ declares the decay floor under the canonical `lower_bound` key; Nano's older callers use
+ * the compatible alias `decay_lower_bound`. Both names must select the same -20 clamp on
+ * gdp_update and gdp_chunk, or a bounded Flash graph silently loses its floor. */
+TEST(gdp_decay_floor_honours_canonical_and_alias_names) {
+    const GdpCase c = { 12345ull, 1, 16, 8, 1, 1, { 1 }, { 1 } };
+    const float al[1] = { 2.5f }, dtb[1] = { 0.0f };
+    const int64_t ns = c.H * c.Dv * c.Dk;
+    auto run_with = [&](const char* op, const char* key1, const char* key2,
+                        std::vector<float>& state) {
+        GdpIn in(c, al, dtb);
+        for (int64_t i = 0; i < in.tok * c.H; ++i) in.a.set(i, 4.0f);   /* g far below -20 */
+        for (int64_t i = 0; i < ns; ++i) in.state.set(i, 1e9f);          /* make exp(g) visible */
+        A a = in.args(op, in.q, in.k, in.v, in.a, in.b, 64);
+        if (key1) a.d(key1, -20.0);
+        if (key2) a.d(key2, -30.0);  // canonical value takes precedence
+        REQUIRE_EQ(run(op, a), RAD_OK);
+        state.resize((size_t)ns);
+        std::memcpy(state.data(), in.state.mem.data(), (size_t)ns * 4);
+    };
+    auto maxdiff = [](const std::vector<float>& x, const std::vector<float>& y) {
+        double m = 0.0;
+        for (size_t i = 0; i < x.size(); ++i) m = std::max(m, std::fabs((double)x[i] - y[i]));
+        return m;
+    };
+    for (const char* op : { "gdp_update", "gdp_chunk" }) {
+        std::vector<float> plain, canon, alias, both;
+        run_with(op, nullptr, nullptr, plain);
+        run_with(op, "lower_bound", nullptr, canon);
+        run_with(op, "decay_lower_bound", nullptr, alias);
+        run_with(op, "lower_bound", "decay_lower_bound", both);
+        CHECK(maxdiff(canon, alias) < 1e-5);
+        CHECK(maxdiff(canon, both) < 1e-5);
+        CHECK(maxdiff(canon, plain) > 0.5);   /* the clamp changed the retained state */
+    }
+}
+
 /* The convolution's output is one row [q | k | v] and the gates one row [a | b]; the ops read
  * column views of both with their own row pitch, and must agree with the packed operands. */
 TEST(gdp_reads_column_views_of_fused_rows) {
@@ -3461,7 +3497,7 @@ TEST(op_vocabulary) {
         "embed_lookup_q", "cast",
         "scale_rows",
         "softmax",
-        "quant_act_i8", "quant_act_i8g", "quant_act_fp8", "quant_cols_fp8", "had_quant_act_i8",
+        "quant_act_i8", "quant_act_i8g", "quant_act_fp8", "quant_act_fp8_token", "quant_cols_fp8", "had_quant_act_i8",
         "had_quant_act_i8g", "had_quant_act_fp8",
         "gram_accum",
         /* The fused fp8 forms. A host run needs every op covered, so these keep a host-backend run
@@ -4659,6 +4695,59 @@ TEST(mqa_attn_sparse_rounds_p_to_bf16_before_pv) {
         }
     /* Most outputs must tell rd(p) from p, or the case would not catch a dropped rounding. */
     CHECK(discriminating >= 8);
+}
+
+/* mqa_attn_sparse's optional fused epilogue (operands 5, 6) writes width-128-rotated int8 codes
+ * and per-128 or per-256 f32 scales of `out`, byte-identical to a separate had_quant_act_i8g.
+ * A kernel that ignored the operands would leave both buffers untouched. */
+TEST(mqa_attn_sparse_fused_oq_matches_separate_quantiser) {
+    const int64_t M = 2, H = 2, D = 256, bs = 4, pages = 2, S = 3;
+    T q(RAD_BF16, { M, H, D }), kv(RAD_BF16, { pages, 1, bs, 2 * D });
+    T slots(RAD_I32, { M, S }), len(RAD_I32, { M });
+    for (int64_t i = 0; i < M * H * D; ++i) q.set(i, 0.1f * (float)((i * 7) % 19 - 9));
+    for (int64_t i = 0; i < pages * bs * 2 * D; ++i)
+        kv.set(i, 0.02f * (float)((i * 5) % 23 - 11));
+    slots.n({ 0, 2, 5,   3, 1, -1 });
+    len.n({ 3, 2 });
+    for (int64_t qgroup : { 128, 256 }) {
+        T out(RAD_BF16, { M, H, D });
+        T oq(RAD_I8, { M, H * D }), os(RAD_F32, { M, H * (D / qgroup) });
+        oq.f(std::vector<float>((size_t)(M * H * D), 42.0f));
+        os.f(std::vector<float>((size_t)(M * H * (D / qgroup)), 42.0f));
+        A a;
+        a.t(q).t(kv).t(slots).t(len).t(out).t(oq).t(os)
+         .i("M", M).i("heads", H).i("head_dim", D).i("block_size", bs)
+         .d("scale", 0.0625).s("dtype", "bf16").s("kv_dtype", "bf16");
+        REQUIRE_EQ(run("mqa_attn_sparse", a), RAD_OK);
+        int written = 0;
+        for (int64_t i = 0; i < M * H * (D / qgroup); ++i)
+            if (os.at(i) != 42.0f) ++written;
+        CHECK_EQ(written, (int)(M * H * (D / qgroup)));
+
+        T out2(RAD_BF16, { M, H, D });
+        A u;
+        u.t(q).t(kv).t(slots).t(len).t(out2)
+         .i("M", M).i("heads", H).i("head_dim", D).i("block_size", bs)
+         .d("scale", 0.0625).s("dtype", "bf16").s("kv_dtype", "bf16");
+        REQUIRE_EQ(run("mqa_attn_sparse", u), RAD_OK);
+        T oq2(RAD_I8, { M * H, D }), os2(RAD_F32, { M * H, D / qgroup });
+        T ov(RAD_BF16, { M * H, D }), oqv(RAD_I8, { M * H, D }),
+            osv(RAD_F32, { M * H, D / qgroup });
+        ov.t.data = out2.t.data;
+        oqv.t.data = oq2.t.data;
+        osv.t.data = os2.t.data;
+        CHECK_OK(run("had_quant_act_i8g", A().t(ov).t(oqv).t(osv)
+                     .i("n", D).i("group", qgroup).s("dtype", "bf16")));
+        for (int64_t i = 0; i < M * H * D; ++i) CHECK_EQ(oq.at(i), oq2.at(i));
+        for (int64_t i = 0; i < M * H * (D / qgroup); ++i) CHECK_NEAR(os.at(i), os2.at(i), 1e-7);
+    }
+    /* Passing only one of the pair is an invalid call, not a partial write. */
+    T out(RAD_BF16, { M, H, D }), oq(RAD_I8, { M, H * D });
+    A bad;
+    bad.t(q).t(kv).t(slots).t(len).t(out).t(oq).tnull()
+       .i("M", M).i("heads", H).i("head_dim", D).i("block_size", bs)
+       .d("scale", 0.0625).s("dtype", "bf16").s("kv_dtype", "bf16");
+    CHECK_EQ(run("mqa_attn_sparse", bad), RAD_E_INVAL);
 }
 
 namespace {
@@ -15444,6 +15533,64 @@ TEST(had_quant_act_i8g_rotates_before_the_absmax) {
     CHECK_EQ(q.at(2), 0.0f); CHECK_EQ(q.at(3), 127.0f);
 }
 
+TEST(w4a8_fp8_reads_expert_pointer_tables) {
+    constexpr int K = 256;
+    T x(RAD_BF16, {2, K}), q(RAD_F8E4M3, {2, K}), s(RAD_F32, {2, 2});
+    x.set(0, 448.0f);
+    x.set(128, 2.0f);
+    x.set(K, -224.0f);
+    x.set(K + 128, 3.0f);
+    CHECK_OK(run("quant_act_fp8_token", A().t(x).t(q).t(s)
+                 .i("M", 2).i("n", K).i("group", 128).s("dtype", "bf16")));
+    T even(RAD_I4, {1, 1, K}), odd(RAD_I4, {1, 1, K});
+    T se(RAD_BF16, {1, 1, 2}), so(RAD_BF16, {1, 1, 2});
+    even.mem[0] = 1; even.mem[64] = 8;  /* +1, -8 */
+    odd.mem[0] = 15; odd.mem[64] = 7;   /* -1, +7 */
+    se.f({ 0.5f, 1.0f }); so.f({ 0.25f, 2.0f });
+    void *we[] = { even.t.data }, *wo[] = { odd.t.data };
+    void *wse[] = { se.t.data }, *wso[] = { so.t.data };
+    T sorted(RAD_I32, {2}), off(RAD_I32, {3}), y(RAD_BF16, {2, 1});
+    sorted.n({1, 0}); off.n({0, 1, 2});
+    for (bool down : { false, true }) {
+        A a;
+        a.t(q).t(s).t(even).t(se).t(sorted).t(off).t(odd).t(so).t(y)
+         .i("M", 2).i("N", 1).i("K", K).i("n_expert", 2).i("top_k", 1).i("group", 128)
+         .s("a_order", down ? "sorted" : "token").s("dtype", "w4a8");
+        a.ts[2].data = we; a.ts[3].data = wse; a.ts[6].data = wo; a.ts[7].data = wso;
+        for (int i : { 2, 3, 6, 7 }) a.ts[(size_t)i].stride[0] = 0;
+        REQUIRE_EQ(run("moe_gemm_q", a), RAD_OK);
+        CHECK_EQ(y.at(0), down ? 208.0f : -136.0f);
+        CHECK_EQ(y.at(1), down ? 98.0f : -84.0f);
+    }
+}
+
+TEST(quant_act_fp8_token_repeats_one_full_row_scale) {
+    constexpr int K = 1536, G = K / 128;
+    T x(RAD_BF16, {3, K}), q(RAD_F8E4M3, {3, K}), s(RAD_F32, {3, G});
+    /* A maximum in the last TP4 slice scales the first slice too. The second row has a
+     * different maximum and the last one is zero. Include ties either side of a group cut. */
+    x.set(127, 1.0625f);
+    x.set(128, 1.1875f);
+    x.set(K - 1, -896.0f);
+    x.set(K, 224.0f);
+    x.set(K + 384, -1.0f);
+    A a; a.t(x).t(q).t(s).i("M", 3).i("n", K).i("group", 128).s("dtype", "bf16");
+    CHECK_OK(run("quant_act_fp8_token", a));
+    for (int i = 0; i < G; ++i) {
+        CHECK_EQ(s.at(i), 2.0f);
+        CHECK_EQ(s.at(G + i), 0.5f);
+        CHECK_EQ(s.at(2 * G + i), 1.0f);
+    }
+    CHECK_EQ(q.at(127), 0.5f);
+    CHECK_EQ(q.at(128), 0.625f);
+    CHECK_EQ(q.at(K - 1), -448.0f);
+    CHECK_EQ(q.at(K), 448.0f);
+    CHECK_EQ(q.at(K + 384), -2.0f);
+    for (int i = 2 * K; i < 3 * K; ++i) CHECK_EQ(q.at(i), 0.0f);
+    A bad; bad.t(x).t(q).t(s).i("M", 3).i("n", K).i("group", 64).s("dtype", "bf16");
+    CHECK(run("quant_act_fp8_token", bad) < 0);
+}
+
 /* had_quant_act_fp8 is the same at E4M3 codes: the 128-wide rotation, then amax / 448 a group, the
  * factor of 128 left to the weight. A group other than 128 (the rotated experts' scale grid) is
  * refused. */
@@ -16233,6 +16380,7 @@ std::vector<Geo> geometries() {
         G("quant_act_i8", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
         G("quant_act_i8g", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
         G("quant_act_fp8", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
+        G("quant_act_fp8_token", "M", 3, a.i("M", R).i("n", 256).i("group", 128).s("dtype", "bf16")),
         G("quant_cols_fp8", "M", 3, a.i("M", R).i("n", 32).s("dtype", "f32")),
         G("had_quant_act_i8g", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
         G("had_quant_act_fp8", "M", 3, a.i("M", R).i("n", 256).i("group", 128).s("dtype", "f32")),

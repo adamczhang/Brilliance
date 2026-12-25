@@ -10,10 +10,12 @@ import unittest
 from http.client import HTTPConnection
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
 
 from dashboard import Dashboard, Server
+from goose_file_refs import GooseError, references
 from goose_composer import Draft
 from goose_foundation_test import wait_for
 from goose_models import LOCAL_PROVIDER, Relay, Selection
@@ -268,6 +270,34 @@ class RecipeRunTests(unittest.TestCase):
         self.assertIn("extension", self.state(extension, "failed")["error"])
         self.assertIs(self.chat.current, original)
         self.assertFalse(original.acp.closed)
+
+    def test_synced_inputs_hints_and_composer_recheck(self):
+        source = self.workspace / "sub" / "input.txt"
+        source.parent.mkdir()
+        source.write_text("Reviewed input", encoding="utf-8")
+        (self.workspace / ".goosehints").write_text("Test hints", encoding="utf-8")
+        review = self.prepare(self.recipe(parameters=[parameter(kind="file")]))
+        real = Path.lstat
+        tag = 0x9000301A
+
+        def synced(item):
+            attrs = real(item)
+            if not item.is_relative_to(self.workspace):
+                return attrs
+            return SimpleNamespace(st_mode=attrs.st_mode, st_nlink=attrs.st_nlink,
+                                   st_file_attributes=0x400, st_reparse_tag=tag)
+
+        with patch.object(Path, "lstat", synced):
+            self.assertEqual(self.chat.settings.read_hints(self.workspace)["hints"], "Test hints")
+            self.assertEqual(references(self.workspace, ["sub/input.txt"]), ["sub/input.txt"])
+            data = self.bind(review, {"topic": "sub/input.txt"})
+            self.assertEqual(data["provider_label"], "Brilliance (local)")
+            source.write_text("Changed input", encoding="utf-8")
+            self.assertIn("Referenced input topic changed", self.approve(review, 400, dependencies=True)["error"])
+            tag = 0xA0000003
+            self.assertIn("hints_error", self.chat.settings.read_hints(self.workspace))
+            with self.assertRaises(GooseError):
+                references(self.workspace, ["sub/input.txt"])
 
     def test_shortcut_removes_only_the_activated_draft(self):
         source = self.source()

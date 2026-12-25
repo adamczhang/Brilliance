@@ -8,11 +8,13 @@ import time
 import unittest
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dashboard"))
 from attachments import GooseError
 from goose_chat import GooseChat
-from goose_conversation import TRUNCATE
+from goose_conversation import TRUNCATE, inventory
 from goose_conversation_acp_fixture import row, store, write
 from goose_sessions_store import Locator
 from history import History
@@ -98,6 +100,19 @@ class ConversationTests(unittest.TestCase):
     def stored_rows(self, identifier):
         with closing(store(self.native_root)) as db:
             return json.loads(db.execute("SELECT conversation FROM sessions WHERE id=?", (identifier,)).fetchone()[0])
+
+    def test_inventory_rejects_linked_rollback_journal(self):
+        self.seed()
+        self.assertEqual(inventory(self.chat.stores, SOURCE), {"original"})
+        original = Path.lstat
+
+        def linked_journal(path):
+            if path.name == "sessions.db-journal":
+                return SimpleNamespace(st_mode=0o100600, st_file_attributes=0x400, st_reparse_tag=0xA000000C)
+            return original(path)
+
+        with patch.object(Path, "lstat", linked_journal), self.assertRaises(ValueError):
+            inventory(self.chat.stores, SOURCE)
 
     def test_fork_uses_exclusive_time_and_keeps_tool_rows(self):
         tool_request = {**row("assistant", "", 101), "content": [{"type": "toolRequest", "id": "call"}]}

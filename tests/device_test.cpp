@@ -14,6 +14,13 @@
 #include "device/device.h"
 #include "device/directio.h"
 #include "sched/advance.h"
+#if defined(_WIN32)
+#include "device/pin_snapshot.h"
+#endif
+#if defined(_WIN32) && defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+#include "brt/card_attempt_monitor.h"
+#include <hip/hip_runtime_api.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -166,7 +173,8 @@ TEST(a_backend_that_keeps_nothing_idle_is_reclaimed_at_once) {
 
 /* A thread that launched before the last unload must resolve fresh kernel objects on reuse. */
 TEST(idle_card_reclaims_queues_and_reloads_kernel_code) {
-    if (rad::device_is_host()) SKIP("requires hardware queues");
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0)
+        SKIP("queue reclamation and the chained kernel probe require AQL");
     REQUIRE_EQ(rad_dev_set(0), RAD_OK);
     for (int pass = 0; pass < 2; ++pass) {
         {
@@ -186,6 +194,31 @@ TEST(idle_card_reclaims_queues_and_reloads_kernel_code) {
         int open = -1;
         rad::dev_stream_counts(0, &open, nullptr);
         CHECK_EQ(open, 0);
+    }
+}
+
+/* The Windows HIP backend keeps no idle queue pool. A trim succeeds even with
+ * a live stream, and that stream must still work. Recreate it after a second
+ * trim and use a different fill so a stale result cannot satisfy both passes. */
+TEST(native_hip_stream_survives_idle_trim_and_can_be_recreated) {
+    if (std::strcmp(rad::device_backend_name(), "brt-hip") != 0) SKIP("Windows HIP only");
+    REQUIRE_EQ(rad_dev_set(0), RAD_OK);
+    for (unsigned pass = 1; pass <= 2; ++pass) {
+        {
+            Stream st;
+            REQUIRE(st.s != nullptr);
+            DevBuf<unsigned> seen(sizeof(unsigned), RAD_MEM_DEVICE);
+            REQUIRE(seen);
+            CHECK_OK(rad_memset_async(seen, pass, sizeof(unsigned), st.s));
+            CHECK(rad::dev_trim_idle(0));
+            unsigned got = 0;
+            CHECK_OK(rad_memcpy_async(&got, seen, sizeof(got), st.s));
+            CHECK_OK(rad_stream_sync(st.s));
+            CHECK_EQ(got, pass * 0x01010101u);
+        }
+        CHECK(rad::dev_trim_idle(0));
+        CHECK_EQ(rad::dev_stream_trim(0, 0), 0);
+        CHECK_EQ(rad::dev_vmem_trim(0), (int64_t)0);
     }
 }
 
@@ -3320,6 +3353,58 @@ TEST(a_pitched_copy_across_mappings_lands_whole) {
 #include <io.h>
 #include <sys/stat.h>
 
+TEST(a_failed_backend_free_keeps_the_dispatch_charge_until_retry) {
+    if (!need_host_backend()) return;
+    for (int kind : {RAD_MEM_HOST_MAPPED, RAD_MEM_HOST_PINNED}) {
+        int64_t before = 0, live = 0;
+        rad::rad_dev_alloc_totals(kind, &before, nullptr);
+        void* p = rad_dev_alloc(4096, kind);
+        REQUIRE(p);
+        rad::free_with_backend(p, kind, [](void*, int) {
+            rad::backend_free = rad::BackendFree::Failed;
+        });
+        rad::rad_dev_alloc_totals(kind, &live, nullptr);
+        CHECK_EQ(live, before + 4096);
+        rad_dev_free(p, kind);
+        rad::rad_dev_alloc_totals(kind, &live, nullptr);
+        CHECK_EQ(live, before);
+    }
+}
+
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+// A collective can be issued on a different card from the thread's current
+// one. The submit marker must belong to the stream, including on a return
+// to an earlier card. A stream sync alone cannot detect a rejected marker.
+TEST(submit_events_follow_the_stream_across_cards) {
+    if (rad::device_is_host() || rad_dev_count() < 2) SKIP("needs two HIP cards");
+    namespace monitor = brl::brt::attempt_monitor;
+    REQUIRE(!monitor::installed());
+    monitor::install([](const char*, int, bool) noexcept {});
+    std::thread worker([] {
+        REQUIRE_EQ(rad_dev_set(0), RAD_OK);
+        Stream first;
+        REQUIRE(first.s);
+        REQUIRE_EQ(rad_dev_set(1), RAD_OK);
+        {
+            Stream second;
+            REQUIRE(second.s);
+            for (RadStream s : {first.s, second.s, first.s, second.s}) {
+                rad_dev_submit(s);
+                int current = -1;
+                CHECK_EQ(hipGetDevice(&current), hipSuccess);
+                CHECK_EQ(current, 1);
+            }
+            CHECK_OK(rad_stream_sync(second.s));
+        }
+        CHECK_OK(rad_dev_set(0));
+        CHECK_OK(rad_stream_sync(first.s));
+    });
+    worker.join();
+    monitor::install(nullptr);
+    CHECK(!monitor::failed());
+}
+#endif
+
 /* Brilliance: rad_dev_map_file on the native HIP backend, which --ngram-placement ram=DIR uses on a
  * card engine (core/format/table_share.h). A range of a file past a 2 MiB header, mapped for the
  * cards: the host sees the file's bytes, a card copies them out through the mapping, a card's copy
@@ -3335,9 +3420,13 @@ TEST(a_mapped_file_range_is_the_files_bytes_for_the_card_and_back) {
     fill(file.data(), (int64_t)file.size(), 41);
     REQUIRE_EQ(_write(fd, file.data(), (unsigned)file.size()), (int)file.size());
 
+    int64_t before = 0, live = 0;
+    rad::rad_dev_alloc_totals(RAD_MEM_HOST_MAPPED, &before, nullptr);
     uint8_t* m = (uint8_t*)rad_dev_map_file(fd, kHead, kLen);
     if (!m) fprintf(stderr, "    rad_dev_map_file: %s\n", rad_dev_last_error());
     REQUIRE(m != nullptr);
+    rad::rad_dev_alloc_totals(RAD_MEM_HOST_MAPPED, &live, nullptr);
+    CHECK_EQ(live, before + kLen);
     CHECK_EQ(std::memcmp(m, file.data() + kHead, (size_t)kLen), 0);
 
     /* The address a kernel reads it at (on Windows not the host's: hipnative.cpp, map_file). */
@@ -3361,6 +3450,8 @@ TEST(a_mapped_file_range_is_the_files_bytes_for_the_card_and_back) {
     CHECK_EQ((int)m[4096], 0x5a);
     CHECK_EQ((int)m[4096 + kOdd - 1], 0x5a);
     rad_dev_free(m, RAD_MEM_HOST_MAPPED);
+    rad::rad_dev_alloc_totals(RAD_MEM_HOST_MAPPED, &live, nullptr);
+    CHECK_EQ(live, before);
 
     std::vector<uint8_t> now(file.size());
     REQUIRE_EQ(_lseeki64(fd, 0, SEEK_SET), 0ll);

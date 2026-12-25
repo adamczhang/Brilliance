@@ -33,30 +33,34 @@ struct Fixture {
     /* `dfly_cfg`: the drafter's full config (its target layers, mask id and selection width), so
      * that declare serves it (hyv4flash_dfly.h); without, the drafter is declared only. The
      * tensors are the same either way. */
-    explicit Fixture(bool dfly_cfg = false)
-        : dir(dfly_cfg ? "hyv4flash_convert_dfly" : "hyv4flash_convert") {
+    explicit Fixture(bool dfly_cfg = false, bool mixed = false)
+        : dir(mixed ? "hy41_convert" : dfly_cfg ? "hyv4flash_convert_dfly" : "hyv4flash_convert") {
         if (!dir.ok()) return;
         ckpt = dir / "model";
         if (!std::filesystem::create_directory(ckpt)) return;
+        /* Keep complete 128-wide blocks in the FP8 projections, with the real
+         * 192 + 64 split inside a query head. */
+        const int ql = mixed ? 128 : QL, nope = mixed ? 192 : NOPE, rope = mixed ? 64 : ROPE;
+        const int vd = mixed ? 128 : VD, ixd = mixed ? 128 : IXD;
         Json text = {
             { "model_type", "hy_v4_flash" }, { "hidden_size", H }, { "num_hidden_layers", 3 },
             { "vocab_size", V }, { "max_position_embeddings", 64 }, { "rms_norm_eps", 1e-5 },
-            { "hc_mult", HC }, { "q_lora_rank", QL }, { "kv_lora_rank", KVL },
-            { "num_attention_heads", HEADS }, { "qk_nope_head_dim", NOPE },
-            { "qk_rope_head_dim", ROPE }, { "v_head_dim", VD },
-            { "swa_num_attention_heads", SWA_HEADS }, { "swa_qk_nope_head_dim", NOPE },
-            { "swa_qk_rope_head_dim", ROPE }, { "swa_v_head_dim", VD }, { "sliding_window", 8 },
+            { "hc_mult", HC }, { "q_lora_rank", ql }, { "kv_lora_rank", KVL },
+            { "num_attention_heads", HEADS }, { "qk_nope_head_dim", nope },
+            { "qk_rope_head_dim", rope }, { "v_head_dim", vd },
+            { "swa_num_attention_heads", SWA_HEADS }, { "swa_qk_nope_head_dim", nope },
+            { "swa_qk_rope_head_dim", rope }, { "swa_v_head_dim", vd }, { "sliding_window", 8 },
             { "layer_types", { "deepseek_sparse_attention", "sliding_attention",
                                "deepseek_sparse_attention" } },
             { "mlp_layer_types", { "dense", "sparse", "sparse" } },
             { "intermediate_size", FF }, { "n_routed_experts", NE }, { "n_shared_experts", 1 },
             { "num_experts_per_tok", 2 }, { "moe_intermediate_size", FE },
             { "routed_expert_hidden_size", LAT }, { "index_n_heads", IXH },
-            { "index_head_dim", IXD }, { "compressed_indexer_compress_ratio", POOL },
+            { "index_head_dim", ixd }, { "compressed_indexer_compress_ratio", POOL },
             { "compressed_indexer_group_topk", 4 }, { "routed_scaling_factor", 3.998 },
             { "swiglu_limit", 10.0 }, { "norm_topk_prob", true }, { "hc_eps", 1e-6 },
             { "hc_magnitude", 2.0 }, { "engram_pad_id", 2 }, { "engram_lookup_table_size", MAP },
-            { "engram_fp8_embedding", true },
+            { "engram_fp8_embedding", !mixed },
             { "use_mla", true }, { "gated_mla", true }, { "learnable_sink", true },
             { "sandwich_norm", true }, { "enable_ihc", true }, { "use_dsa", true },
             { "use_compressed_indexer", true }, { "attention_bias", false },
@@ -76,6 +80,26 @@ struct Fixture {
                                  { "max_vit_seq_len", VPOS - 1 } } },
         };
 
+        if (mixed) {
+            Json fp = {{"type","float"},{"num_bits",8},{"strategy","block"},
+                       {"block_structure",{128,128}},{"dynamic",false},{"symmetric",true}};
+            Json i4 = {{"type","int"},{"num_bits",4},{"strategy","group"},
+                       {"group_size",128},{"dynamic",false},{"symmetric",true}};
+            auto scheme = [&](const char* format, Json weight, const char* strategy) {
+                Json act = {{"type","float"},{"num_bits",8},{"strategy",strategy},
+                            {"dynamic",true},{"symmetric",true}};
+                if (std::string(strategy) == "group") act["group_size"] = 128;
+                return Json{{"format",format},{"weights",weight},{"input_activations",act}};
+            };
+            config["quantization_config"] = Json{
+                {"quant_method","compressed-tensors"},{"format","mixed-precision"},
+                {"config_groups",{
+                    {"linear_fp8",scheme("float-quantized",fp,"group")},
+                    {"moe_int4",scheme("pack-quantized",i4,"token")},
+                    {"draft_fp8_block_dfly",scheme("float-quantized",fp,"tensor")}}}};
+            config["dfly_block_size"] = 8;
+            config["dfly_mtp_fusion"] = "fuse012";
+        }
         tiny::Rng r(4);
         std::vector<tiny::Tensor> ts;
         auto gain = [&](const std::string& n, int64_t k, const char* dt = "BF16") {
@@ -85,14 +109,23 @@ struct Fixture {
             ts.push_back(tiny::noise(n, std::move(shape), r, 0.2f, 0.0f, dt));
         };
         auto attn = [&](const std::string& p, int heads, const char* sink_dt) {
-            mat(p + "q_a_proj.weight", { QL, H });
-            gain(p + "q_a_layernorm.weight", QL);
-            mat(p + "q_b_proj.weight", { heads * (NOPE + ROPE), QL });
-            mat(p + "kv_a_proj_with_mqa.weight", { KVL + ROPE, H });
+            auto proj = [&](const std::string& suffix, int rows, int cols) {
+                if (!mixed || p.starts_with("model.layers.0.") || p.starts_with("model.dfly_layers."))
+                    return mat(p + suffix, {rows, cols});
+                tiny::Tensor q{p + suffix, "F8_E4M3", {rows,cols}, {}};
+                q.bytes.resize((size_t)rows * cols);
+                for (auto& b : q.bytes) b = (uint8_t)(r.next() % 120);
+                ts.push_back(std::move(q));
+                mat(p + suffix + "_scale", {rows/128,cols/128});
+            };
+            mat(p + "q_a_proj.weight", { ql, H });
+            gain(p + "q_a_layernorm.weight", ql);
+            proj("q_b_proj.weight", heads * (nope + rope), ql);
+            mat(p + "kv_a_proj_with_mqa.weight", { KVL + rope, H });
             gain(p + "kv_a_layernorm.weight", KVL);
-            mat(p + "kv_b_proj.weight", { heads * (NOPE + VD), KVL });
-            mat(p + "linear_gate.weight", { heads * VD, H });
-            mat(p + "o_proj.weight", { H, heads * VD });
+            mat(p + "kv_b_proj.weight", { heads * (nope + vd), KVL });
+            proj("linear_gate.weight", heads * vd, H);
+            proj("o_proj.weight", H, heads * vd);
             gain(p + "post_proj_norm.weight", H);
             mat(p + "learnable_sink_param", { heads }, sink_dt);
         };
@@ -120,14 +153,14 @@ struct Fixture {
             attn(p + "self_attn.", sliding ? SWA_HEADS : HEADS, "F32");
             if (!sliding) {
                 const std::string ix = p + "self_attn.compressed_indexer.";
-                mat(ix + "query_projection.weight", { IXH * IXD, QL });
+                mat(ix + "query_projection.weight", { IXH * ixd, ql });
                 mat(ix + "head_weight_projection.weight", { IXH, H });
-                mat(ix + "token_key_projection.weight", { IXD, H });
-                gain(ix + "token_key_norm.weight", IXD);
-                mat(ix + "key_value_projection.weight", { IXD, IXD }, "F32");
-                mat(ix + "key_gate_projection.weight", { IXD, IXD }, "F32");
-                gain(ix + "key_norm.weight", IXD, "F32");
-                mat(ix + "intra_group_ape", { POOL, IXD }, "F32");
+                mat(ix + "token_key_projection.weight", { ixd, H });
+                gain(ix + "token_key_norm.weight", ixd);
+                mat(ix + "key_value_projection.weight", { ixd, ixd }, "F32");
+                mat(ix + "key_gate_projection.weight", { ixd, ixd }, "F32");
+                gain(ix + "key_norm.weight", ixd, "F32");
+                mat(ix + "intra_group_ape", { POOL, ixd }, "F32");
             }
             if (l == 0) {
                 mlp(p + "mlp.", FF);
@@ -137,8 +170,16 @@ struct Fixture {
                 mat(p + "mlp.gate.e_score_correction_bias", { NE }, "F32");
                 mat(p + "mlp.routed_expert_down_proj.weight", { LAT, H });
                 mat(p + "mlp.routed_expert_up_proj.weight", { H, LAT });
-                mat(p + "mlp.experts.gate_up_proj", { NE, 2 * FE, LAT });
-                mat(p + "mlp.experts.down_proj", { NE, LAT, FE });
+                auto experts = [&](std::string n, int rows, int cols) {
+                    if (!mixed) return mat(n, {NE,rows,cols});
+                    tiny::Tensor q{n + "_packed", "I32", {NE,rows,cols/8}, {}};
+                    q.bytes.resize((size_t)NE * rows * cols / 2);
+                    for (auto& b : q.bytes) b = (uint8_t)r.next();
+                    ts.push_back(std::move(q));
+                    mat(n + "_scale", {NE,rows,cols/128});
+                };
+                experts(p + "mlp.experts.gate_up_proj", 2 * FE, LAT);
+                experts(p + "mlp.experts.down_proj", LAT, FE);
                 mlp(p + "mlp.shared_experts.", FE);
                 gain(p + "mlp.combine_output_norm.weight", H);
             }
@@ -361,6 +402,44 @@ TEST(every_checkpoint_tensor_is_read_and_kept_as_the_release_holds_it) {
           at("vit.embeddings.position_embedding.weight").substr((size_t)VE * 2));
     CHECK(plain(f, "v.merger.merge.weight") == at("vit.perceive.proj.0.weight"));
     CHECK(plain(f, "v.blk.0.ffn_down.bias") == at("vit.layers.0.mlp.dense_4h_to_h.bias"));
+}
+
+TEST(hy41_keeps_mixed_attention_experts_tower_and_engram) {
+    Fixture fx(false, true);
+    REQUIRE(fx.ok);
+    std::string log;
+    const std::string out = fx.dir / "hy41.rad";
+    REQUIRE_EQ(fx.convert(out, {"--max-spec","0","--cpu"}, &log), 0);
+    RadFile f;
+    REQUIRE_EQ(f.open(out.c_str()), RAD_OK);
+    auto check_pair = [&](std::string dst, std::string src, int expert) {
+        const auto* e = f.find(dst);
+        REQUIRE(e && e->n_planes == 2);
+        for (int i = 0; i < 2; ++i) {
+            const auto& p = f.plane(*e, i);
+            const auto& raw = fx.src.at(src + (i ? "_scale" : expert >= 0 ? "_packed" : ""));
+            std::string expected = raw;
+            if (expert >= 0) {
+                expected = raw.substr(expert * (raw.size()/NE), raw.size()/NE);
+                if (!i) for (auto& x : expected) x = (char)((uint8_t)x ^ 0x88);
+            }
+            CHECK(std::string((const char*)f.data(p), (size_t)p.bytes) == expected);
+        }
+    };
+    for (int l : {1,2}) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        const std::string s = "model.layers." + std::to_string(l) + ".";
+        for (int e = 0; e < NE; ++e)
+            for (std::string m : {"gate_up", "down"})
+                check_pair(b+"ffn_"+m+"_exps."+std::to_string(e)+".weight", s+"mlp.experts."+m+"_proj", e);
+        check_pair(b+"attn_q_b.weight", s+"self_attn.q_b_proj.weight", -1);
+        check_pair(b+"attn_gate.weight", s+"self_attn.linear_gate.weight", -1);
+        check_pair(b+"attn_output.weight", s+"self_attn.o_proj.weight", -1);
+    }
+    CHECK(f.find("dfly.blk.0.attn_q_a.weight") == nullptr);
+    CHECK(plain(f,"v.merger.newline") == fx.src.at("vit.perceive.image_newline"));
+    CHECK(plain(f,"blk.1.engram_table.weight") ==
+          fx.src.at("model.layers.1.engram_layer.multi_head_embedding.embedding.weight"));
 }
 
 TEST(max_spec_0_leaves_the_drafter_out) {

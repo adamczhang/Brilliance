@@ -7,7 +7,8 @@ pattern matches, the Dashboard keeps "See the server log".
 """
 import re
 
-ERROR_LINE = re.compile(r"^\s*(?:E\s|\[?error\]?|fatal)|\b(?:error|errors|failed|fails|failure|cannot|can't|could not|"
+ENGINE_ERROR = re.compile(r"^\s*E(?:\[[^\]]*\])?\s+")
+ERROR_LINE = re.compile(r"^\s*(?:\[?error\]?|fatal)|\b(?:error|errors|failed|fails|failure|cannot|can't|could not|"
                         r"refus\w*|stopped:|throw|exception|out of memory|no such|not there|is missing|not enough|"
                         r"does not fit|already in use|invalid|no kernel library|plugin home)\b", re.I)
 
@@ -19,6 +20,10 @@ WRAPPED_TAIL = re.compile(r"^(?:\+ |\+$|~+$|CategoryInfo|FullyQualifiedErrorId|[
 
 # The planner prints unit rows underneath DID NOT FIT without an E prefix.
 POOL_FULL = re.compile(r"the host pool is full and no --weights-disk-tier was given", re.I)
+COMMIT_PLAN = re.compile(r"planned Windows commit ([\d.]+ GiB) across ranks .*?Available system commit "
+                         r"([\d.]+ GiB|unknown)", re.I)
+COMMIT_HELP = ("Check Committed under Task Manager > Performance > Memory. Close other programs or reduce "
+               "the context. If the limit is too low, allow Windows to grow the page file.")
 
 
 def pool_refusal(lines):
@@ -60,6 +65,36 @@ CAUSES = (
                                 r"no plugin named", re.I),
      "This Brilliance has no architecture plugin for this model.",
      "Choose a model from the Recommended list, or check Updates for a newer Brilliance."),
+    ("commit", re.compile(r"\berror\s+1455\b", re.I),
+     "Windows could not commit memory for this load (error 1455).", COMMIT_HELP),
+    ("commit", re.compile(r"commit is what ran short", re.I),
+     "The allocation needed more memory than Windows could still commit.", COMMIT_HELP),
+    ("commit", COMMIT_PLAN, "", COMMIT_HELP),
+    ("commit", re.compile(r"host memory check \[commit\]", re.I),
+     "Brilliance could not verify that the load fits within the Windows commit limit.", COMMIT_HELP),
+    ("job-object", re.compile(r"host memory check \[job-object\]", re.I),
+     "Brilliance could not verify that the load fits the Windows job's memory limit.",
+     "Check the memory limit set by the program that started Brilliance."),
+    ("pin-cap", re.compile(r"host memory check \[(?:proc-cap|pin-override|job-limit)\]|"
+                           r"process-per-card: (?:rank \d+|the job) would pin ", re.I),
+     "The load exceeds the pinned memory limit for this process or job.",
+     "Choose a profile with a smaller host pool or a smaller model."),
+    ("memory-reading", re.compile(r"host memory check \[(?:unknown-ram|unknown-budget)\]|"
+                                  r"process-per-card: the machine's available memory could not be read", re.I),
+     "Brilliance could not read the available RAM or the Windows shared memory budget.",
+     "Retry the load. If it fails again, save the startup log."),
+    ("no-devices", re.compile(r"host memory check \[no-devices\]", re.I),
+     "The engine cannot see any GPUs.", "Check your GPU selection and driver."),
+    ("staging", re.compile(r"no [\d.]+ [KMGT]iB pinned staging window", re.I),
+     "The loader could not pin a temporary buffer in system RAM.",
+     "Check both Available and Committed under Task Manager > Performance > Memory. "
+     "Save the main and per-card logs before retrying."),
+    ("pin", re.compile(r"rad_dev_alloc\([^)]+ pinned\):|hipHost(?:Malloc|Register).*out ?of ?memory", re.I),
+     "Windows could not pin system memory for the load.",
+     "Check available RAM, Windows commit and any memory limit set by the program that started Brilliance."),
+    ("allocation", re.compile(r"though the card had room for it|the card is not what refused it", re.I),
+     "Windows refused an allocation even though the card reported enough free memory.",
+     "Check Windows commit and any memory limit set by the program that started Brilliance."),
     ("missing-file", re.compile(r"-Model .*: no such|directio: cannot open|tokenizer: cannot open|"
                                 r"\bis not there\b|stopped: .* is missing|cannot open as safetensors|"
                                 r"no such file", re.I),
@@ -68,26 +103,37 @@ CAUSES = (
     ("host-pool", POOL_FULL,
      "The model weights exceed the GPU and host pool capacity. Disk offload is disabled.",
      "Choose a smaller model or a profile that allows disk offload."),
-    ("host-ram", re.compile(r"needs more system memory|host memory check \[host-floor\]|"
+    ("host-ram", re.compile(r"needs more system memory|host memory check \[(?:host-floor|physical-now)\]|"
+                            r"ranks together need [\d.]+ GiB of host memory|"
                             r"pinned host memory|needs the host memory it pins|"
                             r"not enough (?:system |host )?(?:RAM|memory to pin)|host memory .*(?:short|not enough)", re.I),
      "This PC doesn't have enough free system RAM for this model.",
      "Close other programs and try again, or choose a smaller model."),
-    ("vram", re.compile(r"out of memory|OutOfMemory|does not fit|not enough (?:VRAM|GPU memory)|"
+    ("vram", re.compile(r"(?:hipMalloc|GPU|VRAM|card \d+).*out ?of ?memory|"
+                        r"out ?of ?memory.*(?:GPU|VRAM|card \d+)|"
+                        r"on card \d+: (?:the driver has .* left to give|this process already uses .*video-memory budget)|"
+                        r"does not fit (?:in )?(?:VRAM|GPU memory)|not enough (?:VRAM|GPU memory)|"
                         r"vram alone would not be enough", re.I),
      "The model doesn't fit in the GPU memory of the chosen card.",
      "Choose a smaller model or a profile that uses more GPUs, or lower the token count under Context."),
+    ("memory", re.compile(r"out of memory|OutOfMemory|the job does not fit", re.I),
+     "The load could not fit in memory. The log does not identify which limit was reached.",
+     "Check available RAM, Windows commit and GPU memory. Save the main and per-card logs before retrying."),
+    ("incomplete-load", re.compile(r"staged weight\(s\) were never delivered", re.I),
+     "The loader stopped before it delivered all model weights.",
+     "Check the first error in the main log and save it with the per-card logs before retrying."),
 )
 
 
-def explain(log_text, limit=400):
+def explain(log_text, limit=400, *, rank_errors=()):
     """The likely cause of a failed load: {cause, summary, next, line}, or None when no known pattern
-    matches. Reads only the last `limit` lines."""
-    if not isinstance(log_text, str) or not log_text:
+    matches. Reads the last `limit` lines plus the current launch's per-card errors."""
+    if not isinstance(log_text, str):
         return None
     lines = [line.strip() for line in log_text.splitlines()[-limit:] if line.strip()]
     # A PowerShell exception prints its message, then "At <script>:<line> char:<n>".
-    errors = [line for n, line in enumerate(lines) if ERROR_LINE.search(line) or PS_SCRIPT.match(line)
+    errors = [line for n, line in enumerate(lines)
+              if ENGINE_ERROR.match(line) or ERROR_LINE.search(line) or PS_SCRIPT.match(line)
               or (n + 1 < len(lines) and PS_AT.match(lines[n + 1]))]
     # serve.ps1 started by the app (-Background) writes a thrown message wrapped at the console's width,
     # one phrase split over several lines ("... needs" / "the kernel plugin ktqi ..."). Each such message
@@ -109,11 +155,18 @@ def explain(log_text, limit=400):
     pool = pool_refusal(lines)
     if pool:
         errors.append(pool)
+    errors.extend(rank_errors)
     for key, pattern, summary, step in CAUSES:
         for line in reversed(errors):
             match = pattern.search(line)
             if match:
-                if key == "plugin":
+                if pattern is COMMIT_PLAN:
+                    if match[2].lower() == "unknown":
+                        summary = f"The load needs {match[1]} of Windows commit. The available amount could not be read."
+                        step = "Retry the load. If the reading still fails, save the startup log."
+                    else:
+                        summary = f"The load needs {match[1]} of Windows commit across all cards. Only {match[2]} is available."
+                elif key == "plugin":
                     summary, step = plugin_summary(match, summary, step)
                 elif key == "host-pool":
                     missing = re.search(r"^(\d+) x .*?\((\d+(?:\.\d+)? [KMGT]iB)\): the host pool", line)

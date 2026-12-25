@@ -4,10 +4,10 @@ Brilliance is a fork of Radiance (https://codeberg.org/StillDeadcode/radiance), 
 Apache License 2.0 (LICENSE; NOTICE credits Radiance's authors). This tree is upstream's
 commit fdf733d9307ee462d1ac270973b7b7c18fde8609 plus the Windows port.
 As section 4(b) of the licence asks, this file states which of upstream's files Brilliance
-has changed: the 793 listed under "Modified" carry changes made for Brilliance. Files under
+has changed: the 801 listed under "Modified" carry changes made for Brilliance. Files under
 "Added" are Brilliance's own. Every other file is upstream's, unchanged.
 
-Modified (793)
+Modified (801)
 
   .gitignore
   CMakeLists.txt
@@ -237,6 +237,7 @@ Modified (793)
   core/server/oai.cpp
   core/server/oai.h
   core/server/oai_anthropic.cpp
+  core/server/request_scope.h
   core/server/server.cpp
   core/server/server.h
   core/server/server_priv.h
@@ -255,10 +256,13 @@ Modified (793)
   core/text/chatparse.h
   core/text/tokenizer.h
   core/text/tokenizer_json.cpp
+  core/transport_scope.h
   core/util/json.cpp
   core/util/json.h
   core/util/rad_util.cpp
   core/util/stallwatch.cpp
+  core/vision_cache.h
+  core/vision_tag.h
   dashboard/THIRD-PARTY-LICENSES.txt
   dashboard/package-lock.json
   dashboard/src/App.tsx
@@ -266,6 +270,7 @@ Modified (793)
   dashboard/src/lib/api.ts
   dashboard/src/lib/format.ts
   dashboard/src/lib/ui.ts
+  dashboard/src/pages/details.tsx
   dashboard/src/pages/model.tsx
   dashboard/src/pages/overview.tsx
   dashboard/src/pages/requests.tsx
@@ -577,6 +582,7 @@ Modified (793)
   libr4d/r4d_ds41_walk.hip
   libr4d/r4d_dsa.hip
   libr4d/r4d_ernie_dsa.hip
+  libr4d/r4d_fp8_layout.cpp
   libr4d/r4d_fuse.cpp
   libr4d/r4d_fused_quant.hip
   libr4d/r4d_fwht.h
@@ -772,6 +778,7 @@ Modified (793)
   tests/vhead_test.py
   tests/video_gen_test.cpp
   tests/videos_test.cpp
+  tests/vision_cache_test.cpp
   tests/voxcpm2_arch_test.cpp
   tests/wire_test.cpp
   tests/work_counter.h
@@ -801,9 +808,10 @@ Modified (793)
   vendor/llama/common/jinja/parser.cpp
   vendor/llama/common/jinja/runtime.cpp
   vendor/llama/common/jinja/runtime.h
+  vendor/llama/common/json-schema-to-grammar.cpp
   vendor/llama/src/unicode.cpp
 
-Added (1527)
+Added (1622)
 
   .gitattributes
   .github/ISSUE_TEMPLATE/bug_report.yml
@@ -1038,6 +1046,12 @@ Added (1527)
   plugin/ktq/LICENSES/MIT-ggml.txt
   plugin/ktq/NOTICE
   plugin/ktq/UPSTREAM.md
+  plugin/ktq/common/heph/heph_abi.h
+  plugin/ktq/common/heph/heph_code.h
+  plugin/ktq/common/heph/heph_record.c
+  plugin/ktq/common/heph/heph_record.h
+  plugin/ktq/common/heph/tests/heph_record_test.c
+  plugin/ktq/common/ktq_arch/heph_moe_bank.h
   plugin/ktq/common/ktq_arch/ktq_dense_op.h
   plugin/ktq/common/ktq_arch/ktq_fuse.h
   plugin/ktq/common/ktq_arch/ktq_host_table.h
@@ -1051,13 +1065,17 @@ Added (1527)
   plugin/ktq/common/ktqimport/common/ktq_hpack.c
   plugin/ktq/common/ktqimport/common/ktqi_decode.c
   plugin/ktq/common/ktqimport/common/ktqi_decode.h
+  plugin/ktq/common/ktqimport/include/engram_codec.h
   plugin/ktq/common/ktqimport/include/ktq_act.h
+  plugin/ktq/common/ktqimport/include/ktq_eblock.h
+  plugin/ktq/common/ktqimport/include/ktq_eblock_codec.h
   plugin/ktq/common/ktqimport/include/ktq_hpack.h
   plugin/ktq/common/ktqimport/include/ktqi_abi.h
   plugin/ktq/common/ktqimport/include/ktqi_encoding.h
   plugin/ktq/common/ktqimport/include/ktqi_moe_abi.h
   plugin/ktq/common/ktqimport/include/ktqi_ragged_abi.h
   plugin/ktq/common/ktqimport/include/ktqi_rerank.h
+  plugin/ktq/common/r4d/r4d_ar_abort.h
   plugin/ktq/common/r4d/r4d_ar_seq.h
   plugin/ktq/common/r4d/r4d_args.h
   plugin/ktq/common/r4d/r4d_common.h
@@ -1079,8 +1097,24 @@ Added (1527)
   plugin/ktq/plugins/bailing_ktq/rad_block_bailing_vit.h
   plugin/ktq/plugins/bailing_ktq/tests/bailing_ktq_claim_test.cpp
   plugin/ktq/plugins/bailing_ktq/tests/bailing_ktq_test.cpp
+  plugin/ktq/plugins/hyv4flash_ktq/CMakeLists.txt
+  plugin/ktq/plugins/hyv4flash_ktq/README.md
+  plugin/ktq/plugins/hyv4flash_ktq/chat.h
+  plugin/ktq/plugins/hyv4flash_ktq/hyv4flash.cpp
+  plugin/ktq/plugins/hyv4flash_ktq/hyv4flash_attn.h
+  plugin/ktq/plugins/hyv4flash_ktq/hyv4flash_common.h
+  plugin/ktq/plugins/hyv4flash_ktq/hyv4flash_dfly.h
+  plugin/ktq/plugins/hyv4flash_ktq/hyv4flash_engram.h
+  plugin/ktq/plugins/hyv4flash_ktq/hyv4flash_indexer.h
+  plugin/ktq/plugins/hyv4flash_ktq/hyv4flash_moe.h
+  plugin/ktq/plugins/hyv4flash_ktq/hyv4flash_vision.h
+  plugin/ktq/plugins/hyv4flash_ktq/tests/hyv4flash_claim_test.cpp
+  plugin/ktq/plugins/hyv4flash_ktq/tests/hyv4flash_test.cpp
+  plugin/ktq/plugins/hyv4flash_ktq/tests/test_dfly21_math.py
   plugin/ktq/plugins/ktqi/CMakeLists.txt
   plugin/ktq/plugins/ktqi/README.md
+  plugin/ktq/plugins/ktqi/embed_eblock.cpp
+  plugin/ktq/plugins/ktqi/embed_eblock.h
   plugin/ktq/plugins/ktqi/embed_ktqi.cpp
   plugin/ktq/plugins/ktqi/embed_ktqi.h
   plugin/ktq/plugins/ktqi/embed_ktqi.hip
@@ -1127,6 +1161,7 @@ Added (1527)
   plugin/ktq/plugins/ktqi/rerank_ref.c
   plugin/ktq/plugins/ktqi/rows.c
   plugin/ktq/plugins/ktqi/tests/bench_twopass.hip
+  plugin/ktq/plugins/ktqi/tests/embed_eblock_test.cpp
   plugin/ktq/plugins/ktqi/tests/embed_ktqi_gpu_test.hip
   plugin/ktq/plugins/ktqi/tests/embed_ktqi_test.cpp
   plugin/ktq/plugins/ktqi/tests/embed_packed_test.cpp
@@ -1150,6 +1185,8 @@ Added (1527)
   plugin/ktq/plugins/ktqi/tests/test_r16.hip
   plugin/ktq/plugins/ktqi/tests/test_rerank.hip
   plugin/ktq/plugins/ktqi/tests/test_twopass.hip
+  plugin/ktq/plugins/ktquant/ktq_eblock_quant.cpp
+  plugin/ktq/plugins/ktquant/ktq_eblock_quant.h
   plugin/ktq/plugins/libr4d_bailing/CMakeLists.txt
   plugin/ktq/plugins/libr4d_bailing/README.md
   plugin/ktq/plugins/libr4d_bailing/r4d_args.h
@@ -1165,6 +1202,46 @@ Added (1527)
   plugin/ktq/plugins/libr4d_bailing/tests/libr4d_bailing_gpu_test.hip
   plugin/ktq/plugins/libr4d_bailing/tests/libr4d_bailing_host_test.cpp
   plugin/ktq/plugins/libr4d_bailing/tests/libr4d_bailing_schema_probe.cpp
+  plugin/ktq/plugins/libr4d_heph/CMakeLists.txt
+  plugin/ktq/plugins/libr4d_heph/README.md
+  plugin/ktq/plugins/libr4d_heph/heph_circuit.h
+  plugin/ktq/plugins/libr4d_heph/heph_decode.hip.h
+  plugin/ktq/plugins/libr4d_heph/heph_dev.h
+  plugin/ktq/plugins/libr4d_heph/heph_rows.cpp
+  plugin/ktq/plugins/libr4d_heph/r4d_heph_decode.hip
+  plugin/ktq/plugins/libr4d_heph/r4d_heph_prefill.hip
+  plugin/ktq/plugins/libr4d_heph/tests/heph_args_test.cpp
+  plugin/ktq/plugins/libr4d_heph/tests/heph_circuit_test.cpp
+  plugin/ktq/plugins/libr4d_heph/tests/heph_gpu_test.cpp
+  plugin/ktq/plugins/libr4d_heph/tests/heph_schema_probe.cpp
+  plugin/ktq/plugins/libr4d_heph/x_dual.h
+  plugin/ktq/plugins/libr4d_heph/x_few.h
+  plugin/ktq/plugins/libr4d_hy4flash/CMakeLists.txt
+  plugin/ktq/plugins/libr4d_hy4flash/README.md
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_args.h
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_chain.h
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_common.h
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_dsa.hip
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_emit.h
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_fp8_wmma.h
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_fwht.h
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_keyed.h
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_keyed.hip
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_launch.h
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_model_bf16.hip
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_plugin.h
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_q8.h
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_qsa_select_bf16.hip
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_rope.h
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_row_i8.h
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_row_i8_geom.h
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_rows.cpp
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_rowtopk_bf16.hip
+  plugin/ktq/plugins/libr4d_hy4flash/r4d_shapes.cpp
+  plugin/ktq/plugins/libr4d_hy4flash/tests/libr4d_hy4flash_claim_test.cpp
+  plugin/ktq/plugins/libr4d_hy4flash/tests/libr4d_hy4flash_gpu_test.hip
+  plugin/ktq/plugins/libr4d_hy4flash/tests/libr4d_hy4flash_host_test.cpp
+  plugin/ktq/plugins/libr4d_hy4flash/tests/libr4d_hy4flash_schema_probe.cpp
   plugin/ktq/plugins/libr4d_museglimmer/CMakeLists.txt
   plugin/ktq/plugins/libr4d_museglimmer/README.md
   plugin/ktq/plugins/libr4d_museglimmer/r4d_ar_seq.h
@@ -1490,6 +1567,7 @@ Added (1527)
   tests/ppc_supervise_test.cpp
   tests/ppc_wire_test.cpp
   tests/protect_gate_test.cpp
+  tests/qwen4_gguf_pipeline_test.cpp
   tests/r3d_attn_kv_sink_device_test.cpp
   tests/r3d_qsa_union_device_test.cpp
   tests/r3d_qsa_union_mask_test.cpp
@@ -1538,6 +1616,7 @@ Added (1527)
   tests/r4d_emu/test_sconv.cpp
   tests/r4d_emu/test_vit.cpp
   tests/r4d_mbsec_test.cpp
+  tests/r4d_rotated_logits_device_test.cpp
   tests/r4d_selftest_modes.sh
   tests/radiance_mesh_mistrallarge5_test.cpp
   tests/ref_hy4_ops_test.cpp
@@ -1550,6 +1629,7 @@ Added (1527)
   tests/vram_others_test.cpp
   tests/xtrace_test.cpp
   tools/calib_st2gram.py
+  tools/convert_reuse.h
   tools/heat_replay.cpp
   tools/hf_logits_to_kld.py
   tools/hy4flash_ready.py
@@ -1582,6 +1662,7 @@ Added (1527)
   win/app/companion.h
   win/app/desktop.manifest
   win/app/desktop.rc
+  win/app/goose.cpp
   win/app/host.cpp
   win/app/stage-betterbench.ps1
   win/app/tests/appearance.mjs
@@ -1762,6 +1843,7 @@ Added (1527)
   win/dashboard/goose_conversation.css
   win/dashboard/goose_conversation.js
   win/dashboard/goose_conversation.py
+  win/dashboard/goose_cron.py
   win/dashboard/goose_events.py
   win/dashboard/goose_extensions.py
   win/dashboard/goose_file_refs.py
@@ -1770,9 +1852,11 @@ Added (1527)
   win/dashboard/goose_history.py
   win/dashboard/goose_keyring.py
   win/dashboard/goose_media_store.py
+  win/dashboard/goose_memory.py
   win/dashboard/goose_models.css
   win/dashboard/goose_models.js
   win/dashboard/goose_models.py
+  win/dashboard/goose_native_mcp.py
   win/dashboard/goose_providers_settings.py
   win/dashboard/goose_recipe_runs.css
   win/dashboard/goose_recipe_runs.js
@@ -1781,6 +1865,8 @@ Added (1527)
   win/dashboard/goose_recipes.js
   win/dashboard/goose_recipes.py
   win/dashboard/goose_runtime_contract.py
+  win/dashboard/goose_schedule_store.py
+  win/dashboard/goose_scheduled_run.py
   win/dashboard/goose_scheduler_relay.py
   win/dashboard/goose_scheduler_runtime.py
   win/dashboard/goose_schedules.css
@@ -1794,6 +1880,7 @@ Added (1527)
   win/dashboard/goose_tools.css
   win/dashboard/goose_tools.js
   win/dashboard/goose_tools.py
+  win/dashboard/goose_tutorial.py
   win/dashboard/history.py
   win/dashboard/index.html
   win/dashboard/load_failures.py
@@ -1814,6 +1901,7 @@ Added (1527)
   win/device/stall_watch.h
   win/device/stream_card.h
   win/device/stream_card_scope.h
+  win/device/submit_event.h
   win/device/transport.cpp
   win/device/transport.h
   win/diag/sysinfo_win32.cpp
@@ -1994,6 +2082,11 @@ Added (1527)
   win/profiles/hy4-4card-dfly-u4.yaml
   win/profiles/hy4-4card-m410.yaml
   win/profiles/hy4-expert-profile.json
+  win/profiles/hy41-4card.yaml
+  win/profiles/hy41-iqr-4card.yaml
+  win/profiles/hy41-ktq-2card.yaml
+  win/profiles/hy41-ktq-4card.yaml
+  win/profiles/hy41-ktq-decode.json
   win/profiles/ideogram-46-dev-iq8r-v4-1card.yaml
   win/profiles/inkling2-mini-iqr-v4-1card-16g.yaml
   win/profiles/inkling2-mini-iqr-v4-1card.yaml
@@ -2012,9 +2105,11 @@ Added (1527)
   win/profiles/mistral-medium-35-4card-vision.yaml
   win/profiles/mistral-medium-35-4card.yaml
   win/profiles/muse-glimmer-1.5-30b-2card.yaml
+  win/profiles/muse-glimmer-1.5-30b-ktq-1card-m595.yaml
   win/profiles/muse-glimmer-1.5-30b-ktq-1card.yaml
   win/profiles/muse-glimmer-1.5-30b-ktq-2card-h700.yaml
   win/profiles/muse-glimmer-1.5-30b-ktq-2card-m555.yaml
+  win/profiles/muse-glimmer-1.5-30b-ktq-2card-m595.yaml
   win/profiles/muse-glimmer-1.5-30b-ktq-2card.yaml
   win/profiles/muse-glimmer-1.5-30b-u5-1card.yaml
   win/profiles/muse-glimmer-30b-2card.yaml
@@ -2029,6 +2124,8 @@ Added (1527)
   win/profiles/nemochonk-nano-iq2r-xl-df2-2card.yaml
   win/profiles/nemochonk-nano-ktq-2card-mtp.yaml
   win/profiles/nemochonk-nano-ktq-2card.yaml
+  win/profiles/nemochonk-nano-ktq-next-m382-2card.yaml
+  win/profiles/nemochonk-nano-ktq-next-m382-4card.yaml
   win/profiles/nemosand-nano-2card-long.yaml
   win/profiles/nemosand-nano-2card-no-draft.yaml
   win/profiles/nemosand-nano-2card.yaml
@@ -2179,6 +2276,7 @@ Added (1527)
   win/tests/goose_context_test.py
   win/tests/goose_conversation_acp_fixture.py
   win/tests/goose_conversation_test.py
+  win/tests/goose_cron_test.py
   win/tests/goose_extension_save_browser.mjs
   win/tests/goose_extension_save_browser.py
   win/tests/goose_extensions_fixture.py
@@ -2187,7 +2285,11 @@ Added (1527)
   win/tests/goose_foundation_test.py
   win/tests/goose_history_live.py
   win/tests/goose_history_test.py
+  win/tests/goose_memory_test.py
   win/tests/goose_models_test.py
+  win/tests/goose_native_mcp_live.py
+  win/tests/goose_native_mcp_test.py
+  win/tests/goose_native_scheduler_test.py
   win/tests/goose_recipe_runs_acp_fixture.py
   win/tests/goose_recipe_runs_browser_test.mjs
   win/tests/goose_recipe_runs_test.py
@@ -2201,6 +2303,7 @@ Added (1527)
   win/tests/goose_tools_acp_fixture.py
   win/tests/goose_tools_mcp_fixture.py
   win/tests/goose_tools_test.py
+  win/tests/goose_tutorial_test.py
   win/tests/host_budget_isolation.cmake
   win/tests/host_budget_legacy_test.cpp
   win/tests/host_budget_messages_test.py

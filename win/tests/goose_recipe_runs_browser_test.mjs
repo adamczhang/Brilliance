@@ -119,6 +119,67 @@ try {
     }
   }
 
+  // Interactive review must visibly disclose bundled Memory's user-wide notes reaching the selected model,
+  // including external providers, without showing that notice for custom entries or schedules.
+  const memoryReview = await evalPage(`(async () => {
+    const { mountRecipeConsent } = await import("/goose_recipe_runs.js");
+    const host = document.createElement("div");
+    document.body.append(host);
+    const bundledMemory = { type: "mcp", bundled: true,
+      server: { type: "stdio", name: "Memory", command: "python.exe", args: ["memory"] } };
+    const customMemory = { type: "mcp", bundled: false,
+      server: { type: "stdio", name: "Memory", command: "custom.exe", args: [] } };
+    const until = async (check) => {
+      for (let i = 0; i < 100; i++) {
+        if (check()) return;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      throw new Error("Timed out waiting for mounted review");
+    };
+    async function reviewStep(extensions, scheduled = false) {
+      const view = mountRecipeConsent(host, {
+        scheduled,
+        prepare: async () => ({ review: "review-token", title: "Memory review", description: "",
+          parameters: [], workspace: "C:/temp", provider: "local", model: "local-model",
+          providers: [{ id: "local", label: "Brilliance (local)", models: [{ id: "local-model" }],
+            default_model: "local-model" }] }),
+        bind: async () => ({ consent: "consent-token", title: "Memory review", provider: "external-fixture",
+          provider_label: "External fixture", model: "local-model", external: !scheduled, definition: {},
+          workspace: "C:/temp", new_workspace: false, extensions, dependencies: [] }),
+        approve: async () => ({ state: "done" }),
+        cancel: async () => ({ state: "cancelled" }),
+        status: async () => ({ state: "done" }),
+        onDone: () => {},
+      });
+      await view.open({}, document.body);
+      await until(() => !view.dialog.querySelector("[type=submit]").disabled);
+      view.dialog.querySelector("[type=submit]").click();
+      await until(() => Boolean(view.dialog.querySelector(".recipe-run-confirm input")));
+      const list = Array.from(view.dialog.querySelectorAll("p.recipe-run-memory-notice")).map(node => ({
+        text: node.textContent,
+        visible: view.dialog.open && node.getClientRects().length > 0,
+        hiddenDetails: Boolean(node.closest("details") && !node.closest("details").open),
+      }));
+      Array.from(view.dialog.querySelectorAll("button"))
+        .find(node => node.textContent === "Cancel").click();
+      await until(() => !view.dialog.open);
+      return list;
+    }
+    const bundled = await reviewStep([bundledMemory]);
+    const custom = await reviewStep([customMemory]);
+    const schedule = await reviewStep([bundledMemory], true);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    host.remove();
+    return { bundled, custom: custom.length, schedule: schedule.length };
+  })()`);
+  assert.equal(memoryReview.custom, 0, "Custom non-bundled entry must not claim bundled Memory notes");
+  assert.equal(memoryReview.schedule, 0, "Schedules must not show the interactive Memory disclosure");
+  assert.equal(memoryReview.bundled.length, 1);
+  const memoryNotice = memoryReview.bundled[0];
+  assert(memoryNotice.visible && !memoryNotice.hiddenDetails, JSON.stringify(memoryNotice));
+  assert.match(memoryNotice.text, /user-wide notes/i);
+  assert.match(memoryNotice.text, /external provider External fixture/i);
+
   await click("button[aria-label='Close recipe editor']");
   await click('nav a[href="#chat"]');
   await wait(() => evalPage("document.querySelector('#prompt')?.disabled === false"), "active Sandbox");

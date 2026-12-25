@@ -54,6 +54,16 @@ public:
     explicit LoadDomain(const wchar_t* name) : name_(name) {}
 };
 
+// The two Win32 calls `claim` makes, plus a short pause between retries. Default is the real
+// namespace; a test substitutes a stand-in to reproduce denial and races deterministically.
+struct LoadEventApi {
+    HANDLE (*create)(LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCWSTR) = CreateEventW;
+    HANDLE (*open)(DWORD, BOOL, LPCWSTR) = OpenEventW;
+    void (*pause)() = [] { Sleep(1); };
+};
+
+inline constexpr int kLoadDeniedRetries = 4;
+
 inline LoadDomain& machine_load_domain() {
     static LoadDomain domain(L"Global\\Brilliance.HostLoad.v1");
     return domain;
@@ -84,32 +94,43 @@ public:
     // refusal (ERROR_ACCESS_DENIED) is followed by opening the event for SYNCHRONIZE alone, which
     // the reservation's DACL does give, and an event found that way is busy like any other.
     // ERROR_ACCESS_DENIED is returned only when even that is refused: the name is taken by an
-    // object this account may not wait on (a reservation made with a default DACL by another
-    // account, or another program's object). Still a refusal; the caller says which.
-    DWORD claim(LoadDomain& domain = machine_load_domain()) {
+    // object this account may not wait on, or this account is denied the name itself. Still a
+    // refusal; the caller says which.
+    //
+    // A genuine race can show CreateEventW ACCESS_DENIED followed by OpenEventW FILE_NOT_FOUND
+    // (the other holder finished between the two calls). Retry a bounded number of times so that
+    // race can settle into a claim, a busy event, or a successful create; persistent denial is
+    // reported as ACCESS_DENIED rather than ERROR_ALREADY_EXISTS, which would have the caller
+    // retry contention forever.
+    DWORD claim(LoadDomain& domain = machine_load_domain(), const LoadEventApi& api = LoadEventApi{}) {
         if (domain_ || peer_) return ERROR_INVALID_STATE;
         std::lock_guard lock(domain.mu_);
         if (!domain.owners_) {
             LoadSecurity security;
             if (security.error()) return security.error();
-            SetLastError(ERROR_SUCCESS);
-            HANDLE h = CreateEventW(security.attributes(), TRUE, FALSE, domain.name_);
-            const DWORD err = GetLastError();
-            if (!h && err == ERROR_ACCESS_DENIED) {
-                HANDLE seen = OpenEventW(SYNCHRONIZE, FALSE, domain.name_);
+            for (int tries = 0; ; ++tries) {
+                SetLastError(ERROR_SUCCESS);
+                HANDLE h = api.create(security.attributes(), TRUE, FALSE, domain.name_);
+                const DWORD err = GetLastError();
+                if (h) {
+                    if (err == ERROR_ALREADY_EXISTS) {
+                        CloseHandle(h);
+                        return err;
+                    }
+                    domain.event_ = h;
+                    break;
+                }
+                if (err != ERROR_ACCESS_DENIED) return err ? err : ERROR_GEN_FAILURE;
+                HANDLE seen = api.open(SYNCHRONIZE, FALSE, domain.name_);
                 if (seen) {
                     CloseHandle(seen);
                     return ERROR_ALREADY_EXISTS;
                 }
-                // Gone between the two calls: its holder has just finished, and the caller retries.
-                return GetLastError() == ERROR_FILE_NOT_FOUND ? ERROR_ALREADY_EXISTS : ERROR_ACCESS_DENIED;
+                const DWORD open_err = GetLastError();
+                if (open_err != ERROR_FILE_NOT_FOUND || tries + 1 >= kLoadDeniedRetries)
+                    return ERROR_ACCESS_DENIED;
+                api.pause();
             }
-            if (!h) return err ? err : ERROR_GEN_FAILURE;
-            if (err == ERROR_ALREADY_EXISTS) {
-                CloseHandle(h);
-                return err;
-            }
-            domain.event_ = h;
         }
         ++domain.owners_;
         domain_ = &domain;

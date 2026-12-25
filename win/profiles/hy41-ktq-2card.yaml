@@ -1,0 +1,32 @@
+# Brilliance profile: Dyluhn Hy4.1 Flash KTQ M350 on 2 R9700s
+# brilliance-fetch: Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance bbfe74f8c95c39353072cc727fd380566df14641 hy41-flash-ktq-m350.rad
+# The eight slots share a KV budget of about 1.3 full contexts. Hot experts stay on the cards.
+# Includes DFly2.1 and the vision tower. Packed Engram tables stay on disk.
+# brilliance-disk-ngram: 161565141384 87136961984
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,ktqi,libr4d_hy4flash,libavx,spechub
+scheduler:
+  load-timeout: 1200s
+models:
+  hy41-flash-ktq:
+    model: D:/models/hf/Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance/hy41-flash-ktq-m350.rad
+    tp: 2
+    tp-wire: exact
+    p2p: off
+    expert-profile: hy41-ktq-decode.json
+    placement: expert_tiered
+    host-pool-mib: 24576
+    embedding-placement: ram
+    max-model-len: 65536
+    max-num-seqs: 8
+    max-num-batched-tokens: 2048
+    checkpoint-interval: 1984
+    kv-cache-dtype: i8
+    num-speculative-tokens: 4
+    draft-window: adaptive
+    draft-coupling: on
+    draft-verify: traversal
+    vision-tower-placement: ram
+    mm-max-patches: 4096

@@ -1,4 +1,4 @@
-"""Check schedule management through authenticated companion routes and pinned Goose."""
+"""Check schedule management through authenticated companion routes and bundled goose-acp."""
 
 import argparse
 import json
@@ -18,10 +18,8 @@ from types import SimpleNamespace
 from urllib.parse import urlencode
 from unittest.mock import patch
 
-from goose_scheduler_live import Dashboard, FakeProvider, Server, file_digest, until
+from goose_scheduler_live import Dashboard, FakeProvider, Server, assert_no_developer_tools, until
 from goose_models import LOCAL_PROVIDER
-from goose_scheduler_relay import SchedulerRadianceRelay
-from goose_scheduler_runtime import GOOSE_CLI_SHA256, GooseSchedulerRuntime, SchedulerHttp
 from goose_schedules import ROOT, next_cron_occurrence
 from user_data import store_json
 
@@ -35,7 +33,7 @@ PREVIEW_NOW = datetime(2026, 1, 9, 15, 7, 21, tzinfo=timezone.utc)
 
 
 @contextmanager
-def companion(goose, lean, folder, port, *, loaded=False):
+def companion(lean, folder, port, *, loaded=False):
     with Server(0) as server:
         app = server.dashboard = Dashboard(SimpleNamespace(
             user_dir=folder, state_dir=folder, model_dir=[], exe=None, observe=None,
@@ -44,16 +42,19 @@ def companion(goose, lean, folder, port, *, loaded=False):
         app.data.set_welcome_hidden(True)
         if loaded:
             app.process = SimpleNamespace(running=lambda: True)
-        app.scheduler_relay = SchedulerRadianceRelay(app, server.server_port)
-        runtime = GooseSchedulerRuntime(goose, app.scheduler_paths, relay=app.scheduler_relay, keyring=False)
-        app.register_goose_runtime(runtime)
-        assert runtime.snapshot()["available"], runtime.snapshot()
+        app.start_scheduler(server.server_port)
+        runtime = app.scheduler
+        runtime.keyring = False
+        app.schedules.list()
+        until(lambda: runtime.snapshot()["available"])
+        assert not hasattr(runtime, "_endpoint") and not hasattr(runtime, "_process")
+        assert not callable(getattr(runtime, "cli_installed", None))
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
             yield server, app, runtime
         finally:
-            assert runtime.drain() and app.schedules.settle() and runtime.stop(), runtime.snapshot()
+            assert runtime.drain() and runtime.stop(), runtime.snapshot()
             app.recipe_runs.shutdown()
             app.chat.shutdown()
             server.shutdown()
@@ -117,7 +118,7 @@ def preview(server, schedule, session, *, expected=200):
     return api(server, "/preview?" + urlencode({"id": schedule, "session": session}), expected=expected)
 
 
-def manual(server, schedule, *states, seconds=15):
+def manual(server, schedule, *states, seconds=20):
     return until(lambda: (row if (row := detail(server, schedule)["job"]["manual"])["state"] in states else None),
                  seconds)
 
@@ -130,21 +131,19 @@ def check_cron_preview(server):
         ("0 8 * * 7", "2026-01-11T08:00:00"),
         ("*/15 * * * *", "2026-01-09T15:15:00"),
         ("*/10 * * * * *", "2026-01-09T15:07:30"),
+        ("0 9 1 * *", "2026-02-01T09:00:00"),
+        ("0 0 1 1 *", "2027-01-01T00:00:00"),
+        (CRON, "2027-01-01T00:00:00"),
     ]:
-        assert preview_cron(cron) == {"state": "available", "wall_time": expected, "timezone": "UTC (UTC+0000)"}
+        assert preview_cron(cron) == {"state": "available", "wall_time": expected, "timezone": "UTC (UTC+0000)"}, cron
     for cron in ("", "0 25 * * *", "*/0 * * * *", "0 9 * * 9"):
-        assert preview_cron(cron)["state"] == "invalid"
-    assert preview_cron(CRON)["state"] == "unavailable"
-    with patch("goose_schedules.unique_local_time", side_effect=[PREVIEW_NOW, None]):
-        assert preview_cron("0 9 * * *")["state"] == "unavailable"
-    with patch("goose_schedules.unique_local_time", side_effect=[PREVIEW_NOW, PREVIEW_NOW.astimezone(
-            timezone(timedelta(hours=1)))]):
-        assert preview_cron("0 9 * * *")["state"] == "unavailable"
-    with patch("goose_schedules.next_cron_occurrence", side_effect=preview_cron):
-        path = "/cron-preview?" + urlencode({"cron": "0 9 * * *"})
+        assert preview_cron(cron)["state"] == "invalid", cron
+    for cron in ("0 9 * * *", "0 9 1 * *", CRON):
+        path = "/cron-preview?" + urlencode({"cron": cron})
         api(server, path, headers={}, expected=403)
-        assert api(server, path) == preview_cron("0 9 * * *")
-        assert not api(server)["jobs"]
+        shown = api(server, path)
+        assert shown == next_cron_occurrence(cron) and shown["state"] == "available", (cron, shown)
+    assert not api(server)["jobs"]
     print("RESULT schedules-cron-preview pass", flush=True)
 
 
@@ -160,8 +159,8 @@ def seed_benchmark_result(app):
                                                     "ttft_p50": 45.6}], "prefill": [], "concurrency": []})
 
 
-def check_external(goose, lean, root, port, provider, edge=None, evidence=None):
-    with companion(goose, lean, root, port) as (server, app, runtime):
+def check_external(lean, root, port, provider, edge=None, evidence=None):
+    with companion(lean, root, port) as (server, app, runtime):
         path = configure_provider(app, port)
         required = {"key": "topic", "description": "Subject", "input_type": "string", "requirement": "required"}
         if edge:
@@ -196,7 +195,7 @@ def check_external(goose, lean, root, port, provider, edge=None, evidence=None):
         assert "Enter a value" in str(bind(server, tracker, expected=400))
         bound = bind(server, tracker, values={"topic": "bound value"})
         assert "bound value" in bound["definition"]["prompt"]
-        assert bound["next_occurrence"]["state"] == "unavailable"
+        assert bound["next_occurrence"]["state"] == "available"
         assert approve(server, tracker, bound, confirmed=False, expected=400)
         assert not api(server)["jobs"]
         api(server, "/cancel-review", {"review": tracker})
@@ -224,17 +223,18 @@ def check_external(goose, lean, root, port, provider, edge=None, evidence=None):
         assert api(server, "/run-now", {"id": ident})["accepted"]
         assert not api(server, "/run-now", {"id": ident})["accepted"]
         try:
-            assert provider.requested.wait(10), (detail(server, ident), provider.calls)
+            assert provider.requested.wait(20), (detail(server, ident), provider.calls)
             active = detail(server, ident)["active"]
-            assert active["running"] and active["started"]
+            assert active["running"] and active["started"] and active["can_cancel"], active
         finally:
             provider.reply.set()
-        outcome = manual(server, ident, "completed", "unknown")
+        outcome = manual(server, ident, "completed")
         assert outcome["state"] == "completed", outcome
         assert "Fake provider ready." in preview(server, ident, outcome["session_id"])["text"]
-        assert detail(server, ident)["runs"][0]["state"] == "completed"
-        print("Pinned Goose baseline tools:", sorted(tool["function"]["name"]
-              for tool in provider.requests[-1].get("tools", [])), flush=True)
+        runs = detail(server, ident)["runs"]
+        assert runs[0]["state"] == "completed" and type(runs[0]["tokens"]) is int and runs[0]["tokens"] > 0, runs
+        baseline_tools = assert_no_developer_tools(provider)
+        print("Native schedule baseline tools:", sorted(baseline_tools), flush=True)
         print("RESULT schedules-external-run-preview-dedupe pass", flush=True)
 
         assert api(server, "/pause", {"id": ident})["job"]["paused"]
@@ -253,16 +253,26 @@ def check_external(goose, lean, root, port, provider, edge=None, evidence=None):
         provider.reply.clear()
         try:
             assert api(server, "/run-now", {"id": new_id})["accepted"]
-            assert provider.requested.wait(10), detail(server, new_id)
-            assert "todo__todo_write" in {tool["function"]["name"] for tool in provider.requests[-1].get("tools", [])}
+            assert provider.requested.wait(20), detail(server, new_id)
+            tools = {tool["function"]["name"] for tool in provider.requests[-1].get("tools", [])}
+            assert "todo__todo_write" in tools
+            assert_no_developer_tools(provider)
             active = detail(server, new_id)["active"]
-            assert active["session_id"] and not active["can_cancel"], active
+            assert active["session_id"] and active["running"] and active["can_cancel"], active
             api(server, "/cancel-run", {"id": new_id}, expected=400)
-            api(server, "/cancel-run", {"id": new_id, "session_id": active["session_id"]}, expected=400)
+            api(server, "/cancel-run", {"id": new_id, "session_id": "stale-run-00000000"}, expected=400)
+            api(server, "/cancel-run", {"id": new_id, "session_id": active["session_id"] + "x"}, expected=400)
+            api(server, "/cancel-run", {"id": new_id, "session_id": "run/B"}, expected=400)
             assert detail(server, new_id)["active"]["running"]
+            cancelled = api(server, "/cancel-run", {"id": new_id, "session_id": active["session_id"]})
+            assert cancelled["cancellation_requested"]
         finally:
             provider.reply.set()
-        assert manual(server, new_id, "completed", "unknown")["state"] == "completed"
+        assert manual(server, new_id, "cancelled")["state"] == "cancelled"
+        cancel_rows = until(lambda: [row for row in detail(server, new_id)["runs"]
+                                     if row["id"] == active["session_id"] and row["state"] == "cancelled"])
+        assert len(cancel_rows) == 1, cancel_rows
+        api(server, "/cancel-run", {"id": new_id, "session_id": active["session_id"]}, expected=400)
         assert api(server, "/delete", {"id": new_id})["deleted"] == new_id and not api(server)["jobs"]
         print("RESULT schedules-edit-replace-cancel-delete pass", flush=True)
 
@@ -270,10 +280,10 @@ def check_external(goose, lean, root, port, provider, edge=None, evidence=None):
         cron = f"{due.second} {due.minute} {due.hour} {due.day} {due.month} *"
         calls = provider.calls
         due_id = add(server, recipe, cron=cron)
-        until(lambda: provider.calls == calls + 1)
-        until(lambda: detail(server, due_id)["runs"])
-        assert not detail(server, due_id)["active"]["running"] or until(lambda: not detail(server, due_id)["active"]["running"])
-        assert detail(server, due_id)["runs"][0]["state"] == "unknown"
+        until(lambda: provider.calls == calls + 1, seconds=20)
+        run = until(lambda: next((r for r in detail(server, due_id)["runs"] if r["state"] == "completed"), None))
+        assert type(run["tokens"]) is int and run["tokens"] > 0, run
+        assert until(lambda: not detail(server, due_id)["active"]["running"])
         # Same app-side drain sequence used by full Quit. The Windows tray is UAT.
         second_due = datetime.now() + timedelta(seconds=8)
         next_cron = f"{second_due.second} {second_due.minute} {second_due.hour} {second_due.day} {second_due.month} *"
@@ -281,19 +291,20 @@ def check_external(goose, lean, root, port, provider, edge=None, evidence=None):
         assert app.shutdown()
         until(lambda: datetime.now() > second_due)
         assert provider.calls == calls + 1
-        store_json(runtime.paths.root / "brilliance-run-status.json",
-                   {"manual": {due_id: {"state": "starting", "created": due.isoformat()}}, "sessions": {}})
-    with companion(goose, lean, root, port) as (server, app, runtime):
+        assert (runtime.paths.root / "schedules.sqlite3").is_file()
+    with companion(lean, root, port) as (server, app, runtime):
         restored = api(server)["jobs"]
         assert len(restored) == 1 and restored[0]["id"] == due_id and not restored[0]["paused"]
-        assert restored[0]["manual"]["state"] == "interrupted"
-        assert len(detail(server, due_id)["runs"]) == 1
+        assert restored[0]["cron"] == next_cron
+        history = detail(server, due_id)["runs"]
+        assert [row["state"] for row in history] == ["skipped", "completed"], history
+        assert type(history[1]["tokens"]) is int and provider.calls == calls + 1
         print("RESULT schedules-due-full-quit-reopen pass", flush=True)
 
 
 def check_local(args, port):
     loaded = args.mode == "local-loaded"
-    with companion(args.goose, args.lean, args.scratch, port, loaded=loaded) as (server, app, runtime):
+    with companion(args.lean, args.scratch, port, loaded=loaded) as (server, app, runtime):
         if loaded:
             recipe = make_recipe(app, "CPU Radiance fixture", prompt="Reply with the single word ready and stop.",
                                  settings={"goose_provider": LOCAL_PROVIDER, "goose_model": LOCAL, "max_turns": 2})
@@ -303,14 +314,15 @@ def check_local(args, port):
             assert len(jobs) == 1 and jobs[0]["model"] == LOCAL
             ident = jobs[0]["id"]
         assert api(server, "/run-now", {"id": ident})["accepted"]
-        row = manual(server, ident, "completed", "skipped", "unknown", seconds=75 if loaded else 15)
+        row = manual(server, ident, "completed", "skipped", "unknown", seconds=75 if loaded else 25)
         run = detail(server, ident)["runs"][0]
         assert row["state"] == ("completed" if loaded else "skipped"), row
-        assert run["id"] == row["session_id"], run
+        assert run["id"] == row["session_id"], (run, row)
         if loaded:
+            assert run["state"] == "completed" and (run["tokens"] is None or type(run["tokens"]) is int)
             assert "Assistant" in preview(server, ident, run["id"])["text"]
         else:
-            assert run["state"] == "skipped" and "not loaded" in run["message"]
+            assert run["state"] == "skipped" and "not loaded" in (run["message"] or ""), run
             assert app.process is None
             assert api(server, "/delete", {"id": ident})["deleted"] == ident
         print("RESULT schedules-local-" + ("resident" if loaded else "unloaded-skip") + " pass", flush=True)
@@ -331,8 +343,8 @@ class FixtureKeyring:
             del self.entries[reference]
 
 
-def check_keyed(goose, lean, root, port, provider):
-    with companion(goose, lean, root, port) as (server, app, runtime):
+def check_keyed(lean, root, port, provider):
+    with companion(lean, root, port) as (server, app, runtime):
         path = configure_provider(app, port)
         key_reference = EXTERNAL.upper() + "_API_KEY"
         raw = json.loads(path.read_bytes())
@@ -361,30 +373,24 @@ def check_keyed(goose, lean, root, port, provider):
         print("RESULT schedules-keyed-opt-in-missing-key-oauth pass", flush=True)
 
         keyring = FixtureKeyring()
-        original_call = SchedulerHttp.call
+        with keyring.create(key_reference):
+            fixture_key = keyring.entries[key_reference]
+            original_environment = runtime._environment
 
-        def native_call(client, method, params, timeout=5):
-            if method == "providers/custom/read":
-                assert params == {"providerId": grant["revision"]}
-                return {"provider": {"apiKeySet": key_reference in keyring.entries}}
-            if method == "schedules/run-now":
-                assert params == {"scheduleId": ident}
-                with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
-                    conn.request("POST", "/chat/completions", json.dumps({"model": MODEL}), {
-                        "Content-Type": "application/json",
-                        "Authorization": "Bearer " + keyring.entries[key_reference],
-                    })
-                    response = conn.getresponse()
-                    assert response.status == 200
-                    response.read()
-                return {"status": "completed", "sessionId": "fixture-keyed-session"}
-            return original_call(client, method, params, timeout)
+            def fixture_environment():
+                return {**original_environment(), key_reference: fixture_key}
 
-        with keyring.create(key_reference), patch.object(SchedulerHttp, "call", native_call):
-            provider.authorize = lambda header: secrets.compare_digest(header or "", "Bearer " + keyring.entries[key_reference])
+            provider.authorize = lambda header: secrets.compare_digest(header or "", "Bearer " + fixture_key)
             try:
-                assert api(server, "/run-now", {"id": ident})["accepted"]
-                assert manual(server, ident, "completed")["state"] == "completed" and provider.calls == calls + 1
+                with (patch.object(runtime, "_key_is_set", return_value=True),
+                      patch.object(runtime, "_environment", side_effect=fixture_environment)):
+                    assert api(server, "/run-now", {"id": ident})["accepted"]
+                    done = manual(server, ident, "completed")
+                    assert done["state"] == "completed" and provider.calls == calls + 1, done
+                    assert "Fake provider ready." in preview(server, ident, done["session_id"])["text"]
+                    runs = detail(server, ident)["runs"]
+                    assert runs[0]["state"] == "completed" and type(runs[0]["tokens"]) is int, runs
+                    assert_no_developer_tools(provider)
             finally:
                 provider.authorize = None
         assert not keyring.entries
@@ -393,7 +399,7 @@ def check_keyed(goose, lean, root, port, provider):
         assert disabled["paused"] and not disabled["provider_enabled"]
         api(server, "/run-now", {"id": ident}, expected=400)
         api(server, "/unpause", {"id": ident}, expected=400)
-    with companion(goose, lean, root, port) as (server, app, runtime):
+    with companion(lean, root, port) as (server, app, runtime):
         restored = detail(server, ident)["job"]
         assert restored["paused"] and not restored["provider_enabled"]
         api(server, "/provider-access", grant)
@@ -403,19 +409,19 @@ def check_keyed(goose, lean, root, port, provider):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("goose", type=Path)
     parser.add_argument("lean", type=Path)
     parser.add_argument("scratch", type=Path)
     parser.add_argument("mode", choices=["external", "keyed", "local-loaded", "local-unloaded"])
     parser.add_argument("--edge", type=Path)
     args = parser.parse_args()
-    assert file_digest(args.goose) == GOOSE_CLI_SHA256
+    assert args.lean.is_file(), args.lean
     port = int(os.environ["RED_SCHED_PORT"])
     if args.mode.startswith("local-"):
         check_local(args, port)
         return
     with ThreadingHTTPServer(("127.0.0.1", port), FakeProvider) as provider:
         provider.calls = 0
+        provider.model_state = "resident"
         provider.requests = []
         provider.capture = provider.requests.append
         provider.requested, provider.reply = threading.Event(), threading.Event()
@@ -423,14 +429,14 @@ def main():
         worker = threading.Thread(target=provider.serve_forever, daemon=True)
         worker.start()
         try:
-            with tempfile.TemporaryDirectory(dir=args.scratch, prefix="stage13-", ignore_cleanup_errors=True) as folder:
+            with tempfile.TemporaryDirectory(dir=args.scratch, prefix="native-schedule-", ignore_cleanup_errors=True) as folder:
                 if args.mode == "keyed":
-                    check_keyed(args.goose, args.lean, Path(folder), port, provider)
+                    check_keyed(args.lean, Path(folder), port, provider)
                 else:
                     evidence = args.scratch / "browser-evidence"
                     if args.edge:
                         evidence.mkdir(exist_ok=True)
-                    check_external(args.goose, args.lean, Path(folder), port, provider, args.edge, evidence)
+                    check_external(args.lean, Path(folder), port, provider, args.edge, evidence)
         finally:
             provider.shutdown()
             worker.join(timeout=5)

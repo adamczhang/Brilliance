@@ -3902,6 +3902,11 @@ void Checkpoint::detect_import() {
         std::string why;
         int64_t group = 0;
         int n_int4 = 0, n_nvfp4 = 0, n_fp8 = 0, n_asym = 0;
+        /* Tencent's Hy4.1 has a different activation policy for each of its three
+         * groups. Keep the ordinary CT import strict. Only this complete layout
+         * enables the architecture's unrotated, per-token expert path. */
+        const bool hy41 = meta_.arch == "hyv4flash" && qc("format") == "mixed-precision" &&
+                          groups.size() == 3 && fp8_br_ == 128 && fp8_bc_ == 128;
         if (groups.empty()) why = "its quantization_config names no config group";
         for (const std::string& g : groups) {
             if (!why.empty()) break;
@@ -3909,6 +3914,24 @@ void Checkpoint::detect_import() {
             /* A config without per-group formats states the one format at the top level. */
             std::string f = qc("config_groups." + g + ".format");
             if (f.empty()) f = qc("format");
+            if (hy41) {
+                const std::string a = "config_groups." + g + ".input_activations.";
+                const bool expert = g == "moe_int4";
+                const bool attn = g == "linear_fp8";
+                if ((!expert && !attn && g != "draft_fp8_block_dfly") ||
+                    qc(a + "num_bits") != "8" || qc(a + "type") != "float" ||
+                    qc(a + "dynamic") != "1" || qc(a + "symmetric") != "1" ||
+                    qc(a + "strategy") != (expert ? "token" : attn ? "group" : "tensor") ||
+                    (attn && qc(a + "group_size") != "128") ||
+                    qc(w + "symmetric") != "1" || qc(w + "dynamic") != "0" ||
+                    any_under("config_groups." + g + ".output_activations.") ||
+                    (expert ? (f != "pack-quantized" || qc(w + "group_size") != "128")
+                            : (f != "float-quantized" || qc(w + "strategy") != "block" ||
+                               qc(w + "block_structure") != "128 128"))) {
+                    why = "unsupported Hy4.1 INT4 scheme for group '" + g + "'";
+                    break;
+                }
+            }
             if (f == "nvfp4-pack-quantized") {
                 if (qc(w + "num_bits") != "4" || qc(w + "type") != "float" ||
                     qc(w + "group_size") != "16")
@@ -3924,7 +3947,7 @@ void Checkpoint::detect_import() {
                 const std::string gs = qc(w + "group_size");
                 const long long gn = gs.empty() ? 0 : std::atoll(gs.c_str());
                 const std::string ao = qc(w + "actorder");
-                if (qc("format") != "pack-quantized")
+                if (!hy41 && qc("format") != "pack-quantized")
                     why = "its format is '" + qc("format") + "', and an int4 group is read only "
                           "in a pack-quantized config";
                 else if (ao == "group" || ao == "dynamic")
@@ -3936,7 +3959,7 @@ void Checkpoint::detect_import() {
                          (qc(w + "symmetric") != "1" && qc(w + "symmetric") != "0") ||
                          qc(w + "strategy") != "group" || qc(w + "dynamic") != "0" || gn <= 0 ||
                          (!ao.empty() && ao != "static" && ao != "weight") ||
-                         any_under("config_groups." + g + ".input_activations."))
+                         (!hy41 && any_under("config_groups." + g + ".input_activations.")))
                     why = "config group '" + g + "' is not 4-bit int weights in groups, packed, "
                           "with unquantised activations, which is the one this reads";
                 else if (group && gn != group)
@@ -3949,7 +3972,7 @@ void Checkpoint::detect_import() {
                 why = "config group '" + g + "' is in the format '" + f + "'";
             }
         }
-        if (why.empty() && n_int4 && (n_nvfp4 || n_fp8))
+        if (!hy41 && why.empty() && n_int4 && (n_nvfp4 || n_fp8))
             why = "it mixes pack-quantized int4 groups with float ones";
         if (why.empty() && n_asym && n_asym != n_int4)
             why = "it mixes symmetric and asymmetric int4 groups";
@@ -3959,6 +3982,7 @@ void Checkpoint::detect_import() {
                           "float-quantized (8-bit float)";
         } else if (n_int4) {
             import_ = Import::CtInt4;
+            if (hy41) meta_.set("hy41_int4", "1");
             ct_group_ = group;
             ct_asym_ = n_asym > 0;
         } else {
@@ -4420,6 +4444,28 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
     }
 
     if (im == Import::CtInt4) {
+        /* The Hy4 name map selects one expert from the fused [E,N,K/8]
+         * parameter. Both planes are row-major and split on the same axis.
+         * Keep the physical byte extent for slice() and expose the logical K. */
+        if (meta_.arch == "hyv4flash" && meta_.has("hy41_int4") &&
+            name.starts_with("model.layers.") &&
+            (name.ends_with(".mlp.experts.gate_up_proj") ||
+             name.ends_with(".mlp.experts.down_proj"))) {
+            const SrcTensor* pk = find(name + "_packed");
+            const SrcTensor* sc = find(name + "_scale");
+            if (!pk || !sc || find(name) || find(name + "_zero_point") || find(name + "_g_idx"))
+                return refuse(RAD_E_FORMAT, "'" + name + "' requires only packed codes and scales");
+            if (pk->rad_dtype != RAD_I32 || sc->rad_dtype != RAD_BF16 ||
+                pk->shape.size() != 3 || sc->shape.size() != 3 ||
+                pk->shape[0] != sc->shape[0] || pk->shape[1] != sc->shape[1] ||
+                pk->shape[2] <= 0 || pk->shape[2] % 16 || pk->shape[2] / 16 != sc->shape[2])
+                return refuse(RAD_E_SHAPE, "'" + name + "' needs I32 [E,N,K/8] and BF16 [E,N,K/128]");
+            SrcTensor c = *pk;
+            c.rad_dtype = RAD_I4;
+            c.shape[2] *= 8;
+            c.ct_group = 128;
+            return commit(push_view(std::move(c)), sc);
+        }
         std::string base;
         if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
         const SrcTensor* pk = find(name + "_packed");
@@ -5412,6 +5458,7 @@ const SrcTensor* Checkpoint::slice(const SrcTensor& st, int index, const char* d
     v.bytes     = st.bytes / n;
     v.data      = (const uint8_t*)st.data + (size_t)index * (size_t)v.bytes;
     v.convrot_group = st.convrot_group;
+    v.ct_group = st.ct_group;
     if (!st.loras.empty()) {
         v.loras = st.loras;
         const int64_t stride =
@@ -6146,7 +6193,9 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                                             is->shape.size() == 2 && is->shape[0] == ic->shape[0];
                     /* Any other row piece takes the codes' rows and the scale rows they cover
                      * below, with a plain tensor's. */
-                    if (!nvfp4_rows && !row_pieces)
+                    const bool ct_stack = ic->ct_group && !ic->ct_zero && ic->shape.size() == 3 &&
+                                          is && is->shape.size() == 3;
+                    if (!nvfp4_rows && !row_pieces && !ct_stack)
                         return refuse(RAD_E_UNSUPPORTED, "it is a slice of '" + std::string(s1.name) +
                                                          "', which the checkpoint ships quantised; "
                                                          "an imported tensor is read whole");

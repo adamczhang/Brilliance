@@ -41,6 +41,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 #include "rad_spechub.h"
 
@@ -58,7 +59,7 @@ struct DraftDepthCfg {
     int    lag     = 1;      /* rounds the decision trails the chain, 0 or more */
     int    stat    = DRAFT_DEPTH_TOP;
     double stop    = 0.85;   /* the chain goes on while conf >= stop */
-    int    lawless = 3;      /* the depth of a row with no law (a greedy request, a malformed round) */
+    int    lawless = 3;      /* fallback depth for a missing or malformed law */
 
     /* ---- The load-aware rule (--draft-depth-load on), for a step that drafts for `load_from` or
      * more sequences (draft_depth_go_load, draft_depth_select below).
@@ -146,8 +147,14 @@ struct DraftDepthRow {
     int    rule   = 1;       /* the round the load-aware rule sent the chain to (the late choice may cut it) */
 };
 
+/* Does a staged draw's mode carry a law the depth rule may read? Bit 0 selects sampling (1) or
+ * greedy (0); a greedy row still attaches a T=1 shortlist confidence law (status 2), and bits
+ * 8..31 carry an optional request temperature without changing whether a law exists. */
+inline bool draft_depth_reads_law(uint32_t mode) { return (mode & 0xFFu) <= 1u; }
+
 /* Round `round`'s statistic from its state, or a negative number when the state carries no law
- * (status != 1: a greedy row or a shortlist the proposer could not turn into Q). */
+ * (status 1 sampled, status 2 greedy with a shortlist; status 0, -1, a wrong round or invalid q
+ * carry none). */
 inline double draft_depth_stat(const RadMtpCoupleState& s, int round, int stat) {
     if ((s.status != 1 && s.status != 2) || s.round != round || s.count < 1 || s.count > 8) return -1.0;
     double top = 0.0, own = -1.0;
@@ -163,7 +170,7 @@ inline double draft_depth_stat(const RadMtpCoupleState& s, int round, int stat) 
 /* The round whose statistic decides round `j` (>= 2); <= 0 when nothing does (conf = 1). */
 inline int draft_depth_need(const DraftDepthCfg& c, int j) { return j - 1 - (c.lag > 0 ? c.lag : 0); }
 
-/* The start of a step's chain for one row. `lawless`: the row draws nothing (a greedy request). */
+/* A row starts lawless only when its mode cannot supply confidence statistics. */
 inline void draft_depth_begin(const DraftDepthCfg& c, DraftDepthRow* r, bool lawless) {
     *r = DraftDepthRow{};
     r->lawless = lawless;
@@ -600,6 +607,14 @@ inline void draft_depth_online_refresh(DraftDepthCfg* c, DraftDepthOnline* o) {
     }
 }
 
+/* A nonzero result is the verify count for every row, even if its law is
+ * missing. Leave the load-aware and separately capped rules to the reader. */
+inline int draft_depth_fixed_prefix(const DraftDepthCfg& c, int steps, int lawless_cap) {
+    if (!c.on || c.load || lawless_cap || steps <= 0 || c.min != c.max || c.lawless != c.max)
+        return 0;
+    return steps < c.max ? steps : c.max;
+}
+
 /* ------------------------------------------------------------------ a block drafter's depth
  *
  * A block drafter (DFlash2) proposes its whole block in one pass, and its coupled walk
@@ -620,9 +635,9 @@ inline void draft_depth_online_refresh(DraftDepthCfg* c, DraftDepthOnline* o) {
  * its largest mass does not depend on which token was drawn. The serial chain's late choice reads
  * the same (table 2 of DraftDepthCfg::cal_p).
  *
- * `r` holds the block's statistics (draft_depth_observe for rounds 1 .. steps, the configured
- * statistic); a row with no law (a greedy request) verifies `lawless` drafts, the block's own
- * length by default. Returns the verified prefix D in [1, min(max, steps)]. */
+ * `r` holds the block's statistics (draft_depth_block_observe below, for rounds 1 .. steps, the
+ * configured statistic); a row with no law verifies `lawless` drafts, the block's own length by
+ * default. Returns the verified prefix D in [1, min(max, steps)]. */
 inline int draft_depth_block_stop(const DraftDepthCfg& c, const DraftDepthRow& r, int steps) {
     int hi = c.max < steps ? c.max : steps;
     if (hi < 1) return 1;
@@ -641,10 +656,33 @@ inline int draft_depth_block_stop(const DraftDepthCfg& c, const DraftDepthRow& r
     return d;
 }
 
+/* Read a block drafter's row `i` from its readback column (round r's state at
+ * rb[(r - 1) * rb_stride + i]) against its staged draw draws[i], for all n rows. A row whose mode
+ * has no law starts lawless and never reads its states; otherwise rounds are observed in order.
+ * A draw that does not match this step, a missing round or a state with no law ends the walk at
+ * that position: draft_depth_observe marks the row lawless with `seen` at the first position
+ * without a law, leaving the earlier statistics valid and never counting the invalid one. */
+inline void draft_depth_block_observe(const DraftDepthCfg& c, DraftDepthRow* r, int n,
+                                      const RadMtpCoupleState* rb, int64_t rb_stride,
+                                      const RadMtpCoupleDraw* draws, int steps, int stat) {
+    for (int i = 0; i < n; ++i) {
+        DraftDepthRow& row = r[i];
+        draft_depth_begin(c, &row, !draft_depth_reads_law(draws[i].mode));
+        if (row.lawless) continue;
+        for (int rnd = 1; rnd <= steps && rnd <= RAD_MTP_COUPLE_MAX_ROUNDS; ++rnd) {
+            const RadMtpCoupleState& cs = rb[(int64_t)(rnd - 1) * rb_stride + i];
+            const double st = !std::memcmp(&cs.draw, &draws[i], sizeof cs.draw)
+                                  ? draft_depth_stat(cs, rnd, stat) : -1.0;
+            draft_depth_observe(&row, rnd, st);
+            if (st < 0.0) break;
+        }
+    }
+}
+
 /* draft_depth_block_stop under RADIANCE_DF2_LAWLESS=<law> (vick2djax, upstream #898, ported onto
  * this rule): a row with no law verifies at least `law` drafts rather than the block's whole length.
  *
- *  - A greedy row (no law at any position: seen == 0) verifies max(min, min(law, hi)). The verify
+ *  - A row with no law at any position (seen == 0) verifies max(min, min(law, hi)). The verify
  *    emits the target's argmax whatever the cut, so any count is exact.
  *  - A sampled row whose law ends at position R (draft_depth_observe saw a negative statistic there:
  *    seen == R) walks the stop rule over positions 1 .. R - 1 exactly as draft_depth_block_stop
@@ -675,6 +713,31 @@ inline int draft_depth_block_stop_capped(const DraftDepthCfg& c, const DraftDept
         d = j;
     }
     return d;
+}
+
+/* DSpark uses rad_dflash_couple_step. Its greedy walk records status 0
+ * from the first position, unlike heads with a greedy shortlist (status 2).
+ * If even one row samples, read the whole batch in the normal way. */
+inline int draft_depth_dspark_prefix(const DraftDepthCfg& c, int steps, int cap,
+                                     const RadMtpCoupleDraw* draws, int n) {
+    if (!c.on || c.load || cap <= 0 || steps <= 0 || !draws || n <= 0) return 0;
+    for (int i = 0; i < n; ++i)
+        if ((draws[i].mode & 0xffu) != 0) return 0;
+    DraftDepthRow row;
+    draft_depth_begin(c, &row, true);
+    return draft_depth_block_stop_capped(c, row, steps, cap);
+}
+
+/* Only the drafter policy knows when a walk's result is predictable before readback.
+ * Zero asks the caller to wait for the walk, regardless of how ranks are hosted. */
+inline int draft_depth_early_prefix(const DraftDepthCfg& c, int steps, int cap,
+                                    const RadMtpCoupleDraw* draws, int n,
+                                    const char* drafter, const char* arch) {
+    const int fixed = draft_depth_fixed_prefix(c, steps, cap);
+    if (fixed || cap <= 0) return fixed;
+    if (!drafter || std::strcmp(drafter, "dspark") || !arch || std::strcmp(arch, "deepseek41"))
+        return 0;
+    return draft_depth_dspark_prefix(c, steps, cap, draws, n);
 }
 
 /* The load-aware rule over a block: the same choice the serial chain's late choice makes once its
@@ -715,7 +778,7 @@ inline int draft_depth_of(const DraftDepthCfg& c, const double* s, int n) {
  * 1 .. r - 1's statistic is at least `stop` (draft_depth_of at lag 0). `st` is the row's round-1
  * state, round r's at st[(r - 1) * pitch].
  *
- * A round with no law (draft_depth_stat < 0: a greedy row's every round, or a shortlist the
+ * A round with no law (draft_depth_stat < 0: missing confidence data, or a shortlist the
  * proposer could not make Q of) ends the walk, and the row verifies max(k, min(lawless, mx)), k the
  * rounds kept before it (at least mn). For a greedy row the verify emits the target's argmax
  * whatever the cut. Taking the max keeps a sampled row exact: round r's law is a function of

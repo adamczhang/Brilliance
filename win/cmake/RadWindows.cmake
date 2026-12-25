@@ -66,7 +66,7 @@ add_link_options("LINKER:/PDBALTPATH:%_PDB%")
 
 # Brilliance's own release: what the package name carries. The project() version stays radiance's,
 # the release this tree was taken from.
-set(BRILLIANCE_VERSION "2026.12.24" CACHE INTERNAL "Brilliance's release")
+set(BRILLIANCE_VERSION "2026.12.25" CACHE INTERNAL "Brilliance's release")
 # The upstream revision the port is on, as `git describe --tags` names it, and its commit; an upstream
 # merge moves it. Since the merge of upstream's main at 855c1b07 (2026-11-28) it is past v2.3.0.
 # The upstream release and exact commit integrated by the Windows build.

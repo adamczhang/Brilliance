@@ -50,7 +50,7 @@ A flat ZIP starts with its package files at the top level. Each package includes
 | `dashboard/dashboard.py` | Versioned companion and its sibling renderer assets |
 | `runtime/python/python.exe` | Private x64 Python and its standard library and DLLs |
 | `tools/goose/goose-acp.exe` | Private Goose ACP |
-| `tools/goose/goose.exe` | Pinned Goose server for scheduled recipes |
+| `tools/goose/goose.exe` | Inert notice required by earlier updaters. It launches nothing. |
 | `tools/dashboard.ps1` | Optional browser launcher |
 | `runtime/webview2/` | Optional x64 Fixed Version runtime shipped with the package |
 
@@ -64,8 +64,8 @@ The host opens the companion with hidden process creation, absolute paths and in
 
 Sandbox uses the bundled Goose ACP process for chats, History and reviewed recipe runs. The
 provider and model determine which attachments, usage details, thinking controls and tool actions
-are available. The verified full Goose CLI supplies additional built-in extensions and a separate
-scheduler. See the user guide for History transfer, recipe review, and **Recipes → Schedules**.
+are available. Desktop runs Memory and Tutorial as local stdio MCP extensions with its private Python.
+It schedules recipes with bundled ACP. No Goose CLI is installed or downloaded. See the user guide for History transfer, recipe review, and **Recipes → Schedules**.
 [Brilliance Desktop guide](../DASHBOARD.md)
 
 The pinned Goose runtime handles structured forms. Goose retains accepted answers with its native
@@ -97,10 +97,10 @@ Use `-TestHooks` for the validation build. Run `win/app/tests/run.py --out <outp
 Use `win/package.ps1` with the Brilliance build directory. Packaging builds the native host
 from the checkout and stages the pinned Python from the toolchain manifest. Point
 `-WebView2Sdk` to the extracted NuGet SDK, `-GooseAcp` to the Windows x64 Goose ACP 1.62.0
-executable, `-GooseServerArchive` to the pinned Windows x64 CLI ZIP, and
+executable and
 `-GooseLicense` to the upstream license shared by both executables.
-The CLI archive defaults to `.toolchain/goose/goose-x86_64-pc-windows-msvc.zip`.
-The other defaults are `.toolchain/webview2/`, `.toolchain/goose/goose-acp.exe`,
+The build needs no CLI archive. Desktop offers to download it on demand and verifies both hashes.
+The defaults are `.toolchain/webview2/`, `.toolchain/goose/goose-acp.exe`,
 and `LICENSE.txt` beside Goose.
 [Goose release](https://github.com/aaif-goose/goose/releases/tag/v1.62.0) · [Goose license](https://raw.githubusercontent.com/aaif-goose/goose/v1.62.0/LICENSE)
 
@@ -128,7 +128,12 @@ The protocol uses flushed ASCII stdout lines, one message per line. Ordinary Pyt
 
 - **Startup.** After binding and constructing the desktop companion, write `READY <port>` once. The host opens `http://127.0.0.1:<port>/`.
 - **Native quit.** On `QUIT` from stdin or EOF, gate new model starts, download confirmations and Goose requests. Coordinate with any launch or drain already in progress. Close Goose work and use the existing Ctrl-Break and exit-wait logic for any owned Radiance server. Exit zero after the drain and HTTP server cleanup complete. Leave externally managed servers alone.
-- **Native scheduler.** The packaged companion starts a separate Goose server on an OS-assigned loopback port. It authenticates ACP requests and uses authenticated ACP for readiness. The stock Goose `/health` and `/status` routes are the loopback authentication exceptions and return a fixed `ok`. Goose also owns a second loopback listener for MCP app guest content, which Brilliance does not expose in its UI. Scheduled recipes keep running in the tray when Keep running is on. Full Quit and an update drain pause new scheduled work, request cancellation and wait for the private process to exit. Reopen restores the approved definitions and their pause choices.
+- **Native scheduler.** The Desktop companion owns the local cron clock and SQLite history.
+  It starts one isolated Goose ACP process per occurrence over standard input and output.
+  There is no dedicated scheduling server. Local requests use the existing Dashboard listener
+  with a separate per-run token and the approved model. The clock continues in the tray with
+  Keep running enabled. Quit and update stop new starts, cancel active runs and wait for the
+  workers. Reopening restores approved definitions and pauses.
 - **Drain failure.** If the engine or its ranks remain, write the reason to stderr and emit `DRAIN_FAILED`. Keep the companion and the engine's tracking alive and accept a later `QUIT`. On parent EOF, attempt a drain and keep ownership information and diagnostics if it fails. The host never terminates the engine or the companion forcibly.
 - **D6 reopen.** After an installed update has been verified and the user chooses to reopen, write `REOPEN` and exit zero. The bootstrap passes the old bound port to the new host. The companion sends this from its private process channel.
 

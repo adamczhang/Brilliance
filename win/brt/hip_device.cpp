@@ -36,6 +36,7 @@
 #include "../device/coll_trace.h"
 #include "../device/transport.h"
 #include "../device/stream_card.h"   /* the stream's card, for a view's device address */
+#include "../device/submit_event.h"  /* rad_dev_submit's per-thread marker events, one per card */
 #include "device/aql.h"     /* the AQL test hooks this backend answers in aql.cpp's place */
 #include "device/cvt.h"     /* rad_cvt::pair_ok, for the converting copy */
 #include "rad_format.h"     /* RAD_ALIGN_POOL */
@@ -285,6 +286,8 @@ struct Rec {
     /* A view registered with hipHostRegister (map_file, map_shared). Unlike every other record, its
      * host address is not the cards' address (kernel_addr below). */
     bool view = false;
+    uint64_t token = 0;      // nonzero; identifies this record across a release
+    bool releasing = false;  // a free has claimed it and the release has not answered yet
 };
 struct RecState {
     std::shared_mutex        mu;
@@ -294,26 +297,52 @@ RecState& rec_state() {
     static auto* const s = new RecState;
     return *s;
 }
+std::atomic<uint64_t> g_rec_token{0};
 
 void rec_add(void* p, int64_t bytes, int kind, bool view = false) {
     auto& st = rec_state();
     std::unique_lock<std::shared_mutex> lk(st.mu);
     Rec r{ bytes, kind };
     r.view = view;
+    r.token = g_rec_token.fetch_add(1, std::memory_order_relaxed) + 1;
     st.recs[(uintptr_t)p] = r;
 }
 
-bool rec_take(void* p, Rec* out) {
+enum class RecClaimState { NotOwned, Busy, Claimed };
+RecClaimState rec_claim(void* p, Rec* out) {
     auto& st = rec_state();
     std::unique_lock<std::shared_mutex> lk(st.mu);
     auto it = st.recs.find((uintptr_t)p);
-    if (it == st.recs.end()) return false;
+    if (it == st.recs.end()) return RecClaimState::NotOwned;
 #if defined(BRL_BRT_THREADED) && BRL_BRT_THREADED
-    if (it->second.serial) return false;
+    if (it->second.serial) return RecClaimState::NotOwned; // never consume a private ticket through the void ABI
 #endif
+    if (it->second.releasing) return RecClaimState::Busy;
+    it->second.releasing = true;
     *out = it->second;
-    st.recs.erase(it);
-    return true;
+    return RecClaimState::Claimed;
+}
+
+/* Finish a claimed free: erase on success only if no new allocation took the address first;
+ * restore on failure so a retry finds the same record and its accounting stays. */
+void rec_finish(void* p, const Rec& r, bool released) {
+    auto& st = rec_state();
+    std::unique_lock<std::shared_mutex> lk(st.mu);
+    auto it = st.recs.find((uintptr_t)p);
+    if (released) {
+        if (it != st.recs.end() && it->second.token == r.token)
+            st.recs.erase(it);
+        return;
+    }
+    if (it != st.recs.end() && it->second.token == r.token) {
+        it->second.releasing = false;
+        return;
+    }
+    if (it == st.recs.end()) {
+        Rec back = r;
+        back.releasing = false;
+        st.recs.emplace((uintptr_t)p, back);
+    }
 }
 
 /* The kind of the allocation holding `p`, or -1 when this backend did not make it (a pageable
@@ -794,13 +823,21 @@ void* n_alloc(int64_t bytes, int kind) { return n_alloc_as(bytes, kind, false); 
  * staging rings, done flags and every other pin keep the kind n_alloc gives them. */
 void* n_alloc_host_readonly(int64_t bytes) { return n_alloc_as(bytes, RAD_MEM_HOST_MAPPED, true); }
 
-enum class ViewFree { NotAView, Released, Failed };
 ViewFree unmap_file(void* p);   /* map_file's free, below */
 
 void n_free(void* p, int kind) {
-    if (!p) return;
+    if (!p) {
+        backend_free = BackendFree::Released;
+        return;
+    }
     Rec r{};
-    if (!rec_take(p, &r)) {
+    const RecClaimState claim = rec_claim(p, &r);
+    if (claim != RecClaimState::Claimed) {
+        backend_free = BackendFree::Failed;
+        if (claim == RecClaimState::Busy) {
+            RAD_WARN("rad_dev_free(%p, kind=%d): release already in progress", p, kind);
+            return;
+        }
         monitor::report("free_unknown", RAD_E_INVAL);
         RAD_WARN("rad_dev_free(%p, kind=%d): not an allocation of the device layer; leaked rather "
                  "than freed with the wrong allocator", p, kind);
@@ -811,37 +848,55 @@ void n_free(void* p, int kind) {
         monitor::report("free_kind", RAD_E_INVAL);
         RAD_WARN("rad_dev_free(%p): freed as kind %d, allocated as kind %d", p, kind, r.kind);
     }
+    bool released = false;
     switch (r.kind) {
-        case RAD_MEM_DEVICE:      HIP_NOTE("device_free", hipFree(p)); break;
-        case RAD_MEM_HOST_PINNED:
-        case RAD_MEM_HOST_MAPPED:
-            capture::forget(p);
-            {
-                /* The account follows what was released (pin_snapshot.h, pin_free_end): a view
-                 * that could not be unregistered or unmapped keeps its charge, and a checked
-                 * release is Released for a view as for a pin. */
-                PinFree how;
-                switch (unmap_file(p)) {
-                    case ViewFree::Released: how = PinFree::ViewReleased; break;
-                    case ViewFree::Failed:   how = PinFree::ViewFailed; break;
-                    default:
-                        if (pin_outcome == PinOutcome::CheckingRelease) {
-                            how = hip_ok("host_free", hipHostFree(p)) ? PinFree::HostFreed
-                                                                      : PinFree::HostFreeFailed;
-                        } else {
-                            HIP_NOTE("host_free", hipHostFree(p));
-                            how = PinFree::HostFreed;   /* unchecked: logged, the charge released */
-                        }
-                        break;
-                }
-                const PinFreeEnd end = pin_free_end(how, pin_outcome);
-                pin_outcome = end.outcome;
-                if (end.uncharge) unpin(r.bytes);
+        case RAD_MEM_DEVICE: {
+            const hipError_t e = observed("device_free", hipFree(p));
+            if (e == hipSuccess) released = true;
+            else {
+                clear_sticky(e);
+                RAD_WARN("device: %s: %s", "hipFree(p)", hipGetErrorString(e));
             }
             break;
-        case RAD_MEM_HOST:        os::aligned_free(p); break;
+        }
+        case RAD_MEM_HOST_PINNED:
+        case RAD_MEM_HOST_MAPPED: {
+            /* The account follows what was released (pin_snapshot.h, pin_free_end): a view or
+             * pin that could not be released keeps its charge and its record, so a retry can
+             * release it without charging or unregistering twice. */
+            PinFree how;
+            switch (unmap_file(p)) {
+                case ViewFree::Released: how = PinFree::ViewReleased; released = true; break;
+                case ViewFree::Failed:   how = PinFree::ViewFailed; break;
+                default:
+                    if (pin_outcome == PinOutcome::CheckingRelease) {
+                        const bool ok = hip_ok("host_free", hipHostFree(p));
+                        how = ok ? PinFree::HostFreed : PinFree::HostFreeFailed;
+                        released = ok;
+                    } else {
+                        const hipError_t e = observed("host_free", hipHostFree(p));
+                        if (e == hipSuccess) {
+                            how = PinFree::HostFreed;
+                            released = true;
+                        } else {
+                            clear_sticky(e);
+                            RAD_WARN("device: %s: %s", "hipHostFree(p)", hipGetErrorString(e));
+                            how = PinFree::HostFreeFailed;
+                        }
+                    }
+                    break;
+            }
+            const PinFreeEnd end = pin_free_end(how, pin_outcome);
+            pin_outcome = end.outcome;
+            if (end.uncharge) unpin(r.bytes);
+            if (released) capture::forget(p);
+            break;
+        }
+        case RAD_MEM_HOST:        os::aligned_free(p); released = true; break;
         default: monitor::report("free_unknown_kind", RAD_E_INVAL); break;
     }
+    rec_finish(p, r, released);
+    backend_free = released ? BackendFree::Released : BackendFree::Failed;
 }
 
 /* ------------------------------------------------------------------ map_file
@@ -856,42 +911,114 @@ void n_free(void* p, int kind) {
  * pin. Freed by rad_dev_free(p, RAD_MEM_HOST_MAPPED): unregistered, unmapped,
  * the file left alone. For --ngram-placement ram=DIR (core/format/table_share.h), where engines in
  * other processes map the same file. */
-struct FileMap { HANDLE section; };
-std::mutex                 g_fmap_mu;
+enum class ViewState { Registered, Unregistering, Unregistered, Unmapping };
+struct FileMap {
+    HANDLE section = nullptr;
+    ViewState state = ViewState::Registered;
+    uint64_t token = 0;
+};
+std::mutex                   g_fmap_mu;
 std::map<uintptr_t, FileMap> g_fmaps;
+std::atomic<uint64_t>        g_fmap_token{0};
+
+void fmap_add(void* p, HANDLE section) {
+    std::lock_guard<std::mutex> lk(g_fmap_mu);
+    FileMap f;
+    f.section = section;
+    f.state = ViewState::Registered;
+    f.token = g_fmap_token.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_fmaps[(uintptr_t)p] = f;
+}
 
 /* NotAView: `p` is not a view of map_file or map_shared (a hipHostMalloc pin). Released: the view
  * is unregistered and unmapped. Failed: HIP would not unregister it, or Windows would not unmap it;
  * the caller keeps its pin charge. A view HIP still holds registered stays mapped, with its section
- * and its entry here: the cards may still reach its pages, so nothing is taken from under them. */
+ * and its entry here: the cards may still reach its pages, so nothing is taken from under them.
+ * After an unregister that succeeded and an unmap that failed, the entry stays as Unregistered so a
+ * retry only unmaps and never unregisters twice. */
 ViewFree unmap_file(void* p) {
-    FileMap f{};
+    const uintptr_t key = (uintptr_t)p;
+    HANDLE section = nullptr;
+    uint64_t token = 0;
+    bool registered = false;
     {
         std::lock_guard<std::mutex> lk(g_fmap_mu);
-        auto it = g_fmaps.find((uintptr_t)p);
+        auto it = g_fmaps.find(key);
         if (it == g_fmaps.end()) return ViewFree::NotAView;
-        f = it->second;
+        if (it->second.state == ViewState::Unregistering ||
+            it->second.state == ViewState::Unmapping)
+            return ViewFree::Failed;   /* another release attempt is in flight */
+        section = it->second.section;
+        token = it->second.token;
+        if (it->second.state == ViewState::Registered) {
+            it->second.state = ViewState::Unregistering;
+            registered = true;
+        }
     }
-    if (const hipError_t e = observed("host_unregister", hipHostUnregister(p)); e != hipSuccess) {
-        clear_sticky(e);
-        RAD_WARN("rad_dev_free(%p): hipHostUnregister: %s; the view stays mapped and its pin "
-                 "charge is kept", p, hipGetErrorString(e));
-        return ViewFree::Failed;
-    }
-    {
-        std::lock_guard<std::mutex> lk(g_fmap_mu);
-        g_fmaps.erase((uintptr_t)p);
-    }
-    bool unmapped = true;
-    if (!UnmapViewOfFile(p)) {
-        const DWORD error = GetLastError();
-        unmapped = false;
-        monitor::report("file_unmap", RAD_E_DEVICE);
-        RAD_WARN("rad_dev_free(%p): UnmapViewOfFile failed (error %lu); its pin charge is kept", p,
-                 error);
-    }
-    if (!CloseHandle(f.section)) monitor::report("file_close", RAD_E_DEVICE);
-    return unmapped ? ViewFree::Released : ViewFree::Failed;
+    struct Api {
+        uintptr_t key;
+        uint64_t token;
+        HANDLE section;
+        bool unregister(void* q) {
+            const hipError_t e = observed("host_unregister", hipHostUnregister(q));
+            if (e == hipSuccess) return true;
+            clear_sticky(e);
+            {
+                std::lock_guard<std::mutex> lk(g_fmap_mu);
+                auto it = g_fmaps.find(key);
+                if (it != g_fmaps.end() && it->second.token == token &&
+                    it->second.state == ViewState::Unregistering)
+                    it->second.state = ViewState::Registered;
+            }
+            RAD_WARN("rad_dev_free(%p): hipHostUnregister: %s; the view stays mapped and its pin "
+                     "charge is kept", q, hipGetErrorString(e));
+            return false;
+        }
+        void unregistered(void* q) {
+            (void)q;
+            std::lock_guard<std::mutex> lk(g_fmap_mu);
+            auto it = g_fmaps.find(key);
+            if (it != g_fmaps.end() && it->second.token == token &&
+                it->second.state == ViewState::Unregistering)
+                it->second.state = ViewState::Unregistered;
+        }
+        bool unmap(void* q) {
+            {
+                std::lock_guard<std::mutex> lk(g_fmap_mu);
+                auto it = g_fmaps.find(key);
+                if (it == g_fmaps.end() || it->second.token != token ||
+                    it->second.state != ViewState::Unregistered)
+                    return false;
+                it->second.state = ViewState::Unmapping;
+            }
+            if (UnmapViewOfFile(q)) return true;
+            const DWORD error = GetLastError();
+            {
+                std::lock_guard<std::mutex> lk(g_fmap_mu);
+                auto it = g_fmaps.find(key);
+                if (it != g_fmaps.end() && it->second.token == token &&
+                    it->second.state == ViewState::Unmapping)
+                    it->second.state = ViewState::Unregistered;
+            }
+            monitor::report("file_unmap", RAD_E_DEVICE);
+            RAD_WARN("rad_dev_free(%p): UnmapViewOfFile failed (error %lu); its pin charge is kept", q,
+                     error);
+            return false;
+        }
+        void close_section(void* q) {
+            (void)q;
+            {
+                std::lock_guard<std::mutex> lk(g_fmap_mu);
+                auto it = g_fmaps.find(key);
+                if (it != g_fmaps.end() && it->second.token == token)
+                    g_fmaps.erase(it);
+            }
+            if (!CloseHandle(section)) monitor::report("file_close", RAD_E_DEVICE);
+        }
+    };
+    Api api{ key, token, section };
+    ViewReleaser<Api> rel(api, registered);
+    return rel.release(p);
 }
 
 void* n_map_file(int fd, int64_t foff, int64_t bytes) {
@@ -953,15 +1080,43 @@ void* n_map_file(int fd, int64_t foff, int64_t bytes) {
         clear_sticky(e);
         device_set_error("rad_dev_map_file(%s): the cards have no address for the file's view (%s)",
                          humanb(bytes).c_str(), hipGetErrorString(e == hipSuccess ? hipErrorInvalidValue : e));
-        HIP_NOTE("map_unregister", hipHostUnregister(p));
-        unpin(len);
-        undo();
+        /* The view was registered but never handed to a caller. Unregister and unmap it only when
+         * both steps really happen; if unregister fails the view stays mapped and registered (the
+         * cards may still reach its pages), and if unmap fails it stays mapped. Either failure
+         * keeps the mapping, its section and its pin charge. */
+        struct CleanupApi {
+            HANDLE section;
+            bool unregister(void* q) {
+                const hipError_t r = observed("map_unregister", hipHostUnregister(q));
+                if (r == hipSuccess) return true;
+                clear_sticky(r);
+                RAD_WARN("rad_dev_map_file(%p): hipHostUnregister: %s; the view stays mapped and "
+                         "its pin charge is kept", q, hipGetErrorString(r));
+                return false;
+            }
+            void unregistered(void*) {}
+            bool unmap(void* q) {
+                if (UnmapViewOfFile(q)) return true;
+                const DWORD error = GetLastError();
+                monitor::report("map_unmap", RAD_E_DEVICE);
+                RAD_WARN("rad_dev_map_file(%p): UnmapViewOfFile failed (error %lu); its pin charge "
+                         "is kept", q, error);
+                return false;
+            }
+            void close_section(void*) {
+                if (!CloseHandle(section)) monitor::report("map_close", RAD_E_DEVICE);
+            }
+        };
+        CleanupApi cleanup{ sec };
+        ViewReleaser<CleanupApi> rel(cleanup, true);
+        if (rel.release(p) == ViewFree::Released) {
+            unpin(len);
+        } else {
+            monitor::report("map_cleanup", RAD_E_DEVICE);
+        }
         return nullptr;
     }
-    {
-        std::lock_guard<std::mutex> lk(g_fmap_mu);
-        g_fmaps[(uintptr_t)p] = FileMap{ sec };
-    }
+    fmap_add(p, sec);
     rec_add(p, len, RAD_MEM_HOST_MAPPED, /*view=*/true);
     capture::note_alloc(p);
     return p;
@@ -1019,10 +1174,7 @@ void* n_map_shared(const char* name, int64_t bytes, int* created) {  // PP2XTP2:
         undo();
         return nullptr;
     }
-    {
-        std::lock_guard<std::mutex> lk(g_fmap_mu);
-        g_fmaps[(uintptr_t)p] = FileMap{ sec };
-    }
+    fmap_add(p, sec);
     rec_add(p, len, RAD_MEM_HOST_MAPPED, /*view=*/true);
     capture::note_alloc(p);
     if (created) *created = made != ERROR_ALREADY_EXISTS ? 1 : 0;
@@ -3639,7 +3791,8 @@ tower_pin::Result tower_pin::native_release(const Ticket& t) {
 
 /* rad_dev_submit on this backend (device.h): an event recorded on `s` makes HIP submit what it has
  * queued there -- the cheapest call that does (Brilliance 0.2.2's probe: about 15 us, against 28
- * for hipStreamQuery). One event a thread, never waited on, destroyed with its thread. */
+ * for hipStreamQuery). One event per stream card on each thread, never waited on, destroyed at
+ * thread exit while HIP is safe and at process stop before HIP unloads. */
 int64_t brt_pin_limit() {
     std::lock_guard<std::mutex> lk(g_pin_mu);
     return pin_limit_locked().limit;
@@ -3675,17 +3828,63 @@ void brt_note_launch(RadStream s, const char* op, const char* kernel) {
     beacon::on_launch((hipStream_t)s);   /* the stall watch's progress beacon, every 64th op */
 }
 
-void brt_submit(RadStream s) {
-    struct Ev {
-        hipEvent_t ev = nullptr;
-        ~Ev() { if (ev) (void)observed("submit_destroy", hipEventDestroy(ev)); }
-    };
-    static thread_local Ev e;
-    if (!e.ev && !hip_ok("submit_create", hipEventCreateWithFlags(&e.ev, hipEventDisableTiming))) {
-        e.ev = nullptr;
-        return;
+namespace {
+/* HIP side of submit_event.h: a marker event is created on its stream's own card and recorded
+ * there, so a thread that advances streams on several cards keeps one event per card. */
+struct SubmitHipApi {
+    static bool halted() noexcept {
+        return ::brl::brt::runtime_detail::process_stop_requested();
     }
-    (void)hip_ok("submit_record", hipEventRecord(e.ev, (hipStream_t)s));
+    static int stream_device(void* s, int* card) noexcept {
+        int dev = -1;
+        if (!hip_ok("submit_stream", hipStreamGetDevice((hipStream_t)s, &dev)) || dev < 0) return -1;
+        *card = dev;
+        return 0;
+    }
+    static int create_on(int card, void** out) noexcept {
+        int cur = -1;
+        if (!hip_ok("submit_get", hipGetDevice(&cur))) return -1;
+        if (cur != card && !hip_ok("submit_set", hipSetDevice(card))) return -1;
+        hipEvent_t ev = nullptr;
+        const bool created = hip_ok("submit_create",
+                                    hipEventCreateWithFlags(&ev, hipEventDisableTiming));
+        if (cur != card) {
+            const auto restored = observed("submit_restore", hipSetDevice(cur), HipUse::Restore);
+            if (restored != hipSuccess) {
+                if (created && ev) (void)observed("submit_discard", hipEventDestroy(ev));
+                return -1;
+            }
+        }
+        if (!created || !ev) return -1;
+        *out = (void*)ev;
+        return 0;
+    }
+    static int record(void* ev, void* s) noexcept {
+        return hip_ok("submit_record", hipEventRecord((hipEvent_t)ev, (hipStream_t)s)) ? 0 : -1;
+    }
+    static void destroy(void* ev) noexcept {
+        if (ev) (void)observed("submit_destroy", hipEventDestroy((hipEvent_t)ev));
+    }
+};
+
+void stop_submit_events() {
+    SubmitRegistry<SubmitHipApi>::instance().shutdown();
+}
+
+bool submit_stop_ready() {
+    static const bool ready = [] {
+        if (!::brl::brt::runtime_detail::register_process_stop(&stop_submit_events)) return false;
+        (void)std::atexit(&stop_submit_events);
+        return true;
+    }();
+    return ready;
+}
+}  // namespace
+
+void brt_submit(RadStream s) {
+    if (!submit_stop_ready()) return;
+    static thread_local ThreadSubmitEvents<SubmitHipApi> events;
+    (void)events.submit((void*)s);
 }
 
 // Bind only supported operations. Unavailable AQL features stay null.

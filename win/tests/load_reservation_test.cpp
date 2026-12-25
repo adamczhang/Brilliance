@@ -6,6 +6,8 @@
 #include <aclapi.h>
 #include <cstdio>
 #include <string>
+#include <utility>
+#include <vector>
 
 using brl::brt::LoadDomain;
 using brl::brt::LoadReservation;
@@ -36,6 +38,30 @@ static HANDLE held_with(const std::wstring& name, const wchar_t* sddl) {
     if (security.error()) return nullptr;
     return CreateEventW(security.attributes(), TRUE, FALSE, name.c_str());
 }
+
+// Scripted stand-in for the Win32 event namespace: each step is the result of one CreateEventW
+// followed by the OpenEventW probe when creation is refused. No real denial or pressure needed.
+struct ClaimScript {
+    std::vector<std::pair<DWORD, DWORD>> steps;
+    size_t at = 0;
+    static ClaimScript* self;
+    static HANDLE create(LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCWSTR) {
+        const size_t i = self->at++;
+        const DWORD err = i < self->steps.size() ? self->steps[i].first : ERROR_SUCCESS;
+        SetLastError(err);
+        // An unnamed event has the same handle semantics as the real one, without a namespace name.
+        return err == ERROR_SUCCESS ? CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr;
+    }
+    static HANDLE open(DWORD, BOOL, LPCWSTR) {
+        const size_t i = self->at ? self->at - 1 : 0;
+        const DWORD err = i < self->steps.size() ? self->steps[i].second : ERROR_SUCCESS;
+        SetLastError(err);
+        return err == ERROR_SUCCESS ? CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr;
+    }
+    static void pause() {}
+    brl::brt::LoadEventApi api() { return { create, open, pause }; }
+};
+ClaimScript* ClaimScript::self = nullptr;
 
 static bool is_sid(PSID sid, WELL_KNOWN_SID_TYPE type) {
     BYTE buf[SECURITY_MAX_SID_SIZE];
@@ -166,6 +192,42 @@ int wmain(int argc, wchar_t** argv) {
         CloseHandle(h);
         LoadReservation mine;
         EXPECT(mine.claim(theirs) == ERROR_SUCCESS);
+    }
+    {
+        // Persistent CreateEvent ACCESS_DENIED + OpenEvent FILE_NOT_FOUND is a denial of the name,
+        // not another load holding it; bounded retries must end in ERROR_ACCESS_DENIED.
+        ClaimScript script;
+        script.steps.assign(brl::brt::kLoadDeniedRetries, { ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND });
+        ClaimScript::self = &script;
+        LoadDomain probe(name.c_str());
+        LoadReservation mine;
+        EXPECT(mine.claim(probe, script.api()) == ERROR_ACCESS_DENIED);
+        EXPECT(script.at == (size_t)brl::brt::kLoadDeniedRetries);
+        ClaimScript::self = nullptr;
+    }
+    {
+        // A real race (the other holder vanished between the two calls) still settles into a claim.
+        ClaimScript script;
+        script.steps = { { ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND },
+                         { ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND } };
+        ClaimScript::self = &script;
+        LoadDomain probe(name.c_str());
+        LoadReservation mine;
+        EXPECT(mine.claim(probe, script.api()) == ERROR_SUCCESS);
+        EXPECT(script.at == 3);
+        ClaimScript::self = nullptr;
+    }
+    {
+        // Another account's reservation appearing during the retry is still reported as busy.
+        ClaimScript script;
+        script.steps = { { ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND },
+                         { ERROR_ACCESS_DENIED, ERROR_SUCCESS } };
+        ClaimScript::self = &script;
+        LoadDomain probe(name.c_str());
+        LoadReservation mine;
+        EXPECT(mine.claim(probe, script.api()) == ERROR_ALREADY_EXISTS);
+        EXPECT(script.at == 2);
+        ClaimScript::self = nullptr;
     }
     plan.avail -= plan.pins; // a settled server is already reflected in Available
     EXPECT(!rad::host_admit(plan).ok);

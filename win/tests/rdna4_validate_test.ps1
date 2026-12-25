@@ -35,8 +35,31 @@ function Import-Functions([string]$path, [string[]]$names) {
 }
 $validate = (Resolve-Path (Join-Path $PSScriptRoot '..\rdna4\validate-rdna4.ps1')).Path
 $settings = (Resolve-Path (Join-Path $PSScriptRoot '..\libexec\settings.ps1')).Path
-Import-Functions $validate @('ConvertFrom-PciLocation', 'Get-PciBusNumber', 'Get-Problems')
+Import-Functions $validate @('ConvertFrom-PciLocation', 'Get-PciBusNumber', 'Get-Problems', 'Get-DeviceFailures', 'Get-KernelTargets')
 Import-Functions $settings @('ConvertFrom-BrlPciLocation', 'Get-BrlPciBus')
+
+# Issue 58 was invisible when the local GPU was gfx1201.
+$info = @'
+   1 ktqi             0.4.0    kernels         28 kernel(s), 17 schema(s), built for gfx1201 gfx1200
+   2 libavx           0.1.0    kernels        387 kernel(s), 387 schema(s), built for host
+   4 libr4d_bailing   0.2.0    kernels          2 kernel(s), 2 schema(s), built for gfx1201
+   5 spechub          0.1.0    kernels          8 kernel(s), 4 schema(s), built for gfx1201,gfx1200
+'@
+$chips = @('gfx1201', 'gfx1200')
+$rows = @(Get-KernelTargets $info $chips)
+$bad = @($rows | Where-Object { $_.Missing.Count })
+Check ($rows.Count -eq 4 -and $bad.Count -eq 1) 'expected one incomplete dual-chip declaration'
+Check ($bad[0].Name -eq 'libr4d_bailing' -and ($bad[0].Missing -join ',') -eq 'gfx1200') 'missing gfx1200 overlooked'
+$fixed = $info.Replace('2 schema(s), built for gfx1201', '2 schema(s), built for gfx1201 gfx1200')
+Check (@(Get-KernelTargets $fixed $chips | Where-Object { $_.Missing.Count }).Count -eq 0) 'dual target declaration rejected'
+
+# An early failure and an exception, both outside the last 25 lines.
+$deviceLog = "  FAIL copy_case`r`n    device_test.cpp:42: wrong bytes`r`n  FAIL event_case`n    exception: error`n" + ("  PASS later`n" * 40)
+$failures = Get-DeviceFailures $deviceLog
+Check ($failures -cmatch 'FAIL copy_case' -and $failures.Contains('wrong bytes')) 'missing early assertion'
+Check ($failures -cmatch 'FAIL event_case' -and $failures.Contains('exception: error')) 'missing exception'
+Check (!$failures.Contains('PASS later')) 'passing cases in the failure excerpt'
+Check ((Get-DeviceFailures "  PASS no_failures`n") -eq '') 'extra excerpt on success'
 
 # ---- the location text in several Windows languages
 $spellings = [ordered]@{

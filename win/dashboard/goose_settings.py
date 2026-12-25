@@ -60,11 +60,12 @@ def write_config(acp, key, value):
 class GooseSettings:
     read_public = staticmethod(read_config)
 
-    def __init__(self, root, command, *, full_cli=None):
+    def __init__(self, root, command):
         self.root = root
         self.command = command
         self.lock = threading.Lock()
-        self.extensions = GooseExtensions(full_cli)
+        self.extensions = GooseExtensions()
+        self._checked_config = None
         self.custom_providers = GooseProviders(root)
 
     @property
@@ -97,6 +98,17 @@ class GooseSettings:
                 atomic_bytes(self.config, (json.dumps(values, indent=2) + "\n").encode())
         self.app_settings()
 
+    def prepare_for_chat(self):
+        self.prepare()
+        # Goose reads extra configuration before opening a chat. Rebind older
+        # managed commands first, including paths saved before a portable move.
+        raw = self.config.read_bytes()
+        lowered = raw.lower()
+        if (b"bundled" in lowered and (b"goose.exe" in lowered or b"goose_native_mcp.py" in lowered)
+                and hashlib.sha256(raw).digest() != self._checked_config):
+            with self.client():
+                pass
+
     def environment(self, root):
         from goose_recipes import recipe_root
 
@@ -119,6 +131,8 @@ class GooseSettings:
                     if read_config(acp, "GOOSE_DISABLE_KEYRING"):
                         raise ValueError("Remove GOOSE_DISABLE_KEYRING from Goose config to use Windows Credential Manager.")
                     self.migrate_local_default(acp)
+                    self.extensions.migrate(acp)
+                    self._checked_config = hashlib.sha256(self.config.read_bytes()).digest()
                     yield acp
                     safe_config(self.root)
                 finally:
@@ -184,7 +198,7 @@ class GooseSettings:
         path = self.hints_path(workspace)
         result = {"hints_path": str(path), "hints": None, "hints_version": None}
         try:
-            checked_path(path.parent, path.name)
+            checked_path(path.parent, path.name, cloud_workspace=workspace)
             with path.open("rb") as stream:
                 raw = stream.read(64_001)
             if len(raw) > 64_000:

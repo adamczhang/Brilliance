@@ -343,10 +343,12 @@ struct Model {
     MuseEmbed      embed{};
     rad_weight     w_out_norm = 0, w_lm_head = 0;
     KtqDenseWeight wt_head{};
-    rad_buf        b_logits_span = 0;
+    rad_buf        b_logits_span = 0, b_logits_pad = 0;
     rad_op         op_embed_norm = 0, op_final_norm = 0, op_gather = 0;
-    rad_op         op_logits = 0, op_logits_cap = 0, op_logits_span = 0, op_logits_gather = 0, op_cap = 0;
-    int64_t        head_span_rows = 0;
+    rad_op         op_logits = 0, op_logits_cap = 0, op_logits_span = 0, op_logits_gather = 0;
+    rad_op         op_logits_slice = 0, op_cap = 0;
+    int64_t        head_span_rows = 0, head_rows = 0, head_vocab = 0, head_col_off = 0;
+    bool           cap_from_pad = false;
 
     /* Vision tower (complete BF16) */
     bool         media = false;
@@ -505,28 +507,40 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(rad_kv_group_head_span(b, m.kv_full, head_off, g.n_head_kv_all));
     }
 
-    /* Probe trunk ffn_down encodings at TP > 1 before sizing activation buffers: hybrid IQ8R
-     * trunks (group=256) on TP4 where n_ff_all / world is not a multiple of 256 (for example
-     * 19968 / 4 = 4992) use an uneven block-aligned split [ff_lo, ff_hi). Map each ffn_down once
-     * here so rad-convert sees the container encoding and never duplicates the name map. */
+    /* Probe trunk ffn_gate_up and ffn_down encodings at TP > 1 before sizing activation buffers:
+     * hybrid IQ8R (group=256) and W8hForm::Trellis (tcq_rows=256, kFK=256) trunks on TP4 where
+     * n_ff_all / world is not a multiple of 256 (for example 19968 / 4 = 4992) use an uneven
+     * block-aligned split [ff_lo, ff_hi). Map each weight once here so rad-convert sees the
+     * container encoding and never duplicates the name map. */
     const char* const pre = "model.language_model.layers";
     int64_t ff_lo = 0, ff_hi = 0;
     bool ff_down_mapped = false;
+    bool ff_gu_mapped = false;
     if (g.world > 1) {
         int64_t ff_align = 0;
         for (int l = 0; l < g.n_layer; ++l) {
+            const char* wn_gu = nm.f("blk.%d.ffn_gate_up.weight", l);
             const char* wn_dn = nm.f("blk.%d.ffn_down.weight", l);
+            RAD_ARCH_TRY(map_concat(b, wn_gu, { nm.ckpt("%s.%d.mlp.gate_proj.weight", pre, l),
+                                                nm.ckpt("%s.%d.mlp.up_proj.weight", pre, l) }));
             RAD_ARCH_TRY(map_copy(b, wn_dn, nm.ckpt("%s.%d.mlp.down_proj.weight", pre, l)));
             RadEncoding e{};
+            if (rad_weight_encoding(b, wn_gu, &e, nullptr, nullptr) == RAD_OK) {
+                if (ktq_i8_encoding(e)) {
+                    ff_align = ktq_i8_lcm(ff_align, ktq_i8_row_align(e));
+                } else if (ktqi_encoding_is(&e)) {
+                    ff_align = ktq_i8_lcm(ff_align, 128);
+                }
+            }
             if (rad_weight_encoding(b, wn_dn, &e, nullptr, nullptr) == RAD_OK) {
                 if (ktq_i8_encoding(e)) {
-                    const int64_t wg = linear_w8h_group(e);
-                    if (wg > ff_align) ff_align = wg;
-                } else if (ktqi_encoding_is(&e) && ff_align < 128) {
-                    ff_align = 128;
+                    ff_align = ktq_i8_lcm(ff_align, ktq_i8_col_align(e));
+                } else if (ktqi_encoding_is(&e)) {
+                    ff_align = ktq_i8_lcm(ff_align, 128);
                 }
             }
         }
+        ff_gu_mapped = true;
         ff_down_mapped = true;
         if (ff_align == 0 && (g.n_ff % 128) != 0) ff_align = 128;
         if (ff_align > 0 && (g.n_ff_all % ff_align) == 0 && (g.n_ff % ff_align) != 0 &&
@@ -585,13 +599,35 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    /* Vocabulary edges: map checkpoint tensors first. */
+    /* Vocabulary edges: map checkpoint tensors first.
+     * Optional 128-row padding for ktqi LM heads on vocabularies not divisible by 128
+     * (for example Muse Glimmer 1.5 vocab_size=202048 -> 202112): pass --set ktq.head_pad=1
+     * or --set ktq.head_pad_rows=202112 to rad-convert so RAD_MAP_PAD zero-pads lm_head.weight
+     * before quantisation. Serve-time detection reads the stored row count automatically. */
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"),
                           nm.ckpt("model.language_model.embed_tokens.weight")));
     RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"),
                           nm.ckpt("model.language_model.norm.weight")));
-    RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
-                              nm.ckpt("model.language_model.embed_tokens.weight")));
+    int64_t head_pad_req = rad_meta_geti(meta, "ktq.head_pad_rows", 0);
+    if (head_pad_req == 0 && rad_meta_geti(meta, "ktq.head_pad", 0) != 0)
+        head_pad_req = (g.n_vocab_all + 127) & ~(int64_t)127;
+    if (head_pad_req != 0 &&
+        (head_pad_req < g.n_vocab_all || (head_pad_req % 128) != 0 ||
+         (head_pad_req - g.n_vocab_all) >= 512)) {
+        fprintf(stderr, "radiance: museglimmer_ktq: invalid ktq.head_pad_rows=%lld for "
+                        "vocab_size=%lld (expected a multiple of 128 in [%lld, %lld))\n",
+                (long long)head_pad_req, (long long)g.n_vocab_all,
+                (long long)g.n_vocab_all, (long long)(g.n_vocab_all + 512));
+        return RAD_E_SHAPE;
+    }
+    if (head_pad_req > g.n_vocab_all) {
+        RAD_ARCH_TRY(map_pad_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
+                                 nm.ckpt("model.language_model.embed_tokens.weight"),
+                                 0, head_pad_req));
+    } else {
+        RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
+                                  nm.ckpt("model.language_model.embed_tokens.weight")));
+    }
 
     m.media = MuseTowerKTQ::present(meta) && ctx->max_enc_patches > 0;
     RAD_ARCH_TRY(m.embed.declare(b, nm, g, g.max_tok, m.b_x, m.media));
@@ -617,22 +653,77 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
     if (!m.w_out_norm) return RAD_E_INVAL;
 
-    /* LM head: ktqi trellis, or stock BF16 / int8 per-128 via logits_gemm. */
+    /* LM head: ktqi trellis (unpadded or 128-row padded), or stock BF16 / int8 per-128 via logits_gemm. */
     bool     head_is_ktqi    = false;
     bool     head_plain_bf16 = false;
+    bool     head_r16        = false;
+    int64_t  head_enc_rows   = g.n_vocab_all;
     uint32_t head_dt         = RAD_BF16;
     {
         RadEncoding he{};
+        int64_t hshape[RAD_MAX_RANK] = {0};
+        uint32_t hrank = 0;
         const bool have_he =
-            rad_weight_encoding(b, nm.f("output.weight"), &he, nullptr, nullptr) == RAD_OK;
-        if (have_he && ktqi_encoding_is(&he))
+            rad_weight_encoding(b, nm.f("output.weight"), &he, hshape, &hrank) == RAD_OK;
+        if (have_he && ktqi_encoding_is(&he)) {
             head_is_ktqi = true;
+            int hm = 0, hcb = 0, hstk = 0, hr16 = 0;
+            int64_t her = 0, hec = 0;
+            if (ktqi_encoding_read_r16(&he, &hm, &hcb, &hstk, &her, &hec, &hr16) == RAD_OK && her > 0) {
+                head_enc_rows = her;
+                head_r16 = hr16 != 0;
+            } else if (hrank == 2 && hshape[0] > 0) {
+                head_enc_rows = hshape[0];
+            }
+        } else if (have_he && hrank == 2 && hshape[0] > 0) {
+            head_enc_rows = hshape[0];
+        }
         head_plain_bf16 = !have_he ||
             (rad_enc_is(&he, "plain") && he.n_planes == 1 && he.plane[0].dtype == RAD_BF16);
     }
+    const bool head_padded = head_enc_rows > g.n_vocab_all;
+    if (head_padded &&
+        (!head_is_ktqi || (head_enc_rows % 128) != 0 || (head_enc_rows - g.n_vocab_all) >= 512)) {
+        fprintf(stderr, "radiance: museglimmer_ktq: padded output.weight rows %lld for "
+                        "vocab_size=%lld requires a ktqi head aligned to 128 (< +512)\n",
+                (long long)head_enc_rows, (long long)g.n_vocab_all);
+        return RAD_E_SHAPE;
+    }
+    bool head_sharded_pad = false;
     if (head_is_ktqi) {
-        RAD_ARCH_TRY(decl_ktq_weight(b, nm.f("output.weight"), g.n_vocab, g.n_embd,
-                                     RAD_SHARD_ROW, grp_model(), 0, nullptr, &m.wt_head, g.world));
+        if (head_padded) {
+            const int64_t span_lo = (g.vocab_off / 128) * 128;
+            const int64_t span_hi = ((g.vocab_off + g.n_vocab + 127) / 128) * 128;
+            const int64_t span_n  = span_hi - span_lo;
+            if (!head_r16 && g.world > 1 && span_hi <= head_enc_rows && span_n > 0) {
+                /* Natural-order padded ktqi head at TP > 1: shard by 128-row Hadamard blocks
+                 * covering [vocab_off, vocab_off + n_vocab) so each rank reads only ~1/world of
+                 * the head with zero all_gather, then slices [col_off, col_off + n_vocab) into
+                 * the sharded logits buffer (overlapping at most one 128-row seam block). */
+                RAD_ARCH_TRY(decl_ktq_weight_span(b, nm.f("output.weight"), span_n, g.n_embd,
+                                                  RAD_SHARD_ROW, grp_model(), 0, nullptr,
+                                                  &m.wt_head, g.world, span_lo, span_hi,
+                                                  head_enc_rows));
+                m.head_rows = span_n;
+                m.head_col_off = g.vocab_off - span_lo;
+                head_sharded_pad = true;
+            } else {
+                /* TP1 or replicated R16 padded ktqi head (e.g. 202048 -> 202112 / 202240):
+                 * serve whole so non-128-multiple vocab sizes stay 128-aligned for ktqi_dense
+                 * and ktqi_rerank, then slice [0, n_vocab_all). */
+                RAD_ARCH_TRY(decl_ktq_weight(b, nm.f("output.weight"), head_enc_rows, g.n_embd,
+                                             RAD_SHARD_NONE, grp_model(), 0, nullptr, &m.wt_head,
+                                             g.world));
+                if (g.world > 1) m.wt_head.replicated = true;
+                m.head_rows = head_enc_rows;
+                m.head_col_off = 0;
+            }
+        } else {
+            RAD_ARCH_TRY(decl_ktq_weight(b, nm.f("output.weight"), g.n_vocab, g.n_embd,
+                                         RAD_SHARD_ROW, grp_model(), 0, nullptr, &m.wt_head, g.world));
+            m.head_rows = m.wt_head.replicated ? g.n_vocab_all : g.n_vocab;
+            m.head_col_off = 0;
+        }
     } else {
         head_dt = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
         m.w_lm_head = decl_w(b, nm.f("output.weight"), head_dt,
@@ -640,7 +731,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (!m.w_lm_head) return RAD_E_INVAL;
     }
 
-    const int64_t head_vocab = m.wt_head.replicated ? g.n_vocab_all : g.n_vocab;
+    const int64_t head_vocab = ((head_padded && !head_sharded_pad) || m.wt_head.replicated)
+                                   ? g.n_vocab_all : g.n_vocab;
+    m.head_vocab = head_vocab;
     m.b_logits = decl_b(b, nm.f("logits"), RAD_F32, {g.max_logit_rows, head_vocab});
     if (!m.b_logits) return RAD_E_INVAL;
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
@@ -763,8 +856,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(map_copy(b, wn_k,    nm.ckpt("%s.%d.self_attn.k_proj.weight", pre, l)));
         RAD_ARCH_TRY(map_copy(b, wn_v,    nm.ckpt("%s.%d.self_attn.v_proj.weight", pre, l)));
         RAD_ARCH_TRY(map_copy(b, wn_o,    nm.ckpt("%s.%d.self_attn.o_proj.weight", pre, l)));
-        RAD_ARCH_TRY(map_concat(b, wn_gu, { nm.ckpt("%s.%d.mlp.gate_proj.weight", pre, l),
-                                            nm.ckpt("%s.%d.mlp.up_proj.weight", pre, l) }));
+        if (!ff_gu_mapped)
+            RAD_ARCH_TRY(map_concat(b, wn_gu, { nm.ckpt("%s.%d.mlp.gate_proj.weight", pre, l),
+                                                nm.ckpt("%s.%d.mlp.up_proj.weight", pre, l) }));
         if (!ff_down_mapped)
             RAD_ARCH_TRY(map_copy(b, wn_dn,   nm.ckpt("%s.%d.mlp.down_proj.weight", pre, l)));
 
@@ -1382,11 +1476,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!m.op_final_norm || !m.op_gather) return RAD_E_INVAL;
 
     if (head_is_ktqi) {
-        m.op_logits = decl_ktq_proj(b, g.max_logit_rows, head_vocab, g.n_embd, g.dtype,
-                                    m.wt_head, m.b_hout, m.b_logits);
+        rad_buf logits_dst = m.b_logits;
+        const int64_t logits_n = head_padded ? m.head_rows : head_vocab;
+        if (head_padded) {
+            m.b_logits_pad = decl_b(b, nm.f("logits_pad"), RAD_F32, {g.max_logit_rows, m.head_rows});
+            if (!m.b_logits_pad) return RAD_E_INVAL;
+            logits_dst = m.b_logits_pad;
+        }
+        m.op_logits = decl_ktq_proj(b, g.max_logit_rows, logits_n, g.n_embd, g.dtype,
+                                    m.wt_head, m.b_hout, logits_dst);
         if (!m.op_logits) return RAD_E_INVAL;
         if (m.wt_head.replicated && m.wt_head.r16 && g.world > 1) {
-            const int64_t V = g.n_vocab_all, span_n = V / g.world;
+            const int64_t V = head_padded ? m.head_rows : g.n_vocab_all;
+            const int64_t span_n = V / g.world;
             if (V % (128 * g.world) == 0 && (span_n / 8) % 4 == 0) {
                 const int64_t span_rows = std::min<int64_t>(g.max_logit_rows, KTQI_SPAN_MAX_ROWS);
                 rad_buf bspan = decl_b(b, nm.f("logits_span"), RAD_F32, {span_rows, span_n});
@@ -1402,7 +1504,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                               RAD_STR("dtype", "f32"),
                                                               RAD_INT("row", span_n / 8)),
                                                    RAD_NOWEIGHTS),
-                                         {bspan}, {m.b_logits});
+                                         {bspan}, {logits_dst});
                     if (og && rad_op_resolved(b, og)) {
                         m.b_logits_span    = bspan;
                         m.op_logits_span   = os;
@@ -1439,17 +1541,29 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
+    /* When softcap is active on a padded ktqi head, fuse the [head_col_off, head_col_off + head_vocab)
+     * column slice directly into chained logit_softcap (both libr4d_museglimmer and libgeneric support
+     * pitched x -> contiguous y in one vectorized pass), avoiding a separate cast_f32_f32 copy. */
     if (m.softcap > 0.0f) {
+        const rad_buf cap_in = m.b_logits_pad ? m.b_logits_pad : m.b_logits;
         m.op_cap = rw(b, RAD_OP(b, "logit_softcap",
                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
                                            RAD_INT("n", head_vocab),
                                            RAD_F64("cap", (double)m.softcap),
                                            RAD_STR("dtype", "f32")),
                                 RAD_NOWEIGHTS),
-                      {m.b_logits}, {m.b_logits});
-        if (!m.op_cap)
+                      {cap_in}, {m.b_logits});
+        if (m.op_cap) {
+            m.cap_from_pad = (m.b_logits_pad != 0);
+        } else {
             rad_note(b, "warning: no kernel serves logit_softcap; skipping %g * tanh(x / %g)",
                      (double)m.softcap, (double)m.softcap);
+        }
+    }
+    if (m.b_logits_pad && !m.cap_from_pad) {
+        m.op_logits_slice = cast_op(b, g.max_logit_rows, head_vocab, "f32", "f32",
+                                    m.b_logits_pad, m.b_logits);
+        if (!m.op_logits_slice) return RAD_E_INVAL;
     }
 
     /* Complete BF16 vision tower, declared after trunk buffers so activations share the arena. */
@@ -2294,13 +2408,20 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     brows(m.b_hout, batch->n_out));
         bool cap_done = false;
         if (m.wt_head.is_ktqi) {
+            const rad_buf logits_dst = m.b_logits_pad ? m.b_logits_pad : m.b_logits;
             if (m.op_logits_span && batch->n_out <= m.head_span_rows) {
+                const int64_t span_v = (m.b_logits_pad ? m.head_rows : m.g.n_vocab_all) / m.g.world;
                 issue_ktq_proj(c, m.op_logits_span, batch->n_out, m.wt_head, m.b_hout,
                                m.b_logits_span);
-                RAD_ISSUE_N(c, m.op_logits_gather, batch->n_out * (m.g.n_vocab_all / m.g.world),
-                            brows(m.b_logits_span, batch->n_out), brows(m.b_logits, batch->n_out));
+                RAD_ISSUE_N(c, m.op_logits_gather, batch->n_out * span_v,
+                            brows(m.b_logits_span, batch->n_out), brows(logits_dst, batch->n_out));
             } else {
-                issue_ktq_proj(c, m.op_logits, batch->n_out, m.wt_head, m.b_hout, m.b_logits);
+                issue_ktq_proj(c, m.op_logits, batch->n_out, m.wt_head, m.b_hout, logits_dst);
+            }
+            if (m.op_logits_slice) {
+                RAD_ISSUE_N(c, m.op_logits_slice, batch->n_out,
+                            bcol(m.b_logits_pad, m.head_col_off, m.head_vocab, batch->n_out),
+                            brows(m.b_logits, batch->n_out));
             }
         } else if (m.op_logits_cap && batch->n_out <= kMuseLogitsCapMaxM) {
             RAD_ISSUE_N(c, m.op_logits_cap, batch->n_out,
@@ -2312,9 +2433,15 @@ static void step(RadCtx* c, const RadBatch* batch) {
                         brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
                         brows(m.b_logits, batch->n_out));
         }
-        if (m.op_cap && !cap_done)
-            RAD_ISSUE_N(c, m.op_cap, batch->n_out, brows(m.b_logits, batch->n_out),
-                        brows(m.b_logits, batch->n_out));
+        if (m.op_cap && !cap_done) {
+            if (m.cap_from_pad)
+                RAD_ISSUE_N(c, m.op_cap, batch->n_out,
+                            bcol(m.b_logits_pad, m.head_col_off, m.head_vocab, batch->n_out),
+                            brows(m.b_logits, batch->n_out));
+            else
+                RAD_ISSUE_N(c, m.op_cap, batch->n_out, brows(m.b_logits, batch->n_out),
+                            brows(m.b_logits, batch->n_out));
+        }
     }
 }
 

@@ -164,12 +164,15 @@ static const RadKernelInfo kKernels[] = {
 
 /* ==================================================================================== exports */
 
+#ifndef KTQ_BUILD_TARGET
+#define KTQ_BUILD_TARGET "host"  // schema probe
+#endif
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libr4d_bailing",
     "0.2.0",
-    "RDNA4 (gfx1201) OOT delta kernel library for Bailing / Ling models",
-    "gfx1201",
+    "RDNA4 OOT delta kernel library for Bailing / Ling models",
+    KTQ_BUILD_TARGET,
 };
 
 extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }

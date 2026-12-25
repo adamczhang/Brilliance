@@ -700,13 +700,16 @@ Ling EXL3
 ---------
 
 The bailing_ktq architecture for Ling EXL3, with the other KTQ plugins (ktqi, qwen4_ktq,
-museglimmer_ktq, nemochonk_ktq, libr4d_nemochonk, libr4d_bailing, libr4d_museglimmer),
-comes from keptn42/radiance-ktq (https://codeberg.org/keptn42/radiance-ktq), tag
-ktq-2.13.0-r0.7.7, commit 9747abe5c3be30357ddd803d462affb33ec116ae. bailing_ktq is the
+museglimmer_ktq, nemochonk_ktq, hyv4flash_ktq, libr4d_hy4flash, libr4d_nemochonk,
+libr4d_bailing, libr4d_museglimmer),
+comes from ktquant/radiance-ktq (https://git.radiance.stilldeadco.de/ktquant/radiance-ktq), tag
+ktq-2.13.0-r0.7.8, commit fb096414ac03af8f3b7a5e671d82fe2584374d4d. bailing_ktq is the
 successor to bailing_exl3 at exl3-2.4.1-r3.1, commit 09d77fc18ff38d6928e073b4c6503e548e6fc92a.
 Copyright 2026 keptn42 and the radiance contributors, Apache-2.0. The ktqi trellis decode
 implements exllamav3's format, Copyright (c) 2025 Turboderp, MIT. See
 win/licenses/radiance-ktq.NOTICE and the accompanying licence files.
+The V1-Next HEPH support comes from the same project, tag ktq-2.13.0-r0.0.1-next,
+commit c96ac838fdade483a8cc8fbdec51c212ba5324ec.
 
 Inkling 2 control vector
 ------------------------

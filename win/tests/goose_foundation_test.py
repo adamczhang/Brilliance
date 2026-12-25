@@ -19,7 +19,6 @@ from dashboard import Dashboard, Server
 from goose_acp import Acp, AcpDisconnected, AcpTimeout, initialize
 from goose_chat import GooseChat
 from goose_events import Projection, reconcile
-from goose_runtime_contract import SchedulerEndpoint
 from goose_sessions_store import Locator, SessionStores
 from goose_settings import private_environment
 from history import History
@@ -269,9 +268,6 @@ class FoundationTests(unittest.TestCase):
         app.register_feature_asset("goose_fixture.css")
         with self.assertRaises(ValueError):
             app.register_feature_route("POST", "/api/goose/test", Mock())
-        self.assertNotIn("fixture-only", repr(SchedulerEndpoint("http://127.0.0.1:81", "fixture-only")))
-        with self.assertRaises(ValueError):
-            SchedulerEndpoint("http://0.0.0.0:81", "fixture-only")
         with Server(0, app) as server:
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()

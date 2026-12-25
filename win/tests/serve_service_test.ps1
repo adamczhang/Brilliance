@@ -26,18 +26,29 @@ foreach ($k in 'HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVI
   [Environment]::SetEnvironmentVariable($k, $null, 'Process')
 }
 # serve.ps1 in a PowerShell of its own, as a person runs it; its output and exit code.
-function Serve([string[]]$a, [hashtable]$envSet = @{}) {
+function Serve([string[]]$a, [hashtable]$envSet = @{}, [string]$script = $serve) {
   $saved = @{}
   foreach ($k in $envSet.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $envSet[$k]) }
   try {
     $ErrorActionPreference = 'Continue'
-    $o = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $serve @a 2>&1 | ForEach-Object { "$_" }
+    $o = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script @a 2>&1 | ForEach-Object { "$_" }
     return [pscustomobject]@{ Out = ($o -join "`n"); Rc = $LASTEXITCODE }
   } finally {
     foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
   }
 }
 function Has([string]$text, [string]$part) { return $text.Contains($part) }
+# The entries of the printed Set-ItemProperty ... -Environment MultiString -Value @(...) step.
+function SvcEnvOf([string]$out) {
+  $line = @($out -split "`n" | Where-Object { $_ -match '-Name Environment -Type MultiString' }) | Select-Object -First 1
+  if (-not $line) { return @() }
+  $i = $line.IndexOf('-Value @(')
+  if ($i -lt 0) { return @() }
+  return @([regex]::Matches($line.Substring($i + 9), "'([^']*)'") | ForEach-Object { $_.Groups[1].Value })
+}
+function DupEnvNames([string[]]$envList) {
+  return @($envList | ForEach-Object { ($_ -split '=', 2)[0].ToUpperInvariant() } | Group-Object | Where-Object { $_.Count -gt 1 })
+}
 
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("brl-serve-service-test-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory $tmp | Out-Null
@@ -343,6 +354,41 @@ try {
   }
   $r = Serve @($profile, '-Uninstall', '-WhatIf', '-Env', 'GPU_X=1')
   Check ($r.Rc -ne 0 -and (Has $r.Out '-Env goes with a start or -Install')) '-Env with -Uninstall is refused'
+
+  # ---- service environment: case-insensitive dedup, Set-RunEnv precedence and masked variables
+  $envFnDefs = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-ServiceEnvList' }, $false))
+  Check ($envFnDefs.Count -eq 1) 'serve.ps1 has Get-ServiceEnvList'
+  . ([scriptblock]::Create($envFnDefs[0].Extent.Text))
+  # -Ppc's BRILLIANCE_PPC=1 over a lower-case profile/-Env value of another spelling
+  $got = @(Get-ServiceEnvList @{ brilliance_ppc = '0'; hip_visible_devices = '4' } @('brilliance_ppc','hip_visible_devices') ([ordered]@{ BRILLIANCE_PPC = '1' }) '2' '')
+  Check ($got -contains 'HIP_VISIBLE_DEVICES=2') 'selected card mask overrides profile environment'
+  $ppc = @($got | Where-Object { $_ -like 'BRILLIANCE_PPC=*' })
+  Check ($ppc.Count -eq 1 -and ($ppc[0] -split '=', 2)[1] -eq '1' -and (DupEnvNames $got).Count -eq 0) "Get-ServiceEnvList: -Ppc wins over a mixed-case lower value, once: $($got -join ', ')"
+  # $serverEnv $null masks $envSet and the shell's model store rather than emitting NAME= or falling back
+  $got = @(Get-ServiceEnvList @{ BRILLIANCE_PPC = '1' } @('BRILLIANCE_PPC') ([ordered]@{ BRILLIANCE_PPC = $null; BRILLIANCE_HF_CACHE = $null }) '' 'C:\shell-cache')
+  Check ($got.Count -eq 0) "Get-ServiceEnvList: masked variables are omitted: $($got -join ', ')"
+  $got = @(Get-ServiceEnvList @{ BRILLIANCE_PPC = '1' } @('BRILLIANCE_PPC') ([ordered]@{ BRILLIANCE_PPC = $null }) '-1' '')
+  Check ($got.Count -eq 1 -and $got[0] -eq 'HIP_VISIBLE_DEVICES=-1') "Get-ServiceEnvList: an explicit mask is kept beside masked values: $($got -join ', ')"
+  # RADIANCE_HOME from activation ($serverEnv) beats -Env/profile, and the shell HF cache is the last fallback
+  $got = @(Get-ServiceEnvList @{ radiance_home = 'C:\profile-home' } @('radiance_home') ([ordered]@{ RADIANCE_HOME = 'C:\active-home' }) '' '')
+  $rh = @($got | Where-Object { $_ -like 'RADIANCE_HOME=*' })
+  Check ($rh.Count -eq 1 -and ($rh[0] -split '=', 2)[1] -eq 'C:\active-home' -and (DupEnvNames $got).Count -eq 0) "Get-ServiceEnvList: RADIANCE_HOME precedence: $($got -join ', ')"
+  $got = @(Get-ServiceEnvList @{} @() ([ordered]@{ BRILLIANCE_PPC = $null }) '' 'C:\shell-cache')
+  Check ($got.Count -eq 1 -and $got[0] -eq 'BRILLIANCE_HF_CACHE=C:\shell-cache') "Get-ServiceEnvList: shell model store used when not set or masked elsewhere: $($got -join ', ')"
+
+  # End to end through -Install -WhatIf: -Ppc and -Env brilliance_ppc=0, then -Cpu masking BRILLIANCE_PPC.
+  $r = Serve @($profile, '-Install', '-WhatIf', '-Exe', $Exe, '-Device', '2', '-Env', 'brilliance_ppc=0', '-Ppc') @{ HIP_VISIBLE_DEVICES = $null; BRILLIANCE_HF_CACHE = $null }
+  $seList = SvcEnvOf $r.Out
+  $ppc = @($seList | Where-Object { $_ -like 'BRILLIANCE_PPC=*' })
+  Check ($r.Rc -eq 0 -and $ppc.Count -eq 1 -and $ppc[0] -eq 'BRILLIANCE_PPC=1' -and (DupEnvNames $seList).Count -eq 0 -and (Has $r.Out "'HIP_VISIBLE_DEVICES=2'")) "service -Ppc over -Env brilliance_ppc=0: one BRILLIANCE_PPC=1: $($r.Out)"
+  # A CPU folder of its own so Assert-BrlCpuKernels finds dummy libavx/libref and never asks HIP.
+  $cpuHome = Join-Path $tmp 'cpu-home'
+  New-Item -ItemType Directory (Join-Path $cpuHome 'kernels') -Force | Out-Null
+  [IO.File]::WriteAllText((Join-Path $cpuHome 'kernels\libavx.dll'), 'stub')
+  [IO.File]::WriteAllText((Join-Path $cpuHome 'kernels\libref.dll'), 'stub')
+  $r = Serve @($profile, '-Install', '-WhatIf', '-Exe', $Exe, '-Cpu', '-Env', 'BRILLIANCE_PPC=1') @{ HIP_VISIBLE_DEVICES = $null; BRILLIANCE_HF_CACHE = $null; RADIANCE_HOME = $cpuHome }
+  $seList = SvcEnvOf $r.Out
+  Check ($r.Rc -eq 0 -and @($seList | Where-Object { $_ -like 'BRILLIANCE_PPC=*' }).Count -eq 0 -and (Has $r.Out "'HIP_VISIBLE_DEVICES=-1'") -and (DupEnvNames $seList).Count -eq 0) "service -Cpu masks -Env BRILLIANCE_PPC=1 as Set-RunEnv does: $($r.Out)"
   # a real start: the variables reach the process, and this shell's own value comes back after it
   $stub = Join-Path $tmp 'stub radiance.cmd'
   [IO.File]::WriteAllText($stub, "@set GPU_FLUSH_ON_EXECUTION`r`n@set HIP_BRL_TEST_A`r`n@exit /b 0`r`n")

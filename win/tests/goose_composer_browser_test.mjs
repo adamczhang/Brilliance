@@ -123,6 +123,22 @@ try {
   assert.equal(await evalPage($("#goose-auto-naming") + ".checked"), false);
   assert.equal(await evalPage($("#goose-provider") + ".selectedOptions[0].label"), "Fixture");
   assert.equal(await evalPage($("#goose-default-model") + ".value"), "fixture");
+  await evalPage(`(() => {
+    const providers = document.querySelector("#goose-custom-providers");
+    providers.open = true;
+    providers.querySelector(":scope > button").click();
+    const form = providers.querySelector("form");
+    const toggle = form.querySelector("input[type=checkbox]");
+    if (toggle.checked) toggle.click();
+    for (const input of form.querySelectorAll("input:required")) {
+      input.value = input.type === "url" ? "http://127.0.0.1:8080" : "fixture";
+    }
+    form.querySelector("button[type=submit]").click();
+  })()`);
+  assert(await evalPage($(".goose-provider-review") + ".open && document.activeElement.textContent === 'Cancel'"));
+  await press("Escape");
+  await wait(() => evalPage("!" + $(".goose-provider-review") + " && document.activeElement === " +
+    $("#goose-custom-providers form button[type=submit]")), "cancel returns to provider Save");
   await evalPage($("#goose-auto-naming") + ".click();" + $("#goose-mode") + ".value = 'smart_approve';" +
     $("#goose-mode-form") + ".requestSubmit()");
   await wait(() => evalPage($("#goose-settings-status") + ".textContent === 'Saved.'"), "saved Goose settings")
@@ -268,19 +284,22 @@ try {
   assert.equal(await evalPage($(".edit-prompt") + ".textContent"), "Edit cancelled prompt");
   await type("pending draft");
   await attach("pending.txt");
-  await evalPage("window.confirm = message => { window.editQuestion = message; return false; }");
   await evalPage($(".edit-prompt") + ".click()");
-  assert.match(await evalPage("window.editQuestion"), /Replace.*draft/);
+  assert(await evalPage($("#replace-draft-dialog") + ".open && document.activeElement.value === 'cancel'"));
+  await press("Escape");
+  await wait(() => evalPage("!" + $("#replace-draft-dialog") + ".dataset.pending"), "keep original draft");
   assert.equal(await evalPage($("#prompt") + ".value"), "pending draft");
   assert.equal(await evalPage($("#attachment-previews .filename") + ".textContent"), "pending.txt");
-  await evalPage("window.confirm = () => true");
   await evalPage($(".edit-prompt") + ".click()");
+  assert(await evalPage($("#replace-draft-dialog") + ".open"));
+  await evalPage($("#replace-draft-dialog button[value=replace]") + ".click()");
+  await wait(() => evalPage($("#prompt") + ".value === 'hold for cancellation' && document.activeElement.id === 'prompt'"),
+    "restored draft and focus after the dialog closes");
   assert.equal(await evalPage($("#prompt") + ".value"), "hold for cancellation");
   assert.equal(await evalPage("document.activeElement.id"), "prompt");
   assert.equal(await evalPage($("#attachment-previews") + ".childElementCount"), 0);
   assert.match(await evalPage($(".composer-notice") + ".textContent"), /Reattach.*original\.txt/);
   await evalPage(`(() => {
-    delete window.confirm;
     const fetch = window.fetch;
     window.fetch = (path, init) => {
       if (path === "/api/goose/composer") {
@@ -396,6 +415,11 @@ try {
     const local = "brilliance-radiance";
     const id = "c".repeat(32);
     let chat = { revision: 100000, state: "idle", busy: false, messages: [], tools: [] };
+    window.approval = (title, input = "{}") => {
+      chat = { ...chat, revision: chat.revision + 1, busy: true,
+        tools: [{ id: "test", title, input, permission: { id: "ask", workspace: "fixture",
+          options: [{ id: "allow", label: "Allow once" }, { id: "deny", label: "Deny" }] } }] };
+    };
     const calls = window.policyCalls = { prompts: 0, changes: 0, binds: [] };
     document.addEventListener("brilliance:status", event => { event.detail.models = ["fixture"]; });
     window.fetch = async (path, options = {}) => {
@@ -474,6 +498,28 @@ try {
   assert.equal(await evalPage($(".sandbox-model-button") + ".textContent"), "fixture · changed · high");
   assert.equal(await evalPage("policyCalls.changes"), 2);
   assert.equal(await evalPage("policyCalls.prompts"), 0);
+  await evalPage("window.approval('first tool')");
+  const actions = $(".permission .composer-actions");
+  await wait(() => evalPage(actions + "?.textContent.includes('Tool: first tool')"), "approval names the tool");
+  assert.equal(await evalPage(actions + ".querySelector('button').textContent"), "Deny");
+  assert(await evalPage($("#send") + ".classList.contains('secondary')"));
+  await evalPage("window.approval('changed title')");
+  await wait(() => evalPage(actions + "?.textContent.includes('Tool: changed title')"), "updated approval identity");
+  await evalPage(`(() => {
+    const view = document.querySelector(".conversation");
+    view.style.maxHeight = "150px";
+    window.approval("large arguments", "value\\n".repeat(100));
+  })()`);
+  await wait(() => evalPage(actions + "?.textContent.includes('Tool: large arguments')"), "tall approval");
+  await evalPage($(".conversation") + ".scrollTop = 0");
+  await wait(() => evalPage("!" + $("#tool-permissions") + ".hidden"), "offscreen approval shortcut");
+  await evalPage($("#tool-permissions button") + ".click()");
+  await wait(() => evalPage($("#tool-permissions") + ".hidden"), "hide redundant approval shortcut");
+  assert(await evalPage(`(() => {
+    const view = ${$(".conversation")}.getBoundingClientRect();
+    const buttons = ${actions}.getBoundingClientRect();
+    return buttons.top >= view.top && buttons.bottom <= view.bottom && document.activeElement === ${actions}.querySelector("button");
+  })()`), "Deny should have focus and the full approval row should be visible");
 } finally {
   page?.close();
   if (control) await Promise.race([control.send("Browser.close").catch(() => {}), exited]);

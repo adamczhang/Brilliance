@@ -24,16 +24,32 @@ class UnsupportedSchema(ValueError):
     """A newer app owns this data. Leave the file intact."""
 
 
-def checked_path(root, *parts):
+def workspace_link(attrs):
+    """Reject redirects and unknown tags. Cloud Files placeholders preserve the path."""
+    if stat.S_ISLNK(attrs.st_mode):
+        return True
+    if not getattr(attrs, "st_file_attributes", 0) & 0x400:
+        return False
+    # IO_REPARSE_TAG_CLOUD and CLOUD_1 through CLOUD_F.
+    return not ((stat.S_ISDIR(attrs.st_mode) or stat.S_ISREG(attrs.st_mode))
+                and getattr(attrs, "st_reparse_tag", 0) & 0xFFFF0FFF == 0x9000001A)
+
+
+def checked_path(root, *parts, cloud_workspace=None):
     """Check every existing component, including the configured root."""
     root = root.absolute()
     path = root.joinpath(*parts)
     if not path.is_relative_to(root) or path.resolve() != path:
         raise ValueError("Private Goose data contains a linked path.")
+    workspace_path = cloud_workspace is not None and root.is_relative_to(cloud_workspace.absolute())
     for item in (path, *path.parents):
         try:
             attrs = item.lstat()
         except FileNotFoundError:
+            continue
+        # Only explicit workspace operations can traverse a synced folder.
+        # App-owned configuration, global Memory and databases stay strict.
+        if workspace_path and not workspace_link(attrs):
             continue
         if stat.S_ISLNK(attrs.st_mode) or getattr(attrs, "st_file_attributes", 0) & 0x400:
             raise ValueError("Private Goose data contains a reparse point.")

@@ -6,7 +6,7 @@
 
 namespace rad::ds41vision {
 inline size_t budget() noexcept {
-#ifndef RAD_HAVE_VISION_DIGEST
+#if !defined(RAD_HAVE_VISION_DIGEST) && !defined(_WIN32)
     return 0;
 #else
     static const size_t bytes = []() -> size_t {

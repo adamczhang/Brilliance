@@ -96,7 +96,8 @@ TEST(exports_match_abi_and_plugin_info) {
     REQUIRE(info != nullptr);
     CHECK_EQ(info->kind, (uint32_t)RAD_PLUGIN_KERNEL);
     CHECK(std::strcmp(info->name, "libr4d_bailing") == 0);
-    CHECK(std::strcmp(info->build_target, "gfx1201") == 0);
+    // This schema probe compiles the rows without the HIP plugin target.
+    CHECK(std::strcmp(info->build_target, "host") == 0);
     CHECK(rad_kernel_schema_at(-1) == nullptr);
     CHECK(rad_kernel_schema_at(rad_kernel_schema_count()) == nullptr);
     CHECK(rad_kernel_at(-1) == nullptr);

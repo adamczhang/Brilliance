@@ -5,6 +5,8 @@
 Brilliance builds revision `51df99a0` as a separate plugin for the
 [Windows SDK ABI 2](../../win/PLUGINS.md) and Radiance ABI 53. The three opt-in profiles live
 in `win/profiles/`. Build both DLLs with the matching Brilliance SDK.
+The local `loopk` build reports its configured gfx12 targets or `host` for the
+reference-only build. Keep `LOOPK_BUILD_TARGET` in the CMake and plugin metadata.
 
 - Upstream: adamczhang/Radiance-Looper, https://github.com/adamczhang/Radiance-Looper (Apache-2.0, a
   fork of radiance). Modes: alesha-pro's recurrent two-pass adapter on Qwen3.8-Flash-Next

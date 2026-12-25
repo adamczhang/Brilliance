@@ -119,9 +119,13 @@ add_subdirectory(plugins/qwen4_ktq)
 add_subdirectory(plugins/bailing_ktq)
 add_subdirectory(plugins/nemochonk_ktq)
 add_subdirectory(plugins/libr4d_nemochonk)
+add_subdirectory(plugins/libr4d_heph)
 # 4b. keptn's Bailing / Ling delta kernels (`libr4d_bailing`: chained group-limited sigmoid router +
 #    scatter, `router_sigmoid_group_topk_scatter`), used by bailing_ktq through common/ktq_arch.
 add_subdirectory(plugins/libr4d_bailing)
+# Packed Hy4.1 uses a separate architecture claim beside the stock Hy4 plugin.
+add_subdirectory(plugins/hyv4flash_ktq)
+add_subdirectory(plugins/libr4d_hy4flash)
 # 5. keptn's Muse Glimmer 1.0 / 1.5 dense KTQ architecture plugin (`museglimmer_ktq`, claims
 #    museglimmer at quant `ktq`) and its gfx12 delta kernels (`libr4d_museglimmer`: QK-norm/RoPE/KV,
 #    the sigmoid gate, sandwich norms and the TP2 all-reduce sandwich with its host-mailbox twins, which

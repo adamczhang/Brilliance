@@ -592,7 +592,7 @@ static int probe_moe_experts(RadBuilder* b, Model& m, const char* expert_split) 
                               ? lay.moe_probed.cfg.n_ff_exp
                               : NemoChonkMoe::local_expert_ff(lay.moe_shape, lay.moe_cfg);
         if (lay.moe_probed.cfg.expert_bf16) any_bf16 = true;
-        if (lay.moe_probed.cfg.expert_mx) any_mx = true;
+        if (lay.moe_probed.cfg.expert_mx || lay.moe_probed.cfg.expert_heph) any_mx = true;
         if (!lay.moe.shared.down.mapped) {
             RAD_ARCH_TRY(lay.moe.shared.down.probe(
                 b, m.nm, m.g, m.nm.f("blk.%d.ffn_down_shexp", j),
@@ -611,7 +611,7 @@ static int probe_moe_experts(RadBuilder* b, Model& m, const char* expert_split) 
                                 ? m.mtp_moe_probed.cfg.n_ff_exp
                                 : NemoChonkMoe::local_expert_ff(m.mtp_moe_shape, m.mtp_moe_cfg);
         if (m.mtp_moe_probed.cfg.expert_bf16) any_bf16 = true;
-        if (m.mtp_moe_probed.cfg.expert_mx) any_mx = true;
+        if (m.mtp_moe_probed.cfg.expert_mx || m.mtp_moe_probed.cfg.expert_heph) any_mx = true;
         char sh_dn_buf[64];
         std::snprintf(sh_dn_buf, sizeof sh_dn_buf, "blk.%d.ffn_down_shexp", l);
         const char* sh_dn = NemoChonkMoe::resolve_stem(b, m.mtp.nm, sh_dn_buf);
@@ -918,7 +918,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.sdsa_cfg.idx_heads = s.idx_heads;
     m.mtp_sdsa_cfg = m.sdsa_cfg;
     m.mtp_sdsa_cfg.idx_heads = rad_meta_geti(meta, "mtp.dsa.n_heads", s.idx_heads);
-    if (s.mtp_kv_bf16) m.mtp_sdsa_cfg.fp8_kv = false;
+    const bool force_mtp_kv_fp8 =
+        rad_param_geti(meta->options, meta->n_options, "mtp-kv-fp8", 0) != 0;
+    if (s.mtp_kv_bf16 && !force_mtp_kv_fp8) m.mtp_sdsa_cfg.fp8_kv = false;
     if (g.kv_resident > 0) {
         if (m.want_mtp && m.sdsa_cfg.fp8_kv && !m.mtp_sdsa_cfg.fp8_kv)
             g.kv_stream_layers = 1;
@@ -1591,6 +1593,25 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 }  // namespace nemochonk_ktq
 
 #ifndef RAD_ARCH_NO_EXPORTS
+static const char* const kNemoExpertSplit[] = { "auto", "experts", "width" };
+static const RadOptionSpec kNemoExpertSplitOpt = {
+    "expert-split", RAD_OPT_ENUM, "auto", kNemoExpertSplit, 3,
+    "TP expert sharding: auto uses RADIANCE_NEMO_WIDTH_SPLIT (default experts), "
+    "experts keeps whole experts per rank, width slices every expert across ranks"
+};
+static const RadOptionSpec kNemoMtpKvFp8Opt = {
+    "mtp-kv-fp8", RAD_OPT_BOOL, "false", nullptr, 0,
+    "share the trunk FP8 SDSA core KV cache with the MTP head even when mtp.dsa.fp8_kv_cache=0 "
+    "(trades potential MTP acceptance for extra FP8 KV capacity, zero output quality impact)"
+};
+extern "C" int rad_plugin_option_count(void) {
+    return 2;
+}
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    if (i == 0) return &kNemoExpertSplitOpt;
+    if (i == 1) return &kNemoMtpKvFp8Opt;
+    return nullptr;
+}
 RAD_ARCH_PROBE(nemochonk_ktq)
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()

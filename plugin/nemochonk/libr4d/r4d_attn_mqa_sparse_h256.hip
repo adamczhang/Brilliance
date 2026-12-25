@@ -344,6 +344,8 @@ int split_chunk(int64_t max_sel) {
 } /* namespace */
 
 extern "C" int64_t nano_r4d_mqa_attn_sparse_h256_scratch(const RadArgs* a) {
+    /* This kernel writes only `out` (operand 4); do not size scratch for a fused o_q/o_scale call. */
+    if (r4d_opt(a, 5) || r4d_opt(a, 6)) return 0;
     const int64_t heads = (int64_t)r4d_geti_or(a, "heads", 0);
     int64_t rows = (int64_t)r4d_geti_or(a, "M", 0);
     if (rows <= 0 && r4d_opt(a, 0)) rows = (int64_t)r4d_opt(a, 0)->shape[0];
@@ -359,7 +361,13 @@ extern "C" int nano_r4d_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
     const RadTensor* slots = r4d_opt(a, 2);
     const RadTensor* len   = r4d_opt(a, 3);
     const RadTensor* out   = r4d_opt(a, 4);
+    const RadTensor* oq    = r4d_opt(a, 5);
+    const RadTensor* os    = r4d_opt(a, 6);
     if (!q || !kv || !slots || !len || !out) return R4D_NO(RAD_E_INVAL);
+    /* Optional fused o_q/o_scale (operands 5, 6) are not written by this kernel. Failing
+     * unsupported keeps a declared output from reading codes nothing produced. */
+    if ((oq != nullptr) != (os != nullptr)) return R4D_NO(RAD_E_INVAL);
+    if (oq || os) return R4D_NO(RAD_E_UNSUPPORTED);
 
     const int64_t M_t   = q->rank >= 2 ? (int64_t)q->shape[0] : 0;
     const int64_t M     = std::min<int64_t>(M_t, (int64_t)r4d_geti_or(a, "M", M_t));

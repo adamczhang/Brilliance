@@ -197,6 +197,8 @@ struct LiveAlloc {
 #if defined(_WIN32) && defined(BRL_BRT_THREADED) && BRL_BRT_THREADED
     uint64_t serial = 0; // nonzero only for a private TowerExclusive allocation
 #endif
+    uint64_t token = 0;      // nonzero; identifies this entry across a release
+    bool releasing = false;  // a free has claimed it and the backend has not answered yet
 };
 /* Device bytes each engine holds on each card (dev_owner_bytes): its rad_dev_alloc allocations and
  * its elastic ranges' backing. */
@@ -209,27 +211,67 @@ void owner_add(int owner, int device, int64_t n) {
 }
 std::mutex                           g_ledger_mu;
 std::unordered_map<void*, LiveAlloc> g_ledger_live;
+std::atomic<uint64_t>                g_ledger_token{0};
 
 void ledger_add(void* p, int64_t bytes, int kind, int owner, int device) {
     g_ledger[kind].bytes.fetch_add(bytes, std::memory_order_relaxed);
     if (kind == RAD_MEM_DEVICE) owner_add(owner, device, bytes);
+    LiveAlloc a{ bytes, kind, owner, device };
+    a.token = g_ledger_token.fetch_add(1, std::memory_order_relaxed) + 1;
     std::lock_guard<std::mutex> lk(g_ledger_mu);
-    g_ledger_live[p] = LiveAlloc{ bytes, kind, owner, device };
+    g_ledger_live[p] = a;
 }
-/* The allocation's bytes, 0 when unknown, -1 for a protected Windows tower. */
-int64_t ledger_drop(void* p) {
-    if (!p) return 0;
+enum class LedgerClaimState { NotOwned, PrivateTower, Busy, Claimed };
+struct LedgerClaim {
+    int64_t bytes = 0;
+    uint64_t token = 0;
+    int kind = 0, owner = 0, device = 0;
+    bool owned = false;
+};
+/* Claim the live entry for a free before the backend releases the address. The entry stays charged
+ * and marked releasing until the backend answers: a failure restores it for a retry, and a success
+ * subtracts its bytes and erases it only if no new allocation has already taken the address. */
+LedgerClaimState ledger_claim_free(void* p, LedgerClaim* out) {
+    *out = LedgerClaim{};
+    if (!p) return LedgerClaimState::NotOwned;
     std::lock_guard<std::mutex> lk(g_ledger_mu);
     const auto it = g_ledger_live.find(p);
-    if (it == g_ledger_live.end()) return 0;
+    if (it == g_ledger_live.end()) return LedgerClaimState::NotOwned;
 #if defined(_WIN32) && defined(BRL_BRT_THREADED) && BRL_BRT_THREADED
-    if (it->second.serial) return -1; // never consume a private ticket through the void ABI
+    if (it->second.serial) return LedgerClaimState::PrivateTower; // never consume a private ticket through the void ABI
 #endif
-    const int64_t bytes = it->second.bytes;
-    g_ledger[it->second.kind].bytes.fetch_sub(bytes, std::memory_order_relaxed);
-    if (it->second.kind == RAD_MEM_DEVICE) owner_add(it->second.owner, it->second.device, -bytes);
-    g_ledger_live.erase(it);
-    return bytes;
+    if (it->second.releasing) return LedgerClaimState::Busy;
+    it->second.releasing = true;
+    out->bytes = it->second.bytes;
+    out->token = it->second.token;
+    out->kind = it->second.kind;
+    out->owner = it->second.owner;
+    out->device = it->second.device;
+    out->owned = true;
+    return LedgerClaimState::Claimed;
+}
+void ledger_finish_free(void* p, const LedgerClaim& c, bool released) {
+    if (!c.owned) return;
+    if (released) {
+        g_ledger[c.kind].bytes.fetch_sub(c.bytes, std::memory_order_relaxed);
+        if (c.kind == RAD_MEM_DEVICE) owner_add(c.owner, c.device, -c.bytes);
+        std::lock_guard<std::mutex> lk(g_ledger_mu);
+        const auto it = g_ledger_live.find(p);
+        if (it != g_ledger_live.end() && it->second.token == c.token)
+            g_ledger_live.erase(it);
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_ledger_mu);
+    const auto it = g_ledger_live.find(p);
+    if (it != g_ledger_live.end() && it->second.token == c.token) {
+        it->second.releasing = false;
+        return;
+    }
+    if (it == g_ledger_live.end()) {
+        LiveAlloc back{ c.bytes, c.kind, c.owner, c.device };
+        back.token = c.token;
+        g_ledger_live.emplace(p, back);
+    }
 }
 
 /* rad_dev_on_free's hooks and how many registrations each has. Registered at plugin load and
@@ -997,22 +1039,48 @@ void* rad_dev_alloc(int64_t bytes, int kind) {
     }
     return p;
 }
-void  rad_dev_free(void* p, int kind) {
-    const int64_t bytes = rad::ledger_drop(p);
+}  /* extern "C" */
+
+namespace rad {
+void free_with_backend(void* p, int kind, void (*release)(void*, int)) {
+    rad::LedgerClaim claim{};
+    const auto state = rad::ledger_claim_free(p, &claim);
 #if defined(_WIN32) && defined(BRL_BRT_THREADED) && BRL_BRT_THREADED
-    if (bytes < 0) {
+    if (state == rad::LedgerClaimState::PrivateTower) {
         brl::brt::attempt_monitor::report("tower_void_free", RAD_E_STATE);
         RAD_WARN("rad_dev_free(%p): private tower requires a checked release", p);
         return;
     }
 #endif
+    if (state == rad::LedgerClaimState::Busy) {
+        RAD_WARN("rad_dev_free(%p): release already in progress", p);
+        return;
+    }
+    const int64_t bytes = claim.bytes;
+    const int actual_kind = claim.owned ? claim.kind : kind;
     /* Run rad_plugin_freed hooks BEFORE returning the device VA to the allocator, so another
      * thread cannot reuse `p` and populate fresh plugin state before our eviction hook runs. */
-    if (p && bytes > 0 && kind == RAD_MEM_DEVICE) {
+    if (p && bytes > 0 && actual_kind == RAD_MEM_DEVICE) {
         std::shared_lock<std::shared_mutex> lk(rad::g_free_hooks_mu);
         for (const auto& h : rad::g_free_hooks) h.first(p, bytes);
     }
-    if (!(p && kind == RAD_MEM_DEVICE && rad::page_free(p))) dev()->free(p, kind);
+#if defined(_WIN32)
+    rad::backend_free = rad::BackendFree::Pending;
+#endif
+    bool released = true;
+    if (!(p && actual_kind == RAD_MEM_DEVICE && rad::page_free(p))) {
+        release(p, kind);
+#if defined(_WIN32)
+        released = rad::backend_free != rad::BackendFree::Failed;
+#endif
+    }
+    rad::ledger_finish_free(p, claim, released);
+}
+}  /* namespace rad */
+
+extern "C" {
+void rad_dev_free(void* p, int kind) {
+    rad::free_with_backend(p, kind, dev()->free);
 }
 void* rad_dev_host_ptr(void* p)                   { return dev()->host_ptr(p); }
 void* rad_dev_device_ptr(void* p)                 { return dev()->device_ptr(p); }

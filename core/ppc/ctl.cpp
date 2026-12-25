@@ -317,7 +317,6 @@ void Ctl::close() {
     world_ = 0;
     owner_ = false;
     home_ = nullptr;
-    held_ = 0;
     k_ = 0;
     read_seq_ = read_off_ = next_off_ = 0;
 }
@@ -721,7 +720,8 @@ int Ctl::agree_equal(const char* tag, uint64_t hash, int* who) {
 int Ctl::agree_pins(const RankPlan& mine, int64_t mailbox_bytes, JobAdmitOut* out) {
     if (!base_ || rank_ < 0 || !out) return RAD_E_STATE;
     RankPlan p = mine;
-    p.pinned_now += std::max<int64_t>(0, mailbox_bytes) + (home_ ? held_ : 0);
+    const int64_t mail = std::max<int64_t>(0, mailbox_bytes);
+    p.pinned_now += mail;
     p.avail = os::mem_info().avail;
     std::vector<RankPlan> all((size_t)world_);
     RAD_TRY(agree_all("ppc.pins", &p, sizeof p, all.data()));
@@ -730,15 +730,22 @@ int Ctl::agree_pins(const RankPlan& mine, int64_t mailbox_bytes, JobAdmitOut* ou
     in.shared = 0;
     in.limit = ledger_limit();
     if (home_) {
-        /* What processes outside this session have pinned comes off the job's limit, not onto the
-         * new host peak: it is resident already. Rank 0's total, so every rank reaches one verdict. */
+        /* Read each live row once. Count it against that process's cap and subtract that
+         * same number from the job total. The n-gram and mailbox charges in the plan are
+         * prospective here. Their registrations follow admission. */
         const JobLedger* L = ledger();
         struct Held { int64_t mine, total; } held{ L->row[home_->rank_].pinned.load(),
-                                                   L->total.load(std::memory_order_acquire) };
+                                                   L->total.load() };
         std::vector<Held> seen((size_t)world_);
         RAD_TRY(agree_all("ppc.pins.others", &held, sizeof held, seen.data()));
         int64_t others = seen[0].total;
-        for (const Held& h : seen) others -= h.mine;
+        for (int r = 0; r < world_; ++r) {
+            others -= seen[(size_t)r].mine;
+            in.ranks[(size_t)r].pinned_now += seen[(size_t)r].mine;
+        }
+        p.pinned_now = in.ranks[(size_t)rank_].pinned_now;
+        /* What processes outside this session have pinned comes off the job's limit, not onto the
+         * new host peak: it is resident already. Rank 0's total, so every rank reaches one verdict. */
         if (others > 0 && in.limit > 0) in.limit = std::max<int64_t>(in.limit - others, 0);
     }
     in.avail = all[0].avail;

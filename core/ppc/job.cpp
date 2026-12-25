@@ -21,6 +21,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #include "os/os.h"
 #endif
 
@@ -203,6 +204,50 @@ static hb::JobVerdict admit_rank_charges(const JobAdmitIn& in, int64_t avail) {
     hb::Policy policy;
     policy.floor = in.floor;
     return hb::admit_job(claims, in.shared, hb::from_pin_limit(in.limit), hb::reading(avail), policy);
+}
+#endif
+
+#if defined(_WIN32)
+int64_t system_commit_available() {
+    // GlobalMemoryStatusEx can give a process-limited figure. This check
+    // spans the whole job, so use the system counters in pages.
+    PERFORMANCE_INFORMATION info{};
+    if (!GetPerformanceInfo(&info, sizeof info) || !info.PageSize) return -1;
+    if (info.CommitTotal >= info.CommitLimit) return 0;
+    const auto pages = info.CommitLimit - info.CommitTotal;
+    if (pages > INT64_MAX / info.PageSize) return -1;
+    return static_cast<int64_t>(pages * info.PageSize);
+}
+
+bool load_commit_fits(const std::vector<LoadCommit>& ranks, std::string& detail) {
+    int64_t remaining = INT64_MAX, pools = 0, staging = 0, cards = 0;
+    auto add = [&](int64_t& sum, int64_t charge) {
+        if (charge < 0 || charge > remaining) return false;
+        remaining -= charge;
+        sum += charge;
+        return true;
+    };
+    if (ranks.empty()) {
+        detail = "no ranks posted a Windows commit plan";
+        return false;
+    }
+    for (const auto& r : ranks) {
+        if (!add(pools, r.pools) || !add(staging, r.staging) || !add(cards, r.cards) ||
+            !add(pools, r.store) || !add(pools, r.table)) {
+            detail = "invalid or overflowing Windows commit plan";
+            return false;
+        }
+    }
+    const int64_t need = INT64_MAX - remaining;
+    // One common reading, never one full machine budget per process.
+    const int64_t available = ranks.front().available;
+    detail = "planned Windows commit " + gib_text(need) + " across ranks (host pools, stores and tables " +
+             gib_text(pools) + ", staging or pending pins " + gib_text(staging) +
+             ", hipMalloc pools " + gib_text(cards) + "). Available system commit " +
+             (available < 0 ? std::string("unknown") : gib_text(available));
+    if (available >= need) return true;
+    detail += ". Check system commit and other applications before retrying";
+    return false;
 }
 #endif
 

@@ -36,7 +36,8 @@ from user_data import UserData, load_json, store_json
 
 class ReadinessTests(unittest.TestCase):
     def dashboard(self, observe):
-        options = SimpleNamespace(model_dir=[], state_dir=Path("unused"), exe=None,
+        user = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        options = SimpleNamespace(model_dir=[], user_dir=user, state_dir=user, exe=None,
                                   observe=18111 if observe else None, engine_port=18111,
                                   goose="missing-goose-acp.exe", port=18110)
         app = Dashboard(options)
@@ -44,6 +45,11 @@ class ReadinessTests(unittest.TestCase):
             app.process = SimpleNamespace(running=lambda: True)
             app.stage = "starting"
         return app
+
+    def test_no_cli_installer(self):
+        app = self.dashboard(False)
+        self.assertNotIn(("POST", "/api/goose/install-cli"), app.feature_routes)
+        self.assertFalse(hasattr(app, "goose_cli"))
 
     def test_download_gate_starts_engine_clock_once(self):
         app = self.dashboard(False)
@@ -107,27 +113,17 @@ class ReadinessTests(unittest.TestCase):
     def test_scheduler_empty_start_and_failed_drain(self):
         app = self.dashboard(False)
         app.process = None
-        runtime = GooseSchedulerRuntime("fixture", SimpleNamespace())
-        runtime._json = Mock(return_value=(Mock(), []))
+        runtime = GooseSchedulerRuntime("fixture", app.scheduler_paths)
         with patch.object(runtime, "_start") as start:
             app.register_goose_runtime(runtime, on_demand=True)
             self.assertEqual(runtime.snapshot()["state"], "idle")
             start.assert_not_called()
-        runtime._process = Mock()
-        runtime._process.poll.return_value = None
-        runtime._consents = {"daily": {}, "paused": {}}
-        journal = Mock()
-        runtime._json.return_value = journal, ["daily"]
-        runtime._jobs = Mock(side_effect=[OSError(), [{"id": "daily", "paused": True},
-                                                       {"id": "paused", "paused": True}]])
-        with patch.object(runtime, "_call") as request, patch.object(runtime, "_ensure_monitor"):
+        with patch.object(runtime, "drain", return_value=False):
             self.assertFalse(app.start_drain())
             self.assertFalse(app.recipe_runs.closed)
-            app.resume_after_failed_update()
-            self.assertTrue(runtime.snapshot()["available"])
-            self.assertFalse(runtime._closing)
-            request.assert_called_once_with("schedules/unpause", {"scheduleId": "daily"})
-            journal.unlink.assert_called_once()
+        self.assertTrue(runtime.stop())
+        app.resume_after_failed_update()
+        self.assertEqual(runtime.snapshot()["state"], "idle")
 
     def test_old_start_cannot_consume_recovery_request(self):
         runtime = GooseSchedulerRuntime(Mock(), SimpleNamespace())
@@ -146,39 +142,19 @@ class ReadinessTests(unittest.TestCase):
             start.assert_called_once_with()
             self.assertEqual(runtime.snapshot()["state"], "disabled")
 
-    def test_failed_partial_resume_closes_relay_and_process_and_keeps_journal(self):
-        for failure in ("missing approval", "request", "invalid journal", "cleanup timeout"):
-            with self.subTest(failure=failure):
-                relay, journal, process, job = Mock(), Mock(), Mock(), Mock()
-                runtime = GooseSchedulerRuntime(Mock(), SimpleNamespace(), relay=relay)
-                runtime._closing = True
-                runtime._process, runtime._job = process, job
-                process.poll.return_value = None
-                job.attached = True
-                runtime._consents = {"daily": {}, "weekly": {}}
-                runtime._json = Mock(return_value=(journal, ["daily", "weekly"]))
-                runtime._jobs = Mock(return_value=[{"id": name, "paused": True} for name in runtime._consents])
-                runtime._call = Mock()
-                if failure == "missing approval":
-                    del runtime._consents["weekly"]
-                elif failure == "invalid journal":
-                    runtime._json.return_value = journal, {}
-                else:
-                    runtime._call.side_effect = [None, OSError()]
-                if failure == "cleanup timeout":
-                    process.wait.side_effect = subprocess.TimeoutExpired("scheduler", 5)
-                runtime.resume_after_drain()
-                relay.disable.assert_called_once()
-                job.close.assert_called_once()
-                process.wait.assert_called_once()
-                journal.unlink.assert_not_called()
-                self.assertEqual(runtime.snapshot()["state"], "disabled")
-                if failure == "cleanup timeout":
-                    self.assertIn("Retry Quit", runtime.snapshot()["message"])
-                else:
-                    self.assertIsNone(runtime._process)
-                if failure == "missing approval":
-                    runtime._call.assert_called_once_with("schedules/unpause", {"scheduleId": "daily"})
+    def test_failed_restore_releases_owner_and_keeps_source(self):
+        app = self.dashboard(False)
+        runtime = GooseSchedulerRuntime("fixture", app.scheduler_paths)
+        source = app.scheduler_paths.root / "data/schedule.json"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"invalid")
+        runtime.start()
+        self.assertEqual(runtime.snapshot()["state"], "disabled")
+        self.assertIsNone(runtime._owner)
+        self.assertEqual(source.read_bytes(), b"invalid")
+        source.write_bytes(b"[]")
+        self.assertTrue(runtime.restart())
+        self.assertTrue(runtime.stop())
 
     def test_recommendations_survive_disappearing_profile(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -934,7 +910,7 @@ class ContextOverflowTests(unittest.TestCase):
         threading.Thread(target=engine.serve_forever, daemon=True).start()
         self.addCleanup(engine.server_close)
         self.addCleanup(engine.shutdown)
-        app = ReadinessTests.dashboard(None, True)
+        app = ReadinessTests.dashboard(self, True)
         app.engine_port = engine.server_port
         session = SimpleNamespace(model="tiny", context=8192, engine_key="engine-secret", connections=set(),
                                   inference_active=lambda: True, forward_attachments=lambda _messages: None,
@@ -1162,7 +1138,7 @@ class ChatModeTests(unittest.TestCase):
                 chat.set_mode("not-a-chat", "agent")
 
     def test_mode_route_reaches_the_chat(self):
-        app = ReadinessTests().dashboard(False)
+        app = ReadinessTests.dashboard(self, False)
         app.chat_action = Mock(return_value={"ok": True, "mode": "agent"})
         with Server(0, app) as server:
             background = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1180,7 +1156,7 @@ class ChatModeTests(unittest.TestCase):
                 background.join()
 
     def test_session_route_takes_chat_agent_or_nothing(self):
-        app = ReadinessTests().dashboard(False)
+        app = ReadinessTests.dashboard(self, False)
         app.chat_session = Mock(return_value="b" * 32)
         with Server(0, app) as server:
             background = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1313,7 +1289,7 @@ class AttachmentTests(unittest.TestCase):
             self.assertFalse(session.media_folder.exists())
 
     def test_status_trusts_only_explicit_capabilities_of_served_chat_models(self):
-        app = ReadinessTests().dashboard(True)
+        app = ReadinessTests.dashboard(self, True)
         app.read_engine = Mock(side_effect=lambda path, *_: {"data": [
             {"id": "vision", "state": "resident", "capabilities": {"chat": True, "image": True, "video": True}},
             {"id": "text", "state": "resident", "capabilities": {"chat": True, "image": False}},
@@ -1353,7 +1329,7 @@ class DesktopProtocolTests(unittest.TestCase):
         self.assertIn('id="welcome-hide" type="checkbox"', welcome)
 
     def test_tray_request_reports_the_native_outcome(self):
-        app = ReadinessTests().dashboard(False)
+        app = ReadinessTests.dashboard(self, False)
         server = Mock(dashboard=app)
         app.shutdown = Mock(return_value=True)
 
@@ -1372,6 +1348,7 @@ class DesktopProtocolTests(unittest.TestCase):
         server = Mock()
         server.dashboard.download_pending.return_value = False
         server.dashboard.shutdown.side_effect = [False, True]
+        server.dashboard.benchmarks.local_running.return_value = False
         report = Mock()
         desktop_control(server, ["ignored\n", "QUIT\n", "QUIT\n"], report)
         report.assert_called_once_with("DRAIN_FAILED")
@@ -1981,10 +1958,11 @@ class MemoryEstimateTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_timeout_holds_the_operation_slot_until_the_launcher_exits(self):
-        process = Mock(**{"wait.side_effect": subprocess.TimeoutExpired("estimate", 145),
+        process = Mock(**{"wait.side_effect": subprocess.TimeoutExpired("estimate", 295),
                           "poll.return_value": None})
         with self.assertRaisesRegex(ValueError, "waiting for the driver"):
             self.run_with_fixture(lambda *_a, **_kw: process)
+        process.wait.assert_called_once_with(timeout=295)
         with self.assertRaisesRegex(ValueError, "estimate to finish"):
             self.app.queue_benchmark({})
         with self.assertRaisesRegex(ValueError, "estimate to finish"):
@@ -2585,6 +2563,15 @@ class PlanReportTests(unittest.TestCase):
         error = self.error(lambda: self.legacy(plan, returncode=1))
         self.assertIn("5.95 GiB", str(error))
         self.assertNotIn("VRAM", str(error))
+
+    def test_commit_refusal_survives_generic_rank_failure(self):
+        (self.run_dir / "plan.stderr.log").write_text(
+            "E process-per-card: rank 2 stopped: out of memory\n", encoding="utf-8")
+        plan = report_plan(admitted=False, others=0)
+        reason = ("planned Windows commit 191.86 GiB across ranks (host pools, stores and tables 69.40 GiB, "
+                  "staging or pending pins 12.00 GiB, hipMalloc pools 110.46 GiB). Available system commit 170.00 GiB")
+        plan.update(refusal="", job_known=True, job_ok=False, job_why=reason)
+        self.assertIn(reason, str(self.error(lambda: self.legacy(plan, returncode=1))))
 
     def test_pool_placement_detail_survives_generic_card_advice(self):
         row = "1304 x expert (4.86 GiB): the host pool is full and no --weights-disk-tier was given"
@@ -3370,7 +3357,7 @@ class LocalPathTests(unittest.TestCase):
                 self.assertEqual(list(Path(store).iterdir()), [])
 
     def test_download_sizes_sum_shared_files_once_and_report_unknown_sources(self):
-        app = ReadinessTests().dashboard(False)
+        app = ReadinessTests.dashboard(self, False)
         sources = [
             {"repo": "org/tiny", "revision": "pinned", "file": "tiny.rad"},
             {"repo": "org/tiny", "revision": "pinned", "file": "SHA256SUMS"},
@@ -3849,7 +3836,7 @@ class LocalPathTests(unittest.TestCase):
             self.assertIsNone(by_name["beta"]["entries"][0]["detected"])
 
     def test_status_caches_adapters_once_under_lock(self):
-        app = ReadinessTests().dashboard(False)
+        app = ReadinessTests.dashboard(self, False)
         app.process = None
         app.stage = "idle"
         adapter = [{"bus": 3, "name": "Radeon fixture", "bytes": 32 << 30, "integrated": False}]

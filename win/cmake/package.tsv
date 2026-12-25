@@ -12,8 +12,8 @@ radiance	dll	gfx906	radiance_home	radiance	kernels	libv20.dll
 radiance	dll	gfx908	radiance_home	radiance	kernels	libcdna.dll
 spechub	dll	always	radiance_home	radiance	kernels	spechub.dll
 glm	dll	always	radiance_home	radiance	kernels	glm.dll
-ktq	dll	always	radiance_home	radiance	architectures	qwen4_ktq.dll bailing_ktq.dll nemochonk_ktq.dll museglimmer_ktq.dll
-ktq	dll	gfx12	radiance_home	radiance	kernels	ktqi.dll libr4d_nemochonk.dll libr4d_museglimmer.dll libr4d_bailing.dll
+ktq	dll	always	radiance_home	radiance	architectures	qwen4_ktq.dll bailing_ktq.dll nemochonk_ktq.dll museglimmer_ktq.dll hyv4flash_ktq.dll
+ktq	dll	gfx12	radiance_home	radiance	kernels	ktqi.dll libr4d_heph.dll libr4d_nemochonk.dll libr4d_museglimmer.dll libr4d_bailing.dll libr4d_hy4flash.dll
 relicy2k	dll	always	radiance_home	radiance	architectures	relicy2k.dll
 nemosand	dll	always	radiance_home	radiance	architectures	nemosand.dll
 nemosand	dll	gfx12	radiance_home	radiance	kernels	sand_mem.dll

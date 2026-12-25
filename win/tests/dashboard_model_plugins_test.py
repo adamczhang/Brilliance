@@ -1,5 +1,7 @@
 """Container metadata selection and patch precedence without a device or plugin execution."""
+import importlib.util
 import json
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -100,6 +102,24 @@ class ModelPlugins(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.choose(plugin="qwen4")
 
+    def test_hy41_packed_tables(self):
+        self.root = self.root / "win"
+        kernels = self.root.parent / "build-win/hip/radiance_home/kernels"
+        kernels.mkdir(parents=True)
+        (kernels / "libr4d_hy4flash.dll").touch()
+        self.rad("hyv4flash", model="hy_v4_flash", scheme=b"ktq_eblock")
+        self.assertEqual(self.choose()[1], ["libr4d_hy4flash", "ktqi", *mp.STANDARD])
+        self.assertNotIn("libr4d_hy4flash", self.choose(plugin="off")[1])
+        self.rad("hyv4flash", model="hy_v4_flash", scheme=b"exl3i")
+        self.assertEqual(self.choose()[1], ["ktqi", *mp.STANDARD])
+        self.rad("hyv4flash", model="hy_v4_flash")
+        self.assertFalse(self.choose()[0]["choices"])
+
+    def test_hy41_native_experts_keep_stock_kernels(self):
+        self.rad("hyv4flash", model="hy_v4_flash", layers=42, width=3072)
+        info, override, home = self.choose("server:\n  kernels: libr4d,libavx\n")
+        self.assertEqual((info["selected"], override, home), ("off", None, ""))
+
     def test_mixed_experts(self):
         self.rad("hyv4flash", model="hy_v4_flash", scheme=b"exl3i")
         self.assertIn("ktqi", self.choose()[1])
@@ -112,37 +132,37 @@ class ModelPlugins(unittest.TestCase):
 
     def test_glimmer_ktq_adds_its_delta_kernels_when_installed(self):
         # radiance-ktq r0.7.7's museglimmer_ktq needs ktqi and libr4d_museglimmer; an explicit list
-        # loads only what it names, so the delta library follows ktqi when a kernel home has it.
+        # loads only what it names, so the delta library and ktqi precede stock libr4d when present.
         self.root = self.root / "win"
         self.rad("museglimmer", quant="ktq", model="muse_glimmer", scheme=b"ktqi")
-        self.assertEqual(self.choose()[1], [*mp.STANDARD, "ktqi"])
+        self.assertEqual(self.choose()[1], ["ktqi", *mp.STANDARD])
         kernels = self.root.parent / "build-win/hip/radiance_home/kernels"
         kernels.mkdir(parents=True)
         (kernels / "libr4d_museglimmer.dll").touch()
         decision, order, home = self.choose()
-        self.assertEqual((decision["selected"], order, home), ("ktq", [*mp.STANDARD, "ktqi", "libr4d_museglimmer"], ""))
+        self.assertEqual((decision["selected"], order, home), ("ktq", ["libr4d_museglimmer", "ktqi", *mp.STANDARD], ""))
         self.assertNotIn("libr4d_museglimmer", self.choose(plugin="off")[1])
         # An explicit profile list is kept as written, and other KTQ architectures are unchanged.
         self.assertIsNone(self.choose("server:\n  kernels: libr4d,ktqi\n")[1])
         self.rad("bailinghybrid", quant="ktq", scheme=b"ktqi")
-        self.assertEqual(self.choose()[1], [*mp.STANDARD, "ktqi"])
+        self.assertEqual(self.choose()[1], ["ktqi", *mp.STANDARD])
         external = self.root / "external"
         (external / "kernels").mkdir(parents=True)
         (external / "kernels" / "libr4d.dll").touch()
         self.rad("museglimmer", quant="ktq", model="muse_glimmer", scheme=b"ktqi")
-        self.assertEqual(mp.resolve(self.path, "", self.root, homes=[external])[1], [*mp.STANDARD, "ktqi"])
+        self.assertEqual(mp.resolve(self.path, "", self.root, homes=[external])[1], ["ktqi", *mp.STANDARD])
 
     def test_ling_ktq_adds_libr4d_bailing_when_installed(self):
         # radiance-ktq r0.7.0's bailing_ktq fuses its grouped router through libr4d_bailing.
         self.root = self.root / "win"
         self.rad("bailinghybrid", quant="exl3", model="bailing_hybrid", scheme=b"exl3i")
-        self.assertEqual(self.choose()[1], [*mp.STANDARD, "ktqi"])
+        self.assertEqual(self.choose()[1], ["ktqi", *mp.STANDARD])
         kernels = self.root.parent / "build-win/hip/radiance_home/kernels"
         kernels.mkdir(parents=True)
         (kernels / "libr4d_bailing.dll").touch()
         (kernels / "libr4d_museglimmer.dll").touch()
         decision, order, home = self.choose()
-        self.assertEqual((decision["selected"], order, home), ("ktq", [*mp.STANDARD, "ktqi", "libr4d_bailing"], ""))
+        self.assertEqual((decision["selected"], order, home), ("ktq", ["libr4d_bailing", "ktqi", *mp.STANDARD], ""))
         self.assertNotIn("libr4d_bailing", self.choose(plugin="off")[1])
         # The shipped Ling exl3 presets name it in their own lists.
         for name in ("ling-sante-exl3-m300-2card", "ling-sante-exl3-m300-2card-depth2", "ling-sante-exl3-m300-4card"):
@@ -160,17 +180,61 @@ class ModelPlugins(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.choose(source)
 
+    def test_nano_next_requires_the_heph_kernel_by_encoding(self):
+        self.rad("mistrallarge5", quant="ktq", scheme=b"heph.d1/mxfp4/e2s2048")
+        self.assertEqual(self.choose()[1][:2], ["libr4d_heph", "ktqi"])
+        with self.assertRaisesRegex(ValueError, "libr4d_heph"):
+            self.choose("server:\n  kernels: nano_r4d,ktqi,libr4d\n")
+        for cards in (2, 4):
+            profile = WIN / f"profiles/nemochonk-nano-ktq-next-m382-{cards}card.yaml"
+            source = profile.read_text(encoding="utf-8")
+            self.assertEqual(self.choose(source)[0]["selected"], "ktq")
+            self.assertIn("libr4d_heph", mp.profile_choice(source)[1])
+            self.assertIn("expert-split: " + ("width" if cards == 2 else "experts"), source)
+
     def test_nemochonk_ktq_adds_libr4d_nemochonk_when_installed(self):
-        # Without a NemoChonk preset the generic KTQ path still loads nemochonk_ktq's delta kernels.
+        # Without a NemoChonk preset the generic KTQ path still loads nemochonk_ktq's delta kernels
+        # and the model family's nano_r4d, ahead of stock kernels in the shipped preset's order.
         self.root = self.root / "win"
         self.rad("mistrallarge5", quant="ktq", model="mistrallarge5", scheme=b"ktqi", layers=72, width=3072)
-        self.assertEqual(self.choose()[1], [*mp.STANDARD, "ktqi"])
+        self.assertEqual(self.choose()[1], ["ktqi", *mp.STANDARD])
         kernels = self.root.parent / "build-win/hip/radiance_home/kernels"
         kernels.mkdir(parents=True)
         (kernels / "libr4d_nemochonk.dll").touch()
-        decision, order, home = self.choose()
-        self.assertEqual((decision["selected"], order, home), ("ktq", [*mp.STANDARD, "ktqi", "libr4d_nemochonk"], ""))
-        self.assertNotIn("libr4d_nemochonk", self.choose(plugin="off")[1])
+        (kernels / "nano_r4d.dll").touch()
+        for choice in ("", "auto", "ktq"):
+            decision, order, home = self.choose(plugin=choice)
+            self.assertEqual((decision["selected"], order, home),
+                             ("ktq", ["libr4d_nemochonk", "nano_r4d", "ktqi", *mp.STANDARD], ""))
+            preset = (WIN / "profiles/nemochonk-nano-ktq-2card.yaml").read_text(encoding="utf-8")
+            self.assertEqual(order[:3], mp.profile_choice(preset)[1][:3])
+            self.assertEqual(len(order), len(set(order)))
+        off = self.choose(plugin="off")
+        self.assertEqual(off[1], list(mp.STANDARD))
+        self.assertIn("off_warning", off[0])
+
+    def test_ktq_auto_order_missing_dlls_custom_lists_and_scope(self):
+        self.root = self.root / "win"
+        kernels = self.root.parent / "build-win/hip/radiance_home/kernels"
+        kernels.mkdir(parents=True)
+        (kernels / "nano_r4d.dll").touch()
+        self.rad("mistrallarge5", quant="ktq", model="mistrallarge5", scheme=b"ktqi", layers=72, width=3072)
+        # Missing delta DLL is not named; nano_r4d and ktqi still precede stock.
+        self.assertEqual(self.choose()[1], ["nano_r4d", "ktqi", *mp.STANDARD])
+        (kernels / "libr4d_nemochonk.dll").touch()
+        # nano_r4d is only added for mistrallarge5, not other KTQ families.
+        self.rad("museglimmer", quant="ktq", model="muse_glimmer", scheme=b"ktqi")
+        self.assertEqual(self.choose()[1], ["ktqi", *mp.STANDARD])
+        self.rad("mistrallarge5", quant="ktq", model="mistrallarge5", scheme=b"ktqi", layers=72, width=3072)
+        # Explicit plugin override on a custom list leads with KTQ libraries and keeps the rest's order once each.
+        custom = "server:\n  kernels: spechub,libr4d,ktqi,libr4d_nemochonk,libavx,ktqi\n"
+        _, order, _ = self.choose(custom, "ktq")
+        self.assertEqual(order, ["libr4d_nemochonk", "nano_r4d", "ktqi", "spechub", "libr4d", "libavx"])
+        # Without a plugin argument the profile's own list and order are kept untouched.
+        self.assertIsNone(self.choose(custom)[1])
+        self.assertIsNone(self.choose("server:\n  kernels: libr4d,ktqi\n")[1])
+        # An explicit "auto" choice resolves auto KTQ with the same non-duplicated leading block.
+        self.assertEqual(self.choose(custom, "auto")[1], order)
 
     def test_multiple_choices_require_selection(self):
         self.patch()
@@ -448,6 +512,78 @@ class ModelPlugins(unittest.TestCase):
             with self.path.open("r+b") as stream:
                 stream.write(mp.HEADER.pack(*bad))
             self.assertFalse(self.choose()[0]["choices"])
+
+
+def load_sandbox_profile():
+    spec = importlib.util.spec_from_file_location("sandbox_profile", WIN / "tools" / "sandbox_profile.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def sandbox_entries(text):
+    return {m.group(1) for m in re.finditer(r"(?m)^  (\S+):.*# profiles/", text)}
+
+
+class SandboxProfiles(unittest.TestCase):
+    def setUp(self):
+        self.sp = load_sandbox_profile()
+
+    def test_loader_skipped_dlls_match_sandbox_exclusions(self):
+        cpp = (WIN.parent / "core/plugin/loader.cpp").read_text(encoding="utf-8")
+        m = re.search(r"if \(hierarchy\.empty\(\) && \((.*?)\)\) continue;", cpp, re.S)
+        self.assertIsNotNone(m)
+        skipped = set(re.findall(r'"([^"]+)\.dll"', m.group(1)))
+        self.assertEqual(skipped, set(self.sp.EMPTY_HIERARCHY_SKIPS))
+
+    def test_shipped_sandbox_drops_dependents_and_keeps_standalone(self):
+        entries = sandbox_entries(self.sp.render())
+        dropped = {
+            "nemochonk-nano-ktq-2card", "nemochonk-nano-ktq-2card-mtp",
+            "muse-glimmer-1.5-30b-ktq-1card", "muse-glimmer-1.5-30b-ktq-2card",
+            "muse-glimmer-1.5-30b-ktq-2card-h700", "muse-glimmer-1.5-30b-ktq-2card-m555",
+            "muse-glimmer-1.5-30b-ktq-2card-m595",
+            "muse-glimmer-1.5-30b-ktq-1card-m595",
+            "nemosand-nano-2card", "nemosand-nano-2card-long", "nemosand-nano-2card-no-draft",
+            "flashnext-coder-gguf-1card", "ernie55-2card-iqr", "qwen4-35b-2card-df2-fixed-q4p",
+        }
+        self.assertFalse(dropped & entries, sorted(dropped & entries))
+        # Libraries the empty hierarchy does discover (ktqi, nano_r4d, libr4d_bailing,
+        # libr4d_hy4flash) and non-KTQ Glimmer keep their entries.
+        kept = {
+            "nemochonk-nano-2card", "ling-sante-exl3-m300-2card", "hy41-ktq-2card",
+            "qwen4-35b-1card-ktq-m464", "muse-glimmer-1.5-30b-2card",
+            "muse-glimmer-1.5-30b-u5-1card", "minicpm5-2b-1card",
+        }
+        self.assertTrue(kept.issubset(entries), sorted(kept - entries))
+
+    def test_synthetic_profiles_and_no_false_drops(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        folder = Path(tmp.name)
+        saved = self.sp.PROFILES
+        self.addCleanup(setattr, self.sp, "PROFILES", saved)
+        self.sp.PROFILES = str(folder)
+
+        def write(name, model, kernels=None, extra_server=""):
+            server = "server:\n  host: 127.0.0.1\n"
+            if kernels:
+                server += "  kernels: " + kernels + "\n"
+            server += extra_server
+            (folder / f"{name}.yaml").write_text(
+                server + f"models:\n  {name}:\n    model: {model}\n    tp: 1\n", encoding="utf-8")
+
+        write("nano-ktq-explicit", "D:/m/nano.rad",
+              "libr4d_nemochonk,nano_r4d,ktqi,libr4d", "  process-per-card: false\n")
+        write("muse-ktq-kernels", "D:/m/other-name.rad", "ktqi,libr4d_museglimmer,libr4d")
+        write("muse-ktq-auto", "D:/m/Muse-Glimmer-1.5-KTQ/model.rad")
+        write("muse-native", "D:/m/muse-glimmer-1.5-30b/model.rad")
+        write("pearce-oneproc", "D:/m/ds.rad", "pearce_r4d,libr4d,spechub",
+              "  process-per-card: false\n")
+        write("ling-exl3", "D:/m/ling.rad", "libr4d,libavx,ktqi,libr4d_bailing")
+        write("hy41-ktq", "D:/m/hy4.rad", "libr4d,ktqi,libr4d_hy4flash,libavx,spechub")
+        entries = sandbox_entries(self.sp.render())
+        self.assertEqual(entries, {"muse-native", "ling-exl3", "hy41-ktq"})
 
 
 if __name__ == "__main__":

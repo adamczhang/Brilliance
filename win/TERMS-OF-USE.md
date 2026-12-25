@@ -471,6 +471,12 @@ What it means in practice:
 - **The notices.** Copies of the model or of derivative works keep the licence, the copyright and
   attribution notices, and a readable copy of the NOTICE file's attribution notices.
 
+Dyluhn's Hy4.1 Flash KTQ is a quantized version of Tencent's Hy4.1 Flash.
+It carries the same Tencent Hy License 1.0 at https://huggingface.co/Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance.
+The dad-vibes INT4 conversion with DFly2.1 carries the same licence at https://huggingface.co/dad-vibes/Hy4.1-Flash-INT4-W4A8-FP8-rad-DFLY2.
+Pearcenator's IQR-V4 4.66 bpw conversion uses the same licence. See https://huggingface.co/Pearcenator/Hy4.1-flash-IQR-V4-4.66bpw-RAD.
+By using Hy4.1 Flash here you agree to its licence.
+
 By using Hy4-flash here you agree to its licence.
 
 ## NemoSand Nano H385 Q8_0

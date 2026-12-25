@@ -101,7 +101,7 @@ std::vector<std::wstring> arguments() {
     return args;
 }
 
-static std::wstring quote(std::wstring_view arg) {
+std::wstring quote(std::wstring_view arg) {
     std::wstring result = L"\"";
     size_t backslashes = 0;
     for (wchar_t c : arg) {

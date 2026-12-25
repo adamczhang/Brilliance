@@ -21,11 +21,12 @@ RESERVED = {"opencast", "looper", "loopk", "hc-cascade", "hc_cascade", "tp4lab",
 LOOPER_OPTIONS = re.compile(r"(?im)^[ \t]*looper-(?:mode|adapter|passes)[ \t]*:")
 STANDARD = ("libr4d", "libavx", "libgeneric", "libref", "spechub")
 # KTQ architectures whose kernels ship in a separate delta library beside ktqi (radiance-ktq
-# ktq-2.13.0-r0.7.7). The NemoChonk Nano KTQ presets also name libr4d_nemochonk themselves, and
-# Ling's exl3 presets name libr4d_bailing in their own kernel lists. The engine's automatic
-# discovery skips libr4d_nemochonk and libr4d_museglimmer (core/plugin/loader.cpp), so this list
-# is what loads them.
+# ktq-2.13.0-r0.7.8). The NemoChonk Nano KTQ presets also name libr4d_nemochonk and nano_r4d
+# themselves, and Ling's exl3 presets name libr4d_bailing in their own kernel lists. The engine's
+# automatic discovery skips libr4d_nemochonk and libr4d_museglimmer (core/plugin/loader.cpp), so
+# this list is what loads them.
 KTQ_DELTAS = {
+    "hyv4flash": "libr4d_hy4flash",
     "museglimmer": "libr4d_museglimmer",
     "bailinghybrid": "libr4d_bailing",
     "mistrallarge5": "libr4d_nemochonk",
@@ -91,8 +92,14 @@ def identity(path):
                     raise ValueError("Duplicate .rad model metadata.")
                 result[name] = string(value) if kind == 2 else value
         enc = block(h[16], h[17] * ENC_SIZE) if h[17] else b""
+        if result["arch"] == "hyv4flash" and not result["quant"] and any(
+                enc[i:i + 24].partition(b"\0")[0] == b"ktq_eblock" for i in range(0, len(enc), ENC_SIZE)):
+            result["quant"] = "ktq"
         result["ktq"] = any(enc[i:i + 24].partition(b"\0")[0] in (b"ktqi", b"exl3i")
                             for i in range(0, len(enc), ENC_SIZE))
+        if any(enc[i:i + 24].partition(b"\0")[0] == b"heph.d1/mxfp4/e2s2048"
+               for i in range(0, len(enc), ENC_SIZE)):
+            result["heph"] = True
         return result
 
 
@@ -177,6 +184,11 @@ def resolve(path, source, root, plugin="", *, homes=None):
     except (OSError, ValueError, RuntimeError, struct.error):
         model = {}
     rdna3 = rdna3_only(root, homes)
+    if model.get("heph"):
+        if rdna3 or choice not in ("", "auto", "ktq"):
+            raise ValueError("KTQ V1-Next requires RDNA4 and the KTQ plugin.")
+        if kernels and "libr4d_heph" not in kernels:
+            raise ValueError("Use a KTQ V1-Next preset or add libr4d_heph to kernels.")
     coder = model.get("arch") == "qwen4exp" and model.get("quant") == "gguf"
     if "q4g_kernels" in kernels:
         if rdna3:
@@ -318,7 +330,7 @@ def resolve(path, source, root, plugin="", *, homes=None):
         return decision, None, ""
     # Keep support libraries (including SpecHub) and stock fallback order. An
     # explicitly selected patch takes precedence over the profile's patch.
-    removable = {r["kernel"] for r in BUILTINS} | {"ktqi", *KTQ_DELTAS.values()}
+    removable = {r["kernel"] for r in BUILTINS} | {"ktqi", "libr4d_heph", *KTQ_DELTAS.values()}
     order = [k for k in (kernels or standard) if k not in removable]
     if rdna3:
         order = list(dict.fromkeys("libr3d" if k == "libr4d" else k for k in order))
@@ -327,14 +339,28 @@ def resolve(path, source, root, plugin="", *, homes=None):
         if row["kernel"] in order:
             order.remove(row["kernel"])
         if active == "ktq":
-            order.append(row["kernel"])
-            # A KTQ architecture with its own delta kernels (radiance-ktq r0.7.7's museglimmer_ktq,
-            # bailing_ktq and nemochonk_ktq) needs them too: an explicit list loads only what it names. Upstream's TP1 and TP2
-            # examples omit server.kernels; on Windows the engine's unconfigured load skips
-            # libr4d_museglimmer, whose rows also serve stock attn_paged (core/plugin/loader.cpp).
+            # select.cpp stops at the first plugin in hierarchy order with a matching row, before
+            # any lower plugin's priority is read: KTQ's delta, nano_r4d and ktqi must precede stock
+            # libr4d, not follow it. An explicit list loads only what it names, and upstream's TP1
+            # and TP2 examples omit server.kernels while unconfigured discovery skips
+            # libr4d_nemochonk and libr4d_museglimmer (core/plugin/loader.cpp).
             delta = KTQ_DELTAS.get(model.get("arch"))
-            if delta and any((d / (delta + ".dll")).is_file() for d in kernel_folders(root, homes)):
-                order.append(delta)
+            if model.get("arch") == "hyv4flash" and model.get("quant") != "ktq":
+                delta = None  # native Hy4 with EXL3 experts
+            folders = kernel_folders(root, homes)
+
+            def present(stem):
+                return any((d / (stem + ".dll")).is_file() for d in folders)
+
+            lead = ["libr4d_heph"] if model.get("heph") else []
+            if delta and present(delta):
+                lead.append(delta)
+            # nemochonk_ktq's KTQ container keeps native layers and NemoChonk attention/router ops
+            # that nano_r4d serves; the shipped KTQ presets order delta, nano_r4d, ktqi ahead of stock.
+            if model.get("arch") == "mistrallarge5" and present("nano_r4d"):
+                lead.append("nano_r4d")
+            lead.append(row["kernel"])
+            order = list(dict.fromkeys(lead + order))
         else:
             order.insert(0, row["kernel"])
     home = active if active not in ("off", "auto", "glm", "ktq", "qwen4", "ernie55") else ""

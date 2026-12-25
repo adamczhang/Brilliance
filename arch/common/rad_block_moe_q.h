@@ -300,6 +300,9 @@ struct MoeQ {
          * A packed 4-bit row is K/2 bytes, so a width shard must fall on a scale group; declare()
          * checks this per rank. */
         int     expert_w4    = 0;
+        /* Unrotated W4A8 with one dynamic E4M3 scale per input row, repeated on the
+         * GEMMs' 128-column grid. The gated intermediate must span the whole expert. */
+        bool    expert_token_fp8 = false;
         /* OCP E2M1 codes with E8M0 scales per 32 of K; kept canonical for host-tier reads. */
         int     expert_mx    = 0;
         /* Rotated: a 128-wide Walsh-Hadamard along K baked into the stored expert weight and the
@@ -563,8 +566,8 @@ struct MoeQ {
      * router GEMM, sigmoid top-k and stable counting sort into one launch. */
     rad_op  op_sigmoid_gemm_scatter = 0;
     int64_t sigmoid_gemm_scatter_rows = 0;
-    /* The rotated re-quantisation of the block input, declared only when `expert_rot` is set and
-     * the caller does not already write `w.hr`. */
+    /* Quantise the expert input when the caller supplies no codes of the required form.
+     * This writes `w.hr` for rotated experts or `w.h` for unrotated MXFP4 and per-token W4A8. */
     rad_op op_hq = 0;
     /* The caller's read writes the rotated pair (HyperConn::Config::rotate), so this block declares
      * no quantiser for it. Set before declare. */
@@ -1184,6 +1187,16 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* The routed arm's activations (see `a8`), known before the layer's formats are resolved:
      * which forms may share a model depends on the codes they read. */
     a8 = w.eff.q8_fed && !act_bf16();
+    if (c.expert_token_fp8 &&
+        (!ext_in || shared || fmt_from_config(c) != 1 || a8 || w.h.q8_fed ||
+         w.h.ue8m0 || w.eff.ue8m0 || w.h.group != RAD_SCALE_GROUP || w.eff.group != RAD_SCALE_GROUP ||
+         c.n_ff_exp != g.n_ff_all || (g.world > 1 && c.n_expert == c.n_expert_all) ||
+         c.ungated || c.situ || !(act_limit > 0) || c.swiglu_step || c.swiglu_alpha != 0.0 ||
+         !rad_op_declared(b, "quant_act_fp8_token"))) {
+        fprintf(stderr, "radiance: layer %d's per-token FP8 experts need whole unrotated w4a8 "
+                        "experts, clamped SwiGLU and quant_act_fp8_token\n", l);
+        return RAD_E_UNSUPPORTED;
+    }
     prot.clear();
     cohorts.clear();
     label_ids.clear();
@@ -1252,6 +1265,12 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             int fe[2];
             const char* names[2];
             fmt_of(e, enc, fe, names);
+            if (c.expert_token_fp8 && (fe[0] != 1 || fe[1] != 1 ||
+                                       !enc[0].n_planes || !enc[1].n_planes)) {
+                fprintf(stderr, "radiance: layer %d expert %lld requires unrotated w4a8 "
+                                "for both gate_up and down with per-token FP8\n", l, gid(e));
+                return RAD_E_DTYPE;
+            }
             int64_t eff_full = 0;
             if (fe[0] == 8 && fe[1] == 8) {
                 int64_t sh0[8]{}, sh1[8]{};
@@ -2074,7 +2093,11 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
     }
     if (!gin_q || !gin_s || g.n_embd % gin_g) return RAD_E_INVAL;
-    if (c.quantize_expert_input && c.expert_mx) {
+    if (c.expert_token_fp8) {
+        op_hq = decl_quant_act_ex(b, "quant_act_fp8_token", c.rows, g.n_embd, gin_g, g.dtype,
+                                  false, w.h.x, gin_q, gin_s);
+        if (!op_hq) return RAD_E_UNSUPPORTED;
+    } else if (c.quantize_expert_input && c.expert_mx) {
         if (rot || a8 || !w.h.ue8m0) return RAD_E_INVAL;
         op_hq = decl_trunk_quant(b, c.rows, g.n_embd, w.h);
         if (!op_hq) return RAD_E_UNSUPPORTED;
@@ -2174,7 +2197,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* The down projection's input can be rotated in place: `w.eff` is read only by the down GEMM,
      * which takes the codes alone (no bf16 product is written), so the gated quantiser resolves to
      * the rotated op at no extra launch. */
-    gq_exp.fuse_clamped = c.swiglu_quant != 0;
+    gq_exp.token_fp8 = c.expert_token_fp8;
+    gq_exp.fuse_clamped = c.swiglu_quant != 0 && !c.expert_token_fp8;
     gq_exp.fuse_clamped_i8 = c.swiglu_quant_i8 != 0 && !c.calib;
     /* Gate_up and down are separate GEMMs. A trellis gate uses int8 input while a codebook (W5NL,
      * W6NL) down reads rotated E4M3: select the latter pair only for the gated intermediate. */
@@ -3060,8 +3084,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                         brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt);
     }
 
-    /* The rotated quantisation of the input, when the experts are rotated and the caller did not
-     * write it. Unrotated, the GEMM reads `h`'s pair. */
+    /* Prepare the gate_up codes for this pass, including the unrotated per-token form. */
     const bool rot = c.expert_rot != 0;
     if (op_hq)
         RAD_ISSUE_N(c_, op_hq, rows, brow_slice(w.h.x, r0, rows, g.n_embd),

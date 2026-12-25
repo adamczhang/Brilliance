@@ -17,6 +17,14 @@ function button(parent, text, action, style = "secondary") {
   return node;
 }
 
+export function revealApproval(panel) {
+  const viewport = panel.closest(".conversation");
+  // Keep the heading for ordinary calls. For long arguments, show the
+  // repeated tool identity and the actual decision controls together.
+  const tall = viewport && panel.offsetHeight > viewport.clientHeight;
+  panel.scrollIntoView({ block: tall ? "end" : "start" });
+}
+
 export function mountTurnApproval(host, { tool, session, command }) {
   const approval = tool.permission;
   const panel = add(host, "section", "", "permission");
@@ -28,11 +36,12 @@ export function mountTurnApproval(host, { tool, session, command }) {
     add(panel, "p", "The full tool inputs are required to approve this call.", "hint");
   }
   const actions = add(panel, "div", "", "composer-actions");
+  add(actions, "strong", "Tool: " + (tool.title || tool.native_tool?.toolName || "Goose tool"));
   for (const option of [...approval.options].sort((a, b) => (a.label === "Allow once") - (b.label === "Allow once"))) {
     button(actions, option.label, async () => {
-      for (const item of actions.children) item.disabled = true;
+      for (const item of actions.querySelectorAll("button")) item.disabled = true;
       const ok = await command("permission", { session, request: approval.id, option: option.id });
-      if (!ok) for (const item of actions.children) item.disabled = false;
+      if (!ok) for (const item of actions.querySelectorAll("button")) item.disabled = false;
     }, option.label === "Allow once" ? "primary" : "secondary");
   }
   return panel;
@@ -182,6 +191,11 @@ function cardFor(thread) {
 export function createToolTranscript({ thread, dock, summary, list, attention, command }) {
   const cards = new Map();
   const interactions = new Map();
+  const visibility = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (entry.target === dock.controls) dock.hidden = entry.intersectionRatio >= 1;
+    }
+  }, { root: thread.parentElement, threshold: 1 });
   let session;
   let summaryKey = "";
   function render(chat, messages, messageRows) {
@@ -245,13 +259,13 @@ export function createToolTranscript({ thread, dock, summary, list, attention, c
         toolDetails(card.details, tool);
         card.fingerprint = fingerprint;
       }
-      const approvalKey = tool.permission ? JSON.stringify([tool.permission, tool.input, tool.input_incomplete]) : "";
+      const approvalKey = tool.permission ? JSON.stringify([title, tool.permission, tool.input, tool.input_incomplete]) : "";
       if (card.approvalKey !== approvalKey) {
         card.approval?.remove();
         card.approval = tool.permission ? mountTurnApproval(card.actions, { tool, session, command }) : null;
         card.approvalKey = approvalKey;
       }
-      if (card.approval) pending.push(card.row);
+      if (card.approval) pending.push(card.approval);
       for (const form of formsForTool) {
         question(form, card.actions, true);
         attached.add(form.id);
@@ -285,11 +299,19 @@ export function createToolTranscript({ thread, dock, summary, list, attention, c
     if (target && !dock.firstElementChild) {
       button(dock, "Review pending tool request", () => {
         const element = dock.target;
-        (element.querySelector("input, select, button") || element).focus();
-        element.scrollIntoView({ block: "nearest" });
+        if (element.matches(".permission")) revealApproval(element);
+        else element.scrollIntoView({ block: "start" });
+        (element.querySelector("input, select, button") || element).focus({ preventScroll: true });
       });
     } else if (!target) dock.replaceChildren();
-    dock.target = target;
+    const changed = dock.target !== target;
+    if (changed) {
+      visibility.disconnect();
+      dock.hidden = false;
+      dock.target = target;
+      dock.controls = target?.querySelector(".composer-actions") || target;
+      if (dock.controls) visibility.observe(dock.controls);
+    }
     summary.hidden = !tools.length;
     const key = JSON.stringify([tools, forms.map(form => form.tool)]);
     if (key !== summaryKey) {
@@ -302,6 +324,7 @@ export function createToolTranscript({ thread, dock, summary, list, attention, c
       }
       summaryKey = key;
     }
+    return changed && target?.matches(".permission") ? target : null;
   }
   return { render };
 }

@@ -3,19 +3,25 @@
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import goose_computer_use as computer_use
 from attachments import GooseError
+from user_data import checked_path
 
 
 CATALOG_VERSION = 1
 # Goose v1.62.0 desktop built-in catalog and core platform registrations.
 CATALOG = {
-    "memory": ("Memory", "Save and retrieve project and user-wide memories.", "cli"),
-    "tutorial": ("Tutorial", "Access Goose's interactive guides.", "cli"),
+    "memory": ("Memory", "Save and recall project notes. When enabled, user-wide notes can be sent to the selected model.", "native"),
+    "tutorial": ("Tutorial", "Follow offline guides to build a game or an MCP extension.", "native"),
     "todo": ("Todo", "Keep a task list for the current chat.", "platform"),
     "developer": ("Developer", "Read and change files and run commands in the working folder.", "platform"),
 }
@@ -140,6 +146,13 @@ def wire_extension(raw):
     return {"type": "mcp", "server": server, "envKeys": raw.get("env_keys", []), **common}
 
 
+def managed_key(key, wire):
+    normalized = extension_key(key)
+    if wire.get("bundled") is True and normalized in ("memory", "tutorial"):
+        return normalized
+    return key
+
+
 def display_extension(entry, *, key_field):
     wire = mapping(entry.get("extension"))
     server = mapping(wire.get("server"))
@@ -154,9 +167,12 @@ def display_extension(entry, *, key_field):
     key = entry.get(key_field)
     if kind not in ("stdio", "http", "builtin", "platform") or not isinstance(key, str):
         return None
+    key = managed_key(key, wire)
     catalog = CATALOG.get(key) if kind in ("builtin", "platform") or wire.get("bundled") is True else None
     name = catalog[0] if catalog else wire.get("display_name") or server.get("name") or wire.get("name") or key
     description = wire.get("description") or (catalog[1] if catalog else "")
+    if catalog and catalog[2] == "native" and wire.get("bundled") is True:
+        description = catalog[1]
     row = {"key": key, "name": name, "transport": kind, "description": description,
            "timeout": wire.get("timeout") or 300}
     if kind == "stdio":
@@ -179,9 +195,7 @@ def display_extension(entry, *, key_field):
 
 
 class GooseExtensions:
-    def __init__(self, full_cli=None):
-        # Stage 11 supplies an absolute path to the audited binary, or None.
-        self.full_cli = full_cli or (lambda: None)
+    def __init__(self):
         self.consent_key = secrets.token_bytes(32)
 
     @staticmethod
@@ -194,27 +208,89 @@ class GooseExtensions:
 
     def catalog(self, acp):
         version = getattr(acp, "goose_version", None)
-        full_cli = self.full_cli() if version == "1.62.0" else None
         return [{"id": key, "name": name, "description": description, "source": source,
-                 "available": version == "1.62.0" and (source == "platform" or bool(full_cli))}
+                 "available": version == "1.62.0"}
                 for key, (name, description, source) in CATALOG.items()]
 
     def config_entries(self, acp):
         result = self.request(acp, "config/extensions/list")
-        entries = {entry["configKey"]: entry for entry in sequence(result.get("extensions"))
-                   if isinstance(entry, dict) and isinstance(entry.get("configKey"), str)}
+        entries = {}
+        for entry in sequence(result.get("extensions")):
+            if not isinstance(entry, dict) or not isinstance(entry.get("configKey"), str):
+                continue
+            key = managed_key(entry["configKey"], mapping(entry.get("extension")))
+            if key in entries:
+                raise GooseError("Goose has more than one saved entry with that extension ID.")
+            entries[key] = entry
         return entries, result
 
     @staticmethod
-    def managed_cli(key, wire):
-        return (key in CATALOG and CATALOG[key][2] == "cli" and wire.get("bundled") is True
-                and mapping(wire.get("server")).get("args") == ["mcp", key])
+    def native_command(key):
+        script = Path(__file__).resolve().with_name("goose_native_mcp.py")
+        args = ["-I", "-B", "-u", str(script), key]
+        if key == "memory":
+            # Goose 1.62 uses etcetera's Windows strategy, independent of
+            # GOOSE_PATH_ROOT. ACP receives a filtered environment.
+            roaming = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming")
+            args.append(str(roaming / "Block/goose/config/memory"))
+        return {"type": "stdio", "cmd": sys.executable, "args": args}
 
-    def cli_available(self, key, wire):
-        if not self.managed_cli(key, wire):
-            return True
-        cli = self.full_cli()
-        return bool(cli) and str(cli) == mapping(wire.get("server")).get("command")
+    def rebind(self, entries):
+        changed = False
+        for item in entries:
+            if not isinstance(item, dict) or item.get("bundled") is not True or item.get("type") != "stdio":
+                continue
+            name = item.get("name")
+            if not isinstance(name, str):
+                continue
+            key = extension_key(name)
+            if key not in ("memory", "tutorial"):
+                continue
+            target = self.native_command(key)
+            args = item.get("args")
+            legacy = (isinstance(args, list) and len(args) == 2 and args[0] == "mcp"
+                      and isinstance(args[1], str) and extension_key(args[1]) == key
+                      and Path(str(item.get("cmd", ""))).name.lower() == "goose.exe")
+            ours = (isinstance(args, list) and len(args) == len(target["args"]) and args[:3] == ["-I", "-B", "-u"]
+                    and isinstance(args[3], str) and Path(args[3]).name.lower() == "goose_native_mcp.py"
+                    and isinstance(args[4], str) and extension_key(args[4]) == key)
+            if (legacy or ours) and (item.get("cmd") != target["cmd"] or args != target["args"]):
+                item.update(target)
+                changed = True
+        return changed
+
+    def migrate(self, acp):
+        raw = mapping(self.request(acp, "config/read", {"key": "extensions", "isSecret": False}).get("value"))
+        if self.rebind(raw.values()):
+            self.write_extensions(acp, raw)
+
+    def migrate_session(self, root, session_id):
+        # ACP 1.62 session/load ignores enabledExtensions and launches its own
+        # saved commands before returning. Rebind only that session while its
+        # store is exclusively leased, before starting ACP. Never replay tools.
+        path = checked_path(root, "data", "sessions", "sessions.db")
+        if not path.is_file():
+            return
+        for suffix in ("-journal", "-wal", "-shm"):
+            checked_path(path.parent, path.name + suffix)
+        try:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=2)) as db, db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                if not any(column[1] == "extension_data" for column in db.execute("PRAGMA table_info(sessions)")):
+                    return
+                row = db.execute("SELECT extension_data FROM sessions WHERE id=?", (session_id,)).fetchone()
+                if not row or not row[0]:
+                    return
+                data = json.loads(row[0])
+                items = mapping(mapping(data).get("enabled_extensions.v0")).get("extensions")
+                if self.rebind(sequence(items)):
+                    updated = json.dumps(data, ensure_ascii=False, allow_nan=False)
+                    change = db.execute("UPDATE sessions SET extension_data=? WHERE id=? AND extension_data=?",
+                                        (updated, session_id, row[0]))
+                    if change.rowcount != 1:
+                        raise GooseError("Saved extensions changed. Reopen this chat.")
+        except (sqlite3.Error, ValueError, TypeError, RecursionError):
+            raise GooseError("Could not verify the saved extension paths. Reopen this chat.") from None
 
     def public_config(self, acp):
         entries, result = self.config_entries(acp)
@@ -223,7 +299,7 @@ class GooseExtensions:
             row = display_extension(entry, key_field="configKey")
             if row:
                 row.update(enabled=entry.get("enabled") is True)
-                row["available"] = self.cli_available(row["key"], entry["extension"])
+                row["available"] = True
                 if row["key"] in CATALOG and mapping(entry.get("extension")).get("bundled") is True:
                     row["catalog_id"] = row["key"]
                 rows.append(row)
@@ -254,11 +330,8 @@ class GooseExtensions:
             if self.raw_entry(raw, key) in raw:
                 raise ValueError("This extension is already installed.")
             item = {"type": "platform", "name": key, "description": card["description"], "bundled": True}
-            if card["source"] == "cli":
-                cli = self.full_cli()
-                if not cli:
-                    raise ValueError("The verified Goose CLI is unavailable.")
-                item.update(type="stdio", cmd=str(cli), args=["mcp", key], timeout=60)
+            if card["source"] == "native":
+                item.update(self.native_command(key), timeout=60)
             self.request(acp, "config/extensions/add", {"extension": wire_extension(item), "enabled": False})
             self.verify_entry(acp, key, enabled=False)
             return
@@ -285,11 +358,6 @@ class GooseExtensions:
                 raise ValueError("Choose whether the extension is enabled by default.")
             if enabled and key == computer_use.KEY:
                 raise ValueError("Computer Use cannot be a default extension. Add it in an Agent chat.")
-            if enabled and self.managed_cli(key, configured["extension"]):
-                cli = self.full_cli()
-                if not cli:
-                    raise ValueError("The verified Goose CLI is unavailable.")
-                old["cmd"] = str(cli)
             # Goose's specialized toggle reserializes the known schema and
             # drops unknown fields. Commit a surgical update through config/upsert.
             old["enabled"] = enabled
@@ -468,7 +536,7 @@ class GooseExtensions:
             if key in live and key not in session.extension_failures:
                 continue
             row = display_extension(item, key_field="configKey")
-            if row and self.cli_available(key, item["extension"]):
+            if row:
                 row["consent"] = self.consent(session.session_id, key, item["extension"])
                 available.append(row)
         for key, row in live.items():
@@ -511,8 +579,6 @@ class GooseExtensions:
             if not entry:
                 raise ValueError("This extension is no longer installed.")
             wire = entry["extension"]
-            if not self.cli_available(key, wire):
-                raise ValueError("This bundled extension is unavailable at its saved path.")
             consent = body.get("consent")
             if (not isinstance(consent, str) or not consent.isascii()
                     or not hmac.compare_digest(self.consent(session.session_id, key, wire), consent)):

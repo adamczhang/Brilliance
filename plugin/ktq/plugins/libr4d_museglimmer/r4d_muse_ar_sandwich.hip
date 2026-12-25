@@ -528,10 +528,10 @@ __device__ __forceinline__ void muse_ar4_handshake(const MuseArPeers4& peers,
     if (tid < 3u) {
         const unsigned int* const f = &my_flags[(size_t)b * 4u + (size_t)peers.rank[tid]];
         unsigned long long z = 0ull, t0 = 0ull;
-        while (r4d_ar_seq_behind(__hip_atomic_load(f, __ATOMIC_RELAXED,
-                                                   __HIP_MEMORY_SCOPE_SYSTEM), sq)) {
+        while (ktq_ar::waiting(__hip_atomic_load(f, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM),
+                               sq, my_flags + my_rank)) {
             __builtin_amdgcn_s_sleep(2);
-            if (++z > R4D_AR_SPIN_MAX || r4d_ar_spin_late(z, t0)) __builtin_trap();
+            if (++z > R4D_AR_SPIN_MAX || r4d_ar_spin_late(z, t0)) ktq_ar::deadline();
         }
     }
     lds_barrier();

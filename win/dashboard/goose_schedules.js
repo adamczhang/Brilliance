@@ -39,6 +39,41 @@ function date(value) {
   return value && Number.isFinite(parsed.getTime()) ? parsed.toLocaleString() : "Time unavailable";
 }
 
+function duration(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return "";
+  const total = Math.round(seconds);
+  if (total < 60) return total + " s";
+  const minutes = Math.floor(total / 60);
+  if (minutes < 60) {
+    const rest = total % 60;
+    return rest ? minutes + " min " + rest + " s" : minutes + " min";
+  }
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? hours + " h " + rest + " min" : hours + " h";
+}
+
+function tokenCount(tokens) {
+  return Number.isSafeInteger(tokens) && tokens > 0 ? tokens.toLocaleString() + " tokens" : "";
+}
+
+const runLabels = {
+  starting: "Run now requested",
+  running: "Running",
+  completed: "Completed",
+  cancelled: "Cancelled",
+  skipped: "Skipped",
+  interrupted: "Interrupted",
+  unknown: "Outcome unknown",
+  failed: "Run failed",
+};
+
+function outcome(result) {
+  if (!result) return "";
+  return [runLabels[result.state] || "Outcome unknown", duration(result.seconds),
+          tokenCount(result.tokens), result.message].filter(Boolean).join(" · ");
+}
+
 function occurrenceText(occurrence) {
   if (occurrence?.state === "invalid") return "Invalid cron expression. " + occurrence.message;
   if (occurrence?.state === "available") {
@@ -85,17 +120,6 @@ function attachCronPreview(parent, input, id) {
   return update;
 }
 
-const runLabels = {
-  starting: "Run now requested",
-  running: "Running",
-  completed: "Goose reported completion",
-  cancelled: "Cancelled",
-  skipped: "Skipped",
-  interrupted: "Interrupted",
-  unknown: "Outcome unknown",
-  failed: "Run failed",
-};
-
 const heading = element(mount, "div", "", "panel-head");
 element(heading, "h2", "Schedules");
 const headingActions = element(heading, "div", "", "recipe-actions schedule-heading-actions");
@@ -111,6 +135,7 @@ const detail = element(mount, "section", "", "schedule-detail");
 detail.hidden = true;
 const title = element(detail, "h3");
 const configuration = element(detail, "p");
+const next = element(detail, "p", "", "hint schedule-next-run");
 const last = element(detail, "p", "", "hint");
 const live = element(detail, "p", "", "hint");
 const providerNote = element(detail, "p", "", "hint");
@@ -132,7 +157,7 @@ element(providerDialog, "p", "Enable each keyed custom provider you want to use 
 element(providerDialog, "p", "Removing access pauses this provider's schedules.");
 const providerRows = element(providerDialog, "ul", "", "schedule-list");
 const providerStatus = status(providerDialog);
-button(providerDialog, "Close", () => providerDialog.close());
+button(element(providerDialog, "div", "", "recipe-actions"), "Close", () => providerDialog.close());
 providerDialog.addEventListener("close", () => {
   if (providerDialog.open) return; // A queued close may follow a fresh open.
   ++accessGeneration;
@@ -388,18 +413,26 @@ function renderDetail(data) {
   current = data.job;
   title.textContent = current.title;
   configuration.textContent = [current.provider, current.model, current.cron].filter(Boolean).join(" · ");
-  last.textContent = current.last_run ? "Last native run " + date(current.last_run) : "";
+  next.textContent = current.next_run
+    ? "Next run " + date(current.next_run) + (current.paused ? " (paused)" : "")
+    : current.paused ? "Paused · no next run scheduled." : "Next run not scheduled.";
+  const lastOutcome = outcome(current.last_result);
+  last.textContent = [
+    current.last_run ? "Last run " + date(current.last_run) : "",
+    lastOutcome ? "Last outcome: " + lastOutcome : "",
+  ].filter(Boolean).join(" · ");
   live.textContent = data.active.running
-    ? "Running since " + date(data.active.started)
-    : current.manual ? [runLabels[current.manual.state], current.manual.message].filter(Boolean).join(". ") : "";
+    ? [data.active.started ? "Running since " + date(data.active.started) : "Running",
+       duration(data.active.seconds)].filter(Boolean).join(" · ")
+    : "";
   providerNote.textContent = current.provider_enabled
-    ? (current.manual?.message ? "" : data.provider_message || "")
+    ? (current.last_result?.message ? "" : data.provider_message || "")
     : "This provider's schedule access is disabled.";
   const busy = current.running || data.active.running || current.manual?.state === "starting";
   pause.textContent = current.paused ? "Resume" : "Pause";
   edit.disabled = replace.disabled = remove.disabled = busy || mutating;
   run.disabled = busy || mutating || !current.provider_enabled;
-  pause.disabled = busy || mutating || (current.paused && !current.provider_enabled);
+  pause.disabled = mutating || (current.paused && (busy || !current.provider_enabled));
   // A poll that changes the run must not retarget a button already being pressed.
   const id = current.id, session = data.active.session_id;
   if (!stop || stop.dataset.job !== id || stop.dataset.session !== (session || "")) {
@@ -422,12 +455,14 @@ function renderDetail(data) {
     history.replaceChildren();
     for (const entry of data.runs) {
       const row = element(history, "li", "", "schedule-run");
-      const summary = element(row, "div");
-      element(summary, "strong", runLabels[entry.state]);
-      element(summary, "div", date(entry.created), "hint");
-      if (entry.message) element(summary, "div", entry.message, "hint");
+      const summary = element(row, "div", "", "schedule-run-summary");
+      element(summary, "strong", runLabels[entry.state] || "Outcome unknown");
+      const meta = [entry.created ? date(entry.created) : "", duration(entry.seconds),
+                    tokenCount(entry.tokens)].filter(Boolean).join(" · ");
+      if (meta) element(summary, "div", meta, "hint");
+      if (entry.message) element(summary, "div", entry.message, "hint schedule-run-message");
       const inspect = button(row, "Preview", () => void viewRun(current.id, entry.id, inspect));
-      inspect.setAttribute("aria-label", "Preview run from " + date(entry.created));
+      inspect.setAttribute("aria-label", "Preview run from " + (entry.created ? date(entry.created) : "this session"));
     }
   }
   empty.hidden = data.runs.length > 0;
@@ -458,7 +493,8 @@ async function refresh() {
     const data = await json(api);
     if (revision !== generation) return;
     timezone = data.timezone;
-    lifecycle.textContent = "Cron uses " + timezone + ". With Keep running on, schedules continue in the tray. " +
+    lifecycle.textContent = "Brilliance runs schedules locally. " +
+      "Cron uses " + timezone + ". With Keep running on, schedules continue in the tray. " +
       "Full Quit cancels active runs and stops scheduling until you reopen Brilliance. " +
       (data.runtime.available ? "Keep running is " + (data.keep_running ? "on." : "off.") : "");
     access.disabled = add.disabled = !data.runtime.available;

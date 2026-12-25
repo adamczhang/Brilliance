@@ -15,6 +15,9 @@
 .schedule-detail h4 { margin-block: .9rem .5rem; }
 .schedule-detail p { margin-block: .4rem; }
 .schedule-detail p:empty { display: none; }
+.schedule-detail .schedule-next-run { color: var(--ink); font-weight: 550; }
 .schedule-run { display: flex; align-items: start; justify-content: space-between; flex-wrap: wrap; gap: .5rem;
   padding-block-start: .5rem; border-top: 1px solid var(--line); }
+.schedule-run-summary { display: grid; gap: .15rem; min-width: 0; }
+.schedule-run-message { color: var(--ink); }
 .schedule-transcript { white-space: pre-wrap; overflow-wrap: anywhere; }

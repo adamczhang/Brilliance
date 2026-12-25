@@ -99,7 +99,7 @@ int Session::open(Ctl& job, const std::string& model, const std::string& text,
     if (o.name.empty()) return RAD_E_INVAL;
     if (const int st = own_.create(o.name, world, ring_bytes, job.header()->generation); st < 0) return st;
     if (const int st = ctl_.open(o.name, 0, world); st < 0) { own_.close(); return st; }
-    ctl_.set_home(&job, job.ledger()->row[job.rank()].pinned.load());
+    ctl_.set_home(&job);
     job_ = &job;
     id_ = o.id;
     ctl_.set_state(kRankStarting);
@@ -123,7 +123,7 @@ int Session::open(Ctl& job, const std::string& model, const std::string& text,
 int Session::join(Ctl& job, const SessionOpen& o) {
     if (ctl_.on() || !job.on()) return RAD_E_STATE;
     if (const int st = ctl_.open(o.name, o.rank, o.world); st < 0) return st;
-    ctl_.set_home(&job, job.ledger()->row[job.rank()].pinned.load());
+    ctl_.set_home(&job);
     job_ = &job;
     id_ = o.id;
     ctl_.set_state(kRankStarting);

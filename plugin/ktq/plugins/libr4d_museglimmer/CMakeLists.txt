@@ -85,6 +85,9 @@ if(R4D_BUILD_HIP)
     INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR}
   )
   set_target_properties(libr4d_museglimmer PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
+  string(JOIN " " KTQ_BUILD_TARGET ${R4D_GPU_TARGETS})
+  target_compile_definitions(libr4d_museglimmer PRIVATE
+    "$<$<COMPILE_LANGUAGE:CXX>:KTQ_BUILD_TARGET=\"${KTQ_BUILD_TARGET}\">")
   if(NOT COMMAND ktq_add_binary_ident AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/../../cmake/KtqOotHelpers.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/KtqOotHelpers.cmake")
   endif()

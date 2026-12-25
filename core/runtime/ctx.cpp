@@ -81,6 +81,13 @@ int Ctx::init(const CtxDesc& d) {
     if (rad_dev_props(device_, &props) >= 0 && !props.is_host_backend && props.n_cu > 0)
         wgp_count_ = props.n_cu;
 
+#if defined(_WIN32)
+    if (d.stage_vision && !device_is_host()) {
+        vision_window_ = rad_dev_alloc(vision_window_bytes, RAD_MEM_DEVICE);
+        if (vision_window_) RAD_INFO("vision: staging mapped matrices in a 32 MiB device window");
+        else RAD_WARN("vision: device window unavailable, using mapped weights directly");
+    }
+#endif
     if (d.stream) {
         stream_     = d.stream;
         own_stream_ = false;
@@ -143,6 +150,12 @@ void Ctx::shutdown() {
         if (e) { rad_event_destroy(e); e = nullptr; }
     route_.clear();
 
+#if defined(_WIN32)
+    if (vision_window_) {
+        rad_dev_free(vision_window_, RAD_MEM_DEVICE);
+        vision_window_ = nullptr;
+    }
+#endif
     if (route_pool_) { rad_dev_free(route_pool_, RAD_MEM_HOST_PINNED); route_pool_ = nullptr; }
     if (route_dev_ && !route_dev_arena_) rad_dev_free(route_dev_, RAD_MEM_DEVICE);
     route_dev_ = nullptr;

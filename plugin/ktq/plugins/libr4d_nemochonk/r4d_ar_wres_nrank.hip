@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "r4d_args.h"
+#include "../../common/r4d/r4d_ar_abort.h"
 #include "../../common/r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
@@ -623,9 +624,10 @@ __device__ __forceinline__ void arn_handshake(const NemoArNrankPeerTab& ptab,
         const unsigned int* const f =
             &my_flags[(size_t)b * (size_t)WS + (size_t)ptab.rank[tid]];
         unsigned long long z = 0ull, t0 = 0ull;
-        while ((int)(__hip_atomic_load(f, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) - val) < 0) {
+        while (ktq_ar::waiting(__hip_atomic_load(f, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM),
+                               val, my_flags + rank)) {
             __builtin_amdgcn_s_sleep(2);
-            if (++z > kArnSpinMax || arn_spin_late(z, t0)) __builtin_trap();
+            if (++z > kArnSpinMax || arn_spin_late(z, t0)) ktq_ar::deadline();
         }
     }
     __syncthreads();

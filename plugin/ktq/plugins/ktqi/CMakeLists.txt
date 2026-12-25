@@ -13,6 +13,7 @@ add_library(ktq_embed_host OBJECT
   embed_ktqi.cpp
   embed_tq.cpp
   embed_packed.cpp
+  embed_eblock.cpp
 )
 set_target_properties(ktq_embed_host PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(ktq_embed_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -105,6 +106,19 @@ if(KTQ_BUILD_TESTS)
   endif()
   add_test(NAME embed_packed_test COMMAND embed_packed_test)
   set_tests_properties(embed_packed_test PROPERTIES LABELS "host;unit;fast")
+
+  add_executable(embed_eblock_test
+    tests/embed_eblock_test.cpp
+    embed_eblock.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../ktquant/ktq_eblock_quant.cpp
+  )
+  target_include_directories(embed_eblock_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../ktquant
+  )
+  target_link_libraries(embed_eblock_test PRIVATE ktq_import_headers Threads::Threads)
+  add_test(NAME embed_eblock_test COMMAND embed_eblock_test)
+  set_tests_properties(embed_eblock_test PROPERTIES LABELS "host;unit;fast")
 
   add_executable(ktqi_moe_host_test
     tests/ktqi_moe_host_test.cpp

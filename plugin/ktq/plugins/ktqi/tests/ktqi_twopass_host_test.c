@@ -1175,7 +1175,7 @@ static void test_row_flags(void) {
     const int n0 = CHECKS;
     int i, u = -1, d = -1, up = -1, u4 = -1, d4 = -1, up4 = -1, dg = -1, ur = -1, dr = -1, drg = -1;
     const int n = rad_kernel_count();
-    check(n == 28, "rows.c: the table's count");
+    check(n == 29, "rows.c: the table's count");
     for (i = 0; i < n; ++i) {
         const int ok = rad_kernel_concurrent(i);
         const int ch = rad_kernel_chain(i);
@@ -2240,8 +2240,8 @@ static void test_issue_257_opts_ksplit_validation(void) {
     const int n0 = CHECKS;
 
     /* 1. ABI 52 plugin options exported and valid. */
-    check(rad_plugin_option_count() == 5, "T: rad_plugin_option_count == 5");
-    check(rad_plugin_option_at(-1) == NULL && rad_plugin_option_at(5) == NULL,
+    check(rad_plugin_option_count() == 6, "T: rad_plugin_option_count == 6");
+    check(rad_plugin_option_at(-1) == NULL && rad_plugin_option_at(6) == NULL,
           "T: rad_plugin_option_at out-of-range returns NULL");
     const RadOptionSpec* o0 = rad_plugin_option_at(0);
     const RadOptionSpec* o1 = rad_plugin_option_at(1);
@@ -2258,6 +2258,9 @@ static void test_issue_257_opts_ksplit_validation(void) {
           "T: option 3 is moe-ksn enum default auto");
     check(o4 && strcmp(o4->key, "moe-shared-suh") == 0 && o4->type == RAD_OPT_ENUM && strcmp(o4->deflt, "auto") == 0,
           "T: option 4 is moe-shared-suh enum default auto");
+    const RadOptionSpec* o5 = rad_plugin_option_at(5);
+    check(o5 && strcmp(o5->key, "engram-placement") == 0 && o5->type == RAD_OPT_ENUM && strcmp(o5->deflt, "auto") == 0,
+          "T: option 5 is engram-placement enum default auto");
 
     /* 2. ktqi_moe_init / fini parse valid options and reject invalid ones. */
     {
@@ -3931,7 +3934,7 @@ static void test_replay_stability_across_model_unload(void) {
             /* Simulate two unrelated co-resident models unloading. */
             rad_plugin_freed(other_m1, 4096);
             rad_plugin_freed(other_m2, 4096);
-            ktqi_moe_ssuh_bump_gen();
+            rad_plugin_freed(other_m2, 4096);
 
             memset(&last_moe, 0x5A, sizeof last_moe);
             n_moe = 0;
@@ -4042,7 +4045,7 @@ static void test_replay_stability_across_model_unload(void) {
 
             rad_plugin_freed(other_m1, 4096);
             rad_plugin_freed(other_m2, 4096);
-            ktqi_moe_ssuh_bump_gen();
+            rad_plugin_freed(other_m2, 4096);
 
             memset(&last_moe, 0x5A, sizeof last_moe);
             n_moe = 0;
@@ -4100,16 +4103,19 @@ static void test_replay_stability_across_model_unload(void) {
         a.scratch_bytes = rgu->scratch(&a);
         a.scratch = dummy_sc;
 
+        KtqiMoe q_gu0;
+        memset(&last_moe, 0xA5, sizeof last_moe);
         n_moe = 0;
-        check(rgu->launch(&a, NULL) == RAD_OK && n_moe == 1 &&
-              last_moe.ew_f32 == 1 && last_moe.ew_pitch != 0,
-              "X: gate_up M=65 (> KTQI_MOE_CHAIN_MAX_M) enables SSUH and sets ssuh_gen");
-        const uint32_t gen0 = (uint32_t)last_moe.ew_pitch;
+        const int rgu1 = rgu->launch(&a, NULL);
+        memcpy(&q_gu0, &last_moe, sizeof q_gu0);
         rad_plugin_freed(other_m1, 4096);
+        memset(&last_moe, 0x5A, sizeof last_moe);
         n_moe = 0;
-        check(rgu->launch(&a, NULL) == RAD_OK && n_moe == 1 &&
-              last_moe.ew_f32 == 1 && (uint32_t)last_moe.ew_pitch == gen0 + 1u,
-              "X: gate_up M=65 SSUH generation invalidates cleanly on rad_plugin_freed");
+        const int rgu2 = rgu->launch(&a, NULL);
+        check(rgu1 == RAD_OK && rgu2 == RAD_OK && n_moe == 1 &&
+              q_gu0.ew_f32 == 1 && q_gu0.ew_pitch == 0 &&
+              memcmp(&q_gu0, &last_moe, sizeof(KtqiMoe)) == 0,
+              "X: gate_up M=65 (> KTQI_MOE_CHAIN_MAX_M) enables SSUH with byte 504 == 0 and replay-invariant across rad_plugin_freed");
 
         /* With KTQI_MOE_SHARED_SUH=0, even M=65 zeroes ew_pitch and stays bit-identical across unload. */
         setenv("KTQI_MOE_SHARED_SUH", "0", 1);
@@ -4161,16 +4167,54 @@ static void test_replay_stability_across_model_unload(void) {
         aur.p = pur; aur.n_p = 11; aur.t = tur; aur.n_t = KTQI_UPRK_N_OPD; aur.world_size = 1;
         aur.scratch_bytes = rur->scratch(&aur);
         aur.scratch = dummy_sc;
+        KtqiMoe q_ur0;
+        memset(&last_moe, 0xA5, sizeof last_moe);
         n_moe = 0;
-        check(rur->launch(&aur, NULL) == RAD_OK && n_moe == 1 &&
-              last_moe.ew_f32 == 1 && last_moe.ew_pitch != 0,
-              "X: up_ragged M=65 (> KTQI_MOE_CHAIN_MAX_M) enables SSUH and sets ssuh_gen");
-        const uint32_t rgen0 = (uint32_t)last_moe.ew_pitch;
+        const int rur1 = rur->launch(&aur, NULL);
+        memcpy(&q_ur0, &last_moe, sizeof q_ur0);
         rad_plugin_freed(other_m1, 4096);
+        memset(&last_moe, 0x5A, sizeof last_moe);
         n_moe = 0;
-        check(rur->launch(&aur, NULL) == RAD_OK && n_moe == 1 &&
-              last_moe.ew_f32 == 1 && (uint32_t)last_moe.ew_pitch == rgen0 + 1u,
-              "X: up_ragged M=65 SSUH generation invalidates cleanly on rad_plugin_freed");
+        const int rur2 = rur->launch(&aur, NULL);
+        check(rur1 == RAD_OK && rur2 == RAD_OK && n_moe == 1 &&
+              q_ur0.ew_f32 == 1 && q_ur0.ew_pitch == 0 &&
+              memcmp(&q_ur0, &last_moe, sizeof(KtqiMoe)) == 0,
+              "X: up_ragged M=65 (> KTQI_MOE_CHAIN_MAX_M) enables SSUH with byte 504 == 0 and replay-invariant across rad_plugin_freed");
+
+        /* 3c. Hero's 4096-token NemoChonk prefill reproducer: SSUH active, byte 504 == 0,
+         * and 512-byte KtqiMoe kernargs stay byte-identical across rad_plugin_freed(). */
+        {
+            const int64_t M4k = 4096, T4k = M4k * top_k;
+            RadTensor tur4k[KTQI_UPRK_N_OPD];
+            memcpy(tur4k, tur, sizeof tur4k);
+            tur4k[KTQI_UPRK_A].shape[0] = M4k;
+            tur4k[KTQI_UPRK_SORTED].shape[0] = T4k;
+            tur4k[KTQI_UPRK_H].shape[0] = T4k;
+            RadParam pur4k[] = {
+                RAD_RANGE("M", 1, M4k), RAD_INT("N", W), RAD_INT("K", D),
+                RAD_INT("n_expert", E), RAD_INT("top_k", top_k), RAD_INT("chunk_exp", 32),
+                RAD_STR("dtype", "2"), RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1),
+                RAD_STR("act", "relu2"), RAD_F64("limit", 16.0),
+            };
+            RadArgs aur4k;
+            memset(&aur4k, 0, sizeof aur4k);
+            aur4k.p = pur4k; aur4k.n_p = 11; aur4k.t = tur4k; aur4k.n_t = KTQI_UPRK_N_OPD; aur4k.world_size = 1;
+            aur4k.scratch_bytes = rur->scratch(&aur4k);
+            aur4k.scratch = dummy_sc;
+            KtqiMoe q4k0;
+            memset(&last_moe, 0xA5, sizeof last_moe);
+            n_moe = 0;
+            const int rc4k1 = rur->launch(&aur4k, NULL);
+            memcpy(&q4k0, &last_moe, sizeof q4k0);
+            rad_plugin_freed(other_m1, 4096);
+            memset(&last_moe, 0x5A, sizeof last_moe);
+            n_moe = 0;
+            const int rc4k2 = rur->launch(&aur4k, NULL);
+            check(rc4k1 == RAD_OK && rc4k2 == RAD_OK && n_moe == 1 &&
+                  q4k0.ew_f32 == 1 && q4k0.ew_pitch == 0 &&
+                  memcmp(&q4k0, &last_moe, sizeof(KtqiMoe)) == 0,
+                  "X: up_ragged M=4096 prefill keeps SSUH active with byte 504 == 0 across rad_plugin_freed");
+        }
     }
 
     /* 4. Replay stability and padding-zeroing check on down_gather, ktqi_dense, ktqi_nt_prep, ktqi_actq, ktqi_rerank. */

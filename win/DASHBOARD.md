@@ -370,9 +370,28 @@ Review the executable and arguments or endpoint before adding it. Goose reports 
 loaded for that chat and restores its selection when you reopen it. In **Goose settings**, expand
 **Extensions**. Install a bundled extension such as Memory or Todo, or select **Add an MCP extension**
 to configure a stdio or Streamable HTTP server.
-Memory, Tutorial, Computer Controller and Auto Visualiser require the verified bundled Goose CLI.
-Todo is available through the lean runtime. If a saved installation points to an older package's
-CLI, reinstall the extension from the current catalogue. In the stdio form, choose **Add argument**
+Developer, Todo, Memory and Tutorial are included. Select **Install** to register an
+extension locally. It starts disabled. Add it to one chat under **Extensions**, or choose
+**Default for new chats**. These actions need no download.
+
+- **Memory** saves tagged notes in categories. Try "Remember in this project that we use
+  centimetres" or "Show my saved preferences." Confirm the scope before saving or deleting.
+  Project notes live under `.goose/memory` in the chat's working folder. User-wide notes live
+  under `%APPDATA%/Block/goose/config/memory`. Desktop reads existing Goose text files in
+  place. Each category can hold up to 256 KiB. Uninstalling Memory leaves notes intact.
+  To remove a specific note, give its full text, including any blank lines. Desktop removes
+  one exact match at a time. Tags and partial matches do not count.
+  On upgrade, Desktop updates bundled extension paths in settings and when you reopen
+  a saved chat. It preserves your enabled extensions and custom commands.
+- When Memory is active, user-wide notes can enter the model's context automatically.
+  Project notes are retrieved on request. An external provider can receive this information.
+  Keep secrets out of notes. Removing a note does not erase past chat messages. A wildcard
+  deletion clears all categories in the chosen scope.
+- **Tutorial** includes two offline guides. Ask "Help me build my first game" or "Show
+  me how to build a local MCP extension." The guides explain each step and pause for input.
+  They do not run commands or create files themselves.
+
+In the stdio form, choose **Add argument**
 once for each argument. Use named environment keys for stdio secrets and named headers for HTTP
 secrets. Select **Save**, check the command and arguments or endpoint in **Review extension**, then
 choose **Confirm save**. New extensions start disabled. The forms leave existing secret values blank
@@ -453,8 +472,12 @@ inline extension credentials or missing files before running them in Sandbox.
 **Schedules** appears below the recipe list once you have saved your first recipe. In the packaged
 desktop, use it to run a saved recipe on the computer's local clock. Select **New schedule**, choose the recipe, provider and model, and enter the cron expression.
 If the picker is empty, choose **Create a recipe** to save a recipe and return to the picker.
-The schedule form and review show the next occurrence in the scheduler's local timezone
-for common daily, weekly and interval expressions. Goose validates the cron when you save.
+Brilliance uses the same local clock for the preview and the actual start. Enter five fields
+(minute, hour, day of month, month, weekday) or add seconds at the beginning. Lists, ranges,
+steps, month names and weekday names work. For example, `0 9 * * MON-FRI` runs on weekdays
+at 9 AM. When both day fields are restricted, either one can match. A skipped daylight-saving
+time is omitted. A repeated time runs only on the first occurrence.
+
 Choose **Review schedule**. Check the fixed working folder and tool access, confirm consent for that
 setup, and choose **Approve and schedule**.
 Scheduled recipes use Auto mode, so tools run without asking. Standalone recipes with supplied or
@@ -462,28 +485,38 @@ saved text values can be scheduled. Todo is the eligible extension. Review Goose
 access, including skills and plugins in your Windows profile. An approved schedule uses a saved
 snapshot. Review and approve a replacement to change which recipe or setup it runs.
 
-A scheduled local recipe uses the chosen local model only while it is loaded. If that model is
-unavailable or changes during the run, History shows a skip when Goose reports the associated
-session. Schedules never load a model automatically. Some historical runs have an unknown outcome
-when Goose supplies a session without its result.
+Desktop includes everything needed to schedule recipes. Each run uses a separate Goose ACP
+session. A local run requires
+the approved model to be loaded. If the model is missing or the engine changes during a run,
+Brilliance records a skip. Schedules never load or switch models automatically.
 
-Use **Provider access** to allow a supported custom keyed provider for schedules. Permission is per
-provider. Goose gets the key from Windows Credential Manager when it runs. Removing access pauses
-affected definitions. Reopen Brilliance after saving or rotating a key so the scheduler can refresh
-it. Providers that require a browser sign-in cannot run unattended. The packaged walkthrough used
-a stand-in for keyed schedule execution. Live keyed execution with Windows Credential Manager
-remains unverified.
+Use **Provider access** to allow a supported custom keyed provider for schedules. Permission is
+per provider. Goose looks up the saved key in Windows Credential Manager for each run. Removing
+access pauses affected schedules. Browser sign-in is unavailable for unattended runs. Tests
+use a stand-in for keyed access. Live keyed execution with Windows Credential Manager remains
+unverified.
 
-You can create your first recipe from **New schedule**. Pause a schedule to prevent
-future starts. The bundled scheduler cannot stop a single occurrence by its run ID,
-so Desktop disables individual cancellation there. Pausing leaves a running task alone.
+Use **Run now** for a manual run, **Pause** to stop future starts, and **Cancel run** to stop
+only the displayed occurrence. The pane shows the next start and the last 30 runs per schedule,
+including outcomes, output previews, elapsed time and token counts when available.
+An interrupted run is never replayed. If the computer sleeps or Desktop is closed, missed
+starts are grouped into a skip on return. A schedule never overlaps itself. When both
+execution slots are busy, additional due runs are skipped and the reason appears in history.
 
-Desktop restores saved schedules in the background at startup. With no saved schedules, it starts the scheduler when you open **Recipes**.
+To change the limit, quit Desktop and create
+`user/dashboard/goose/scheduler/brilliance-scheduler.json` with `{"max_concurrent": 2}`.
+Choose an integer from 1 through 8. Reopen Desktop to apply the setting.
 
-Turn on **Keep running** to let schedules continue after closing the window to the notification
-area. **Quit Brilliance Desktop** stops scheduling and asks active jobs to cancel. Reopening restores
-approved definitions and preserves pauses. The Schedules pane shows when scheduling is unavailable,
-including browser-only mode or a missing verified Goose server.
+On upgrade, Desktop imports approved snapshots, provider permissions, pause choices and recent
+history into the native scheduler. It keeps the previous Goose definitions paused and clears
+their automatic restart list. If you roll back, review those older definitions before resuming
+anything. Later changes in Desktop apply only to the native scheduler. An unsupported
+cron expression is kept paused so you can edit the timing and resume it. An invalid approval
+or changed recipe blocks migration. Check the original files before retrying.
+
+Turn on **Keep running** to continue in the notification area after closing the window.
+**Quit Brilliance Desktop** stops scheduling and requests cancellation of active runs. Reopening
+restores schedules and preserves pauses. Scheduling is unavailable in browser-only mode.
 
 ## Run BetterBench
 

@@ -19,6 +19,8 @@
 #include <cstring>
 #include <vector>
 
+extern "C" int r4d_rad_dfly_i4fp8(const RadArgs*, RadStream);
+
 namespace {
 
 using emu_test::launch;
@@ -55,7 +57,8 @@ Out run(const Form& f, const std::vector<uint16_t>& src, int M, int K, int ld, i
     o.q.assign((size_t)M * K, 0xa5);
     o.s.assign((size_t)M * nkb, -7.25f);
     Params p;
-    if (f.group != 128) p.i("group", f.group);
+    if (f.fn == r4d_rad_quant_act_fp8_token) p.i("n", K);
+    if (f.group != 128 || f.fn == r4d_rad_quant_act_fp8_token) p.i("group", f.group);
     if (f.ue8m0) p.i("ue8m0", 1);
     o.rc = launch(f.fn,
                   { mat(x, RAD_BF16, M, K, ld), mat(o.q.data(), f.top == 127.0f ? RAD_I8 : RAD_F8E4M3, M, K, K),
@@ -106,9 +109,74 @@ void check(const Form& f, int M, int K, uint64_t seed) {
     }
 }
 
+/* Hy4.1 W4A8: each sorted expert row stands alone, even with a maximum in the last
+ * 128 columns. Check every code against a scalar conversion, including a zero row. */
+void check_token(int K) {
+    ++cases;
+    constexpr int M = 3;
+    const Form token{ "quant_act_fp8_token", r4d_rad_quant_act_fp8_token, 128, false, false, 448.0f };
+    std::vector<uint16_t> src(M * K, 0);
+    for (int i = 0; i < 2 * K; ++i) src[i] = rad_f32_to_bf16((float)(i % 101 - 50) / 8.0f);
+    src[K - 1] = rad_f32_to_bf16(-896.0f);
+    src[K + 128] = rad_f32_to_bf16(224.0f);
+    const Out out = run(token, src, M, K, K + 2, 1);
+    const float scales[M] = { 2.0f, 0.5f, 1.0f };
+    const Out aligned = run(token, src, M, K, K, 0);
+    const Out mixed = run(token, src, M, K, K + 2, 0);
+    int bad = out.rc != RAD_OK || aligned.rc != RAD_OK || mixed.rc != RAD_OK ||
+              aligned.q != out.q || mixed.q != out.q || aligned.s != out.s || mixed.s != out.s;
+    for (int i = 0; i < M * K; ++i) {
+        const float scale = scales[i / K];
+        bad += out.q[i] != rad_f32_to_fp8e4m3(rad_bf16_to_f32(src[i]) / scale);
+        if (i % 128 == 0) bad += out.s[i / 128] != scale;
+    }
+    if (bad) {
+        std::printf("FAIL quant_act_fp8_token: rc %d, %d mismatches\n", out.rc, bad);
+        ++failures;
+    }
+}
+
+/* DFly2.1 uses this quantiser before a signed INT4 correction. Compare all
+ * sixteen nibbles, both positions in each byte and distinct group scales
+ * against an unpacked dot product. Integer inputs keep the sum exact. */
+void check_dfly_correction() {
+    constexpr int M = 2, N = 16, K = 256, G = K / 128;
+    std::vector<uint8_t> x(M * K), w(N * K / 2);
+    std::vector<float> xs{1, 2, 4, 1};
+    std::vector<uint16_t> ws(N * G), y(M * N, 0x7fc0);
+    auto activation = [](int i) { return (i * 7 % 13) - 6; };
+    auto weight = [](int i) { return ((i * 5 + i / 13) % 16) - 8; };
+    for (int i = 0; i < M * K; ++i) x[i] = rad_f32_to_fp8e4m3((float)activation(i));
+    for (int i = 0; i < N * K; ++i) w[i / 2] |= (weight(i) & 15) << (4 * (i % 2));
+    for (int i = 0; i < N * G; ++i) ws[i] = rad_f32_to_bf16((float)(1 + i % 3));
+    Params p;
+    p.i("M", M); p.i("K", K); p.i("N", N); p.i("group", 128);
+    const int rc = launch(r4d_rad_dfly_i4fp8,
+                         {mat(x.data(), RAD_F8E4M3, M, K, K), mat(xs.data(), RAD_F32, M, G, G),
+                          mat(w.data(), RAD_I4, N, K, K), mat(ws.data(), RAD_BF16, N, G, G),
+                          mat(y.data(), RAD_BF16, M, N, N)}, p.p);
+    int bad = 0;
+    for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < N; ++n) {
+            float sum = 0;
+            for (int k = 0; k < K; ++k)
+                sum += activation(m * K + k) * weight(n * K + k) * xs[m * G + k / 128] *
+                       rad_bf16_to_f32(ws[n * G + k / 128]);
+            bad += y[m * N + n] != rad_f32_to_bf16(sum);
+        }
+    }
+    ++cases;
+    if (rc != RAD_OK || bad) {
+        std::printf("FAIL dfly_i4fp8: rc %d, %d mismatches\n", rc, bad);
+        ++failures;
+    }
+}
+
 }  // namespace
 
 int main() {
+    check_dfly_correction();
+    for (int k : {1536, 3072, 3200}) check_token(k);
     const Form forms[] = {
         { "quant_act_fp8", r4d_rad_quant_act_fp8, 128, false, false, 448.0f },
         { "quant_act_fp8 ue8m0", r4d_rad_quant_act_fp8, 128, true, false, 448.0f },

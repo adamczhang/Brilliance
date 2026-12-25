@@ -1,7 +1,7 @@
 /* hyv4flash_attn.h -- Hy4-flash's gated MLA with a learned sink, both layer kinds.
  *
- *   q   = q_b(rmsnorm(q_a(x)))            served as two linears over q_b's rows, the heads' nope
- *                                         rows and their rope rows (as bailing_hybrid does)
+ *   q   = q_b(rmsnorm(q_a(x)))            split into nope and rope by weight rows, or by output
+ *                                         columns for Hy4.1 block-FP8 weights
  *   row = [rmsnorm(kv_a(x)[:L]) | rope(kv_a(x)[L:])]   the cache row, one KV head of (L + R) / 2
  *   g   = attn_gate(x)                    heads * v wide, acting after the expansion
  *   o   = rmsnorm(o_proj(ao * sigmoid(g)))
@@ -78,7 +78,7 @@ struct AttnWire {
     rad_buf row = 0;      /* [T, L + R] the cache row */
     rad_buf q_lat = 0;    /* [T, H*L] the absorbed query */
     rad_buf lat = 0;      /* [T, H*L] the latent attention's output */
-    rad_buf q_full = 0;   /* [T, H, nope + R] the non-absorbed query */
+    rad_buf q_full = 0;   /* [T, H, nope + R] FP8 q_b's output, later the non-absorbed query */
     rad_buf latc = 0;     /* [T, L] the normed latent, contiguous (a GEMM reads whole rows) */
     rad_buf kvb = 0;      /* [T, H*(nope + v)] kv_b over the step's latent rows */
     rad_buf k = 0;        /* [T, H*(nope + R)] */
@@ -151,7 +151,8 @@ struct Attn {
     int64_t bs = 0, window = 0;
     rad_buf xa = 0, ya = 0;
     rad_kvgroup kv = 0;
-    Lin q_a{}, q_nope{}, q_rope{}, kv_a{}, gate{}, out{};
+    Lin q_a{}, q_b{}, q_nope{}, q_rope{}, kv_a{}, gate{}, out{};
+    rad_op op_qn_split = 0, op_qr_split = 0;
     rad_weight qa_gain = 0, kv_gain = 0, post_gain = 0, kv_b = 0, sinks = 0;
     rad_op op_qa_norm = 0, op_kv_norm = 0, op_q_rope = 0, op_k_rope = 0, op_store = 0;
     /* The q residual's norm writes q_nope's and q_rope's rotated int8 codes in its pass
@@ -239,18 +240,23 @@ struct Attn {
             }
             return RAD_OK;
         };
-        RAD_ARCH_TRY(part(nm.f("blk.%d.attn_q_nope.weight", l), 0, N));
-        RAD_ARCH_TRY(part(nm.f("blk.%d.attn_q_rope.weight", l), N, R));
-        q_nope.mapped = q_rope.mapped = true;
+        q_b.block_fp8 = gate.block_fp8 = out.block_fp8 = s.hy41_int4 && l > 0;
+        if (!q_b.block_fp8) {
+            RAD_ARCH_TRY(part(nm.f("blk.%d.attn_q_nope.weight", l), 0, N));
+            RAD_ARCH_TRY(part(nm.f("blk.%d.attn_q_rope.weight", l), N, R));
+            q_nope.mapped = q_rope.mapped = true;
+        }
 
         /* The int8 inputs (Lin::feed): q_a, kv_a and the gate read the attention norm's output,
          * q_nope and q_rope the normed q residual; each group quantises once. Where both q_b
          * parts are rotated int8 of one form and libr4d serves it, the residual's norm writes
          * their codes itself (rmsnorm_had_quant_i8g), byte-identical to the norm followed by
          * had_quant_act_i8g. */
-        const CodeForm fn = code_form(b, nm.f("blk.%d.attn_q_nope.weight", l));
-        qfuse = fused_quant_on() && fn.rot && fn.same(code_form(b, nm.f("blk.%d.attn_q_rope.weight", l))) &&
-                s.q_lora % fn.g8 == 0 && rad_op_declared(b, "rmsnorm_had_quant_i8g");
+        const CodeForm fn = q_b.block_fp8 ? CodeForm{} : code_form(b, nm.f("blk.%d.attn_q_nope.weight", l));
+        qfuse = fused_quant_on() && (q_b.block_fp8
+            ? s.q_lora % RAD_SCALE_GROUP == 0 && rad_op_declared(b, "rmsnorm_quant_fp8")
+            : fn.rot && fn.same(code_form(b, nm.f("blk.%d.attn_q_rope.weight", l))) &&
+              s.q_lora % fn.g8 == 0 && rad_op_declared(b, "rmsnorm_had_quant_i8g"));
         if (qfuse && !wire.qa_raw) {
             wire.qa_raw = decl_b(b, nm.f("%s.q_a_raw", sliding ? "sliding" : "sparse"), RAD_BF16,
                                  { T, s.q_lora });
@@ -266,7 +272,20 @@ struct Attn {
         qa_gain = decl_f32(b, nm.f("blk.%d.attn_q_a_norm.weight", l),
                            nm.ckpt("%s.q_a_layernorm.weight", ap), { s.q_lora }, grp);
         if (!qa_gain) return RAD_E_INVAL;
-        if (qfuse) {
+        if (qfuse && q_b.block_fp8) {
+            // Preserve the BF16 residual for the indexer, and quantise its rounded values
+            // directly into the scratch pair the very next projection reads.
+            Codes* cs = codes_of(b);
+            if (!cs) return RAD_E_INVAL;
+            Geom gl = g;
+            gl.w_bf16 = false;
+            RAD_ARCH_TRY(cs->fp8_input(gl, s.q_lora, w.qa, qcodes));
+            op_qa_norm = mk(b, "rmsnorm_quant_fp8",
+                            { RAD_RANGE("M", 1, T), RAD_INT("n", s.q_lora), RAD_F64("eps", s.eps),
+                              RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "bf16") },
+                            { qa_gain }, { w.qa_raw }, { qcodes.q, qcodes.s, w.qa });
+            if (!op_qa_norm) qfuse = false;
+        } else if (qfuse) {
             Codes* cs = codes_of(b);
             const Codes::Pair* pr = cs ? cs->get(s.q_lora, fn.g8, "q_res") : nullptr;
             if (!pr) return RAD_E_INVAL;
@@ -288,21 +307,27 @@ struct Attn {
         }
         if (!qfuse) op_qa_norm = decl_rmsnorm(b, T, s.q_lora, s.eps, qa_gain, qa_out, w.qa);
         HY4_NEED(op_qa_norm, "rmsnorm");
-        if (qfuse) q_nope.fed_codes = q_rope.fed_codes = &qcodes;
-        q_nope.lead = "q_res";
-        q_rope.feed = &q_nope;
-        RAD_ARCH_TRY(q_nope.declare(b, nm, g, nm.f("blk.%d.attn_q_nope", l), H * N, s.q_lora,
-                                    RAD_SHARD_ROW, grp, { qsrc }, act(w.qa), w.q_nope));
-        RAD_ARCH_TRY(q_rope.declare(b, nm, g, nm.f("blk.%d.attn_q_rope", l), H * R, s.q_lora,
-                                    RAD_SHARD_ROW, grp, { qsrc }, act(w.qa), w.q_rope));
-        /* K-02 (P-14's switch, RADIANCE_HY4_FUSE_QPROJ=0 keeps the two launches): q_nope and
-         * q_rope over the one set of codes q_a's quantiser writes, in one launch at a decode step's
-         * GEMV, where each of the two is launch and ramp cost. Taken only where the two are one
-         * form and one K (declare_dual refuses the rest) and only at M == 1 (kDualMaxM); a wider
-         * pass keeps both Lins' own launches. */
-        if (dual_fuse_on()) RAD_ARCH_TRY(q_nope.declare_dual(b, q_rope, w.qa,
-                                                             w.q_nope, w.q_rope, T));
-        q_nope.fed_codes = q_rope.fed_codes = nullptr;   /* `qcodes` moves with the layer */
+        if (q_b.block_fp8) {
+            /* A head's 192/64 cut bisects its second 128-row scale block. Shard by whole
+             * heads, project once, then split the BF16 result before rotating the last 64. */
+            RAD_ARCH_TRY(q_b.declare(b, nm, g, nm.f("blk.%d.attn_q_b", l), a.q_width(), s.q_lora,
+                                     RAD_SHARD_ROW, grp, { qsrc }, qfuse ? qcodes : act(w.qa), w.q_full));
+            op_qn_split = decl_copy(b, T, H * N, RAD_BF16, w.q_full, w.q_nope);
+            op_qr_split = decl_copy(b, T, H * R, RAD_BF16, w.q_full, w.q_rope);
+            HY4_NEED(op_qn_split && op_qr_split, "cast");
+        } else {
+            if (qfuse) q_nope.fed_codes = q_rope.fed_codes = &qcodes;
+            q_nope.lead = "q_res";
+            q_rope.feed = &q_nope;
+            RAD_ARCH_TRY(q_nope.declare(b, nm, g, nm.f("blk.%d.attn_q_nope", l), H * N, s.q_lora,
+                                        RAD_SHARD_ROW, grp, { qsrc }, act(w.qa), w.q_nope));
+            RAD_ARCH_TRY(q_rope.declare(b, nm, g, nm.f("blk.%d.attn_q_rope", l), H * R, s.q_lora,
+                                        RAD_SHARD_ROW, grp, { qsrc }, act(w.qa), w.q_rope));
+            /* K-02: fuse matching int8 projections for one-token decode. */
+            if (dual_fuse_on()) RAD_ARCH_TRY(q_nope.declare_dual(b, q_rope, w.qa,
+                                                                 w.q_nope, w.q_rope, T));
+            q_nope.fed_codes = q_rope.fed_codes = nullptr;   /* `qcodes` moves with the layer */
+        }
 
         /* kv_a's rows are the latent then the shared rotary key (`kv_a_proj_with_mqa`). */
         kv_a.feed = &q_a;
@@ -586,7 +611,6 @@ struct Attn {
             v.x = x;
             return v;
         };
-        const RadOperand pos = praw(batch->positions, RAD_I32, T);
         t_in_norm.step(c, brows(xa, T), T);
         const int64_t M = rows.n;
         /* kv_a can reuse the codes q_a normally makes. Produce their full plane even
@@ -601,12 +625,18 @@ struct Attn {
         if (M) {
             if (qfuse)
                 RAD_ISSUE_N(c, op_qa_norm, M, brows(qa_out, M), RAD_NONE, RAD_W(qa_gain),
-                            brows(qcodes.q8, M), brows(qcodes.s8, M), brows(w.qa, M));
+                            brows(qcodes.cq(), M), brows(qcodes.cs(), M), brows(w.qa, M));
             else
                 RAD_ISSUE_N(c, op_qa_norm, M, brows(qa_out, M), RAD_W(qa_gain), brows(w.qa, M));
             t_q_resid.step(c, brows(w.qa, M), M);
-            q_nope.step(c, act(w.qa), w.q_nope, M);
-            q_rope.step(c, act(w.qa), w.q_rope, M);
+            if (q_b.block_fp8) {
+                q_b.step(c, act(w.qa), w.q_full, M);
+                RAD_ISSUE_N(c, op_qn_split, M, bcol(w.q_full, 0, a.qk_nope, M), brows(w.q_nope, M));
+                RAD_ISSUE_N(c, op_qr_split, M, bcol(w.q_full, a.qk_nope, R, M), brows(w.q_rope, M));
+            } else {
+                q_nope.step(c, act(w.qa), w.q_nope, M);
+                q_rope.step(c, act(w.qa), w.q_rope, M);
+            }
         }
         kv_a.step(c, act(xa), w.row, T);
         const RadOperand rpos = rope_pos_of(s, batch, T);

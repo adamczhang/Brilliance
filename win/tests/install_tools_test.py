@@ -57,7 +57,7 @@ checked_picks = set(re.findall(r"'([a-z0-9][a-z0-9.-]*-[124]card[a-z0-9.-]*)'", 
 check(bool(checked_picks) and checked_picks <= picks.keys(),
       "package-check must use current Setup picks, stale: %s" % sorted(checked_picks - picks.keys()))
 for name, expected in {"nemochonk-nano-iq2r-xl-df2-1card": (1, 34.34),
-                       "nemochonk-nano-ktq-2card-mtp": (2, 50.93),
+                       "nemochonk-nano-ktq-next-m382-2card": (2, 50.56),
                        "nemochonk-flash-pruned-4card": (4, 160.46),
                        "deepseek41-4card-pearcenator-v2": (4, 236.20)}.items():
     check(picks.get(name) == expected, "Setup uses the verified model size for " + name)

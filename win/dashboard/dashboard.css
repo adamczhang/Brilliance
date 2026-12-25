@@ -304,7 +304,8 @@ summary { font-weight: 630; }
 }
 .message > strong, .message-heading > strong { display: block; margin-bottom: 4px; color: var(--red-dark); font-size: 12px; }
 .message-text { white-space: pre-wrap; line-height: 1.6; }
-.message-heading { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+.message-heading { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.message-heading > button:first-of-type { margin-inline-start: auto; }
 .message-heading .quiet { padding: 3px; font-size: 12px; }
 #older-messages { padding: 8px 25px 0; }
 .chat-dock {
@@ -327,7 +328,7 @@ summary { font-weight: 630; }
   background: var(--surface);
   box-shadow: 0 3px 11px #2e10110a;
 }
-.composer-field:focus-within { border-color: var(--focus); }
+.composer-field:has(textarea:focus-visible) { outline: 2px solid var(--focus); outline-offset: -1px; }
 .composer-field.dragging { border-color: var(--focus); outline: 2px dashed var(--focus); }
 .composer-field textarea {
   min-height: 38px;
@@ -339,7 +340,7 @@ summary { font-weight: 630; }
   outline: 0;
 }
 .composer-field textarea:disabled { background: transparent; }
-.composer-field textarea:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: 5px; }
+.composer-field textarea:focus-visible { outline: none; }
 .composer-actions { display: flex; flex: none; justify-content: flex-end; gap: 7px; }
 .composer-footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 7px; }
 .composer-footer .composer-actions { margin-left: auto; }
@@ -371,6 +372,8 @@ summary { font-weight: 630; }
   overflow-wrap: anywhere;
 }
 .permission pre { max-height: 240px; background: var(--surface); }
+.permission .composer-actions { align-items: center; flex-wrap: wrap; }
+.permission .composer-actions strong { margin-inline-end: auto; min-width: 0; }
 .permission p, #goose-setup { overflow-wrap: anywhere; }
 #tool-activity { margin: 0 0 7px; color: var(--muted); font-size: 12px; }
 .tool-list { display: grid; gap: 5px; margin-top: 6px; max-height: 160px; overflow: auto; }
@@ -451,12 +454,13 @@ summary { font-weight: 630; }
 .model-detail { min-width: 0; overflow: auto; }
 .model-selection { max-width: 750px; margin: 0 auto; padding: 24px clamp(16px, 3.3vw, 42px); }
 #models-back { display: none; }
-.catalog-link { padding: 10px 16px; font-size: 12px; color: var(--muted); }
+.catalog-link { border-top: 1px solid var(--line); padding: 10px 16px; font-size: 12px; color: var(--muted); }
 #models .catalog { background: var(--surface); min-width: 0; }
 #models .catalog-row { padding: 10px 11px; gap: 3px; border-radius: 10px; }
 #models .catalog-row small { font-size: 12px; }
 #models .catalog-row[aria-pressed="true"] { border-color: transparent; }
 #models .catalog-head { justify-content: space-between; }
+#models .catalog-head .fit-badge { margin-inline-start: auto; }
 #models .fit-badge, #models .start-here { border: 0; padding: 0; background: none; }
 #models .catalog-row .local-path { overflow-wrap: anywhere; }
 #models .filter-group button { padding-inline: 4px; }
@@ -604,7 +608,7 @@ dialog {
   box-shadow: 0 14px 60px #29121935;
 }
 dialog::backdrop { background: var(--backdrop); }
-#new-chat-dialog .actions { justify-content: flex-end; margin-top: 12px; }
+#new-chat-dialog .actions, #replace-draft-dialog .actions { justify-content: flex-end; margin-top: 12px; }
 .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
 .panel-head h2 { font-size: 16px; }
 .root-list { display: flex; flex-wrap: wrap; gap: 5px; margin: 8px 0; }
@@ -717,7 +721,14 @@ dialog::backdrop { background: var(--backdrop); }
 #welcome #welcome-close { flex: none; width: 32px; height: 32px; padding: 0; font-size: 1.4rem; }
 #welcome #welcome-readme { background: transparent; border: 0; padding: 4px 0; color: var(--ink); text-decoration: underline; }
 .welcome-help-mark { color: var(--brand-ink); font-weight: 700; }
-#welcome-document { margin-top: 20px; }
+#welcome-document { margin-top: 20px; padding-bottom: 1em; }
+#welcome:has(#welcome-document:not([hidden])) {
+  /* Leave space between the scrolling guide and the rounded dialog edge. */
+  border-block-end: 12px solid var(--surface);
+  outline: 1px solid var(--strong-line);
+  outline-offset: -1px;
+  scroll-padding-block: 12px;
+}
 #welcome-text { overflow-wrap: anywhere; }
 #welcome-text pre { max-height: none; }
 .formatted > * + * { margin-top: 0.75em; }

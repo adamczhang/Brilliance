@@ -1464,6 +1464,152 @@ TEST(capped_block_stop_cuts_greedy_rows_and_never_below_what_the_rule_kept) {
     }
 }
 
+/* block_depth_decide's readback side without an Engine (draft_depth_reads_law,
+ * draft_depth_block_observe, draft_depth_stat, draft_depth_block_stop[_capped]): modes 0 and 1
+ * both carry a law -- a greedy row attaches a status-2 shortlist confidence law, and temperature
+ * flags sit in bits 8..31 -- while a bad mode, a mismatched draw or a state with no law ends that
+ * row's walk at the first position without a law, never counting the invalid sample as valid. */
+TEST(block_depth_observe_reads_greedy_and_flagged_laws_and_marks_missing_laws) {
+    CHECK(draft_depth_reads_law(0));
+    CHECK(draft_depth_reads_law(1));
+    CHECK(draft_depth_reads_law(rad_mtp_couple_pack_mode(1, 0.7f)));
+    CHECK(!draft_depth_reads_law(2));
+    CHECK(draft_depth_reads_law(0x100u));  /* high bits do not change greedy mode */
+    CHECK(!draft_depth_reads_law(0x102u));
+    CHECK(!draft_depth_reads_law(0xFFFFu));
+
+    const int steps = 5;
+    const double high[3] = { 0.10, 0.89, 0.01 };  /* top and drawn-token mass both 0.89 */
+    const double low[3]  = { 0.30, 0.30, 0.40 };  /* top 0.40, drawn-token mass 0.30 */
+    auto draw = [](uint32_t mode, uint64_t seq) {
+        RadMtpCoupleDraw d{};
+        d.seed = 11; d.base = 100; d.seq = seq; d.card = 2; d.mode = mode;
+        return d;
+    };
+    auto state = [&](const RadMtpCoupleDraw& d, int rnd, int status, const double* q) {
+        RadMtpCoupleState s{};
+        s.draw = d; s.status = status; s.round = rnd; s.x = 3; s.count = 3;
+        s.ids[0] = 1; s.ids[1] = 3; s.ids[2] = 5;
+        for (int i = 0; i < 3; ++i) s.q[i] = q[i];
+        return s;
+    };
+    for (int stat = 0; stat < 2; ++stat) {
+        DraftDepthCfg c = depth_cfg(steps, 0, stat, 0.5);
+        c.lawless = steps;   /* the block drafter's configured fallback */
+        const RadMtpCoupleDraw d[6] = {
+            draw(0, 1), draw(rad_mtp_couple_pack_mode(1, 0.7f), 2), draw(0, 3),
+            draw(1, 4), draw(2, 5), draw(0, 6)
+        };
+        RadMtpCoupleState rb[steps * 6];
+        for (int i = 0; i < 6; ++i)
+            for (int r = 1; r <= steps; ++r)
+                rb[(r - 1) * 6 + i] = state(d[i], r, i == 0 || i == 5 ? 2 : 1, high);
+        for (int r = 1; r <= steps; ++r) rb[(r - 1) * 6 + 2].status = 0;   /* greedy, no law */
+        for (int r = 1; r <= steps; ++r) rb[(r - 1) * 6 + 3].draw.seq = 99;/* stale draw */
+        rb[(3 - 1) * 6 + 5].status = -1;                                   /* law ends at 3 */
+
+        CHECK(draft_depth_stat(rb[0], 1, stat) == 0.89);   /* status 2: shortlist confidence */
+        CHECK(draft_depth_stat(rb[0], 2, stat) < 0);       /* wrong round */
+        CHECK(draft_depth_stat(rb[(1 - 1) * 6 + 2], 1, stat) < 0);  /* status 0: no law */
+        DraftDepthRow r[6];
+        draft_depth_block_observe(c, r, 6, rb, 6, d, steps, stat);
+
+        /* greedy status 2 and flagged sampled status 1 both read the full confidence law */
+        for (int i = 0; i < 2; ++i) {
+            CHECK(draft_depth_reads_law(d[i].mode));
+            CHECK(!r[i].lawless);
+            CHECK_EQ(r[i].seen, steps);
+            CHECK_EQ(draft_depth_block_stop(c, r[i], steps), steps);
+            CHECK_EQ(draft_depth_block_stop_capped(c, r[i], steps, 3), steps);
+        }
+        /* status 0, mismatched draw and invalid mode have no law at position 1 */
+        for (int i = 2; i < 5; ++i) {
+            CHECK(r[i].lawless);
+            CHECK_EQ(r[i].seen, i == 4 ? 0 : 1);
+            CHECK_EQ(r[i].conf, 1.0);
+            CHECK_EQ(draft_depth_block_stop(c, r[i], steps), steps);
+            CHECK_EQ(draft_depth_block_stop_capped(c, r[i], steps, 3), 3);
+        }
+        CHECK(!draft_depth_reads_law(d[4].mode));
+        /* later invalid at position 3: prefix 1..2 kept, invalid sample not counted */
+        CHECK(draft_depth_reads_law(d[5].mode));
+        CHECK(r[5].lawless);
+        CHECK_EQ(r[5].seen, 3);
+        CHECK(std::fabs(r[5].conf - 0.89 * 0.89) < 1e-6);
+        CHECK_EQ(r[5].s[2], 0.0);
+        const int kept = stat == DRAFT_DEPTH_PATH ? 3 : 2;  /* path decides j by positions < j */
+        CHECK_EQ(draft_depth_block_stop_capped(c, r[5], steps, 3), 3);
+        CHECK_EQ(draft_depth_block_stop_capped(c, r[5], steps, 1), kept);  /* never below kept */
+        CHECK_EQ(draft_depth_block_stop(c, r[5], steps), steps);           /* uncapped fallback */
+        /* when the stop rule ends before the missing law, that answer stands */
+        RadMtpCoupleState early[steps];
+        for (int rnd = 1; rnd <= steps; ++rnd)
+            early[rnd - 1] = state(d[0], rnd, 2, rnd == 2 ? low : high);
+        early[2].status = -1;
+        DraftDepthRow er;
+        draft_depth_block_observe(c, &er, 1, early, 1, &d[0], steps, stat);
+        CHECK(er.lawless);
+        CHECK_EQ(er.seen, 3);
+        CHECK_EQ(draft_depth_block_stop_capped(c, er, steps, 3), stat == DRAFT_DEPTH_PATH ? 2 : 1);
+        /* a mismatched draw later in the block ends the walk there too */
+        RadMtpCoupleState stale[steps];
+        for (int rnd = 1; rnd <= steps; ++rnd)
+            stale[rnd - 1] = state(d[0], rnd, 2, high);
+        stale[3].draw.seq = 99;
+        DraftDepthRow sr;
+        draft_depth_block_observe(c, &sr, 1, stale, 1, &d[0], steps, stat);
+        CHECK(sr.lawless);
+        CHECK_EQ(sr.seen, 4);
+        CHECK_EQ(draft_depth_block_stop_capped(c, sr, steps, 1), stat == DRAFT_DEPTH_PATH ? 4 : 3);
+    }
+}
+
+/* Under the load-aware block rule, lawless rows' states are never priced as valid; with
+ * RADIANCE_DF2_LAWLESS, the first missing law takes the configured fallback and a later one keeps
+ * the valid prefix (as block_depth_decide applies the capped stop over the load rule's choice). */
+TEST(block_depth_load_and_capped_fallback_keep_valid_prefix) {
+    const int steps = 5;
+    const double high[3] = { 0.10, 0.89, 0.01 };
+    DraftDepthCfg c = depth_cfg(steps, 0, DRAFT_DEPTH_TOP, 0.5);
+    draft_depth_load_defaults(&c);
+    c.load = true; c.load_from = 2; c.load_min = 2; c.lawless = c.max;
+    auto draw = [](uint32_t mode, uint64_t seq) {
+        RadMtpCoupleDraw d{};
+        d.seed = 11; d.base = 100; d.seq = seq; d.card = 2; d.mode = mode;
+        return d;
+    };
+    auto state = [&](const RadMtpCoupleDraw& d, int rnd, int status) {
+        RadMtpCoupleState s{};
+        s.draw = d; s.status = status; s.round = rnd; s.x = 3; s.count = 3;
+        s.ids[0] = 1; s.ids[1] = 3; s.ids[2] = 5;
+        s.q[0] = high[0]; s.q[1] = high[1]; s.q[2] = high[2];
+        return s;
+    };
+    const RadMtpCoupleDraw d[3] = {
+        draw(0, 1), draw(rad_mtp_couple_pack_mode(1, 0.7f), 2), draw(1, 3)
+    };
+    RadMtpCoupleState rb[steps * 3];
+    for (int i = 0; i < 3; ++i)
+        for (int r = 1; r <= steps; ++r)
+            rb[(r - 1) * 3 + i] = state(d[i], r, i == 0 ? 2 : 1);
+    rb[(3 - 1) * 3 + 1].status = -1;                    /* law ends at 3 */
+    for (int r = 1; r <= steps; ++r)
+        rb[(r - 1) * 3 + 2].status = 0;                 /* no law at position 1 */
+    DraftDepthRow r[3];
+    draft_depth_block_observe(c, r, 3, rb, 3, d, steps, DRAFT_DEPTH_TOP);
+    CHECK(!r[0].lawless);
+    CHECK(r[1].lawless); CHECK_EQ(r[1].seen, 3); CHECK_EQ(r[1].s[2], 0.0);
+    CHECK(r[2].lawless); CHECK_EQ(r[2].seen, 1); CHECK_EQ(r[2].conf, 1.0);
+    draft_depth_block_load(c, r, 3, steps, 0);
+    CHECK_EQ(r[1].depth, steps);   /* the load rule's depth for a lawless row, invalid unread */
+    CHECK_EQ(r[2].depth, steps);
+    for (int i = 0; i < 3; ++i)
+        if (r[i].lawless) r[i].depth = draft_depth_block_stop_capped(c, r[i], steps, 3);
+    CHECK_EQ(r[1].depth, 3);   /* valid prefix 2, at least the configured fallback 3 */
+    CHECK_EQ(r[2].depth, 3);   /* first missing law: configured fallback 3 */
+    CHECK(r[0].depth >= 1 && r[0].depth <= steps);
+}
+
 TEST(adaptive_chain_depth_keeps_the_target_law) {
     const int trials = 300000;
     g_sharp = 2.0;
@@ -2580,6 +2726,67 @@ LoadRun run_block_load(const DraftDepthCfg& cfg0, BlockVerify how, int trials, d
 const char* bv_name(BlockVerify b) { return b == BV_ROW ? "rowwise" : b == BV_TRAV ? "traversal" : "block"; }
 
 }  /* namespace */
+
+TEST(dspark_greedy_prefix_matches_the_coupled_walk_and_rejects_mixed_batches) {
+    DraftDepthCfg c = depth_cfg(5, 0, DRAFT_DEPTH_TOP, 0.55, 1);
+    RadMtpCoupleDraw draws[2]{};
+    RadMtpCoupleState states[10]{};
+    draws[1].mode = 900u << 8;
+    for (int i = 0; i < 10; ++i) {
+        states[i].draw = draws[i % 2];
+        states[i].round = i / 2 + 1;
+        states[i].status = 0;
+    }
+    for (int steps : {1, 2, 3, 4, 5}) {
+        DraftDepthRow rows[2];
+        draft_depth_block_observe(c, rows, 2, states, 2, draws, steps, c.stat);
+        const int k = draft_depth_dspark_prefix(c, steps, 3, draws, 2);
+        CHECK_EQ(k, steps < 3 ? steps : 3);
+        CHECK_EQ(draft_depth_early_prefix(c, steps, 3, draws, 2, "dspark", "deepseek41"), k);
+        for (auto& row : rows) {
+            CHECK(row.lawless);
+            CHECK_EQ(k, draft_depth_block_stop_capped(c, row, steps, 3));
+        }
+    }
+    CHECK_EQ(draft_depth_dspark_prefix(c, 5, 0, draws, 2), 0);
+    CHECK_EQ(draft_depth_dspark_prefix(c, 5, 3, draws, 0), 0);
+    CHECK_EQ(draft_depth_early_prefix(c, 5, 3, draws, 2, "other", "deepseek41"), 0);
+    CHECK_EQ(draft_depth_early_prefix(c, 5, 3, draws, 2, "dspark", "other"), 0);
+    CHECK_EQ(draft_depth_early_prefix(c, 5, 3, draws, 2, nullptr, nullptr), 0);
+    c.load = true;
+    CHECK_EQ(draft_depth_dspark_prefix(c, 5, 3, draws, 2), 0);
+    c.load = false;
+    draws[1].mode |= 1u;
+    CHECK_EQ(draft_depth_dspark_prefix(c, 5, 3, draws, 2), 0);
+    CHECK_EQ(draft_depth_early_prefix(c, 5, 3, draws, 2, "dspark", "deepseek41"), 0);
+}
+
+TEST(fixed_block_prefix_agrees_with_the_readback_even_for_short_and_lawless_rows) {
+    DraftDepthCfg c = depth_cfg(3, 0, DRAFT_DEPTH_TOP, 0.85, 3);
+    c.lawless = 3;
+    for (int steps : {1, 2, 3, 5}) {
+        const int k = draft_depth_fixed_prefix(c, steps, 0);
+        CHECK_EQ(draft_depth_early_prefix(c, steps, 0, nullptr, 0, nullptr, nullptr), k);
+        CHECK_EQ(k, steps < 3 ? steps : 3);
+        for (int missing = 0; missing <= steps; ++missing) {
+            DraftDepthRow row;
+            draft_depth_begin(c, &row, false);
+            for (int j = 1; j <= steps; ++j)
+                draft_depth_observe(&row, j, j == missing ? -1.0 : 0.01);
+            CHECK_EQ(k, draft_depth_block_stop(c, row, steps));
+        }
+    }
+    CHECK_EQ(draft_depth_fixed_prefix(c, 0, 0), 0);
+    CHECK_EQ(draft_depth_fixed_prefix(c, 5, 2), 0);
+    c.load = true;
+    CHECK_EQ(draft_depth_fixed_prefix(c, 5, 0), 0);
+    c.load = false;
+    c.lawless = 2;
+    CHECK_EQ(draft_depth_fixed_prefix(c, 5, 0), 0);
+    c.lawless = 3;
+    c.min = 1;
+    CHECK_EQ(draft_depth_fixed_prefix(c, 5, 0), 0);
+}
 
 /* The rule over a block: draft 1 always, draft j while conf_b(j) holds (top through Q_j, path
  * through x_{j-1}), never past max or the block, min drafts always; a row with no law verifies

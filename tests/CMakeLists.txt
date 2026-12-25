@@ -27,6 +27,8 @@ include_directories(${CMAKE_SOURCE_DIR}/plugin/ktq/common/ktqimport/include ${CM
 # single undefined reference.
 set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test laguna_arch_test nemotronh_test nemotronnano_test tp4lab_mistrallarge5_test radiance_mesh_mistrallarge5_test voxcpm2_arch_test moe_calib_rows_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test nemochonk_ktq_h385_test nemosand_ranks_test relicy2k_test qwen25_vit_test zimage_arch_test seedvr2_test flashvsr_arch_test hyv4flash_arch_test hyv4flash_calib_test mossimage_arch_test kandinskyimagesr_arch_test)
 
+list(APPEND RAD_TESTS_NO_CORE qwen4_gguf_pipeline_test)
+
 # Pure header-only / standalone host tests grouped into rad_suite_standalone (zero rad_core link).
 set(RAD_SUITE_STANDALONE_TESTS
     wan_patch_test wan_unipc_test convert_work_queue_test r4d_bf16_gemm_rows_test
@@ -455,6 +457,9 @@ if(TARGET libquant)
 endif()
 
 file(GLOB RAD_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*_test.cpp)
+if(NOT EXISTS "${CMAKE_SOURCE_DIR}/plugin/gguf-on-radiance/plugins/qwen4exp_gguf/qwen4exp_gguf.cpp")
+  list(FILTER RAD_TESTS EXCLUDE REGEX "/qwen4_gguf_pipeline_test\\.cpp$")
+endif()
 # Manual comparison of two explicit plugin paths, including an optional out-of-tree build.
 list(REMOVE_ITEM RAD_TESTS "${CMAKE_CURRENT_SOURCE_DIR}/pearce_device_test.cpp")
 if(RAD_HIP_FOUND)
@@ -473,7 +478,7 @@ if(NOT TARGET nemosand)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/nemosand_ranks_test\\.cpp$")
 endif()
 # A card test takes a plugin's path and is registered below, on the card only.
-list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|l2clip|rowtopk_ids|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4|r3d_attn_kv_sink|r3d_vsa|r3d_qsa_union|cdna_ink_fused|r2d_moe|r4d_ds41_pf_small)_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|l2clip|rowtopk_ids|posemb|r3d_iqr|r3dh_iqr_head|r4d_rotated_logits|r2d_tile|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4|r3d_attn_kv_sink|r3d_vsa|r3d_qsa_union|cdna_ink_fused|r2d_moe|r4d_ds41_pf_small)_device_test\\.cpp$")
 # CMake initializes HIP_ARCHITECTURES from CMAKE_HIP_ARCHITECTURES even on host-only targets when
 # HIP is enabled; query spechub's own compile definition so non-gfx11/gfx12 builds stay host-only.
 set(_spechub_with_device OFF)
@@ -491,6 +496,14 @@ foreach(t ${RAD_TESTS})
     continue()
   elseif(n IN_LIST RAD_TESTS_NO_CORE)
     add_executable(${n} ${t} $<TARGET_OBJECTS:rad_test_util>)
+    if(n STREQUAL "qwen4_gguf_pipeline_test")
+      set(q4g_root "${CMAKE_SOURCE_DIR}/plugin/gguf-on-radiance")
+      target_sources(${n} PRIVATE ${q4g_root}/vendor/libquant/lq_ggml_planes.cpp
+                                  ${q4g_root}/vendor/libquant/lq_ggml_tables.cpp)
+      target_include_directories(${n} BEFORE PRIVATE ${q4g_root}/plugins/qwen4exp_gguf
+        ${CMAKE_SOURCE_DIR}/arch/common ${q4g_root}/vendor/libquant)
+      target_compile_definitions(${n} PRIVATE RAD_ARCH_HAVE_GGML=1)
+    endif()
     if(n STREQUAL "nemosand_ranks_test")
       target_include_directories(${n} PRIVATE ${CMAKE_BINARY_DIR}/plugin/nemosand
         ${CMAKE_SOURCE_DIR}/plugin/nemosand ${CMAKE_SOURCE_DIR}/plugin/ktq/plugins/nemochonk_ktq)
@@ -1028,6 +1041,17 @@ if(TARGET glm AND TARGET glm_device_test)
   if(TARGET libr4d)
     add_dependencies(glm_device_test libr4d)
   endif()
+endif()
+
+if(WIN32)
+  set(_expected_gfx12 "host")
+  if(RAD_HIP_FOUND)
+    rad_plugin_gpu_targets(_test_targets "^gfx12")
+    if(_test_targets)
+      string(JOIN " " _expected_gfx12 ${_test_targets})
+    endif()
+  endif()
+  target_compile_definitions(shipped_plugins_test PRIVATE RAD_TEST_GFX12_TARGETS="${_expected_gfx12}")
 endif()
 
 # plugin_test (in rad_suite_core) and shipped_plugins_test run libr4d cases when RDNA4 is built.
@@ -1763,6 +1787,16 @@ endif()
 
 # The ggml rows' decode band over IQ2_XXS and Q8_0 (r4d_ggml_wmma.hip): random llama.cpp blocks held to
 # a double dequant reference, a row's bits at every M, and the moe rows equal to the gemm's.
+if(TARGET libr4d)
+  add_executable(r4d_rotated_logits_device_test r4d_rotated_logits_device_test.cpp)
+  target_link_libraries(r4d_rotated_logits_device_test PRIVATE ${RAD_TEST_CORE} ${CMAKE_DL_LIBS})
+  set_target_properties(r4d_rotated_logits_device_test PROPERTIES ENABLE_EXPORTS ON RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  add_dependencies(r4d_rotated_logits_device_test libr4d)
+  add_test(NAME r4d_rotated_logits_device_test COMMAND r4d_rotated_logits_device_test $<TARGET_FILE:libr4d>)
+  set_tests_properties(r4d_rotated_logits_device_test PROPERTIES LABELS gpu RESOURCE_LOCK card
+    SKIP_RETURN_CODE 77 ENVIRONMENT "${RAD_TEST_CARD_ENV};RAD_TEST_CPU_BUDGET=0")
+endif()
+
 if(TARGET r4d_ggml_wmma_device_test)
   set_target_properties(r4d_ggml_wmma_device_test PROPERTIES ENABLE_EXPORTS ON)
   if(TARGET libr4d)

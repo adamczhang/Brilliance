@@ -111,6 +111,14 @@ class HistoryTests(unittest.TestCase):
             self.chat.history.save(latest, "new", None, None, [])
             self.assertEqual([row["id"] for row in self.history.search(recent=True)["sessions"]], [latest])
 
+    def test_rename_before_first_message_keeps_chat_mode_and_effort(self):
+        session = self.start()["session"]
+        self.chat.current.effort = "high"
+        self.history.rename(session, "Still empty")
+        record = self.chat.saved(session)
+        self.assertEqual(record["mode"], "chat")
+        self.assertEqual(record["effort"], "high")
+
     def test_idle_and_detached_rename_updates_native_and_persisted_title(self):
         session = self.start()["session"]
         self.history.rename(session, "  Alpha 日本語  ")

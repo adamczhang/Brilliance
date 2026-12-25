@@ -13,7 +13,7 @@ listed with its reason in the project's `UPSTREAM.md`.
 
 | # | Project | Upstream | What Brilliance has | In the source |
 |---|---|---|---|---|
-| 1 | radiance-ktq (keptn42) | https://codeberg.org/keptn42/radiance-ktq | KTQI, the NemoChonk architecture and RDNA4 companion, and the `qwen4_ktq` and `bailing_ktq` architecture plugins | `plugin/ktq` |
+| 1 | radiance-ktq (keptn42) | https://git.radiance.stilldeadco.de/ktquant/radiance-ktq | KTQI and HEPH, the Hy4.1 Flash KTQ and NemoChonk architectures and RDNA4 companions, and the `qwen4_ktq` and `bailing_ktq` architecture plugins | `plugin/ktq` |
 | 2 | RadianceErnie55 (Code000) | https://github.com/Code000-211/RadianceErnie55 | ERNIE-5.5's kernel library, `libr4d_ernie55`, in a plugin home of its own | `plugin/ernie55` |
 | 3 | Radiance-Looper (adamczhang) | https://github.com/adamczhang/Radiance-Looper | Preview on RDNA4 | `plugin/looper` |
 | 4 | PP2xTP2 (hugypufy) | https://codeberg.org/hugypufy/radiance, branch `pp2xtp2` | the experimental two-stage pipeline, in the engine at upstream's paths | `plugin/pp2xtp2` (the record) |
@@ -78,15 +78,21 @@ directive, a profile kernel list or automatic matching, in that order. See
   Upstream's releases are Linux builds, so Brilliance builds from source.
 - **Brilliance's layout:** `plugin/ktq/` mirrors upstream's tree one to one: `plugins/ktqi/`,
   `plugins/qwen4_ktq/`, `plugins/bailing_ktq/`, `plugins/nemochonk_ktq/`, `plugins/libr4d_nemochonk/`,
-  `plugins/libr4d_bailing/`, `plugins/museglimmer_ktq/`, `plugins/libr4d_museglimmer/`, `common/ktqimport/`,
+  `plugins/libr4d_heph/`, `common/heph/`, `plugins/libr4d_bailing/`, `plugins/museglimmer_ktq/`, `plugins/libr4d_museglimmer/`, `common/ktqimport/`,
   `common/ktq_arch/`, `common/tests/`, `common/r4d/` and `common/r4d_chain.h`. Brilliance's `plugin/ktq/CMakeLists.txt` stands in for
   upstream's root `CMakeLists.txt`. The packaged names are upstream's: `share\radiance\kernels\ktqi.dll`,
-  `libr4d_nemochonk.dll`, `libr4d_bailing.dll` and `libr4d_museglimmer.dll`, `architectures\qwen4_ktq.dll`, `bailing_ktq.dll`,
+  `libr4d_heph.dll`, `libr4d_nemochonk.dll`, `libr4d_bailing.dll` and `libr4d_museglimmer.dll`, `architectures\qwen4_ktq.dll`, `bailing_ktq.dll`,
   `nemochonk_ktq.dll` and `museglimmer_ktq.dll`.
 - **Taken and not taken.** `ktqi`, `qwen4_ktq`, `bailing_ktq`, `nemochonk_ktq`, `libr4d_nemochonk`,
   `libr4d_bailing`, `museglimmer_ktq` and `libr4d_museglimmer` are taken, every one from
-  `ktq-2.13.0-r0.7.7` (KTQ moves as one unit). Each taken delta library loads with its model
+  `ktq-2.13.0-r0.7.8`. V1-Next adds [HEPH](../plugin/ktq/UPSTREAM.md#v1-next-heph-experts-on-windows)
+  from `ktq-2.13.0-r0.0.1-next`. Put `libr4d_heph` first for M382. Keep the Hy4.1 Flash
+  KTQ architecture and `libr4d_hy4flash` alongside these plugins. Each delta library loads with its model
   (`win/dashboard/model_plugins.py`, `KTQ_DELTAS`, and the profiles that list their kernels).
+  Automatic selection puts the model's delta first, then `nano_r4d` for NemoChonk,
+  then `ktqi` and the stock kernels. An explicit kernel list keeps its order.
+  Use standalone profiles for NemoChonk Nano KTQ, NemoSand Nano and Muse Glimmer KTQ.
+  Sandbox shares one kernel list across models and cannot load their opt-in libraries.
   `libr4d_qwen4moe` and `libr4d_qwen4_prefill` are not taken: they serve only a separate profile.
   Upstream's other architecture plugins, its quantiser and its other delta kernel libraries are not
   taken; `plugin/ktq/UPSTREAM.md` records what was left out and why. keptn's own PP2xTP2 relay left
@@ -95,9 +101,12 @@ directive, a profile kernel list or automatic matching, in that order. See
   - `arch/common/rad_block_moe_q.h` serves KTQ routed experts in Brilliance's own architectures. It
     includes `plugin/ktq/common/ktqimport/include/ktqi_moe_abi.h` and
     `plugin/ktq/common/ktq_arch/ktqi_moe_bank.h`. Reason: the in-tree `arch/hyv4flash` serves keptn's
-    Hy4-flash EXL3 containers itself, without upstream's `hyv4flash_ktq`, which is named `hyv4flash` and
-    would shadow the stock Hy4 plugin for every Hy4 model in the process.
-  - Nothing of radiance-ktq is in libr4d, libgeneric, libref, libavx, core or abi.
+    Hy4-flash EXL3 containers itself. The native architecture also handles Hy4.1 INT4.
+  - For Dyluhn's Hy4.1 Flash KTQ M350, `plugins/hyv4flash_ktq` has a distinct name and
+    claims only the KTQ variant. The engine recognizes its packed first Engram table
+    when source quantization is absent. `ktqi` reads the packed tables on the host,
+    `plugins/libr4d_hy4flash` supplies the extra GPU kernels and the architecture
+    drives DFly2.1. See the [source and integration notes](../plugin/ktq/UPSTREAM.md).
 
 ### 2.2 RadianceErnie55 (Code000)
 

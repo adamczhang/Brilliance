@@ -37,6 +37,7 @@
 #include "../arch/deepseek41/rad_deepseek41_chat.h"
 #include <arch/rad_gemma4_chat.h>
 #include "../arch/mistral3/mistral3_chat.h"
+#include "../vendor/llama/common/json-schema-to-grammar.h"
 
 #include "util/json.h"
 
@@ -52,6 +53,7 @@
 #include <memory>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1620,6 +1622,106 @@ TEST(qwen4_native_json_arguments_preserve_embedded_markup) {
             CHECK_EQ(gbnf_admits(grammar.text, reply.substr(start)), 1);
         }
     }
+}
+
+// PR #60. Test the JSON grammar directly since tagged formats also accept raw text.
+TEST(boolean_schemas_preserve_tool_argument_constraints) {
+    const json values = json::parse(R"([null,true,false,0,-12.25,"hello",[],[1,"hi",null],{},{"x":[true,null]}])");
+    const auto root = json_schema_to_grammar(true, true);
+    const auto items = json_schema_to_grammar(json::parse(R"({"type":"array","items":true})"), true);
+    CHECK_EQ(gbnf_admits(items, values.dump()), 1);
+    CHECK_EQ(gbnf_admits(items, "true"), 0);
+    auto params = json::parse(R"({"type":"object","properties":{"evidence":true},
+                                  "required":["evidence"],"additionalProperties":false})");
+    const auto grammar = json_schema_to_grammar(params, true);
+    for (const auto& v : values) {
+        CHECK_EQ(gbnf_admits(root, v.dump()), 1);
+        CHECK_EQ(gbnf_admits(grammar, json({{"evidence", v}}).dump()), 1);
+    }
+    CHECK_EQ(gbnf_admits(root, "{"), 0);
+    CHECK_EQ(gbnf_admits(grammar, "{}"), 0);
+    CHECK_EQ(gbnf_admits(grammar, R"({"evidence":null,"extra":0})"), 0);
+    for (const auto& never : json::parse(R"([false,{"oneOf":[true,true]}])")) {
+        params["properties"]["evidence"] = never;
+        for (const auto& schema : {never, params}) {
+            try {
+                json_schema_to_grammar(schema, true);
+                CHECK(false);
+            } catch (const std::invalid_argument& e) {
+                CHECK(std::string(e.what()).find("accepts no value") != std::string::npos);
+            }
+        }
+        auto optional = params;
+        optional.erase("required");
+        const auto opt = json_schema_to_grammar(optional, true);
+        CHECK_EQ(gbnf_admits(opt, "{}"), 1);
+        CHECK_EQ(gbnf_admits(opt, R"({"evidence":0})"), 0);
+    }
+}
+
+TEST(one_of_true_excludes_other_matches) {
+    common_schema_info info;
+    const auto values = json::parse(R"(["hello",0,1.25,true,null,[],{"x":"s"}])");
+    for (const auto& row : json::parse(R"([
+        [{"oneOf":[true,{"type":"string"}]},                 "0111111"],
+        [{"oneOf":[false,true]},                             "1111111"],
+        [{"oneOf":[{"not":{}},true]},                        "1111111"],
+        [{"anyOf":[true,{"type":"string"}]},                 "1111111"],
+        [{"oneOf":[{"type":["string","null"]},true,{"type":"string","title":"s"}]}, "0111011"],
+        [{"oneOf":[true,{"type":"integer"},{"type":"number"}]}, "1001111"],
+        [{"type":["integer","string"],"oneOf":[true,{"type":"string"}]}, "0100000"],
+        [{"anyOf":[{"oneOf":[true,true]},{"type":"null"}]},  "0000100"]
+    ])")) {
+        const auto grammar = json_schema_to_grammar(row[0], true);
+        const auto expected = row[1].get<std::string>();
+        REQUIRE_EQ(expected.size(), values.size());
+        for (size_t i = 0; i < values.size(); ++i)
+            CHECK_EQ(gbnf_admits(grammar, values[i].dump()), expected[i] - '0');
+        CHECK_EQ((info.allowed_types(row[0]) & COMMON_SCHEMA_TYPE_STRING) != 0, expected[0] == '1');
+    }
+    CHECK(info.unsatisfiable(json::parse(R"({"oneOf":[true,{}]})")));
+    CHECK(info.unsatisfiable(json::parse(R"({"oneOf":[{"const":1},true,true]})")));
+    for (const auto& schema : json::parse(R"([
+        {"oneOf":[true,{"const":1}]},
+        {"oneOf":[true,{"type":"integer"}]},
+        {"oneOf":[{"type":"string","pattern":"^a"},true]},
+        {"oneOf":[true,false],"enum":[1]}
+    ])")) {
+        try {
+            json_schema_to_grammar(schema, true);
+            CHECK(false);
+        } catch (const std::invalid_argument& e) {
+            CHECK(std::string(e.what()).find("Unsupported oneOf with true") != std::string::npos);
+        }
+    }
+}
+
+TEST(bare_true_in_large_tool_list_binds_and_renders) {
+    json tools = json::array();
+    for (size_t i = 0; i < 117; ++i) {
+        if (i == 58) {
+            tools.push_back(json::parse(R"({"type":"function","function":{"name":"core_evidence_browse",
+                "description":"Browse evidence","parameters":{"type":"object","properties":{"evidence":true},
+                "required":["evidence"],"additionalProperties":false}}})"));
+        } else {
+            auto tool = agent_tools().at(i % agent_tools().size());
+            tool["function"]["name"] = "other_" + std::to_string(i);
+            tools.push_back(tool);
+        }
+    }
+    Bench* b = bench(models().front(), ChatRequest{}, tools);
+    REQUIRE(b);
+    const auto grammar = make_grammar(b->format(), tools, b->prompt().generation_prompt);
+    const auto args = json::parse(R"({"evidence":{"x":[true,null]}})");
+    const auto reply = b->render_reply(message("ok", "", {call("core_evidence_browse", args)}));
+    const auto pos = reply.find(b->format().call_open);
+    REQUIRE(pos != std::string::npos);
+    CHECK_EQ(gbnf_admits(b->prompt().grammar, reply.substr(pos)), 1);
+    CHECK_EQ(gbnf_admits(grammar.text, reply.substr(pos)), 1);
+    const auto parsed = b->new_parse(reply);
+    REQUIRE_EQ(parsed.calls.size(), size_t(1));
+    CHECK_EQ(parsed.calls[0].name, "core_evidence_browse");
+    CHECK(json::parse(parsed.calls[0].arguments) == args);
 }
 
 TEST(qwen4_mcp_tool_accepts_non_null_argument_schema) {

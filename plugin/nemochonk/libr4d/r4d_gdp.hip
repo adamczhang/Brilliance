@@ -1574,7 +1574,8 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
   }
   g.scale = (float)r4d_getf(a, "scale", 1.0);
   g.eps = (float)r4d_getf(a, "l2_eps", 1e-6);
-  g.lower_bound = (float)r4d_getf(a, "decay_lower_bound", -1e30);
+  /* Canonical `lower_bound`; `decay_lower_bound` is the compatible NemoChonk alias. */
+  g.lower_bound = (float)r4d_getf(a, "lower_bound", r4d_getf(a, "decay_lower_bound", -1e30));
   if (!std::isfinite(g.scale) || !std::isfinite(g.eps) || g.eps <= 0 ||
       !std::isfinite(g.lower_bound) || g.lower_bound > 0.0)
     return R4D_NO(RAD_E_SHAPE);

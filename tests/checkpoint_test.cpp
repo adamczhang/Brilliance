@@ -1153,6 +1153,57 @@ std::string ct_config(const char* symmetric, int group) {
 
 }  /* namespace */
 
+TEST(hy41_mixed_ct_slices_codes_and_scales_together) {
+    const std::string config = R"({
+      "model_type":"hy_v4_flash","quantization_config":{"quant_method":"compressed-tensors",
+      "format":"mixed-precision","config_groups":{
+        "moe_int4":{"format":"pack-quantized",
+          "weights":{"type":"int","num_bits":4,"strategy":"group","group_size":128,"dynamic":false,"symmetric":true},
+          "input_activations":{"type":"float","num_bits":8,"strategy":"token","dynamic":true,"symmetric":true}},
+        "linear_fp8":{"format":"float-quantized",
+          "weights":{"type":"float","num_bits":8,"strategy":"block","block_structure":[128,128],"dynamic":false,"symmetric":true},
+          "input_activations":{"type":"float","num_bits":8,"strategy":"group","group_size":128,"dynamic":true,"symmetric":true}},
+        "draft_fp8_block_dfly":{"format":"float-quantized",
+          "weights":{"type":"float","num_bits":8,"strategy":"block","block_structure":[128,128],"dynamic":false,"symmetric":true},
+          "input_activations":{"type":"float","num_bits":8,"strategy":"tensor","dynamic":true,"symmetric":true}}
+      }}})";
+    const char* src = "model.layers.1.mlp.experts.gate_up_proj";
+    std::vector<T> ts;
+    add_ct(&ts, "unused", make_ct(8, 256, 128, 3));
+    ts[0].name = std::string(src) + "_packed";
+    ts[0].shape = {2, 4, 32};
+    ts[1].name = std::string(src) + "_scale";
+    ts[1].shape = {2, 4, 2};
+    Checkpoint ck;
+    REQUIRE_OK(open_ck(ck, ts, config));
+    REQUIRE(ck.imports() == Checkpoint::Import::CtInt4);
+    REQUIRE(ck.meta().has("hy41_int4"));
+    CkptWeight w;
+    std::string why;
+    for (int e : {1, 0}) {
+        REQUIRE_OK(resolve_one(ck, map("ex", RAD_MAP_COPY, {src}, {e}), &w, &why));
+        REQUIRE(w.imported);
+        REQUIRE_EQ(w.rows, 4);
+        REQUIRE_EQ(w.cols, 256);
+        std::vector<uint8_t> codes(512), scales(16);
+        REQUIRE_OK(ckpt_plane_rows(w, 0, 0, 4, codes.data(), &why));
+        REQUIRE_OK(ckpt_plane_rows(w, 1, 0, 4, scales.data(), &why));
+        for (size_t i = 0; i < codes.size(); ++i)
+            CHECK_EQ(codes[i], (ts[0].bytes[e * codes.size() + i] ^ 0x88));
+        CHECK(!std::memcmp(scales.data(), ts[1].bytes.data() + e * scales.size(), scales.size()));
+    }
+    Checkpoint bad;
+    std::string other = config;
+    other.replace(other.find("token"), 5, "group");
+    REQUIRE_OK(open_ck(bad, ts, other));
+    CHECK(bad.imports() == Checkpoint::Import::None);
+    CHECK(!bad.import_refusal().empty());
+    ts.pop_back();
+    Checkpoint missing;
+    REQUIRE_OK(open_ck(missing, ts, config));
+    CHECK(resolve_one(missing, map("ex", RAD_MAP_COPY, {src}, {1}), &w, &why) != RAD_OK);
+}
+
 /* CT-INT4 is imported: gate and up, each a packed weight, become one `i4*bf16[1x32]` weight with
  * the shipped codes made signed and the shipped scales. Read as f32 it is (code - 8) times its
  * group's scale; codes below 8 are negative weights, so the subtraction must be signed. */

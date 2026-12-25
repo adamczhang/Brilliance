@@ -61,8 +61,8 @@ def verify_bounds(result, dpi, *, small=False, saved=None):
     have_left, have_top, have_right, have_bottom = result["bounds"]
     assert left <= have_left < have_right <= right and top <= have_top < have_bottom <= bottom, result
     if saved:
-        width = min(saved[2] - saved[0], right - left)
-        height = min(saved[3] - saved[1], bottom - top)
+        width = min(max(saved[2] - saved[0], 390 * dpi // 96), right - left)
+        height = min(max(saved[3] - saved[1], 520 * dpi // 96), bottom - top)
         expected_left = min(max(saved[0], left), right - width)
         expected_top = min(max(saved[1], top), bottom - height)
         assert result["bounds"] == [expected_left, expected_top, expected_left + width, expected_top + height]
@@ -131,6 +131,9 @@ def main():
              saved=[left + 180, top + 100, left + 1980, top + 1200])
     run_case(archive, scratch, "restore-clamped-bounds", 192, hook=hook, small=True,
              saved=[left + 600, top + 350, left + 2200, top + 1550])
+    # A saved window from a lower scale can be smaller than the new minimum.
+    run_case(archive, scratch, "restore-near-edge", 192, hook=hook, small=True,
+             saved=[left + 1000, top + 400, left + 1450, top + 950])
 
 
 if __name__ == "__main__":

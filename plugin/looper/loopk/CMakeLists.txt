@@ -21,12 +21,14 @@ endif()
 if(NOT RAD_HIP_FOUND OR NOT LOOPK_GPU_TARGETS)
   message(STATUS "loopk: no device build for gfx12 here -- only the host reference is built")
   rad_add_plugin(loopk kernels SOURCES ${LOOPK_COMMON})
+  target_compile_definitions(loopk PRIVATE LOOPK_BUILD_TARGET="host")
 else()
   rad_add_plugin(loopk kernels SOURCES ${LOOPK_COMMON}
                  HIP_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/loopk.hip
                              ${CMAKE_CURRENT_SOURCE_DIR}/cascade_kernels.hip
                  GPU_TARGETS ${LOOPK_GPU_TARGETS})
-  target_compile_definitions(loopk PRIVATE LOOPK_WITH_DEVICE=1)
+  string(JOIN " " LOOPK_BUILD_TARGET ${LOOPK_GPU_TARGETS})
+  target_compile_definitions(loopk PRIVATE LOOPK_WITH_DEVICE=1 LOOPK_BUILD_TARGET="${LOOPK_BUILD_TARGET}")
 endif()
 
 # The host reference rounds as the device does: no FMA contraction.

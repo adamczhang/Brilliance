@@ -257,8 +257,9 @@ TEST(the_runtime_limit_and_its_fallback_come_from_one_function) {
 }
 
 /* Review finding 9 (2026-12-19): what the device layer's free does to the pin account. A view whose
- * unregister or unmap failed may still hold its locked pages, so it stays charged; a checked
- * release reads Released only when the release was confirmed, for a view as for a pin. */
+ * unregister or unmap failed may still hold its locked pages, so it stays charged; a hipHostFree
+ * that failed may still hold its pin too, so it stays charged as well and a retry releases it once.
+ * A checked release reads Released only when the release was confirmed, for a view as for a pin. */
 TEST(a_failed_release_keeps_its_pin_charge) {
     using rad::PinFree;
     using rad::PinOutcome;
@@ -268,8 +269,8 @@ TEST(a_failed_release_keeps_its_pin_charge) {
         CHECK(pin_free_end(PinFree::HostFreed, before).uncharge);
         CHECK(pin_free_end(PinFree::ViewReleased, before).uncharge);
         CHECK(!pin_free_end(PinFree::ViewFailed, before).uncharge);
-        /* An unchecked hipHostFree that failed gives the bytes back, as it always has. */
-        CHECK(pin_free_end(PinFree::HostFreeFailed, before).uncharge);
+        /* An unchecked hipHostFree that failed keeps its charge too, checked or not. */
+        CHECK(!pin_free_end(PinFree::HostFreeFailed, before).uncharge);
         for (PinFree how : {PinFree::HostFreed, PinFree::HostFreeFailed, PinFree::ViewReleased,
                             PinFree::ViewFailed})
             CHECK(pin_free_end(how, before).outcome == before);
@@ -284,6 +285,70 @@ TEST(a_failed_release_keeps_its_pin_charge) {
     CHECK(pin_free_end(PinFree::ViewFailed, checking).outcome == checking);
     CHECK(!pin_free_end(PinFree::HostFreeFailed, checking).uncharge);
     CHECK(pin_free_end(PinFree::HostFreeFailed, checking).outcome == checking);
+}
+
+/* Finding #1/#2 (2026-12-24): a registered view releases through unregister then unmap. A failure
+ * keeps the caller's state, so a retry never unregisters twice; after an unregister that succeeded
+ * and an unmap that failed, a retry starts at the unmap step with registered=false. */
+TEST(a_view_release_retries_without_unregistering_twice) {
+    struct FakeApi {
+        int unregisters = 0, unmaps = 0, closes = 0, marks = 0;
+        bool unregister_ok = true, unmap_ok = true;
+        bool unregister(void*) { ++unregisters; return unregister_ok; }
+        void unregistered(void*) { ++marks; }
+        bool unmap(void*) { ++unmaps; return unmap_ok; }
+        void close_section(void*) { ++closes; }
+    };
+
+    {
+        FakeApi api;
+        rad::ViewReleaser<FakeApi> rel(api, true);
+        CHECK(rel.release(nullptr) == rad::ViewFree::Released);
+        CHECK_EQ(api.unregisters, 1);
+        CHECK_EQ(api.marks, 1);
+        CHECK_EQ(api.unmaps, 1);
+        CHECK_EQ(api.closes, 1);
+    }
+    {
+        /* Unregister failure: nothing after it runs, and the caller still owns a registered view. */
+        FakeApi api;
+        api.unregister_ok = false;
+        rad::ViewReleaser<FakeApi> rel(api, true);
+        CHECK(rel.release(nullptr) == rad::ViewFree::Failed);
+        CHECK_EQ(api.unregisters, 1);
+        CHECK_EQ(api.marks, 0);
+        CHECK_EQ(api.unmaps, 0);
+        CHECK_EQ(api.closes, 0);
+    }
+    {
+        /* Unmap failure after a successful unregister: the retry must not unregister again. */
+        FakeApi api;
+        api.unmap_ok = false;
+        rad::ViewReleaser<FakeApi> first(api, true);
+        CHECK(first.release(nullptr) == rad::ViewFree::Failed);
+        CHECK_EQ(api.unregisters, 1);
+        CHECK_EQ(api.marks, 1);
+        CHECK_EQ(api.unmaps, 1);
+        CHECK_EQ(api.closes, 0);
+
+        api.unmap_ok = true;
+        rad::ViewReleaser<FakeApi> retry(api, false);
+        CHECK(retry.release(nullptr) == rad::ViewFree::Released);
+        CHECK_EQ(api.unregisters, 1);
+        CHECK_EQ(api.marks, 1);
+        CHECK_EQ(api.unmaps, 2);
+        CHECK_EQ(api.closes, 1);
+    }
+    {
+        /* An unregistered view goes straight to unmapping. */
+        FakeApi api;
+        rad::ViewReleaser<FakeApi> rel(api, false);
+        CHECK(rel.release(nullptr) == rad::ViewFree::Released);
+        CHECK_EQ(api.unregisters, 0);
+        CHECK_EQ(api.marks, 0);
+        CHECK_EQ(api.unmaps, 1);
+        CHECK_EQ(api.closes, 1);
+    }
 }
 
 RAD_TEST_MAIN()

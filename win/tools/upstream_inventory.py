@@ -230,7 +230,7 @@ def check_projects(before, after, paths, pairs, errors):
         errors.append(f'missing project record for plugin/{project}')
     for project in sorted(projects):
         record = f'plugin/{project}/UPSTREAM.md'
-        url = re.search(r'https://(?:(?:github\.com|codeberg\.org|huggingface\.co)/[\w.-]+/[\w.-]+|api-docs\.deepseek\.com/guides/computer_use)', text(record))
+        url = re.search(r'https://(?:(?:github\.com|codeberg\.org|git\.radiance\.stilldeadco\.de|huggingface\.co)/[\w.-]+/[\w.-]+|api-docs\.deepseek\.com/guides/computer_use)', text(record))
         if not url or not re.search(r'(?m)^\| [^|]+\| ' + re.escape(url[0]) + r'(?=/|\s)', watch):
             errors.append(f'project missing from watch list: {record}')
 

@@ -6,41 +6,39 @@ import re
 import secrets
 import threading
 import time
-from bisect import bisect_left
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from itertools import product
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
+from goose_cron import Cron
 from goose_extensions import checked_url
 from goose_models import LOCAL_PROVIDER, Selection, model_id
 from goose_providers_settings import ENGINES, checked_id
 from goose_recipe_runs import folder_identity
 from goose_scheduler_relay import SCHEDULER_RADIANCE_PROVIDER, SESSION_ID
 from goose_scheduler_runtime import SCHEDULE_ID, SchedulerDeclined, SchedulerError
-from user_data import checked_path, load_json, store_json
+from user_data import checked_path
 
 
 ROOT = "/api/goose/schedules"
 HISTORY_LIMIT = 30
-RECORD_LIMIT = 512
-CRON_FIELD = re.compile(r"[a-zA-Z0-9*?/,#-]+")
-CRON_WEEKDAYS = dict(zip(("SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"), range(7)))
 EXTENSION_FIELDS = {"name", "type", "description", "timeout", "available_tools", "bundled"}
-RUN_STATES = {"starting", "completed", "cancelled", "interrupted", "unknown", "skipped", "failed"}
 SKIP_REASONS = {
     "model_not_loaded": "The approved local model was not loaded.",
     "engine_changed": "The local server changed during this run.",
 }
-MISSING_KEY = "Goose could not find the provider key. Save the key in Goose settings and reopen Brilliance."
+MISSING_KEY = "Goose could not find the provider key. Save the key in Goose settings and try again."
 SELECT_PROVIDER = "Choose Brilliance (local) or an eligible custom provider. Enable keyed providers under Provider access. OAuth sign-in is unavailable for schedules."
 
 
 def cron_expression(value):
-    fields = value.split() if isinstance(value, str) and len(value) <= 120 else []
-    if len(fields) not in (5, 6) or any(not CRON_FIELD.fullmatch(part) for part in fields):
-        raise SchedulerError("Enter a five- or six-field cron expression. A sixth field adds seconds at the start.")
-    return " ".join(fields)
+    try:
+        if not isinstance(value, str) or len(value) > 120:
+            raise ValueError
+        Cron(value).next_after()
+    except (ValueError, OverflowError, OSError):
+        raise SchedulerError("Enter a valid five- or six-field cron expression.") from None
+    return " ".join(value.split())
 
 
 def machine_timezone(local=None):
@@ -48,99 +46,15 @@ def machine_timezone(local=None):
     return f"{local.tzname()} (UTC{local:%z})"
 
 
-def preview_clock_field(field, limit):
-    if field == "*":
-        return range(limit + 1)
-    if field.isdecimal():
-        value = int(field)
-        if value <= limit:
-            return (value,)
-        raise ValueError
-    if field.startswith("*/") and field[2:].isdecimal():
-        step = int(field[2:])
-        if 1 <= step <= limit + 1:
-            return range(0, limit + 1, step)
-        if step == 0:
-            raise ValueError
-    return None
-
-
-def preview_weekdays(field):
-    if field == "*":
-        return range(7)
-    parts = field.upper().split("-")
-    if len(parts) > 2:
-        return None
-    if len(parts) == 2 and parts[1] == "SUN":
-        parts[1] = "7"  # Croner expands a range ending in SUN through day 7.
-    days = [int(part) if part.isdecimal() else CRON_WEEKDAYS.get(part) for part in parts]
-    if any(day is None for day in days):
-        return None
-    if not 0 <= days[0] <= days[-1] <= 7:
-        raise ValueError
-    return {day % 7 for day in range(days[0], days[-1] + 1)}
-
-
-def unique_local_time(wall, zone):
-    def resolve(fold):
-        candidate = wall.replace(tzinfo=zone, fold=fold)
-        return candidate.astimezone() if zone is None else candidate
-
-    first, second = resolve(0), resolve(1)
-    instant = first.astimezone(timezone.utc)
-    if instant == second.astimezone(timezone.utc) and instant.astimezone(zone).replace(tzinfo=None) == wall:
-        return first
-    return None
-
-
 def next_cron_occurrence(value, *, now=None, zone=None):
-    """Read-only preview of a verified subset of the pinned Goose cron format."""
-    unavailable = {"state": "unavailable"}
     try:
-        fields = cron_expression(value).split()
-    except SchedulerError as error:
-        return {"state": "invalid", "message": str(error)}
-    if len(fields) == 5:
-        fields.insert(0, "0")
-    second, minute, hour, day_of_month, month, weekday = fields
-    try:
-        seconds = preview_clock_field(second, 59)
-        minutes = preview_clock_field(minute, 59)
-        hours = preview_clock_field(hour, 23)
-        days = preview_weekdays(weekday)
-    except ValueError:
-        return {"state": "invalid", "message": "Check the cron field values."}
-    if day_of_month != "*" or month != "*" or None in (seconds, minutes, hours, days):
-        return unavailable
-
-    # Goose 1.62 uses Croner with seconds and the machine's local timezone.
-    # Decline to predict across a clock change, skipped hour or repeated hour.
-    try:
-        local = (now if now is not None else datetime.now(timezone.utc)).astimezone(zone)
-        wall = local.replace(tzinfo=None)
-        if unique_local_time(wall, zone) is None:
-            return unavailable
-        minimum = wall.replace(microsecond=0) + timedelta(seconds=1)
-        for delta in range(8):
-            day = minimum.date() + timedelta(days=delta)
-            if (day.weekday() + 1) % 7 not in days:
-                continue
-            cutoff = (minimum.hour, minimum.minute, minimum.second) if delta == 0 else (0, 0, 0)
-            for h, m in product(hours, minutes):
-                if (h, m) < cutoff[:2]:
-                    continue
-                index = bisect_left(seconds, cutoff[2]) if (h, m) == cutoff[:2] else 0
-                if index == len(seconds):
-                    continue
-                candidate = datetime(day.year, day.month, day.day, h, m, seconds[index])
-                occurrence = unique_local_time(candidate, zone)
-                if occurrence is None or occurrence.utcoffset() != local.utcoffset():
-                    return unavailable
-                return {"state": "available", "wall_time": candidate.isoformat(),
-                        "timezone": machine_timezone(occurrence)}
-    except (OSError, OverflowError, ValueError):
-        return unavailable
-    return unavailable
+        if not isinstance(value, str) or len(value) > 120:
+            raise ValueError
+        due = Cron(value).next_after(now, zone)
+        return {"state": "available", "wall_time": due.replace(tzinfo=None).isoformat(),
+                "timezone": machine_timezone(due)}
+    except (ValueError, OverflowError, OSError):
+        return {"state": "invalid", "message": "Check the five or six cron fields."}
 
 
 def valid_id(value, pattern, label):
@@ -218,16 +132,13 @@ class Schedules:
         self.app = app
         self.lock = threading.RLock()
         self.reviews = {}
-        self.workers = {}
         self.cancelling = {}
-        self.manual = None
-        self.records = None
 
     @property
     def runtime(self):
         runtime = self.app.scheduler
         if self.app.closing or not runtime or not runtime.snapshot()["available"]:
-            raise SchedulerError("The Goose scheduler is unavailable.")
+            raise SchedulerError("The recipe scheduler is unavailable.")
         return runtime
 
     def jobs(self):
@@ -240,49 +151,17 @@ class Schedules:
                 return job
         raise SchedulerError("This schedule is no longer available.")
 
-    def read_state(self):
-        if self.manual is not None:
-            return
-        path = checked_path(self.runtime.paths.root, "brilliance-run-status.json")
-        raw = load_json(path, {}) if not path.exists() or path.stat().st_size <= 1024 * 1024 else {}
-        self.manual, self.records = {}, {}
-        if isinstance(raw, dict):
-            for section, dest, pattern in (("manual", self.manual, SCHEDULE_ID), ("sessions", self.records, SESSION_ID)):
-                entries = raw.get(section)
-                if not isinstance(entries, dict):
-                    continue
-                for key, row in list(entries.items())[-RECORD_LIMIT:]:
-                    if not pattern.fullmatch(key) or not isinstance(row, dict) or row.get("state") not in RUN_STATES:
-                        continue
-                    state = row["state"]
-                    dest[key] = {**row, "state": "interrupted" if state == "starting" else state}
-
-    def save_state(self, runtime):
-        path = checked_path(runtime.paths.root, "brilliance-run-status.json")
-        store_json(path, {"manual": self.manual, "sessions": self.records})
-
-    @staticmethod
-    def remember(mapping, ident, row):
-        mapping.pop(ident, None)
-        mapping[ident] = row
-        if len(mapping) > RECORD_LIMIT:
-            del mapping[next(iter(mapping))]
-
     def show_job(self, job):
         ident = job["id"]
         approval = self.runtime.schedule_approval(ident)
         provider = approval.get("provider")
-        manual = self.manual.get(ident)
-        manual_status = dict(manual) if manual else None
-        if manual_status and manual_status["state"] == "starting" and ident not in self.workers:
-            manual_status["state"] = "interrupted"
         return {"id": ident, "title": approval.get("title") or ident, "cron": job["cron"],
                 "provider": ("Brilliance (local)" if provider == SCHEDULER_RADIANCE_PROVIDER
                              else approval.get("provider_label") or provider),
                 "provider_enabled": approval["provider_enabled"],
                 "model": approval.get("model"), "recipe_id": approval.get("recipe_id"),
                 "paused": job["paused"], "running": job["currentlyRunning"], "last_run": job.get("lastRun"),
-                "manual": manual_status}
+                "manual": job.get("manual"), "next_run": job.get("nextRun"), "last_result": job.get("lastResult")}
 
     def list(self):
         state = self.app.scheduler.snapshot() if self.app.scheduler else {
@@ -294,7 +173,6 @@ class Schedules:
         with self.lock:
             jobs = []
             if state["available"] and not self.app.closing:
-                self.read_state()
                 jobs = [self.show_job(job) for job in self.jobs()]
             return {"runtime": state, "timezone": machine_timezone(), "jobs": jobs,
                     "keep_running": (self.app.data.folder / "tray-enabled").is_file()}
@@ -357,7 +235,7 @@ class Schedules:
                 if not job["paused"]:
                     runtime.request("schedules/pause", {"scheduleId": job["id"]})
             if any(not self.job(job["id"])["paused"] for job in affected):
-                raise SchedulerError("Goose did not confirm that the provider's schedules paused.")
+                raise SchedulerError("Brilliance did not confirm that the provider's schedules paused.")
             runtime.set_provider_opt_in(source, alias)
             return self.provider_access()
 
@@ -483,31 +361,9 @@ class Schedules:
                 raise SchedulerError("Provider access changed. Enable this provider and review its schedule again.")
             if folder_identity(approved.workspace) != approved.folder_identity:
                 raise SchedulerError("The scheduler working folder changed. Review it again.")
-            if old and not old["paused"]:
-                runtime.request("schedules/pause", {"scheduleId": old["id"]})
-                if not self.job(old["id"])["paused"]:
-                    raise SchedulerError("Goose did not confirm that the old schedule paused.")
-            try:
-                runtime.create(ident, review.cron, approved.recipe, presentation=presentation,
-                               provider_definition=review.provider, keyed_provider=keyed)
-            except SchedulerDeclined as error:
-                if old and not old["paused"]:
-                    runtime.request("schedules/unpause", {"scheduleId": old["id"]})
-                if error.invalid_parameters:
-                    raise SchedulerError("Goose rejected the cron expression or the recipe. Reopen the review to try again.") from None
-                raise
-            except SchedulerError:
-                if not any(job["id"] == ident for job in self.jobs()):
-                    raise SchedulerError("Goose did not confirm creation. Refresh Schedules before retrying.") from None
-            warning = ""
-            if old:
-                try:
-                    runtime.delete(old["id"])
-                except SchedulerError:
-                    if any(job["id"] == old["id"] for job in self.jobs()):
-                        warning = "The replacement is active. The old schedule is still paused. Delete it from Schedules."
-            self.read_state()
-            return {"state": "done", "schedule": self.show_job(self.job(ident)), "warning": warning}
+            runtime.create(ident, review.cron, approved.recipe, presentation=presentation,
+                           provider_definition=review.provider, keyed_provider=keyed, replaces=review.replaces)
+            return {"state": "done", "schedule": self.show_job(self.job(ident)), "warning": ""}
 
     def cancel_review(self, body):
         with self.lock:
@@ -516,7 +372,7 @@ class Schedules:
             return self.app.recipe_runs.cancel(body)
 
     def require_idle(self, job):
-        if job["currentlyRunning"] or job["id"] in self.workers:
+        if job["currentlyRunning"]:
             raise SchedulerError("Wait for the active run to finish.")
 
     def active_run(self, runtime, ident):
@@ -535,22 +391,16 @@ class Schedules:
     def change(self, action, body):
         with self.lock:
             runtime = self.runtime
-            self.read_state()
             job = self.job(body.get("id"))
             ident = job["id"]
-            if action != "cancel-run":
+            if action not in ("cancel-run", "pause"):
                 self.require_idle(job)
             params = {"scheduleId": ident}
             if action == "delete":
-                # Pause first so a time trigger cannot race the delete.
-                if not job["paused"]:
-                    runtime.request("schedules/pause", params)
                 runtime.delete(ident)
                 if any(item["id"] == ident for item in self.jobs()):
-                    raise SchedulerError("Goose did not confirm deletion.")
-                self.manual.pop(ident, None)
+                    raise SchedulerError("Brilliance did not confirm deletion.")
                 self.cancelling.pop(ident, None)
-                self.save_state(runtime)
                 return {"deleted": ident}
             if action == "cron":
                 cron = cron_expression(body.get("cron"))
@@ -558,7 +408,7 @@ class Schedules:
                     runtime.request("schedules/update", {**params, "cron": cron})
                 except SchedulerDeclined as error:
                     if error.invalid_parameters:
-                        raise SchedulerError("Goose rejected this cron expression. The schedule timing was retained.") from None
+                        raise SchedulerError("Brilliance rejected this cron expression. The schedule timing was retained.") from None
                     raise
             elif action == "cancel-run":
                 expected = valid_id(body.get("session_id"), SESSION_ID, "run")
@@ -568,7 +418,7 @@ class Schedules:
                 # Native cron can start another run even under our lock. Only an atomic
                 # compare-and-cancel operation is safe. Never fall back to job-wide kill.
                 if not active["can_cancel"]:
-                    raise SchedulerError("This Goose version cannot safely cancel an individual run.")
+                    raise SchedulerError("This scheduler cannot safely cancel an individual run.")
                 if not active["cancelling"]:
                     if runtime.cancel_run_if_current(ident, expected) is not True:
                         raise SchedulerError("Cancellation was not confirmed. Refresh the schedule.")
@@ -578,67 +428,18 @@ class Schedules:
             current = self.job(ident)
             if ((action == "cron" and current["cron"] != cron)
                     or (action in ("pause", "unpause") and current["paused"] != (action == "pause"))):
-                raise SchedulerError("Goose did not confirm the schedule change.")
+                raise SchedulerError("Brilliance did not confirm the schedule change.")
             return {"job": self.show_job(current), "cancellation_requested": action == "cancel-run"}
 
     def run_now(self, body):
         with self.lock:
-            runtime = self.runtime
-            self.read_state()
-            job = self.job(body.get("id"))
-            ident = job["id"]
-            if not runtime.schedule_approval(ident)["provider_enabled"]:
-                raise SchedulerError("Enable this provider for schedules before running the job.")
-            if ident in self.workers or job["currentlyRunning"]:
-                return {"accepted": False, "job": self.show_job(job)}
-            record = {"state": "starting", "created": datetime.now(timezone.utc).isoformat()}
-            self.remember(self.manual, ident, record)
-            self.save_state(runtime)
-            worker = threading.Thread(target=self.run_worker, args=(runtime, ident, record), daemon=True)
-            self.workers[ident] = worker
-            try:
-                worker.start()
-            except RuntimeError:
-                self.workers.pop(ident, None)
-                record["state"] = "interrupted"
-                self.save_state(runtime)
-                raise SchedulerError("The Run now worker could not start.") from None
-            return {"accepted": True, "job": self.show_job(job)}
-
-    def run_worker(self, runtime, ident, record):
-        try:
-            result = runtime.run_now(ident)
-            confirmed = result.get("status")
-            state = confirmed if confirmed in {"completed", "cancelled", "skipped", "failed"} else "unknown"
-            session = result.get("sessionId")
-            message = MISSING_KEY if result.get("reason") == "provider_key_missing" else None
-        except (OSError, ValueError):
-            state, session, message = "unknown", None, None
-        with self.lock:
-            row = {**record, "state": state}
-            if message:
-                row["message"] = message
-            if isinstance(session, str) and SESSION_ID.fullmatch(session):
-                row["session_id"] = session
-                self.remember(self.records, session, {"state": state, "schedule_id": ident})
-            if self.manual.get(ident) is record:
-                self.manual[ident] = row
-            try:
-                self.save_state(runtime)
-            finally:
-                self.workers.pop(ident, None)
-
-    def settle(self):
-        with self.lock:
-            workers = tuple(self.workers.values())
-        for worker in workers:
-            worker.join(timeout=2)
-        return all(not worker.is_alive() for worker in workers)
+            ident = valid_id(body.get("id"), SCHEDULE_ID, "schedule")
+            accepted = self.runtime.run_now(ident, background=True)
+            return {"accepted": accepted, "job": self.show_job(self.job(ident))}
 
     def detail(self, ident):
         with self.lock:
             runtime = self.runtime
-            self.read_state()
             job = self.job(ident)
             active = self.active_run(runtime, ident)
             sessions = runtime.request("schedules/sessions/list", {"scheduleId": ident, "limit": HISTORY_LIMIT})
@@ -650,18 +451,16 @@ class Schedules:
                 if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
                     continue
                 skip = skips.get(session)
-                record = self.records.get(session, {})
-                state = "unknown"
-                message = None
+                state = row.get("state", "unknown")
+                message = row.get("message")
                 if skip:
                     state = "skipped"
                     message = SKIP_REASONS.get(skip.get("reason"), "The scheduler skipped this run.")
                 elif active["session_id"] == session:
                     state = "running"
-                elif record.get("schedule_id") == ident:
-                    state = record["state"]
                 rows.append({"id": session, "created": row.get("createdAt") or row.get("updatedAt"),
-                             "state": state, "message": message})
+                             "state": state, "message": message,
+                             "seconds": row.get("seconds"), "tokens": row.get("tokens")})
             try:
                 key_available = runtime.provider_key_available(ident)
             except SchedulerError:

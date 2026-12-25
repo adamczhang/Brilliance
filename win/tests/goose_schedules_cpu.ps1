@@ -1,5 +1,4 @@
 param(
-  [Parameter(Mandatory)][string]$Goose,
   [Parameter(Mandatory)][string]$Lean,
   [Parameter(Mandatory)][string]$Engine,
   [Parameter(Mandatory)][string]$Stopper,
@@ -34,7 +33,7 @@ try {
     Start-Sleep -Seconds 1
   }
   if (-not $ready) { throw 'CPU server did not expose a resident MiniCPM5-2B' }
-  & python -B $live $Goose $Lean $fixture local-loaded
+  & python -B $live $Lean $fixture local-loaded
   if ($LASTEXITCODE) { throw 'The resident CPU schedule check failed' }
 } finally {
   if ($enginePid) {
@@ -44,5 +43,5 @@ try {
     Write-Output 'RESULT schedules-cpu-stop pass'
   }
 }
-& python -B $live $Goose $Lean $fixture local-unloaded
+& python -B $live $Lean $fixture local-unloaded
 if ($LASTEXITCODE) { throw 'The unloaded CPU schedule check failed' }

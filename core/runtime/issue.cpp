@@ -945,6 +945,13 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
      * operand is resolved; a refusal on the way dispatches what was gathered (abort_step_msg), so
      * the device arrays hold what `cur` says they do. */
     wtab_gather_ = rec_ == nullptr;
+#if defined(_WIN32)
+    // Mapped vision matrices otherwise cross PCIe again for each output tile.
+    // Keep one live matrix per launch. The copy, kernel and next overwrite
+    // are ordered on the same stream. Never publish this address to a tape.
+    bool stage_matrix = vision_window_ && batch_ && batch_->enc && lane_ == 0 &&
+                        dom == RAD_DOMAIN_DEVICE && !rec_ && !oracle_;
+#endif
     for (int i = 0; i < n_opd; ++i) {
         const RadOperand& o = opd[i];
         RadTensor&        tt = t[i];
@@ -1030,6 +1037,19 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                               2 * gen_lora_slot_ * slot.rows;
                 }
             }
+#if defined(_WIN32)
+            if (stage_matrix && tt.data && !o.offset) {
+                const auto& weight = program_->weights[wh];
+                const int64_t bytes = weight.stored_bytes;
+                if (weight.decl.access == RAD_ACCESS_PER_REQUEST && !weight.alias_of &&
+                    bytes >= (1ll << 18) && bytes <= vision_window_bytes) {
+                    const int copy = rad_memcpy_async(vision_window_, tt.data, bytes, cur_stream());
+                    if (copy < 0) return abort_step_msg(h, copy, "vision matrix staging failed");
+                    tt.data = vision_window_;
+                    stage_matrix = false;
+                }
+            }
+#endif
             w_direct_[wh] = 1;
             if (!tt.data)
                 return abort_step_msg(h, RAD_E_STATE,

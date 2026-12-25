@@ -238,7 +238,7 @@
         </div>
         <details id="monitor-access" hidden>
           <summary>Server details</summary>
-          <p class="hint" id="running-placement" hidden></p><span id="held-term" data-glossary="held" hidden></span>
+          <p class="hint" hidden><span id="running-placement" hidden></span> <span id="held-term" data-glossary="held" hidden></span></p>
           <p class="hint" id="running-budget"></p>
           <button class="secondary" type="button" id="open-monitor" title="Opens Fleet in your browser" hidden>Server dashboard ↗</button>
           <p class="hint"><code id="monitor-address"></code></p>
@@ -299,7 +299,6 @@
                 <p><strong>Community container, not tested with Brilliance.</strong> <span id="discover-choice-text"></span></p>
                 <button type="button" class="secondary" id="discover-clear">Use this profile’s own model</button>
               </div>
-              <div id="pipeline-command" class="pipeline-command" hidden><code id="pipeline-command-text"></code></div>
               <div class="load-options" role="group" aria-label="Load options">
                 <details id="patch-picker" hidden>
                   <summary>Patch <span id="patch-summary"></span></summary>
@@ -344,7 +343,7 @@
                       <label for="api-auth">API key reference</label>
                       <input id="api-auth" type="text" maxlength="1024" placeholder="env:VARIABLE or file:PATH"
                              autocomplete="off" spellcheck="false" aria-describedby="api-auth-help">
-                      <p class="hint" id="api-auth-help">Leave blank to use the key reference in Brilliance settings. Enter the reference only.</p>
+                      <p class="hint" id="api-auth-help">Enter a reference, never the key itself. Leave blank to use api_key from user\settings.json.</p>
                     </div>
                   </div>
                 </details>
@@ -378,6 +377,7 @@
               </div>
               <p id="changes" class="hint" role="status" hidden></p>
               <p id="load-blocked" class="hint"></p>
+              <div id="pipeline-command" class="pipeline-command" hidden><code id="pipeline-command-text"></code></div>
               <div class="actions load-actions">
                 <button class="primary" id="start" type="submit" aria-describedby="load-blocked changes" disabled>Load model</button>
                 <button class="primary" id="review-download" type="button" hidden>Review download…</button>
@@ -449,8 +449,8 @@
             <details id="bench-file-path">
               <summary>View or paste a path</summary>
               <label for="bench-model">Local .rad path</label>
-              <input id="bench-model" spellcheck="false" aria-describedby="bench-model-status">
-              <p class="hint file-info" id="bench-model-status"></p>
+              <input id="bench-model" spellcheck="false">
+              <span class="sr-only" id="bench-model-status"></span>
             </details>
             <label for="bench-profile">Model profile</label>
             <select id="bench-profile" required aria-describedby="bench-profile-hint"></select>
@@ -579,6 +579,15 @@
     </form>
   </dialog>
 
+  <dialog id="replace-draft-dialog" aria-labelledby="replace-draft-title" aria-describedby="replace-draft-description">
+    <h2 id="replace-draft-title">Replace your draft?</h2>
+    <p id="replace-draft-description">This prompt will replace your unsent message, attachments and file references.</p>
+    <form method="dialog" class="actions">
+      <button type="submit" value="cancel" class="secondary" autofocus>Cancel</button>
+      <button type="submit" value="replace" class="primary">Replace draft</button>
+    </form>
+  </dialog>
+
   <dialog id="goose-settings" aria-labelledby="goose-settings-title">
     <div class="panel-head">
       <h2 id="goose-settings-title">Goose settings</h2>
@@ -675,13 +684,13 @@
   <dialog id="history" aria-labelledby="history-title">
     <div class="panel-head"><h2 id="history-title">Chat history</h2><button id="close-history" type="button" class="quiet">Close</button></div>
     <p class="hint" id="history-policy"></p>
-    <p class="hint" id="history-status" role="status"></p>
     <label class="sr-only" for="history-search">Search history</label>
     <div class="history-search-row">
       <input id="history-search" type="search" maxlength="200" placeholder="Search saved chats" autocomplete="off">
       <div id="history-transfer-actions"></div>
       <input id="history-import-file" type="file" accept=".json,.md,.markdown" hidden>
     </div>
+    <p class="hint" id="history-status" role="status"></p>
     <div id="history-list" class="folder-list"></div>
     <section id="history-detail" hidden>
       <h3 id="saved-title"></h3>

@@ -120,3 +120,20 @@ plugins/deepseek41_ktq/ggml/ (lq_ggml_port.h, lq_ggml_tables.cpp) derive
 from llama.cpp's ggml library via Radiance's libquant; lq_ggml_planes.h
 and lq_ggml_planes.cpp (Apache-2.0) map those ggml block formats into
 Radiance affine planes.
+
+ktq_eblock lossless Engram block codec
+--------------------------------------
+
+Copyright 2026 Dyluhn (Dylan Johnston)
+Licensed under the Apache License, Version 2.0.
+
+The lossless block-packed BF16 host table codec, quantizer, and lookup
+(common/ktqimport/include/engram_codec.h, common/ktqimport/include/ktq_eblock.h,
+common/ktqimport/include/ktq_eblock_codec.h, plugins/ktquant/ktq_eblock_quant.h,
+plugins/ktquant/ktq_eblock_quant.cpp, plugins/ktqi/embed_eblock.h,
+plugins/ktqi/embed_eblock.cpp) derive from Dyluhn's Apache-2.0 ple-block-v1 /
+engram-block-v1 codec (Dyluhn/Qwen4-35B-A3B-Lossless-Tables and
+Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance on Hugging Face).
+
+DFly2.1 drafter support in plugins/hyv4flash_ktq follows the vLLM implementation
+(Copyright vLLM project contributors, Apache-2.0).

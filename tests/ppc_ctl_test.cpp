@@ -1294,9 +1294,51 @@ TEST(a_session_pins_in_the_jobs_one_ledger_and_admission_counts_the_other_models
     /* The same 6 GiB in rank 1's own process count once, through its row. */
     j.at[2]->ledger_release(6 * kGiB);
     CHECK_EQ(j.at[1]->ledger_reserve(6 * kGiB), RAD_OK);
-    b.set_home(j.at[1].get(), 6 * kGiB);
+    b.set_home(j.at[1].get());
     CHECK_EQ(admit(kGiB / 2), RAD_OK);
     CHECK_EQ(admit(2 * kGiB), RAD_E_NOMEM);
+}
+
+TEST(a_session_pins_use_the_live_ledger_and_count_this_loads_ngram_once) {
+    OneJob j(3);
+    j.sup.ledger_set_limit(20 * kGiB);
+    j.sup.ledger()->floor.store(0);
+    /* Another model held 2 GiB in rank 0's process when the session opened, then freed it. */
+    CHECK_EQ(j.at[0]->ledger_reserve(2 * kGiB), RAD_OK);
+    Ctl own, a, b;
+    const std::string n = session_name(j.sup.job(), 88);
+    CHECK_EQ(own.create(n, 2, 1 << 20, 7), RAD_OK);
+    CHECK_EQ(a.open(n, 0, 2), RAD_OK);
+    CHECK_EQ(b.open(n, 1, 2), RAD_OK);
+    a.set_home(j.at[0].get());
+    b.set_home(j.at[1].get());
+    auto admit = [&](int64_t limit, int64_t cap, int expected, int64_t pins) {
+        j.sup.ledger_set_limit(limit);
+        RankPlan p{};
+        p.pool = kGiB;
+        p.pinned_now = kGiB;  /* this load's planned n-gram charge on each rank */
+        p.proc_cap = cap;
+        JobAdmitOut o0, o1;
+        int s1 = 0;
+        std::thread t([&] { s1 = b.agree_pins(p, 0, &o1); });
+        const int s0 = a.agree_pins(p, 0, &o0);
+        t.join();
+        CHECK_EQ(s0, expected);
+        CHECK_EQ(s1, expected);
+        CHECK_EQ(o0.pins, pins);
+        CHECK_EQ(o1.pins, pins);
+        CHECK_EQ(o0.what, o1.what);
+    };
+    j.at[0]->ledger_release(2 * kGiB);
+    CHECK_EQ(j.at[2]->ledger_reserve(kGiB), RAD_OK);  /* outside the session */
+    admit(5 * kGiB, 2 * kGiB, RAD_OK, 4 * kGiB);
+    /* New live pins in just one participating process affect both job and process limits. */
+    CHECK_EQ(j.at[0]->ledger_reserve(2 * kGiB), RAD_OK);
+    admit(6 * kGiB, 4 * kGiB, RAD_E_NOMEM, 6 * kGiB);
+    admit(7 * kGiB, 3 * kGiB, RAD_E_NOMEM, 6 * kGiB);
+    admit(7 * kGiB, 4 * kGiB, RAD_OK, 6 * kGiB);
+    j.at[0]->ledger_release(2 * kGiB);
+    admit(5 * kGiB, 2 * kGiB, RAD_OK, 4 * kGiB);
 }
 
 /* ------------------------------------------------------------------ the stand-in child */

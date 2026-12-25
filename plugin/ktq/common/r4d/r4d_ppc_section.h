@@ -17,8 +17,8 @@
  * MEMORY TYPE. The whole view is registered hipHostRegisterMapped, which is coherent, the type of
  * the buffers it replaces (hipHostMallocCoherent). The kernels' handshakes need that.
  *
- * THE JOB'S ABORT. A kernel that waits for a dead peer ends in a trap at its own deadline. open_gates
- * writes every flag word to a value past every handshake, so the wait ends first; the plugin exports
+ * THE JOB'S ABORT. open_gates writes every flag and the reserved abort markers so that both
+ * sequence and checksum waits can drain on Windows. The plugin exports
  * it as rad_ppc_open_gates, which the engine calls when a job aborts (win/device/transport.cpp).
  *
  * The registration is passed in, so tests/ktq_ppc_section_test.cpp drives all of this without a card. */
@@ -26,6 +26,7 @@
 
 #if defined(_WIN32) && __has_include("../../../../libr4d/r4d_mbsec.h")
 #define KTQ_PPC_SECTIONS 1
+#include "r4d_ar_abort.h"
 
 #include "../../../../libr4d/r4d_mbsec.h"
 #include "rad_abi.h"
@@ -150,7 +151,7 @@ inline int open_gates() {
     for (const Meeting* m : g_live) {
         const long long words = (m->L.ctl_bytes - r4d_mbsec::kHdrBytes) / 4;
         volatile unsigned int* w = (volatile unsigned int*)(m->view.v + r4d_mbsec::kHdrBytes);
-        for (long long i = 0; i < words; ++i) w[i] = 0x7fffffffu;
+        for (long long i = 0; i < words; ++i) w[i] = ktq_ar::gate;
         uint32_t z = 0;
         (void)((r4d_mbsec::Hdr*)m->view.v)->abort.compare_exchange_strong(z, (uint32_t)m->rank + 1u);
         n += words;

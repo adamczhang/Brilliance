@@ -2131,9 +2131,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
  * including the embedding's; none carries an arrival counter; and the one buffer it touches is out
  * of the sharing pool (declare). The collectives there are declared at `overlap` 1, whose rows
  * leave the CUs to the work beside them. */
-static bool pipelined(const Model& m, int64_t T) {
-    const int64_t R = m.piece_rows;
+static bool pipelined(const Model& m, const RadBatch* batch) {
+    const int64_t T = batch->n_tok, R = m.piece_rows;
     if (!m.pipe_on || R <= 0 || T <= R) return false;
+    // Only the serial path splits HyperConn reads at an interior snapshot.
+    if (batch->ckpt_cut > 0 && batch->ckpt_cut < T) return false;
     if (m.moecfg.calib || m.calib.on || dbg_resid_on() || !m.op_embed_ar) return false;
     for (const Layer& l : m.layers) {
         if (!(l.full ? l.attn.issues_ar(T) : l.gdn.issues_ar(T))) return false;
@@ -2147,14 +2149,24 @@ static bool pipelined(const Model& m, int64_t T) {
 struct MixAr {
     RadCtx*      c = nullptr;
     const Layer* l = nullptr;
+    bool         failed = false;
 };
+static bool pipe_order(RadCtx* c, int status) {
+    if (status == RAD_OK) return true;
+    rad_step_fail(c, "qwen4exp_gguf: could not order the prefill pipeline lanes");
+    return false;
+}
+
 static void mix_ar_piece(void* u, int64_t r0, int64_t n) {
-    const MixAr& s = *(const MixAr*)u;
-    rad_lane(s.c, 1);
-    rad_lane_join(s.c, 0, 1);
+    MixAr& s = *(MixAr*)u;
+    if (s.failed) return;
+    if (!pipe_order(s.c, rad_lane(s.c, 1)) || !pipe_order(s.c, rad_lane_join(s.c, 0, 1))) {
+        s.failed = true;
+        return;
+    }
     if (s.l->full) s.l->attn.issue_ar(s.c, r0, n);
     else           s.l->gdn.issue_ar(s.c, r0, n);
-    rad_lane(s.c, 0);
+    s.failed = !pipe_order(s.c, rad_lane(s.c, 0));
 }
 
 /* The bounds a step wider than a pass is cut by, on the card: {0, pass, T}. The first two are the
@@ -2209,7 +2221,7 @@ static void issue_taps(RadCtx* c, const Model& m, int64_t li, int64_t T) {
     }
 }
 
-static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
+static bool step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
     const Geom& g = m.g;
     const int64_t T = batch->n_tok, R = m.piece_rows;
     const int64_t K = (T + R - 1) / R;
@@ -2218,12 +2230,12 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     /* A collective on the second lane, ordered behind lane 0 where it reads what lane 0 just
      * wrote (a join to a lane not yet built is a no-op). */
     auto on1 = [&](bool behind0, auto&& issue) {
-        rad_lane(c, 1);
-        if (behind0) rad_lane_join(c, 0, 1);
+        if (!pipe_order(c, rad_lane(c, 1)) ||
+            (behind0 && !pipe_order(c, rad_lane_join(c, 0, 1)))) return false;
         issue();
-        rad_lane(c, 0);
+        return pipe_order(c, rad_lane(c, 0));
     };
-    auto wait1 = [&] { rad_lane_join(c, 1, 0); };
+    auto wait1 = [&] { return pipe_order(c, rad_lane_join(c, 1, 0)); };
     if (!m.pipe_noted) {
         m.pipe_noted = true;
         if (g.rank == 0)
@@ -2235,8 +2247,9 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     RAD_ISSUE(c, m.op_embed,
               praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.a_x.x, T));
     m.mrows.step(c, batch, m.a_x.x, T);
-    on1(true, [&] { RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE); });
-    wait1();
+    if (!on1(true, [&] {
+            RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE);
+        }) || !wait1()) return false;
     if (m.ple_layer >= 0) m.ple.ids(c, batch);
     m.enter.step(c, T);
     if (m.op_rope_cs && T <= qk_fuse_rows(g) && !rope_mixed(batch))
@@ -2270,18 +2283,19 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             l.attn.step(c, batch, false, &pc);
         }
         else        l.gdn.step(c, batch, false, &pc);
+        if (ms.failed) return false;
         auto ar_mix = [&](int64_t p) {
             if (l.full) l.attn.issue_ar(c, r0(p), rn(p));
             else        l.gdn.issue_ar(c, r0(p), rn(p));
         };
         /* A block that handed nothing leaves the first piece's all-reduce to be issued here. */
-        if (pc.handed == 0) on1(true, [&] { ar_mix(0); });
-        wait1();
+        if (pc.handed == 0 && !on1(true, [&] { ar_mix(0); })) return false;
+        if (!wait1()) return false;
         int64_t issued = pc.handed > 0 ? pc.handed : 1;
         bool behind = pc.handed == 0;     /* lane 1 already behind the whole mixer */
         for (int64_t p = 0; p < K; ++p) {
             if (p + 1 < K && p + 1 >= issued) {
-                on1(!behind, [&] { ar_mix(p + 1); });
+                if (!on1(!behind, [&] { ar_mix(p + 1); })) return false;
                 behind = true;
                 issued = p + 2;
             }
@@ -2291,8 +2305,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             /* Lane 0 waits here for the next piece's mixer all-reduce and the last piece's MoE
              * one, both issued before this pass; lane 1 then takes this piece's behind its
              * gather. */
-            wait1();
-            on1(true, [&] { l.mlp.issue_ar(c, r0(p), rn(p)); });
+            if (!wait1() || !on1(true, [&] { l.mlp.issue_ar(c, r0(p), rn(p)); })) return false;
         }
         l.mlp.route_report(c);
         /* The writes, and the next layer's reads beside the last piece's all-reduce. PLE adds into
@@ -2300,7 +2313,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         const Layer* nx = li + 1 < n ? &m.layers[(size_t)li + 1] : nullptr;
         const bool ple_next = nx && li + 1 == m.ple_layer;
         for (int64_t p = 0; p < K; ++p) {
-            if (p == K - 1) wait1();
+            if (p == K - 1 && !wait1()) return false;
             l.hc_ffn.write(c, T, r0(p), rn(p));
             /* The projection of this piece, before the next layer reads it. */
             l.proj.step(c, batch, r0(p), rn(p));
@@ -2312,6 +2325,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         }
         if (nx) issue_taps(c, m, li, T);
     }
+    return true;
 }
 
 /* A full-attention layer's indexer keys behind its attention's launches (QsaIndexer::deferrable,
@@ -2466,8 +2480,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const bool pid_serial =
         m.cvec_has_pid &&
         (batch->phase != RAD_PHASE_PREFILL || batch->n_tok_decode > 0 || (batch->control_vector & 3) != 0);
-    if (pipelined(m, T) && !pid_serial) step_pipelined(c, batch, m, pcu);
-    else                                step_serial(c, batch, m, pcu);
+    if (pipelined(m, batch) && !pid_serial) {
+        if (!step_pipelined(c, batch, m, pcu)) return;
+    } else {
+        step_serial(c, batch, m, pcu);
+    }
 
     /* On a trunk step, output_hc is row-independent and nothing after it reads `a_x.x` unless a
      * DFlash2 tap or lm_head calibration site reads the final layer. Skip output_hc when no rows

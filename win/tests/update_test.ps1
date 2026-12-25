@@ -56,20 +56,35 @@ New-Item -ItemType Directory $env:LOCALAPPDATA | Out-Null
 $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
 
 # A package folder of version $ver: what -Update checks for, and the scripts under test.
-function New-Package([string]$dir, [string]$ver, [switch]$MissingScheduler, [string]$Variant = '') {
+function New-Package([string]$dir, [string]$ver, [switch]$MissingScheduler, [string]$Variant = '',
+                     [switch]$BundledAcp, [string[]]$OmitFiles = @(), [switch]$WithLegacyCli, [switch]$EmptyStub) {
   WriteText (Join-Path $dir 'bin\radiance.exe') "stub radiance $ver"
   WriteText (Join-Path $dir 'bin\amdhip64_7.dll') "stub runtime $ver"
   WriteText (Join-Path $dir 'profiles\alpha.yaml') "# alpha $ver`nserver:`n  port: 8000`n"
   WriteText (Join-Path $dir 'profiles\beta.yaml') "# beta $ver`n"
   WriteText (Join-Path $dir 'share\radiance\kernels\k.txt') "kernels $ver"
+  WriteText (Join-Path $dir 'share\radiance-q4g\kernels\q4g_kernels.dll') "q4g plugin $ver"
   WriteText (Join-Path $dir 'tools\stop-server.ps1') "# stop-server $ver"
+  WriteText (Join-Path $dir 'tools\serve-bg.ps1') "# serve-bg $ver"
+  WriteText (Join-Path $dir 'runtime\python\python.exe') "python stub $ver"
+  WriteText (Join-Path $dir 'Brilliance Desktop.exe') "desktop launcher $ver"
+  WriteText (Join-Path $dir 'Brilliance Server.cmd') "@echo off`r`nrem launcher $ver`r`n"
   WriteText (Join-Path $dir 'PREVIEW.md') "# Preview $ver"
   if ([version]($ver -split '-')[0] -ge [version]'0.4.3' -and -not $MissingScheduler) {
     foreach ($file in 'dashboard/goose_runtime_contract.py', 'dashboard/goose_scheduler_runtime.py', 'dashboard/goose_scheduler_relay.py',
                        'tools/goose/goose.exe', 'tools/goose/LICENSE.txt', 'tools/goose/msvcp140.dll',
                        'tools/goose/vcruntime140.dll', 'tools/goose/vcruntime140_1.dll') {
-      WriteText (Join-Path $dir $file) "stub $file $ver"
+      if ($OmitFiles -notcontains $file) { WriteText (Join-Path $dir $file) "stub $file $ver" }
     }
+  }
+  if ($BundledAcp -and -not $MissingScheduler) {
+    foreach ($name in 'dashboard/goose_cron.py', 'dashboard/goose_schedule_store.py', 'dashboard/goose_scheduled_run.py',
+                      'dashboard/goose_native_mcp.py', 'dashboard/goose_memory.py', 'dashboard/goose_tutorial.py',
+                      'tools/goose/goose-acp.exe') {
+      if ($OmitFiles -notcontains $name) { WriteText (Join-Path $dir $name) "stub $name $ver" }
+    }
+    if ($WithLegacyCli) { WriteText (Join-Path $dir 'dashboard/goose_cli.py') '# removed CLI installer' }
+    if ($EmptyStub) { WriteText (Join-Path $dir 'tools/goose/goose.exe') '' }
   }
   Copy-Item (Join-Path $win 'serve.ps1') (Join-Path $dir 'serve.ps1')
   [void][IO.Directory]::CreateDirectory((Join-Path $dir 'libexec\brilliance'))
@@ -78,7 +93,9 @@ function New-Package([string]$dir, [string]$ver, [switch]$MissingScheduler, [str
   Copy-Item (Join-Path $win 'libexec\activation.ps1') (Join-Path $dir 'libexec\brilliance')
   Copy-Item (Join-Path $win 'cmake\package.tsv') (Join-Path $dir 'libexec\brilliance')
   if ($ver -eq '2026.12.13') {
-    foreach ($name in 'runtime/brt/radiance.exe', 'dashboard/model_plugins.py', 'libexec/brilliance/native-local.yaml') {
+    WriteText (Join-Path $dir 'dashboard/goose_cli.py') '# optional CLI installer'
+    foreach ($name in 'dashboard/goose_cron.py', 'dashboard/goose_schedule_store.py', 'dashboard/goose_scheduled_run.py',
+                      'tools/goose/goose-acp.exe', 'runtime/brt/radiance.exe', 'dashboard/model_plugins.py', 'libexec/brilliance/native-local.yaml') {
       WriteText (Join-Path $dir $name) "stub $name $ver"
     }
   }
@@ -89,8 +106,11 @@ function New-Package([string]$dir, [string]$ver, [switch]$MissingScheduler, [str
   $m = [ordered]@{ package = "Brilliance-$ver-abcdef1-win64$(if ($Variant) { "-$Variant" })"; brilliance = $ver; files = $files }
   if ($ver -eq '2026.12.13') {
     $m.source_commit = 'a' * 40
+    $m.goose_scheduler = @{runtime='native-acp'; delivery='optional'; launcher_sha256=$files.'tools/goose/goose.exe'; executable_sha256='b' * 64}
     $m.brilliance_runtime = @{schema=2; mode='integrated'; device='brt-hip'; supervisor='runtime/brt/radiance.exe';
                               rank='bin/radiance.exe'; source_commit=$m.source_commit}
+  } elseif ($BundledAcp -and -not $MissingScheduler) {
+    $m.goose_scheduler = @{runtime='native-acp'; delivery='bundled-acp'; launcher_sha256=$files.'tools/goose/goose.exe'}
   }
   if ($Variant) { $m.Insert(1, 'variant', $Variant) }
   [IO.File]::WriteAllText((Join-Path $dir 'MANIFEST.json'), ($m | ConvertTo-Json -Depth 4), $utf8)
@@ -103,11 +123,12 @@ function New-Package([string]$dir, [string]$ver, [switch]$MissingScheduler, [str
 $script:releases = @()
 function Add-Release([string]$ver, [switch]$Pre, [switch]$BadSha, [switch]$NoSha, [string]$ClaimVer = '',
                      [string]$Tag = '', [switch]$MissingScheduler, [string]$Variant = '', [switch]$AddAsset,
-                     [string]$InsideVariant = '') {
+                     [string]$InsideVariant = '', [switch]$BundledAcp, [string[]]$OmitFiles = @(), [switch]$WithLegacyCli, [switch]$EmptyStub) {
   $name = "Brilliance-$ver-abcdef1-win64$(if ($Variant) { "-$Variant" }).zip"
   $stage = Join-Path $tmp "stage-$ver-$([Guid]::NewGuid().ToString('N').Substring(0, 6))"
   $inside = $(if ($InsideVariant -eq 'none') { '' } elseif ($InsideVariant) { $InsideVariant } else { $Variant })
-  New-Package $stage $(if ($ClaimVer) { $ClaimVer } else { $ver }) -MissingScheduler:$MissingScheduler -Variant $inside
+  New-Package $stage $(if ($ClaimVer) { $ClaimVer } else { $ver }) -MissingScheduler:$MissingScheduler -Variant $inside `
+              -BundledAcp:$BundledAcp -OmitFiles $OmitFiles -WithLegacyCli:$WithLegacyCli -EmptyStub:$EmptyStub
   $sub = Join-Path $rel ([Guid]::NewGuid().ToString('N').Substring(0, 6))
   New-Item -ItemType Directory $sub | Out-Null
   $zip = Join-Path $sub $name
@@ -187,7 +208,7 @@ try {
 
   Add-Release '0.4.3' -MissingScheduler
   $r = Run "$Root\serve.ps1" @('-Update')
-  Check ($r.Rc -eq 1 -and (Has $r.Out 'no tools/goose/goose.exe')) "a new release without its scheduler is refused:`n$($r.Out)"
+  Check ($r.Rc -eq 1 -and (Has $r.Out 'no tools/goose/goose.exe')) "a new release without its compatibility launcher is refused:`n$($r.Out)"
   Check ((Snapshot $Root) -eq $before -and -not (Test-Path "$Root\versions")) 'after the refusals the folder is as it was'
 
   Add-Release '0.4.3'
@@ -268,6 +289,53 @@ try {
   Check ($r.Rc -eq 0 -and (Has $r.Out 'up to date')) "the forwarder runs through current.old:`n$($r.Out)"
   Check ((IsLink "$Root\current") -and (LinkTarget "$Root\current") -eq "$Root\versions\0.4.4" -and -not (Test-Path "$Root\current.old") -and -not (Test-Path "$Root\current.new")) 'the switch is repaired'
   Check ((Test-Path "$Root\versions\0.4.3\serve.ps1") -and (Test-Path "$Root\versions\0.4.4\serve.ps1")) 'the repair removed links only'
+
+  # ============================================================== -Update from an inactive versions\<old>
+  # Active 0.4.3 with inactive 0.4.2 beside it; running 0.4.2's own serve.ps1 -Update must compare
+  # against active 0.4.3, keep active 0.4.3 as previous, prune <old> and name 0.4.3 for -Rollback.
+  $priorReleases = $script:releases
+  try {
+    $I = Join-Path $tmp 'inactive update root'
+    New-Package $I '0.4.2'
+    $script:releases = @(); Add-Release '0.4.3'
+    $r = Run "$I\serve.ps1" @('-Update')
+    Check ($r.Rc -eq 0 -and (LinkTarget "$I\current") -eq "$I\versions\0.4.3") "setup for inactive update reaches 0.4.3:`n$($r.Out)"
+    $script:releases = @(); Add-Release '0.4.4'
+    $r = Run "$I\versions\0.4.2\serve.ps1" @('-Update')
+    $st = ReadJson "$I\update-state.json"
+    Check ($r.Rc -eq 0 -and (LinkTarget "$I\current") -eq "$I\versions\0.4.4") "update from inactive versions\0.4.2 switches to 0.4.4:`n$($r.Out)"
+    Check ($st.active -eq '0.4.4' -and $st.previous -eq '0.4.3') "update from inactive keeps true previous active 0.4.3 in state: $($st | ConvertTo-Json -Compress)"
+    Check ((Test-Path "$I\versions\0.4.3\serve.ps1") -and -not (Test-Path "$I\versions\0.4.2")) 'prune keeps active and true previous active, removing inactive <old>'
+    Check (Has $r.Out '-Update -Rollback returns to 0.4.3.') "update from inactive names the true rollback target:`n$($r.Out)"
+
+    # Already current against active (newer than <old> 0.4.3): no download, no switch, state unchanged.
+    $beforeState = [IO.File]::ReadAllText("$I\update-state.json")
+    $r = Upd "$I\versions\0.4.3" @()
+    Check ($r.Rc -eq 0 -and (Has $r.Out 'Brilliance 0.4.4 is up to date') -and -not (Has $r.Out 'downloading') -and -not (Has $r.Out '0.4.3 is up to date')) "already-current is judged against active 0.4.4, not <old> 0.4.3:`n$($r.Out)"
+    Check ((LinkTarget "$I\current") -eq "$I\versions\0.4.4" -and [IO.File]::ReadAllText("$I\update-state.json") -eq $beforeState) 'already-current run from <old> changed nothing'
+
+    # A release older than active 0.4.4 but newer than <old> 0.4.3 (0.4.4-rc.1) would have been a
+    # downgrade under the old <old>-based comparison; so would an older stable like 0.4.3.
+    $script:releases = @(); Add-Release '0.4.4-rc.1' -Pre
+    $r = Upd "$I\versions\0.4.3" @('-Prerelease')
+    Check ($r.Rc -eq 0 -and (Has $r.Out 'Brilliance 0.4.4 is up to date') -and -not (Has $r.Out 'downloading') -and (LinkTarget "$I\current") -eq "$I\versions\0.4.4") "pre-release newer than <old> but older than active is not installed as an update from <old>:`n$($r.Out)"
+    $script:releases = @(); Add-Release '0.4.3'
+    $r = Upd "$I\versions\0.4.3" @()
+    Check ($r.Rc -eq 0 -and (Has $r.Out 'Brilliance 0.4.4 is up to date') -and -not (Has $r.Out 'downloading') -and (LinkTarget "$I\current") -eq "$I\versions\0.4.4") "an older release is not installed as an update from <old>:`n$($r.Out)"
+
+    # -WhatIf from <old> names the active version and the previous it would keep, changing nothing.
+    Add-Release '0.4.5'
+    $before = Snapshot $I
+    $r = Upd "$I\versions\0.4.3" @('-WhatIf')
+    Check ($r.Rc -eq 0 -and (Has $r.Out 'Brilliance 0.4.4 -> 0.4.5') -and (Has $r.Out 'keep versions\0.4.4 for -Rollback') -and (Snapshot $I) -eq $before) "-WhatIf from <old> compares against active and names active as rollback keep:`n$($r.Out)"
+
+    # And the real rollback target (0.4.3) was kept whole and switches.
+    $r = Run "$I\serve.ps1" @('-Update', '-Rollback')
+    Check ($r.Rc -eq 0 -and (LinkTarget "$I\current") -eq "$I\versions\0.4.3") "after updating from <old>, -Rollback switches to the true previous active 0.4.3:`n$($r.Out)"
+  } finally {
+    $script:releases = $priorReleases
+    Save-Releases
+  }
 
   # ============================================================== the channel
   Add-Release '0.4.5-rc.1' -Pre
@@ -440,6 +508,97 @@ try {
   Add-Release '2027.01.06' -ClaimVer '2027.01.07'
   $r = Run "$D\serve.ps1" @('-Update')
   Check ($r.Rc -eq 1 -and (Has $r.Out "MANIFEST.json says version '2027.01.07'") -and (ReadJson "$D\current\MANIFEST.json").brilliance -eq '2026.12.13') "a date package whose MANIFEST names another date is refused:`n$($r.Out)"
+
+  # ============================================================== bundled ACP (Goose CLI removed)
+  $script:releases = @()
+  $B = Join-Path $tmp 'bundled acp pkg'
+  New-Package $B '2027.01.01' -BundledAcp
+  Add-Release '2027.02.04' -BundledAcp -EmptyStub
+  $r = Run "$B\serve.ps1" @('-Update')
+  Check ($r.Rc -eq 1 -and (Has $r.Out 'tiny compatibility launcher') -and -not (Test-Path "$B\versions")) 'an empty compatibility launcher is refused'
+  $script:releases = @()
+  Add-Release '2027.02.02' -BundledAcp -OmitFiles @('dashboard/goose_memory.py')
+  $r = Run "$B\serve.ps1" @('-Update')
+  Check ($r.Rc -eq 1 -and (Has $r.Out 'no dashboard/goose_memory.py') -and -not (Test-Path "$B\versions")) "a bundled ACP package missing goose_memory.py is refused:`n$($r.Out)"
+  $script:releases = @()
+  Add-Release '2027.02.03' -BundledAcp -WithLegacyCli
+  $r = Run "$B\serve.ps1" @('-Update')
+  Check ($r.Rc -eq 1 -and (Has $r.Out 'invalid bundled ACP scheduler identity') -and -not (Test-Path "$B\versions")) "a bundled ACP package still carrying goose_cli.py is refused:`n$($r.Out)"
+  $script:releases = @()
+  Add-Release '2027.02.01' -BundledAcp
+  $previous = Join-Path $tmp 'optional to bundled'
+  New-Package $previous '2026.12.13'
+  $r = Run "$previous\serve.ps1" @('-Update')
+  Check ($r.Rc -eq 0 -and (ReadJson "$previous\current\MANIFEST.json").goose_scheduler.delivery -eq 'bundled-acp') 'optional CLI upgrades to bundled ACP'
+  $r = Run "$previous\serve.ps1" @('-Update', '-Rollback')
+  Check ($r.Rc -eq 0 -and (ReadJson "$previous\current\MANIFEST.json").goose_scheduler.delivery -eq 'optional') 'bundled ACP rolls back to the optional CLI layout'
+  $r = Run "$B\serve.ps1" @('-Update')
+  Check ($r.Rc -eq 0 -and (ReadJson "$B\current\MANIFEST.json").goose_scheduler.delivery -eq 'bundled-acp') "bundled ACP package installs:`n$($r.Out)"
+  foreach ($name in 'goose_native_mcp.py', 'goose_memory.py', 'goose_tutorial.py') {
+    Check (Test-Path "$B\current\dashboard\$name") "$name is in the active bundled ACP package"
+  }
+  Check (-not (Test-Path "$B\current\dashboard\goose_cli.py")) 'goose_cli.py is not in the active bundled ACP package'
+  $r = Run "$B\serve.ps1" @('-Update', '-Rollback')
+  Check ($r.Rc -eq 0 -and (ReadJson "$B\current\MANIFEST.json").brilliance -eq '2027.01.01') "-Rollback to the bundled ACP version checks its modules:`n$($r.Out)"
+  $r = Run "$B\serve.ps1" @('-Update', '-Rollback')
+  Check ($r.Rc -eq 0 -and (ReadJson "$B\current\MANIFEST.json").brilliance -eq '2027.02.01') "-Rollback again returns to 2027.02.01:`n$($r.Out)"
+
+  # ============================================================== rollback integrity of all shipped code
+  # -Update -Rollback checks every file MANIFEST.json lists (except editable profiles\), so separate
+  # plugin homes, tools, runtime\python and root launchers are verified on both BRT and older packages.
+  $priorRel7 = $script:releases
+  try {
+    $K = Join-Path $tmp 'rollback integrity brt'
+    New-Package $K '2026.12.13'
+    $script:releases = @(); Add-Release '2027.03.10'
+    $r = Run "$K\serve.ps1" @('-Update')
+    Check ($r.Rc -eq 0 -and (LinkTarget "$K\current") -eq "$K\versions\2027.03.10") "setup for BRT rollback integrity reaches 2027.03.10:`n$($r.Out)"
+    $pv = "$K\versions\2026.12.13"
+    foreach ($case in @(
+        @('share\radiance-q4g\kernels\q4g_kernels.dll', 'change'),
+        @('tools\serve-bg.ps1', 'change'),
+        @('tools\stop-server.ps1', 'missing'),
+        @('runtime\python\python.exe', 'change'),
+        @('Brilliance Desktop.exe', 'change'),
+        @('Brilliance Server.cmd', 'missing'))) {
+      $p = Join-Path $pv $case[0]
+      $bytes = [IO.File]::ReadAllBytes($p)
+      if ($case[1] -eq 'missing') { [IO.File]::Delete($p) } else { [IO.File]::WriteAllText($p, "corrupted $($case[0])", $utf8) }
+      $r = Run "$K\serve.ps1" @('-Update', '-Rollback')
+      Check ($r.Rc -eq 1 -and (Has $r.Out 'not switched') -and (LinkTarget "$K\current") -eq "$K\versions\2027.03.10") "BRT rollback refuses $($case[1]) $($case[0]):`n$($r.Out)"
+      [IO.File]::WriteAllBytes($p, $bytes)
+    }
+    # Editable profiles and unlisted user files in a version folder do not block rollback.
+    WriteText "$pv\profiles\alpha.yaml" "# alpha edited in the previous folder`n"
+    WriteText "$pv\local-notes.txt" "a note of mine`n"
+    $r = Run "$K\serve.ps1" @('-Update', '-Rollback')
+    Check ($r.Rc -eq 0 -and (LinkTarget "$K\current") -eq $pv -and (Has ([IO.File]::ReadAllText("$K\current\profiles\alpha.yaml")) 'edited in the previous folder')) "rollback still allows edited profiles and unlisted user files:`n$($r.Out)"
+
+    # Older package (0.4.2: no BRT block, no scheduler block) and a compatibility layout missing a
+    # libexec\brilliance\ script that its MANIFEST.json never listed.
+    $K2 = Join-Path $tmp 'rollback integrity old'
+    New-Package $K2 '0.4.2'
+    $script:releases = @(); Add-Release '0.4.4'
+    $r = Run "$K2\serve.ps1" @('-Update')
+    Check ($r.Rc -eq 0 -and (LinkTarget "$K2\current") -eq "$K2\versions\0.4.4") "setup for 0.4.2 rollback integrity reaches 0.4.4:`n$($r.Out)"
+    $pv2 = "$K2\versions\0.4.2"
+    $binOld = Join-Path $pv2 'bin\radiance.exe'
+    $binBytes = [IO.File]::ReadAllBytes($binOld)
+    [IO.File]::WriteAllText($binOld, 'corrupted bin', $utf8)
+    $r = Run "$K2\serve.ps1" @('-Update', '-Rollback')
+    Check ($r.Rc -eq 1 -and (Has $r.Out 'not switched')) "0.4.2 rollback checks bin\radiance.exe hash too:`n$($r.Out)"
+    [IO.File]::WriteAllBytes($binOld, $binBytes)
+    # Drop update.ps1 as a package that never shipped it (not in MANIFEST.json either): tolerated.
+    [IO.File]::Delete("$pv2\libexec\brilliance\update.ps1")
+    $m2 = ReadJson "$pv2\MANIFEST.json"
+    $m2.files.PSObject.Properties.Remove('libexec/brilliance/update.ps1')
+    WriteText "$pv2\MANIFEST.json" ($m2 | ConvertTo-Json -Depth 5)
+    $r = Run "$K2\serve.ps1" @('-Update', '-Rollback')
+    Check ($r.Rc -eq 0 -and (LinkTarget "$K2\current") -eq $pv2) "compatibility: older version without libexec update.ps1 still rolls back:`n$($r.Out)"
+  } finally {
+    $script:releases = $priorRel7
+    Save-Releases
+  }
 
   # ============================================================== elevated, with an inherited feed
   # update.ps1's own functions in a process of their own, with Test-UpdElevated answering yes and the

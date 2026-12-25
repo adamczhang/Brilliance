@@ -452,6 +452,31 @@ AVX_KERNEL(quant_act_fp8) {
     return RAD_OK;
 }
 
+/* Hy4.1 uses one scale over a whole token or sorted expert row. Replicate it on
+ * the W4A8 GEMM's 128-column grid after quantising the row once. */
+AVX_KERNEL(quant_act_fp8_token) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *q = &a->t[1], *s = &a->t[2];
+    if (x->dtype != RAD_BF16 || q->dtype != RAD_F8E4M3 || s->dtype != RAD_F32) return RAD_E_DTYPE;
+    const int64_t n = p_int(a, "n", 0), rows = x->shape[0];
+    if (p_int(a, "group", 0) != 128 || n <= 0 || n % 128 || rows <= 0 ||
+        x->rank != 2 || x->shape[1] != n || q->rank != 2 || q->shape[0] != rows ||
+        q->shape[1] != n || s->rank != 2 || s->shape[0] != rows || s->shape[1] != n / 128)
+        return RAD_E_SHAPE;
+
+    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* v = in_row(x, rowoff(x, r, n), n, scratch_f32((size_t)n));
+        float* out = scratch_f32_b((size_t)n);
+        float sc;
+        fp8_group(v, out, 0, n, &sc);
+        out_row(q, rowoff(q, r, n), n, out);
+        const int64_t sb = rowoff(s, r, n / 128);
+        for (int64_t i = 0; i < n / 128; ++i) stt(s, sb + i * laststride(s), sc);
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------- quant_cols_fp8 */
 /* libref's ref_quant_cols_fp8: one scale per column over all rows (amax * (1/448), 1 for an
  * all-zero column), codes clamp(x * (1/scale), +-448) to nearest even. Two passes over the rows,

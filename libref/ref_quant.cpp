@@ -341,6 +341,27 @@ int ref_quant_act_fp8(const RadArgs* a, RadStream) {
     return quant_act_group(a, 448.0f, p_int(a, "ue8m0", 0) != 0);
 }
 
+/* The W4A8 GEMMs read a scale per 128 columns. Hy4.1 uses one maximum over the entire
+ * latent or sorted expert row, so only the scale is repeated, never the quantisation. */
+int ref_quant_act_fp8_token(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *q = &a->t[1], *s = &a->t[2];
+    if (x->dtype != RAD_BF16 || q->dtype != RAD_F8E4M3 || s->dtype != RAD_F32) return RAD_E_DTYPE;
+    const int64_t n = p_int(a, "n", 0), rows = x->shape[0];
+    if (p_int(a, "group", 0) != 128 || n <= 0 || n % 128 || rows <= 0 ||
+        x->rank != 2 || x->shape[1] != n || q->rank != 2 || q->shape[0] != rows ||
+        q->shape[1] != n || s->rank != 2 || s->shape[0] != rows || s->shape[1] != n / 128)
+        return RAD_E_SHAPE;
+    REF_PAR_FOR(rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t xb = rowoff(x, r, n), sb = rowoff(s, r, n / 128);
+        const float scale = q8_group([&](int64_t i) { return ldt(x, xb + i * laststride(x)); },
+                                     n, 448.0f, q, rowoff(q, r, n), laststride(q));
+        for (int64_t i = 0; i < n / 128; ++i) stt(s, sb + i * laststride(s), scale);
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------- quant_cols_fp8 */
 /* E4M3 codes with ONE scale per column over all M rows: scale[c] = amax_r |x[r, c]| times 1/448
  * in f32 (1 for an all-zero column), y = clamp(x * (1/scale), +-448) rounded to nearest even. The

@@ -54,12 +54,12 @@ queue. It is the subject of Radiance issue 1008, and it is core code.
 
 Every other header the kernels read (`r4d_*.h`, `kernelcommon`) and `r4d_keyed.hip` come from this tree.
 
-## Two names that fail silently
+## Shared kernel contracts
 
-- **The decay floor.** Upstream's GDP kernels read `lower_bound`; `nano_r4d` and `libref` read
-  `decay_lower_bound` and ignore any other name. The arch passes both.
+- **The decay floor.** Mesh, Nano and the host kernels read both GDP names.
+  `lower_bound` takes precedence over `decay_lower_bound`. The Mesh architecture passes both.
 - **The attention's int8 output.** Upstream's `mqa_attn_sparse` also writes the int8 codes its output linear
-  reads. `nano_r4d`'s does not write them, which made the first tp4lab port answer wrongly. `libr4d_mesh` must be
+  reads. `nano_r4d` now refuses those optional outputs. `libr4d_mesh` must be
   ahead of `nano_r4d`; `win/dashboard/model_plugins.py` puts it there whatever the profile lists.
 
 One difference stops the server instead: `nano_r4d`'s `dsa_token_score` and `dsa_token_select` refuse upstream's flat

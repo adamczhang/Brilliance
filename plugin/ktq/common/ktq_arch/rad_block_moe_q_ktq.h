@@ -70,6 +70,7 @@
  * operand positions. Header-only; one copy in the tree (no vendored twin to keep equal). */
 #include "ktqi_moe_abi.h"
 #include "ktqi_moe_bank.h"
+#include "heph_moe_bank.h"
 #include "ktq_dense_op.h"
 
 #include <cstdio>
@@ -305,6 +306,9 @@ struct MoeQKTQ {
         int     expert_w4    = 0;
         /* OCP E2M1 codes with E8M0 scales per 32 of K; kept canonical for host-tier reads. */
         int     expert_mx    = 0;
+        /* HEPH records (heph_record.h): MXFP4 weights as trellis labels, on the MXFP4 experts'
+         * activations. Ungated relu^2 experts only. */
+        int     expert_heph  = 0;
         /* Rotated: a 128-wide Walsh-Hadamard along K baked into the stored expert weight and the
          * activation meeting it (the encoding's `fwht128` transform, dtype `w4a8h`; only with
          * `expert_w4`).
@@ -726,7 +730,8 @@ struct MoeQKTQ {
      * five-bit form per 64, 8 OCP MXFP4, 9 block fp8 at f32 scales, 10 rotated int8, 11 the rotated
      * computed trellis under one f32 scale a row (an IQR weight an expert), 12 the codebook's
      * six-bit form per 64, 13 llama.cpp's blocks of any GGUF type moe_gemm_ggml reads,
-     * 15 KTQ trellis records (the ktqi encoding, plus legacy exl3i until r0.9.0); RAD_E_DTYPE otherwise. */
+     * 15 KTQ trellis records (the ktqi encoding, plus legacy exl3i until r0.9.0), 16 HEPH records (no
+     * row in kServed: their ops are HephMoeBank's); RAD_E_DTYPE otherwise. */
     static int format_of(const RadEncoding& e);
     /* format_of's numbers as the grouped GEMMs' dtype strings against an E4M3 activation, and
      * against an int8 one (null: the format has no such row). Int8 experts read int8 only. 13,
@@ -785,6 +790,12 @@ struct MoeQKTQ {
     int64_t     ggml_blk[2] = { 0, 0 };
     /* Shared KTQ expert bank (ktqi_moe_bank.h): rates, codebooks, parity weight tables, ops. */
     KtqiMoeBank ktq_bank{};
+    /* HEPH experts: their labels and exps are w_gu / w_gus and w_dn / w_dns, in place order. */
+    rad::ktq::HephMoeBank heph_bank{};
+    /* A step of T tokens reads w.h.x alone: no pass of it is taller than the up op quantises. */
+    bool heph_up_reads_x(int64_t T) const {
+        return c.expert_heph && rad::ktq::HephMoeBank::up_reads_x(T) && T <= c.rows;
+    }
     bool        ktq_up_mod4 = false;
     rad_buf     b_xih = 0;      /* gate_up's f16 h (rotated for down, h_rot 1), [rows * top_k, n_ff_exp] */
     int declare_ktqi(RadBuilder* b, Names& nm, int l, const std::vector<int64_t>& reg);
@@ -940,6 +951,7 @@ struct MoeQKTQ {
 
 inline int MoeQKTQ::format_of(const RadEncoding& e) {
     if (ktqi_encoding_is(&e)) return 15;
+    if (heph_encoding_is(&e)) return 16;
     if (linear_is_mxfp4(e)) return 8;
     if (ggml_type_of(e)) return 13;
     if (rad_enc_is(&e, "plain") && e.n_planes == 1 && e.plane[0].dtype == RAD_BF16) return 3;
@@ -996,6 +1008,7 @@ inline int MoeQKTQ::format_of(const RadEncoding& e) {
 
 inline MoeQKTQ::EFmt MoeQKTQ::efmt_of(int f, const RadEncoding& fe) {
     switch (f) {
+    case 16: return { RAD_U32, "labels", RAD_U8, 1, "exps" };
     case 15: return { RAD_U32, "record", RAD_F16, 1, "suh" };
     case 12: return { RAD_U6, "codes,table", RAD_F8E4M3, 1, "scale,scale.1" };
     case 11: return { fe.plane[0].dtype, "codes,trellis,trellis.mad", RAD_F32, 1,
@@ -1142,6 +1155,7 @@ inline int MoeQKTQ::probe(RadBuilder* b, Names& nm, int l, const Src& src, Confi
     cfg->expert_bf16 = f == 3 ? 1 : 0;
     cfg->expert_ggml = f == 13 ? 1 : 0;
     cfg->expert_mx   = f == 8 ? 1 : 0;
+    cfg->expert_heph = f == 16 ? 1 : 0;
     cfg->expert_f32_scale = f == 9 ? 1 : 0;
     return RAD_OK;
 }
@@ -1263,7 +1277,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     }
     std::vector<Serve> srv_gu((size_t)ne), srv_dn((size_t)ne);
     {
-        const int want = c.expert_ktqi ? 15 : c.expert_ggml ? 13 : c.expert_iqr ? 11 : c.expert_i8 ? 10 : c.expert_f32_scale ? 9 : c.expert_mx ? 8 : c.expert_bf16 ? 3 : c.expert_w6 ? 12 : c.expert_w5 ? 7 : c.expert_g64 == 4 ? 6
+        const int want = c.expert_heph ? 16 : c.expert_ktqi ? 15 : c.expert_ggml ? 13 : c.expert_iqr ? 11 : c.expert_i8 ? 10 : c.expert_f32_scale ? 9 : c.expert_mx ? 8 : c.expert_bf16 ? 3 : c.expert_w6 ? 12 : c.expert_w5 ? 7 : c.expert_g64 == 4 ? 6
                        : c.expert_g64 ? 5 : c.expert_nl ? 4
                        : c.expert_w4 ? (c.expert_rot ? 2 : 1) : 0;
         auto fmt_of = [&](int64_t e, RadEncoding (&enc)[2], int (&fe)[2], const char* (&nmv)[2]) {
@@ -1388,6 +1402,14 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                     s.f = fe[i];
                     s.enc = enc[i];
                     s.ef = efmt_of(fe[i] >= 0 ? fe[i] : want, enc[i]);
+                    if (want == 16 && fe[i] == 16) {
+                        const int64_t F_full = c.n_ff_exp_full > 0 ? c.n_ff_exp_full : c.n_ff_exp;
+                        HephWeight hw{};
+                        RAD_ARCH_TRY(rad::ktq::HephMoeBank::read(b, names[i], i ? g.n_embd : F_full,
+                                                                 i ? F_full : g.n_embd, &hw));
+                        s.ktq_m = hw.r4;
+                        s.ktq_cb = hw.ring;
+                    }
                 }
                 /* One GGUF type per projection across the layer's experts: the first expert's sets it,
                  * every other must match (a table of experts takes one type). */
@@ -1507,7 +1529,10 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                         groups.size(), c.expert_ggml ? "GGUF-block" : "plain bf16");
                 return RAD_E_UNSUPPORTED;
             }
-            if (c.ext_router || c.sigmoid_router) {
+            /* The plain sigmoid router's rows and bias take the order below; HEPH layers alone ask. */
+            const bool own_sigmoid = c.expert_heph && c.sigmoid_router && c.n_group <= 1 &&
+                                     !src.router_bias_vl && ne == c.n_expert_all;
+            if ((c.ext_router || c.sigmoid_router) && !own_sigmoid) {
                 fprintf(stderr, "radiance: layer %d's experts are at %zu rates, which needs its router "
                                 "read in that order; this layer's router is declared by the "
                                 "architecture (%s), which would have to reorder it.\n",
@@ -1637,6 +1662,12 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         RAD_ARCH_TRY(glm_router.declare(b, nm, rg, l, gr_stem, rc, wire, rs));
         if (c.no_router_row_split) glm_router.split.min_rows = 0;
         w_router = glm_router.projection;
+        if (c.expert_heph && !label_ids.empty()) {
+            RAD_ARCH_TRY(rad_weight_row_order(b, w_router, label_ids.data(), c.n_expert_all));
+            if (glm_router.correction)
+                RAD_ARCH_TRY(rad_weight_row_order(b, glm_router.correction, label_ids.data(),
+                                                  c.n_expert_all));
+        }
         op_router = glm_router.op_project;
         op_topk = glm_router.op_select;
         if (c.router_bias_logit) {
@@ -1810,7 +1841,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         return RAD_E_INVAL;
     }
     for (const Cohort& co : cohorts) {
-        if (!whole_bf16 && ncls == 2 && (co.len % 2)) {
+        if (!whole_bf16 && !c.expert_heph && ncls == 2 && (co.len % 2)) {
             std::string who;
             for (int64_t j = 0; j < co.len && j < 12; ++j)
                 who += (who.empty() ? "" : ",") + std::to_string(gid(reg[(size_t)(co.base + j)]));
@@ -1952,6 +1983,35 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     const bool rot = c.expert_rot != 0;
     if (c.expert_ragged) {
         RAD_ARCH_TRY(declare_ragged(b, nm, l));
+    } else if (c.expert_heph) {
+        if (!c.ungated || !(c.relu2_limit > 0) || split || c.calib || a8 || !w.h.q || !w.h.s ||
+            w.h.group != RAD_MX_GROUP || !w.h.ue8m0 || !w.eff.q || !w.eff.s ||
+            w.eff.group != RAD_MX_GROUP || !w.eff.ue8m0) {
+            fprintf(stderr, "radiance: layer %d: HEPH experts are ungated clamped relu^2 ones on "
+                            "MXFP8 activations (32 of K under an E8M0 scale), outside calibration\n", l);
+            return RAD_E_UNSUPPORTED;
+        }
+        rad::ktq::HephMoeBank::Shape hs{};
+        hs.n = n_reg;
+        hs.top_k = c.top_k;
+        hs.rows = c.rows;
+        hs.D = g.n_embd;
+        hs.F = c.n_ff_exp;
+        hs.F_full = c.n_ff_exp_full > 0 ? c.n_ff_exp_full : c.n_ff_exp;
+        hs.limit = c.relu2_limit;
+        hs.round = c.relu2_round ? 1 : 0;
+        std::vector<rad::ktq::HephMoeBank::Run> runs;
+        for (const Cohort& co : cohorts)
+            runs.push_back({ co.base, co.len, { co.s[0].ktq_m, co.s[1].ktq_m },
+                             { co.s[0].ktq_cb, co.s[1].ktq_cb } });
+        std::vector<rad_weight>* const labels[2] = { &w_gu, &w_dn };
+        std::vector<rad_weight>* const exps[2] = { &w_gus, &w_dns };
+        const rad_buf in[2] = { w.h.q, w.h.s }, mid[2] = { w.eff.q, w.eff.s };
+        RAD_ARCH_TRY(heph_bank.declare(
+            b, nm, l, hs, runs, [this, &reg](int64_t s) { return gid(reg[(size_t)s]); }, labels, exps,
+            w.h.x, in, mid, w.sorted, w.eoff, w.edn));
+        op_gu = heph_bank.launches[0].op[0];
+        op_dn = heph_bank.launches[0].op[1];
     } else if (c.expert_ktqi) {
         const int64_t F_full = c.n_ff_exp_full > 0 ? c.n_ff_exp_full
                                                    : (ep ? c.n_ff_exp : c.n_ff_exp * g.world);
@@ -3087,8 +3147,8 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
 
     /* The layer as the prefetch sees it, indexed by what the router ranks (model expert number,
      * or place + expert_base when experts were relabelled by rate). A plain sigmoid router
-     * (no named score, no groups, GlmRouter's f32 projection and correction) is ranked as
-     * sigmoid + correction. Supports both standard FP8/MXFP4 experts and KTQ-v1 experts. */
+     * (no named score, no groups, GlmRouter's projection in bf16 or f32 and its correction) is
+     * ranked as sigmoid + correction. Supports both standard FP8/MXFP4 experts and KTQ-v1 experts. */
     const bool xp_sig = c.sigmoid_router && !c.router_score && c.n_group <= 1 &&
                         glm_router.projection && !glm_router.correction_vl_w;
     const bool xp_ktq = c.expert_ktqi && ktq_bank.ncls > 0 &&
@@ -3139,7 +3199,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         xp.layer = layer;
         xp.router = w_router;
         xp.sigmoid = xp_sig ? 1 : 0;
-        xp.router_f32 = xp_sig ? 1 : 0;
+        xp.router_f32 = xp_sig && !glm_router.w_bf16 ? 1 : 0;
         xp.score_bias = xp_sig ? glm_router.correction : 0;
         xp.n_expert = na;
         xp.top_k = c.top_k;
@@ -3761,6 +3821,11 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
     if (c.expert_ragged)
         issue_ragged(c_, op_gu, KTQI_MOE_UP_RK, rows,
                      brow_slice(w.h.x, r0, rows, g.n_embd), brows(b_xih, rows * k));
+    else if (c.expert_heph)
+        heph_bank.issue_up(c_, rows, w_gu, w_gus, brow_slice(w.h.x, r0, rows, g.n_embd),
+                           brow_slice(w.h.q, r0, rows, g.n_embd),
+                           brow_slice(w.h.s, r0, rows, g.n_embd / RAD_MX_GROUP), w.sorted, w.eoff,
+                           brows(w.eff.q, rows * k), brows(w.eff.s, rows * k));
     else if (c.expert_ktqi)
         issue_ktqi(c_, op_gu, c.ungated ? KTQI_MOE_UP : KTQI_MOE_GATE_UP, rows,
                     brow_slice(w.h.x, r0, rows, g.n_embd), brows(b_xih, rows * k));
@@ -3813,7 +3878,7 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
         shared_up(c_, T, r0, rows, gate_fused);
     if (side && !side_first) side->at(0);
     if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
-    if (!c.expert_ktqi && !c.expert_ragged && !use_gu_gated && !use_mx_up && !use_up_relu2_fp8) {
+    if (!c.expert_ktqi && !c.expert_ragged && !c.expert_heph && !use_gu_gated && !use_mx_up && !use_up_relu2_fp8) {
         if (op_exp_relu2_fp8)
             RAD_ISSUE_N(c_, op_exp_relu2_fp8, rows * k, brows(w.egu, rows * k),
                         brows(w.eff.q, rows * k), brows(w.eff.s, rows * k), RAD_NONE,
@@ -3887,6 +3952,9 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
         }
     } else if (c.expert_ragged)
         issue_ragged(c_, op_dn, KTQI_MOE_DN_RK, rows, brows(b_xih, rows * k), brows(w.edn, rows * k));
+    else if (c.expert_heph)
+        heph_bank.issue_down(c_, rows, w_dn, w_dns, brows(w.eff.q, rows * k),
+                             brows(w.eff.s, rows * k), w.sorted, w.eoff, brows(w.edn, rows * k));
     else if (c.expert_ktqi)
         issue_ktqi(c_, op_dn, KTQI_MOE_DOWN, rows, brows(b_xih, rows * k), brows(w.edn, rows * k));
     else if (act_bf16())

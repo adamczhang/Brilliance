@@ -1,0 +1,32 @@
+# Brilliance profile: Muse Glimmer 1.5 30B, KTQuant revision 2.2 M595 with DFlash2.
+# One 32 GiB card with i8 KV and the vision tower in system RAM.
+# Eight requests share the available cache. The context limit is per request.
+# Text, tools, images and video. Use low reasoning effort for shorter replies.
+# Requires radiance-ktq r0.7.8 for the padded Trellis output head.
+# 26.68 GiB (28,646,588,416 bytes). SHA-256 7b56f178163bb2fd66e893431009589e8d91d8b01f6610309b398deddc8f0add
+# LICENCE: Apache 2.0 and Meta's Muse Glimmer Usage Policy. You must follow the policy and
+# prevent others from using the model for its prohibited uses. Read TERMS-OF-USE.md before
+# serving others. The server provides /terms/licenses/apache-2.0 and /terms/licenses/muse-glimmer-usage-policy.
+# brilliance-fetch: ktquant/muse-glimmer-1.5-30b-ktq a2ace7fe31e40f991c7fb1d3c4606fa56e6c86c4 muse-glimmer-1.5-30b-ktq-v1-m595-dflash2.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+models:
+  muse-glimmer-1.5:
+    model: D:/models/hf/ktquant/muse-glimmer-1.5-30b-ktq/muse-glimmer-1.5-30b-ktq-v1-m595-dflash2.rad
+    tp: 1
+    max-num-seqs: 8
+    max-model-len: 1048576
+    max-num-batched-tokens: 2048
+    kv-cache-dtype: i8
+    num-speculative-tokens: auto
+    vision-tower-placement: ram
+    prefix-cache-mib: 4096
+    checkpoint-slots: 32
+    temp: 1.0
+    top-p: 0.95
+    top-k: 64
+    reasoning-effort: high
+    reasoning-effort-map: max=xhigh
+    default-max-tokens: 16384
+    max-tokens-cap: 16384

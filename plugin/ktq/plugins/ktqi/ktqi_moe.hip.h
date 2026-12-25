@@ -82,11 +82,11 @@ static_assert(sizeof(KtqiMoe) <= 512, "KtqiMoe + implicit kernargs must fit in 7
 #define KTQI_MOE_KCTR_N 4096
 #define KTQI_MOE_DOT_LDS 8448   // moe_dot_pass's staged activations, B: 16 blocks of 128 K, every byte replicated to a dword
 #define KTQI_MOE_SSUH_SLOTS 256
+#define KTQI_MOE_SSUH_GEN_IDX (KTQI_MOE_SSUH_SLOTS * 8)
 
 extern "C" unsigned* ktqi_kctr_for_shared(void* stream, const void* key);
 #ifdef KTQI_MOE_SHARED_IMPL
 #include "ktqi_slot_table.h"
-extern "C" void ktqi_moe_ssuh_bump_gen(void);
 static __device__ unsigned ktqi_moe_ssuh_state[KTQI_MOE_SSUH_SLOTS * 8];
 static __device__ unsigned* ktqi_moe_ssuh_host_base = nullptr;
 static KtqiSlotTable<KTQI_MOE_SSUH_SLOTS, 2048, 1024> g_moe_ssuh_tab;
@@ -100,7 +100,7 @@ static void ktqi_moe_ssuh_ensure_host(int dev) {
   std::lock_guard<std::mutex> lk(g_moe_ssuh_host_mu);
   if (g_moe_ssuh_host_cpu[dev].load(std::memory_order_relaxed) || g_moe_ssuh_host_failed[dev]) return;
   void* hptr = nullptr;
-  const size_t bytes = (size_t)KTQI_MOE_SSUH_SLOTS * 8u * sizeof(unsigned);
+  const size_t bytes = ((size_t)KTQI_MOE_SSUH_GEN_IDX + 1u) * sizeof(unsigned);
   unsigned flags = hipHostMallocMapped;
 #ifdef hipHostMallocCoherent
   flags |= hipHostMallocCoherent;
@@ -116,6 +116,7 @@ static void ktqi_moe_ssuh_ensure_host(int dev) {
     return;
   }
   memset(hptr, 0, bytes);
+  ((unsigned*)hptr)[KTQI_MOE_SSUH_GEN_IDX] = 1u;
   unsigned* const hgpu = (unsigned*)dptr;
   if (hipMemcpyToSymbol(HIP_SYMBOL(ktqi_moe_ssuh_host_base), &hgpu, sizeof(hgpu)) != hipSuccess) {
     (void)hipHostFree(hptr);
@@ -125,12 +126,12 @@ static void ktqi_moe_ssuh_ensure_host(int dev) {
   g_moe_ssuh_host_cpu[dev].store((unsigned*)hptr, std::memory_order_release);
 }
 
-extern "C" unsigned* ktqi_moe_ssuh_slot_for_shared(void* stream, const void* key,
-                                                   unsigned** out_host) {
-  if (out_host) *out_host = nullptr;
+extern "C" unsigned* ktqi_moe_ssuh_slot_for_shared(void* stream, const void* key) {
   int dev = 0;
   if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return nullptr;
-  unsigned* const dev_sf = g_moe_ssuh_tab.lookup_or_alloc(dev, stream, key, 8, [dev]() -> unsigned* {
+  ktqi_moe_ssuh_ensure_host(dev);
+  if (!g_moe_ssuh_host_cpu[dev].load(std::memory_order_acquire)) return nullptr;
+  return g_moe_ssuh_tab.lookup_or_alloc(dev, stream, key, 8, [dev]() -> unsigned* {
     unsigned* db = g_moe_ssuh_dev_base[dev].load(std::memory_order_relaxed);
     if (!db) {
       void* base = nullptr;
@@ -140,91 +141,69 @@ extern "C" unsigned* ktqi_moe_ssuh_slot_for_shared(void* stream, const void* key
     }
     return db;
   });
-  if (!dev_sf) return nullptr;
-  if (out_host) {
-    ktqi_moe_ssuh_ensure_host(dev);
-    unsigned* const db = g_moe_ssuh_dev_base[dev].load(std::memory_order_acquire);
-    unsigned* const hcpu = g_moe_ssuh_host_cpu[dev].load(std::memory_order_acquire);
-    if (db && hcpu) {
-      const ptrdiff_t diff = dev_sf - db;
-      if (diff >= 0 && (size_t)diff < (size_t)KTQI_MOE_SSUH_SLOTS * 8u && ((size_t)diff & 7u) == 0u)
-        *out_host = hcpu + diff;
-    }
-  }
-  return dev_sf;
 }
 extern "C" void ktqi_moe_ssuh_freed(const void* base, int64_t bytes) {
-  bool any_dropped = false;
-  g_moe_ssuh_tab.freed_cb(base, bytes, [&any_dropped](int dev, int slot) {
-    any_dropped = true;
-    if (dev < 0 || dev >= 64 || slot < 0 || slot >= KTQI_MOE_SSUH_SLOTS) return;
-    unsigned* const hcpu = g_moe_ssuh_host_cpu[dev].load(std::memory_order_acquire);
-    if (hcpu) __atomic_store_n(&hcpu[(size_t)slot * 8u + 6u], 0u, __ATOMIC_RELEASE);
-  });
-  if (any_dropped) ktqi_moe_ssuh_bump_gen();
+  g_moe_ssuh_tab.freed_cb(base, bytes, [](int, int) {});
+  /* Bump the coherent device-readable generation counter in host-mapped memory rather than
+   * mutating KtqiMoe.ew_pitch (byte 504), keeping graph-captured prefill kernargs invariant. */
+  for (int d = 0; d < 64; ++d) {
+    unsigned* const hcpu = g_moe_ssuh_host_cpu[d].load(std::memory_order_acquire);
+    if (!hcpu) continue;
+    if (__atomic_add_fetch(&hcpu[KTQI_MOE_SSUH_GEN_IDX], 1u, __ATOMIC_RELEASE) == 0u)
+      __atomic_add_fetch(&hcpu[KTQI_MOE_SSUH_GEN_IDX], 1u, __ATOMIC_RELEASE);
+  }
 }
 
-#else
-extern "C" unsigned* ktqi_moe_ssuh_slot_for_shared(void* stream, const void* key,
-                                                   unsigned** out_host);
-#endif
+static __device__ __forceinline__ uint32_t ktqi_moe_ssuh_cur_gen() {
+  unsigned* const hbase = ktqi_moe_ssuh_host_base;
+  if (!hbase) return 0u;
+  return __hip_atomic_load(&hbase[KTQI_MOE_SSUH_GEN_IDX], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
 
-static __host__ __device__ __forceinline__ void ktqi_moe_ssuh_sigs(
-    const KtqiMoe& q, uint64_t& sig0, uint64_t& sig1, uint64_t& sig2) {
+static __device__ __forceinline__ void ktqi_moe_ssuh_sigs(
+    const KtqiMoe& q, uint32_t gen, uint64_t& sig0, uint64_t& sig1, uint64_t& sig2) {
   const Ktqr4dGemm& p = q.q.g;
   const int ne = p.n_expert;
-  if (p.n_class < 0) {
-    const int nc = p.rk.n_chunks;
+  const int nc_raw = p.n_class;
+  if (nc_raw < 0) {
+    const KargKtqr4dRk& R = ktqi_karg_rk<Ktqr4dGemm>();
+    const int nc = R.n_chunks;
     sig0 = 0x524B535355480001ull;
-    sig1 = ((uint64_t)(uint32_t)nc << 32) | (uint64_t)(uint32_t)p.rk.chunk_exp;
+    sig1 = ((uint64_t)(uint32_t)nc << 32) | (uint64_t)(uint32_t)R.chunk_exp;
 #pragma unroll
     for (int ci = 0; ci < 8; ++ci) {
       if (ci < nc) {
         const uint64_t mix = (uint64_t)(ci + 1) * 0x9E3779B97F4A7C15ull;
-#ifdef __HIP_DEVICE_COMPILE__
-        const uint64_t up = (uint64_t)(uintptr_t)ktqi_karg_rk<Ktqr4dGemm>().up_blob[ci];
-#else
-        const uint64_t up = (uint64_t)(uintptr_t)p.rk.up_blob[ci];
-#endif
+        const uint64_t up = (uint64_t)(uintptr_t)R.up_blob[ci];
         sig0 ^= up * mix;
         sig1 ^= (up >> 7) * mix;
       }
     }
-    sig2 = ((uint64_t)ktqi_moe_ssuh_gen(&q) << 32) |
+    sig2 = ((uint64_t)gen << 32) |
            (((uint64_t)(uint32_t)ne & 0xFFFFu) << 16) |
-           ((uint64_t)(uint32_t)(p.rk.fixed_dim >> 7) & 0xFFFFu);
+           ((uint64_t)(uint32_t)(R.fixed_dim >> 7) & 0xFFFFu);
     return;
   }
-  sig0 = (uint64_t)(uintptr_t)p.cls[0].suh ^ ((uint64_t)p.cls[0].suh_s0 << 48);
-  sig1 = (uint64_t)(uintptr_t)p.cls[0].suh1 ^ ((uint64_t)p.cls[0].suh1_s0 << 48) ^ ((uint64_t)(unsigned)q.gate_up << 47);
-  for (int c = 1; c < p.n_class; ++c) {
-    const uint64_t mix = (uint64_t)(c + 1) * 0x9E3779B97F4A7C15ull;
-    sig0 ^= ((uint64_t)(uintptr_t)p.cls[c].suh ^ (uint64_t)p.cls[c].suh_s0) * mix;
-    sig1 ^= ((uint64_t)(uintptr_t)p.cls[c].suh1 ^ (uint64_t)p.cls[c].suh1_s0) * mix;
+  const KargKtqr4dCls& C0 = ktqi_karg_cls<Ktqr4dGemm>(0);
+  sig0 = (uint64_t)(uintptr_t)C0.suh ^ ((uint64_t)C0.suh_s0 << 48);
+  sig1 = (uint64_t)(uintptr_t)C0.suh1 ^ ((uint64_t)C0.suh1_s0 << 48) ^ ((uint64_t)(unsigned)q.gate_up << 47);
+#pragma unroll
+  for (int c = 1; c < 4; ++c) {
+    if (c < nc_raw) {
+      const KargKtqr4dCls& C = ktqi_karg_cls<Ktqr4dGemm>(c);
+      const uint64_t mix = (uint64_t)(c + 1) * 0x9E3779B97F4A7C15ull;
+      sig0 ^= ((uint64_t)(uintptr_t)C.suh ^ (uint64_t)C.suh_s0) * mix;
+      sig1 ^= ((uint64_t)(uintptr_t)C.suh1 ^ (uint64_t)C.suh1_s0) * mix;
+    }
   }
-  sig2 = ((uint64_t)ktqi_moe_ssuh_gen(&q) << 32) |
+  sig2 = ((uint64_t)gen << 32) |
          (((uint64_t)(uint32_t)ne & 0xFFFFu) << 16) |
-         ((uint64_t)(uint32_t)(p.cls[0].cols >> 7) & 0xFFFFu);
+         ((uint64_t)(uint32_t)(C0.cols >> 7) & 0xFFFFu);
 }
 
-/* Host seqlock read of the mirrored SSUH state (0 = unknown/stale, 1 = not shared, 2 = shared). */
-static inline int ktqi_moe_ssuh_host_query(const unsigned* hf, const KtqiMoe& q) {
-  if (!hf) return 0;
-  const uint32_t s1 = __atomic_load_n(&hf[7], __ATOMIC_ACQUIRE);
-  if (s1 & 1u) return 0;
-  const uint32_t st = __atomic_load_n(&hf[6], __ATOMIC_RELAXED);
-  if (st != 1u && st != 2u) return 0;
-  const uint64_t* const hst = (const uint64_t*)hf;
-  const uint64_t hs0 = __atomic_load_n(&hst[0], __ATOMIC_RELAXED);
-  const uint64_t hs1 = __atomic_load_n(&hst[1], __ATOMIC_RELAXED);
-  const uint64_t hs2 = __atomic_load_n(&hst[2], __ATOMIC_RELAXED);
-  __atomic_thread_fence(__ATOMIC_ACQUIRE);
-  const uint32_t s2 = __atomic_load_n(&hf[7], __ATOMIC_ACQUIRE);
-  if (s1 != s2) return 0;
-  uint64_t sig0, sig1, sig2;
-  ktqi_moe_ssuh_sigs(q, sig0, sig1, sig2);
-  return (hs0 == sig0 && hs1 == sig1 && hs2 == sig2) ? (int)st : 0;
-}
+#else
+extern "C" unsigned* ktqi_moe_ssuh_slot_for_shared(void* stream, const void* key);
+#endif
 
 /* Agent-scope coherent read of the cached shared-suh state (2 = all experts and suh1 bitwise equal). */
 static __device__ __forceinline__ bool ktqi_moe_ssuh_is_shared(const KtqiMoe& q) {
@@ -657,12 +636,17 @@ static __device__ __forceinline__ void ktqi_moe_units_body(const KtqiMoe& q) {
   if (ssuh_fl && ne > 0) {
     uint64_t* const st = (uint64_t*)ssuh_fl;
     __shared__ unsigned s_ssuh_chk;
+    __shared__ uint32_t s_ssuh_gen;
     if (tid == 0) {
+      const uint32_t cur_gen = ktqi_moe_ssuh_cur_gen();
       uint64_t sig0, sig1, sig2;
-      ktqi_moe_ssuh_sigs(q, sig0, sig1, sig2);
-      const unsigned cur_st = __hip_atomic_load(&ssuh_fl[6], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-      const bool hit = (cur_st == 1u || cur_st == 2u) && st[0] == sig0 && st[1] == sig1 && st[2] == sig2;
+      ktqi_moe_ssuh_sigs(q, cur_gen, sig0, sig1, sig2);
+      const unsigned cur_st = __hip_atomic_load(&ssuh_fl[6], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+      const uint64_t diff_sig = (st[0] ^ sig0) | (st[1] ^ sig1) | (st[2] ^ sig2);
+      const bool sig_eq = (((uint32_t)diff_sig) | ((uint32_t)(diff_sig >> 32))) == 0u;
+      const bool hit = (cur_gen != 0u) && (cur_st == 1u || cur_st == 2u) && sig_eq;
       s_ssuh_chk = hit ? 0u : 1u;
+      s_ssuh_gen = cur_gen;
     }
     __syncthreads();
     if (s_ssuh_chk) {
@@ -699,33 +683,13 @@ static __device__ __forceinline__ void ktqi_moe_units_body(const KtqiMoe& q) {
       }
       if (tid == 0) {
         uint64_t sig0, sig1, sig2;
-        ktqi_moe_ssuh_sigs(q, sig0, sig1, sig2);
+        ktqi_moe_ssuh_sigs(q, s_ssuh_gen, sig0, sig1, sig2);
         const unsigned new_st = s_diff == 0u ? 2u : 1u;
         st[0] = sig0;
         st[1] = sig1;
         st[2] = sig2;
         ssuh_fl[7] = 0u;
         __hip_atomic_store(&ssuh_fl[6], new_st, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-        unsigned* const hbase = ktqi_moe_ssuh_host_base;
-        const uintptr_t fl_a = (uintptr_t)ssuh_fl;
-        const uintptr_t st_a = (uintptr_t)ktqi_moe_ssuh_state;
-        unsigned* const ssuh_host =
-            (hbase && fl_a >= st_a && (fl_a - st_a) < sizeof(ktqi_moe_ssuh_state) &&
-             ((fl_a - st_a) & (8u * sizeof(unsigned) - 1u)) == 0u)
-                ? (hbase + (size_t)((fl_a - st_a) / sizeof(unsigned)))
-                : nullptr;
-        if (ssuh_host) {
-          uint64_t* const hst = (uint64_t*)ssuh_host;
-          const unsigned cur_seq = __hip_atomic_load(&ssuh_host[7], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-          const unsigned odd_seq = (cur_seq & ~1u) + 1u;
-          __hip_atomic_store(&ssuh_host[7], odd_seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-          __threadfence_system();
-          __hip_atomic_store(&hst[0], sig0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-          __hip_atomic_store(&hst[1], sig1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-          __hip_atomic_store(&hst[2], sig2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-          __hip_atomic_store(&ssuh_host[6], new_st, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-          __hip_atomic_store(&ssuh_host[7], odd_seq + 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        }
       }
     }
   }
@@ -2921,16 +2885,14 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   KtqiMoe q;
   std::memcpy(&q, a, sizeof q);
   if (rk_compact) q.q.g.rk.cb_step = use_cbg2 ? 2 : 1;
-  unsigned* ssuh_host = nullptr;
   if (is_i8 && !decode && m_est > KTQI_MOE_CHAIN_MAX_M && (gate_up || up) && ktqi_moe_shared_suh(&q)) {
     const void* ssuh_key = is_rk ? g.rk.up_blob[0] : g.cls[0].suh;
-    if (ssuh_key) q.ew = (const void*)ktqi_moe_ssuh_slot_for_shared(stream, ssuh_key, &ssuh_host);
+    if (ssuh_key) q.ew = (const void*)ktqi_moe_ssuh_slot_for_shared(stream, ssuh_key);
   }
-  if (!ktqi_moe_acc_gather(&q) && !q.ew) {
-    q.ew_f32 = 0;
+  if (!ktqi_moe_acc_gather(&q)) {
     q.ew_pitch = 0;
+    if (!q.ew) q.ew_f32 = 0;
   }
-  const int hst = ktqi_moe_ssuh_flag(&q) ? ktqi_moe_ssuh_host_query(ssuh_host, q) : 0;
   const int prc = ktqi_moe_units_prep_go_ssuh(&q, stream);
   if (prc != RAD_OK) return prc;
   const int nkb = is_rk ? (((g.n_class == -1) ? g.rk.fixed_dim : g.rk.max_W) / 128) : (min_cols / 128);
@@ -3027,14 +2989,12 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
     }
     if (up_mt6 || up_bm128) {
       if (ktqi_moe_ssuh_flag(&q)) {
-        if (hst != 1) {
-          if (hipLaunchKernel(moe_i8_up_npw1_fn<R>(up_bm128, true), bm128_grid, bm128_block, args, smem, st) != hipSuccess)
-            return RAD_E_DEVICE;
-        }
-        if (hst != 2) {
-          if (hipLaunchKernel(moe_i8_up_npw1_fn<R>(up_bm128, false), bm128_grid, bm128_block, args, smem, st) != hipSuccess)
-            return RAD_E_DEVICE;
-        }
+        /* Always issue both SSUH and non-SSUH kernels deterministically so graph capture and replay
+         * see an identical launch sequence; the inactive kernel exits on entry in ktqi_moe_i8_body. */
+        if (hipLaunchKernel(moe_i8_up_npw1_fn<R>(up_bm128, true), bm128_grid, bm128_block, args, smem, st) != hipSuccess)
+          return RAD_E_DEVICE;
+        if (hipLaunchKernel(moe_i8_up_npw1_fn<R>(up_bm128, false), bm128_grid, bm128_block, args, smem, st) != hipSuccess)
+          return RAD_E_DEVICE;
       } else {
         if (hipLaunchKernel(moe_i8_up_npw1_fn<R>(up_bm128, false), bm128_grid, bm128_block, args, smem, st) != hipSuccess)
           return RAD_E_DEVICE;
@@ -3047,14 +3007,10 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
       const size_t smem2 = smem < 16384u ? 16384u : smem;
       if (up) {
         if (ktqi_moe_ssuh_flag(&q)) {
-          if (hst != 1) {
-            if (hipLaunchKernel(moe_i8_up_ssuh_cbg2_fn<R>(wide), grid2, dim3(8u * WAVE32), args, smem2, st) != hipSuccess)
-              return RAD_E_DEVICE;
-          }
-          if (hst != 2) {
-            if (hipLaunchKernel(moe_i8_up_cbg2_fn<R>(wide), grid2, dim3(8u * WAVE32), args, smem2, st) != hipSuccess)
-              return RAD_E_DEVICE;
-          }
+          if (hipLaunchKernel(moe_i8_up_ssuh_cbg2_fn<R>(wide), grid2, dim3(8u * WAVE32), args, smem2, st) != hipSuccess)
+            return RAD_E_DEVICE;
+          if (hipLaunchKernel(moe_i8_up_cbg2_fn<R>(wide), grid2, dim3(8u * WAVE32), args, smem2, st) != hipSuccess)
+            return RAD_E_DEVICE;
         } else {
           if (hipLaunchKernel(moe_i8_up_cbg2_fn<R>(wide), grid2, dim3(8u * WAVE32), args, smem2, st) != hipSuccess)
             return RAD_E_DEVICE;
@@ -3067,14 +3023,10 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
     }
     if (ktqi_moe_ssuh_flag(&q) && !decode && (gate_up || up)) {
       const bool ch1 = chain_fits(grid1_i8, waves, smem);
-      if (hst != 1) {
-        if (hipLaunchKernel(moe_i8_ssuh_fn<R>(gate_up, ch1, wide), grid1_i8, block, args, smem, st) != hipSuccess)
-          return RAD_E_DEVICE;
-      }
-      if (hst != 2) {
-        if (hipLaunchKernel(moe_i8_fn<R>(gate_up, up, false, ch1, wide, 1), grid1_i8, block, args, smem, st) != hipSuccess)
-          return RAD_E_DEVICE;
-      }
+      if (hipLaunchKernel(moe_i8_ssuh_fn<R>(gate_up, ch1, wide), grid1_i8, block, args, smem, st) != hipSuccess)
+        return RAD_E_DEVICE;
+      if (hipLaunchKernel(moe_i8_fn<R>(gate_up, up, false, ch1, wide, 1), grid1_i8, block, args, smem, st) != hipSuccess)
+        return RAD_E_DEVICE;
       return RAD_OK;
     }
     const dim3 gr_i8 = dng > 1 ? grid_dn : grid1_i8;

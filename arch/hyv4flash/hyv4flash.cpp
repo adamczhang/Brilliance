@@ -13,7 +13,7 @@
  *     (routed_expert_down_proj in front, routed_expert_up_proj behind), a sandwich norm closes
  *   Engram: before layers 1, 11, 21 and 31 a hashed bigram/trigram lookup (16 heads of 96 over a
  *     165M-row table a layer, 63.4B parameters in all) gated per stream
- *   DFly2: a 5-layer drafter over the sparse layers' cache and selection
+ *   DFly2 and DFly2.1: a 5-layer drafter over the sparse layers' cache and selection
  *   vision: a 27-layer ViT (1152 wide, patch 16) and a two-convolution projector with a newline
  *     row closing each merged row (hyv4flash_vision.h); the trunk then rotates at M-RoPE positions
  *
@@ -30,14 +30,15 @@
  * replicated; split_ranks, Ffn::place), the text trunk, bf16 or quantised: the routed
  * experts as MoeQ reads them (the w4nl64 / w5nl64 / w6nl64 codebooks on the rotated E4M3 arm,
  * rotated int8 and the IQR trellis on the rotated int8 arm, clamped in every layer; a slice of every
- * expert a rank at two and four ranks), the trunk linears bf16 or int8 (Lin: rotated or not, IQ8R,
+ * expert a rank at two and four ranks; Hy4.1 INT4 whole, unrotated W4A8 with per-token FP8),
+ * the trunk linears bf16 or int8 (Lin: rotated or not, IQ8R,
  * the IQR trellis such as u5), the lm_head bf16 or int8, the Engram table bf16 or E4M3 rows. Refused
  * by name: other worlds, a trunk linear in another form, a quantised embedding, kv_b (DECISIONS U2),
  * Engram projection or f32 parameter. Pictures and video through the tower
- * (hyv4flash_vision.h; the trunk then rotates at M-RoPE positions, `imrope_gptj`). DFly2 is
+ * (hyv4flash_vision.h; the trunk then rotates at M-RoPE positions, `imrope_gptj`). DFly2 and DFly2.1 are
  * served at one, two or four ranks (split as the sparse layers) as a block drafter (hyv4flash_dfly.h)
  * when the deployment speculates
- * (--num-speculative-tokens 1..5; the probe states no depth, so speculation stays off unless
+ * (--num-speculative-tokens 1..5 or 1..7 for DFly2.1; the probe states no depth, so speculation stays off unless
  * asked for); elsewhere it is declared as the checkpoint holds it, and says why it is not
  * served.
  *
@@ -247,6 +248,7 @@ static int64_t swa(const RadModelMeta* m, const char* key, int64_t sparse) {
 }
 
 static int read_shape(Shape& s, const RadModelMeta* m) {
+    s.hy41_int4 = top(m, "hy41_int4", 0) == 1;
     s.n_layer = m->n_layers;
     s.n_embd = m->n_embd;
     s.n_vocab = m->n_vocab;
@@ -442,7 +444,10 @@ struct Decl {
                const std::vector<int64_t>& parts = {}) {
         RadEncoding e{};
         if (defer && m.df.served && weight_enc(b, name, &e) && e.n_planes > 1) {
-            if (Dfly::lin_reads(e)) {
+            const bool correction = std::strncmp(name, "dfly.correct_", 13) == 0 ||
+                                    std::strncmp(name, "dfly.lc_", 8) == 0;
+            if (Dfly::lin_reads(e) ||
+                (m.df.own_head && (correction ? Dfly::correction_weight(e) : Dfly::block_weight(e)))) {
                 ++m.df.n_quant;
                 Decl self = *this;
                 defer->push_back([self, name, shape, shard, parts]() mutable {
@@ -637,46 +642,117 @@ static int drafter(RadBuilder* b, Model& m) {
         RAD_ARCH_TRY(attention(d, nm, s, s.sparse, scope, nm.ckpt("%s.self_attn", pre), &post_on));
         m.df.post.push_back(post_on);
         RAD_ARCH_TRY(d.f32(fnorm, { s.n_embd }));
-        /* The config does not state the drafter's MLP width; the checkpoint's down projection
-         * does (9216, three times the hidden size, in the release). */
-        RAD_ARCH_TRY(mlp(d, nm, s, scope, nm.ckpt("%s.mlp", pre), 0, false, 3 * s.n_embd));
-        const int64_t ff = d.extent(nm.f("%s.ffn_down.weight", scope), 1, 3 * s.n_embd);
+        /* Use dfly_intermediate_size when stated, else the checkpoint's down projection (9216,
+         * three times the hidden size, in the release). */
+        const int64_t ff_dflt = m.df.cfg_ff > 0 ? m.df.cfg_ff : 3 * s.n_embd;
+        RAD_ARCH_TRY(mlp(d, nm, s, scope, nm.ckpt("%s.mlp", pre), 0, false, ff_dflt));
+        const int64_t ff = d.extent(nm.f("%s.ffn_down.weight", scope), 1, ff_dflt);
         if (i == 0) m.df.ff = ff;
+        if (m.df.cfg_ff > 0 && ff != m.df.cfg_ff)
+            m.df.refuse("dfly_intermediate_size disagrees with the draft checkpoint's MLP width");
         if (ff != m.df.ff || ff % s.world)
             m.df.refuse(ff != m.df.ff ? "the draft layers' MLP widths differ"
                                       : "the draft MLP's width does not split evenly over the ranks");
     }
     Decl d{ b, m, (int)(s.n_layer + s.dfly_layers), access, &m.df.w, 1, &defer };
     const int64_t E = s.n_embd;
-    /* The correction's three linears split over the ranks as the drafter's own declare reads them
-     * (hyv4flash_dfly.h): gate and up by rows, down by columns. A plain weight takes this rank's
-     * share here, which the drafter's bf16 gemm_nt reads directly; a quantised one stays whole and
-     * the drafter's Lin slices its views. */
+    /* The correction's linears split over the ranks as the drafter's own declare reads them
+     * (hyv4flash_dfly.h): gate and up by rows, down by columns, and DFly2.1's out_proj by vocab
+     * rows matching lm_head. A plain weight takes this rank's share here; a quantised one stays
+     * whole and the drafter's Lin slices its views. */
     Decl ds{ b, m, (int)(s.n_layer + s.dfly_layers), access, &m.df.w, s.world, &defer };
-    const bool chain_split = s.world > 1 && E % s.world == 0;
-    const int chain_row = chain_split ? RAD_SHARD_ROW : RAD_SHARD_NONE;
-    const int chain_col = chain_split ? RAD_SHARD_COL : RAD_SHARD_NONE;
-    struct { const char* name; const char* src; bool gain; int64_t rows, cols; bool linear; int shard; } one[] = {
-        { "dfly.fusion.weight", "mtp_fusion.eh_proj.weight", false, E, 2 * E, true, RAD_SHARD_NONE },
-        { "dfly.fusion_embed_norm.weight", "mtp_fusion.enorm.weight", true, E, 0, false, RAD_SHARD_NONE },
-        { "dfly.fusion_hidden_norm.weight", "mtp_fusion.hnorm.weight", true, E, 0, false, RAD_SHARD_NONE },
-        { "dfly.fusion_gate", "mtp_fusion.gate", true, E, 0, false, RAD_SHARD_NONE },
-        { "dfly.correct_embed_norm.weight", "hidden_correction.embed_norm.weight", true, E, 0, false, RAD_SHARD_NONE },
-        { "dfly.correct_hidden_norm.weight", "hidden_correction.hidden_norm.weight", true, E, 0, false, RAD_SHARD_NONE },
-        { "dfly.correct_gate.weight", "hidden_correction.gate_proj.weight", false, E, 2 * E, true, chain_row },
-        { "dfly.correct_up.weight", "hidden_correction.up_proj.weight", false, E, 2 * E, true, chain_row },
-        { "dfly.correct_down.weight", "hidden_correction.down_proj.weight", false, E, E, true, chain_col },
-        { "dfly.output_norm.weight", "final_norm.weight", true, E, 0, false, RAD_SHARD_NONE },
-        { "dfly.confidence.weight", "confidence_head.proj.weight", false, 1, E, false, RAD_SHARD_NONE },
-        { "dfly.confidence.bias", "confidence_head.proj.bias", true, 1, 0, false, RAD_SHARD_NONE },
+    auto decl_entry = [&](const char* nm_s, const char* src_s, bool gain, int64_t rows,
+                          int64_t cols, bool is_lin, int shard) -> int {
+        const char* name = nm.f("%s", nm_s);
+        RAD_ARCH_TRY(map_copy(b, name, nm.ckpt("%s.%s", dp, src_s)));
+        Decl& dd = shard == RAD_SHARD_NONE ? d : ds;
+        if (gain) return dd.f32(name, { rows });
+        return is_lin ? dd.linear(name, { rows, cols }, shard)
+                      : dd.mat(name, { rows, cols }, shard);
     };
-    for (const auto& w : one) {
-        const char* name = nm.f("%s", w.name);
-        RAD_ARCH_TRY(map_copy(b, name, nm.ckpt("%s.%s", dp, w.src)));
-        Decl& dd = w.shard == RAD_SHARD_NONE ? d : ds;
-        if (w.gain) RAD_ARCH_TRY(dd.f32(name, { w.rows }));
-        else RAD_ARCH_TRY(w.linear ? dd.linear(name, { w.rows, w.cols }, w.shard)
-                                   : dd.mat(name, { w.rows, w.cols }, w.shard));
+    RAD_ARCH_TRY(decl_entry("dfly.fusion.weight", "mtp_fusion.eh_proj.weight", false, E, 2 * E,
+                            true, RAD_SHARD_NONE));
+    RAD_ARCH_TRY(decl_entry("dfly.fusion_embed_norm.weight", "mtp_fusion.enorm.weight", true, E, 0,
+                            false, RAD_SHARD_NONE));
+    RAD_ARCH_TRY(decl_entry("dfly.fusion_hidden_norm.weight", "mtp_fusion.hnorm.weight", true, E, 0,
+                            false, RAD_SHARD_NONE));
+    RAD_ARCH_TRY(decl_entry("dfly.fusion_gate", "mtp_fusion.gate", true, E, 0, false,
+                            RAD_SHARD_NONE));
+    if (m.df.fuse012) {
+        RAD_ARCH_TRY(decl_entry("dfly.fusion_gate1", "mtp_fusion.gate1", true, E, 0, false,
+                                RAD_SHARD_NONE));
+        RAD_ARCH_TRY(decl_entry("dfly.fusion_gate2", "mtp_fusion.gate2", true, E, 0, false,
+                                RAD_SHARD_NONE));
+    }
+    /* Pearcenator IQR-V4 calls the DFly2.1 group lc_ instead of correct_.
+     * Select one family for the whole group. Conversion and DFly2 keep the standard names. */
+    RadEncoding lc_enc{};
+    m.df.short_lc = m.df.enable_lc &&
+                    !weight_enc(b, nm.f("dfly.correct_embed_norm.weight"), &lc_enc) &&
+                    weight_enc(b, nm.f("dfly.lc_embed_norm.weight"), &lc_enc);
+    if (m.df.enable_lc && m.df.lc_ff > 0 && m.df.lc_rank > 0) {
+        const bool lc_split = s.world > 1 && m.df.lc_ff % s.world == 0;
+        const int lc_row = lc_split ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+        const int lc_col = lc_split ? RAD_SHARD_COL : RAD_SHARD_NONE;
+        const int out_row = (s.world > 1 && s.n_vocab % s.world == 0)
+                          ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+        RAD_ARCH_TRY(decl_entry(m.df.correction("embed_norm.weight").c_str(), "logit_correction.embed_norm.weight",
+                                true, E, 0, false, RAD_SHARD_NONE));
+        RAD_ARCH_TRY(decl_entry(m.df.correction("hidden_norm.weight").c_str(), "logit_correction.hidden_norm.weight",
+                                true, E, 0, false, RAD_SHARD_NONE));
+        RAD_ARCH_TRY(decl_entry(m.df.correction("gate.weight").c_str(), "logit_correction.gate_proj.weight",
+                                false, m.df.lc_ff, 2 * E, true, lc_row));
+        RAD_ARCH_TRY(decl_entry(m.df.correction("up.weight").c_str(), "logit_correction.up_proj.weight",
+                                false, m.df.lc_ff, 2 * E, true, lc_row));
+        RAD_ARCH_TRY(decl_entry(m.df.correction("down.weight").c_str(), "logit_correction.down_proj.weight",
+                                false, m.df.lc_rank, m.df.lc_ff, true, lc_col));
+        if (m.df.lc_slots > 0)
+            RAD_ARCH_TRY(decl_entry(m.df.correction("slot_scale").c_str(), "logit_correction.slot_scale",
+                                    true, m.df.lc_slots, 0, false, RAD_SHARD_NONE));
+        RAD_ARCH_TRY(decl_entry(m.df.correction("out.weight").c_str(), "logit_correction.out_proj.weight",
+                                false, s.n_vocab, m.df.lc_rank, true, out_row));
+    } else if (m.df.enable_hc) {
+        const int64_t hc_ff = m.df.hc_ff > 0 ? m.df.hc_ff : E;
+        const bool chain_split = s.world > 1 && hc_ff % s.world == 0;
+        const int chain_row = chain_split ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+        const int chain_col = chain_split ? RAD_SHARD_COL : RAD_SHARD_NONE;
+        RAD_ARCH_TRY(decl_entry("dfly.correct_embed_norm.weight", "hidden_correction.embed_norm.weight",
+                                true, E, 0, false, RAD_SHARD_NONE));
+        RAD_ARCH_TRY(decl_entry("dfly.correct_hidden_norm.weight", "hidden_correction.hidden_norm.weight",
+                                true, E, 0, false, RAD_SHARD_NONE));
+        RAD_ARCH_TRY(decl_entry("dfly.correct_gate.weight", "hidden_correction.gate_proj.weight",
+                                false, hc_ff, 2 * E, true, chain_row));
+        RAD_ARCH_TRY(decl_entry("dfly.correct_up.weight", "hidden_correction.up_proj.weight",
+                                false, hc_ff, 2 * E, true, chain_row));
+        RAD_ARCH_TRY(decl_entry("dfly.correct_down.weight", "hidden_correction.down_proj.weight",
+                                false, E, hc_ff, true, chain_col));
+    }
+    RAD_ARCH_TRY(decl_entry("dfly.output_norm.weight", "final_norm.weight", true, E, 0, false,
+                            RAD_SHARD_NONE));
+    {
+        const char* conf_w = nm.f("dfly.confidence.weight");
+        const char* conf_b = nm.f("dfly.confidence.bias");
+        RAD_ARCH_TRY(map_copy(b, conf_w, nm.ckpt("%s.confidence_head.proj.weight", dp)));
+        RAD_ARCH_TRY(map_copy(b, conf_b, nm.ckpt("%s.confidence_head.proj.bias", dp)));
+        int64_t conf_in = (m.df.conf_with_lc && m.df.lc_rank > 0) ? (E + m.df.lc_rank) : E;
+        if (m.df.enable_lc && !m.df.conf_with_lc_set)
+            conf_in = d.extent(conf_w, 1, conf_in);
+        RadEncoding fe{}, ce{};
+        const bool has_model = weight_enc(b, nm.f("dfly.fusion.weight"), &fe);
+        const bool conf_on = m.df.conf_cfg == 1 || (!has_model && m.df.conf_cfg != 0) ||
+                             (has_model && weight_enc(b, conf_w, &ce));
+        if (conf_on) {
+            RAD_ARCH_TRY(d.mat(conf_w, { 1, conf_in }));
+            RAD_ARCH_TRY(d.f32(conf_b, { 1 }));
+        }
+    }
+    if (m.df.own_head) {
+        const char* name = nm.f("dfly.output.weight");
+        RAD_ARCH_TRY(map_copy(b, name, nm.ckpt("%s.lm_head.weight", dp)));
+        RadEncoding e{};
+        if (m.df.served && (!weight_enc(b, name, &e) || !Dfly::block_weight(e)))
+            return RAD_E_DTYPE;
+        RAD_ARCH_TRY(ds.linear(name, {s.n_vocab, E}, RAD_SHARD_ROW));
     }
     /* A draft-owned embedding (vLLM loads `dfly_layers.embed_tokens` where the checkpoint has
      * one, else shares the target's). Declared only where the model has it. */
@@ -1053,14 +1129,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                       "without a recipe rule");
     /* The head is bf16 or what a recipe made of it: declared over all its planes at the codes'
      * dtype, read by the `logits_gemm` whose layout takes that encoding (int8 codes with a bf16
-     * scale per [1 x 128], qwen4exp_fp8's head). */
+     * scale per [1 x 128], with an optional FWHT128 on the activation for the V2 head). */
     {
         RadEncoding e{};
-        if (weight_enc(b, headn, &e) && !is_plain_bf16(b, headn) && !linear_is_w8(e)) {
+        if (weight_enc(b, headn, &e) && !is_plain_bf16(b, headn) && !linear_is_w8(e) &&
+            !rotated_plain_i8_enc(e)) {
             char en[256];
             rad_enc_format(&e, en, sizeof en);
             fprintf(stderr, "radiance: hyv4flash: the lm_head is %s; it is served bf16 or int8 "
-                            "(i8*bf16[1x128], unrotated)\n", en);
+                            "(i8*bf16[1x128], unrotated or fwht128)\n", en);
             return RAD_E_DTYPE;
         }
     }
@@ -1087,8 +1164,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.arm = std::max(m.arm, arm);   /* one int8 layer makes the arm int8 */
             calib = calib || msrc[(size_t)l].cfg.calib;
         }
-    /* bf16 experts and a calibration run whole a rank, quantised ones a slice of every expert's
-     * width (Ffn::place); the probe read layer l's first expert this rank maps either way. */
+    /* Ffn::place keeps Hy4.1 INT4, bf16 and calibration experts whole on each owning rank.
+     * The probe read layer l's first expert this rank maps under either placement. */
     /* KTQ / EXL3-V3 experts read the bf16 latent like bf16 ones, but are sliced like the quantised
      * forms (the ops take an even width shard, 768 / 384 at TP2 / TP4); RADIANCE_HY4_EXPERTS_WHOLE=1
      * (or RADIANCE_EXPERTS_WHOLE=1) serves them whole a rank instead, as keptn's plugin offers. */
@@ -1266,10 +1343,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.kv_sliding) RAD_ARCH_TRY(rad_kv_group_replicated(b, m.kv_sliding));
     if (m.kv_index) RAD_ARCH_TRY(rad_kv_group_replicated(b, m.kv_index));
 
-    /* A container carries what the model can serve, so the drafter and the tower are declared
-     * wherever the checkpoint has them and the caller left room (rad-convert's --max-spec 0
-     * leaves the drafter out). Neither is served by this build. */
-    const bool dfly = s.dfly_layers > 0 && ctx->max_spec > 0;
+    /* Prompt lookup verifies several rows without loading draft weights. The source
+     * configuration can still name draft layers after conversion with --max-spec 0. */
+    const bool dfly = m.df.want;
     if (dfly) RAD_ARCH_TRY(drafter(b, m));
     if (dfly && m.df.served)
         RAD_ARCH_TRY(m.df.declare(b, nm, s, g, m.token, m.head, m.final_hidden, m.kv_sparse, m.iw));
@@ -1280,8 +1356,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.df.defer.clear();
     }
     if (dfly && !m.df.served && ctx->rank == 0 && !sizing)
-        fprintf(stderr, "radiance: hyv4flash: DFly2 is declared and not served: %s; speculation "
-                        "falls back to prompt lookup\n", m.df.why.c_str());
+        fprintf(stderr, "radiance: hyv4flash: %s is declared and not served: %s; speculation "
+                        "falls back to prompt lookup\n", m.df.tag(), m.df.why.c_str());
     if (vit_weights) {
         RAD_ARCH_TRY(m.vision.declare(b, nm, s, ctx, (int)(s.n_layer + s.dfly_layers + 1), vit));
         if (why_not) rad_note(b, "the vision tower is declared and not served: %s", why_not);
@@ -1311,12 +1387,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     rad_note(b,
              "Hy4-flash (hyv4flash): %lld layers over %lld streams, %lld sparse + %lld sliding "
              "MLA (window %lld, dense to %lld keys), %lld latent MoE of %lld experts top-%lld, "
-             "%zu Engram tables (eps %g), DFly2 %s, vision %s; TP%d (rank %d: %lld/%lld sparse "
-             "and %lld/%lld sliding heads, experts %s), bf16%s",
+             "%zu Engram tables (eps %g), %s %s, vision %s; TP%d (rank %d: %lld/%lld sparse "
+             "and %lld/%lld sliding heads, experts %s), %s%s",
              (long long)s.n_layer, (long long)s.hc, (long long)n_sparse,
              (long long)(s.n_layer - n_sparse), (long long)s.window, (long long)s.dense_limit,
              (long long)n_moe, (long long)s.n_expert, (long long)s.top_k, s.engram_layers.size(),
-             s.engram_layers.empty() ? 0.0 : engram_eps(),
+             s.engram_layers.empty() ? 0.0 : engram_eps(), m.df.tag(),
              !dfly         ? "left out"
              : m.df.served ? nm.f("served (depth %lld, block %lld, %lld layer(s) over trunk layers "
                                   "%s, %s, %s)",
@@ -1326,6 +1402,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                       ? "coupled proposals (x~Q, Q the T1 softmax of each chain "
                                         "step's top 8, mtp_couple_propose a step)"
                                       : "greedy proposals",
+                                  m.df.own_head ? "private FP8 head and INT4 correction" :
                                   m.df.n_quant ? nm.f("%d of its linears int8", m.df.n_quant)
                                                : "bf16 linears")
                            : "declared (not served)",
@@ -1333,6 +1410,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              s.world, s.rank, (long long)s.sparse_r.heads, (long long)s.sparse.heads,
              (long long)s.sliding_r.heads, (long long)s.sliding.heads,
              s.world == 1 ? "all" : s.experts_whole ? "whole per rank" : "sliced per rank",
+             s.hy41_int4 ? "Hy4.1 INT4 W4A8, per-token FP8 experts" : "bf16",
              taps_on() ? ", debug taps" : "");
     return RAD_OK;
 }
@@ -1668,7 +1746,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
  * The sparse latent group can stream (--kv-resident): the attention declares the streamed store
  * and the resolve (hyv4flash_attn.h).
  *
- * No draft depth: DFly2 serves 1 to 5 (hyv4flash_dfly.h), but what a draft pass costs against a
+ * No draft depth: DFly2 serves 1 to 5, DFly2.1 up to 7 (hyv4flash_dfly.h), but what a draft pass costs against a
  * verify row is not measured (kernels/dfly2.md §9, R-2), so `--num-speculative-tokens auto` keeps
  * speculation off and a deployment asks for the depth it wants.
  *

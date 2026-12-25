@@ -156,6 +156,26 @@ once for the largest card in the process rather than once per card.
   not the reason: the check counts host memory. Closing them, or setting them to Power saving in
   Windows' graphics settings, gives the cards back VRAM, so fewer experts need host memory.
 
+### Windows commit and the page file
+
+Check **Task Manager → Performance → Memory → Committed** before loading a
+large model. The second figure minus the first is the remaining system commit.
+The page file raises the limit even if Windows has written nothing to it.
+Error 1455 means Windows could not commit memory. A failed pinned staging
+allocation can also mean that too little physical RAM was available.
+
+With one process per card, compare the log's `planned Windows commit` across
+all ranks with the available commit. Ordinary HIP device pools can count
+alongside pinned RAM. For example, a four-card Flash load used 123.40 GiB
+pinned and 29.95 GiB per card. The observed increase was about 243 GB.
+Do not add the device pools again if the plan already includes them.
+Leave room for transient allocations and other programs. A plan cannot
+reserve that room.
+
+Close other applications or reduce context and concurrency. If commit
+is the constraint, check that the page file can grow and its drive has
+free space. Increasing it cannot raise a pin limit or replace RAM.
+
 ## 4. One process a card
 
 One process per card (PPC) can raise the Windows pin budget. Both process layouts

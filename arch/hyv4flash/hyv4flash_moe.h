@@ -118,7 +118,7 @@ struct MoeWire {
      * the latent (`hr`, had_quant_act_fp8) and of the clamped product (`eff`); for int8 and IQR
      * experts their rotated int8 pairs (had_quant_act_i8g), with the product's E4M3 pair beside
      * it for a codebook down projection behind a trellis gate_up. The latent's own E4M3 pair is
-     * declared for MoeQ's prepared-input check and read by nothing: the routed GEMMs read `hr`. */
+     * read directly only by Hy4.1 INT4, which quantises each full row without rotation. */
     int declare(RadBuilder* b, Names& nm, const Shape& s, const Geom& g, int arm) {
         /* The rank's experts and width (whole experts: n_expert_r of the full width; sliced: all
          * of them, n_ff_exp_r wide); the router scores all of them. */
@@ -150,7 +150,8 @@ struct MoeWire {
             gq.w_bf16 = false;
             const bool i8 = arm == kArmI8;
             RAD_ARCH_TRY(lat.declare_qs(b, nm, gq, nm.f("moe.latent"), L));
-            RAD_ARCH_TRY(w.hr.declare_qs(b, nm, gq, nm.f("moe.latent_rot"), L, 0, i8, !i8));
+            if (!s.hy41_int4)
+                RAD_ARCH_TRY(w.hr.declare_qs(b, nm, gq, nm.f("moe.latent_rot"), L, 0, i8, !i8));
             w.hr.q8_fed = w.hr.q8_rot = i8;
             RAD_ARCH_TRY(w.eff.declare_qs(b, nm, gq, nm.f("moe.expert_ff"), F, T * k, i8, true));
             w.eff.q8_fed = w.eff.q8_rot = i8;
@@ -222,11 +223,20 @@ struct Ffn {
         src->experts_gate_up = nm.ckpt("%s.experts.gate_up_proj", mp);
         src->experts_down = nm.ckpt("%s.experts.down_proj", mp);
         RAD_ARCH_TRY(MoeQ::probe(b, nm, l, *src, &c));
+        if (s.hy41_int4) {
+            if (!c.expert_w4 || c.expert_rot || !(s.swiglu_limit > 0) ||
+                s.latent % RAD_SCALE_GROUP || s.n_ff_exp % RAD_SCALE_GROUP) {
+                fprintf(stderr, "radiance: hyv4flash: Hy4.1 INT4 layer %d requires unrotated "
+                                "w4a8, clamped SwiGLU and whole 128-column groups\n", l);
+                return RAD_E_UNSUPPORTED;
+            }
+            c.expert_token_fp8 = true;
+        }
         return RAD_OK;
     }
 
     /* The routed experts' placement over the ranks, after the probe: whole experts a
-     * rank for bf16 experts (MoeQ serves a plain expert whole) and for a calibration run (a
+     * rank for Hy4.1 INT4, bf16 experts (MoeQ serves a plain expert whole) and a calibration run (a
      * Hessian spans an expert's whole K: the friend's TP4 run, 128 of 512 a rank), else a slice
      * of every expert's width in whole 128-column groups (the quantised serving form, 768 / 384 at
      * TP2 / TP4). Every MoE layer has the same experts, so the placement is the model's.
@@ -237,7 +247,8 @@ struct Ffn {
         s.n_ff_exp_r = s.n_ff_exp;
         s.experts_whole = true;
         if (s.world <= 1) return RAD_OK;
-        if (whole) {
+        /* Hy4.1's down input takes one scale across the entire expert's SwiGLU product. */
+        if (s.hy41_int4 || whole) {
             if (s.n_expert % s.world) {
                 fprintf(stderr, "radiance: hyv4flash: %lld routed experts do not split whole over "
                                 "%d ranks\n", (long long)s.n_expert, s.world);

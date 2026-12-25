@@ -123,6 +123,7 @@ Activation quantisers, FWHT/block rotations, and KV/state packing (see `docs/IQR
 | `dequant` | `M`(range) `n` `group` `dtype` | `q`, `scale` → `y` |
 | `gram_accum` | `M`(range) `n` `group` `dtype` `upper`/opt | `a`, `a_scale`?, `h`:inout |
 | `quant_act_fp8` | `M` `n` `group` `dtype` `ue8m0`/opt | `x` → `q`, `scale` |
+| `quant_act_fp8_token` | `M` `n` `group` `dtype` | `x` → `q`, `scale` |
 | `had_quant_act_fp8` | `M` `n` `group` `dtype` `chained`/opt | `x` → `q`, `scale` |
 | `quant_cols_fp8` | `M` `n` `dtype` | `x` → `y`, `scale` |
 | `rmsnorm_quant_fp8` | `M` `n` `eps`:f64 `group` `dtype` `wadd`:f64/opt | `x`, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
@@ -598,6 +599,11 @@ the column naming which: it gets `prefix[k]` instead.
   step order `quant_act_i8` uses (column `c` at byte `i8_step_pos(c)`, bits 2 and 3 of `c`
   swapped), which is the order every card kernel of these ops writes; `n` is a multiple of 16.
   The `_i8g` forms are row-major and are not affected.
+- **`quant_act_fp8_token`** takes one maximum absolute value across all `n` columns
+  of each BF16 row. It divides that maximum by 448 to obtain the F32 scale, using 1
+  for a zero row. It rounds the scaled values to E4M3 (nearest even, clamped to
+  the finite range) and repeats the row scale in each of the `n/128` scale slots.
+  The codes are row-major. `group` must be 128 and must divide `n`.
 - **The rotated E4M3 form** (`had_quant_act_fp8`, and `hc_read`'s `rq`, `rscale`): `group` is both. It
   serves a four-bit MoE expert whose scale grid is already one bf16 per (row, 128 of K); a rotation
   of the same 128 lines the two up, so the scale is per group, `[M, n/group]` as for

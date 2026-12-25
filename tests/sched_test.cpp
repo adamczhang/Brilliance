@@ -10966,6 +10966,112 @@ TEST(a_mid_prompt_chunk_is_issued_ahead) {
     CHECK(mixed >= 2);                       /* the chunk's steps ran beside decode rows */
 }
 
+TEST(ahead_restore_and_save_survive_the_boundary_until_their_own_commit) {
+    Fixture f;
+    f.cfg.checkpoint_interval = 64;
+    CHECK_OK(f.start());
+    const auto d = f.submit(8);
+    f.step_commit();
+    f.sch.find(d)->speculation_fixed = true;
+    REQUIRE(f.step_req());
+    f.pc.seed(64);
+    f.pc.lin = 64;
+    f.pc.src = 3;
+    f.pc.restore_holds = 1;   /* an older lookup must expire at this boundary */
+    const auto w = f.submit(128);
+    REQUIRE(f.sch.step_next());
+    REQUIRE_EQ(f.sch.next_plan().e.size(), 2u);
+    const StepEntry& hit = f.sch.next_plan().e.back();
+    CHECK_EQ(hit.seq, w);
+    REQUIRE_EQ(hit.ckpt_restore, 3);
+    REQUIRE(hit.ckpt_slot >= 0);
+    CHECK(f.sch.step_next() == nullptr);
+    f.commit_plain();
+    f.sch.step_boundary();
+    CHECK_EQ(f.pc.restore_holds, 1u);
+    CHECK_EQ(f.pc.save_holds, 1u);
+    f.sch.promote_next();
+    /* A failed disk restore is cancelled after the rank join, before commit. */
+    CHECK_OK(f.sch.cancel(w));
+    f.commit_plain();
+    REQUIRE_EQ(f.pc.aborted_checkpoints.size(), 1u);
+    CHECK_EQ(f.pc.aborted_checkpoints.front().first, w);
+    CHECK_EQ(f.pc.save_holds, 0u);
+    CHECK_EQ((int)f.sch.find(w)->state, (int)ReqState::Cancelled);
+    REQUIRE(f.step_req());
+    CHECK_EQ(f.pc.restore_holds, 0u);
+    REQUIRE_EQ(f.sch.plan().e.size(), 1u);
+    CHECK_EQ(f.sch.plan().e.front().seq, d);
+    f.commit_plain();
+}
+
+TEST(failed_ahead_upload_returns_the_card_blocks_and_checkpoint_to_the_waiter) {
+    for (bool cached : {false, true}) {
+        Fixture f;
+        f.cfg.checkpoint_interval = 64;
+        f.cfg.max_seqs = 2;
+        CHECK_OK(f.start());
+        const auto d = f.submit(8);
+        f.step_commit();
+        f.sch.find(d)->speculation_fixed = true;
+        REQUIRE(f.step_req());
+        if (cached) {
+            f.pc.seed(64);
+            f.pc.lin = 64;
+            f.pc.src = 3;
+        }
+        const auto w = f.submit(128);
+        const auto before = f.sch.metrics();
+        REQUIRE(f.derived("seq_start"));
+        g_fake_copy_fail_dst = f.derived("seq_start");
+        const RadBatch* failed = f.sch.step_next();
+        g_fake_copy_fail_dst = nullptr;
+        CHECK(failed == nullptr);
+        CHECK(f.sch.next_plan().e.empty());
+        REQUIRE_EQ(f.pc.aborted_checkpoints.size(), 1u);
+        CHECK_EQ(f.pc.aborted_checkpoints.front().first, w);
+        CHECK_EQ(f.pc.save_holds, 0u);
+        CHECK_EQ(f.sch.metrics().checkpoints_written, before.checkpoints_written);
+        CHECK_EQ(f.sch.metrics().admitted, before.admitted);
+        CHECK_EQ(f.sch.metrics().prompt_tokens, before.prompt_tokens);
+        CHECK_EQ((int)f.sch.find(w)->state, (int)ReqState::Waiting);
+        CHECK_EQ(f.sch.find(w)->n_cached, 0);
+        CHECK(f.kv.block_table(w, 0).empty());
+        f.commit_plain();
+        REQUIRE(f.step_req());
+        REQUIRE_EQ(f.sch.plan().e.size(), 2u);
+        CHECK_EQ(f.sch.plan().e.back().seq, w);
+        CHECK_EQ(f.sch.plan().e.back().ckpt_restore, cached ? 3 : -1);
+        f.commit_plain();
+    }
+}
+
+TEST(refused_ahead_admission_aborts_only_the_continuing_chunks_next_save) {
+    Fixture f(32);
+    f.cfg.prefill_room_gate = true;
+    f.cfg.checkpoint_interval = 64;
+    f.cfg.prefill_span = 1;
+    CHECK_OK(f.start());
+    const auto d = f.submit(8);
+    f.step_commit();
+    f.sch.find(d)->speculation_fixed = true;
+    const auto p = f.submit(256);
+    REQUIRE(f.step_req());
+    REQUIRE_EQ(f.sch.plan().e.size(), 2u);
+    REQUIRE(f.sch.plan().e.back().ckpt_slot >= 0);
+    const auto w = f.submit(500);
+    CHECK(f.sch.step_next() == nullptr);
+    REQUIRE_EQ(f.pc.aborted_checkpoints.size(), 1u);
+    CHECK_EQ(f.pc.aborted_checkpoints.front().first, p);
+    CHECK_EQ(f.pc.aborted_checkpoints.front().second, 128);
+    CHECK_EQ(f.pc.save_holds, 1u);
+    CHECK_EQ((int)f.sch.find(w)->state, (int)ReqState::Waiting);
+    f.commit_plain();
+    REQUIRE_EQ(f.pc.committed.size(), 1u);
+    CHECK_EQ(f.pc.committed.front(), 64);
+    CHECK_EQ(f.sch.find(p)->n_computed, 64);
+}
+
 /* A newcomer carried ahead: a request arriving while the step before it flies is admitted into the
  * step issued ahead (media ready, the context fits), so its first chunk is planned, staged and
  * launched without waiting for the commit. The run then carries that prompt's next chunks beside
@@ -15923,6 +16029,81 @@ TEST(pipe_stage0_remote_drafter_allows_batch_split_and_relays_15_drafts) {
         REQUIRE(f.sch.step_sibling() != nullptr);
         CHECK_EQ(f.sch.plan_next().e[0].seq, a);
         CHECK_EQ(f.sch.plan_next().e[0].n_spec, 15);
+    }
+}
+
+TEST(short_media_tail_only_in_nearest_and_only_for_a_complete_item) {
+    for (int mode = 0; mode < 4; ++mode) {
+        Fixture f; // interval 256, quantum 64
+        f.cfg.prefix_exact = mode == 1;
+        f.cfg.prefill_tail_snapshot = mode != 2;
+        f.cfg.prefix_cache = mode != 3;
+        CHECK_OK(f.start());
+        auto r = f.request(207, 1);
+        auto it = std::make_shared<mm::Item>();
+        r->media = std::make_shared<mm::PromptMedia>();
+        r->media->items.push_back(mm::Placed{it, 4});
+        mm::RopeLayout::Run run{};
+        run.item = 0;
+        run.tok = 4;
+        run.n = 124;
+        r->media->rope.runs.push_back(run);
+        int64_t ck = -1;
+        CHECK_EQ(f.sch.plan_chunk(0, 207, 512, &ck, 0, r.get()), mode == 0 ? 128 : 207);
+        CHECK_EQ(ck, mode == 0 ? 128 : -1);
+        run.tok = 128;
+        run.n = 1;
+        r->media->rope.runs.push_back(run);
+        CHECK_EQ(f.sch.plan_chunk(0, 207, 512, &ck, 0, r.get()), 207);
+        CHECK_EQ(ck, -1);
+    }
+}
+
+TEST(media_tail_after_an_interval_can_skip_the_next_encode) {
+    // Flash's 32K geometry and reported turn lengths. The image extent is
+    // synthetic: it crosses 8192 and ends before the assistant suffix.
+    for (bool exact : {false, true}) {
+        Fixture f(4096, 64, 2048, 32768);
+        f.prog.ops.resize(1); // linear state without the fixture's 64-row scan
+        f.prog.buffers.resize(1);
+        f.cfg.checkpoint_interval = 2048;
+        f.cfg.prefix_exact = exact;
+        CHECK_OK(f.start());
+        REQUIRE_EQ(f.sch.geometry().quantum, 16);
+        auto r = f.request(8579, 1);
+        auto item = std::make_shared<mm::Item>();
+        r->media = std::make_shared<mm::PromptMedia>();
+        r->media->items.push_back(mm::Placed{item, 8000});
+        mm::RopeLayout::Run run{};
+        run.item = 0;
+        run.tok = 8000;
+        run.n = 560;
+        r->media->rope.runs.push_back(run);
+        int64_t ck = -1;
+        auto last_chunk = [&] {
+            return f.sch.plan_chunk(8192, 8579, 2048, &ck, 0, r.get());
+        };
+        r->media->rope.runs[0].n = 192; // the interval already covers it
+        CHECK_EQ(last_chunk(), 387);
+        CHECK_EQ(ck, -1);
+        r->media->rope.runs[0].n = 561; // crosses the proposed cut
+        CHECK_EQ(last_chunk(), 387);
+        CHECK_EQ(ck, -1);
+        r->media->rope.runs[0].n = 560;
+        CHECK_EQ(last_chunk(), exact ? 387 : 368);
+        CHECK_EQ(ck, exact ? -1 : 8560);
+        const int64_t saved = ck > 0 ? ck : 8192;
+        if (!exact) {
+            CHECK_EQ(f.sch.plan_chunk(saved, 8579, 2048, &ck, 0, r.get()), 19);
+            CHECK_EQ(ck, -1);
+        }
+        auto follow = f.request(8966, 1);
+        follow->media = r->media;
+        f.seed_pc(8560, saved, 0);
+        REQUIRE(f.add(std::move(follow)) != 0);
+        CHECK((f.sch.step() != nullptr) == !exact);
+        CHECK(f.sch.encodes_pending() == exact);
+        CHECK(item->prefix_covered == !exact);
     }
 }
 

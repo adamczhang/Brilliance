@@ -10,6 +10,9 @@
 #include <string>
 
 namespace rad::ds41vision {
+#if defined(_WIN32) && !defined(RAD_HAVE_VISION_DIGEST)
+bool scope_digest(const std::string& input, unsigned char* dst) noexcept;
+#endif
 // A tool conversation normally echoes the server's random call ID in
 // both the assistant call and the following tool result. Keep the first
 // completed exchange stable as more turns are appended. Never use a short
@@ -110,6 +113,10 @@ inline std::optional<Scope> identity(const server::HttpRequest& req) noexcept {
         if (!SHA256(reinterpret_cast<const unsigned char*>(input.data()), input.size(),
                     digest.data())) return {};
         return digest;
+#elif defined(_WIN32)
+        Scope digest{};
+        if (!scope_digest(input, digest.data())) return {};
+        return digest;
 #else
         return {};
 #endif
@@ -122,8 +129,7 @@ inline void mark(mm::PromptMedia& media, const server::HttpRequest& req) noexcep
     if (!budget() || media.items.empty()) return;
     bool typed = false;
     for (const auto& p : media.items) {
-        if (p.item && p.item->kind == mm::Kind::Image && !p.item->types.empty() &&
-            p.item->patch_dim == 592) {
+        if (p.item && cache_candidate(*p.item)) {
             typed = true;
             break;
         }

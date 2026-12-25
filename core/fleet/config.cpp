@@ -320,7 +320,7 @@ private:
             if (on) out->push_back(flag);
             return RAD_OK;
         }
-        if (in(kRepeatable, it.key) && structured) {
+        if ((in(kRepeatable, it.key) && structured) || (it.key == "keep-token" && it.node.is_seq())) {
             for (Node c : it.node.children()) {
                 std::string v;
                 if (int s = child_text(it, c, "entries", &v); s < 0) return s;

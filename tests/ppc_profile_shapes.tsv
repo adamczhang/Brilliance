@@ -37,6 +37,8 @@ nemochonk-nano-iq2r-xl-df2-2card	one	profile	-	-	the profile
 nemochonk-flash-pruned-4card	split	profile	-	-	the profile
 nemochonk-nano-ktq-2card-mtp	one	profile	-	-	the profile
 nemochonk-nano-ktq-2card	one	profile	-	-	the profile
+nemochonk-nano-ktq-next-m382-2card	one	profile	-	-	the profile
+nemochonk-nano-ktq-next-m382-4card	one	profile	-	-	the profile
 qwen4-35b-pp2tp2	one	settings	-	-	worked out
 flashnext-2card-512k	one	settings	-	-	worked out
 flashnext-2card-depth3	one	settings	-	-	worked out
@@ -55,6 +57,10 @@ hy4-2card-m300-verify3	one	settings	-	-	worked out
 hy4-2card-m300	one	settings	-	-	worked out
 hy4-2card	one	settings	-	-	worked out
 hy4-4card-dfly-u4	one	settings	-	-	worked out
+hy41-4card	one	settings	-	-	worked out
+hy41-iqr-4card	one	settings	-	-	worked out
+hy41-ktq-2card	one	plan	28.79	24	printed
+hy41-ktq-4card	one	settings	-	-	printed
 hy4-4card-m410	one	settings	-	-	worked out
 ling-sante-exl3-m300-2card-depth2	one	settings	-	-	worked out
 ling-sante-exl3-m300-2card	one	settings	-	-	worked out
@@ -69,6 +75,7 @@ mistral-medium-35-4card	one	settings	-	-	worked out
 muse-glimmer-1.5-30b-2card	one	settings	-	-	worked out
 muse-glimmer-1.5-30b-ktq-2card-h700	one	settings	-	-	worked out
 muse-glimmer-1.5-30b-ktq-2card-m555	one	settings	-	-	worked out
+muse-glimmer-1.5-30b-ktq-2card-m595	one	settings	-	-	worked out
 muse-glimmer-1.5-30b-ktq-2card	one	settings	-	-	worked out
 muse-glimmer-30b-2card	one	settings	-	-	worked out
 nemochonk-nano-2card	one	profile	-	-	the profile

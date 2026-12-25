@@ -19,8 +19,6 @@ class ScheduleCancelTests(unittest.TestCase):
             schedule_approval=lambda _: {"provider_enabled": True},
             provider_key_available=lambda _: True)
         self.schedules = Schedules(SimpleNamespace(scheduler=self.runtime, closing=False, scheduler_relay=None))
-        self.schedules.manual = {}
-        self.schedules.records = {}
 
     def request(self, method, params=None):
         if method == "schedules/list":
@@ -46,7 +44,6 @@ class ScheduleCancelTests(unittest.TestCase):
         with self.assertRaisesRegex(SchedulerError, "cannot safely"):
             self.cancel(shown["session_id"])
         self.assertEqual(self.detail()["runs"][0]["state"], "running")
-        self.assertFalse(self.schedules.records)
 
     def test_stale_ended_missing_and_malformed_targets(self):
         self.runtime.cancel_run_if_current = Mock(return_value=True)
@@ -85,7 +82,6 @@ class ScheduleCancelTests(unittest.TestCase):
         detail = self.detail()
         self.assertFalse(detail["active"]["cancelling"])
         self.assertEqual([row["state"] for row in detail["runs"]], ["unknown", "running"])
-        self.assertFalse(self.schedules.records)
 
 
 if __name__ == "__main__":

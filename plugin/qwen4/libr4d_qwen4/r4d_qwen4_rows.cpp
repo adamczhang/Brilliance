@@ -48,6 +48,12 @@
 /* The four-rank mHC collectives' shared init / host_init (r4d_ar_entry.hip): ar_mhc_post_collapse_rmsnorm
  * and ar_mhc_post take one ArInst, so both rows use these; declared here, their only users. */
 extern "C" {
+int r4d_rad_dfly_i4fp8(const RadArgs*, RadStream);
+int r4d_rad_logits_gemm_i8h(const RadArgs*, RadStream);
+int64_t r4d_rad_logits_gemm_i8h_scratch(const RadArgs*);
+decltype(r4d_rad_layout_i8_logits) r4d_rad_layout_i8h_logits;
+decltype(r4d_rad_relayout_i8_logits) r4d_rad_relayout_i8h_logits;
+decltype(r4d_rad_unrelayout_i8_logits) r4d_rad_unrelayout_i8h_logits;
 int r4d_rad_ar_mhc_wide_init(const RadParam*, int, int rank, int world, void** out);
 int r4d_rad_ar_mhc_wide_host_init(const RadParam*, int, int rank, int world, void** out);
 int r4d_rad_moe_gemm_i8a8_gated(const RadArgs*, RadStream);
@@ -2128,6 +2134,29 @@ static const RadConstraint cGemmNtW4A8[] = {
 static const RadConstraint cGemmNtMxfp4A8[] = {
     C_LE("M", 64), C_DIV("K", 32), C_DIV("N", 16), C_IN("dtype", "mxfp4a8"),
 };
+static const RadConstraint cDflyI4Fp8[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_DIV("K", 128), C_DIV("N", 16),
+    C_EQ("group", 128), C_IN("dtype", "i4fp8"),
+};
+static int shape_dfly_i4fp8(const RadParam* p, int np, int operand, RadOpdDesc* out) {
+    const int64_t m = rad_param_getdim(p, np, "M", 0);
+    const int64_t n = rad_param_getdim(p, np, "N", 0);
+    const int64_t k = rad_param_getdim(p, np, "K", 0);
+    if (!out || operand < 0 || operand >= 7 || m < 1 || n < 1 || k < 1 || k % 128 || n % 16)
+        return RAD_E_SHAPE;
+    *out = {};
+    out->idx_const = -1;
+    if (operand >= 5) { out->flags = RAD_OPD_F_ABSENT; return RAD_OK; }
+    const uint32_t types[] = {RAD_F8E4M3, RAD_F32, RAD_I4, RAD_BF16, RAD_BF16};
+    const int64_t cols[] = {k, k / 128, k, k / 128, n};
+    out->dtype = types[operand];
+    out->rank = 2;
+    out->shape[0] = operand == 2 || operand == 3 ? n : m;
+    out->shape[1] = cols[operand];
+    out->fill = RAD_FILL_NORMAL;
+    return RAD_OK;
+}
+
 /* Block-scaled E4M3 fragment-order GEMMs, dtype fp8a8. */
 static const RadConstraint cGemmNtFp8A8M16[] = {
     C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16), C_EQ("group", R4D_I8_GROUP),
@@ -3596,6 +3625,13 @@ static const RadKernelInfo kKernels[] = {
 
 /* The same store into a bf16 cache: the mirror and the ring hold the values themselves, as
  * kv_store_bf16 writes them. */
+
+
+
+
+
+
+
 
 
 
@@ -5440,6 +5476,12 @@ ROW_DEV_NOTUNE("hc_write_read_e4m3", "hc_write_read", "norm",
 
 
 
+
+
+
+
+
+
 ROW_DEV_NOTUNE("gemm_i8a8_nt_m16", "gemm_nt_q", "gemm",
     "the narrow int8 GEMM: a wave's 16 weight rows against up to four 16-token tiles with the iu8 WMMA, split-K over the call's scratch, the weight's scale per row; an unchained launch instead takes the K-parallel tile (a block a 16-row weight tile, its waves across K, no split scratch), whose output is the product within f32 rounding",
     "M <= 64; K a multiple of 128; N a multiple of 16",
@@ -5823,6 +5865,14 @@ ROW_DEV_NOTUNE("gemm_i8a8_rb32_tiled", "gemm_nt_q", "gemm",
 /* The standalone E4M3 activation quantiser: the scale is computed every step. It serves inputs
  * that are some GEMM's output; where a producer holds the row, `rmsnorm_quant_fp8` or
  * `gated_quant_fp8` below quantises on its pass. */
+
+
+
+
+
+
+/* Same operand shapes as the 128-column quantiser. A separate op keeps the full-row
+ * maximum from ever resolving to a block-scaled kernel. */
 
 
 

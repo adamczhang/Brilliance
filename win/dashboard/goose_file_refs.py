@@ -8,6 +8,7 @@ import unicodedata
 from pathlib import Path
 
 from attachments import GooseError
+from user_data import checked_path, workspace_link
 
 
 MAX_PATH = 1024
@@ -16,10 +17,6 @@ MAX_SCANNED = 2048
 MAX_RESULTS = 60
 UNAVAILABLE = "This workspace path is unavailable or outside the working folder."
 DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])", re.IGNORECASE)
-
-
-def linked(attrs):
-    return stat.S_ISLNK(attrs.st_mode) or bool(getattr(attrs, "st_file_attributes", 0) & 0x400)
 
 
 def relative_parts(path):
@@ -39,14 +36,9 @@ def contained(workspace, parts, *, directory):
         raise GooseError("Choose a working folder to reference its files.")
     try:
         root = Path(workspace).absolute()
-        if root != root.resolve(strict=True) or linked(root.lstat()) or not root.is_dir():
+        if not root.is_dir():
             raise GooseError(UNAVAILABLE)
-        current = root
-        for part in parts:
-            current /= part
-            mode = current.lstat()
-            if linked(mode):
-                raise GooseError(UNAVAILABLE)
+        current = checked_path(root, *parts, cloud_workspace=root)
         resolved = current.resolve(strict=True)
         kind = stat.S_IFMT(current.lstat().st_mode)
         expected = stat.S_IFDIR if directory else stat.S_IFREG
@@ -55,7 +47,7 @@ def contained(workspace, parts, *, directory):
                 or kind not in allowed):
             raise GooseError(UNAVAILABLE)
         return current
-    except (OSError, RuntimeError, UnicodeError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         raise GooseError(UNAVAILABLE) from error
 
 
@@ -101,7 +93,7 @@ def listing(workspace, query):
                     attrs = entry.stat(follow_symlinks=False)
                 except (OSError, GooseError):
                     continue
-                if linked(attrs):
+                if workspace_link(attrs):
                     continue
                 if stat.S_ISDIR(attrs.st_mode):
                     matches.append({"path": path, "directory": True})

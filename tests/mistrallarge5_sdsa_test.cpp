@@ -302,6 +302,34 @@ TEST(sdsa_flash_bf16_kv_tp4) {
         }
 }
 
+/* The Nano SDSA block asks `mqa_attn_sparse` for `out` alone (operands 0..4). nano_r4d's row
+ * refuses the optional fused o_q/o_scale epilogue rather than leaving declared outputs unwritten,
+ * so this graph must keep the separate rotated int8 quantiser. */
+TEST(sdsa_issues_unfused_mqa_without_oq) {
+    const Geom g = sdsa_geom(true, 2, 0);
+    auto x = build(g, true);
+    REQUIRE(x);
+    auto k = kit(x->b, { 1, 1 }, { 31 }, 16);
+    RadCtx c;
+    c.b = &x->b;
+    c.batch = &k->b;
+    x->in.issue(&c, 16);
+    x->blk[0].step(&c, &k->b);
+    x->blk[1].step(&c, &k->b);
+    CHECK(c.step_fail.empty());
+    CHECK_LINT(x->b, &c);
+    int attn = 0;
+    for (const RecIssue& is : c.issues) {
+        const RecOp* o = x->b.op_of(is.op);
+        REQUIRE(o);
+        if (o->op == "mqa_attn_sparse") {
+            ++attn;
+            CHECK_EQ((int)is.opd.size(), 5);
+        }
+    }
+    CHECK_EQ(attn, 2);
+}
+
 /* A Flash layer cannot reuse a wire sized for Nano's four indexer heads. */
 TEST(sdsa_refuses_mismatched_indexer_scratch) {
     const Geom g = sdsa_flash_geom(false);

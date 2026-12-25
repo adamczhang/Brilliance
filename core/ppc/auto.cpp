@@ -206,9 +206,10 @@ uint64_t plan_key(const std::string& yaml, std::vector<std::string> env, const s
             h = fnv1a(yaml.data() + at, end - at, fnv1a("\n", 1, h));
         at = end + 1;
     }
+    for (auto& entry : env) fold_env_name(entry);
     std::sort(env.begin(), env.end());
     for (const std::string& e : env) {
-        const auto is = [&](const char* w) { return e.compare(0, std::strlen(w), w) == 0; };
+        const auto is = [&](const char* w) { return e.starts_with(w); };
         if (!is("BRILLIANCE_") && !is("RADIANCE_") && !is("HIP_") && !is("GPU_") && !is("ROCR_")) continue;
         if (is("BRILLIANCE_SERVER_API_KEY=") || is("BRILLIANCE_SERVER_HOST=") || is("BRILLIANCE_SERVER_PORT=") ||
             is("BRILLIANCE_PPC") || is("BRILLIANCE_PLAN_FIGURES=")) continue;

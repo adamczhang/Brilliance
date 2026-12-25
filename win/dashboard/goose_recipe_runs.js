@@ -63,7 +63,7 @@ function extensionList(parent, extensions) {
   else element(parent, "p", "Extensions: none");
 }
 
-function displayBinding(parent, binding, cronPreview) {
+function displayBinding(parent, binding, cronPreview, scheduled = false) {
   const info = element(parent, "dl");
   for (const [name, value] of [
     ["Provider", binding.external ? binding.provider_label || binding.provider : "Brilliance (local)"],
@@ -102,6 +102,17 @@ function displayBinding(parent, binding, cronPreview) {
   if (definition.prompt) details(parent, "Rendered initial prompt", definition.prompt).open = true;
   const { instructions, prompt, extensions, title, description, ...advanced } = definition;
   if (Object.keys(advanced).length) details(parent, "Recipe settings and other fields", JSON.stringify(advanced, null, 2));
+  const bundledMemory = !scheduled && binding.extensions.some(item => {
+    if (!item || item.bundled !== true) return false;
+    const name = item.server?.name || item.name || "";
+    return String(name).replace(/\s/g, "").toLowerCase() === "memory";
+  });
+  if (bundledMemory) {
+    const provider = binding.provider_label || binding.provider;
+    const notice = element(parent, "p", "Memory can automatically send user-wide notes to " +
+      (binding.external ? "the external provider " + provider : "the selected model") + " for this run.");
+    notice.className = "recipe-run-memory-notice";
+  }
   extensionList(parent, binding.extensions);
   for (const file of binding.dependencies) {
     details(parent, "Referenced input · " + file.label, file.content).open = true;
@@ -279,7 +290,7 @@ export function mountRecipeConsent(host, {
         step = "consent";
         consentId = binding.consent;
         fields.replaceChildren();
-        displayBinding(fields, binding, cronPreview);
+        displayBinding(fields, binding, cronPreview, scheduled);
         dependencyApproval = undefined;
         if (binding.dependencies.length) {
           const acknowledgement = element(fields, "label");

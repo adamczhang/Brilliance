@@ -125,18 +125,20 @@ $want = 'bin\brl-stacks.exe', 'bin\radiance.map', 'bin\rad-convert.exe', 'bin\ra
         'profiles\nemosand-nano-2card.yaml', 'profiles\nemosand-nano-2card-no-draft.yaml',
         'profiles\nemosand-nano-2card-long.yaml',
         'profiles\nemosand-nano-4card.yaml', 'profiles\nemosand-nano-4card-no-draft.yaml',
-        'share\radiance\architectures\nemochonk_ktq.dll', 'share\radiance\architectures\nemotronnano.dll',
+        'share\radiance\architectures\hyv4flash_ktq.dll', 'share\radiance\architectures\nemochonk_ktq.dll', 'share\radiance\architectures\nemotronnano.dll',
         'share\radiance\architectures\qwen4exp_gguf.dll', 'share\radiance\quantizers\ggufimport.dll',
         'profiles\flashnext-coder-gguf-1card.yaml', 'docs\GGUF-CODER.md',
         'tools\gguf-coder\q4g_stub.dll', 'tools\gguf-coder\pack_windows.py',
         'tools\gguf-coder\drafter.py', 'tools\gguf-coder\gguflib.py', 'tools\gguf-coder\skeleton.py',
         'tools\gguf-coder\tokenizer.py', 'tools\gguf-coder\vision.py', 'tools\gguf-coder\check_pack.py',
         'profiles\nemochonk-nano-ktq-2card.yaml', 'profiles\nemochonk-flash-4card.yaml',
+        'profiles\nemochonk-nano-ktq-next-m382-2card.yaml', 'profiles\nemochonk-nano-ktq-next-m382-4card.yaml',
         'profiles\nemochonk-nano-ktq-2card-mtp.yaml', 'profiles\nemochonk-flash-4card-mtp.yaml',
         'share\radiance\chat-templates\mistrallarge5.jinja', 'profiles\nemochonk-nano-2card.yaml',
         'share\doc\radiance\model-licenses\mistral-5-ecosystem.txt',
         'profiles\flashnext-2card-looper.yaml', 'profiles\flashnext-4card-looper.yaml',
         'profiles\qwen4-35b-1card-df2-hc-cascade.yaml',
+        'profiles\hy41-4card.yaml', 'profiles\hy41-iqr-4card.yaml', 'profiles\hy41-ktq-2card.yaml', 'profiles\hy41-ktq-4card.yaml', 'profiles\hy41-ktq-decode.json',
         'profiles\deepseek41-4card-pool36.yaml', 'profiles\deepseek41-4card-heat36.yaml',
         'profiles\deepseek41-4card-wave4.yaml', 'profiles\deepseek41-4card-pearcenator-v2.yaml',
         'profiles\nemochonk-nano-iq2r-xl-df2-1card.yaml',
@@ -144,6 +146,8 @@ $want = 'bin\brl-stacks.exe', 'bin\radiance.map', 'bin\rad-convert.exe', 'bin\ra
         'profiles\nemochonk-flash-pruned-iq3r-gptq-4card.yaml',
         'profiles\nemochonk-flash-pruned-4card.yaml', 'profiles\nemochonk-flash-expert-profile.json',
         'profiles\muse-glimmer-1.5-30b-ktq-2card-m555.yaml',
+        'profiles\muse-glimmer-1.5-30b-ktq-2card-m595.yaml',
+        'profiles\muse-glimmer-1.5-30b-ktq-1card-m595.yaml',
         'profiles\deepseek41-2card-pearcenator.yaml',
         'profiles\deepseek41-4card-bakon3.yaml',
         'profiles\deepseek41-4card-pearcenator.yaml', 'docs\DEEPSEEK-COMPUTER-USE.md',
@@ -157,7 +161,9 @@ $want = 'bin\brl-stacks.exe', 'bin\radiance.map', 'bin\rad-convert.exe', 'bin\ra
         'dashboard\history.py', 'dashboard\user_data.py', 'dashboard\updates.py', 'dashboard\index.html',
         'dashboard\benchmarks.py', 'dashboard\benchmark_runner.py', 'dashboard\benchmark_cli.py', 'dashboard\benchmarks.js',
         'dashboard\goose_acp.py', 'dashboard\goose_events.py', 'dashboard\goose_sessions_store.py',
+        'dashboard\goose_cron.py', 'dashboard\goose_schedule_store.py', 'dashboard\goose_scheduled_run.py',
         'dashboard\goose_runtime_contract.py', 'dashboard\goose_scheduler_runtime.py', 'dashboard\goose_scheduler_relay.py',
+        'dashboard\goose_native_mcp.py', 'dashboard\goose_memory.py', 'dashboard\goose_tutorial.py',
         'dashboard\goose_context.py',
         'dashboard\goose_context.js', 'dashboard\goose_context.css',
         'dashboard\goose_models.py', 'dashboard\goose_models.js', 'dashboard\goose_models.css',
@@ -194,7 +200,7 @@ if (Test-Path -LiteralPath (Join-Path $root 'MANIFEST.json')) {
   if ($pm.PSObject.Properties['variant']) { Result $false "MANIFEST names a package variant ($($pm.variant)); one package covers every chip" }
   if ("$($pm.package)" -notlike '*-cpu') {
     $want += 'share\radiance\kernels\sand_mem.dll', 'share\radiance\kernels\nano_r4d.dll', 'share\radiance\kernels\ktqi.dll'
-    $want += 'share\radiance\kernels\pearce_r4d.dll', 'share\radiance\kernels\libr4d_nemochonk.dll', 'share\radiance\kernels\libr4d_museglimmer.dll', 'share\radiance\kernels\libr4d_bailing.dll'
+    $want += 'share\radiance\kernels\pearce_r4d.dll', 'share\radiance\kernels\libr4d_heph.dll', 'share\radiance\kernels\libr4d_nemochonk.dll', 'share\radiance\kernels\libr4d_museglimmer.dll', 'share\radiance\kernels\libr4d_bailing.dll', 'share\radiance\kernels\libr4d_hy4flash.dll'
     $want += 'share\radiance-q4g\kernels\q4g_kernels.dll'
     $chips = @($pm.toolchain.gpu_targets)
     Result ((@($chips | Sort-Object) -join ';') -eq 'gfx1200;gfx1201') "GPU targets in MANIFEST: $($chips -join ', ')"
@@ -213,7 +219,7 @@ if (Test-Path -LiteralPath $recommendations -PathType Leaf) {
   $setup = [IO.File]::ReadAllText($recommendations) | ConvertFrom-Json
   $relic = @($setup.recommended | Where-Object profile -eq 'relic-y2k-20b-iq8r-v4-1card')
   Result ($relic.Count -eq 1 -and $relic[0].tp -eq 1 -and $relic[0].download_gib -eq 19.80) 'Setup lists Relic IQ8R-V4 for one card'
-  foreach ($name in 'nemochonk-nano-iq2r-xl-df2-1card','nemochonk-nano-ktq-2card-mtp','nemochonk-flash-pruned-4card','deepseek41-4card-pearcenator-v2') {
+  foreach ($name in 'nemochonk-nano-iq2r-xl-df2-1card','nemochonk-nano-ktq-next-m382-2card','nemochonk-flash-pruned-4card','deepseek41-4card-pearcenator-v2') {
     $pick = @($setup.recommended | Where-Object profile -eq $name)
     Result ($pick.Count -eq 1 -and $pick[0].download_gib -gt 0 -and $pick[0].total_tok_s -gt 0) "Setup lists $name with size and decode speed"
   }
@@ -247,16 +253,21 @@ if (Test-Path -LiteralPath $manifest) {
   $inventory = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
   $files = $inventory.files
   $pins = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'accepted-vendor-paths.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-  $goosePin = $pins.'Goose CLI 1.62.0'.'tools/goose/goose.exe'
+  $gooseAcpPin = $pins.'Goose ACP 1.62.0'.'tools/goose/goose-acp.exe'
   $source = $inventory.goose_scheduler
-  $gooseOk = $source.source -ceq $goosePin.source -and $source.archive -ceq $goosePin.archive -and
-    $source.archive_sha256 -ceq $goosePin.archive_sha256 -and
-    $files.'tools/goose/goose.exe' -ceq $goosePin.sha256 -and
-    $files.'tools/goose/LICENSE.txt' -ceq $goosePin.license_sha256
-  foreach ($dll in $goosePin.dlls) {
+  $launcherSize = (Get-Item -LiteralPath (Join-Path $root 'tools/goose/goose.exe')).Length
+  $gooseOk = $source.delivery -ceq 'bundled-acp' -and $source.runtime -ceq 'native-acp' -and
+    -not $source.PSObject.Properties['executable_sha256'] -and -not $source.PSObject.Properties['source'] -and
+    -not $source.PSObject.Properties['archive'] -and -not $source.PSObject.Properties['archive_sha256'] -and
+    $files.'tools/goose/goose.exe' -ceq $source.launcher_sha256 -and $source.launcher_sha256 -match '^[0-9a-f]{64}$' -and
+    $launcherSize -gt 0 -and $launcherSize -lt 1MB -and
+    -not $files.PSObject.Properties['dashboard/goose_cli.py'] -and
+    $files.'tools/goose/goose-acp.exe' -ceq $gooseAcpPin.sha256 -and
+    $files.'tools/goose/LICENSE.txt' -ceq '44459b86c2e96fdbfd8a6b5c33d30d4b04b5293fcb2ec96fe4dcc4e0f90b8962'
+  foreach ($dll in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
     $gooseOk = $gooseOk -and $files."tools/goose/$dll" -and $files."tools/goose/$dll" -ceq $files."bin/$dll"
   }
-  Result $gooseOk 'Goose CLI provenance, executable, license and app-local CRT'
+  Result $gooseOk 'Bundled ACP Goose runtime, compatibility launcher, license and app-local CRT'
   $listed = @{}
   $bad = New-Object System.Collections.Generic.List[string]
   foreach ($p in $files.PSObject.Properties) {

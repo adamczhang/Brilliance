@@ -47,6 +47,7 @@
   flex: 1 1 11rem;
   min-width: 0;
 }
+#history-status:not(:empty) { margin-block: 8px; }
 #sandbox-find-status {
   min-width: 0;
 }

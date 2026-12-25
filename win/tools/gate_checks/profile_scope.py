@@ -33,7 +33,10 @@ def profile_models(text):
             routes[route] = None
         elif model and route and routes[route] is None:
             file = model[1].strip().strip("\"'").replace(chr(92), "/")
-            routes[route] = "/".join(PurePosixPath(file).parts[-3:])
+            # Keep the complete repository-relative path, including quant subfolders.
+            parts = PurePosixPath(file).parts
+            library = len(parts) >= 6 and parts[1:3] == ("models", "hf")
+            routes[route] = "/".join(parts[3:] if library else parts[-3:])
         elif not line.startswith("    ") or model or line.startswith("    model:"):
             raise ValueError(f"unexpected models map line {line.strip()!r}")
     if not routes or None in routes.values():

@@ -99,7 +99,7 @@ It prints one `RESULT <step> pass|fail|skip` line per step:
 |---|---|
 | preflight | the package, Windows, the driver; nothing else is running on the card |
 | cards | the HIP runtime sees the card, on which PCI bus; its name, its VRAM, and how much of it the desktop and other programs already use |
-| target | the card reports gfx1200 or gfx1201 and every GPU kernel library in the package is built for it; the kit says which kind of card it is |
+| target | the card reports gfx1200 or gfx1201 and each GPU kernel library declares all architectures in the package manifest |
 | device_test | the device layer on the card: memory, copies, streams and events (`bin\device_test.exe`) |
 | selftest | 19 named kernel cases on the card, one process at a time: the ten `attn_prefill_h256` rows, then norms, GEMMs, embedding, attention, routing and logits |
 | model | `serve.ps1 minicpm5-2b-1card` starts on the card in the background and answers `/health` |

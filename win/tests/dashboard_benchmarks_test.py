@@ -15,7 +15,7 @@ import benchmark_cli
 import model_plugins
 from benchmark_runner import engine_port, run
 from benchmarks import Benchmarks, scheduler_script
-from dashboard import Dashboard, KEY_NAME
+from dashboard import Dashboard, KEY_NAME, desktop_control
 from user_data import load_json, store_json
 
 JOB = "1208-191700-1234-dashboard-betterbench"
@@ -254,6 +254,28 @@ class BenchmarksTests(unittest.TestCase):
                 engine_port(config, folder)
         with patch.dict(os.environ, {"RED_SCHED_JOB": JOB, "RED_SCHED_BUSES": "6", "RED_SCHED_PORT": "8011"}):
             self.assertEqual(engine_port(config, folder), 8011)
+
+    def test_quit_waits_for_own_worker_and_allows_retry(self):
+        os.environ.pop("BRILLIANCE_DASHBOARD_SCHEDULER")
+        worker = Mock(pid=1234)
+        worker.poll.return_value = None
+        with patch("benchmarks.subprocess.Popen", return_value=worker):
+            self.app.queue_benchmark(self.body)
+        server = Mock(dashboard=self.app)
+        report = Mock()
+
+        def commands():
+            yield "QUIT"
+            report.assert_called_once_with("BENCHMARK_RUNNING")
+            server.shutdown.assert_not_called()
+            self.assertFalse(self.app.closing)
+            worker.terminate.assert_not_called()
+            worker.kill.assert_not_called()
+            worker.poll.return_value = 0
+            yield "QUIT"
+
+        desktop_control(server, commands(), report)
+        server.shutdown.assert_called_once_with()
 
     def test_unconfigured_scheduler_uses_direct_path_and_ignores_legacy_setting(self):
         os.environ.pop("BRILLIANCE_DASHBOARD_SCHEDULER")

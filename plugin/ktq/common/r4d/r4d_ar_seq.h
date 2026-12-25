@@ -9,6 +9,7 @@
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include "r4d_common.h"
+#include "r4d_ar_abort.h"
 
 __device__ __forceinline__ void r4d_lds_barrier() {
     lds_barrier();
@@ -24,10 +25,6 @@ __device__ __forceinline__ void r4d_ar_seq_take(unsigned int* __restrict__ ctrs,
     if (tid == pt) s_slot = (atomicAdd(&par[b], 1u) + 1u) & 1u;
     for (unsigned int j = b + (tid + 1u) * nb; j < nbw; j += nt * nb) atomicAdd(&par[j], 1u);
     r4d_lds_barrier();
-}
-
-__device__ __forceinline__ bool r4d_ar_seq_behind(unsigned int flag, unsigned int want) {
-    return (int)(flag - want) < 0;
 }
 
 #define R4D_ARCHK_SALT       0x6C8E9CF5u
@@ -115,9 +112,10 @@ __device__ __forceinline__ void r4d_archk_wait(unsigned int* my_flags, unsigned 
         if (tid == 0) {
             unsigned int t = 0u;
             for (unsigned int w = 0; w < (nt + 31u) / 32u; ++w) t += s_ckw[w];
-            const bool ok = t + seq * R4D_ARCHK_SALT == want;
+            const bool ok = t + seq * R4D_ARCHK_SALT == want ||
+                            ktq_ar::aborted(my_flags + 3u * nbw + 1u);
             if (!ok) {
-                if (expired) __builtin_trap();
+                if (expired) ktq_ar::deadline();
                 expired = wall_clock64() - t0 > R4D_ARCHK_DEADLINE;
             }
             s_ckok = ok ? 1u : 0u;
@@ -156,9 +154,10 @@ __device__ __forceinline__ void r4d_ar_word_handshake(unsigned int* peer_flags,
                            __HIP_MEMORY_SCOPE_SYSTEM);
         __hip_atomic_store(&peer_flags[b], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         unsigned long long z = 0, t0 = 0ull;
-        while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
-                                                   __HIP_MEMORY_SCOPE_SYSTEM), seq)) {
-            if (++z > R4D_AR_SPIN_MAX || r4d_ar_spin_late(z, t0)) __builtin_trap();
+        while (ktq_ar::waiting(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
+                                                 __HIP_MEMORY_SCOPE_SYSTEM), seq,
+                               my_flags + 3u * nbw + 1u)) {
+            if (++z > R4D_AR_SPIN_MAX || r4d_ar_spin_late(z, t0)) ktq_ar::deadline();
         }
     }
     r4d_lds_barrier();
@@ -176,8 +175,9 @@ __device__ __forceinline__ void r4d_ar_word_handshake(unsigned int* peer_flags,
         if (tid == 0) {
             unsigned int t = 0u;
             for (unsigned int w = 0; w < nw; ++w) t += s_wchk[w];
-            const bool ok = t + seq * R4D_ARCHK_SALT == want;
-            if (!ok && wall_clock64() - t0 > R4D_ARCHK_DEADLINE) __builtin_trap();
+            const bool ok = t + seq * R4D_ARCHK_SALT == want ||
+                            ktq_ar::aborted(my_flags + 3u * nbw + 1u);
+            if (!ok && wall_clock64() - t0 > R4D_ARCHK_DEADLINE) ktq_ar::deadline();
             s_wok = ok ? 1u : 0u;
         }
         r4d_lds_barrier();

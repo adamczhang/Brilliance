@@ -42,7 +42,6 @@ typedef struct {
 
 static KtqiMoeEnv g_moe_env;
 static int g_moe_env_ready = 0;
-static uint32_t g_moe_ssuh_gen = 1u;
 
 static void moe_env_load_now(KtqiMoeEnv* out) {
     /* KTQI_MOE_MODE=auto|f16|dot|i8 (default: auto; legacy EXL3I_MOE_MODE fallback until r0.9.0, issue #71). */
@@ -136,18 +135,12 @@ void ktqi_moe_env_init(void) {
     __atomic_store_n(&g_moe_env_ready, 1, __ATOMIC_RELEASE);
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((visibility("default")))
-#endif
-void ktqi_moe_ssuh_bump_gen(void) {
-    __atomic_fetch_add(&g_moe_ssuh_gen, 1u, __ATOMIC_RELAXED);
-}
-
 void ktqi_moe_env_reload(void) {
     KtqiMoeEnv tmp;
     moe_env_load_now(&tmp);
     g_moe_env = tmp;
-    ktqi_moe_ssuh_bump_gen();
+    /* Invalidate device-side SSUH probe cache (bumps host-mapped coherent gen without touching kernargs). */
+    ktqi_moe_ssuh_freed(NULL, 0);
     __atomic_store_n(&g_moe_env_ready, 1, __ATOMIC_RELEASE);
 }
 
@@ -719,14 +712,14 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     q->inv_k = g.top_k > 1 ? (uint32_t)(((1ull << 32) + (uint32_t)g.top_k - 1u) / (uint32_t)g.top_k) : 0u;
     q->moe_mode = mode;
     q->h_a8 = down_h_a8;
-    /* Enable SSUH only for large prefill (M > KTQI_MOE_CHAIN_MAX_M) so graph-captured decode/verify
-     * passes never observe ssuh_gen mutations at byte 504 or cold/warm launch-count changes. */
+    /* Keep SSUH generation in coherent device-readable memory (not kernarg ew_pitch byte 504)
+     * so graph-captured prefill passes (e.g. M=4096) never mutate kernargs across rad_plugin_freed(). */
     q->ew_f32 = (tok_in && opt.shared_suh && mode == KTQI_MOE_MODE_I8 && rw != 16 &&
                  M_est > KTQI_MOE_CHAIN_MAX_M &&
                  (int64_t)xrows * KTQI_A8_ROW_BYTES(g.K) <= reg_b)
                     ? 1
                     : 0;
-    q->ew_pitch = q->ew_f32 ? (int32_t)__atomic_load_n(&g_moe_ssuh_gen, __ATOMIC_RELAXED) : 0;
+    q->ew_pitch = 0;
     q->ew = NULL;
     d->x = x->data;
     d->y = y->data;
@@ -1154,14 +1147,14 @@ static int fill_rk(const RadArgs* a, int op, KtqiMoe* q) {
     q->inv_k = g.top_k > 1 ? (uint32_t)(((1ull << 32) + (uint32_t)g.top_k - 1u) / (uint32_t)g.top_k) : 0u;
     q->moe_mode = mode;
     q->h_a8 = down_h_a8;
-    /* Enable SSUH only for large prefill (M > KTQI_MOE_CHAIN_MAX_M) so graph-captured decode/verify
-     * passes never observe ssuh_gen mutations at byte 504 or cold/warm launch-count changes. */
+    /* Keep SSUH generation in coherent device-readable memory (not kernarg ew_pitch byte 504)
+     * so graph-captured prefill passes (e.g. M=4096) never mutate kernargs across rad_plugin_freed(). */
     q->ew_f32 = (is_up && opt.shared_suh && mode == KTQI_MOE_MODE_I8 && rw != 16 &&
                  M_est > KTQI_MOE_CHAIN_MAX_M &&
                  (int64_t)xrows * KTQI_A8_ROW_BYTES(g.K) <= reg_b)
                     ? 1
                     : 0;
-    q->ew_pitch = q->ew_f32 ? (int32_t)__atomic_load_n(&g_moe_ssuh_gen, __ATOMIC_RELAXED) : 0;
+    q->ew_pitch = 0;
     q->ew = NULL;
     d->x = x->data;
     d->y = y->data;

@@ -1,0 +1,34 @@
+# Brilliance profile: Hy4.1 Flash INT4 DFly2.1 by dad-vibes on four R9700s
+# brilliance-fetch: dad-vibes/Hy4.1-Flash-INT4-W4A8-FP8-rad-DFLY2 33ce285c5efb83f2dd819afb6ad4d589d76ae9ff Hy4.1-Flash-INT4-W4A8-FP8-Radiance-DFLY2.rad
+# brilliance-env: RADIANCE_HY4_JUNCTION=1
+# W4A8 experts and block FP8 attention. Includes the DFly2.1 drafter.
+# Use .\serve.ps1 hy41-4card -Fetch to join the 21 parts and verify the file.
+# Up to eight 32768-token sessions. All experts stay on the GPUs, the vision tower runs
+# in system RAM and the four BF16 Engram tables are read on demand from disk.
+# brilliance-disk-ngram: 215406645248 126721231872
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,libavx,spechub
+scheduler:
+  load-timeout: 1200s
+models:
+  hy41-flash-int4:
+    model: D:/models/hf/dad-vibes/Hy4.1-Flash-INT4-W4A8-FP8-rad-DFLY2/Hy4.1-Flash-INT4-W4A8-FP8-Radiance-DFLY2.rad
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: all_vram
+    max-model-len: 32768
+    max-num-seqs: 8
+    max-num-batched-tokens: 2048
+    checkpoint-interval: 4096
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 4
+    draft-window: adaptive
+    draft-coupling: on
+    draft-verify: traversal
+    ngram-placement: disk
+    ngram-warm: false
+    vision-tower-placement: ram
+    mm-max-patches: 4096

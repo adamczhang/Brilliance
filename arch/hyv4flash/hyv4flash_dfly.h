@@ -1,61 +1,101 @@
-/* hyv4flash_dfly.h -- DFly2, Hy4-flash's block drafter (kernels/dfly2.md; vLLM
- * models/hy_v4/nvidia/dfly*.py is the reference, ref/dfly_ref.py its port).
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 Code000
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 Dyluhn and vLLM project contributors
+// Brilliance: native DFly2.1 FP8 head, FP8 projections and signed INT4 corrections.
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
+/* hyv4flash_dfly.h -- DFly2 (Hy4-flash) and DFly2.1 (Hy4.1-flash) block drafters (kernels/dfly2.md;
+ * vLLM models/hy_v4/nvidia/dfly.py and common/dfly_speculator.py are the reference).
  *
- * A block drafter with no cache of its own (RAD_DRAFT_BLOCK, block = depth + 1, the anchor row
- * predicting nothing). Behind every trunk step the core runs a context pass, which issues nothing
- * here, and a query pass of `block` rows a drafting sequence at positions a .. a+depth past its
- * committed end a, tokens [bonus, mask, ..]:
+ * A block drafter with no cache of its own (RAD_DRAFT_BLOCK). Behind every trunk step the core runs
+ * a context pass (which issues nothing here) and a query pass of `block` rows per drafting sequence
+ * at positions a .. a+block-1 past its committed end a, tokens [bonus, mask, ..] where `bonus` is
+ * the token predicted from trunk row `anchor_rows[s]` at position a-1.
  *
- *   x[j]  = embed(tok[j]);  x[0] += gate * eh_proj([enorm(x[0]) | hnorm(t)])     t = final_hidden at
- *                                                                               the anchor row
- *   draft layer i: the sparse layers' gated MLA with the draft's weights over the latent cache of
- *     trunk layer Lkv[i] (its 6 rows stored there first, past the committed end), keys = the
- *     selection trunk layer Lidx[i] made at the anchor row plus the block's own rows (dfly_sel,
- *     mla_attn_sel_sink); a dense SwiGLU MLP; pre-norm residual
- *   z     = final_norm(x)
- *   chain k = 0..depth-1:  zc = z[k+1] + down(silu(gate(c)) * up(c)),  c = [hnorm(z[k+1]) |
- *     enorm(embed(prev))], prev the bonus then each proposal; proposal k = argmax(lm_head(zc))
- *     (the trunk's head, row_topk over the bf16-rounded logits, ties to the lower id)
+ * Fusion (step B):
+ *   x[j] = embed(tok[j]);  pe = x[0];  fused = eh_proj([enorm(pe) | hnorm(t)])   t = final_hidden
+ *   - "slot0"   (DFly2):   x[0] += gate * fused
+ *   - "fuse012" (DFly2.1): x[0] += gate * fused;  x[1] += gate1 * fused (if blk > 1);
+ *                          x[2] += gate2 * fused (if blk > 2)
+ *   Raw anchor embeddings `pe` are gathered before x[0] is updated and reused as chain round 0's
+ *   previous-token embedding.
  *
- * Under load the core may stage the short block instead (D-06: kShortBlock = 4 rows, so 3
- * proposals and 3 chain rounds; --draft-short-from). The draft is causal, so that pass is the
- * full pass's first rows.
+ * Draft layers (steps C-D):
+ *   draft layer i: sparse-layer gated MLA with the draft's weights over the latent cache of trunk
+ *   layer Lkv[i] (the query block's rows stored there first, past the committed end), keys = the
+ *   selection trunk layer Lidx[i] made at the anchor row plus the block's own rows causally
+ *   (dfly_sel, mla_attn_sel_sink); a dense SwiGLU MLP; pre-norm residual; final_norm -> z.
+ *
+ * Row-to-slot mapping and chain (step F):
+ *   Let slot_offset = sample_from_anchor ? 0 : 1, and prev_0 = bonus, prev_k = proposal_{k-1}:
+ *   - DFly2 (sample_from_anchor=false, slot_offset=1, enable_hidden_correction=true):
+ *     block = depth + 1 (default depth 5, block 6). Row 0 is the anchor and predicts nothing; row
+ *     k + 1 (k = 0..depth-1) predicts proposal k (position a + k + 1):
+ *       zc = z[k+1] + down(silu(gate(c)) * up(c)),  c = [hnorm(z[k+1]) | enorm(embed(prev_k))]
+ *       logits = lm_head(zc)
+ *   - DFly2.1 (sample_from_anchor=true, slot_offset=0, enable_logit_correction=true):
+ *     block = max(depth, 2). For Hy4.1-flash (dfly_block_size=8, dfly_sample_from_anchor=true,
+ *     dfly_logit_correction_num_slots=7), slot_scale has 7 entries, so default/max depth is 7 and
+ *     block = 7 (depth 1 uses block = 2 because ADV_BLOCK requires block >= 2; causal attention
+ *     keeps row 0 independent of row 1). Row k (k = 0..depth-1) predicts proposal k (pos a + k + 1):
+ *       k = 0: row 0 (bonus, fused with gate),  prev = bonus,       slot_scale[0] -> proposal 0
+ *       k = 1: row 1 (mask,  fused with gate1), prev = proposal[0], slot_scale[1] -> proposal 1
+ *       k = 2: row 2 (mask,  fused with gate2), prev = proposal[1], slot_scale[2] -> proposal 2
+ *       k >= 3: row k (mask, unfused),          prev = proposal[k-1], slot_scale[k] -> proposal k
+ *     Base logits are batched once before the chain: base_logits = lm_head(z[0..rounds-1]).
+ *     Each chain round k computes:
+ *       c = [hnorm(z[k]) | enorm(embed(prev_k))]
+ *       low = down(silu(gate(c)) * up(c))         [n, lc_rank] (all-reduced at TP)
+ *       low *= slot_scale[k]                      (optional, zero-copy 1-element weight alias)
+ *       logits[k] += out_proj(low)                (out_proj row-sharded by vocab like lm_head)
+ *     Proposal k = argmax (or coupled sample) from row_topk over the bf16-rounded logits[k]
+ *     (ties to the lower id; cast_row_topk where served, else cast + row_topk).
+ *
+ * Depth limits:
+ *   Radiance core allows RAD_SCHED_MAX_SPEC (64); coupled mode allows RAD_MTP_COUPLE_MAX_ROUNDS
+ *   (15); vLLM DFly caps at 16. Each model is capped by min(16, block-derived cap,
+ *   dfly_logit_correction_num_slots if set) -- 5 for legacy DFly2, 7 for Hy4.1-flash DFly2.1.
+ *
+ * Short block under load (D-06: kShortBlock = 4, --draft-short-from):
+ *   Declared when block > 4. Because draft attention is causal, the short pass runs the first 4
+ *   rows and rounds_lo = depth - (block - 4) rounds (3 for DFly2 block=6/depth=5; 4 for DFly2.1
+ *   block=7/depth=7).
  *
  * What the trunk step leaves for it (only while the drafter is served): final_hidden (PERSIST,
- * every possible anchor row), and for each distinct Lidx a snapshot of the indexer's selection by trunk row
- * (`dfly.sel_snap.<l>`, `dfly.nsel_snap.<l>`, nsel 0 for a row that attended densely), taken right
- * after qsa_select and before a streamed group's kv_resolve rewrites it into ring slots.
+ * every possible anchor row), and for each distinct Lidx a snapshot of the indexer's selection by
+ * trunk row (`dfly.sel_snap`, `dfly.nsel_snap`, nsel 0 for a row that attended densely), taken
+ * right after qsa_select and before a streamed group's kv_resolve rewrites it into ring slots.
  *
- * Rollback (kernels/dfly2.md §6): the query pass writes latent rows a..a+depth of layers Lkv only,
- * every one before any row reads it, and nothing else of the trunk's state (no indexer key, tail,
- * Engram history); the next trunk step rewrites whatever positions it carries before reading them.
+ * Rollback (kernels/dfly2.md sec. 6): the query pass writes latent rows a..a+block-1 of layers Lkv
+ * only, every one before any row reads it, and nothing else of the trunk's state (no indexer key,
+ * tail, Engram history); the next trunk step rewrites whatever positions it carries before reading
+ * them.
  *
- * Tensor parallelism (kernels/dfly2.md §3.6): as the trunk's sparse layers, whole heads a rank
- * (q_b, kv_b, the gate and the sinks by rows, the output projection by columns) and the MLP's width
- * evenly (gate_up's rows of each half, down's columns), each followed by an exact all_reduce before
- * the norm or residual that reads it; q_a, kv_a, the norms, fusion, correction, the embedding and
- * dfly_sel replicated, as is the latent cache (every rank stores the same rows). The chain's logits
- * are the trunk head's vocabulary shard: row_topk (global ids, the pair plane), all_gather,
- * row_topk_merge, so every rank proposes the same tokens (ties to the lower id in both stages).
+ * Tensor parallelism (kernels/dfly2.md sec. 3.6): as the trunk's sparse layers, whole heads a rank
+ * (q_b, kv_b, the gate and the sinks by rows, the output projection by columns), the MLP's width
+ * evenly (gate_up's rows of each half, down's columns), and the correction MLP evenly (gate and up
+ * by rows, down by columns), each followed by an exact all_reduce before the norm, residual, or
+ * out_proj that reads it; q_a, kv_a, the norms, fusion, slot_scale, the embedding and dfly_sel
+ * replicated, as is the latent cache. Both lm_head and DFly2.1's logit_correction.out_proj are
+ * row-sharded by vocabulary on the same [vocab_off, vocab_off + Vr) shard, so each rank corrects
+ * its own shard locally before row_topk (global ids, pair plane), all_gather, and row_topk_merge.
  *
  * Served: 1, 2 or 4 ranks, draft linears bf16 or quantised as the trunk's Lin reads them (int8,
- * IQ8R, rotated forms; WP13.9, sliced at TP like the bf16 ones; kv_b and the embedding stay bf16),
- * depth 1..5, greedy
- * proposals (exact at every temperature under the engine's verify; vLLM's `probabilistic` draft
- * sampling is not modelled) or, under --draft-coupling on (WP13.8), coupled ones: each chain step
- * samples x_k ~ Q_k = softmax of its merged top-8 logits with mtp_couple_propose (round k + 1) and
- * stores Q_k in `mtp_couple_state`, which the coupled / traversal verify and the adaptive prefix
- * read (a greedy request keeps the argmax); no local window (dfly_context_local_window > 0 is
- * refused), the confidence head declared and not read. Anything else declares the manifest only,
- * says why, and leaves speculation to prompt lookup. RADIANCE_HY4_DFLY=0 does the same on purpose
- * (prompt lookup alone, as --spec-ngram needs); RADIANCE_HY4_DFLY_SABOTAGE=1 (tests only) replaces
- * every proposal by the mask id, so that nearly every draft is rejected. */
+ * IQ8R where group divides K, rotated forms; kv_b and the embedding stay bf16), greedy proposals
+ * or coupled ones (--draft-coupling on, mtp_couple_propose); no local window (non-zero
+ * dfly_context_local_window is refused), no own lm_head, the confidence head declared (width
+ * E + lc_rank when dfly_confidence_head_with_lc is set) and not read. Anything else declares the
+ * manifest only, says why, and leaves speculation to prompt lookup. RADIANCE_HY4_DFLY=0 does the
+ * same on purpose; RADIANCE_HY4_DFLY_SABOTAGE=1 (tests only) replaces every proposal by the mask
+ * id, so that nearly every draft is rejected. */
 #ifndef HYV4FLASH_DFLY_H
 #define HYV4FLASH_DFLY_H
 
 #include "hyv4flash_indexer.h"
 #include "rad_spechub.h"
 
+#include <algorithm>
 #include <functional>
 #include <map>
 #include <set>
@@ -64,13 +104,95 @@
 
 namespace hyv4flash {
 
+/* Read a dfly_* metadata key from top level first, falling back to text_config.<key>. */
+inline const char* dfly_raw(const RadModelMeta* m, const char* key) {
+    if (!m || !key) return nullptr;
+    if (const char* v = rad_meta_gets(m, key, nullptr)) return v;
+    char k[192];
+    std::snprintf(k, sizeof k, "text_config.%s", key);
+    return rad_meta_gets(m, k, nullptr);
+}
+inline bool dfly_has(const RadModelMeta* m, const char* key) {
+    const char* v = dfly_raw(m, key);
+    return v && *v && std::strcmp(v, "null") != 0 && std::strcmp(v, "None") != 0;
+}
+inline const char* dfly_gets(const RadModelMeta* m, const char* key, const char* dflt) {
+    const char* v = dfly_raw(m, key);
+    return (v && *v && std::strcmp(v, "null") != 0 && std::strcmp(v, "None") != 0) ? v : dflt;
+}
+inline int64_t dfly_geti(const RadModelMeta* m, const char* key, int64_t dflt) {
+    const char* v = dfly_raw(m, key);
+    if (!v || !*v || !std::strcmp(v, "null") || !std::strcmp(v, "None")) return dflt;
+    char* e = nullptr;
+    const long long r = std::strtoll(v, &e, 10);
+    return (e != v && *e == 0) ? (int64_t)r : dflt;
+}
+inline double dfly_getf(const RadModelMeta* m, const char* key, double dflt) {
+    const char* v = dfly_raw(m, key);
+    if (!v || !*v || !std::strcmp(v, "null") || !std::strcmp(v, "None")) return dflt;
+    char* e = nullptr;
+    const double r = std::strtod(v, &e);
+    return (e != v && *e == 0) ? r : dflt;
+}
+/* Tri-state boolean: -1 absent/null, 0 false, 1 true, -2 malformed. */
+inline int dfly_getb3(const RadModelMeta* m, const char* key) {
+    const char* v = dfly_raw(m, key);
+    if (!v || !*v || !std::strcmp(v, "null") || !std::strcmp(v, "None")) return -1;
+    if (!std::strcmp(v, "1") || !std::strcmp(v, "true") || !std::strcmp(v, "True")) return 1;
+    if (!std::strcmp(v, "0") || !std::strcmp(v, "false") || !std::strcmp(v, "False")) return 0;
+    return -2;
+}
+
+/* Maximum / default speculative depth for a container's DFly config.
+ * Legacy DFly2 (no dfly_block_size / dfly_logit_correction_num_slots): 5.
+ * Hy4.1-flash DFly2.1 (dfly_block_size=8, sample_from_anchor=true, lc_num_slots=7): 7. */
+inline int64_t dfly_max_depth(const RadModelMeta* m) {
+    if (dfly_geti(m, "dfly_num_hidden_layers", 0) <= 0) return 0;
+    constexpr int64_t kMaxDflyDepth = 16;
+    const bool sample_anchor = dfly_getb3(m, "dfly_sample_from_anchor") == 1;
+    const bool has_blk = dfly_has(m, "dfly_block_size");
+    const int64_t blk_sz = has_blk ? dfly_geti(m, "dfly_block_size", 0) : 0;
+    const bool enable_lc = dfly_getb3(m, "dfly_enable_logit_correction") == 1;
+    const bool has_slots = enable_lc && dfly_has(m, "dfly_logit_correction_num_slots");
+    const int64_t lc_slots = has_slots ? dfly_geti(m, "dfly_logit_correction_num_slots", 0) : 0;
+    int64_t cap = 0;
+    if (has_blk) cap = sample_anchor ? blk_sz : (blk_sz - 1);
+    else if (has_slots) cap = lc_slots;
+    else cap = 5;
+    if (has_slots && lc_slots > 0 && cap > lc_slots) cap = lc_slots;
+    if (cap > kMaxDflyDepth) cap = kMaxDflyDepth;
+    return cap < 0 ? 0 : cap;
+}
+
 struct Dfly {
     /* ---------------------------------------------------------------- configuration */
     int64_t layers = 0, depth = 0, block = 0, ff = 0, window = 0, topk = 0;
+    /* DFly2.1 variant configuration (defaults preserve DFly2 exactly). */
+    bool fuse012 = false;               /* mtp_fusion == "fuse012" (gates on slots 0, 1, 2) */
+    bool enable_hc = true;              /* hidden_correction (DFly2) */
+    bool own_head = false;
+    bool enable_lc = false;             /* logit_correction (DFly2.1) */
+    bool short_lc = false;
+    std::string correction(const char* suffix) const {
+        return std::string(short_lc ? "dfly.lc_" : "dfly.correct_") + suffix;
+    }
+    bool sample_from_anchor = false;    /* row 0 predicts proposal 0 (slot_off = 0) */
+    bool conf_with_lc = false;          /* confidence_head input width = E + lc_rank */
+    bool conf_with_lc_set = false;      /* dfly_confidence_head_with_lc explicitly present */
+    int conf_cfg = -1;                  /* dfly_enable_confidence_head tri-state (-1/0/1) */
+    int attn_post_cfg = -1;             /* dfly_attn_post_proj_norm tri-state (-1/0/1) */
+    int64_t slot_off = 1;               /* 0 when sample_from_anchor, else 1 */
+    int64_t cfg_ff = 0;                 /* dfly_intermediate_size if stated, else 0 */
+    int64_t hc_ff = 0;                  /* hidden_correction intermediate size */
+    int64_t lc_ff = 0;                  /* logit_correction intermediate size */
+    int64_t lc_rank = 0;                /* logit_correction bottleneck rank */
+    int64_t lc_slots = 0;               /* logit_correction slot_scale length (0 = none) */
+    int64_t max_depth = 5;              /* config ceiling on num_speculative_tokens */
+    double eps = 1e-6;                  /* dfly_rms_norm_eps if present, else trunk s.eps */
     /* D-06: the short block the core stages under load (rad_drafter_short_block, --draft-short-from):
-     * kShortBlock rows, the anchor and kShortBlock - 1 masks, declared when the drafter's own block
-     * is longer (depth 4 and 5). The draft is causal (dfly_sel gives a row the keys up to its own
-     * position), so the short pass is the full pass's first rows; 0 when there is none. */
+     * kShortBlock rows, declared when the drafter's own block is longer. The draft is causal
+     * (dfly_sel gives a row the keys up to its own position), so the short pass is the full pass's
+     * first rows; 0 when there is none. */
     static constexpr int64_t kShortBlock = 4;
     int64_t block_lo = 0;
     int32_t mask = -1;
@@ -81,17 +203,21 @@ struct Dfly {
     bool want = false;              /* the drafter's weights are declared (manifest) */
     bool served = false;            /* ... and its passes are built */
     bool sabotage = false;
+    bool is_v21() const { return fuse012 || enable_lc || sample_from_anchor; }
+    const char* tag() const { return is_v21() ? "DFly2.1" : "DFly2"; }
     /* RADIANCE_HY4_DFLY_QTEMP: the proposal law's temperature, Q = softmax(top-8 / q_temp). 1 (the
      * default) is the shortlist's own law. Exact for any value: the verify couples against the Q the
      * state plane records; only the acceptance moves (WP13.8 open item, G-5a). */
     double q_temp = 1.0;
-    /* --draft-coupling on (kernels/dfly2.md §8.2): each chain step samples its proposal from the
+    /* --draft-coupling on (kernels/dfly2.md sec. 8.2): each chain step samples its proposal from the
      * law of its top-8 shortlist (mtp_couple_propose, round k + 1) and stores that law for the
      * coupled verify. */
     bool coupled = false;
-    /* RADIANCE_HY4_DFLY_TEST_BREAK (tests only, kernels/dfly2.md §6.4): `store_late` stores the
+    /* RADIANCE_HY4_DFLY_TEST_BREAK (tests only, kernels/dfly2.md sec. 6.4): `store_late` stores the
      * draft rows after the attention, `nsel_keep` leaves the selection snapshot uncleared on a
-     * step that does not select. Each must be caught by the parity check; neither changes text. */
+     * step that does not select. Each must be caught by the parity check; neither changes text.
+     * `chain_rows` (D-02) makes every chain round read round 0's rows of the hoisted gather and
+     * norm, which changes the proposals from the second on; the arch test's replay catches it. */
     bool break_store_late = false, break_nsel_keep = false;
     std::string why;                /* why a declared drafter is not served */
     std::string why_buf;            /* storage for a reason built from an encoding (the manifest) */
@@ -104,23 +230,147 @@ struct Dfly {
     }
     std::map<std::string, rad_weight> w;   /* the manifest's single-plane handles, by name */
 
-    /* Reads the drafter's config (top level, kernels/dfly2.md §1.1) and decides whether to serve.
+    /* Reads the drafter's config (top level or text_config) and decides whether to serve.
      * Never fails: a drafter that cannot be served is declared as the manifest and says why. */
     void configure(RadBuilder* b, const RadModelMeta* m, const Shape& s, const RadBuildCtx* ctx) {
         layers = s.dfly_layers;
-        want = layers > 0 && ctx->max_spec > 0;
+        want = layers > 0 && rad_ctx_draft_head(ctx) != 0;
         served = false;
         block_lo = 0;
+        fuse012 = false;
+        enable_hc = true;
+        enable_lc = false;
+        sample_from_anchor = false;
+        conf_with_lc = false;
+        conf_with_lc_set = false;
+        conf_cfg = -1;
+        attn_post_cfg = -1;
+        slot_off = 1;
+        cfg_ff = 0;
+        hc_ff = s.n_embd;
+        lc_ff = 0;
+        lc_rank = 0;
+        lc_slots = 0;
+        max_depth = 5;
+        eps = s.eps;
         if (!want) return;
+
+        char buf[256];
+        why.clear();
+        auto no = [&](const char* fmt, auto... a) {
+            if (!why.empty()) return;
+            /* A message with no arguments is taken as written: giving it to std::snprintf would
+             * read any % in it as a conversion with nothing behind it. */
+            if constexpr (sizeof...(a) == 0) {
+                why = fmt;
+            } else {
+                std::snprintf(buf, sizeof buf, fmt, a...);
+                why = buf;
+            }
+        };
+
+        /* Parse DFly2 / DFly2.1 variant config keys. */
+        const char* mlp_type = dfly_gets(m, "dfly_mlp_type", "dense");
+        if (std::strcmp(mlp_type, "dense") != 0)
+            no("dfly_mlp_type '%s' is not supported (only 'dense')", mlp_type);
+        const int ihc_b = dfly_getb3(m, "dfly_enable_ihc");
+        if (ihc_b == -2 || ihc_b == 1)
+            no("dfly_enable_ihc must be false for DFly");
+        const int causal_b = dfly_getb3(m, "dfly_attn_causal");
+        if (causal_b == -2 || causal_b == 0)
+            no("dfly_attn_causal must be true (non-causal draft attention is not supported)");
+        const int own_head_b = dfly_getb3(m, "dfly_has_own_lm_head");
+        own_head = own_head_b == 1;
+        if (own_head_b == -2 || (own_head && !s.hy41_int4))
+            no("a private draft head needs Hy4.1 INT4 metadata");
+        attn_post_cfg = dfly_getb3(m, "dfly_attn_post_proj_norm");
+        if (attn_post_cfg == -2)
+            no("dfly_attn_post_proj_norm must be boolean");
+        const int use_f012_b = dfly_getb3(m, "dfly_use_mtp_fuse012");
+        if (use_f012_b == -2)
+            no("dfly_use_mtp_fuse012 must be boolean");
+        const char* fus = dfly_gets(m, "dfly_mtp_fusion", use_f012_b == 1 ? "fuse012" : "slot0");
+        if (std::strcmp(fus, "slot0") == 0) {
+            fuse012 = false;
+        } else if (std::strcmp(fus, "fuse012") == 0) {
+            fuse012 = true;
+        } else {
+            no("dfly_mtp_fusion '%s' is not supported (expected 'slot0' or 'fuse012')", fus);
+        }
+
+        const int lc_b = dfly_getb3(m, "dfly_enable_logit_correction");
+        if (lc_b == -2) no("dfly_enable_logit_correction must be boolean");
+        const int hc_b = dfly_getb3(m, "dfly_enable_hidden_correction");
+        if (hc_b == -2) no("dfly_enable_hidden_correction must be boolean");
+        enable_lc = (lc_b == 1);
+        enable_hc = (hc_b == -1) ? !enable_lc : (hc_b == 1);
+        if (enable_hc && enable_lc)
+            no("dfly_enable_hidden_correction and dfly_enable_logit_correction cannot both be true");
+        if (!enable_hc && !enable_lc)
+            no("neither dfly_enable_hidden_correction nor dfly_enable_logit_correction is enabled");
+
+        const int sfa_b = dfly_getb3(m, "dfly_sample_from_anchor");
+        if (sfa_b == -2) no("dfly_sample_from_anchor must be boolean");
+        sample_from_anchor = (sfa_b == 1);
+        slot_off = sample_from_anchor ? 0 : 1;
+
+        conf_cfg = dfly_getb3(m, "dfly_enable_confidence_head");
+        if (conf_cfg == -2) no("dfly_enable_confidence_head must be boolean");
+        const int cwl_b = dfly_getb3(m, "dfly_confidence_head_with_lc");
+        if (cwl_b == -2) no("dfly_confidence_head_with_lc must be boolean");
+        conf_with_lc_set = (cwl_b != -1);
+        conf_with_lc = (cwl_b == 1);
+        if (conf_with_lc && !enable_lc)
+            no("dfly_confidence_head_with_lc=true requires dfly_enable_logit_correction=true");
+
+        if (dfly_has(m, "dfly_intermediate_size")) {
+            cfg_ff = dfly_geti(m, "dfly_intermediate_size", -1);
+            if (cfg_ff <= 0) no("dfly_intermediate_size must be positive");
+        }
+        if (dfly_has(m, "dfly_rms_norm_eps")) {
+            eps = dfly_getf(m, "dfly_rms_norm_eps", -1.0);
+            if (!(eps > 0.0)) no("dfly_rms_norm_eps must be positive");
+        }
+        if (enable_hc) {
+            hc_ff = dfly_has(m, "dfly_hidden_correction_intermediate_size")
+                ? dfly_geti(m, "dfly_hidden_correction_intermediate_size", -1)
+                : s.n_embd;
+            if (hc_ff <= 0) no("dfly_hidden_correction_intermediate_size must be positive");
+        }
+        if (enable_lc) {
+            lc_rank = dfly_geti(m, "dfly_logit_correction_rank", 0);
+            lc_ff = dfly_has(m, "dfly_logit_correction_intermediate_size")
+                ? dfly_geti(m, "dfly_logit_correction_intermediate_size", -1)
+                : s.n_embd;
+            if (dfly_has(m, "dfly_logit_correction_num_slots")) {
+                lc_slots = dfly_geti(m, "dfly_logit_correction_num_slots", -1);
+                if (lc_slots <= 0) no("dfly_logit_correction_num_slots must be positive");
+            }
+            if (lc_rank <= 0) no("dfly_logit_correction_rank must be positive");
+            if (lc_ff <= 0) no("dfly_logit_correction_intermediate_size must be positive");
+        }
+
+        if (own_head && (!enable_lc || !sample_from_anchor || lc_rank != 128 ||
+                         lc_ff % (128 * s.world) || s.n_vocab % (128 * s.world)))
+            no("private FP8 head needs aligned Hy4.1 logit correction shards");
         depth = ctx->max_spec;
-        block = depth + 1;
+        if (dfly_has(m, "dfly_block_size")) {
+            const int64_t cfg_blk = dfly_geti(m, "dfly_block_size", -1);
+            if (sample_from_anchor && (cfg_blk < 1 || cfg_blk > 16))
+                no("dfly_block_size %lld with dfly_sample_from_anchor=true must be in [1, 16]",
+                   (long long)cfg_blk);
+            else if (!sample_from_anchor && (cfg_blk < 2 || cfg_blk > 17))
+                no("dfly_block_size %lld must be in [2, 17]", (long long)cfg_blk);
+        }
+        max_depth = dfly_max_depth(m);
+        block = sample_from_anchor ? std::max<int64_t>(depth, 2) : (depth + 1);
         block_lo = block > kShortBlock ? kShortBlock : 0;
-        mask = (int32_t)rad_meta_geti(m, "dfly_mask_token_id", -1);
-        window = rad_meta_geti(m, "dfly_context_local_window", 0);
-        topk = rad_meta_geti(m, "dfly_target_index_topk", -1);
+        mask = (int32_t)dfly_geti(m, "dfly_mask_token_id", -1);
+        window = dfly_geti(m, "dfly_context_local_window", 0);
+        topk = dfly_geti(m, "dfly_target_index_topk", -1);
         auto ids = [&](const char* key, std::vector<int>& out) {
             out.clear();
-            for_each_token(rad_meta_gets(m, key, ""), [&](const char* t, size_t) {
+            for_each_token(dfly_gets(m, key, ""), [&](const char* t, size_t) {
                 char* e = nullptr;
                 const long v = std::strtol(t, &e, 10);
                 if (e == t) return false;
@@ -137,19 +387,7 @@ struct Dfly {
         const char* br = std::getenv("RADIANCE_HY4_DFLY_TEST_BREAK");
         break_store_late = br && std::strstr(br, "store_late");
         break_nsel_keep = br && std::strstr(br, "nsel_keep");
-        char buf[256];
-        why.clear();
-        auto no = [&](const char* fmt, auto... a) {
-            if (!why.empty()) return;
-            /* A message with no arguments is taken as written: giving it to std::snprintf would
-             * read any % in it as a conversion with nothing behind it. */
-            if constexpr (sizeof...(a) == 0) {
-                why = fmt;
-            } else {
-                std::snprintf(buf, sizeof buf, fmt, a...);
-                why = buf;
-            }
-        };
+
         if (const char* qt = std::getenv("RADIANCE_HY4_DFLY_QTEMP"); qt && *qt) {
             char* end = nullptr;
             const double v = std::strtod(qt, &end);
@@ -161,11 +399,24 @@ struct Dfly {
         if (coupled && b && !rad_op_declared(b, "mtp_couple_propose"))
             no("--draft-coupling on: no loaded kernel library serves mtp_couple_propose (the "
                "spechub kernels)");
+        if (coupled && depth > RAD_MTP_COUPLE_MAX_ROUNDS)
+            no("--draft-coupling on with --num-speculative-tokens %d exceeds "
+               "RAD_MTP_COUPLE_MAX_ROUNDS (%d)", (int)depth, RAD_MTP_COUPLE_MAX_ROUNDS);
         if (b && !rad_op_declared(b, "dfly_sel"))
             no("no loaded kernel library serves dfly_sel (libref, libavx and libr4d do)");
-        if (depth > 5)
-            no("--num-speculative-tokens %d: DFly2 was trained at 5 proposals and serves 1 to 5",
-               (int)depth);
+        if (depth < 1)
+            no("--num-speculative-tokens %d must be at least 1", (int)depth);
+        if (enable_lc && lc_slots > 0 && depth > lc_slots)
+            no("--num-speculative-tokens %d exceeds dfly_logit_correction_num_slots (%lld)",
+               (int)depth, (long long)lc_slots);
+        if (max_depth < 1 || depth > max_depth) {
+            if (!is_v21() && max_depth == 5)
+                no("--num-speculative-tokens %d: DFly2 was trained at 5 proposals and serves 1 to 5",
+                   (int)depth);
+            else
+                no("--num-speculative-tokens %d: %s serves 1 to %lld proposals for this config",
+                   (int)depth, tag(), (long long)max_depth);
+        }
         /* The draft's heads are the sparse layers' (split_ranks splits those too); its MLP width
          * is the checkpoint's and is checked in the manifest (hyv4flash.cpp drafter()). */
         if (s.world > 1 && s.sparse.heads % s.world)
@@ -173,9 +424,16 @@ struct Dfly {
                (long long)s.sparse.heads, s.world);
         /* The correction's gate and up hold this rank's rows and its down this rank's columns, so
          * the chain's width splits over the same ranks. */
-        if (s.world > 1 && s.n_embd % s.world)
+        const int64_t cff_full = enable_lc ? lc_ff : hc_ff;
+        if (s.world > 1 && cff_full > 0 && cff_full % s.world)
             no("the draft's %lld-wide correction does not split evenly over %d ranks",
-               (long long)s.n_embd, s.world);
+               (long long)cff_full, s.world);
+        if (enable_lc && s.world > 1 && lc_rank > 0 && lc_rank % 8)
+            no("dfly_logit_correction_rank %lld must be a multiple of 8 for tensor-parallel bf16 "
+               "all_reduce", (long long)lc_rank);
+        if (enable_lc && s.world > 1 && s.n_vocab % s.world)
+            no("vocab_size %lld does not split evenly over %d ranks for logit correction out_proj",
+               (long long)s.n_vocab, s.world);
         if (s.world > 1 && b && (!rad_op_declared(b, "all_gather") ||
                                  !rad_op_declared(b, "row_topk_merge")))
             no("tensor parallelism (%d ranks) needs all_gather and row_topk_merge for the draft "
@@ -275,6 +533,17 @@ struct Dfly {
      * is a Lin that quantises its own input into the rank's code pair and runs the int8 GEMM. The
      * encoding is the container's, nothing here chooses it. */
     struct Proj {
+        // The correction chain reuses these buffers across rounds. Its code and
+        // scale planes must survive all ops placed between successive invocations.
+        rad_op pack = 0, product = 0;
+        rad_buf codes = 0, scales = 0;
+        rad_weight i4 = 0, scale = 0;
+        int64_t width = 0;
+        void correct(RadCtx* c, rad_buf x, rad_buf out, int64_t r, int64_t n) const {
+            RAD_ISSUE_N(c, pack, n, brow_slice(x, r, n, width), brows(codes, n), brows(scales, n));
+            RAD_ISSUE_N(c, product, n, brows(codes, n), brows(scales, n), RAD_W(i4), RAD_W(scale),
+                        brows(out, n));
+        }
         Lin lin{};
         bool q = false;
         rad_op op = 0;
@@ -305,11 +574,13 @@ struct Dfly {
         rad_buf tap_tab = 0;
     };
     struct Step {
-        rad_buf rowk = 0;
-        rad_op op_rowk = 0, op_zk = 0, op_pe = 0, op_hn = 0, op_en = 0,
-               op_silu = 0, op_add = 0, op_head = 0, op_lcast = 0, op_topk = 0,
-               op_tok = 0, op_prev = 0, op_gcp = 0, op_ucp = 0;
-        rad_op op_rowk_lo = 0;   /* rowk at the short block's stride (rounds < block_lo - 1) */
+        rad_buf rowk = 0;   /* the chain's one row-index plane (Dfly::rowk); round k fills rows k */
+        rad_weight c_slot_scale_k = 0;   /* DFly2.1: 1-element alias of dfly.correct_slot_scale[k] */
+        rad_op op_rowk = 0, op_pe = 0, op_en = 0,
+               op_silu = 0, op_add = 0, op_slot_scale = 0, op_lc_add = 0, op_head = 0,
+               op_lcast = 0, op_topk = 0, op_ctopk = 0, op_tok = 0, op_prev = 0,
+               op_gcp = 0, op_ucp = 0;
+        rad_op op_rowk_lo = 0;   /* rowk at the short block's stride (rounds < rounds_lo) */
         /* --draft-coupling: the sampled proposal (and, sabotaged, the shortlist's ids replaced
          * first) */
         rad_op op_couple = 0, op_csab = 0;
@@ -318,16 +589,20 @@ struct Dfly {
     };
     Shape s{};
     Geom g{};
-    int64_t Md = 0, W = 0, R = 8, E = 0, Ew = 0, H = 0, L = 0, RO = 0, N = 0, VD = 0, Q = 0, F = 0;
+    int64_t Md = 0, M_chain = 0, W = 0, R = 8, E = 0, Ew = 0, corr_ff_w = 0, H = 0, L = 0, RO = 0,
+            N = 0, VD = 0, Q = 0, F = 0;
     rad_kvgroup kvg = 0;
-    rad_weight token = 0, head = 0, fusion = 0, f_enorm = 0, f_hnorm = 0, f_gate = 0, c_hnorm = 0,
-               c_enorm = 0, c_gate = 0, c_up = 0, c_down = 0, out_norm = 0;
+    rad_weight token = 0, head = 0, fusion = 0, f_enorm = 0, f_hnorm = 0, f_gate = 0,
+               f_gate1 = 0, f_gate2 = 0, c_hnorm = 0, c_enorm = 0, c_gate = 0, c_up = 0,
+               c_down = 0, c_slot_scale = 0, c_out = 0, out_norm = 0;
     rad_buf final_hidden = 0;
-    rad_buf emb = 0, x = 0, xn = 0, y = 0, ffgu = 0, ffo = 0, qa = 0, q = 0, q_nope = 0, q_rope = 0,
+    rad_buf x = 0, xn = 0, y = 0, ffgu = 0, ffo = 0, qa = 0, q = 0, q_nope = 0, q_rope = 0,
             row = 0, q_lat = 0, lat = 0, ao = 0, gt = 0, ag = 0, o = 0, z = 0;
-    rad_buf row0 = 0, ea = 0, th = 0, cat = 0, fu = 0;
-    rad_buf zk = 0, pe = 0, ccat = 0, cg = 0, cup = 0, cgu = 0, cff = 0, cd = 0, zc = 0, logits = 0, lbf = 0,
-            cidx = 0, cval = 0, prev = 0, tokens = 0;
+    rad_buf row0 = 0, row1 = 0, row2 = 0, ea = 0, th = 0, cat = 0, fu = 0, fg = 0;
+    rad_buf rowk = 0;   /* [M_chain] k-major: every round's rows of z, for the one gather */
+    rad_buf zk = 0, pe = 0, ccat = 0, cg = 0, cup = 0, cgu = 0, cff = 0, cd = 0, zc = 0,
+            lc_low = 0, lc_delta = 0, logits = 0, lbf = 0, cidx = 0, cval = 0, prev = 0,
+            tokens = 0;
     rad_buf pairs = 0, gath = 0;   /* TP: this rank's top-R as (id, value) pairs, every rank's */
     /* --draft-coupling: the planes the engine binds by name (one draw a drafting row, one state a
      * (chain step, row)) */
@@ -337,10 +612,15 @@ struct Dfly {
     int64_t ident_w = 0;
     struct ChainCodes { int64_t k = 0, g8 = 0; rad_buf q8 = 0, s8 = 0; };
     std::vector<ChainCodes> chain_codes;
-    Proj p_fuse, c_g, c_u, c_d;   /* the fusion and the correction's three linears */
-    rad_op op_embed = 0, op_xcopy = 0, op_row0 = 0, op_ea = 0, op_th = 0, op_fen = 0, op_fhn = 0,
-           op_fgate = 0, op_fadd = 0, op_scatter = 0, op_final = 0, op_sabotage = 0;
-    rad_op op_row0_lo = 0;   /* row0 at the short block's stride */
+    Proj draft_head;
+    rad_buf head_logits = 0;
+    Proj p_fuse, c_g, c_u, c_d, c_o;   /* fusion and correction linears (c_o for DFly2.1) */
+    rad_op op_zk = 0, op_hn = 0, op_base_head = 0;   /* hoisted gather, norm, and (DFly2.1) base lm_head */
+    rad_op op_embed = 0, op_row0 = 0, op_row1 = 0, op_row2 = 0, op_ea = 0, op_e1 = 0, op_e2 = 0,
+           op_th = 0, op_fen = 0, op_fhn = 0, op_fgate = 0, op_fgate1 = 0, op_fgate2 = 0,
+           op_fadd = 0, op_fadd1 = 0, op_fadd2 = 0, op_scatter = 0, op_scatter1 = 0,
+           op_scatter2 = 0, op_final = 0, op_sabotage = 0;
+    rad_op op_row0_lo = 0, op_row1_lo = 0, op_row2_lo = 0;   /* row0/1/2 at the short block's stride */
     rad_op op_ident = 0;
     std::vector<Layer> lay;
     std::vector<Step> steps;
@@ -359,6 +639,14 @@ struct Dfly {
         return b && weight_enc(b, name, &e) && e.n_planes > 1;
     }
     /* The encodings a draft linear is read in: the trunk's (Lin). */
+    static bool block_weight(const RadEncoding& e) {
+        const auto fp8 = rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128);
+        return rad_enc_equal(&e, &fp8);
+    }
+    static bool correction_weight(const RadEncoding& e) {
+        const auto i4 = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
+        return rad_enc_equal(&e, &i4);
+    }
     static bool lin_reads(const RadEncoding& e) {
         return linear_is_w8(e) || (linear_is_w8h(e) && linear_w8h_form(e) == W8hForm::I8);
     }
@@ -377,6 +665,7 @@ struct Dfly {
         g = geom;
         E = s.n_embd;
         Ew = E / s.world;
+        corr_ff_w = (enable_lc ? lc_ff : hc_ff) / s.world;
         const AttnGeom& a = s.sparse_r;   /* this rank's heads */
         H = a.heads;
         F = ff / s.world;                 /* this rank's MLP width (drafter() checked it divides) */
@@ -388,9 +677,11 @@ struct Dfly {
         kvg = sparse_group;
         final_hidden = fh;
         head = head_w;
-        W = s.ix_group_topk + 2;
+        W = s.ix_group_topk + std::max<int64_t>(2, 1 + (block - 1) / s.ix_pool);
         const int64_t S = g.max_seqs;
         Md = std::min<int64_t>(g.max_tok, S * block);
+        M_chain = enable_lc ? std::max<int64_t>(S, std::min<int64_t>(Md, depth * S))
+                            : (depth * S);
         /* The handles, all or nothing. */
         /* A linear stored quantised has no manifest handle: its Lin declares it (proj_declare);
          * drafter() already declined the encodings none can read. */
@@ -410,11 +701,19 @@ struct Dfly {
         need("dfly.fusion_embed_norm.weight", f_enorm);
         need("dfly.fusion_hidden_norm.weight", f_hnorm);
         need("dfly.fusion_gate", f_gate);
-        need("dfly.correct_hidden_norm.weight", c_hnorm);
-        need("dfly.correct_embed_norm.weight", c_enorm);
-        need("dfly.correct_gate.weight", c_gate, true);
-        need("dfly.correct_up.weight", c_up, true);
-        need("dfly.correct_down.weight", c_down, true);
+        if (fuse012) {
+            need("dfly.fusion_gate1", f_gate1);
+            need("dfly.fusion_gate2", f_gate2);
+        }
+        need(correction("hidden_norm.weight").c_str(), c_hnorm);
+        need(correction("embed_norm.weight").c_str(), c_enorm);
+        need(correction("gate.weight").c_str(), c_gate, true);
+        need(correction("up.weight").c_str(), c_up, true);
+        need(correction("down.weight").c_str(), c_down, true);
+        if (enable_lc) {
+            if (lc_slots > 0) need(correction("slot_scale").c_str(), c_slot_scale);
+            need(correction("out.weight").c_str(), c_out, true);
+        }
         need("dfly.output_norm.weight", out_norm);
         lay.assign((size_t)layers, Layer{});
         for (int64_t i = 0; i < layers; ++i) {
@@ -454,7 +753,6 @@ struct Dfly {
         };
         const int64_t Vr = g.n_vocab;
         tokens = i32("tokens", { S, depth }, RAD_BUF_PERSIST);
-        emb = bf("embed", { Md, E });
         x = bf("x", { Md, E });
         xn = bf("xn", { Md, E });
         y = bf("y", { Md, E });
@@ -473,27 +771,49 @@ struct Dfly {
         o = bf("o_proj", { Md, E });
         z = bf("final", { Md, E });
         row0 = i32("row0", { S });
+        if (fuse012) {
+            if (block > 1) row1 = i32("row1", { S });
+            if (block > 2) row2 = i32("row2", { S });
+        }
         ea = bf("anchor_embed", { S, E });
         th = bf("target_hidden", { S, E });
         cat = bf("fusion_in", { S, 2 * E });
         fu = bf("fusion_out", { S, E });
-        zk = bf("chain_hidden", { S, E });
+        if (fuse012) fg = bf("fusion_gated", { S, E });
+        /* D-02 (#88): the chain's rows of z do not change once the final norm has run, so every
+         * round's are gathered and normalised in one launch each, k-major (round k at rows
+         * [k * n, (k + 1) * n) of a pass of n sequences), and each round reads its own rows. A row's
+         * norm does not depend on how many rows its launch carries (libr4d's kR4dSumLanes), so the
+         * bytes are the per-round launches'. */
+        rowk = i32("rowk", { M_chain });
+        zk = bf("chain_hidden", { M_chain, E });
+        /* The anchors' raw embeddings from the fusion (B) through round 0, then each round's
+         * previous proposal's. */
         pe = bf("chain_prev_embed", { S, E });
-        ccat = bf("chain_in", { S, 2 * E });
+        ccat = bf("chain_in", { M_chain, 2 * E });
         /* gate and up each into a buffer of its own, then copied into the halves silu_mul reads: a GEMM
-         * output as a column half of one [S, 2E] buffer is strided once two sequences draft, and
-         * libr4d's GEMMs refuse a strided output (the copies are exact, so the bytes are unchanged).
-         * At TP each holds this rank's width: the gate's and the up's rows and the down's input. */
-        cg = bf("chain_gate", { S, Ew });
-        cup = bf("chain_up", { S, Ew });
-        cgu = bf("chain_gate_up", { S, 2 * Ew });
-        cff = bf("chain_act", { S, Ew });
-        cd = bf("chain_delta", { S, E });
-        zc = bf("corrected", { S, E });
-        logits = decl_b(b, nm.f("dfly.logits"), RAD_F32, { S, Vr });
+         * output as a column half of one [S, 2*corr_ff_w] buffer is strided once two sequences
+         * draft, and libr4d's GEMMs refuse a strided output (the copies are exact, so the bytes
+         * are unchanged). At TP each holds this rank's width: gate's and up's rows, down's input. */
+        cg = bf("chain_gate", { S, corr_ff_w });
+        cup = bf("chain_up", { S, corr_ff_w });
+        cgu = bf("chain_gate_up", { S, 2 * corr_ff_w });
+        cff = bf("chain_act", { S, corr_ff_w });
+        if (enable_lc) {
+            /* Without slot_scale, lc_low is only touched by ops declared before the per-round loop;
+             * RAD_BUF_PERSIST keeps the planner from aliasing it with loop-local buffers. */
+            lc_low = decl_b(b, nm.f("dfly.chain_low"), RAD_BF16, { S, lc_rank },
+                            lc_slots > 0 ? 0 : RAD_BUF_PERSIST);
+            lc_delta = bf("chain_logits_delta", { S, Vr });
+            logits = decl_b(b, nm.f("dfly.logits"), RAD_F32, { M_chain, Vr });
+        } else {
+            cd = bf("chain_delta", { S, E });
+            zc = bf("corrected", { S, E });
+            logits = decl_b(b, nm.f("dfly.logits"), RAD_F32, { S, Vr });
+        }
         lbf = bf("logits_bf16", { S, Vr });
         cidx = i32("cand_idx", { S, R });
-        /* f32: row_topk's and row_topk_merge's `val` is f32 by the op's contract (docs/OPS.md,
+        /* f32: row_topk's and row_topk_merge's `val` is f32 by the op's contract (radiance:docs/OPS.md,
          * libref's shape hook), whatever the logits' dtype; libr4d's kernels write f32 there. A bf16
          * plane here took the card's 4-byte values in 2-byte slots (rows overlapping, the last ones
          * past the buffer): harmless to greedy proposals (ids only), fatal to a coupled law. */
@@ -513,10 +833,12 @@ struct Dfly {
             gath = decl_b(b, nm.f("dfly.cand_gathered"), RAD_F32, { S, s.world * R, 2 });
             if (!pairs || !gath) return RAD_E_INVAL;
         }
-        if (!tokens || !emb || !x || !xn || !y || !ffgu || !ffo || !qa || !q || !q_nope ||
+        if (!tokens || !x || !xn || !y || !ffgu || !ffo || !qa || !q || !q_nope ||
             !q_rope || !row || !q_lat || !lat || !ao || !gt || !ag || !o || !z || !row0 || !ea ||
-            !th || !cat || !fu || !zk || !pe || !ccat || !cg || !cup || !cgu || !cff || !cd || !zc || !logits ||
-            !lbf || !cidx || !cval || !prev)
+            !th || !cat || !fu || !rowk || !zk || !pe || !ccat || !cg || !cup || !cgu || !cff ||
+            !logits || !lbf || !cidx || !cval || !prev ||
+            (fuse012 && (!fg || (block > 1 && !row1) || (block > 2 && !row2))) ||
+            (enable_lc ? (!lc_low || !lc_delta) : (!cd || !zc)))
             return RAD_E_INVAL;
         for (int64_t i = 0; i < layers; ++i) {
             Layer& d = lay[(size_t)i];
@@ -537,7 +859,8 @@ struct Dfly {
          * Lin over the container's own encoding (this rank's slice at TP, as the trunk's). */
         auto linear = [&](Proj& p, const std::string& base, int grp, int64_t rows, int64_t n_out,
                         int64_t n_in, rad_weight plain_w, rad_buf in, rad_buf out, int shard,
-                        std::initializer_list<int64_t> parts, bool persist = false) -> int {
+                        std::initializer_list<int64_t> parts, bool persist = false,
+                        int64_t code_rows = 0) -> int {
             const std::string wn = base + ".weight";
             const char* wnc = nm.f("%s", wn.c_str());
             if (!quantised(b, wnc)) {
@@ -547,10 +870,33 @@ struct Dfly {
             }
             p.q = true;
             p.lin.mapped = true;   /* the manifest made the name map */
-            if (s.world <= 1) { shard = RAD_SHARD_NONE; parts = {}; }
+            if (s.world <= 1) shard = RAD_SHARD_NONE;
+            RadEncoding encoding{};
+            if (!weight_enc(b, wnc, &encoding)) return RAD_E_INVAL;
+            if (correction_weight(encoding)) {
+                if (!persist || !enable_lc || n_in % 128 || n_out % 16) return RAD_E_SHAPE;
+                const auto group = grp_layer(grp);
+                p.width = n_in;
+                p.i4 = decl_view(b, wnc, nullptr, "codes", RAD_I4, {n_out, n_in},
+                                 RAD_ACCESS_PER_TOKEN, shard, group, nullptr, 0);
+                p.scale = decl_view(b, nm.f("%s.scale", base.c_str()), wnc, "scale", RAD_BF16,
+                                    {n_out, n_in / 128}, RAD_ACCESS_PER_TOKEN, shard, group, nullptr, 0);
+                p.codes = decl_b(b, nm.f("%s.fp8", base.c_str()), RAD_F8E4M3, {rows, n_in}, RAD_BUF_PERSIST);
+                p.scales = decl_b(b, nm.f("%s.fp8_scale", base.c_str()), RAD_F32, {rows, n_in/128}, RAD_BUF_PERSIST);
+                if (!p.i4 || !p.scale || !p.codes || !p.scales) return RAD_E_INVAL;
+                p.pack = decl_quant_act_ex(b, "quant_act_fp8_token", rows, n_in, 128, "bf16",
+                                           false, in, p.codes, p.scales);
+                p.product = mk(b, "gemm_nt_q",
+                               { RAD_RANGE("M", 1, rows), RAD_INT("N", n_out), RAD_INT("K", n_in),
+                                 RAD_INT("group", 128), RAD_STR("dtype", "i4fp8") },
+                               {p.i4, p.scale}, {p.codes, p.scales}, {out});
+                return p.pack && p.product ? RAD_OK : RAD_E_INVAL;
+            }
             ActQ a{};
             a.x = in;
-            if (persist) {
+            p.lin.block_fp8 = block_weight(encoding);
+            p.lin.token_fp8 = p.lin.block_fp8 && &p != &draft_head;
+            if (persist && !p.lin.block_fp8) {
                 RadEncoding e{};
                 weight_enc(b, wnc, &e);
                 const int64_t g8 = linear_w8h_group(e);
@@ -566,9 +912,10 @@ struct Dfly {
                     c.k = n_in;
                     c.g8 = g8;
                     c.q8 = decl_b(b, nm.f("dfly.chain_codes.%lld.%lld.q8", (long long)n_in, (long long)g8),
-                                  RAD_I8, { rows, n_in }, RAD_BUF_PERSIST);
+                                  RAD_I8, { code_rows ? code_rows : rows, n_in }, RAD_BUF_PERSIST);
                     c.s8 = decl_b(b, nm.f("dfly.chain_codes.%lld.%lld.s8", (long long)n_in, (long long)g8),
-                                  RAD_F32, { rows, (n_in + g8 - 1) / g8 }, RAD_BUF_PERSIST);
+                                  RAD_F32, { code_rows ? code_rows : rows, (n_in + g8 - 1) / g8 },
+                                  RAD_BUF_PERSIST);
                     if (!c.q8 || !c.s8) return RAD_E_INVAL;
                     chain_codes.push_back(c);
                     p.q8 = c.q8;
@@ -580,7 +927,8 @@ struct Dfly {
                 a.g8 = g8;
             }
             return p.lin.declare(b, nm, g, nm.f("%s", base.c_str()), n_out, n_in, shard,
-                                 grp_layer(grp), { wnc }, a, out, rows, parts);
+                                 grp_layer(grp), { wnc }, a, out, rows,
+                                 s.world <= 1 ? std::initializer_list<int64_t>{} : parts);
         };
         auto add = [&](int64_t rows, rad_buf a1, rad_buf a2, rad_buf out) {
             return mk(b, "add", { RAD_RANGE("M", 1, rows), RAD_INT("n", E), RAD_STR("dtype", "bf16") },
@@ -598,27 +946,27 @@ struct Dfly {
                       {}, {}, { out });
         };
 
-        /* A: the block's embeddings, kept raw for the chain's first step. */
+        /* A: the block's embeddings, straight into the residual (D-02: no copy of the block). */
         op_embed = mk(b, "embed_lookup",
                       { RAD_RANGE("M", 1, Md), RAD_INT("n_embd", E), RAD_INT("n_vocab", s.n_vocab),
                         RAD_STR("dtype", "bf16") },
-                      { token }, {}, { emb });
-        op_xcopy = decl_copy(b, Md, E, RAD_BF16, emb, x);
+                      { token }, {}, { x });
         HY4_NEED(op_embed, "embed_lookup");
-        HY4_NEED(op_xcopy, "cast");
-        RAD_ARCH_TRY(t_embed.declare(b, nm, Md, "dfly.embed", -1, RAD_BF16, E, emb));
-        /* B: the fusion into each anchor row. */
+        RAD_ARCH_TRY(t_embed.declare(b, nm, Md, "dfly.embed", -1, RAD_BF16, E, x));
+        /* B: fusion into slot 0 (and slots 1, 2 for fuse012). Raw anchor embeddings are gathered
+         * once before fusion overwrites row0 of x, and kept in `pe` for chain round 0. */
         op_row0 = iota(0, row0, block);
         if (block_lo) op_row0_lo = iota(0, row0, block_lo);
-        op_ea = gather(S, emb, row0, ea);
+        op_ea = gather(S, x, row0, pe);
         op_th = gather(S, final_hidden, 0, th);
-        op_fen = decl_rmsnorm(b, S, E, s.eps, f_enorm, ea, cat);
-        op_fhn = decl_rmsnorm(b, S, E, s.eps, f_hnorm, th, cat);
+        op_fen = decl_rmsnorm(b, S, E, eps, f_enorm, pe, cat);
+        op_fhn = decl_rmsnorm(b, S, E, eps, f_hnorm, th, cat);
         const int gtop = (int)(s.n_layer + layers);   /* the drafter's model-level weights' group */
         RAD_ARCH_TRY(linear(p_fuse, "dfly.fusion", gtop, S, E, 2 * E, fusion, cat, fu, RAD_SHARD_NONE, {}));
+        const rad_buf fg0 = fuse012 ? fg : fu;
         op_fgate = mk(b, "mul_weight", { RAD_RANGE("M", 1, S), RAD_INT("n", E), RAD_STR("dtype", "bf16") },
-                      { f_gate }, { fu }, { fu });
-        op_fadd = add(S, ea, fu, ea);
+                      { f_gate }, { fu }, { fg0 });
+        op_fadd = add(S, pe, fg0, ea);
         op_scatter = mk(b, "scatter_rows",
                         { RAD_RANGE("M", 1, S), RAD_INT("n", E), RAD_STR("dtype", "bf16") }, {},
                         { ea, row0, x }, { x });
@@ -629,16 +977,46 @@ struct Dfly {
         HY4_NEED(p_fuse.ok() && op_fgate && op_fadd, "gemm_nt / mul_weight / add");
         HY4_NEED(op_scatter, "scatter_rows");
         RAD_ARCH_TRY(t_fused.declare(b, nm, S, "dfly.fused", -1, RAD_BF16, E, ea));
+        if (fuse012 && block > 1) {
+            op_row1 = iota(1, row1, block);
+            if (block_lo > 1) op_row1_lo = iota(1, row1, block_lo);
+            op_e1 = gather(S, x, row1, ea);
+            op_fgate1 = mk(b, "mul_weight", { RAD_RANGE("M", 1, S), RAD_INT("n", E), RAD_STR("dtype", "bf16") },
+                           { f_gate1 }, { fu }, { fg });
+            op_fadd1 = add(S, ea, fg, ea);
+            op_scatter1 = mk(b, "scatter_rows",
+                             { RAD_RANGE("M", 1, S), RAD_INT("n", E), RAD_STR("dtype", "bf16") }, {},
+                             { ea, row1, x }, { x });
+            HY4_NEED(op_row1 && (!(block_lo > 1) || op_row1_lo), "iota");
+            HY4_NEED(op_e1 && op_fgate1 && op_fadd1 && op_scatter1,
+                     "gather_rows / mul_weight / add / scatter_rows");
+        }
+        if (fuse012 && block > 2) {
+            op_row2 = iota(2, row2, block);
+            if (block_lo > 2) op_row2_lo = iota(2, row2, block_lo);
+            op_e2 = gather(S, x, row2, ea);
+            op_fgate2 = mk(b, "mul_weight", { RAD_RANGE("M", 1, S), RAD_INT("n", E), RAD_STR("dtype", "bf16") },
+                           { f_gate2 }, { fu }, { fg });
+            op_fadd2 = add(S, ea, fg, ea);
+            op_scatter2 = mk(b, "scatter_rows",
+                             { RAD_RANGE("M", 1, S), RAD_INT("n", E), RAD_STR("dtype", "bf16") }, {},
+                             { ea, row2, x }, { x });
+            HY4_NEED(op_row2 && (!(block_lo > 2) || op_row2_lo), "iota");
+            HY4_NEED(op_e2 && op_fgate2 && op_fadd2 && op_scatter2,
+                     "gather_rows / mul_weight / add / scatter_rows");
+        }
 
         /* TP: the two exact reductions a layer, the output projection's and the MLP's partial sums
-         * (one op each, shared by the layers), before the post norm and the residual add. */
+         * (one op each, shared by the layers), before the post norm and the residual add, plus the
+         * chain correction down_proj reduction (E wide for DFly2, lc_rank wide for DFly2.1). */
         {
             int rc = RAD_OK;
             op_ar_o = decl_all_reduce(b, g, E, o, &rc);
             RAD_ARCH_TRY(rc);
             op_ar_y = decl_all_reduce(b, g, E, y, &rc);
             RAD_ARCH_TRY(rc);
-            op_ar_c = decl_all_reduce(b, g, E, cd, &rc);
+            op_ar_c = enable_lc ? decl_all_reduce(b, g, lc_rank, lc_low, &rc)
+                                : decl_all_reduce(b, g, E, cd, &rc);
             RAD_ARCH_TRY(rc);
         }
         /* C, D: the layers, each with its table. */
@@ -655,12 +1033,12 @@ struct Dfly {
                             RAD_INT("seqs", S) },
                           {}, { sn->sel, sn->nsel }, { d.tab, d.len, d.cnt });
             HY4_NEED(d.op_tab, "dfly_sel");
-            d.op_attn_norm = decl_rmsnorm(b, Md, E, s.eps, d.attn_norm, x, xn);
+            d.op_attn_norm = decl_rmsnorm(b, Md, E, eps, d.attn_norm, x, xn);
             RAD_ARCH_TRY(d.t_in.declare(b, nm, Md, "dfly.attn_in_norm", li, RAD_BF16, E, xn));
             const std::string ln = nm.f("dfly.blk.%lld", (long long)i);
             const int gi = (int)(s.n_layer + i);
             RAD_ARCH_TRY(linear(d.p_qa, ln + ".attn_q_a", gi, Md, s.q_lora, E, d.q_a, xn, qa, RAD_SHARD_NONE, {}));
-            d.op_qa_norm = decl_rmsnorm(b, Md, s.q_lora, s.eps, d.qa_norm, qa, qa);
+            d.op_qa_norm = decl_rmsnorm(b, Md, s.q_lora, eps, d.qa_norm, qa, qa);
             RAD_ARCH_TRY(d.t_qres.declare(b, nm, Md, "dfly.attn_q_resid", li, RAD_BF16, s.q_lora, qa));
             RAD_ARCH_TRY(linear(d.p_qb, ln + ".attn_q_b", gi, Md, H * Q, s.q_lora, d.q_b, qa, q, RAD_SHARD_ROW, {}));
             /* q_b stays one tensor (the manifest is the checkpoint's): its output is split a head
@@ -673,7 +1051,7 @@ struct Dfly {
             const char* sec = s.mrope ? s.mrope_sparse.c_str() : nullptr;
             d.op_q_rope = decl_rope_gptj(b, Md, H, RO, s.theta_sparse, q_rope, sec);
             RAD_ARCH_TRY(linear(d.p_kva, ln + ".attn_kv_a", gi, Md, L + RO, E, d.kv_a, xn, row, RAD_SHARD_NONE, {}));
-            d.op_kv_norm = decl_rmsnorm(b, Md, L, s.eps, d.kv_norm, row, row);
+            d.op_kv_norm = decl_rmsnorm(b, Md, L, eps, d.kv_norm, row, row);
             d.op_k_rope = decl_rope_gptj(b, Md, 1, RO, s.theta_sparse, row, sec);
             RAD_ARCH_TRY(d.t_row.declare(b, nm, Md, "dfly.attn_kv_row", li, RAD_BF16, L + RO, row));
             /* X-07: the draft rows go into the trunk's sparse group, so they take its row form. */
@@ -740,11 +1118,11 @@ struct Dfly {
                            {}, { ao, gt }, { ag });
             RAD_ARCH_TRY(linear(d.p_out, ln + ".attn_output", gi, Md, E, H * VD, d.out, ag, o, RAD_SHARD_COL, {}));
             RAD_ARCH_TRY(d.t_oproj.declare(b, nm, Md, "dfly.attn_o_proj", li, RAD_BF16, E, o));
-            if (d.post) d.op_post = decl_rmsnorm(b, Md, E, s.eps, d.post_norm, o, y);
+            if (d.post) d.op_post = decl_rmsnorm(b, Md, E, eps, d.post_norm, o, y);
             RAD_ARCH_TRY(d.t_out.declare(b, nm, Md, "dfly.attn_out", li, RAD_BF16, E, d.post ? y : o));
             d.op_add1 = add(Md, x, d.post ? y : o, x);
             RAD_ARCH_TRY(d.t_mid.declare(b, nm, Md, "dfly.resid_mid", li, RAD_BF16, E, x));
-            d.op_ffn_norm = decl_rmsnorm(b, Md, E, s.eps, d.ffn_norm, x, xn);
+            d.op_ffn_norm = decl_rmsnorm(b, Md, E, eps, d.ffn_norm, x, xn);
             RAD_ARCH_TRY(d.t_ffn_in.declare(b, nm, Md, "dfly.ffn_in_norm", li, RAD_BF16, E, xn));
             RAD_ARCH_TRY(linear(d.p_gu, ln + ".ffn_gate_up", gi, Md, 2 * F, E, d.gu, xn, ffgu, RAD_SHARD_ROW, { F, F }));
             d.op_silu = mk(b, "silu_mul", { RAD_RANGE("M", 1, Md), RAD_INT("n", F), RAD_STR("dtype", "bf16") },
@@ -791,63 +1169,139 @@ struct Dfly {
             }
         }
         /* E: the final norm. */
-        op_final = decl_rmsnorm(b, Md, E, s.eps, out_norm, x, z);
+        op_final = decl_rmsnorm(b, Md, E, eps, out_norm, x, z);
         HY4_NEED(op_final, "rmsnorm");
         RAD_ARCH_TRY(t_final.declare(b, nm, Md, "dfly.final", -1, RAD_BF16, E, z));
 
         /* F: the chain, one step a proposal. */
         steps.assign((size_t)depth, Step{});
+        const int64_t rounds_lo = block_lo ? (depth - (block - block_lo)) : 0;
+        /* Every round's rows of z (declared in the order they are issued: the rows, the gather,
+         * the norm, optional batched base lm_head for DFly2.1, then the rounds). */
+        for (int64_t k = 0; k < depth; ++k) {
+            Step& st = steps[(size_t)k];
+            st.rowk = rowk;
+            st.op_rowk = iota(k + slot_off, st.rowk, block);
+            if (block_lo && k < rounds_lo) st.op_rowk_lo = iota(k + slot_off, st.rowk, block_lo);
+            HY4_NEED(st.op_rowk, "iota");
+            HY4_NEED(!(block_lo && k < rounds_lo) || st.op_rowk_lo, "iota");
+        }
+        op_zk = gather(M_chain, z, rowk, zk);
+        op_hn = decl_rmsnorm(b, M_chain, E, eps, c_hnorm, zk, ccat);
+        HY4_NEED(op_zk, "gather_rows");
+        HY4_NEED(op_hn, "rmsnorm");
+        if (own_head) {
+            head_logits = bf("head_logits", { M_chain, Vr });
+            if (!head_logits) return RAD_E_INVAL;
+            RAD_ARCH_TRY(linear(draft_head, "dfly.output", gtop, M_chain, Vr, E, 0, zk,
+                                head_logits, RAD_SHARD_ROW, {}));
+            op_base_head = mk(b, "cast", { RAD_RANGE("M", 1, M_chain), RAD_INT("n", Vr),
+                              RAD_STR("from", "bf16"), RAD_STR("to", "f32") },
+                              {}, {head_logits}, {logits});
+            HY4_NEED(op_base_head, "cast (draft logits)");
+        } else if (enable_lc) {
+            /* DFly2.1: batch the shared lm_head once over all rounds * n rows before the chain. */
+            op_base_head = mk(b, "logits_gemm",
+                              { RAD_RANGE("M", 1, M_chain), RAD_INT("n_vocab", Vr),
+                                RAD_INT("n_embd", E), RAD_STR("dtype", "bf16") },
+                              { head }, { zk }, { logits });
+            HY4_NEED(op_base_head, "logits_gemm");
+        }
         /* The correction's linears once, their ops issued by every step: gate and up by rows, down
-         * by columns, so each rank reads 1/world of each and the down's partial sum is reduced
-         * exactly once a step before the residual. */
-        RAD_ARCH_TRY(linear(c_g, "dfly.correct_gate", gtop, S, Ew, 2 * E, c_gate, ccat, cg, RAD_SHARD_ROW, {}, true));
-        RAD_ARCH_TRY(linear(c_u, "dfly.correct_up", gtop, S, Ew, 2 * E, c_up, ccat, cup, RAD_SHARD_ROW, {}, true));
-        RAD_ARCH_TRY(linear(c_d, "dfly.correct_down", gtop, S, E, Ew, c_down, cff, cd, RAD_SHARD_COL, {}, true));
+         * by columns (and for DFly2.1, out_proj by vocab rows matching lm_head), so each rank reads
+         * 1/world of each and down's partial sum is reduced once a step. */
+        RAD_ARCH_TRY(linear(c_g, correction("gate"), gtop, S, corr_ff_w, 2 * E, c_gate, ccat, cg,
+                            RAD_SHARD_ROW, {}, true, M_chain));
+        RAD_ARCH_TRY(linear(c_u, correction("up"), gtop, S, corr_ff_w, 2 * E, c_up, ccat, cup,
+                            RAD_SHARD_ROW, {}, true, M_chain));
+        if (enable_lc) {
+            RAD_ARCH_TRY(linear(c_d, correction("down"), gtop, S, lc_rank, corr_ff_w, c_down, cff,
+                                lc_low, RAD_SHARD_COL, {}, true));
+            RAD_ARCH_TRY(linear(c_o, correction("out"), gtop, S, Vr, lc_rank, c_out, lc_low,
+                                lc_delta, RAD_SHARD_ROW, {}, true));
+        } else {
+            RAD_ARCH_TRY(linear(c_d, correction("down"), gtop, S, E, corr_ff_w, c_down, cff, cd,
+                                RAD_SHARD_COL, {}, true));
+        }
         for (int64_t k = 0; k < depth; ++k) {
             Step& st = steps[(size_t)k];
             const int ki = (int)k;
-            st.rowk = i32(nm.f("rowk.%lld", (long long)k), { S });
-            if (!st.rowk) return RAD_E_INVAL;
-            st.op_rowk = iota(k + 1, st.rowk, block);
-            if (block_lo && k < block_lo - 1) st.op_rowk_lo = iota(k + 1, st.rowk, block_lo);
-            st.op_zk = gather(S, z, st.rowk, zk);
-            if (k == 0)
-                st.op_pe = gather(S, emb, row0, pe);
-            else
+            /* Round 0 reads the anchors' embeddings the fusion kept in `pe`. */
+            if (k > 0)
                 st.op_pe = mk(b, "embed_lookup",
                               { RAD_RANGE("M", 1, S), RAD_INT("n_embd", E),
                                 RAD_INT("n_vocab", s.n_vocab), RAD_STR("dtype", "bf16") },
                               { token }, { prev }, { pe });
-            st.op_hn = decl_rmsnorm(b, S, E, s.eps, c_hnorm, zk, ccat);
-            st.op_en = decl_rmsnorm(b, S, E, s.eps, c_enorm, pe, ccat);
-            st.op_gcp = decl_copy(b, S, Ew, RAD_BF16, cg, cgu);
-            st.op_ucp = decl_copy(b, S, Ew, RAD_BF16, cup, cgu);
-            st.op_silu = mk(b, "silu_mul", { RAD_RANGE("M", 1, S), RAD_INT("n", Ew), RAD_STR("dtype", "bf16") },
+            st.op_en = decl_rmsnorm(b, S, E, eps, c_enorm, pe, ccat);
+            st.op_gcp = decl_copy(b, S, corr_ff_w, RAD_BF16, cg, cgu);
+            st.op_ucp = decl_copy(b, S, corr_ff_w, RAD_BF16, cup, cgu);
+            st.op_silu = mk(b, "silu_mul", { RAD_RANGE("M", 1, S), RAD_INT("n", corr_ff_w), RAD_STR("dtype", "bf16") },
                             {}, { cgu }, { cff });
-            st.op_add = add(S, zk, cd, zc);
-            RAD_ARCH_TRY(st.t_corr.declare(b, nm, S, "dfly.corrected", ki, RAD_BF16, E, zc));
-            st.op_head = mk(b, "logits_gemm",
-                            { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", Vr), RAD_INT("n_embd", E),
-                              RAD_STR("dtype", "bf16") },
-                            { head }, { zc }, { logits });
+            if (enable_lc) {
+                if (lc_slots > 0) {
+                    st.c_slot_scale_k = decl_w_alias(
+                        b, c_slot_scale, nm.f("dfly.correct_slot_scale.%lld", (long long)k),
+                        RAD_F32, { 1 }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(gtop), k);
+                    if (!st.c_slot_scale_k) return RAD_E_INVAL;
+                    st.op_slot_scale = mk(b, "mul_weight",
+                                          { RAD_RANGE("M", 1, S), RAD_INT("n", lc_rank),
+                                            RAD_STR("dtype", "bf16") },
+                                          { st.c_slot_scale_k }, { lc_low }, { lc_low });
+                    HY4_NEED(st.op_slot_scale, "mul_weight (bf16 scalar)");
+                }
+                RAD_ARCH_TRY(st.t_corr.declare(b, nm, S, "dfly.corrected", ki, RAD_BF16, lc_rank, lc_low));
+                /* Per-step add keeps lc_delta and logits live across every round of the chain;
+                 * add_f32 widens bf16 lc_delta into the f32 base_logits row slice in place. */
+                st.op_lc_add = mk(b, "add",
+                                  { RAD_RANGE("M", 1, S), RAD_INT("n", Vr), RAD_STR("dtype", "f32") },
+                                  {}, { logits, lc_delta }, { logits });
+                HY4_NEED(c_o.ok() && st.op_lc_add, "gemm_nt / add (f32 + bf16)");
+            } else {
+                st.op_add = add(S, zk, cd, zc);
+                RAD_ARCH_TRY(st.t_corr.declare(b, nm, S, "dfly.corrected", ki, RAD_BF16, E, zc));
+                st.op_head = mk(b, "logits_gemm",
+                                { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", Vr), RAD_INT("n_embd", E),
+                                  RAD_STR("dtype", "bf16") },
+                                { head }, { zc }, { logits });
+            }
             RAD_ARCH_TRY(st.t_logits.declare(b, nm, S, "dfly.logits", ki, RAD_F32, Vr, logits));
-            st.op_lcast = mk(b, "cast",
-                             { RAD_RANGE("M", 1, S), RAD_INT("n", Vr), RAD_STR("from", "f32"),
-                               RAD_STR("to", "bf16") },
-                             {}, { logits }, { lbf });
             /* Sharded, row_topk ranks this rank's columns, reports global ids and writes the pair
              * plane; the merge below overwrites cidx / cval with the global top-R. Whole, no
-             * `vocab_off` (an optional parameter present at 0 is another declaration). */
-            if (s.world > 1)
-                st.op_topk = mk(b, "row_topk",
-                                { RAD_RANGE("M", 1, S), RAD_INT("N", Vr), RAD_INT("R", R),
-                                  RAD_INT("vocab_off", g.vocab_off), RAD_STR("dtype", "bf16") },
-                                {}, { lbf }, { cidx, cval, pairs });
-            else
-                st.op_topk = mk(b, "row_topk",
-                                { RAD_RANGE("M", 1, S), RAD_INT("N", Vr), RAD_INT("R", R),
-                                  RAD_STR("dtype", "bf16") },
-                                {}, { lbf }, { cidx, cval });
+             * `vocab_off` (an optional parameter present at 0 is another declaration).
+             *
+             * cast_row_topk is that cast and row_topk in one op: it reads the f32 logits and
+             * rounds each as the cast does, so its outputs are the pair's bytes without the
+             * cast's launch or the bf16 plane. Taken where a library serves it; the pair
+             * otherwise. */
+            if (own_head && rad_op_declared(b, "cast_row_topk")) {
+                if (s.world > 1)
+                    st.op_ctopk = mk(b, "cast_row_topk",
+                                     { RAD_RANGE("M", 1, S), RAD_INT("N", Vr), RAD_INT("R", R),
+                                       RAD_INT("vocab_off", g.vocab_off), RAD_STR("dtype", "f32") },
+                                     {}, { logits }, { cidx, cval, pairs });
+                else
+                    st.op_ctopk = mk(b, "cast_row_topk",
+                                     { RAD_RANGE("M", 1, S), RAD_INT("N", Vr), RAD_INT("R", R),
+                                       RAD_STR("dtype", "f32") },
+                                     {}, { logits }, { cidx, cval });
+
+            }
+            if (!st.op_ctopk) {
+                st.op_lcast = mk(b, "cast",
+                                 { RAD_RANGE("M", 1, S), RAD_INT("n", Vr), RAD_STR("from", "f32"),
+                                   RAD_STR("to", "bf16") },
+                                 {}, { logits }, { lbf });
+                if (s.world > 1)
+                    st.op_topk = mk(b, "row_topk",
+                                    { RAD_RANGE("M", 1, S), RAD_INT("N", Vr), RAD_INT("R", R),
+                                      RAD_INT("vocab_off", g.vocab_off), RAD_STR("dtype", "bf16") },
+                                    {}, { lbf }, { cidx, cval, pairs });
+                else
+                    st.op_topk = mk(b, "row_topk",
+                                    { RAD_RANGE("M", 1, S), RAD_INT("N", Vr), RAD_INT("R", R),
+                                      RAD_STR("dtype", "bf16") },
+                                    {}, { lbf }, { cidx, cval });
+            }
             if (s.world > 1) {
                 /* Row-interleaved, so a row's pairs from every rank are adjacent, as
                  * row_topk_merge reads them. A pair of ops a step (each step's buffers live
@@ -882,24 +1336,29 @@ struct Dfly {
                                     {}, {}, { cidx });
                     HY4_NEED(st.op_csab, "iota (period)");
                 }
-                st.op_couple = mk(b, "mtp_couple_propose",
-                                  { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", s.n_vocab),
-                                    RAD_INT("round", k + 1), RAD_INT("max_rounds", depth),
-                                    RAD_F64("q_temp", q_temp) },
-                                  {}, { cidx, cval, couple_draws }, { cidx, couple_state });
+                if (q_temp == 1.0) {
+                    st.op_couple = mk(b, "mtp_couple_propose",
+                                      { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", s.n_vocab),
+                                        RAD_INT("round", k + 1), RAD_INT("max_rounds", depth) },
+                                      {}, { cidx, cval, couple_draws }, { cidx, couple_state });
+                } else {
+                    st.op_couple = mk(b, "mtp_couple_propose",
+                                      { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", s.n_vocab),
+                                        RAD_INT("round", k + 1), RAD_INT("max_rounds", depth),
+                                        RAD_F64("q_temp", q_temp) },
+                                      {}, { cidx, cval, couple_draws }, { cidx, couple_state });
+                }
                 HY4_NEED(st.op_couple, "mtp_couple_propose");
             }
             st.op_tok = decl_copy(b, S, 1, RAD_I32, cidx, tokens);
             st.op_prev = decl_copy(b, S, 1, RAD_I32, cidx, prev);
-            HY4_NEED(st.op_rowk, "iota");
-            HY4_NEED(!(block_lo && k < block_lo - 1) || st.op_rowk_lo, "iota");
-            HY4_NEED(st.op_zk && st.op_pe, "gather_rows / embed_lookup");
-            HY4_NEED(st.op_hn && st.op_en, "rmsnorm");
-            HY4_NEED(c_g.ok() && c_u.ok() && c_d.ok() && st.op_add && st.op_silu,
-                     "gemm_nt / silu_mul / add");
-            HY4_NEED(st.op_head, "logits_gemm");
-            HY4_NEED(st.op_lcast && st.op_tok && st.op_prev && st.op_gcp && st.op_ucp, "cast");
-            HY4_NEED(st.op_topk, "row_topk (bf16)");
+            HY4_NEED(k == 0 || st.op_pe, "embed_lookup");
+            HY4_NEED(st.op_en, "rmsnorm");
+            HY4_NEED(c_g.ok() && c_u.ok() && c_d.ok() && st.op_silu &&
+                         (enable_lc || (st.op_add && st.op_head)),
+                     "gemm_nt / silu_mul / add / logits_gemm");
+            HY4_NEED(st.op_tok && st.op_prev && st.op_gcp && st.op_ucp, "cast");
+            HY4_NEED(st.op_ctopk || (st.op_lcast && st.op_topk), "cast and row_topk (bf16)");
         }
         if (sabotage && !coupled) {
             op_sabotage = mk(b, "fill",
@@ -925,7 +1384,7 @@ struct Dfly {
         }
 
         RadDrafterDecl dd{};
-        dd.name = "dfly2";
+        dd.name = is_v21() ? "dfly2.1" : "dfly2";
         dd.kind = RAD_DRAFT_BLOCK;
         dd.depth = (int)depth;
         dd.proposal = tokens;
@@ -933,7 +1392,7 @@ struct Dfly {
         dd.mask_token = mask;
         /* No cache of its own, so no floor: 1 rather than 0, because the core reads a window of 0
          * after a prefix hit as "the hole never closes" and would never draft (kernels/dfly2.md
-         * §3.5). The refill this asks for ends a hit one token early, which costs one row. */
+         * sec. 3.5). The refill this asks for ends a hit one token early, which costs one row. */
         dd.window = 1;
         dd.block = block;
         RAD_ARCH_TRY(rad_declare_drafter(b, &dd));
@@ -944,6 +1403,7 @@ struct Dfly {
 
     /* A draft linear's step over `n` rows of `in` into `out`. */
     static void run(RadCtx* c, const Proj& p, rad_buf in, rad_buf out, int64_t n) {
+        if (p.product) return p.correct(c, in, out, 0, n);
         if (p.q) {
             ActQ a{};
             a.x = in;
@@ -984,20 +1444,34 @@ struct Dfly {
             RAD_ISSUE_N(c, t_anchor.op, n, src, brows(t_anchor.buf, n));
         }
         /* A */
-        RAD_ISSUE_N(c, op_embed, M, praw(batch->token_ids, RAD_I32, M), RAD_W(token), brows(emb, M));
-        t_embed.step(c, brows(emb, M), M);
-        RAD_ISSUE_N(c, op_xcopy, M, brows(emb, M), brows(x, M));
+        RAD_ISSUE_N(c, op_embed, M, praw(batch->token_ids, RAD_I32, M), RAD_W(token), brows(x, M));
+        t_embed.step(c, brows(x, M), M);
         /* B */
         RAD_ISSUE_N(c, blk == block ? op_row0 : op_row0_lo, n, brows(row0, n));
-        RAD_ISSUE_N(c, op_ea, n, brows(emb, M), brows(row0, n), brows(ea, n));
+        RAD_ISSUE_N(c, op_ea, n, brows(x, M), brows(row0, n), brows(pe, n));
         RAD_ISSUE_N(c, op_th, n, RAD_B(final_hidden), src, brows(th, n));
-        RAD_ISSUE_N(c, op_fen, n, brows(ea, n), RAD_W(f_enorm), bcol(cat, 0, E, n));
+        RAD_ISSUE_N(c, op_fen, n, brows(pe, n), RAD_W(f_enorm), bcol(cat, 0, E, n));
         RAD_ISSUE_N(c, op_fhn, n, brows(th, n), RAD_W(f_hnorm), bcol(cat, E, E, n));
         run(c, p_fuse, cat, fu, n);
-        RAD_ISSUE_N(c, op_fgate, n, brows(fu, n), RAD_W(f_gate), brows(fu, n));
-        RAD_ISSUE_N(c, op_fadd, n, brows(ea, n), brows(fu, n), brows(ea, n));
+        const rad_buf fg0 = fuse012 ? fg : fu;
+        RAD_ISSUE_N(c, op_fgate, n, brows(fu, n), RAD_W(f_gate), brows(fg0, n));
+        RAD_ISSUE_N(c, op_fadd, n, brows(pe, n), brows(fg0, n), brows(ea, n));
         t_fused.step(c, brows(ea, n), n);
         RAD_ISSUE_N(c, op_scatter, n, brows(ea, n), brows(row0, n), brows(x, M));
+        if (fuse012 && blk > 1 && op_row1) {
+            RAD_ISSUE_N(c, blk == block ? op_row1 : op_row1_lo, n, brows(row1, n));
+            RAD_ISSUE_N(c, op_e1, n, brows(x, M), brows(row1, n), brows(ea, n));
+            RAD_ISSUE_N(c, op_fgate1, n, brows(fu, n), RAD_W(f_gate1), brows(fg, n));
+            RAD_ISSUE_N(c, op_fadd1, n, brows(ea, n), brows(fg, n), brows(ea, n));
+            RAD_ISSUE_N(c, op_scatter1, n, brows(ea, n), brows(row1, n), brows(x, M));
+        }
+        if (fuse012 && blk > 2 && op_row2) {
+            RAD_ISSUE_N(c, blk == block ? op_row2 : op_row2_lo, n, brows(row2, n));
+            RAD_ISSUE_N(c, op_e2, n, brows(x, M), brows(row2, n), brows(ea, n));
+            RAD_ISSUE_N(c, op_fgate2, n, brows(fu, n), RAD_W(f_gate2), brows(fg, n));
+            RAD_ISSUE_N(c, op_fadd2, n, brows(ea, n), brows(fg, n), brows(ea, n));
+            RAD_ISSUE_N(c, op_scatter2, n, brows(ea, n), brows(row2, n), brows(x, M));
+        }
         if (op_ident) RAD_ISSUE_N(c, op_ident, n * ident_w, bcol_at(ident, 0, ident_w, 0, ident_w, n));
         /* C, D */
         const int64_t half = (L + RO) / 2;
@@ -1091,37 +1565,79 @@ struct Dfly {
         /* E */
         RAD_ISSUE_N(c, op_final, M, brows(x, M), RAD_W(out_norm), brows(z, M));
         t_final.step(c, brows(z, M), M);
-        /* F */
+        /* F. Every round's rows of z and their norm first, one launch each over rounds * n rows
+         * (D-02), round k at rows [k * n, (k + 1) * n). */
+        const int64_t RN = rounds * n;
         for (int64_t k = 0; k < rounds; ++k) {
             const Step& st = steps[(size_t)k];
-            RAD_ISSUE_N(c, blk == block ? st.op_rowk : st.op_rowk_lo, n, brows(st.rowk, n));
-            RAD_ISSUE_N(c, st.op_zk, n, brows(z, M), brows(st.rowk, n), brows(zk, n));
-            if (k == 0)
-                RAD_ISSUE_N(c, st.op_pe, n, brows(emb, M), brows(row0, n), brows(pe, n));
-            else
-                RAD_ISSUE_N(c, st.op_pe, n, brows(prev, n), RAD_W(token), brows(pe, n));
-            RAD_ISSUE_N(c, st.op_hn, n, brows(zk, n), RAD_W(c_hnorm), bcol(ccat, 0, E, n));
-            RAD_ISSUE_N(c, st.op_en, n, brows(pe, n), RAD_W(c_enorm), bcol(ccat, E, E, n));
-            run(c, c_g, ccat, cg, n);
-            run(c, c_u, ccat, cup, n);
-            RAD_ISSUE_N(c, st.op_gcp, n, brows(cg, n), bcol(cgu, 0, Ew, n));
-            RAD_ISSUE_N(c, st.op_ucp, n, brows(cup, n), bcol(cgu, Ew, Ew, n));
+            RAD_ISSUE_N(c, blk == block ? st.op_rowk : st.op_rowk_lo, n, brow_slice(rowk, k * n, n, 1));
+        }
+        RAD_ISSUE_N(c, op_zk, RN, brows(z, M), brows(rowk, RN), brows(zk, RN));
+        RAD_ISSUE_N(c, op_hn, RN, brows(zk, RN), RAD_W(c_hnorm), bcol(ccat, 0, E, RN));
+        if (own_head) {
+            run(c, draft_head, zk, head_logits, RN);
+            RAD_ISSUE_N(c, op_base_head, RN, brows(head_logits, RN), brows(logits, RN));
+        } else if (enable_lc)
+            RAD_ISSUE_N(c, op_base_head, RN, brows(zk, RN), RAD_W(head), brows(logits, RN));
+        /* gate and up read one input: where both are int8 linears of one code form they share the
+         * chain's code pair, so up reads the codes gate's quantiser has just written (the same op
+         * over the same rows) instead of writing them again. */
+        const bool up_fed = c_g.q && c_u.q && c_g.q8 && c_g.q8 == c_u.q8 && c_g.s8 == c_u.s8 &&
+                            c_g.lin.op_q && c_g.lin.form.same(c_u.lin.form);
+        /* A correction linear over round rows [r0, r0 + n) of `ccat`, into rows [0, n) of `out`. */
+        auto corr = [&](const Proj& p, int64_t r0, rad_buf out, bool codes_ready) {
+            if (p.product) return p.correct(c, ccat, out, r0, n);
+            if (!p.q) {
+                RAD_ISSUE_N(c, p.op, n, brow_slice(ccat, r0, n, 2 * E), RAD_W(p.w), brows(out, n));
+                return;
+            }
+            ActQ a{};
+            a.x = ccat;
+            a.q8 = p.q8;
+            a.s8 = p.s8;
+            if (p.q8) a.g8 = p.g8;
+            p.lin.step(c, a, out, 0, r0, n, 0, codes_ready);
+        };
+        const int64_t Vr = g.n_vocab;
+        for (int64_t k = 0; k < rounds; ++k) {
+            const Step& st = steps[(size_t)k];
+            const int64_t r0 = k * n;
+            if (k > 0) RAD_ISSUE_N(c, st.op_pe, n, brows(prev, n), RAD_W(token), brows(pe, n));
+            RAD_ISSUE_N(c, st.op_en, n, brows(pe, n), RAD_W(c_enorm), bcol_at(ccat, r0, 2 * E, E, E, n));
+            corr(c_g, r0, cg, false);
+            corr(c_u, r0, cup, up_fed);
+            RAD_ISSUE_N(c, st.op_gcp, n, brows(cg, n), bcol(cgu, 0, corr_ff_w, n));
+            RAD_ISSUE_N(c, st.op_ucp, n, brows(cup, n), bcol(cgu, corr_ff_w, corr_ff_w, n));
             RAD_ISSUE_N(c, st.op_silu, n, brows(cgu, n), brows(cff, n));
-            run(c, c_d, cff, cd, n);
-            issue_all_reduce(c, op_ar_c, cd, n, E);
-            RAD_ISSUE_N(c, st.op_add, n, brows(zk, n), brows(cd, n), brows(zc, n));
-            st.t_corr.step(c, brows(zc, n), n);
-            RAD_ISSUE_N(c, st.op_head, n, brows(zc, n), RAD_W(head), brows(logits, n));
-            st.t_logits.step(c, brows(logits, n), n);
-            RAD_ISSUE_N(c, st.op_lcast, n, brows(logits, n), brows(lbf, n));
+            RadOperand lrow = brows(logits, n);
+            if (enable_lc) {
+                run(c, c_d, cff, lc_low, n);
+                issue_all_reduce(c, op_ar_c, lc_low, n, lc_rank);
+                if (st.op_slot_scale)
+                    RAD_ISSUE_N(c, st.op_slot_scale, n, brows(lc_low, n),
+                                RAD_W(st.c_slot_scale_k), brows(lc_low, n));
+                st.t_corr.step(c, brows(lc_low, n), n);
+                run(c, c_o, lc_low, lc_delta, n);
+                lrow = brow_slice(logits, r0, n, Vr);
+                RAD_ISSUE_N(c, st.op_lc_add, n, lrow, brows(lc_delta, n), lrow);
+            } else {
+                run(c, c_d, cff, cd, n);
+                issue_all_reduce(c, op_ar_c, cd, n, E);
+                RAD_ISSUE_N(c, st.op_add, n, brow_slice(zk, r0, n, E), brows(cd, n), brows(zc, n));
+                st.t_corr.step(c, brows(zc, n), n);
+                RAD_ISSUE_N(c, st.op_head, n, brows(zc, n), RAD_W(head), lrow);
+            }
+            st.t_logits.step(c, lrow, n);
+            if (!st.op_ctopk) RAD_ISSUE_N(c, st.op_lcast, n, lrow, brows(lbf, n));
+            /* cast_row_topk reads the f32 logits where row_topk reads their bf16 copy */
+            const rad_op topk = st.op_ctopk ? st.op_ctopk : st.op_topk;
+            const RadOperand tin = st.op_ctopk ? lrow : brows(lbf, n);
             if (st.op_merge) {
-                RAD_ISSUE_N(c, st.op_topk, n, brows(lbf, n), brows(cidx, n), brows(cval, n),
-                            brows(pairs, n));
+                RAD_ISSUE_N(c, topk, n, tin, brows(cidx, n), brows(cval, n), brows(pairs, n));
                 RAD_ISSUE(c, st.op_gather, RAD_B(pairs), RAD_B(gath));
                 RAD_ISSUE_N(c, st.op_merge, n, brows(gath, n), brows(cidx, n), brows(cval, n));
             } else {
-                RAD_ISSUE_N(c, st.op_topk, n, brows(lbf, n), brows(cidx, n), brows(cval, n),
-                            RAD_NONE);
+                RAD_ISSUE_N(c, topk, n, tin, brows(cidx, n), brows(cval, n), RAD_NONE);
             }
             st.t_idx.step(c, brows(cidx, n), n);
             st.t_val.step(c, brows(cval, n), n);
@@ -1132,7 +1648,8 @@ struct Dfly {
                             brows(couple_draws, n), RAD_B(couple_state));
             }
             RAD_ISSUE_N(c, st.op_tok, n, bcol(cidx, 0, 1, n), bcol(tokens, k, 1, n));
-            RAD_ISSUE_N(c, st.op_prev, n, bcol(cidx, 0, 1, n), brows(prev, n));
+            /* The next round's embedding reads `prev`; the last round has no reader. */
+            if (k + 1 < rounds) RAD_ISSUE_N(c, st.op_prev, n, bcol(cidx, 0, 1, n), brows(prev, n));
         }
         if (op_sabotage) RAD_ISSUE_N(c, op_sabotage, n, brows(tokens, n));
         t_tokens.step(c, brows(tokens, n), n);

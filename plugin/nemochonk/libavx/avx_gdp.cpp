@@ -129,7 +129,8 @@ int gdp_parse(const RadArgs* a, int acc_at, bool verify, Gdp* g) {
     g->n = p_int(a, "householder", 0);
     g->scale = p_f32(a, "scale", 1.0f);
     g->eps = p_f32(a, "l2_eps", 1e-6f);
-    g->lower_bound = p_f32(a, "decay_lower_bound", -1e30f);
+    /* Canonical `lower_bound`, with `decay_lower_bound` kept as a compatible alias. */
+    g->lower_bound = p_f32(a, "lower_bound", p_f32(a, "decay_lower_bound", -1e30f));
     if (g->H < 1 || g->K < 1 || g->K > GDP_MAX_DIM || g->V < 1 || g->V > GDP_MAX_DIM ||
         g->n < 1 || g->n > GDP_MAX_N || !std::isfinite(g->scale) || !std::isfinite(g->eps) ||
         g->eps <= 0 || !std::isfinite(g->lower_bound) || g->lower_bound > 0.0f)

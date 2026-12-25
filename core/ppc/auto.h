@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <vector>
@@ -66,6 +67,22 @@ inline OneCheck one_check;
  * rests on an allowance needs no plan when the model loads at the start, which has the exact figure. */
 StartChoice choose_start(const std::vector<Config>& models, const StartFacts& facts, const PlanFn& plan,
                          const PlanFn& kept = {});
+/* Windows environment variable names are case-insensitive, values are not. Fold the name (ASCII
+ * only) for filters, exclusions, sorting and hashing, while hashing the value verbatim. */
+inline void fold_env_name(std::string& entry) {
+    for (char& c : entry) {
+        if (c == '=') break;
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    }
+}
+/* Folded names of the environment variables that differ between ranks, bucketed by name. */
+struct ConfigParts {
+    static constexpr int kEnvParts = 64;
+    uint64_t model = 0, sizes = 0, settings = 0, env[kEnvParts] = {};
+    bool operator==(const ConfigParts&) const = default;
+};
+ConfigParts ppc_config_parts(const Config& c, std::vector<std::string>* names);
+
 /* What a plan's figures depend on, as one number: the file's text (its api-key line left out), the
  * variables that change a server (`env`: NAME=VALUE; the listener's and this choice's own left out), and
  * `facts`, whatever else the caller knows them to depend on. */

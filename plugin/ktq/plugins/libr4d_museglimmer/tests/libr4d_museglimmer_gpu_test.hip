@@ -602,9 +602,22 @@ void test_post_and_sandwich_elem(const RadKernelInfo* k_post, const RadKernelInf
     std::printf("  [OK] muse_sandwich_norm n=%d inplace=1 chain_eq=1 ulp=(%d,%d)\n", n, usx, ush);
 }
 
+/* Guard multi-rank spin-wait AR loops against oversubscribing fewer GPUs than ranks (Issue #474).
+ * Packing several spinning ranks onto one card can exhaust hardware queues or CU wave slots and
+ * deadlock the GPU. Skip cleanly when dev_cnt < need_ranks unless explicitly overridden. */
+bool gpu_test_allow_ranks(int need_ranks, int dev_cnt, const char* what) {
+    if (dev_cnt >= need_ranks) return true;
+    const char* ov = std::getenv("KTQ_GPU_TEST_ALLOW_OVERSUBSCRIBE");
+    if (ov && std::strcmp(ov, "1") == 0) return true;
+    std::printf("  [SKIP] %s (needs %d GPUs, visible=%d; set KTQ_GPU_TEST_ALLOW_OVERSUBSCRIBE=1 to force)\n",
+                what, need_ranks, dev_cnt);
+    return false;
+}
+
 void test_ar_2rank_loopback(const RadKernelInfo* k_ar_post, const RadKernelInfo* k_ar_sw,
                            const RadKernelInfo* k_ar_post_host,
                            const RadKernelInfo* k_ar_sw_host, int dev_cnt) {
+    if (!gpu_test_allow_ranks(2, dev_cnt, "muse_ar_2rank_loopback")) return;
     const int n = 6656;
     const float post_eps = 1e-8f, pre_eps = 1e-5f, wadd = 1.0f;
     long long group_id = 7001;
@@ -816,6 +829,7 @@ void test_ar_2rank_loopback(const RadKernelInfo* k_ar_post, const RadKernelInfo*
 void test_ar_4rank_loopback(const RadKernelInfo* k_ar_post, const RadKernelInfo* k_ar_sw,
                             const RadKernelInfo* k_ar_post_host,
                             const RadKernelInfo* k_ar_sw_host, int dev_cnt) {
+    if (!gpu_test_allow_ranks(4, dev_cnt, "muse_ar_4rank_loopback")) return;
     const float post_eps = 1e-8f, pre_eps = 1e-5f, wadd = 1.0f;
     long long group_id = 8001;
     struct ShapeCase { int n; int M; };
@@ -1677,7 +1691,12 @@ void test_ar_sandwich_rot_loopback(void* dl, int dev_cnt) {
         { 4, 0, 1,  16, 4, 0, 0 },  /* TP4 _host two-shot + rot */
     };
 
+    const bool allow_2 = gpu_test_allow_ranks(2, dev_cnt, "muse_ar_sandwich_rot_2rank");
+    const bool allow_4 = gpu_test_allow_ranks(4, dev_cnt, "muse_ar_sandwich_rot_4rank");
+    if (!allow_2 && !allow_4) return;
+
     for (const ArRotCase& tc : cases) {
+        if ((tc.ws == 2 && !allow_2) || (tc.ws == 4 && !allow_4)) continue;
         const RadKernelInfo* kn = (tc.ws == 2) ? (tc.p2p ? k2p : k2h) : (tc.p2p ? k4p : k4h);
         ++group_id;
 

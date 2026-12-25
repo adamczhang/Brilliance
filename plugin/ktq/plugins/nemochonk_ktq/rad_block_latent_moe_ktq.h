@@ -614,11 +614,11 @@ struct NemoChonkMoe {
             mc.expert_mx = 1;
             return RAD_OK;
         }
-        if (!mc.expert_ktqi && !mc.expert_mx && !mc.expert_bf16) {
+        if (!mc.expert_ktqi && !mc.expert_mx && !mc.expert_bf16 && !mc.expert_heph) {
             char en[256] = {};
             rad_enc_format(&e, en, sizeof en);
             fprintf(stderr, "radiance: nemochonk_ktq: '%s' is %s; routed experts must be "
-                            "ktqi, ragged ktqi, OCP MXFP4, or BF16\n", pn, en);
+                            "ktqi, ragged ktqi, heph, OCP MXFP4, or BF16\n", pn, en);
             return RAD_E_DTYPE;
         }
         return RAD_OK;
@@ -776,7 +776,8 @@ struct NemoChonkMoe {
         } else {
             RAD_ARCH_TRY(probe(b, nm, g, l, s, cfg, pre, &ms));
         }
-        if (!ms.cfg.expert_ktqi && !ms.cfg.expert_mx && !ms.cfg.expert_bf16 && !ms.cfg.expert_ragged)
+        if (!ms.cfg.expert_ktqi && !ms.cfg.expert_mx && !ms.cfg.expert_bf16 && !ms.cfg.expert_ragged &&
+            !ms.cfg.expert_heph)
             return RAD_E_DTYPE;
         if (ms.cfg.expert_bf16 && !w.moe.eff.x) {
             fprintf(stderr, "radiance: layer %d: plain bf16 routed experts require Wire::moe.eff.x\n", l);
@@ -784,13 +785,13 @@ struct NemoChonkMoe {
         }
 
         const Geom gl = mistrallarge5_expert_geom(g, s.latent);
-        has_lat_q = (ms.cfg.expert_mx != 0);
+        has_lat_q = ms.cfg.expert_mx || ms.cfg.expert_heph;   /* HEPH: the same activations */
         if (has_lat_q) {
             const bool lat_ok = w.lat.q && w.lat.s && w.lat.group == RAD_MX_GROUP && w.lat.ue8m0 &&
                                 !w.lat.q8_fed && w.moe.eff.q && w.moe.eff.s &&
                                 w.moe.eff.group == RAD_MX_GROUP && w.moe.eff.ue8m0;
             if (!lat_ok) {
-                fprintf(stderr, "radiance: layer %d: MXFP4 routed experts require Wire::lat.{q,s} "
+                fprintf(stderr, "radiance: layer %d: MXFP4 and HEPH routed experts require Wire::lat.{q,s} "
                                 "and Wire::moe.eff.{q,s}\n", l);
                 return RAD_E_INVAL;
             }
@@ -1205,7 +1206,7 @@ struct NemoChonkMoe {
             fc1.step(c, w.shortcut, w.lat.x, T);
             tap_n = std::min<int64_t>(T, lat_tap_target - lat_tap_written);
             if (tap_n > 0) lat_tap_capture_lat(c, tap_n);
-            const bool skip_lat_q = moe.use_mx_up_relu2(T) &&
+            const bool skip_lat_q = (moe.use_mx_up_relu2(T) || moe.heph_up_reads_x(T)) &&
                                     (!batch || !(batch->ckpt_cut > 0 && batch->ckpt_cut < T && batch->ckpt_cu));
             if (has_lat_q && !skip_lat_q) lat_q.step(c, T);
         } else {
@@ -1277,7 +1278,7 @@ struct NemoChonkMoe {
 
 private:
     void step_fc1(RadCtx* c, const RadBatch* batch, int64_t T) const {
-        const bool skip_lat_q = moe.use_mx_up_relu2(T) &&
+        const bool skip_lat_q = (moe.use_mx_up_relu2(T) || moe.heph_up_reads_x(T)) &&
                                 (!batch || !(batch->ckpt_cut > 0 && batch->ckpt_cut < T && batch->ckpt_cu));
         if (has_lat_q && !skip_lat_q && op_fc1_qfp8 && T <= fc1_qfp8_rows) {
             RAD_ISSUE_N(c, op_fc1_qfp8, T,
@@ -1392,7 +1393,7 @@ private:
             fc1.step(c, w.shortcut, w.lat.x, T);
             tap_n = std::min<int64_t>(T, lat_tap_target - lat_tap_written);
             if (tap_n > 0) lat_tap_capture_lat(c, tap_n);
-            const bool skip_lat_q = moe.use_mx_up_relu2(T) &&
+            const bool skip_lat_q = (moe.use_mx_up_relu2(T) || moe.heph_up_reads_x(T)) &&
                                     (!batch || !(batch->ckpt_cut > 0 && batch->ckpt_cut < T && batch->ckpt_cu));
             if (has_lat_q && !skip_lat_q) lat_q.step(c, T);
         } else {

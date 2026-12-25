@@ -232,6 +232,11 @@ struct KVPoolBinding {
 /* The KV stage's driver (kvstream/stage.cpp), declared here for Ctx::tape_kv_stage. */
 int kvstage_run(Ctx* c, int group, int layer, bool after);
 
+#if defined(_WIN32)
+// One per-rank window, charged to the VRAM plan before sizing KV.
+constexpr int64_t vision_window_bytes = 32ll << 20;
+#endif
+
 struct CtxDesc {
     Program*        program     = nullptr;
     int             rank        = 0;
@@ -261,6 +266,7 @@ struct CtxDesc {
     Registry*       registry    = nullptr;
 #if defined(_WIN32)
     /* Private TP1 only. Borrowed through init. A claim consumes it even on failure. */
+    bool stage_vision = false;
     brl::brt::CardTables* card_tables = nullptr;
 #endif
 };
@@ -1008,6 +1014,9 @@ private:
     /* A lane issued a scratch user and the other lane has not been joined behind it since. Keeps
      * two lanes off the shared region at once; lane_join clears its `from` side. See the scratch
      * block in Ctx::issue. */
+#if defined(_WIN32)
+    void* vision_window_ = nullptr;
+#endif
     bool      scratch_open_[2]    = { false, false };
     bool      scratch_join_warned_ = false;
     /* Where in its region the next scratch user starts. Consecutive users get consecutive slices,

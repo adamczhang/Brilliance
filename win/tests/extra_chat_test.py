@@ -34,7 +34,7 @@ class ExtraChat(unittest.TestCase):
         (self.root / "downloads").mkdir()
         command = [sys.executable, "-B", "-u", str(HERE / "extra_chat_acp_fixture.py")]
         for guard in (patch("dashboard.goose_command", return_value=command),
-                      patch("dashboard.verified_full_goose_cli", return_value=None),
+                      patch("dashboard.GooseCli.find", return_value=None),
                       patch("dashboard.windows_adapters", return_value=[]),
                       patch("goose_settings.GooseKeyring", side_effect=AssertionError("No keyring")),
                       patch("dashboard.Dashboard.read_engine", side_effect=AssertionError("No engine"))):

@@ -34,11 +34,12 @@ models:
     kv-cache-dtype: fp8
     num-speculative-tokens: 5
     draft-coupling: on
-    # DSpark proposes five. Verify three per step.
+    # DSpark proposes five. Adapt the sampled prefix and verify three for greedy requests.
     draft-depth: adaptive
-    draft-depth-stop: 0
-    draft-depth-min: 3
-    draft-depth-max: 3
+    draft-depth-stop: 0.55
+    draft-depth-lawless: 3
+    draft-depth-min: 1
+    draft-depth-max: 5
     draft-verify: traversal
     draft-hybrid: on
     draft-suffix: on

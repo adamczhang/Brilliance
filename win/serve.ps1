@@ -737,6 +737,25 @@ function Assert-ServiceCode($code) {
   $issues = @(Get-ServicePathIssues $code.Trees $code.Folders)
   if ($issues.Count) { throw "refusing to register the service: $(Format-ServiceIssues $issues)" }
 }
+# The service's Environment MultiString, in Set-RunEnv's order of precedence: the shell's
+# BRILLIANCE_HF_CACHE ($hfCache, a LocalSystem service has none of this shell's variables of its own),
+# then the profile's lines and -Env ($envSet), then $serverEnv (-Ppc, RADIANCE_HOME, listener, ...).
+# Names are unique case-insensitively; a $null in $serverEnv masks a lower value (console Set-RunEnv
+# removes it for radiance), and a masked or empty value is omitted rather than written as NAME=.
+function Get-ServiceEnvList($envSet, [string[]]$envOrder, $serverEnv, [string]$mask, [string]$hfCache) {
+  $map = [System.Collections.Specialized.OrderedDictionary]::new([StringComparer]::OrdinalIgnoreCase)
+  # Keep the card mask first in the printed install command. Assign its final value last.
+  $map['HIP_VISIBLE_DEVICES'] = $null
+  if ($hfCache) { $map['BRILLIANCE_HF_CACHE'] = $hfCache }
+  foreach ($n in $envOrder) { $map[$n] = $envSet[$n] }
+  foreach ($n in $serverEnv.Keys) { $map[$n] = $serverEnv[$n] }
+  $map['HIP_VISIBLE_DEVICES'] = $mask
+  $out = New-Object System.Collections.Generic.List[string]
+  foreach ($n in @($map.Keys)) {
+    if ($null -ne $map[$n] -and "$($map[$n])" -ne '') { $out.Add("$n=$($map[$n])") }
+  }
+  return $out.ToArray()
+}
 # A service that is registered already: the same check, on what the SCM has for it.
 function Get-InstalledServiceIssues([string]$key, [string]$configDir) {
   $reg = Get-ItemProperty -LiteralPath $key
@@ -2441,10 +2460,14 @@ if ($Install) {
     }
     throw "a service $Name is installed already: remove it first (.\serve.ps1 $Profile -Uninstall$(if ($PSBoundParameters.ContainsKey('Name')) { " -Name $Name" }))"
   }
-  # The plugin homes the service will have: set for it, else the machine's, else the package's own.
-  $svcHomes = @($serverEnv['RADIANCE_HOME'], $envSet['RADIANCE_HOME'], [Environment]::GetEnvironmentVariable('RADIANCE_HOME', 'Machine')) |
-    Where-Object { $_ } | Select-Object -First 1
-  $svcHomes = @(if ($svcHomes) { $svcHomes -split ';' } elseif (-not $env:RADIANCE_HOME) { $activation.Homes })
+  # The service's environment (cards, model store, profile/-Env lines and -Listen/-Port/-ApiKey/-Ppc/
+  # RADIANCE_HOME), deduplicated in Set-RunEnv's precedence order. Computed first so the ACL check
+  # below covers the RADIANCE_HOME the service will actually run with: set for it, else the
+  # machine's, else the package's own.
+  $svcEnv = @(Get-ServiceEnvList $envSet $envOrder $serverEnv $mask $env:BRILLIANCE_HF_CACHE)
+  $svcHomeEntry = @($svcEnv | Where-Object { $_ -like 'RADIANCE_HOME=*' }) | Select-Object -First 1
+  $svcHomeVal = $(if ($svcHomeEntry) { $svcHomeEntry.Substring(14) } else { [Environment]::GetEnvironmentVariable('RADIANCE_HOME', 'Machine') })
+  $svcHomes = @(if ($svcHomeVal) { $svcHomeVal -split ';' } elseif (-not $env:RADIANCE_HOME) { $activation.Homes })
   $svcCode = Get-ServiceCode $exePath $svcHomes
   foreach ($recording in $expertFiles) { $svcCode.Trees += $recording.Path }
   if ($WhatIf) {
@@ -2480,16 +2503,6 @@ if ($Install) {
   }
   $srv = @{ host = $view.Host; port = $view.Port }
   if ($fromSettings.Count) { Write-Host "serve: the service takes these as this start would ($settingsFile and the environment), into its own environment: $($fromSettings -join '; ')" }
-
-  # The service's own environment: the cards, and where a repo-id model is fetched to (a LocalSystem
-  # service has none of this user's variables, and its own %LOCALAPPDATA% is on C:).
-  $svcEnv = New-Object System.Collections.Generic.List[string]
-  if ($mask) { $svcEnv.Add("HIP_VISIBLE_DEVICES=$mask") }
-  if ($env:BRILLIANCE_HF_CACHE -and -not $envSet.ContainsKey('BRILLIANCE_HF_CACHE')) { $svcEnv.Add("BRILLIANCE_HF_CACHE=$env:BRILLIANCE_HF_CACHE") }
-  # The profile's `# brilliance-env:` lines and -Env (ENVIRONMENT above).
-  foreach ($n in $envOrder) { $svcEnv.Add("$n=$($envSet[$n])") }
-  # -Listen, -Port and -ApiKey, which radiance's reader applies over the YAML's server: block.
-  foreach ($n in $serverEnv.Keys) { if ($serverEnv[$n]) { $svcEnv.Add("$n=$($serverEnv[$n])") } }
 
   $svcYaml = Join-Path $svcDir "$Name.yaml"
   $svcLog = if ($Log) { [IO.Path]::GetFullPath($Log) } else { Join-Path $svcDir "$Name.log" }
@@ -2542,7 +2555,7 @@ if ($Install) {
     Add-Note "the service's environment (not secret: readable by local users)"
     Add-Ps "Set-ItemProperty -LiteralPath $(Quote-Ps $regKey) -Name Environment -Type MultiString -Value @($shownEnv)" {
       param($d) Set-ItemProperty -LiteralPath $d.Key -Name Environment -Type MultiString -Value $d.Env
-    } @{ Key = $regKey; Env = [string[]]$svcEnv.ToArray() }
+    } @{ Key = $regKey; Env = [string[]]$svcEnv }
   }
   Add-Native $scExe "qfailure $Name"
 
@@ -2606,7 +2619,9 @@ if ($estimating) {
     # retained before the wait. A missing exit code would turn a refusal into exit 0.
     try { $null = $child.Handle } catch { }  # still wait for a child that exited immediately
   } finally { Restore-RunEnv }
-  if (-not $child.WaitForExit(90000)) {
+  # On first use Windows can spend over two minutes loading the packaged
+  # plugins. Keep the companion, browser and native walkthrough waits longer.
+  if (-not $child.WaitForExit(240000)) {
     Write-Host "serve: GPU memory estimation timed out; requesting Ctrl-Break (PID $($child.Id))."
     try {
       & (Join-Path $PSScriptRoot 'tools\stop-server.ps1') -ProcessId $child.Id -Exe $exePath -WaitS 15

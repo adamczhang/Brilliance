@@ -363,6 +363,10 @@ if(RAD_PYTHON3)
   add_test(NAME pipe_proxy_test
            COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/pipe_proxy_test.py)
   set_tests_properties(pipe_proxy_test PROPERTIES LABELS unit TIMEOUT 60)
+  foreach(test goose_memory_test goose_tutorial_test goose_native_mcp_test goose_cron_test goose_native_scheduler_test goose_schedule_cancel_test)
+    add_test(NAME ${test} COMMAND ${RAD_PYTHON3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/${test}.py)
+    set_tests_properties(${test} PROPERTIES LABELS unit TIMEOUT 120)
+  endforeach()
   # Mock ACP sessions and a single-use Windows launch grant, without DSH.
   add_test(NAME goose_computer_use_test COMMAND ${RAD_PYTHON3} -B ${CMAKE_CURRENT_SOURCE_DIR}/goose_computer_use_test.py)
   set_tests_properties(goose_computer_use_test PROPERTIES LABELS unit TIMEOUT 120)

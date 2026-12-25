@@ -25,6 +25,7 @@
 #include "r4d_fp8_wmma.h"
 #include "r4d_chain.h"
 #include "r4d_emit.h"
+#include "r4d_fwht.h"
 #include "r4d_iqr.h"
 
 #include <algorithm>
@@ -757,7 +758,25 @@ enum { LG_X = 0, LG_W, LG_Y };
  * The weight arrives as [n_vocab][r4d_lm::lm_row_bytes(n_embd)]: int8 codes, the row's bf16
  * scales in its tail, then the 16-byte alignment pad (see r4d_rad_layout_i8_logits).
  */
-extern "C" int r4d_rad_logits_gemm_i8(const RadArgs* a, RadStream s) {
+// The weight scale already contains 1/128. One wave transforms a group
+// once, before the existing matvec or WMMA path reuses it across the vocab.
+static __global__ void lm_fwht128(const uint16_t* x, uint16_t* out, long long ld, int groups) {
+    const int lane = threadIdx.x;
+    const int row = blockIdx.x / groups, col = (blockIdx.x % groups) * 128 + lane * 4;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = bf16_to_f32(x[row * ld + col + i]);
+    r4d_fwht_wave<128>(v, lane);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) out[(long long)blockIdx.x * 128 + lane * 4 + i] = f32_to_bf16(v[i]);
+}
+
+extern "C" int64_t r4d_rad_logits_gemm_i8h_scratch(const RadArgs* a) {
+    const long long m = r4d_geti_or(a, "M", 0), k = r4d_geti_or(a, "n_embd", 0);
+    return m > 0 && k > 0 && k <= INT32_MAX && m <= INT32_MAX / (k / 128 + 1) ? m * k * 2 : 0;
+}
+
+static int lm_i8(const RadArgs* a, RadStream s, bool rotate) {
     const RadTensor* x = r4d_opt(a, LG_X);
     const RadTensor* w = r4d_opt(a, LG_W);
     const RadTensor* y = r4d_opt(a, LG_Y);
@@ -787,10 +806,25 @@ extern "C" int r4d_rad_logits_gemm_i8(const RadArgs* a, RadStream s) {
 
     /* The chained form at decode heights, where the row resolved with `chain`. */
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    long long input = r4d_addr(x);
+    if (rotate) {
+        const int64_t bytes = r4d_rad_logits_gemm_i8h_scratch(a);
+        if (bytes <= 0 || bytes / 2 / n_embd < M || !a->scratch || (int64_t)a->scratch_bytes < bytes)
+            return R4D_NO(RAD_E_SCRATCH);
+        if (!r4d_aligned(a->scratch, 16)) return R4D_NO(RAD_E_ALIGN);
+        const int groups = (int)(n_embd / 128);
+        const int rc = r4d_emit(s, lm_fwht128, dim3((uint32_t)(M * groups)), dim3(32), 0,
+                                (const uint16_t*)x->data, (uint16_t*)a->scratch, x_ld, groups);
+        if (rc != RAD_OK) return rc;
+        input = (long long)(uintptr_t)a->scratch;
+    }
     return logits_gemm_8<>(
-               r4d_addr(x), r4d_addr(w), r4d_addr(y), (int)M, (int)n_embd, (int)n_vocab,
-               (int)x_ld, (int)y_ld, (int)stride, (long long)(uintptr_t)s, ch) == 0 ? RAD_OK : RAD_E_DEVICE;
+               input, r4d_addr(w), r4d_addr(y), (int)M, (int)n_embd, (int)n_vocab,
+               (int)(rotate ? n_embd : x_ld), (int)y_ld, (int)stride, (long long)(uintptr_t)s, ch) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
+
+extern "C" int r4d_rad_logits_gemm_i8(const RadArgs* a, RadStream s) { return lm_i8(a, s, false); }
+extern "C" int r4d_rad_logits_gemm_i8h(const RadArgs* a, RadStream s) { return lm_i8(a, s, true); }
 
 /* An IQR head (r4d_iqr.h's lm form): the int8 head's kernels with each sixteen codes read at their
  * width and looked up in the row form's table (lm_codes16), so the arithmetic is the int8 head's

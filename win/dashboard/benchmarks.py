@@ -140,6 +140,7 @@ class Benchmarks:
         self.app = app
         self.package = package
         self.root = app.user / "dashboard/benchmarks"
+        self.local_worker = None
 
     def directory(self, run_id):
         if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
@@ -231,8 +232,13 @@ class Benchmarks:
                                 "model": None, "has_result": False, "can_cancel": False})
         return sorted(records, key=lambda item: item["created"], reverse=True)
 
+    def local_running(self):
+        # Keep the actual process handle. Stale records and jobs owned by
+        # an external scheduler must never prevent this Desktop from quitting.
+        return self.local_worker is not None and self.local_worker.poll() is None
+
     def active(self):
-        return any(item["phase"] in ACTIVE for item in self.runs(active_only=True))
+        return self.local_running() or any(item["phase"] in ACTIVE for item in self.runs(active_only=True))
 
     def listing(self):
         try:
@@ -335,6 +341,7 @@ class Benchmarks:
                     with (folder / "worker.log").open("wb") as log:
                         process = subprocess.Popen(worker, cwd=folder, stdin=subprocess.DEVNULL, stdout=log,
                                                    stderr=log, creationflags=NO_WINDOW)
+                    self.local_worker = process
                     config["pid"] = process.pid
                 store_json(folder / "run.json", config)
             except (OSError, ValueError, subprocess.TimeoutExpired) as error:

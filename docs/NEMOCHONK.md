@@ -3,8 +3,9 @@
 ## Recommended Nano 95B-A7B Preview
 
 For one 32 GiB RDNA4 card choose [Nano IQ2R-XL with DFlash2](#nano-iq2r-xl-with-dflash2).
-For two 32 GiB RDNA4 cards we recommend [Nano H385 with MTP](#nano-ktq-h385).
-For four, choose [pruned Flash](#pruned-flash-422b-with-pictures). Both accept pictures.
+For two 32 GiB RDNA4 cards we recommend [Nano M382 with MTP](#nano-ktq-v1-next-m382).
+To run the same Nano M382 file on four cards, use `nemochonk-nano-ktq-next-m382-4card`.
+[Pruned Flash](#pruned-flash-422b-with-pictures) is a separate four-card model. All three accept pictures.
 
 For Nano IQ8R on two cards, choose `nemochonk-nano-2card` in Models.
 The profile fetches `nemochonk-nano-iq8r.rad` (55.15 GiB)
@@ -76,6 +77,35 @@ one session, exact TP exchanges and BF16 KV. Choose the `-mtp` variant for
 drafting with the model’s built-in head. The base name disables
 drafting. The two variants share one download. If you need to compare outputs,
 keep the prompt and sampling settings fixed. Generated text can differ.
+
+### Nano KTQ V1-Next M382
+
+[Download M382](https://huggingface.co/ktquant/nemochonk-nano-95B-a7b-preview-ktq/tree/9974d467bb246b76f7f2783e1abf1f70a88e7268/v1-next)
+with either command. Both profiles use the same 50.56 GiB file.
+
+```powershell
+.\serve.ps1 nemochonk-nano-ktq-next-m382-2card -Fetch
+.\serve.ps1 nemochonk-nano-ktq-next-m382-4card -Fetch
+```
+
+M382 needs the HEPH decoder in this build. Older KTQ packages cannot read
+these routed experts. Keep `libr4d_heph` first if you edit the kernel list.
+The two-card profile splits each expert across the cards. The four-card
+profile assigns whole experts to cards. Both use FP8 KV, MTP and a Pixtral
+tower in system RAM for pictures, with up to eight sessions sharing the cache.
+The two-card profile compresses large transfers with WHT6. Use
+`tp-wire: exact` to avoid that additional quantization.
+
+The default keeps the MTP draft head's core cache in BF16 and the main
+cache in FP8. To use FP8 for both, change the existing model option line
+in a copy of the two-card profile. Keep the expert split and activation setting.
+
+```yaml
+    plugin-options: {nemochonk_ktq: {expert-split: width, mtp-kv-fp8: true}, ktqi: {moe-h-a8: on}}
+```
+
+This can free cache space and change how often the main model accepts a draft.
+Set `mtp-kv-fp8` to `false` or omit it to restore the default.
 
 ### Nano KTQ H385
 
@@ -196,7 +226,60 @@ To run the IQ8R file with drafting:
 .\serve.ps1 nemochonk-flash-4card-mtp -Fetch -Bus 3,6,9,32
 ```
 
+### Flash startup and picture follow-ups
+
+Windows error 1455 means a request for committed memory failed. The RAM left
+in the plan is a physical memory estimate. Windows can charge device memory
+against the commit limit as well. With one process per card, look for
+`planned Windows commit` in the startup log. It compares the pools and
+staging across all ranks with the available system commit before allocation.
+In Task Manager, open **Performance → Memory → Committed**. Subtract the
+first number from the second to see how much more Windows can commit.
+The page file contributes to the limit even when it shows zero bytes in use.
+Leave room for temporary allocations during startup and for other applications.
+
+One user loaded the full Flash IQ3R-S with vision in RAM and one 512K slot
+on four 32 GiB cards. Committed rose from 28 to 271 GB. The log showed
+123.40 GiB pinned and 29.95 GiB per card, about 243 GiB combined. With a
+288 GB limit, some starts failed. Adding 64 GiB of page file space raised
+the limit to 352 GB and the user reported repeated successful starts.
+This was a custom configuration. A successful start alone does not test
+a 512K prompt.
+
+If commit is tight, close other applications, shorten the context, reduce
+the session count or allow Windows to grow the page file on a drive with
+space. A larger page file cannot supply physical RAM for a pinned staging
+window. If the loader cannot pin a staging window, compare the available
+RAM and commit readings at the failure. That error alone cannot tell you
+which limit was reached.
+
+On a failed start, Desktop includes errors from the ends of the per-card
+logs in the startup log. A message from `server.rank2.log`, for example,
+can explain why the main log only says “out of memory.” Save the main log
+and all rank logs before retrying. If you use `serve.ps1 -Background`,
+give each attempt a different `-Log` name, such as `flash-01.log` and
+`flash-02.log`. Each card's log uses the same base name.
+
+Follow-ups can encode the picture again if only part of it fits in the
+reusable prefix. To compare `prefix-resume: exact` with `nearest`, use the
+same picture, template and messages in a fresh session for each setting.
+Check the changes in `encode_items` and `encode_ns` as well as time to
+first token. Nearest can change the result relative to a fresh prefill.
+
+For example, on a 2,048-token grid, `exact` can resume an 8,579-token
+prompt at 8,192. With 16-token blocks, `nearest` normally skips a tail
+snapshot at 8,576 because it saves only 384 tokens, below the 512-token
+threshold. If a whole additional picture fits by 8,560, Brilliance now
+keeps a snapshot there, leaving a block for the assistant prompt to change.
+Reuse still requires a matching prefix and a retained snapshot. A new
+copy of the picture in the next message needs a new encode.
+
 ## Converting a Nano release yourself
+
+When writing a new file with `--reuse`, the converter recognizes the older
+Mesh `mtp.mtp.blk.*` names if the corresponding `mtp.blk.*` weight is
+absent. Current names take precedence. In-place updates require exact names.
+
 
 You can convert Mistral's native Nano release, or a fine-tune in the same layout, with
 the package's `bin\rad-convert.exe`. Conversion uses the CPU only. The release ships

@@ -11,6 +11,14 @@ See [upstream discussion](https://codeberg.org/StillDeadcode/radiance/issues/138
 `bbf93b222d9ca589f8c5242030ef29cf65c3dfa1`. Nano H385 uses the separate
 [keptn KTQ architecture](../ktq/UPSTREAM.md). Both use this project's device kernels.
 
+## Shared kernels, 2026-12-24
+
+Keep the stock sparse attention output quantizer in the reference and AVX
+implementations for groups of 128 and 256. The Nano device row writes only
+the main output and refuses fused requests. Keep the graph's separate quantizer.
+The GDP kernels accept KTQ's `lower_bound` and Nano's `decay_lower_bound` with
+the former taking precedence. The Nano graph still emits its original key.
+
 ## Native Nano vision, 2026-12-23
 
 The Windows plugin uses [Radiance 2.13.0](https://codeberg.org/StillDeadcode/radiance/commit/fdf733d9307ee462d1ac270973b7b7c18fde8609)

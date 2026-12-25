@@ -1009,7 +1009,7 @@ HttpResponse dashboard_page() {
     /* Brilliance: a link to the terms of use (GET /terms, terms.cpp) in the page's corner, added
      * here rather than in dashboard/'s sources, so the generated page stays upstream's. */
     if (const size_t at = r.body.rfind("</body>"); at != std::string::npos)
-        r.body.insert(at, "<a href=\"/terms\" style=\"position:fixed;right:10px;bottom:6px;"
+        r.body.insert(at, "<a href=\"/terms\" style=\"position:fixed;right:28px;bottom:6px;"
                           "z-index:30;font:12px/1.5 system-ui,sans-serif;color:#8a8f98\">"
                           "Terms of use</a>");
     /* No caching: the page must match the binary's /stats shape, and a stale copy shows only

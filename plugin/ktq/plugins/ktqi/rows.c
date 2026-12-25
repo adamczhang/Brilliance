@@ -29,6 +29,7 @@
 #include "embed_ktqi.h"
 #include "embed_tq.h"
 #include "embed_packed.h"
+#include "embed_eblock.h"
 #include "ktqi_moe.h"
 #include "ktqi_dev.h"
 #include "ktqi_a8_dev.h"
@@ -596,6 +597,16 @@ static const RadKernelInfo k_rows[] = {
         .constraints = NULL, .n_constraints = 0,
         .launch = embed_packed_host_launch, .layout = embed_packed_layout, .opd_shape = embed_packed_shape,
     },
+    {
+        .name = "host_embed_lookup_eblock", .op = EMBED_EBLOCK_OP, .family = "vocab",
+        .computes = "lossless block-packed BF16 host lookup (ktq_eblock), read in place, every block checked",
+        .shape = "n_embd a multiple of 16 in 48..1024; negative id writes zero row, id >= n_vocab fails",
+        .dtypes = "i32/i64 tokens, u11 codes, u8 header, u8 exc, bf16/f32 x, optional i32 ahead",
+        .domain = RAD_DOMAIN_HOST, .priority = 50,
+        .constraints = NULL, .n_constraints = 0,
+        .init = embed_eblock_init, .fini = embed_eblock_fini,
+        .launch = embed_eblock_host_launch, .layout = embed_eblock_layout, .opd_shape = embed_eblock_shape,
+    },
 };
 
 #ifndef KTQI_BUILD_TARGET
@@ -656,6 +667,7 @@ int rad_plugin_open(void) {
 
 static const char* const k_opt_h_a8_vals[] = { "auto", "on", "off" };
 static const char* const k_opt_mode_vals[] = { "auto", "f16", "dot", "i8" };
+static const char* const k_opt_place_vals[] = { "auto", "disk", "ram" };
 static const char* const k_opt_ksn_vals[]  = { "auto", "1", "2", "4", "8" };
 
 static const RadOptionSpec k_options[] = {
@@ -669,6 +681,9 @@ static const RadOptionSpec k_options[] = {
       "MoE decode K-split slice count (auto selects by workgroups and K)" },
     { "moe-shared-suh", RAD_OPT_ENUM, "auto", k_opt_h_a8_vals, 3,
       "auto-detect layer-shared suh == suh1 on MoE I8 prefill (auto follows KTQI_MOE_SHARED_SUH)" },
+    { "engram-placement", RAD_OPT_ENUM, "auto", k_opt_place_vals, 3,
+      "packed n-gram table (ktq_eblock) uses the mapped container on Windows (disk), "
+      "auto follows RADIANCE_KTQ_EBLOCK_PLACEMENT, default disk" },
 };
 
 int rad_plugin_option_count(void) { return (int)(sizeof k_options / sizeof k_options[0]); }
@@ -676,7 +691,7 @@ const RadOptionSpec* rad_plugin_option_at(int i) {
     return (i < 0 || i >= rad_plugin_option_count()) ? NULL : &k_options[i];
 }
 
-int                rad_kernel_schema_count(void) { return ktqi_schema_count() + 5 + ktqi_moe_schema_count() + 1; }
+int                rad_kernel_schema_count(void) { return ktqi_schema_count() + 5 + ktqi_moe_schema_count() + 2; }
 const RadOpSchema* rad_kernel_schema_at(int i) {
     const int n = ktqi_schema_count();
     const int nm = ktqi_moe_schema_count();
@@ -688,6 +703,7 @@ const RadOpSchema* rad_kernel_schema_at(int i) {
     if (i == n + 4) return embed_packed_schema();
     if (i < n + 5 + nm) return ktqi_moe_schema_at(i - n - 5);
     if (i == n + 5 + nm) return ktqi_moe_dnrkg_schema();
+    if (i == n + 6 + nm) return embed_eblock_schema();
     return 0;
 }
 int                rad_kernel_count(void) { return (int)(sizeof k_rows / sizeof k_rows[0]); }
@@ -697,7 +713,6 @@ const RadKernelInfo* rad_kernel_at(int i) { return i >= 0 && i < rad_kernel_coun
 void rad_plugin_freed(const void* base, int64_t bytes) {
     ktqi_nt_freed(base, bytes);
     ktqi_a8_freed(base, bytes);
-    ktqi_moe_ssuh_bump_gen();
     ktqi_moe_ssuh_freed(base, bytes);
 }
 

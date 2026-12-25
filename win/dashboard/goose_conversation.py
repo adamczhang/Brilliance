@@ -59,10 +59,11 @@ def inventory(stores, store_id):
     db = checked_path(stores.store(store_id), "data", "sessions", "sessions.db")
     if not db.is_file():
         return set()
-    for suffix in ("-wal", "-shm"):
+    for suffix in ("-wal", "-shm", "-journal"):
         checked_path(db.parent, db.name + suffix)
     try:
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
+            connection.execute("PRAGMA trusted_schema=OFF")
             return {identifier for identifier, in connection.execute("SELECT id FROM sessions")}
     except sqlite3.Error as error:
         raise GooseError("Could not verify native session ownership. Reopen the chat and try again.") from error
@@ -373,6 +374,10 @@ class Conversation:
             with saved_binding(self.chat, chat_id) as (record, _):
                 record, locator = self.source(record, body)
                 with self.chat.stores.bind(workspace_id=record.get("workspace_id")):
+                    # A detached fork opens saved extensions before the new chat
+                    # can run its own path migration. The source store is leased.
+                    self.chat.settings.extensions.migrate_session(
+                        self.chat.stores.store(locator.store_id), locator.session_id)
                     with self.chat.store_client(locator.store_id, max_frame=FRAME_LIMIT,
                                                 branch_local=record.get("local", True)) as acp:
                         return self.perform(acp, record, locator, body, commit)

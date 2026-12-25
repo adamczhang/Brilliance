@@ -36,6 +36,21 @@ class Cache {
     static constexpr size_t max_entries = 128;
 
     static bool eligible(const mm::Item& it, const RadEncoderDecl& e) {
+        if (muse_grid(it)) {
+            return !it.encoded && !it.cancelled.load(std::memory_order_acquire) && !it.seg_done &&
+                e.modalities == (RAD_MM_IMAGE | RAD_MM_VIDEO) && !e.span_rows && e.out &&
+                !e.n_aux && !e.align_dim && !e.bound_dim && e.patch_dim == it.patch_dim &&
+                e.merge == 4 && e.n_embd > 0 && e.n_embd <= 65536 &&
+                it.grid_t == 1 && it.n_seg == 1 && it.grid_h > 0 && it.grid_w > 0 &&
+                it.grid_h <= 65536 && it.grid_w <= 65536 && !(it.grid_h % 2 || it.grid_w % 2) &&
+                it.n_patch == (int64_t)it.grid_h * it.grid_w && it.n_patch <= e.max_patches &&
+                it.pixels.size() == (size_t)(it.n_patch * it.patch_dim) &&
+                it.rows_h == it.grid_h / 2 && it.rows_w == it.grid_w / 2 &&
+                it.seg_rows == (int64_t)it.rows_h * it.rows_w && it.patch_raster &&
+                !it.rope_1d && !it.seg_prefix && !it.prefix_at_origin && !it.valid &&
+                !it.chunk_read && !it.chunk_staged && it.segments.empty() &&
+                it.aux_embd.empty() && it.span_rows.empty();
+        }
         return !it.encoded && !it.cancelled.load(std::memory_order_acquire) && !it.seg_done &&
             e.modalities == RAD_MM_IMAGE && e.span_rows && e.out && e.n_aux == 0 &&
             e.patch_dim == 592 && e.merge == 9 && e.n_embd > 0 && e.n_embd <= 65536 &&
@@ -79,6 +94,7 @@ public:
         p->expires = now + std::chrono::minutes(30);
         entries_.splice(entries_.begin(), entries_, p);
         std::vector<uint16_t>().swap(ip->pixels);
+        ip->hold.reset();
         ip->seg_done = 1;
         ip->encoded = true;
         return true;
@@ -90,7 +106,7 @@ public:
         auto* tag = std::get_deleter<Tag>(ip);
         if (!enabled() || !tag || !ip || !eligible(*ip, enc)) return;
         auto& it = *ip;
-        if (it.embd.size() != it.types.size() * (size_t)enc.n_embd) return;
+        if (it.embd.size() != (size_t)it.n_rows() * (size_t)enc.n_embd) return;
         auto p = find(tag->scope, it, enc, now);
         if (p != entries_.end()) {
             p->expires = now + std::chrono::minutes(30);

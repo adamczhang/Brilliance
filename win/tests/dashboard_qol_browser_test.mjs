@@ -180,6 +180,10 @@ try {
   await press("#open-welcome");
   assert.equal(await evalPage($("#welcome-developer") + ".open"), false);
   await press("#welcome-developer > summary");
+  assert(await evalPage($("#welcome-copy-command button") + ".classList.contains('secondary')"));
+  await evalPage(`(() => { const box = ${$("#welcome-hide")}; box.focus(); box.click(); })()`);
+  await wait(() => evalPage(`!${$("#welcome-hide")}.disabled && document.activeElement === ${$("#welcome-hide")}`),
+    "restore focus after saving Welcome");
   assert(await visible("#welcome-copy"));
   await press("#welcome-copy");
   await wait(() => evalPage("Boolean(window.__copied)"), "copy prompt");
@@ -341,6 +345,7 @@ try {
   assert.equal(help.welcome, "Get started");
   assert(await evalPage(`/Coming from LM Studio or llama\\.cpp/.test(${$("#welcome-text")}.textContent)`));
   await evalPage($("#welcome-close") + ".click()");
+  assert(await evalPage(`document.activeElement === ${$("#open-help")}`), "Help regained focus");
   pass("help-glossary", "Help opens DASHBOARD.md at Glossary");
 
   // 8. A load in progress shows the engine's phase and bytes, and no red error.

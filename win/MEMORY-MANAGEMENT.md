@@ -111,9 +111,21 @@ same bytes, outside the pool; in process per card, once a rank), the prefix cach
 checkpoint slots and the host activation arenas. A `-16g` profile stays at least 0.75 GiB under the
 low end (measured in December 2026).
 
-Planning checks system commit as well as Available. Under a Windows job-object limit, the start
+With one process per card the ranks compare their combined host pools, expert stores,
+one copy of a shared RAM table, the larger of
+loader staging or pending pins per rank, and the device pools charged by `hipMalloc`
+against a single reading of available Windows system commit. HIP virtual memory
+pools do not incur that device charge. This snapshot cannot reserve commit or
+predict another process's allocations. Under a Windows job-object limit, the start
 must also fit alongside the process's private commit, including the charge for planned `hipMalloc`
 pools. An unavailable private-commit reading refuses that check; no active limit needs no reading.
+
+The [Windows commit example](MEMORY.md#windows-commit-and-the-page-file) comes from
+a four-card Flash IQ3R-S start with one 512K slot. The reported increase of
+about 243 GB agrees with 123.40 GiB pinned plus four times 29.95 GiB. Use
+the plan's own total when available. A zero page file usage counter says
+nothing about the remaining commit limit. Keep the main log and every rank's
+first error before retrying.
 
 At pin time the cap is cached but Available is read again. The live check keeps 1 GiB of physical
 RAM in reserve, distinct from the load floor and staging space. Unreadable Available refuses the

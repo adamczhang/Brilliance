@@ -2185,11 +2185,18 @@ int Engine::issue_ahead(const RadBatch** out, std::vector<uint64_t>& cancel) {
         /* --draft-depth adaptive: the row's own chain (Engine::depth_row_nodes); else the rounds
          * every row ran. */
         sched_.expect_draft(serial_row_[(size_t)i].seq, depth_row_nodes(i));
-    /* --draft-depth adaptive over a block: each row's prefix of it, from the walk's laws. */
-    RAD_TRY(block_depth_decide());
-    for (int i = 0; i < block_rows_; ++i)
-        sched_.expect_draft(block_row_[(size_t)i].seq,
-                            depth_block_ ? depth_of_[(size_t)i] : block_steps_);
+    /* A fixed verify prefix can be issued before the block's readback.
+     * Leave the event pending for finish_block_drafter(), which still checks
+     * acceptance and records the actual walk statistics before publication. */
+    int fixed = 0;
+    if (depth_block_ && block_depth_pending_)
+        fixed = draft_depth_early_prefix(depth_cfg_, block_steps_, df2_lawless_,
+                                         couple_draw_stage_, block_rows_, drafter_.name, meta_.arch_id);
+    if (!fixed) RAD_TRY(block_depth_decide());
+    for (int i = 0; i < block_rows_; ++i) {
+        const int count = fixed ? fixed : (depth_block_ ? depth_of_[(size_t)i] : block_steps_);
+        sched_.expect_draft(block_row_[(size_t)i].seq, count);
+    }
     const RadBatch* nb = sched_.step_next();
     if (!nb) return RAD_OK;
     /* PPC-1: each follower uploads this build itself, first in its record. */
@@ -2199,7 +2206,7 @@ int Engine::issue_ahead(const RadBatch** out, std::vector<uint64_t>& cancel) {
      * in, before the pass below. The loop does the same for a step it releases itself; here they
      * must be done now, because the loop reaches them only after this step has run. */
     clear_fresh_states();
-    RAD_TRY(restore_hits(sched_.next_plan()));
+    RAD_TRY(restore_hits(sched_.next_plan(), cancel));
     /* Its rows' tokens, positions and slots, advanced on the card behind this step's acceptance
      * and drafts. */
     RAD_TRY(advance_all(ADV_TRUNK, 0, false));
@@ -2255,7 +2262,7 @@ int Engine::issue_sibling(const RadBatch** out, std::vector<uint64_t>& cancel) {
      * not serve is collected into the step loop's `cancel`, applied where that loop applies them:
      * after a join, never while the rank threads read the scheduler. */
     clear_fresh_states();
-    const int rs = restore_hits(np, &cancel);
+    const int rs = restore_hits(np, cancel);
     if (rs < 0) return rs;
     RAD_TRY(prepare_release(nb, /*ahead=*/true, &np));
     issue_what_.store(kIssueModel, std::memory_order_release);
@@ -3142,9 +3149,8 @@ int Engine::step_loop() {
         return RAD_OK;
         };
 
-        /* No clear here: `cancel` is empty when the step's staging begins (applied and cleared at
-         * the join below), and stage_scored_rows may already have filled it — a scored request
-         * whose pinned rows could not be allocated rides the same deferred path. */
+        /* Preserve cancellations from issue_ahead (disk restores) and stage_scored_rows
+         * (pinned allocation failures) until the rank threads have joined below. */
         int bst = RAD_OK;
 
         /* RADIANCE_LOG_STEPS: one line per step with its phase, whether it was issued ahead (its
@@ -3175,7 +3181,7 @@ int Engine::step_loop() {
          * here restores here, before its release; a step issued ahead restored when it was issued
          * (issue_ahead), since this point comes after the pass it released. */
         if (!issued) {
-            const int rs = restore_hits(plan, &cancel);
+            const int rs = restore_hits(plan, cancel);
             if (rs < 0) return fail_loop(rs);
         }
 
@@ -3348,7 +3354,7 @@ int Engine::step_loop() {
             !quiet_pending_.load(std::memory_order_acquire)) {
             bool any_law = false;
             for (int i = 0; i < block_rows_; ++i)
-                any_law |= couple_draw_stage_[(size_t)i].mode == 1;
+                any_law |= draft_depth_reads_law(couple_draw_stage_[(size_t)i].mode);
             if (any_law) {
                 const int q = rad_event_query(depth_ev_[0]);
                 if (q < 0) return fail_loop(q);
@@ -5817,7 +5823,7 @@ void Engine::clear_fresh_states() {
  * needed.
  *
  * Under the scheduler's lock, because an HTTP thread's cancel mutates the sequence table. */
-int Engine::restore_hits(const StepPlan& plan, std::vector<uint64_t>* cancel) {
+int Engine::restore_hits(const StepPlan& plan, std::vector<uint64_t>& cancel) {
     bool any_restore = false;
     for (const StepEntry& e : plan.e) if (e.ckpt_restore >= 0) { any_restore = true; break; }
     if (!any_restore) return RAD_OK;
@@ -5905,12 +5911,12 @@ int Engine::restore_hits(const StepPlan& plan, std::vector<uint64_t>* cancel) {
             if (!alive) continue;
             CheckpointStore::RestoreHandle rh;
             const int ar = ck_store_.acquire_restore(e.ckpt_restore, &rh);
-            if ((ar == RAD_E_INVAL || ar == RAD_E_IO) && cancel) {
+            if (ar == RAD_E_INVAL || ar == RAD_E_IO) {
                 RAD_WARN("checkpoint restore skipped for sequence %llu (slot %d): %s; "
                          "cancelling request", (unsigned long long)e.seq,
                          (int)e.ckpt_restore, rad_strerror(ar));
                 if (ar == RAD_E_IO) sched_.retire_ckpt_slot(e.ckpt_restore);
-                if (e.req) cancel->push_back(e.req->id);
+                if (e.req) cancel.push_back(e.req->id);
                 continue;
             }
             if (ar < 0) {

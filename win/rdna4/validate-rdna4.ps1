@@ -22,7 +22,7 @@
                 card (-Bus, or the only discrete card), and names it and its VRAM from Windows
     target      rad-info --plugins on that card: the card's architecture must be one this
                 package was built for (MANIFEST.json, toolchain.gpu_targets), and every kernel
-                plugin must be built for it. A CARD THE PACKAGE IS NOT BUILT FOR STOPS THE KIT
+                plugin must cover all listed chips. A CARD THE PACKAGE IS NOT BUILT FOR STOPS THE KIT
                 HERE: its kernels cannot run there, so nothing more is run on it. The card is then
                 sorted: an RX 9060 series card (gfx1200) and an RX 9070 series card (gfx1201, not a
                 Radeon AI PRO) are results to file; on a Radeon AI PRO card, the maintainers' own,
@@ -222,6 +222,26 @@ function Stop-Stuck([string]$what) {
 }
 
 # ------------------------------------------------------------------ the report
+# rad_test.h prints each failing case and its assertion before the final
+# summary. Later passing cases can push all failures out of the tail (#58).
+function Get-DeviceFailures([string]$text) {
+  $hits = [regex]::Matches($text, '(?m)^[ \t]*FAIL[ \t]+[^\r\n]+(?:\r?\n[ \t]{4}[^\r\n]+)?')
+  $lines = @($hits | ForEach-Object { $_.Value } | Select-Object -Unique -First 30)
+  return ($lines -join "`n")
+}
+# Check the other chip too, even when all local cards are gfx1201 (issue 58).
+function Get-KernelTargets([string]$info, [string[]]$chips) {
+  $rows = [regex]::Matches($info, '(?m)^\s+\d+\s+(\S+)\s+\S+\s+kernels\s+.*built for ([^\r\n]+)')
+  foreach ($row in $rows) {
+    $targets = $row.Groups[2].Value.Trim()
+    $missing = @()
+    if ($targets -notmatch '^(host|anything)\b') {
+      $tokens = @($targets -split '[,;\s]+')
+      $missing = @($chips | Where-Object { $tokens -notcontains $_ })
+    }
+    [pscustomobject]@{ Name = $row.Groups[1].Value; For = $targets; Missing = $missing }
+  }
+}
 function Get-Tail([string]$log, [int]$n) {
   $t = Read-Log $log
   if (-not $t) { return '' }
@@ -605,11 +625,9 @@ $info = Read-Log $infoLog
 $arch = ''
 if ($info -match 'device\(s\) \[0:(gfx[0-9a-z]+)') { $arch = $Matches[1] }
 $script:Facts['Card architecture'] = $(if ($arch) { $arch } else { 'not reported' })
-# Each kernel plugin's "built for" text: host code, or a target list (space or comma separated, as
-# each plugin declares it) that names this card's architecture.
-$plugins = @([regex]::Matches($info, '(?m)^\s+\d+\s+(\S+)\s+\S+\s+kernels\s+.*built for ([^\r\n]+)') | ForEach-Object { [pscustomobject]@{ Name = $_.Groups[1].Value; For = $_.Groups[2].Value.Trim() } })
+$plugins = @(Get-KernelTargets $info $wants)
 $targets = @($plugins | ForEach-Object { "$($_.Name)=$($_.For)" })
-$badPlugins = @($plugins | Where-Object { $_.For -notmatch '^(host|anything)\b' -and $_.For -notmatch ('(?<![0-9a-z-])' + [regex]::Escape($arch) + '(?![0-9a-z-])') } | ForEach-Object { "$($_.Name)=$($_.For)" })
+$badPlugins = @($plugins | Where-Object { $_.Missing.Count } | ForEach-Object { "$($_.Name)=$($_.For) missing $($_.Missing -join ', ')" })
 Add-Excerpt 'rad-info --plugins (the kernel plugins)' ((@($info -split "`r?`n" | Where-Object { $_ -match 'device\(s\)|kernels |built for|declares it was built' })) -join "`n")
 if (-not $arch) {
   Add-Result target fail "rad-info did not report the card's architecture (exit $rc)"
@@ -634,8 +652,10 @@ if ($script:Kind -eq 'pro') {
 } else {
   Say "this card is an $($CardLabels[$script:Kind]) card$(if ($card.VramGiB) { " with $($card.VramGiB) GiB" })"
 }
-if ($badPlugins.Count) {
-  Add-Result target fail "kernel plugins built for another target: $($badPlugins -join ', ')"
+if ($rc -ne 0 -or !$plugins.Count) {
+  Add-Result target fail "rad-info exit $rc, parsed $($plugins.Count) kernel plugins"
+} elseif ($badPlugins.Count) {
+  Add-Result target fail "incomplete kernel targets: $($badPlugins -join ', ')"
 } else {
   Add-Result target pass "card $arch; kernel plugins: $($targets -join ', ')"
 }
@@ -648,7 +668,8 @@ $rc = Invoke-Step (Join-Path $BinDir 'device_test.exe') @('-perf_') $dtLog ($car
 if ($null -eq $rc) { Stop-Stuck device_test }
 $dt = Read-Log $dtLog
 $sum = ''
-if ($dt -match '(?m)^\d+ check\(s\) over \d+ case\(s\).*$') { $sum = $Matches[0].Trim() }
+if ($dt -match '(?m)^\d+ (?:check\(s\) over \d+ case\(s\)|failure\(s\)).*$') { $sum = $Matches[0].Trim() }
+Add-Excerpt 'device_test -perf_ (failed checks)' (Get-DeviceFailures $dt)
 Add-Excerpt 'device_test -perf_ (the end)' (Get-Tail $dtLog 25)
 if ($rc -eq 0) { Add-Result device_test pass $sum }
 elseif ($rc -eq 77) { Add-Result device_test skip "exit 77 (no usable card) $sum" }

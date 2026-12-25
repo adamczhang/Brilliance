@@ -1336,6 +1336,19 @@ public:
         return true;
     }
 
+    static uint8_t types_of(const json & type) {
+        if (type.is_string()) return type_of_name(type.get_ref<const std::string &>());
+        if (!type.is_array()) return COMMON_SCHEMA_TYPE_NONE;
+        uint8_t types = COMMON_SCHEMA_TYPE_NONE;
+        for (const auto & entry : type) {
+            if (!entry.is_string()) return COMMON_SCHEMA_TYPE_NONE;
+            const uint8_t mask = type_of_name(entry.get_ref<const std::string &>());
+            if (mask == COMMON_SCHEMA_TYPE_NONE) return COMMON_SCHEMA_TYPE_NONE;
+            types |= mask;
+        }
+        return types;
+    }
+
     // RADIANCE: Some MCP tool schemas use `not: {type: "null"}` for non-null arguments.
     // This is unusual when the expected type is known. Support it with a sibling type or annotations.
     static std::optional<uint8_t> non_null_types(const json & schema) {
@@ -1346,18 +1359,6 @@ public:
             !only_schema_keys(schema, { "not", "type" })) {
             return std::nullopt;
         }
-        const auto types_of = [](const json & type) -> uint8_t {
-            if (type.is_string()) return type_of_name(type.get_ref<const std::string &>());
-            if (!type.is_array()) return COMMON_SCHEMA_TYPE_NONE;
-            uint8_t types = COMMON_SCHEMA_TYPE_NONE;
-            for (const auto & entry : type) {
-                if (!entry.is_string()) return COMMON_SCHEMA_TYPE_NONE;
-                const uint8_t mask = type_of_name(entry.get_ref<const std::string &>());
-                if (mask == COMMON_SCHEMA_TYPE_NONE) return COMMON_SCHEMA_TYPE_NONE;
-                types |= mask;
-            }
-            return types;
-        };
         if (types_of(negated["type"]) != COMMON_SCHEMA_TYPE_NULL) return std::nullopt;
         const uint8_t types = schema.contains("type") ? types_of(schema["type"]) : COMMON_SCHEMA_TYPE_ALL;
         if (types == COMMON_SCHEMA_TYPE_NONE) return std::nullopt;
@@ -1410,14 +1411,49 @@ public:
         return false;
     }
 
+    static bool impossible_not(const json & schema) {
+        return schema.contains("not") &&
+               (is_universal(schema["not"]) || non_null_types(schema) == COMMON_SCHEMA_TYPE_NONE);
+    }
+
+    // A literal true already supplies the one allowed match. Exclude every other
+    // alternative, even when several of them match the same type. A normal union
+    // would admit every value. Share the result with tagged tool argument binding.
+    static std::optional<uint8_t> true_one_of_types(const json & schema) {
+        if (!schema.contains("oneOf") || !schema["oneOf"].is_array()) return std::nullopt;
+        const auto & alts = schema["oneOf"];
+        const auto first = std::find(alts.begin(), alts.end(), json(true));
+        if (first == alts.end()) return std::nullopt;
+
+        uint8_t types = schema.contains("type") ? types_of(schema["type"]) : COMMON_SCHEMA_TYPE_ALL;
+        bool unsupported = !types || !only_schema_keys(schema, { "oneOf", "type" });
+        for (auto it = alts.begin(); it != alts.end(); ++it) {
+            if (it == first) continue;
+            // A second universal branch rules out every value regardless of branch order.
+            if (is_universal(*it)) return COMMON_SCHEMA_TYPE_NONE;
+            if (it->is_boolean() || impossible_not(*it)) continue;
+            const uint8_t excluded = it->contains("type") ? types_of((*it)["type"]) : COMMON_SCHEMA_TYPE_NONE;
+            if (!excluded || !only_schema_keys(*it, { "type" })) {
+                unsupported = true;
+                continue;
+            }
+            types &= ~excluded;
+        }
+        // The number primitive also admits integers, including spellings like 1.0.
+        if (unsupported || ((types & COMMON_SCHEMA_TYPE_NUMBER) && !(types & COMMON_SCHEMA_TYPE_INTEGER))) {
+            throw std::invalid_argument("Unsupported oneOf with true: cannot express this "
+                                        "complement as a union of JSON types");
+        }
+        return types;
+    }
+
     // RADIANCE: the schema no value satisfies. JSON Schema spells it `false`, and TypeBox's
     // Type.Never and Arktype's "never" export it as a `not` of the universal schema above, the
     // latter for an optional property no call may set. Such a `not` makes its whole schema
     // unsatisfiable whatever sits beside it. A null-only type with null excluded is also empty.
     static bool is_unsatisfiable(const json & schema) {
         if (schema.is_boolean()) return !schema.get<bool>();
-        if (!schema.is_object() || !schema.contains("not")) return false;
-        return is_universal(schema["not"]) || non_null_types(schema) == COMMON_SCHEMA_TYPE_NONE;
+        return impossible_not(schema) || true_one_of_types(schema) == COMMON_SCHEMA_TYPE_NONE;
     }
 
     static std::string _generate_constant_rule(const json & value) {
@@ -1451,17 +1487,24 @@ public:
             return "";
         }
 
-        if (schema.is_object() && schema.contains("not")) {
-            if (const auto types = non_null_types(schema)) {
-                std::vector<std::string> rules;
-                for (const auto & [type, mask] : JSON_TYPES) {
-                    if ((*types & mask) != mask) continue;
-                    if (mask == COMMON_SCHEMA_TYPE_INTEGER && (*types & COMMON_SCHEMA_TYPE_NUMBER)) continue;
-                    const std::string key(type);
-                    rules.push_back(_add_primitive(key, PRIMITIVE_RULES.at(key)));
-                }
-                return _add_rule(rule_name, string_join(rules, " | "));
+        // RADIANCE: a bare boolean `true` is valid JSON Schema for "any value". `false` is
+        // already handled as unsatisfiable above; `true` used to fall through to the
+        // "Unrecognized schema" error and reject the whole request.
+        if (schema.is_boolean()) {
+            return _add_rule(rule_name, _add_primitive("value", PRIMITIVE_RULES.at("value")));
+        }
+
+        if (const auto types = schema.contains("oneOf") ? true_one_of_types(schema) : non_null_types(schema)) {
+            std::vector<std::string> rules;
+            for (const auto & [type, mask] : JSON_TYPES) {
+                if ((*types & mask) != mask) continue;
+                if (mask == COMMON_SCHEMA_TYPE_INTEGER && (*types & COMMON_SCHEMA_TYPE_NUMBER)) continue;
+                const std::string key(type);
+                rules.push_back(_add_primitive(key, PRIMITIVE_RULES.at(key)));
             }
+            return _add_rule(rule_name, string_join(rules, " | "));
+        }
+        if (schema.is_object() && schema.contains("not")) {
             // Other negations need a grammar complement and must not fall through to a weaker rule.
             _errors.push_back("Unsupported schema keyword \"not\": this converter cannot "
                               "complement a grammar, and accepting the schema without it would "
@@ -1844,6 +1887,9 @@ uint8_t common_schema_info::allowed_types(const rad::Json & schema) const {
         }
         if (!s.is_object() || common_schema_converter::is_unsatisfiable(s)) {
             return { COMMON_SCHEMA_TYPE_NONE, COMMON_SCHEMA_TYPE_NONE, true };
+        }
+        if (const auto types = common_schema_converter::true_one_of_types(s)) {
+            return { *types, COMMON_SCHEMA_TYPE_NONE, true };
         }
         if (const auto types = common_schema_converter::non_null_types(s)) {
             return { *types, COMMON_SCHEMA_TYPE_NONE, true };

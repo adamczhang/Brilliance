@@ -1,9 +1,23 @@
-# Brilliance 2026.12.24 for Windows
+# Brilliance 2026.12.25 for Windows
 
 Brilliance is a Windows build of [Radiance](https://codeberg.org/StillDeadcode/radiance), an LLM
 server for **AMD Radeon AI PRO R9700** cards. This package includes Radiance 2.13.0
 and the ROCm 10.2.0 runtime.
 For the profiles in your installation, use the guides inside its ZIP.
+
+**Upgrading from 2026.12.24.** Extract the whole ZIP into a fresh folder so the
+engine and plugins match. Use these recommended profiles in Desktop or Setup.
+
+| Model | One card | Two cards | Four cards |
+| --- | --- | --- | --- |
+| Hy4.1 Flash | — | Dyluhn KTQ M350 `hy41-ktq-2card` | Pearcenator IQR-V4 V2 `hy41-iqr-4card` |
+| NemoChonk Nano | Daniel IQ2R-XL DFlash2 `nemochonk-nano-iq2r-xl-df2-1card` | KTQ V1-Next M382 `nemochonk-nano-ktq-next-m382-2card` | — |
+
+Hy4.1 IQR-V4 V2 reuses the V1 filename. [Verify the file hash](SUPPORT.md#hy41-flash-iqr-v4)
+before reusing a download. Nano M382 needs the HEPH library included here.
+A separate four-card M382 profile is also available.
+
+Desktop now runs scheduled recipes, Memory and Tutorial without the Goose CLI.
 
 **Upgrading from 2026.12.22.** Rebuild custom plugins, check how browser clients
 authenticate and allow for extra RAM if the server starts one process per card.
@@ -572,21 +586,29 @@ KV cache, which can hold fewer tokens than the two multiplied (see the notes bel
 | `qwen4-35b-iq8r-df2-2card` | Qwen4-35B-A3B IQ8R + DFlash2 (text, tools, pictures, video) | 2 | Preview, **recommended** | 200K x 8 | DFlash2 |
 | `qwen4-35b-iq4r-2card` | Qwen4-35B-A3B IQ4R-v4, rkcth's (text, tools) | 2 | Preview | 200K x 12 | MTP |
 | `muse-glimmer-30b-2card` | Muse Glimmer 30B IQ8R (text, pictures, video in) | 2 | Preview, **recommended** | 32K x 4 | DFlash |
-| `muse-glimmer-1.5-30b-ktq-1card` | Muse Glimmer 1.5 30B KTQ-v1 m500, keptn's (text, tools, pictures, video in) | 1 | Preview, **recommended** | 1M x 8 | DFlash2 |
+| `muse-glimmer-1.5-30b-ktq-1card` | Muse Glimmer 1.5 30B KTQ-v1 m500, keptn's (text, tools, pictures, video in) | 1 | Preview | 1M x 8 | DFlash2 |
 | `muse-glimmer-1.5-30b-ktq-2card` | Muse Glimmer 1.5 30B KTQ-v1 h650, keptn's (text, tools, pictures, video in) | 2 | Preview | 1M x 8 | DFlash2 |
 | `muse-glimmer-1.5-30b-ktq-2card-h700` | Muse Glimmer 1.5 30B KTQ-v1 h700, keptn's (text, tools, pictures, video in) | 2 | Preview | 1M x 8 | DFlash2 |
-| `muse-glimmer-1.5-30b-ktq-2card-m555` | Muse Glimmer 1.5 30B KTQ-v1 M555 (text, tools, pictures, video in) | 2 | Preview, **recommended** | 1M per request, eight shared slots | DFlash2 |
+| `muse-glimmer-1.5-30b-ktq-2card-m555` | Muse Glimmer 1.5 30B KTQ-v1 M555 (text, tools, pictures, video in) | 2 | Preview | 1M per request, eight shared slots | DFlash2 |
+| `muse-glimmer-1.5-30b-ktq-1card-m595` | Muse Glimmer 1.5 30B KTQuant v2.2 M595 (text, tools, pictures, video in) | 1 | Preview, **recommended** | 1M per request, eight shared slots | DFlash2 |
+| `muse-glimmer-1.5-30b-ktq-2card-m595` | Muse Glimmer 1.5 30B KTQuant v2.2 M595 (text, tools, pictures, video in) | 2 | Preview, **recommended** | 1M per request, eight shared slots | DFlash2 |
 | `muse-glimmer-1.5-30b-2card` | Muse Glimmer 1.5 30B IQ8R (text, tools, pictures, video in) | 2 | Preview | 256K x 8 | DFlash2 |
 | `muse-glimmer-1.5-30b-u5-1card` | Muse Glimmer 1.5 30B U5 (text, tools, pictures in) | 1 | Preview | 256K x 16 | DFlash2, adaptive |
+| `hy41-ktq-2card` | Hy4.1 Flash KTQ M350 (text, tools, pictures, video) | 2 | Preview, **recommended** | 64K, 8 slots sharing about 1.3 contexts | DFly2.1 |
+| `hy41-4card` | Hy4.1 Flash INT4 by dad-vibes (text, tools, pictures, video) | 4 | Preview | 32K, 8 slots | DFly2.1 |
+| `hy41-iqr-4card` | Hy4.1 Flash IQR-V4 4.66 bpw V2 by Pearcenator (text, tools, pictures, video) | 4 | Preview, **recommended** | 64K per request, up to 16 sharing KV | DFly2.1 |
+| `hy41-ktq-4card` | Hy4.1 Flash KTQ M350 (text, tools, pictures, video) | 4 | Preview | 64K x 8 planned | DFly2.1 |
 | `hy4-4card-m410` | Hy4-flash EXL3-V3 m410 (text, tools, pictures, video) | 4 | Preview, **recommended** | 64K x 8 | DFly2 |
 | `hy4-2card-m300` | Hy4-flash EXL3-V3 m300 (text, tools, pictures, video) | 2 | Preview | 32K x 2 | DFly2 |
 | `hy4-2card-m300-batch2048` | Hy4-flash EXL3-V3 m300, smaller prefill batches (text, tools, pictures, video) | 2 | Preview, **recommended** | 32K x 2 | DFly2 |
 | `nemochonk-nano-iq2r-xl-df2-1card` | Nano IQ2R-XL with pictures | 1 | Preview, **recommended** | 32K x 1 | DFlash2 |
 | `nemochonk-nano-iq2r-xl-df2-2card` | Nano IQ2R-XL with pictures | 2 | Preview | 32K x 1 | DFlash2 |
 | `nemochonk-flash-pruned-iq3r-gptq-4card` | Pruned Flash GPTQ with pictures | 4 | Preview | 32K x 1 | MTP 3 and suffix |
-| `nemochonk-nano-ktq-2card-mtp` | Nano H385 with pictures | 2 | Preview, **recommended** | 32K x 1 | adaptive MTP |
+| `nemochonk-nano-ktq-next-m382-2card` | Nano M382 with pictures | 2 | Preview, **recommended** | 32K x 8 | HEPH, adaptive MTP, WHT6 |
+| `nemochonk-nano-ktq-next-m382-4card` | Nano M382 with pictures | 4 | Preview | 32K x 8 | HEPH, MTP |
+| `nemochonk-nano-ktq-2card-mtp` | Nano H385 with pictures | 2 | Preview | 32K x 1 | adaptive MTP |
 | `nemochonk-flash-pruned-4card` | Pruned Flash IQ3R-S with pictures | 4 | Preview, **recommended** | 32K x 1 | MTP 3 and suffix |
-| `deepseek41-4card-pearcenator-v2` | DeepSeek 1214 V2 with pictures | 4 | Preview, **recommended** | 32K x 1 | DSpark proposes 5, verifies 3 and reuses matching text |
+| `deepseek41-4card-pearcenator-v2` | DeepSeek 1214 V2 with pictures | 4 | Preview, **recommended** | 32K x 1 | DSpark proposes 5, verifies 3 for greedy requests or 1 to 5 with sampling, and reuses matching text |
 | `nemochonk-nano-2card` | NemoChonk Nano IQ8R (text, tools, pictures) | 2 | Preview | 32K x 1 | MTP 2 |
 | `nemosand-nano-2card` | NemoSand Nano H385 Q8_0 (text) | 2 | Preview | 4K x 8 | MTP 3 |
 | `nemosand-nano-2card-long` | the same, prefix cache on | 2 | Preview | 128K x 2 | MTP 3 |
@@ -807,7 +829,7 @@ refuses less than DeepSeek's model.
 |---|---|---|
 | Ideogram 4.6 Dev (`dad-vibes/Ideogram-4.6-dev-IQ8R-V4-Radiance`) | Ideogram Non-Commercial Model Agreement | Non-commercial use and limited commercial rights for qualifying businesses under US$1 million in annual revenue. Commercial Model Services and charging for copies of the weights require a separate written agreement. Pass on the [terms, Acceptable Use Policy and container notice](TERMS-OF-USE.md#ideogram-46-dev-pictures). |
 | Qwen3.8-Flash-Next (`StillDeadcode/qwen3.8-next-flash-iqr-v4`) | Qwen Community License 1.0 | A business selling model inference or fine-tuning to others, or an AI work-assistant business, needs a licence from Qwen before commercial use (model-business@notice.qwencloud.com). Internal use needs none. A product over 100 million monthly users or US$20 million monthly revenue must show the model's name. Nothing to pass on. |
-| Hy4-flash (`keptn/hy4-flash-exl3`, `keptn/hy4-flash-iqr`) | Tencent Hy License 1.0 | A business giving others general model access needs a licence from Tencent once its revenue exceeds US$50 million in 12 months, or above 100 million monthly users (hy_partners@tencent.com). Internal use is excepted. A copy keeps the licence and `NOTICE` attributions. Nothing to pass on. |
+| Hy4.1 Flash (`Pearcenator/Hy4.1-flash-IQR-V4-4.66bpw-RAD`, `dad-vibes/Hy4.1-Flash-INT4-W4A8-FP8-rad-DFLY2`, `Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance`) and Hy4-flash (`keptn/hy4-flash-exl3`, `keptn/hy4-flash-iqr`) | Tencent Hy License 1.0 | A business giving others general model access needs a licence from Tencent once its revenue exceeds US$50 million in 12 months, or above 100 million monthly users (hy_partners@tencent.com). Internal use is excepted. A copy keeps the licence and `NOTICE` attributions. Nothing to pass on. |
 | Mistral Medium 3.5 (`dad-vibes/Mistral-Medium-3.5-128B-*-rad`: Q4_K_M, Q4_K_S-EAGLE, EAGLE, vision) | Mistral AI Modified MIT | No rights for a company, or the user's employer, whose monthly revenue exceeded US$20 million the month before: it needs a commercial licence (sales@mistral.ai). A copy keeps the notices. **Pass on.** |
 | NemoChonk Nano and Flash (`danielcherubini/NemoChonk-Nano-95B-A7B-Preview-Radiance`, `Pearcenator/NemoChonk-Flash-422B-Pruned-IQ3R-GPTQ-RAD`, `1337Hero/nemochonk-nano-native-radiance`, `keptn/nemochonk-nano-95B-a7b-preview-ktq`, `EuLocal-Ai/NemoChonk-Flash-422B-A24B-IQ8R-Radiance`, `Pearcenator/NemoChonk-Flash-422B-IQ3R-RAD`, `gostar77/NemoChonk-Flash-422B-IQ3R-Pruned-RAD`) | Mistral 5 Ecosystem Open-Weight License | A Model as a Service business, or a group with over US$1 billion revenue in 12 months, needs a commercial licence from Mistral before use (https://mistral.ai/contact/). Section 3 excepts temporary internal tests. A copy keeps the notices. |
 | Inkling 2 Mini (`StillDeadcode/inkling-2-mini-iq4r-v4`) | Apache 2.0 | Thinking Machines' Model Acceptable Use Policy applies (https://thinkingmachines.ai/model-acceptable-use-policy/). |

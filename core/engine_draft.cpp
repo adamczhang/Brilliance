@@ -231,11 +231,11 @@ int Engine::depth_rule_setup(const Config& c, int64_t n_slot, bool alloc) {
     depth_cfg_.lag  = c.draft_depth_lag;
     depth_cfg_.stat = c.draft_depth_stat;
     depth_cfg_.stop = c.draft_depth_stop;
-    /* A row with no law (a greedy request): a serial head drafts three rounds; a block drafter
+    /* A row without confidence data: a serial head drafts three rounds; a block drafter
      * has drafted its whole block already, and verifies it as the fixed chain does. */
     depth_cfg_.lawless = depth_block_ ? depth_cfg_.max : std::min(3, depth_cfg_.max);
     /* RADIANCE_DF2_LAWLESS=<n>, n in 1 .. RAD_MTP_COUPLE_MAX_ROUNDS (vick2djax, upstream #898): a
-     * coupled block drafter's row with no law (every greedy row) verifies n of its drafts, not all
+     * coupled block drafter's row with no law verifies n of its drafts, not all
      * of them (block_depth_decide, draft_depth_block_stop_capped). Unset: `lawless` above. */
     if (c.draft_depth_lawless > 0) {
         if (depth_block_) df2_lawless_ = std::min(c.draft_depth_lawless, depth_cfg_.max);
@@ -314,7 +314,7 @@ int Engine::depth_rule_setup(const Config& c, int64_t n_slot, bool alloc) {
                  depth_cfg_.stat == DRAFT_DEPTH_PATH ? "before j" : "up to j", depth_cfg_.stop,
                  depth_cfg_.min, df2_lawless_ > 0 ? df2_lawless_ : depth_cfg_.lawless);
     if (depth_block_ && df2_lawless_ > 0)
-        RAD_INFO("RADIANCE_DF2_LAWLESS=%d: a greedy row verifies %d draft(s) (at least %d); a row "
+        RAD_INFO("RADIANCE_DF2_LAWLESS=%d: a row without a law verifies %d draft(s) (at least %d); a row "
                  "whose law ends mid-block keeps what the rule kept before it, and at least %d",
                  df2_lawless_, df2_lawless_, depth_cfg_.min, df2_lawless_);
     if (!depth_block_)
@@ -861,15 +861,15 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
     static double a_batch = 0, a_samp = 0, a_rel = 0, a_iss = 0;
     static long   n_pass = 0;
 
-    /* --draft-depth adaptive: every row starts a chain; a greedy row (no draw) has no law. */
+    /* --draft-depth adaptive: every row starts a chain; only a mode with no law starts lawless. */
     const bool adepth = depth_cfg_.on && n > 0;
     depth_load_step_ = false;
     if (adepth) {
         depth_seen_ = 0;
         for (bool& b : depth_issued_) b = false;
         for (int i = 0; i < n; ++i) {
-            const uint32_t dm = couple_draw_stage_[(size_t)i].mode & 0xFFu;
-            draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i], dm != 0u && dm != 1u);
+            draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i],
+                              !draft_depth_reads_law(couple_draw_stage_[(size_t)i].mode));
             depth_of_[(size_t)i] = 0;
         }
         /* --draft-depth-load: the next verify's rows beside the drafting sequences' (the plan's
@@ -1060,8 +1060,7 @@ void Engine::couple_settle(const StepOut& so) {
             e.suffix || e.card < 0 || (size_t)e.card >= couple_by_card_.size())
             continue;
         const RadMtpCoupleDraw& d = couple_by_card_[(size_t)e.card];
-        const uint32_t dm = d.mode & 0xFFu;
-        if (d.seq != e.seq || (dm != 0u && dm != 1u)) continue;
+        if (d.seq != e.seq || !draft_depth_reads_law(d.mode)) continue;
         /* --draft-depth-load: the chain this verify settled, with the confidences its
          * decisions read, for the online calibration. */
         if (depth_online_on_ && (size_t)e.card < depth_pend_.size()) {
@@ -1484,7 +1483,7 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                                     (int64_t)n * (int64_t)sizeof(RadMtpCoupleState), steps,
                                     r0.ctx.stream()));
         /* --draft-depth adaptive: the laws are all there behind this copy; the next verify's rows
-         * are chosen from them (block_depth_decide) before it is issued. */
+         * can use a fixed count or wait for block_depth_decide to read them. */
         if (depth_block_) {
             RAD_TRY(rad_event_record(depth_ev_[0], r0.ctx.stream()));
             block_depth_pending_ = true;
@@ -1505,10 +1504,9 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
 
 /* --draft-depth adaptive over a block drafter's coupled walk (sched/draft_depth.h,
  * draft_depth_block_stop / draft_depth_block_load): the prefix of the block each drafting row's
- * next verify carries, into depth_of_. Once a step, from issue_ahead before the next step is
- * issued (the card runs the context and query passes meanwhile; the host waits for the walk's
- * state copy, which is the last of them), or from finish_block_drafter where nothing was issued
- * ahead. The rule reads the walk's laws and nothing of the target. */
+ * next verify carries, into depth_of_. Called once per step, from issue_ahead if the count
+ * depends on the walk, otherwise from finish_block_drafter. A fixed count lets the host issue
+ * the next verify while the state copy is still pending. The rule reads only the walk's laws. */
 int Engine::block_depth_decide() {
     if (!block_depth_pending_) return RAD_OK;
     block_depth_pending_ = false;
@@ -1516,11 +1514,13 @@ int Engine::block_depth_decide() {
     if (n <= 0 || steps <= 0) return RAD_OK;
     RadEvent ev = depth_ev_[0];
     const auto t0 = std::chrono::steady_clock::now();
-    /* A step whose drafting rows are all greedy has no law to read: every row verifies `lawless`
-     * and the walk's states are not waited for (the wait would hold the next step's issue behind
-     * this step's trunk pass and both draft passes). */
+    /* A step whose drafting rows all have no law (mode low byte >= 2) has no readback to wait for:
+     * every row verifies `lawless`, without holding the next step's issue behind this step's trunk
+     * pass and both draft passes. Greedy rows (mode 0, status 2 shortlist confidence) and sampled
+     * rows (mode 1, with optional temperature flags in bits 8..31) both carry laws to read. */
     bool any_law = false;
-    for (int i = 0; i < n; ++i) any_law |= couple_draw_stage_[(size_t)i].mode == 1;
+    for (int i = 0; i < n; ++i)
+        any_law |= draft_depth_reads_law(couple_draw_stage_[(size_t)i].mode);
     int q = any_law ? rad_event_query(ev) : 1;
     if (q < 0) return q;
     if (!any_law) {
@@ -1556,32 +1556,24 @@ int Engine::block_depth_decide() {
         std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
     /* Each row's statistics in block order, up to the first position with no law: a law that is
      * missing ends what the rule may read there (a function of the path before it, so the prefix
-     * the rule chooses stays one of the parent's path alone). A greedy row has no law at all. */
+     * the rule chooses stays one of the parent's path alone), and marks the row lawless so the
+     * stop rule uses the configured fallback rather than treating the walk as complete. */
     const bool load = depth_cfg_.load && n >= depth_cfg_.load_from;
     const int stat = load ? (int)DRAFT_DEPTH_TOP : depth_cfg_.stat;
-    for (int i = 0; i < n; ++i) {
-        DraftDepthRow& row = depth_row_[(size_t)i];
-        const uint32_t dm = couple_draw_stage_[(size_t)i].mode & 0xFFu;
-        draft_depth_begin(depth_cfg_, &row, dm != 0u && dm != 1u);
-        if (row.lawless) continue;
-        for (int r = 1; r <= steps && r <= (int)RAD_MTP_COUPLE_MAX_ROUNDS; ++r) {
-            const RadMtpCoupleState& cs = couple_readback_[(int64_t)(r - 1) * couple_rows_ + i];
-            if (std::memcmp(&cs.draw, &couple_draw_stage_[(size_t)i], sizeof cs.draw)) break;
-            const double st = draft_depth_stat(cs, r, stat);
-            if (st < 0.0) break;
-            draft_depth_observe(&row, r, st);
-        }
-    }
+    draft_depth_block_observe(depth_cfg_, depth_row_.data(), n, couple_readback_, couple_rows_,
+                              couple_draw_stage_, steps, stat);
     depth_load_step_ = load;
     depth_cfg_.force = depth_explore_force(load, n);
     if (load) {
         draft_depth_block_load(depth_cfg_, depth_row_.data(), n, steps, depth_other_rows_);
         for (int i = 0; i < n; ++i) depth_of_[(size_t)i] = std::max(1, std::min(depth_row_[(size_t)i].depth, steps));
-        /* RADIANCE_DF2_LAWLESS under the load rule: a greedy row's count only (a row whose law
-         * ended mid-block keeps the load rule's choice). */
+        /* RADIANCE_DF2_LAWLESS under the load rule: the load rule's prices do not read a row's
+         * lawless states, so a row with no law (first missing position or later) takes the same
+         * capped stop rule as without load: configured fallback at the first missing law, the
+         * valid prefix if the law ended mid-block. */
         if (df2_lawless_ > 0)
             for (int i = 0; i < n; ++i)
-                if (depth_row_[(size_t)i].lawless && depth_row_[(size_t)i].seen == 0)
+                if (depth_row_[(size_t)i].lawless)
                     depth_of_[(size_t)i] =
                         draft_depth_block_stop_capped(depth_cfg_, depth_row_[(size_t)i], steps, df2_lawless_);
     } else if (df2_lawless_ > 0) {
@@ -1633,7 +1625,7 @@ int Engine::finish_block_drafter(const StepOut& so) {
     for (DepthPend& pd : depth_pend_) pd.depth = 0;     /* settled above, or never verified */
     sched_.block_end();
     if (block_rows_ <= 0) return RAD_OK;
-    /* Nothing was issued ahead (or the rows were not chosen yet): the same choice now. */
+    /* Settle the pending readback even when a fixed prefix was issued ahead. */
     RAD_TRY(block_depth_decide());
 
     Rank& r0 = *ranks_[0];

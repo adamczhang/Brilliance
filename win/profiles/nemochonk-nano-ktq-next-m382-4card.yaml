@@ -1,0 +1,34 @@
+# Brilliance profile: NemoChonk Nano 95B-A7B Preview KTQ V1-Next M382 with MTP
+# 4 x 32 GiB RDNA4. HEPH routed experts, vision tower in host RAM.
+# Mistral 5 Ecosystem Open-Weight License. See docs/NEMOCHONK.md.
+# SHA-256 781ccd9639fad69cf0e8db1331471363779013e0d411e18ab523395df273999f
+# brilliance-fetch: ktquant/nemochonk-nano-95B-a7b-preview-ktq 9974d467bb246b76f7f2783e1abf1f70a88e7268 v1-next/nemochonk-nano-95b-a7b-preview-ktq-v1-next-m382.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d_heph,libr4d_nemochonk,nano_r4d,ktqi,libr4d,libgeneric,libavx,libref
+  process-per-card: false
+memory:
+  gpu-headroom-mib: 1024
+scheduler:
+  load-timeout: 600s
+models:
+  nemochonk-nano-ktq-next-m382:
+    model: D:/models/hf/ktquant/nemochonk-nano-95B-a7b-preview-ktq/v1-next/nemochonk-nano-95b-a7b-preview-ktq-v1-next-m382.rad
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: all_vram
+    max-model-len: 32768
+    max-num-seqs: 8
+    max-num-batched-tokens: 512
+    kv-cache-dtype: fp8
+    plugin-options: {nemochonk_ktq: {expert-split: experts}}
+    num-speculative-tokens: 4
+    draft-window: adaptive
+    mm-max-patches: 12100
+    vision-tower-placement: ram
+    temp: 0.7
+    top-p: 0.95
+    reasoning-effort: low
+    reasoning-effort-budgets: {"low":{"max-tokens":128}}

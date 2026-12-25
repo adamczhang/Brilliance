@@ -55,6 +55,35 @@ TEST(ppc_is_opt_in_by_yaml_or_variable) {
     CHECK(!ppc_wanted(false, "", &said));
 }
 
+#if defined(_WIN32)
+TEST(ppc_windows_commit_includes_loader_and_device_pools_once) {
+    std::string detail;
+    std::vector<LoadCommit> ranks(4, LoadCommit{-1, 30 * G, 3 * G, 29 * G});
+    ranks[0].available = 248 * G;
+    CHECK(load_commit_fits(ranks, detail));
+    --ranks[0].available;
+    CHECK(!load_commit_fits(ranks, detail));
+    CHECK(detail.find("248.00 GiB") != std::string::npos);
+    for (auto& rank : ranks) rank.cards = 0; // virtual-memory pools
+    ranks[0].available = 132 * G - 1;
+    CHECK(!load_commit_fits(ranks, detail));
+    ++ranks[0].available;
+    CHECK(load_commit_fits(ranks, detail));
+    ranks[0].table = 8 * G; // shared table posted once, unlike private stores
+    for (auto& rank : ranks) rank.store = G;
+    ranks[0].available = 144 * G - 1;
+    CHECK(!load_commit_fits(ranks, detail));
+    ++ranks[0].available;
+    CHECK(load_commit_fits(ranks, detail));
+    ranks[0].available = -1;
+    CHECK(!load_commit_fits(ranks, detail));
+    ranks[1].pools = INT64_MAX;
+    CHECK(!load_commit_fits(ranks, detail));
+    CHECK(!load_commit_fits({}, detail));
+    CHECK(system_commit_available() >= 0);
+}
+#endif
+
 TEST(one_process_cap_is_budget_over_cards_less_two) {
     CHECK_EQ(one_process_cap(100 * G, 1), 98 * G);
     CHECK_EQ(one_process_cap(100 * G, 4), 23 * G);

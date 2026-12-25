@@ -20,14 +20,52 @@ struct PinFreeEnd {
 };
 /* The pin account after a free. A view that could not be unregistered or unmapped may still hold
  * its locked pages, so its charge stays, checked or not: an account that reads low lets the next
- * pin pass the limit. A checked release (CheckingRelease) is Released only when the release was
- * confirmed, for a view as for a pin; a checked hipHostFree that failed keeps its charge too. */
+ * pin pass the limit. A hipHostFree that failed may still hold its pin too, so its charge stays
+ * as well; a retry then releases it once. A checked release (CheckingRelease) is Released only
+ * when the release was confirmed, for a view as for a pin. */
 constexpr PinFreeEnd pin_free_end(PinFree how, PinOutcome before) {
     const bool checking = before == PinOutcome::CheckingRelease;
     const bool released = how == PinFree::HostFreed || how == PinFree::ViewReleased;
-    const bool uncharge = released || (how == PinFree::HostFreeFailed && !checking);
-    return { uncharge, checking && released ? PinOutcome::Released : before };
+    return { released, checking && released ? PinOutcome::Released : before };
 }
+
+/* How the backend's free of one allocation ended for rad_dev_free (core/device/dispatch.cpp).
+ * rad_dev_free sets Pending before calling the backend; the Windows native backend's n_free sets
+ * Released or Failed, and a backend that does not set it (the host backend) leaves Pending, which
+ * rad_dev_free reads as released, its previous behavior. A failed release keeps the dispatch
+ * ledger entry and the backend's ownership record, so a retry can release it safely. */
+enum class BackendFree { Pending, Released, Failed };
+inline thread_local BackendFree backend_free = BackendFree::Pending;
+// Internal dispatch boundary. The host regression can supply a failed release
+// without asking HIP to fail or changing the selected backend.
+void free_with_backend(void* p, int kind, void (*release)(void*, int));
+
+/* How one release attempt on a registered view (map_file, map_shared) ended. */
+enum class ViewFree { NotAView, Released, Failed };
+
+/* One release attempt on a view, retryable after a partial failure. `registered` is true while
+ * HIP still holds the view registered: the attempt unregisters it first, records that through
+ * Api::unregistered, and only then unmaps it. A retry with registered=false (the state persisted
+ * after an unmap failure) goes straight to unmapping, never unregistering twice. Api must provide
+ * bool unregister(void*), void unregistered(void*), bool unmap(void*), void close_section(void*). */
+template<class Api>
+class ViewReleaser {
+public:
+    ViewReleaser(Api& api, bool registered) : api_(api), registered_(registered) {}
+    ViewFree release(void* p) {
+        if (registered_) {
+            if (!api_.unregister(p)) return ViewFree::Failed;
+            registered_ = false;
+            api_.unregistered(p);
+        }
+        if (!api_.unmap(p)) return ViewFree::Failed;
+        api_.close_section(p);
+        return ViewFree::Released;
+    }
+private:
+    Api& api_;
+    bool registered_;
+};
 
 hb::Snapshot device_pin_snapshot();
 hb::Snapshot brt_pin_snapshot();

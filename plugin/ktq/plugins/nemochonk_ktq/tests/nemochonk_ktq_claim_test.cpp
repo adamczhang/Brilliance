@@ -96,6 +96,29 @@ void verify_so(const std::string& so) {
     check(multi_fn != nullptr && multi_fn() == 1, "rad_arch_multi_instance == 1");
     check(dlsym(h, "rad_arch_declare") != nullptr, "rad_arch_declare");
     check(dlsym(h, "rad_arch_step") != nullptr, "rad_arch_step");
+    const auto opt_cnt = reinterpret_cast<int (*)()>(dlsym(h, "rad_plugin_option_count"));
+    const auto opt_at  = reinterpret_cast<const RadOptionSpec* (*)(int)>(dlsym(h, "rad_plugin_option_at"));
+    check(opt_cnt != nullptr && opt_at != nullptr, "rad_plugin_option_{count,at} present");
+    if (opt_cnt && opt_at) {
+        const int nopt = opt_cnt();
+        check(nopt == 2, "2 plugin options exported (expert-split + mtp-kv-fp8)");
+        const char* want[] = { "expert-split", "mtp-kv-fp8" };
+        for (int i = 0; i < 2 && i < nopt; ++i) {
+            const RadOptionSpec* os = opt_at(i);
+            check(os != nullptr && os->key && std::strcmp(os->key, want[i]) == 0 &&
+                  os->deflt != nullptr && os->help != nullptr,
+                  "plugin option spec valid");
+        }
+        const RadOptionSpec* es = opt_at(0);
+        check(es != nullptr && es->type == RAD_OPT_ENUM &&
+              std::strcmp(es->deflt, "auto") == 0 && es->n_values == 3,
+              "expert-split enum spec valid (auto|experts|width)");
+        const RadOptionSpec* mk = opt_at(1);
+        check(mk != nullptr && mk->type == RAD_OPT_BOOL &&
+              std::strcmp(mk->deflt, "false") == 0 && mk->n_values == 0,
+              "mtp-kv-fp8 bool spec valid (default false)");
+        check(opt_at(-1) == nullptr && opt_at(nopt) == nullptr, "option out-of-range nullptr");
+    }
     check_probe(h);
     dlclose(h);
 }

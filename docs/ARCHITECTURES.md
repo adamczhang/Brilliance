@@ -708,6 +708,14 @@ mini`, `--tp 2` on fake host ranks; `--preset mini4`, twice mini's heads and exp
 
 ## DFly2, the Hy4-flash drafter
 
+Hy4.1 Flash INT4 files that include **DFly2.1** use a separate FP8 draft head.
+The first proposal comes from the anchor row. Each proposal adds a signed INT4
+low-rank correction to the draft logits. The seven correction slots allow
+one through seven proposals. Set `num-speculative-tokens` explicitly and
+look for `'dfly2.1' proposes` in the startup log. An INT4 file converted
+without the draft tensors cannot enable them through a setting.
+The original Hy4 Flash drafter below uses a different block layout.
+
 The release's `dfly_layers` (`dfly_num_hidden_layers` 5 in the release) are served as a block
 drafter (`RAD_DRAFT_BLOCK` "dfly2", `arch/hyv4flash/hyv4flash_dfly.h`; the design is
 `kernels/dfly2.md`): one query pass proposes up to five tokens after each committed token, the engine

@@ -1609,7 +1609,7 @@ private:
     /* Enqueues the recurrent half of a prefix hit (StepEntry::ckpt_restore) into the state slots
      * the hit's admission took, on every rank's stream, before the pass that first reads them: the
      * loop for a step it releases itself, issue_ahead for the step it releases ahead. */
-    int  restore_hits(const StepPlan& plan, std::vector<uint64_t>* cancel = nullptr);
+    int  restore_hits(const StepPlan& plan, std::vector<uint64_t>& cancel);
     bool serial_drafting() const;
     int  advance_all(int mode, int round, bool from_proposal, int rows = -1);
     /* The pipeline-parallel prototype (RADIANCE_PIPE_STAGE): this engine's role -- 0 none, 1 the

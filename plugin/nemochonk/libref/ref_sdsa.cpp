@@ -211,7 +211,10 @@ int ref_mqa_attn_sparse(const RadArgs* a, RadStream) {
     const RadTensor* slots = t_in(a, 2);
     const RadTensor* len   = t_in(a, 3);
     const RadTensor* out   = t_in(a, 4);
+    const RadTensor* oq    = t_in(a, 5);
+    const RadTensor* os    = t_in(a, 6);
     if (!q || !kv || !slots || !len || !out) return RAD_E_INVAL;
+    if ((oq != nullptr) != (os != nullptr)) return RAD_E_INVAL;
 
     const int64_t M_t   = q->rank >= 2 ? q->shape[0] : 0;
     const int64_t M     = std::min<int64_t>(M_t, p_int(a, "M", M_t));
@@ -243,9 +246,48 @@ int ref_mqa_attn_sparse(const RadArgs* a, RadStream) {
     if (M < 1 || heads < 1 || D < 1 || bs < 1 || (fp8 && (D % kFp8Group))) return RAD_E_SHAPE;
     if (!std::isfinite(scale) || scale <= 0.0f) return RAD_E_INVAL;
 
-    int64_t q_rs = 0, q_hs = 0, o_rs = 0, o_hs = 0;
+    int64_t q_rs = 0, q_hs = 0, o_rs = 0, o_hs = 0, oq_rs = 0, os_rs = 0, qgroup = 0;
     if (!parse_head_mat(q, M, heads, D, &q_rs, &q_hs)) return RAD_E_SHAPE;
     if (!parse_head_mat(out, M, heads, D, &o_rs, &o_hs)) return RAD_E_SHAPE;
+    if (oq) {
+        if (oq->dtype != RAD_I8 || os->dtype != RAD_F32) return RAD_E_DTYPE;
+        if (D % 128 != 0) return RAD_E_SHAPE;
+        const int64_t qcols = heads * D;
+        if (oq->rank == 2) {
+            if (oq->shape[0] < M || oq->shape[1] != qcols || oq->stride[1] != 1 ||
+                oq->stride[0] < qcols)
+                return RAD_E_SHAPE;
+            oq_rs = oq->stride[0];
+        } else if (oq->rank == 3) {
+            if (oq->shape[0] < M || oq->shape[1] != heads || oq->shape[2] != D ||
+                oq->stride[2] != 1 || oq->stride[1] != D || oq->stride[0] < qcols)
+                return RAD_E_SHAPE;
+            oq_rs = oq->stride[0];
+        } else {
+            return RAD_E_SHAPE;
+        }
+        const int64_t sc128 = heads * (D / 128);
+        const int64_t sc256 = (D % 256 == 0) ? heads * (D / 256) : -1;
+        if (os->rank == 2) {
+            if (os->shape[0] < M || os->stride[1] != 1 || os->stride[0] < os->shape[1])
+                return RAD_E_SHAPE;
+            if (os->shape[1] == sc128) qgroup = 128;
+            else if (sc256 > 0 && os->shape[1] == sc256) qgroup = 256;
+            else return RAD_E_SHAPE;
+            os_rs = os->stride[0];
+        } else if (os->rank == 3) {
+            if (os->shape[0] < M || os->shape[1] != heads || os->stride[2] != 1)
+                return RAD_E_SHAPE;
+            if (os->shape[2] == D / 128) qgroup = 128;
+            else if (sc256 > 0 && os->shape[2] == D / 256) qgroup = 256;
+            else return RAD_E_SHAPE;
+            const int64_t ngrp = D / qgroup;
+            if (os->stride[1] != ngrp || os->stride[0] < heads * ngrp) return RAD_E_SHAPE;
+            os_rs = os->stride[0];
+        } else {
+            return RAD_E_SHAPE;
+        }
+    }
     const int64_t groups = 2 * D / kFp8Group;
     const int64_t row = fp8 ? 2 * D + 4 * groups : 2 * D;
     if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
@@ -295,18 +337,31 @@ int ref_mqa_attn_sparse(const RadArgs* a, RadStream) {
         }
         if (rows.empty()) {
             for (int64_t c = 0; c < D; ++c) stt(out, ob + c, 0.0f);
-            continue;
+        } else {
+            float den = 0.0f;
+            std::vector<float> acc((size_t)D, 0.0f);
+            for (size_t i = 0; i < rows.size(); ++i) {
+                const float p = ref_exp(logit[i] - mx);
+                den += p;
+                const float pb = round_dt(q->dtype, p);
+                for (int64_t c = 0; c < D; ++c) acc[(size_t)c] += pb * kv_at(rows[i], D + c);
+            }
+            const float inv = 1.0f / den;
+            for (int64_t c = 0; c < D; ++c) stt(out, ob + c, acc[(size_t)c] * inv);
         }
-        float den = 0.0f;
-        std::vector<float> acc((size_t)D, 0.0f);
-        for (size_t i = 0; i < rows.size(); ++i) {
-            const float p = ref_exp(logit[i] - mx);
-            den += p;
-            const float pb = round_dt(q->dtype, p);
-            for (int64_t c = 0; c < D; ++c) acc[(size_t)c] += pb * kv_at(rows[i], D + c);
+        if (oq) {
+            const int64_t ngrp = D / qgroup;
+            const int64_t oqb = r * oq_rs + h * D;
+            const int64_t osb = r * os_rs + h * ngrp;
+            float hbuf[256];
+            for (int64_t gi = 0; gi < ngrp; ++gi) {
+                for (int64_t i = 0; i < qgroup; ++i) hbuf[i] = ldt(out, ob + gi * qgroup + i);
+                for (int64_t b = 0; b < qgroup; b += 128) fwht(hbuf + b, 128);
+                const float sc = q8_group([&](int64_t i) { return hbuf[i]; }, qgroup, 127.0f, oq,
+                                          oqb + gi * qgroup, 1);
+                stt(os, osb + gi, sc);
+            }
         }
-        const float inv = 1.0f / den;
-        for (int64_t c = 0; c < D; ++c) stt(out, ob + c, acc[(size_t)c] * inv);
     }
     return RAD_OK;
 }

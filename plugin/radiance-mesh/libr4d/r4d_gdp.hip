@@ -4313,7 +4313,9 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
   }
   g.scale = (float)r4d_getf(a, "scale", 1.0);
   g.eps = (float)r4d_getf(a, "l2_eps", 1e-6);
-  g.lower = (float)r4d_getf(a, "lower_bound", -INFINITY);
+  /* Canonical `lower_bound`, with `decay_lower_bound` as the compatible Nano alias so a caller
+   * sending only the alias still gets its decay floor on this kernel. */
+  g.lower = (float)r4d_getf(a, "lower_bound", r4d_getf(a, "decay_lower_bound", -INFINITY));
   if (!std::isfinite(g.scale) || !std::isfinite(g.eps) || g.eps <= 0 || std::isnan(g.lower) ||
       g.lower > 0.0f)
     return R4D_NO(RAD_E_SHAPE);

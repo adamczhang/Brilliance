@@ -2,6 +2,7 @@
 #include "rad_test.h"
 #include "brt/copy_list.h"
 #include "../device/stream_card_scope.h"
+#include "../device/submit_event.h"
 
 namespace {
 using brl::brt::CheckpointCopy;
@@ -271,6 +272,160 @@ TEST(checkpoint_list_success_has_no_stale_error) {
         CHECK(current.detail().empty());
     }
     CHECK_EQ(outer.detail(), std::string("outer"));
+}
+
+/* Finding #4 (2026-12-24): submit_event.h keeps one marker event per stream card, records on the
+ * stream's own card's event, destroys events at process stop while HIP is still loaded, and makes
+ * no HIP call after stop. */
+struct FakeSubmitState {
+    bool halted = false;
+    int stream_card[4] = {0, 1, 0, 1};
+    int create_rc = 0, record_rc = 0;
+    int stream_calls = 0, creates = 0, records = 0, destroys = 0;
+    int created_card[8]{};
+    int recorded_card[8]{};
+    void* recorded_ev[8]{};
+    void* destroyed[8]{};
+};
+template<int Tag>
+struct FakeSubmitApi {
+    inline static FakeSubmitState st;
+    static void reset() { st = FakeSubmitState{}; }
+    static void* stream(int i) { return (void*)(uintptr_t)(0x1000 + i * 16); }
+    static int stream_index(void* s) { return (int)(((uintptr_t)s - 0x1000) / 16); }
+    static bool halted() { return st.halted; }
+    static int stream_device(void* s, int* card) {
+        ++st.stream_calls;
+        const int i = stream_index(s);
+        if (i < 0 || i >= 4) return -1;
+        *card = st.stream_card[i];
+        return 0;
+    }
+    static int create_on(int card, void** out) {
+        ++st.creates;
+        if (st.create_rc != 0) return st.create_rc;
+        if (st.creates <= 8) st.created_card[st.creates - 1] = card;
+        *out = (void*)(uintptr_t)(0x2000 + st.creates * 16);
+        return 0;
+    }
+    static int record(void* ev, void* s) {
+        ++st.records;
+        if (st.record_rc != 0) return st.record_rc;
+        if (st.records <= 8) {
+            st.recorded_ev[st.records - 1] = ev;
+            const int i = stream_index(s);
+            st.recorded_card[st.records - 1] = (i >= 0 && i < 4) ? st.stream_card[i] : -1;
+        }
+        return 0;
+    }
+    static void destroy(void* ev) {
+        ++st.destroys;
+        if (st.destroys <= 8) st.destroyed[st.destroys - 1] = ev;
+    }
+};
+
+TEST(submit_event_uses_each_streams_own_card_event) {
+    using Api = FakeSubmitApi<1>;
+    Api::reset();
+    rad::ThreadSubmitEvents<Api> events;
+    CHECK(events.submit(Api::stream(0)));
+    CHECK(events.submit(Api::stream(1)));
+    CHECK(events.submit(Api::stream(2)));
+    CHECK(events.submit(Api::stream(0)));
+    CHECK_EQ(Api::st.stream_calls, 4);
+    CHECK_EQ(Api::st.creates, 2);
+    CHECK_EQ(Api::st.records, 4);
+    CHECK_EQ(Api::st.created_card[0], 0);
+    CHECK_EQ(Api::st.created_card[1], 1);
+    /* Records 0, 2 and 3 are on card 0 and share its event; record 1 uses card 1's. */
+    CHECK_EQ(Api::st.recorded_card[0], 0);
+    CHECK_EQ(Api::st.recorded_card[1], 1);
+    CHECK_EQ(Api::st.recorded_card[2], 0);
+    CHECK_EQ(Api::st.recorded_card[3], 0);
+    CHECK(Api::st.recorded_ev[0] != Api::st.recorded_ev[1]);
+    CHECK_EQ(Api::st.recorded_ev[0], Api::st.recorded_ev[2]);
+    CHECK_EQ(Api::st.recorded_ev[0], Api::st.recorded_ev[3]);
+}
+
+TEST(submit_event_shutdown_destroys_events_and_blocks_late_hip_calls) {
+    using Api = FakeSubmitApi<2>;
+    Api::reset();
+    {
+        rad::ThreadSubmitEvents<Api> events;
+        CHECK(events.submit(Api::stream(0)));
+        CHECK(events.submit(Api::stream(1)));
+        CHECK_EQ(Api::st.creates, 2);
+        /* Inside its own hook process_stop_requested() already reads true. */
+        Api::st.halted = true;
+        rad::SubmitRegistry<Api>::instance().shutdown();
+        CHECK_EQ(Api::st.destroys, 2);
+        const int stream_calls = Api::st.stream_calls, creates = Api::st.creates,
+                  records = Api::st.records, destroys = Api::st.destroys;
+        CHECK(!events.submit(Api::stream(0)));
+        CHECK_EQ(Api::st.stream_calls, stream_calls);
+        CHECK_EQ(Api::st.creates, creates);
+        CHECK_EQ(Api::st.records, records);
+        CHECK_EQ(Api::st.destroys, destroys);
+        /* A second shutdown is idempotent. */
+        rad::SubmitRegistry<Api>::instance().shutdown();
+        CHECK_EQ(Api::st.destroys, destroys);
+    }
+    /* Thread exit after stop destroys nothing and calls no HIP. */
+    CHECK_EQ(Api::st.destroys, 2);
+    CHECK_EQ(Api::st.records, 2);
+}
+
+TEST(submit_event_thread_exit_destroys_only_while_hip_is_safe) {
+    {
+        using Api = FakeSubmitApi<3>;
+        Api::reset();
+        {
+            rad::ThreadSubmitEvents<Api> events;
+            CHECK(events.submit(Api::stream(0)));
+        }
+        CHECK_EQ(Api::st.creates, 1);
+        CHECK_EQ(Api::st.destroys, 1);
+    }
+    {
+        using Api = FakeSubmitApi<4>;
+        Api::reset();
+        {
+            rad::ThreadSubmitEvents<Api> events;
+            CHECK(events.submit(Api::stream(0)));
+            Api::st.halted = true;
+        }
+        /* After stop begins, thread exit leaves HIP alone. */
+        CHECK_EQ(Api::st.creates, 1);
+        CHECK_EQ(Api::st.destroys, 0);
+    }
+}
+
+TEST(submit_event_attach_refused_after_stop_and_failed_create_retried) {
+    {
+        using Api = FakeSubmitApi<5>;
+        Api::reset();
+        Api::st.halted = true;
+        rad::ThreadSubmitEvents<Api> events;
+        CHECK(!events.submit(Api::stream(0)));
+        CHECK_EQ(Api::st.stream_calls, 0);
+        CHECK_EQ(Api::st.creates, 0);
+        CHECK_EQ(Api::st.records, 0);
+        CHECK_EQ(Api::st.destroys, 0);
+    }
+    {
+        using Api = FakeSubmitApi<6>;
+        Api::reset();
+        rad::ThreadSubmitEvents<Api> events;
+        Api::st.create_rc = 5;
+        CHECK(!events.submit(Api::stream(0)));
+        CHECK_EQ(Api::st.creates, 1);
+        CHECK_EQ(Api::st.records, 0);
+        Api::st.create_rc = 0;
+        CHECK(events.submit(Api::stream(0)));
+        CHECK_EQ(Api::st.creates, 2);
+        CHECK_EQ(Api::st.records, 1);
+        CHECK_EQ(Api::st.destroys, 0);
+    }
 }
 }  // namespace
 

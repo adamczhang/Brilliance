@@ -171,6 +171,14 @@ TEST(every_built_plugin_dlopens_eagerly_with_rtld_now) {
                 if (pi) {
                     CHECK(pi->name != nullptr && pi->name[0] != '\0');
                     CHECK(pi->version != nullptr && pi->version[0] != '\0');
+#ifdef RAD_TEST_GFX12_TARGETS
+                    const std::string stem = entry.path().stem().string();
+                    if (stem == "loopk" || stem == "libr4d_heph" || stem == "libr4d_bailing" ||
+                        stem == "libr4d_hy4flash" || stem == "libr4d_museglimmer") {
+                        CHECK_EQ(std::string(pi->build_target ? pi->build_target : ""),
+                                 std::string(RAD_TEST_GFX12_TARGETS));
+                    }
+#endif
                 }
             }
             dlclose(h);

@@ -771,6 +771,7 @@ struct GateQuant {
      * library declares it and it resolves (E4M3 codes), or as one `swiglu_clamped_had_quant_i8g`
      * (rotated int8 codes, the GLM plugin's). Byte-identical to the pair either way. */
     bool fuse_clamped = false;
+    bool token_fp8 = false;   /* clamped product quantised over a whole unrotated W4A8 row */
     bool clamped_fused = false;
     /* Set before declare: the same for rotated int8 codes (`a.q8_fed` with `a.q8_rot`, a rotated
      * int8 down projection's input): one `swiglu_clamped_had_quant_i8g` where a loaded library
@@ -1065,7 +1066,8 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
         if (!bf16) {
             if (!a.cq() || !a.cs()) return RAD_E_INVAL;
             const char* qn = hi8 ? "had_quant_act_i8g" : a.q8_fed ? "quant_act_i8g"
-                           : rot ? "had_quant_act_fp8" : "quant_act_fp8";
+                           : rot ? "had_quant_act_fp8" : token_fp8 ? "quant_act_fp8_token"
+                           : "quant_act_fp8";
             op_quant =
                 (hi8 || (rot && !a.q8_fed)) && g.chain_q8   /* the chained row (Geom::chain_q8) */
                     ? rw(b,

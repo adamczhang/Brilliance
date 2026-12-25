@@ -167,7 +167,7 @@ bool vec_of(const RadTensor* t, int64_t n) {
 const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL, "loopk", "0.1.0",
     "Looped Qwen4-Exp adapter: workspace-entry norms and state mix, column scale / copy, one-launch "
-    "LoRA site and expand, v4's RMS-matched update", "gfx1201",
+    "LoRA site and expand, v4's RMS-matched update", LOOPK_BUILD_TARGET,
 };
 
 }  /* namespace */

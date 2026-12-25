@@ -131,6 +131,15 @@ TEST(the_jobs_abort_opens_every_wait) {
     std::vector<Meeting*> m(2, nullptr);
     ranks(2, [&](int r) { CHECK_EQ(join(&m[(size_t)r], "test", "gate", 0, 2, r, k, 256, 256, 4, kHost), RAD_OK); });
     REQUIRE(m[0] && m[1]);
+    // 16 blocks, three arrays and a 64-byte link wake region. A matching flag
+    // alone must never signal abort, even across sequence wrap.
+    auto* flags = (unsigned*)m[0]->flags(0);
+    auto* marker = flags + 3 * 16 + 1;
+    flags[2] = flags[18] = ktq_ar::gate;
+    CHECK(!ktq_ar::aborted(marker));
+    CHECK(ktq_ar::waiting(flags[2], 0x80000000u, marker));
+    CHECK(ktq_ar::waiting(0xffffffffu, 0u, marker));
+    CHECK(!ktq_ar::waiting(0u, 0xffffffffu, marker));
     int late = RAD_OK;
     std::thread waiting([&] {
         Meeting* x = nullptr;
@@ -139,6 +148,9 @@ TEST(the_jobs_abort_opens_every_wait) {
     });
     const auto t0 = std::chrono::steady_clock::now();
     CHECK(open_gates() > 0);
+    CHECK(ktq_ar::aborted(marker));
+    CHECK(!ktq_ar::waiting(flags[2], 0x80000000u, marker));
+    CHECK(!ktq_ar::waiting(flags[2], 0x80000000u, flags));  // N-rank self flag
     waiting.join();
     CHECK_EQ(late, RAD_E_STATE);
     CHECK(seconds(t0) < 10.0);

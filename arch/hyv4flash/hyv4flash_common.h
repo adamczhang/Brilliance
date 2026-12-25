@@ -29,6 +29,7 @@ struct AttnGeom {
 };
 
 struct Shape {
+    bool hy41_int4 = false;  /* Tencent's mixed INT4/FP8 import, preserved in the container */
     int64_t n_layer = 0, n_embd = 0, n_vocab = 0, hc = 0;
     int64_t q_lora = 0, kv_lora = 0;
     AttnGeom sparse{}, sliding{};
@@ -77,7 +78,7 @@ struct Shape {
      * heads are whole and contiguous a rank (q_nope, q_rope, kv_b, attn_gate and the sinks by
      * rows, attn_output by columns); the dense MLP and the shared expert split their width evenly;
      * the routed experts are either whole a rank (`experts_whole`: experts [expert_base,
-     * expert_base + n_expert_r), for bf16 experts and calibration) or a slice of every expert's
+     * expert_base + n_expert_r), for Hy4.1 INT4, bf16 and calibration) or a slice of every expert's
      * width (n_ff_exp_r, the quantised serving form). Everything else is replicated. The geometry
      * above stays the model's: the drafter and the tower are declared whole. */
     int world = 1, rank = 0;
@@ -239,14 +240,28 @@ inline RadOperand rope_pos_of(const Shape& s, const RadBatch* batch, int64_t T) 
  * int8 and its f32 scales, declared at the first one of that K (`Codes`, one a builder; a pair is
  * read at its declared width, so linears of different K cannot share one). Each linear decides
  * by its own encoding (`Lin`), so a bf16 container declares exactly what it did before and any
- * mix of bf16 and int8 linears is served. Other quantised forms (block fp8 or MXFP4, which read
- * E4M3 codes a producer would have to write) are refused by name. */
+ * mix of bf16 and int8 linears is served. Hy4.1's three block-FP8 attention projections use
+ * separate E4M3 scratch, also shared by width, with a fresh quantisation before each GEMM. */
 struct Codes {
     RadBuilder* b = nullptr;
     Names* nm = nullptr;
     int64_t rows = 0;
     struct Pair { int64_t k = 0, g8 = 0; std::string tag; rad_buf q8 = 0, s8 = 0; };
     std::vector<Pair> pairs;
+    struct FP8Pair { int64_t k; ActQ a; };
+    std::vector<FP8Pair> fp8_pairs;
+    int fp8_input(const Geom& g, int64_t k, rad_buf x, ActQ& a) {
+        for (const auto& p : fp8_pairs)
+            if (p.k == k) {
+                a = p.a;
+                a.x = x;
+                return RAD_OK;
+            }
+        RAD_ARCH_TRY(a.declare_qs(b, *nm, g, nm->f("attn_fp8.%lld", (long long)k), k, rows));
+        fp8_pairs.push_back({ k, a });
+        a.x = x;
+        return RAD_OK;
+    }
     int n_linear = 0;              /* int8 linears reading a pair */
     int n_fed = 0;                 /* of them, those reading codes another op wrote (Lin::feed) */
     /* The pair at width `k` and scale group `g8` (128, IQ8R 256), declared on first use. A `tag`
@@ -388,6 +403,9 @@ inline CodeForm code_form(RadBuilder* b, const char* wn) {
 /* A trunk linear: LinearQ at the encoding its weight is stored in (a plain bf16 GEMM, or the
  * int8 forms above over the rank's scratch pair), with LinearQ's declare and step. */
 struct Lin : LinearQ {
+    bool block_fp8 = false;   /* Hy4.1 attention and draft projections */
+    bool token_fp8 = false;   /* shared scale across a whole draft input row */
+    QuantAct fp8_quant{};
     rad_buf q8 = 0, s8 = 0;
     int64_t g8 = RAD_SCALE_GROUP;
     CodeForm form{};
@@ -447,6 +465,33 @@ struct Lin : LinearQ {
         Geom gl = g;
         gl.w_bf16 = plain;
         fed = false;
+        if (block_fp8) {
+            const auto expected = rad_enc_affine(RAD_F8E4M3, RAD_BF16, RAD_SCALE_GROUP,
+                                                  RAD_SCALE_GROUP);
+            if (!known || !rad_enc_equal(&e, &expected)) {
+                fprintf(stderr, "radiance: hyv4flash: Hy4.1 requires E4M3 with BF16 scales "
+                                "per 128x128 block for '%s'\n", wn);
+                return RAD_E_DTYPE;
+            }
+            Codes* c = codes_of(b);
+            if (!c) return RAD_E_INVAL;
+            gl.native_fp = true;
+            ActQ input{};
+            RAD_ARCH_TRY(c->fp8_input(gl, n_in, a.x, input));
+            if (token_fp8) {
+                fp8_quant.a = input;
+                fp8_quant.n = n_in;
+                fp8_quant.op = decl_quant_act_ex(b, "quant_act_fp8_token", gl.max_tok, n_in,
+                                                 128, gl.dtype, false, a.x, input.q, input.s);
+                if (!fp8_quant.op) return RAD_E_INVAL;
+            } else if (a.q && a.q == input.q && a.s == input.s)
+                fp8_quant.a = input;  // fused norm already wrote these codes
+            else
+                RAD_ARCH_TRY(fp8_quant.declare(b, gl, input, n_in));
+            RAD_ARCH_TRY(LinearQ::declare(b, nm, gl, base, n_out, n_in, shard, grp, src, input, y,
+                                          max_rows, row_parts, span_lo, span_hi));
+            return op ? RAD_OK : RAD_E_INVAL;
+        }
         if (!plain) {
             if (!linear_is_w8(e) && !linear_is_w8h(e) && !linear_is_wnh(e)) {
                 char en[256];
@@ -536,6 +581,10 @@ struct Lin : LinearQ {
     }
     void step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_t r0 = 0, int64_t rows = 0,
               int64_t y0 = -1, bool codes_ready = false) const {
+        if (block_fp8) {
+            fp8_quant.step_n(c, T, r0, rows);
+            return LinearQ::step(c, fp8_quant.a, y, T, r0, rows, y0);
+        }
         const int64_t n = rows > 0 || !T ? rows : T - r0;
         /* The pair's second Lin: within the band the first Lin's launch writes this product. */
         if (dual_mate && n <= kDualMaxM) return;

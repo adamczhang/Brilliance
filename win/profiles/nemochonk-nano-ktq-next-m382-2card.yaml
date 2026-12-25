@@ -1,0 +1,50 @@
+# Brilliance profile: NemoChonk Nano 95B-A7B Preview KTQ V1-Next M382 with MTP
+# 2 x 32 GiB RDNA4. HEPH routed experts, vision tower in host RAM.
+# WHT6 compresses large transfers between cards. Use tp-wire: exact for full precision.
+# Mistral 5 Ecosystem Open-Weight License. See docs/NEMOCHONK.md.
+# SHA-256 781ccd9639fad69cf0e8db1331471363779013e0d411e18ab523395df273999f
+# brilliance-fetch: ktquant/nemochonk-nano-95B-a7b-preview-ktq 9974d467bb246b76f7f2783e1abf1f70a88e7268 v1-next/nemochonk-nano-95b-a7b-preview-ktq-v1-next-m382.rad
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d_heph,libr4d_nemochonk,nano_r4d,ktqi,spechub,libr4d,libgeneric,libavx,libref
+  process-per-card: false
+memory:
+  gpu-headroom-mib: 1024
+scheduler:
+  load-timeout: 600s
+models:
+  nemochonk-nano-ktq-next-m382:
+    model: D:/models/hf/ktquant/nemochonk-nano-95B-a7b-preview-ktq/v1-next/nemochonk-nano-95b-a7b-preview-ktq-v1-next-m382.rad
+    tp: 2
+    tp-wire: wht6
+    p2p: off
+    placement: all_vram
+    embedding-placement: ram
+    max-model-len: 32768
+    max-num-seqs: 8
+    max-num-batched-tokens: 4096
+    kv-cache-dtype: fp8
+    plugin-options: {nemochonk_ktq: {expert-split: width}, ktqi: {moe-h-a8: on}}
+    num-speculative-tokens: 3
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-max: 4
+    draft-depth-min: 1
+    draft-depth-stop: 0.30
+    draft-depth-load: on
+    draft-suffix: on
+    draft-suffix-max: 5
+    draft-hybrid: off
+    prefill-span: 8
+    prefill-span-pass: step
+    prefill-span-first: on
+    prefill-tail-snapshot: off
+    weight-prefetch: off
+    mm-max-patches: 12100
+    vision-tower-placement: ram
+    temp: 0.7
+    top-p: 0.95
+    reasoning-effort: low
+    reasoning-effort-budgets: {"low":{"max-tokens":128}}

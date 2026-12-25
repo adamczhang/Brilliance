@@ -790,6 +790,7 @@ int r4d_rad_quant_act_i8g(const RadArgs*, RadStream);
 int r4d_rad_had_quant_act_i8g(const RadArgs*, RadStream);
 int r4d_rad_had_quant_act_fp8(const RadArgs*, RadStream);
 int r4d_rad_quant_act_fp8   (const RadArgs*, RadStream);
+int r4d_rad_quant_act_fp8_token(const RadArgs*, RadStream);
 int r4d_rad_quant_act_fp8_grp(const RadArgs*, RadStream);
 int r4d_rad_dequant_fp8     (const RadArgs*, RadStream);
 int r4d_rad_had_quant_act_fp8 (const RadArgs*, RadStream);

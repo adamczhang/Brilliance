@@ -1,10 +1,78 @@
 # radiance-ktq
 
+## ktq-2.13.0-r0.7.8, 2026-12-25
+
+[KTQuant/radiance-ktq](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/src/tag/ktq-2.13.0-r0.7.8)
+at tag object `360d3ff1c4c7d85a7b53f8ed40341d79b83014a3`, commit
+`fb096414ac03af8f3b7a5e671d82fe2584374d4d`. Radiance 2.13.0, ABI 53.
+Apache-2.0 with MIT notices as recorded in NOTICE.
+
+Use the r0.7.7 file map below with the Hy4.1 and HEPH additions. The stable
+DFly2.1 implementation and packed Engram codec now come from this tag.
+Keep the Windows KTQ-only Hy4 claim, mapped-file prefetch and disk placement.
+The two quantizer files still serve only the codec test. Keep the Windows
+loader and one rank per device in the collective tests. V1-Next HEPH remains
+a separate overlay because the stable tag does not ship that decoder.
+
+- `ktqi` reads the scratch generation from host-mapped memory so replaying
+  4,096-token prefills leaves the expert weight pitch intact.
+- Muse Glimmer supports padded KTQ heads and hybrid Trellis projections.
+  Retain the single-card shared BF16 head test.
+- NemoChonk keeps its FP8 draft cache option and BF16 router handling. Both
+  paths were already in the Windows port. Preserve HEPH routing and Pixtral.
+- The other stable architectures, delta libraries, upstream build system,
+  converter recipes, CI and release tooling remain outside the Windows map.
+
+## V1-Next HEPH experts on Windows
+
+From [ktq-2.13.0-r0.0.1-next](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq/commit/c96ac838fdade483a8cc8fbdec51c212ba5324ec),
+take the HEPH D1 record reader, bank, RDNA4 kernels, Nano expert routing
+and tests. Keep the stable architecture set, Hy4.1 changes, padded Muse
+heads and Windows collective handling. The Next tag predates those changes.
+Use 64-bit offsets on Windows, where long has 32 bits. Build the DLL with
+the Brilliance ABI and delay-load hook. The upstream standalone GPU probe
+uses the POSIX loader. Check the two actual operator families on Windows
+by loading M382 with an explicit kernel list and inspecting selection,
+chat and picture results. TP2 uses width splitting and TP4 splits experts.
+
+## Windows plugin review, 2026-12-24
+
+Keep the following local changes when refreshing the bundle.
+
+- Both copies of `r4d_ar_seq.h` and the NemoChonk and Muse Glimmer multi-rank waits
+  use `common/r4d/r4d_ar_abort.h`. On Windows a timeout keeps waiting, as in stock
+  libr4d. Only a job abort opens the gates and lets a mismatched checksum drain.
+  TP2 reserves the second word of the link wake padding for this check. Larger
+  groups use the rank's own unused flag. Keep these words clear in normal operation.
+- Bailing, Hy4 Flash and Muse Glimmer report the configured gfx12 targets through
+  `KTQ_BUILD_TARGET`. The host schema probe defaults to `host`.
+
+## Hy4.1 Flash on Windows, 2026-12-24
+
+The original Windows port used [radiance-ktq](https://git.radiance.stilldeadco.de/ktquant/radiance-ktq) at 9747abe5. Add plugins/hyv4flash_ktq and
+plugins/libr4d_hy4flash from that same tag. Apply Dyluhn's
+[Hy4.1 patch](https://huggingface.co/Dyluhn/Hy4.1-flash-KTQ-3.5bpw-radiance/blob/bbfe74f8c95c39353072cc727fd380566df14641/source/hy41-flash-plugins.patch)
+(SHA-256 c2a4104e9f11d1cc9fbf0f7990204a363a8c56d9ffa478b23ebc644d88c8416e)
+to the architecture, common/ktq_arch, common/ktqimport/include and plugins/ktqi.
+Its two plugins/ktquant/ktq_eblock_quant files build only into the codec round-trip
+test. See NOTICE for attribution. No external binaries are used.
+
+The model keeps the source's empty quantization label. Its first Engram table
+uses ktq_eblock. Use the KTQ claim in that case and leave ordinary Hy4 to the
+native plugin. The Windows gather batches hints through brl_prefetch_ranges.
+Use disk placement so the plugin cannot lock the entire table outside the
+host memory plan. The Windows tests cover the refusal and mapped-file reads.
+The delta library registers dsa_query_i8, hy4_kv_store and its streamed
+variant, hy4_qsa_select and cast_row_topk. Use 64-bit addresses and offsets.
+Radiance 2.13 covers the other rows. The Windows path keeps Brilliance's
+checked all-reduce in single-process and process-per-card modes, followed
+by the plain junction. The upstream peer exchange is omitted.
+
 ## ktq-2.13.0-r0.7.7, 2026-12-23
 
 [keptn42/radiance-ktq](https://codeberg.org/keptn42/radiance-ktq/src/tag/ktq-2.13.0-r0.7.7) at tag
 `ktq-2.13.0-r0.7.7` (tag object `ee645e56`), `9747abe5c3be30357ddd803d462affb33ec116ae` (Radiance v2.13.0,
-ABI 53), Apache-2.0 (exllamav3's trellis code MIT). Every part of this folder is on this tag. Containers are not
+ABI 53), Apache-2.0 (exllamav3's trellis code MIT). This was the base before r0.7.8. Containers are not
 re-converted and no profile changes. It needs Radiance 2.13.0 and does not compile on 2.12.1. A three-way merge of
 `e5c73362..9747abe5` over the file map (59 upstream commits, r0.7.5 and r0.7.6 among them; 155 files
 changed, 83 of them in the map): 44 files taken as upstream's bytes, 17 clean merges and 21 resolved by hand; the
@@ -492,7 +560,7 @@ Brilliance changes to the new plugins, one line each:
   Every GPU test taken or touched here has `TIMEOUT 0`: a ctest timeout ends the process by force, and
   the project's rules forbid ending a GPU process that way (main's precedent, `libr4d_nemochonk`). ktqi's GPU
   tests still carry upstream's timeouts (180-900 s); they are left for a later pass.
-The CMake files of the museglimmer plugins are upstream's, apart from libr4d_museglimmer's GPU-test timeout above. In Brilliance's CMakeLists.txt
+The Muse Glimmer CMake changes cover the GPU-test timeout and build targets. In Brilliance's CMakeLists.txt
 libr4d_bailing follows libr4d_nemochonk, then the museglimmer plugins. `museglimmer_ktq_claim_test` is skipped on Windows like the other
 `ktq_add_claim_test` targets. At r0.7.0 Brilliance's loader discovered `libr4d_museglimmer.dll` by itself:
 its ops were its own names and shadowed none of libr4d's. From r0.7.1 it does not (see above).

@@ -1,0 +1,38 @@
+# Brilliance profile: Pearcenator Hy4.1 Flash IQR-V4 4.66 bpw V2 on four R9700s
+# SHA-256 b8ebcbfe3d47ad499c1ecef85afc82fa1b91dd325a7987030508d4e677a98338
+# brilliance-fetch: Pearcenator/Hy4.1-flash-IQR-V4-4.66bpw-RAD 3a006e789ba65bf03668cd455ec4e477ed02da71 hy41-flash-iqr-v4-4.66bpw.rad
+# brilliance-env: RADIANCE_HY4_JUNCTION=1,RADIANCE_HY4_ENGRAM_EPS=f32,RADIANCE_HY4_INDEXER=fp8,RADIANCE_HY4_PIPE=1,RADIANCE_HY4_PIPE_ATTN=1
+# Native Hy4.1 with DFly2.1. All experts in VRAM, vision in system RAM.
+# Up to 16 active requests share the KV pool. Each request is capped at 64K.
+# FP8 indexer and pipelined prefill can affect token choices. Use
+# -Env RADIANCE_HY4_INDEXER=exact,RADIANCE_HY4_PIPE=0 for the original paths.
+# Warm the file-backed FP8 Engram tables when RAM permits.
+# brilliance-disk-ngram: 164831170560 64680629280
+server:
+  host: 127.0.0.1
+  port: 8000
+  kernels: libr4d,libavx,spechub
+scheduler:
+  load-timeout: 1200s
+models:
+  hy41-flash-iqr:
+    model: D:/models/hf/Pearcenator/Hy4.1-flash-IQR-V4-4.66bpw-RAD/hy41-flash-iqr-v4-4.66bpw.rad
+    tp: 4
+    tp-wire: exact
+    p2p: off
+    placement: all_vram
+    max-model-len: 65536
+    max-num-seqs: 16
+    max-num-batched-tokens: 4096
+    checkpoint-interval: 8192
+    kv-cache-dtype: i8
+    num-speculative-tokens: 4
+    draft-window: fixed
+    draft-coupling: on
+    draft-verify: traversal
+    draft-suffix: on
+    draft-suffix-max: 4
+    ngram-placement: disk
+    ngram-warm: true
+    vision-tower-placement: ram
+    mm-max-patches: 4096

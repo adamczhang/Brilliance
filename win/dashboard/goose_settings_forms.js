@@ -39,8 +39,11 @@ function field(parent, label, { value = "", type = "text", max = 1024, required 
   input.spellcheck = false;
   input.autocomplete = "off";
   input.required = required;
-  if (type === "checkbox") input.checked = value === true;
-  else {
+  if (type === "checkbox") {
+    input.checked = value === true;
+    input.parentElement.className = "extension-toggle";
+    input.parentElement.prepend(input);
+  } else {
     input.value = value;
     input.maxLength = max;
   }
@@ -267,10 +270,31 @@ function providerEditor(parent, item, save, status, close) {
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     const values = read();
-    if (window.confirm("Save " + values.name + " as a provider that connects to " + values.endpoint + "?")) {
+    const trigger = event.submitter || form.querySelector("button[type=submit]");
+    const review = node(form, "dialog", "", "goose-provider-review");
+    review.setAttribute("aria-labelledby", "provider-review-title");
+    node(review, "h2", "Save custom provider").id = "provider-review-title";
+    node(review, "p", "Save " + values.name + " as a provider that connects to " + values.endpoint + "?");
+    const actions = node(review, "div", "", "actions");
+    button(actions, "Cancel", () => review.close()).autofocus = true;
+    button(actions, "OK", () => {
+      review.close("save");
       clearSecrets(form);
       void save("custom-provider-save", values);
-    }
+    }, "primary");
+    // WebView2 may group nested dialogs into a single Escape action.
+    // Dismiss just this review and leave the editor and its draft intact.
+    review.addEventListener("keydown", event => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      review.close();
+    });
+    review.addEventListener("close", () => {
+      review.remove();
+      if (review.returnValue !== "save" && trigger?.isConnected) trigger.focus();
+    }, { once: true });
+    review.showModal();
   });
 }
 
@@ -303,7 +327,6 @@ export function renderSettingsForms(data, persist, status) {
     describeExtension(row, item);
     const actions = node(row, "div", "", "input-row");
     const enabled = field(actions, "Default for new chats", { type: "checkbox", value: item.enabled });
-    if (!item.available) node(row, "p", "The saved Goose CLI path is unavailable. Uninstall and install again to update it.", "hint");
     enabled.addEventListener("change", async () => {
       if (enabled.checked && !window.confirm("Enable for new chats?\n\n" + extensionDetails(item))) {
         enabled.checked = item.enabled;
@@ -331,7 +354,7 @@ export function renderSettingsForms(data, persist, status) {
       continue;
     }
     button(row, "Install", () => {
-      const source = card.source === "cli" ? "the bundled Goose command-line app" : "the bundled Goose engine";
+      const source = card.source === "native" ? "Brilliance Desktop" : "the bundled Goose engine";
       if (window.confirm("Install " + card.name + " from " + source + "? It will start disabled.")) {
         void save("extension-install", { key: card.id });
       }

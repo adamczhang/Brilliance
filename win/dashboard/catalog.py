@@ -259,7 +259,7 @@ VARIANT_WORDS = {
     "wave4": "Wave 4 DSpark", "pearcenator": "Pearcenator prefill with DSpark",
     "pool36": "42 GiB BF16, no recording", "heat36": "42 GiB BF16, recorded experts",
     "cascade": "HC-Cascade (Looper)", "nodraft": "no drafting", "preview": "preview",
-    "m555": "M555 for faster single chats",
+    "m555": "M555", "m595": "M595 v2.2", "iqr": "IQR",
 }
 CARD_WORD = re.compile(r"\d+card")
 # Words that name a feature: a variant carrying one says so even when its family's recommended profile does.
@@ -309,7 +309,7 @@ def family_and_variant(entries, recommendations):
                        if r.get("family")}, key=len, reverse=True)
     # Variant headers can use a vendor prefix or a short name. Match the same
     # model and parameter count by profile stem before falling back to its title.
-    stems = re.compile(r"^(muse-glimmer-1\.5-30b|nemotron-bolt-(?:74b|e4b)|hy4|ling-sante|"
+    stems = re.compile(r"^(muse-glimmer-1\.5-30b|nemotron-bolt-(?:74b|e4b)|hy41|hy4|ling-sante|"
                        r"ernie55|qwen4-35b|nemochonk-(?:nano|flash))(?:-|$)")
     by_stem = {m[1]: re.sub(r",\s*16 GB cards$", "", r["family"])
                for name, r in recommendations.items() if r.get("family") and (m := stems.match(name))}
@@ -317,7 +317,7 @@ def family_and_variant(entries, recommendations):
     for item in entries:
         title = item["title"]
         item["family"] = next((f for f in families if title.casefold().startswith(f.casefold())), title)
-        match = stems.match(item["profile"])
+        match = stems.match(item["profile"].removeprefix("red/"))
         if match and match[1] in by_stem:
             item["family"] = by_stem[match[1]]
         members.setdefault(item["family"], []).append(item)
@@ -334,6 +334,8 @@ def family_and_variant(entries, recommendations):
             elif item["profile"].removeprefix("red/").startswith("nemochonk-flash-pruned-"):
                 quant = "IQ3R GPTQ" if "gptq" in words else "IQ3R-S"
                 label = f"Pruned {quant}" + (" · " + VARIANT_WORDS["b32"] if "b32" in words else "")
+            elif item["profile"] in ("muse-glimmer-1.5-30b-ktq-1card", "muse-glimmer-1.5-30b-ktq-2card"):
+                label = "KTQ · M500" if "1card" in words else "KTQ · H650"
             elif item["profile"] == "deepseek41-4card-pearcenator":
                 label = VARIANT_WORDS["pearcenator"]
             elif item["profile"] != base:
@@ -347,6 +349,12 @@ def family_and_variant(entries, recommendations):
                     lacks = [variant_words(w) for w in stem_words(base)
                              if w.casefold() in FEATURES and w not in words]
                     label = "without " + ", ".join(dict.fromkeys(w for w in lacks if w)) if lacks else ""
+            if item["profile"].startswith("red/") and "b32" in words:
+                # A trimmed variant can share its quantization with the base
+                # while a second trimmed file in the group lacks that word.
+                for word in words:
+                    if re.fullmatch(r"iq\d*r", word) and variant_words(word) not in label:
+                        label = f"{variant_words(word)} · {label}"
             if item["profile"].startswith("red/") and any(
                     other["profile"] == item["profile"][4:] for other in group):
                 label = " · ".join(filter(None, (label, "local test")))
@@ -355,6 +363,9 @@ def family_and_variant(entries, recommendations):
 
 # A profile can be present without a setup recommendation. Only apply the hint to the pinned revision and file.
 BUILTIN_BYTES = {
+    ("33ce285c5efb83f2dd819afb6ad4d589d76ae9ff", "Hy4.1-Flash-INT4-W4A8-FP8-Radiance-DFLY2.rad"): 215406645248,
+    ("3a006e789ba65bf03668cd455ec4e477ed02da71", "hy41-flash-iqr-v4-4.66bpw.rad"): 164831170560,
+    ("bbfe74f8c95c39353072cc727fd380566df14641", "hy41-flash-ktq-m350.rad"): 161565141384,
     ("40b413d454d254c9ee8747bb3e6ec3e3d74af52f", "ornith-1.5-9b-iq8r.rad"): 11501137920,
     ("56f4a30001c89cef3c8cda023dea960d8818c090", "ornith-1.5-35b-a3b-w4a8.rad"): 21203038208,
     ("e1eca628d2c9b855d82e0e402a0f1e2d1c54f49e", "inkling-2-mini-iq4r-v4.rad"): 15496360448,
@@ -362,9 +373,11 @@ BUILTIN_BYTES = {
     ("11bc838b60d36f8c5e60165e7e9f05cba9570017", "nemochonk-nano-iq2r-xl-df2.rad"): 36871710720,
     ("6e0e1ad31e24051eb59482c971890188511fae0e", "nemochonk-flash-422b-pruned-iq3r-gptq.rad"): 177944342528,
     ("16fc920c6f5c94c0a53bae26ee6de13d23841b5d", "muse-glimmer-1.5-30b-ktq-v1-m555-dflash2.rad"): 27466985472,
+    ("a2ace7fe31e40f991c7fb1d3c4606fa56e6c86c4", "muse-glimmer-1.5-30b-ktq-v1-m595-dflash2.rad"): 28646588416,
     ("a9a26d7b790a1c94ff9f315a5e392419c22c1d29", "nemochonk-flash-422b-iq3r-s-pruned.rad"): 172288323584,
     ("50f2f4ff3e0e54f6613e276d434c31243bd34371", "deepseek-v4.1-flash-1214-tp4-phaseb-b5-mxfp4.rad"): 253613703168,
     ("65e6540f35e0cd196385f21a917ae71ea6d92256", "nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad"): 54690541568,
+    ("9974d467bb246b76f7f2783e1abf1f70a88e7268", "v1-next/nemochonk-nano-95b-a7b-preview-ktq-v1-next-m382.rad"): 54287888384,
     ("68675b76221ad90de109982d763fd0b489ea6e60", "nemochonk-flash-422b-a24b-preview-iq8r.rad"): 246696266440,
 }
 
@@ -665,11 +678,19 @@ class Profile:
                 "defaults": {k: options[k] for k in ("tp", "max-model-len", "max-num-seqs") if k in options},
                 "placement": options.get("placement") or None,
             })
-        download_gib = self.download_gib
-        if primary and self.source == "Built-in":
-            size = BUILTIN_BYTES.get((primary["revision"], primary["file"]))
-            if size:
-                download_gib = round(size / 2**30, 2)
+        # Optional fit hint in bytes (container, then tables). No extra model reads during discovery.
+        pinned_size = (BUILTIN_BYTES.get((primary["revision"], primary["file"]))
+                       if primary and self.source == "Built-in" else None)
+        # The Windows KTQ reader always maps packed Engram from disk. It bypasses
+        # the native n-gram placement option and rejects a whole-table RAM lock.
+        if len(entries) == 1 and (options.get("ngram-placement") == "disk" or
+                                  (model == "hy41-flash-ktq" and not options.get("plugin-options"))):
+            hint = re.search(r"^# brilliance-disk-ngram: ([0-9]{1,16}) ([0-9]{1,16})$", text, re.M)
+            container_bytes = detected_bytes if detected_bytes is not None else pinned_size
+            if hint and int(hint[1]) == container_bytes and 0 < int(hint[2]) < container_bytes:
+                entries[0]["disk_ngram_bytes"] = int(hint[2])
+                entries[0]["container_bytes"] = container_bytes
+        download_gib = round(pinned_size / 2**30, 2) if pinned_size else self.download_gib
         pool = None
         prefix = 0
         try:

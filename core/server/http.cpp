@@ -25,6 +25,23 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32) && !defined(RAD_HAVE_VISION_DIGEST)
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+namespace rad::ds41vision {
+bool scope_digest(const std::string& input, unsigned char* dst) noexcept {
+    if (input.size() > UINT32_MAX) return false;
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
+    const auto rc = BCryptHash(alg, nullptr, 0,
+        reinterpret_cast<PUCHAR>(const_cast<char*>(input.data())),
+        static_cast<ULONG>(input.size()), dst, 32);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return rc >= 0;
+}
+}
+#endif
+
 namespace rad {
 namespace server {
 

@@ -1,5 +1,6 @@
 #include "rad_test.h"
 #include "mm/media.h"
+#include "mm/media_budget.h"
 #include "server/request_scope.h"
 #include "vision_cache.h"
 
@@ -114,6 +115,54 @@ TEST(vision_cache_verifies_image_layout_bounds_and_expiry) {
     invalid->embd.resize(invalid->n_rows()*e.n_embd); invalid->cancelled.store(true);
     c.remember(invalid,e,now); REQUIRE(!c.restore(image(1,b),e,now));
 }
+TEST(vision_cache_restore_releases_media_hold_budget) {
+    auto enc = encoder();
+    Cache cache(32u << 20);
+    auto source = image(7);
+    source->embd.resize(source->n_rows() * enc.n_embd, 321);
+    const auto embd = source->embd;
+    const int64_t held_bytes = (int64_t)(source->pixels.size() * sizeof(uint16_t));
+    REQUIRE(held_bytes > 0);
+    cache.remember(source, enc);
+    REQUIRE_EQ(cache.count(), 1u);
+
+    mm::MediaBudgetLimits limits;
+    limits.bytes = 4 * held_bytes;
+    limits.slots = 4;
+    limits.wait_ms = 0;
+    mm::MediaBudget budget(limits);
+
+    auto miss = image(8);
+    REQUIRE(budget.try_acquire(held_bytes, &miss->hold));
+    REQUIRE_EQ(miss->hold.bytes(), held_bytes);
+    REQUIRE(!cache.restore(miss, enc));
+    REQUIRE(!miss->encoded);
+    REQUIRE(miss->pixels.size() * sizeof(uint16_t) == (size_t)held_bytes);
+    REQUIRE_EQ(miss->hold.bytes(), held_bytes);
+    REQUIRE_EQ(budget.used(), held_bytes);
+    miss->hold.reset();
+
+    auto wrong_scope = image(7, b);
+    REQUIRE(budget.try_acquire(held_bytes, &wrong_scope->hold));
+    REQUIRE(!cache.restore(wrong_scope, enc));
+    REQUIRE(!wrong_scope->pixels.empty());
+    REQUIRE_EQ(wrong_scope->hold.bytes(), held_bytes);
+    REQUIRE_EQ(budget.used(), held_bytes);
+    wrong_scope->hold.reset();
+
+    auto hit = image(7);
+    REQUIRE(budget.try_acquire(held_bytes, &hit->hold));
+    REQUIRE_EQ(budget.used(), held_bytes);
+    REQUIRE(cache.restore(hit, enc));
+    CHECK(hit->encoded && hit->seg_done == 1);
+    CHECK(hit->pixels.empty());
+    CHECK(hit->embd == embd);
+    CHECK(!hit->hold);
+    CHECK_EQ(hit->hold.bytes(), 0);
+    CHECK_EQ(budget.used(), 0);
+    hit->hold.reset();
+    CHECK_EQ(budget.used(), 0);
+}
 TEST(vision_cache_round_trips_real_deepseek_processor_output) {
     mm::VisionConfig config;
     config.family = mm::Family::DeepSeek41;
@@ -153,7 +202,78 @@ TEST(vision_cache_round_trips_real_deepseek_processor_output) {
     CHECK(!cache.restore(changed, enc));
 }
 
-#ifdef RAD_HAVE_VISION_DIGEST
+#if defined(RAD_HAVE_VISION_DIGEST) || defined(_WIN32)
+TEST(vision_cache_muse_reuses_complete_rows_only_with_identical_image_and_scope) {
+    mm::VisionConfig config;
+    config.family = mm::Family::MuseGlimmer;
+    config.patch = 14;
+    config.temporal = 2;
+    config.merge = 2;
+    config.max_patches = 16384;
+    config.max_image_tokens = 4096;
+    config.max_frame_rows = 144;
+    config.image_min_pixels = config.video_min_pixels = 28 * 28;
+    config.image_max_pixels = 4096 * 28 * 28;
+    config.video_max_pixels = 144 * 28 * 28;
+    config.min_frames = 2;
+    config.max_frames = 96;
+    config.fps = 2.0;
+    config.tok_start = 91;
+    config.tok_image = 92;
+    config.tok_end = 93;
+    config.tok_video_start = 94;
+    config.tok_video = 95;
+    config.tok_video_end = 96;
+    config.tok_video_sep = 97;
+    mm::Processor processor;
+    REQUIRE_EQ(processor.init(config, [](const std::string&) { return std::vector<int32_t>{1}; }), RAD_OK);
+    mm::Frame frame;
+    frame.w = 224;
+    frame.h = 112;
+    frame.rgb.assign(frame.w * frame.h * 3, 70);
+    std::string why;
+    Connection connection;
+    server::HttpRequest request;
+    request.path = "/v1/chat/completions";
+    request.raw_peer = request.peer = "127.0.0.1:4567";
+    request.body = R"({"model":"glimmer","session_id":"first"})";
+    mm::PromptMedia media;
+    media.items.resize(3);
+    for (auto& p : media.items)
+        REQUIRE_EQ(processor.image_from(frame, &p.item, &why), RAD_OK);
+    mark(media, request);
+    auto original = media.items[0].item, repeat = media.items[1].item, changed = media.items[2].item;
+    REQUIRE(std::get_deleter<Tag>(original));
+    auto enc = encoder();
+    enc.patch_dim = original->patch_dim;
+    enc.span_rows = 0;
+    enc.modalities = RAD_MM_IMAGE | RAD_MM_VIDEO;
+    enc.merge = 4;
+    enc.max_patches = config.max_patches;
+    Cache cache(16u << 20);
+    original->embd.resize(original->n_rows() * enc.n_embd - 1, 23);
+    cache.remember(original, enc);
+    CHECK_EQ(cache.count(), 0u);
+    original->embd.push_back(42);
+    cache.remember(original, enc);
+    REQUIRE_EQ(cache.count(), 1u);
+    changed->pixels[0] ^= 1;
+    CHECK(!cache.restore(changed, enc));
+    changed->pixels[0] ^= 1;
+    changed->expand[1]++;
+    CHECK(!cache.restore(changed, enc));
+    changed->expand[1]--;
+    changed->kind = mm::Kind::Video;
+    CHECK(!cache.restore(changed, enc));
+    changed->kind = mm::Kind::Image;
+    std::get_deleter<Tag>(changed)->scope[0] ^= 1;
+    CHECK(!cache.restore(changed, enc));
+    REQUIRE(cache.restore(repeat, enc));
+    CHECK(repeat->encoded && !repeat->prefix_covered);
+    CHECK(repeat->embd == original->embd);
+    CHECK(repeat->pixels.empty());
+}
+
 TEST(vision_cache_isolates_connections_and_sessions){
     server::HttpRequest req;
     req.path="/v1/chat/completions"; req.raw_peer=req.peer="127.0.0.1:4567";

@@ -491,37 +491,60 @@ function Test-UpdPackage([string]$dir, [string]$ver, [switch]$Hashes) {
     foreach ($rel in $required) {
       if (-not $man.files.$rel) { $bad.Add("$rel is not in MANIFEST.json") }
     }
-    # A flat install can contain locally edited profiles. Recheck executable
-    # content before switching back without rejecting those profile edits.
-    if (-not $Hashes) {
-      foreach ($rel in $man.files.PSObject.Properties.Name) {
-        if ($rel -notmatch '^(bin/|runtime/brt/|dashboard/|libexec/|share/radiance/|serve\.ps1$)') { continue }
-        $p = Join-Path $dir $rel
-        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { $bad.Add("$rel is missing") }
-        elseif ((Get-UpdSha $p) -ne $man.files.$rel) { $bad.Add("$rel does not match MANIFEST.json") }
-        if ($bad.Count -ge 8) { return $bad }
-      }
-    }
   }
   $packageVersion = ConvertTo-UpdVersion $ver
   if ($packageVersion -and (Compare-UpdVersion $packageVersion (ConvertTo-UpdVersion '0.4.3-0')) -ge 0) {
-    foreach ($rel in $UpdSchedulerFiles) {
+    $schedulerFiles = $UpdSchedulerFiles
+    if ($man.goose_scheduler.delivery -eq 'optional') {
+      $schedulerFiles += 'dashboard/goose_cli.py'
+      if ($man.goose_scheduler.runtime -eq 'native-acp') {
+        $schedulerFiles += @('dashboard/goose_cron.py', 'dashboard/goose_schedule_store.py',
+                             'dashboard/goose_scheduled_run.py', 'tools/goose/goose-acp.exe')
+      }
+      if (-not $man.goose_scheduler.launcher_sha256 -or
+          $man.goose_scheduler.launcher_sha256 -ne $man.files.'tools/goose/goose.exe' -or
+          $man.goose_scheduler.executable_sha256 -notmatch '^[0-9a-f]{64}$' -or
+          $man.goose_scheduler.executable_sha256 -eq $man.goose_scheduler.launcher_sha256) {
+        $bad.Add('invalid optional Goose CLI identity')
+      }
+    } elseif ($man.goose_scheduler.delivery -eq 'bundled-acp') {
+      $schedulerFiles += @('dashboard/goose_cron.py', 'dashboard/goose_schedule_store.py', 'dashboard/goose_scheduled_run.py',
+                           'dashboard/goose_native_mcp.py', 'dashboard/goose_memory.py', 'dashboard/goose_tutorial.py',
+                           'tools/goose/goose-acp.exe')
+      if ($man.goose_scheduler.runtime -ne 'native-acp' -or
+          $man.goose_scheduler.launcher_sha256 -notmatch '^[0-9a-f]{64}$' -or
+          $man.goose_scheduler.launcher_sha256 -ne $man.files.'tools/goose/goose.exe' -or
+          ($man.files.PSObject.Properties.Name -contains 'dashboard/goose_cli.py') -or
+          $null -ne $man.goose_scheduler.PSObject.Properties['executable_sha256']) {
+        $bad.Add('invalid bundled ACP scheduler identity')
+      }
+    }
+    foreach ($rel in $schedulerFiles) {
       $p = Join-Path $dir ($rel.Replace('/', '\'))
       if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { $bad.Add("no $rel") }
       elseif (-not $man.files.$rel) { $bad.Add("$rel is not in MANIFEST.json") }
-      elseif (-not $Hashes -and (Get-UpdSha $p) -ne "$($man.files.$rel)") { $bad.Add("$rel does not match MANIFEST.json") }
+    }
+    if ($man.goose_scheduler.delivery -eq 'bundled-acp') {
+      $stub = Join-Path $dir 'tools\goose\goose.exe'
+      if ((Test-Path -LiteralPath $stub -PathType Leaf) -and
+          ((Get-Item -LiteralPath $stub).Length -le 0 -or (Get-Item -LiteralPath $stub).Length -ge 1MB)) {
+        $bad.Add('tools/goose/goose.exe is not the tiny compatibility launcher')
+      }
     }
   }
+  # Verify all shipped code, including separate plugin homes, tools, Python and launchers.
+  # Only rollback allows edited profiles and extra files from a migrated flat install.
+  $listed = @{}
+  foreach ($pr in $man.files.PSObject.Properties) {
+    $rel = $pr.Name.Replace('/', '\')
+    if (-not $Hashes -and $rel -like 'profiles\*') { continue }
+    $listed[$rel.ToLowerInvariant()] = $true
+    $p = Join-Path $dir $rel
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { $bad.Add("$rel is missing") }
+    elseif ((Get-UpdSha $p) -ne "$($pr.Value)") { $bad.Add("$rel does not match MANIFEST.json") }
+    if ($bad.Count -ge 8) { $bad.Add('...'); return $bad }
+  }
   if ($Hashes) {
-    $listed = @{}
-    foreach ($pr in $man.files.PSObject.Properties) {
-      $rel = $pr.Name.Replace('/', '\')
-      $listed[$rel.ToLowerInvariant()] = $true
-      $p = Join-Path $dir $rel
-      if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { $bad.Add("$rel is missing") }
-      elseif ((Get-UpdSha $p) -ne "$($pr.Value)") { $bad.Add("$rel does not match MANIFEST.json") }
-      if ($bad.Count -ge 8) { $bad.Add('...'); return $bad }
-    }
     foreach ($rel in (Get-UpdFiles $dir)) {
       if ($rel -ne 'MANIFEST.json' -and -not $listed.ContainsKey($rel.ToLowerInvariant())) { $bad.Add("$rel is not in MANIFEST.json") }
       if ($bad.Count -ge 8) { $bad.Add('...'); return $bad }
@@ -881,10 +904,24 @@ function Invoke-UpdUpdate($L) {
     catch { throw "another -Update of $root is running" }
   }
   try {
-    if (-not $WhatIf -and $L.Kind -eq 'versioned') {
-      Repair-UpdRoot $root
-      $st = Get-UpdState $root
-      if ($st.cleanup) { Write-Host "update: finishing the first update's clean-up of $root"; Invoke-UpdCleanup $root $st.cleanup; Save-UpdState $root $st.active $st.previous '' }
+    $activeName = $L.Version
+    if ($L.Kind -eq 'versioned') {
+      if (-not $WhatIf) {
+        Repair-UpdRoot $root
+        $st = Get-UpdState $root
+        if ($st.cleanup) { Write-Host "update: finishing the first update's clean-up of $root"; Invoke-UpdCleanup $root $st.cleanup; Save-UpdState $root $st.active $st.previous '' }
+      } else {
+        $st = Get-UpdState $root
+      }
+      # Compare and report against the active version (update-state.json), not the folder this
+      # script runs from: -Update can be started straight from an inactive versions\<old>.
+      $activeName = "$($st.active)"
+      if (-not $activeName -or -not (Test-Path -LiteralPath (Join-Path $root "versions\$activeName\serve.ps1") -PathType Leaf)) {
+        $curMan = Read-UpdJson (Join-Path $root 'current\MANIFEST.json')
+        $activeName = $(if ($curMan -and "$($curMan.brilliance)") { "$($curMan.brilliance)" } else { $L.Version })
+      }
+      $activeCur = Get-UpdInstalledVersion $activeName
+      if ($activeCur) { $cur = $activeCur }
     }
     if ($Rollback) { Invoke-UpdRollback $L; return }
 
@@ -958,11 +995,12 @@ function Invoke-UpdUpdate($L) {
     if ($bad.Count) { Remove-UpdTree $tmp; throw "the package does not hold together ($($bad -join '; ')); refused, nothing was changed" }
     Write-Host "update: unpacked and checked against its MANIFEST.json"
 
+    $prevKeep = $cur.Text
     if ($L.Kind -eq 'flat') {
       Invoke-UpdMigrate $L $newDir $v $tmp
     } else {
       $st = Get-UpdState $root
-      $active = $(if ($st.active) { $st.active } else { $cur.Text })
+      $active = $(if ($st.active -and (Test-Path -LiteralPath (Join-Path $root "versions\$($st.active)\serve.ps1") -PathType Leaf)) { $st.active } else { $activeName })
       $vd = Join-Path $root "versions\$v"
       if ($v -eq $active) { throw "internal: $v is already active" }
       Remove-UpdTree $vd
@@ -971,10 +1009,11 @@ function Invoke-UpdUpdate($L) {
       Save-UpdState $root $v $active ''
       Set-UpdRootLinks $root
       Write-Host "update: switched to $v"
+      $prevKeep = $active
     }
-    Invoke-UpdPrune $root @($v, $cur.Text)
+    Invoke-UpdPrune $root @($v, $prevKeep)
     Remove-UpdTree $tmp
-    Write-Host "update: Brilliance $v is active. -Update -Rollback returns to $($cur.Text)."
+    Write-Host "update: Brilliance $v is active. -Update -Rollback returns to $prevKeep."
   } finally {
     if ($lock) { $lock.Dispose(); Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue }
   }

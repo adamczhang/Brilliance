@@ -20,6 +20,8 @@
 
 using namespace avx;
 
+#include "avx_had.h"
+
 namespace {
 
 constexpr float   kE4m3Max  = 448.0f;
@@ -186,7 +188,10 @@ AVX_KERNEL(mqa_attn_sparse) {
     const RadTensor* slots = rad_arg_in(a, 2);
     const RadTensor* len   = rad_arg_in(a, 3);
     const RadTensor* out   = rad_arg_in(a, 4);
+    const RadTensor* oq    = rad_arg_in(a, 5);
+    const RadTensor* os    = rad_arg_in(a, 6);
     if (!q || !kv || !slots || !len || !out) return RAD_E_INVAL;
+    if ((oq != nullptr) != (os != nullptr)) return RAD_E_INVAL;
     const int64_t M_t = q->rank >= 2 ? q->shape[0] : 0;
     const int64_t M = std::min<int64_t>(M_t, p_int(a, "M", M_t));
     const int64_t heads = p_int(a, "heads", 0), D = p_int(a, "head_dim", 0),
@@ -214,9 +219,48 @@ AVX_KERNEL(mqa_attn_sparse) {
     }
     if (M < 1 || heads < 1 || D < 1 || bs < 1 || (fp8 && (D % kFp8Group))) return RAD_E_SHAPE;
     if (!std::isfinite(scale) || scale <= 0.0f) return RAD_E_INVAL;
-    int64_t q_rs = 0, q_hs = 0, o_rs = 0, o_hs = 0;
+    int64_t q_rs = 0, q_hs = 0, o_rs = 0, o_hs = 0, oq_rs = 0, os_rs = 0, qgroup = 0;
     if (!parse_head_mat(q, M, heads, D, &q_rs, &q_hs)) return RAD_E_SHAPE;
     if (!parse_head_mat(out, M, heads, D, &o_rs, &o_hs)) return RAD_E_SHAPE;
+    if (oq) {
+        if (oq->dtype != RAD_I8 || os->dtype != RAD_F32) return RAD_E_DTYPE;
+        if (D % 128 != 0) return RAD_E_SHAPE;
+        const int64_t qcols = heads * D;
+        if (oq->rank == 2) {
+            if (oq->shape[0] < M || oq->shape[1] != qcols || oq->stride[1] != 1 ||
+                oq->stride[0] < qcols)
+                return RAD_E_SHAPE;
+            oq_rs = oq->stride[0];
+        } else if (oq->rank == 3) {
+            if (oq->shape[0] < M || oq->shape[1] != heads || oq->shape[2] != D ||
+                oq->stride[2] != 1 || oq->stride[1] != D || oq->stride[0] < qcols)
+                return RAD_E_SHAPE;
+            oq_rs = oq->stride[0];
+        } else {
+            return RAD_E_SHAPE;
+        }
+        const int64_t sc128 = heads * (D / 128);
+        const int64_t sc256 = (D % 256 == 0) ? heads * (D / 256) : -1;
+        if (os->rank == 2) {
+            if (os->shape[0] < M || os->stride[1] != 1 || os->stride[0] < os->shape[1])
+                return RAD_E_SHAPE;
+            if (os->shape[1] == sc128) qgroup = 128;
+            else if (sc256 > 0 && os->shape[1] == sc256) qgroup = 256;
+            else return RAD_E_SHAPE;
+            os_rs = os->stride[0];
+        } else if (os->rank == 3) {
+            if (os->shape[0] < M || os->shape[1] != heads || os->stride[2] != 1)
+                return RAD_E_SHAPE;
+            if (os->shape[2] == D / 128) qgroup = 128;
+            else if (sc256 > 0 && os->shape[2] == D / 256) qgroup = 256;
+            else return RAD_E_SHAPE;
+            const int64_t ngrp = D / qgroup;
+            if (os->stride[1] != ngrp || os->stride[0] < heads * ngrp) return RAD_E_SHAPE;
+            os_rs = os->stride[0];
+        } else {
+            return RAD_E_SHAPE;
+        }
+    }
     const int64_t groups = 2 * D / kFp8Group;
     const int64_t row = fp8 ? 2 * D + 4 * groups : 2 * D;
     if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
@@ -285,6 +329,19 @@ AVX_KERNEL(mqa_attn_sparse) {
             for (int64_t c = 0; c < D; ++c) acc[c] *= inv;
         }
         row_from_f32(out->dtype, acc, (void*)byte_at(out->data, out->dtype, ob), D);
+        if (oq) {
+            row_to_f32(out->dtype, byte_at(out->data, out->dtype, ob), acc, D);
+            fwht_row(acc, D, 128);
+            const int64_t ngrp = D / qgroup;
+            int8_t* qp = (int8_t*)oq->data + r * oq_rs + h * D;
+            float*  sp = (float*)os->data + r * os_rs + h * ngrp;
+            for (int64_t gi = 0; gi < ngrp; ++gi) {
+                const float amax = row_amax(acc + gi * qgroup, qgroup);
+                const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
+                cvt_scaled_f32_to_i8(acc + gi * qgroup, 1.0f / sc, qp + gi * qgroup, qgroup);
+                sp[gi] = sc;
+            }
+        }
     }
     return RAD_OK;
 }

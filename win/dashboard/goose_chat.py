@@ -38,18 +38,15 @@ def goose_command(configured, local):
     if configured:
         path = Path(configured).expanduser().resolve()
         if path.is_file() and (os.name != "nt" or path.suffix.lower() == ".exe"):
-            return [str(path)] if path.stem.lower() == "goose-acp" else [str(path), "acp"]
+            return [str(path)] if path.stem.lower() != "goose" else None
         return None
-    for name in ("goose-acp", "goose"):
-        bundled = local / (name + (".exe" if os.name == "nt" else ""))
-        path = str(bundled) if bundled.is_file() else shutil.which(bundled.name)
-        if path:
-            return [path] if name == "goose-acp" else [path, "acp"]
-    return None
+    bundled = local / ("goose-acp.exe" if os.name == "nt" else "goose-acp")
+    path = str(bundled) if bundled.is_file() else shutil.which(bundled.name)
+    return [path] if path else None
 
 
 class GooseChat:
-    def __init__(self, command, root, provider_url, history=None, *, full_cli=None):
+    def __init__(self, command, root, provider_url, history=None):
         self.command = command
         self.root = root
         self.provider_url = provider_url
@@ -61,7 +58,7 @@ class GooseChat:
         self.cleanup_idle = threading.Event()
         self.cleanup_idle.set()
         self.cleanup_requested = False
-        self.settings = GooseSettings(root / "settings", command, full_cli=full_cli)
+        self.settings = GooseSettings(root / "settings", command)
         self.conversation = Conversation(self) if history else None
         self.lock = threading.RLock()
         self.revision = 0
@@ -707,7 +704,9 @@ class Session:
             elif not self.workspace.is_dir():
                 raise GooseError("The working folder no longer exists. Choose another folder and start a new chat.")
             private = self.chat.stores.store(self.store_id)
-            self.chat.settings.prepare()
+            self.chat.settings.prepare_for_chat()
+            if self.resume_id:
+                self.chat.settings.extensions.migrate_session(private, self.resume_id)
             config = safe_config(private)
             # Use Goose's native per-session provider shape. Keeping this value
             # stable also avoids changing the provider while reviewing history.

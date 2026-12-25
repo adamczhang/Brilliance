@@ -59,5 +59,6 @@ struct Package {
 };
 
 Package resolve_package(const fs::path& install_root);
+std::wstring quote(std::wstring_view arg);
 std::wstring command_line(const fs::path& exe, std::initializer_list<std::wstring> args);
 }

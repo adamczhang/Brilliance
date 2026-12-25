@@ -329,6 +329,26 @@ TEST(adaptive_vram_is_a_model_setting) {
     CHECK_EQ(fc.models[0].cfg.gpu_memory_mib, 14336);
 }
 
+TEST(keep_token_accepts_a_scalar_or_an_ordered_list) {
+    const std::string prefix = "models:\n  q:\n    model: /m/q.rad\n    keep-token: ";
+    fleet::FleetConfig fc;
+    REQUIRE_EQ(yload(prefix + "['<td>', '</td>', '<tr>', '</tr>']\n", &fc), RAD_OK);
+    const std::vector<std::string> tokens{"<td>", "</td>", "<tr>", "</tr>"};
+    CHECK(fc.models.at(0).cfg.keep_tokens == tokens);
+    fleet::FleetConfig single;
+    REQUIRE_EQ(yload(prefix + "'<td>'\n", &single), RAD_OK);
+    REQUIRE_EQ(single.models.at(0).cfg.keep_tokens.size(), 1u);
+    CHECK_EQ(single.models.at(0).cfg.keep_tokens.front(), "<td>");
+    fleet::FleetConfig repeated;
+    REQUIRE_EQ(yload(prefix + "['a', 'b', 'a']\n", &repeated), RAD_OK);
+    const std::vector<std::string> ordered{"a", "b", "a"};
+    CHECK(repeated.models.at(0).cfg.keep_tokens == ordered);
+    for (const auto* bad : {"[null]", "['a', null]", "['']", "[['nested']]", "{foo: bar}"}) {
+        fleet::FleetConfig invalid;
+        CHECK(yload(prefix + bad + "\n", &invalid) != RAD_OK);
+    }
+}
+
 TEST(structured_values_are_spelled_for_their_flag) {
     fleet::FleetConfig fc;
     CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n"

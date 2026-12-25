@@ -48,7 +48,7 @@ export function Details({ model, stats }: { model: string; stats: Stats | null }
   if (!g) return <Empty>{error ? "Details are available once the model is loaded" : "Loading"}</Empty>
   const m = g.model ?? {}, c = g.counts ?? {}, e = (info?.engine ?? {}) as Record<string, any>
   const facts: [string, string][] = [
-    ["Architecture", m.arch ?? e.arch ?? "–"], ["Quantization", m.quant ?? "none"], ["Layers", fNum(m.n_layers)], ["Width", fNum(m.n_embd)],
+    ["Architecture", m.arch ?? e.arch ?? "–"], ["Quantization", m.quant || e.quant || "Not specified"], ["Layers", fNum(m.n_layers)], ["Width", fNum(m.n_embd)],
     ["Vocabulary", fNum(m.n_vocab)], ["Context", fNum(info?.server?.max_model_len)], ["Sequences", fNum(m.max_seqs)], ["Accelerators", String(m.world && m.world > 1 ? m.world : 1)],
     ["Ops", fNum(c.ops)], ["Weights", fNum(c.weights)],
   ]

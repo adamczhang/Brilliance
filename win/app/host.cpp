@@ -207,10 +207,15 @@ private:
             return 0;
         case WM_GETMINMAXINFO: {
             const auto size = reinterpret_cast<MINMAXINFO*>(lparam);
-            // The minimum is 390 x 520 DIPs, so the page keeps its narrow layout at any display scale.
+            // A high DPI minimum must never override the work-area clamp in SetWindowPos.
             const auto dpi = window_ ? GetDpiForWindow(window_) : 0;
             size->ptMinTrackSize.x = MulDiv(MinWidthDip, dpi ? dpi : USER_DEFAULT_SCREEN_DPI, USER_DEFAULT_SCREEN_DPI);
             size->ptMinTrackSize.y = MulDiv(MinHeightDip, dpi ? dpi : USER_DEFAULT_SCREEN_DPI, USER_DEFAULT_SCREEN_DPI);
+            RECT work{};
+            if (window_ && work_area(MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST), work)) {
+                size->ptMinTrackSize.x = std::min(size->ptMinTrackSize.x, work.right - work.left);
+                size->ptMinTrackSize.y = std::min(size->ptMinTrackSize.y, work.bottom - work.top);
+            }
             return 0;
         }
         case WM_SIZE:
@@ -399,28 +404,36 @@ private:
         return width >= 390 && height >= 520 && width <= 32000 && height <= 32000;
     }
 
-    void place_initial_window() {
-        RECT bounds{};
-        const bool restored = read_saved_bounds(bounds);
-        if (!restored && !GetWindowRect(window_, &bounds)) return;
-        const auto monitor = restored ? MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST) :
-                                        MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
+    bool work_area(HMONITOR monitor, RECT& work) const {
         MONITORINFO info{};
         info.cbSize = sizeof(info);
-        if (!GetMonitorInfoW(monitor, &info)) return;
-        auto work = info.rcWork;
+        if (!GetMonitorInfoW(monitor, &info)) return false;
+        work = info.rcWork;
 #ifdef D4_TEST_HOOKS
         if (test_window_option(mode_, L"BRILLIANCE_D4_TEST_SMALL_WORK_AREA")) {
             work.right = std::min(work.right, work.left + 1500);
             work.bottom = std::min(work.bottom, work.top + 1000);
         }
 #endif
+        return work.right > work.left && work.bottom > work.top;
+    }
+
+    void place_initial_window() {
+        RECT bounds{};
+        const bool restored = read_saved_bounds(bounds);
+        if (!restored && !GetWindowRect(window_, &bounds)) return;
+        const auto monitor = restored ? MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST) :
+                                        MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
+        RECT work{};
+        if (!work_area(monitor, work)) return;
         const auto window_dpi = GetDpiForWindow(window_);
         const auto dpi = window_dpi ? window_dpi : USER_DEFAULT_SCREEN_DPI;
-        const LONG width = restored ? bounds.right - bounds.left :
-                                      MulDiv(InitialWidthDip, dpi, USER_DEFAULT_SCREEN_DPI);
-        const LONG height = restored ? bounds.bottom - bounds.top :
-                                       MulDiv(InitialHeightDip, dpi, USER_DEFAULT_SCREEN_DPI);
+        const LONG width = restored
+            ? std::max<LONG>(bounds.right - bounds.left, MulDiv(MinWidthDip, dpi, USER_DEFAULT_SCREEN_DPI))
+            : MulDiv(InitialWidthDip, dpi, USER_DEFAULT_SCREEN_DPI);
+        const LONG height = restored
+            ? std::max<LONG>(bounds.bottom - bounds.top, MulDiv(MinHeightDip, dpi, USER_DEFAULT_SCREEN_DPI))
+            : MulDiv(InitialHeightDip, dpi, USER_DEFAULT_SCREEN_DPI);
         const auto w = std::min(width, work.right - work.left);
         const auto h = std::min(height, work.bottom - work.top);
         // Saved bounds are physical pixels for the destination monitor. Moving
@@ -591,7 +604,7 @@ private:
         open_view();
     }
 
-    void drain_failed() {
+    void drain_failed(bool benchmark = false) {
         closing_ = false;
         quit_failed_ = true;
 #ifdef D4_TEST_HOOKS
@@ -601,6 +614,11 @@ private:
 #endif
         trace(package_, mode_, L"DRAIN_FAILED");
         activate();
+        if (benchmark) {
+            status(L"BetterBench is still running.");
+            notify(L"BetterBench is still running. You can quit Brilliance after the run finishes.");
+            return;
+        }
         status(L"Brilliance could not finish shutting down. Close the window to retry.");
         notify(L"Brilliance could not finish shutting down. Review the dashboard log and close again to retry.");
     }
@@ -658,6 +676,7 @@ private:
         for (const auto& message : companion_.messages()) {
             if (message.starts_with("READY ") && !failed_) ready(std::string_view(message).substr(6));
             else if (message == "DRAIN_FAILED" && closing_) drain_failed();
+            else if (message == "BENCHMARK_RUNNING" && closing_) drain_failed(true);
             else if (message == "CONFIRM_DOWNLOAD_CANCEL" && closing_) confirm_download_quit();
             else if (message.starts_with("TRAY 1 ") || message.starts_with("TRAY 0 ")) {
                 if (!closing_) set_background(message[5] == '1', false);

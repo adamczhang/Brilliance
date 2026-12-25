@@ -23,6 +23,7 @@
 #include "ppc/load_share.h"
 #include "rad_plugin.h"
 #if defined(_WIN32)
+#include "os/os.h"
 #include "brt/card_loader_scratch.h"
 #include "brt/card_scratch_slots.h"
 #ifndef RAD_LOADER_INTERNALS_TEST
@@ -1456,8 +1457,20 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
          * locked for every card), and all eight ahead of the first read cost every sweep ~60 ms
          * with the drive idle. */
         auto no_window = [&] {
+#if defined(_WIN32)
+            // A successful plan cannot reserve system commit. Sample at failure, before
+            // teardown releases the pools and changes both readings.
+            const auto mem = os::mem_info();
+            const auto show = [](int64_t b) -> std::string { return b < 0 ? "unknown" : humanb(b); };
+            RAD_ERR("load: no %s pinned staging window (the load needs %d). At failure: "
+                    "available RAM %s, available Windows commit %s of %s, process commit %s",
+                    humanb(window).c_str(), kWin, show(mem.avail).c_str(),
+                    show(mem.commit_avail).c_str(), show(mem.commit_limit).c_str(),
+                    show(os::process_commit()).c_str());
+#else
             RAD_ERR("load: no %s pinned staging window (the load needs %d); free host memory",
                     humanb(window).c_str(), kWin);
+#endif
         };
         const auto pin0 = std::chrono::steady_clock::now();
         for (int b = 0; share && b < share->windows(); ++b) buf[b] = share->window(b);

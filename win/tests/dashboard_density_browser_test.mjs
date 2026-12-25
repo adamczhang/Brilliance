@@ -154,6 +154,8 @@ try {
   assert(command.endsWith(" -Model 'C:\\Bob''s models\\q.rad'"), "the detected file, quoted for PowerShell");
   assert(!(await visible("#start")) && !(await visible("#review-download")) && !(await visible("#launch .load-options")));
   assert.match(await text("#load-blocked"), /^This pipeline profile runs on two GPU pairs/);
+  assert(await evalPage(`${$("#load-blocked")}.getBoundingClientRect().bottom <=
+    ${$("#pipeline-command")}.getBoundingClientRect().top`), "pipeline instructions precede the command");
   assert.equal(await evalPage(`[...${$("#pipeline-command")}.querySelectorAll("button")].map((b) => b.textContent).join()`), "Copy command");
   pass("pipeline-command", command);
 
@@ -183,6 +185,7 @@ try {
   const start = await evalPage(`({ text: ${$("#start")}.textContent, title: ${$("#start")}.title })`);
   assert.equal(start.text, "Load", JSON.stringify(start));
   assert.equal(start.title, "Load MiniCPM5-2B");
+  await wait(async () => await text("#memory-summary") === "Select a GPU to estimate", "automatic GPU hint");
   await evalPage(`${$("#device-picker")}.open = true`);
   await evalPage(`(() => { const input = ${$("#buses")}; input.value = "9"; input.dispatchEvent(new Event("input")); })()`);
   await delay(200);
@@ -658,6 +661,10 @@ try {
   await evalPage($("#bench-use-models") + ".click()");
   await wait(async () => await getValue("#bench-plugin") === "off", "copied patch rechecked");
   assert.equal(await getValue("#bench-model"), alternate);
+  await evalPage(`${$("#bench-file-path")}.open = true`);
+  assert.equal(await evalPage(`${$("#bench-model-status")}.textContent`), alternate);
+  assert.equal(await evalPage(`${$("#bench-model-status")}.getBoundingClientRect().height <= 1`), true,
+    "the full path remains available to the file selector without a duplicate visible line");
   assert.equal(await getValue("#bench-buses"), "9");
   await evalPage("location.hash = '#chat'");
   await wait(async () => (await text("#quick-load-facts")).includes("Other.rad"), "chat names manual file");
@@ -666,7 +673,14 @@ try {
   const chosen = await evalPage("JSON.parse(window.__log.find(r => r.address === '/api/launch').body)");
   assert.deepEqual([chosen.model_path, chosen.plugin, chosen.buses], [alternate, "off", "9"]);
   pass("shared-selection", "explicit file, GPU and patch across Models, BetterBench and Sandbox");
-  await open(historyPatches, "#chat");
+  // A detected variant listed first must not supply the label for another variant's load.
+  await open({ ...historyPatches, "/api/catalog": `c => {
+    c = (${detected})(c);
+    const mini = c.profiles.find(p => p.profile === "minicpm5-2b-1card");
+    mini.recommended = true;
+    c.profiles.unshift({ ...mini, title: "MiniCPM alternate", profile: "mini-alt", recommended: false });
+    return c;
+  }` }, "#chat");
   await wait(() => evalPage(`document.querySelectorAll('[data-sandbox-mount="recent"] button').length === 2`), "recent chats");
   const chip = await evalPage(`(() => { const b = document.querySelector('[data-sandbox-mount="recent"] button');
     return { first: b.firstElementChild?.className, text: b.textContent, title: b.title }; })()`);
@@ -698,6 +712,18 @@ try {
   assert.deepEqual(await evalPage("Array.from(document.querySelector('#chat-model').options, o => o.value)"), ["minicpm5-2b"]);
   assert.equal(await evalPage("location.hash"), "#chat");
   pass("history-load-continue", `launch ${launched.profile}, then resume ${resumed.id}`);
+
+  await open({
+    "/api/goose/schedules": "fake:() => ({ runtime: { available: true }, jobs: [], timezone: 'UTC' })",
+    "/api/goose/schedules/provider-access": "fake:() => ({ providers: [] })",
+  }, "#recipes");
+  const access = '[data-recipes-mount="schedules"] > .panel-head .secondary';
+  await wait(() => evalPage(`${$(access)}?.disabled === false`), "provider access button");
+  await evalPage(`${$(access)}.click()`);
+  const providers = 'dialog[aria-label="Scheduled provider access"]';
+  await wait(() => visible(providers + " li"), "empty provider list");
+  assert(await evalPage(`${$(providers + " button")}.getBoundingClientRect().top -
+    ${$(providers + " li")}.getBoundingClientRect().bottom >= 6`), "space above provider Close button");
 
   // Hold readiness until a different session is streaming and has a pending file.
   await open(historyPatches, "#chat");

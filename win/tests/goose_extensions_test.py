@@ -1,6 +1,8 @@
 """Stage 5 regression checks using mocked ACP, stdio MCP and HTTP MCP."""
 
 import json
+import sqlite3
+from contextlib import closing
 import sys
 import tempfile
 import threading
@@ -10,7 +12,9 @@ from pathlib import Path
 
 from goose_foundation_test import COMMAND, wait_for
 from goose_chat import GooseChat
-from goose_extensions import validate_extension
+from goose_extensions import CATALOG, GooseExtensions, validate_extension
+from goose_recipe_runs import reviewed_extensions
+from goose_schedules import unattended_extensions
 from history import History
 
 
@@ -40,9 +44,7 @@ class ExtensionTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
-        self.cli = None
-        self.chat = GooseChat(COMMAND, self.root / "goose", "http://127.0.0.1:1", History(self.root),
-                              full_cli=lambda: self.cli)
+        self.chat = GooseChat(COMMAND, self.root / "goose", "http://127.0.0.1:1", History(self.root))
         self.addCleanup(self.chat.shutdown)
         self.settings = self.chat.settings
 
@@ -63,15 +65,13 @@ class ExtensionTests(unittest.TestCase):
     def test_catalog_defaults_live_and_reopen(self):
         cards = {row["id"]: row for row in self.snapshot()["catalog"]}
         self.assertTrue(cards["todo"]["available"])
-        self.assertFalse(cards["memory"]["available"])
-        with self.assertRaisesRegex(ValueError, "unavailable"):
-            self.settings_update("extension-install", key="memory")
-        self.cli = self.root / "mock package" / "tools" / "goose" / "goose.exe"
+        self.assertTrue(cards["memory"]["available"])
+        self.assertTrue(cards["tutorial"]["available"])
         self.settings_update("extension-install", key="memory")
         memory = next(row for row in self.snapshot()["extensions"] if row["key"] == "memory")
         self.assertFalse(memory["enabled"])
-        self.assertEqual(memory["args"], ["mcp", "memory"])
-        self.assertEqual(memory["command"], str(self.cli))
+        self.assertEqual(memory["args"][-2], "memory")
+        self.assertEqual(memory["command"], sys.executable)
         session = self.begin()
         self.assertNotIn("memory", [row["key"] for row in self.chat.extension_action(session)["active"]])
         active = self.add(session, "memory")["active"]
@@ -94,6 +94,175 @@ class ExtensionTests(unittest.TestCase):
         self.assertIn("memory", [row["key"] for row in self.chat.extension_action(new_chat)["active"]])
         self.settings_update("extension", key="memory", enabled=False)
         self.assertIn("memory", [row["key"] for row in self.chat.extension_action(new_chat)["active"]])
+
+    def test_reviewed_recipe_uses_native_tools_but_schedules_stay_restricted(self):
+        for key in ("memory", "tutorial"):
+            recipe = {"extensions": [{"type": "builtin", "name": key}]}
+            wire, names = reviewed_extensions(recipe, self.settings)
+            self.assertEqual(names, {key})
+            server = wire[0]["server"]
+            self.assertEqual(server["command"], sys.executable)
+            self.assertEqual(server["args"], self.settings.extensions.native_command(key)["args"])
+            self.assertTrue(wire[0]["bundled"])
+            with self.assertRaisesRegex(ValueError, "Todo"):
+                unattended_extensions(recipe)
+
+    def test_rebind_history_is_scoped_and_idempotent(self):
+        extensions = self.settings.extensions
+        path = self.root / "data/sessions/sessions.db"
+        path.parent.mkdir(parents=True)
+        saved = dict(type="stdio", name="memory", bundled=True, timeout=17,
+                     cmd=str(self.root / "old/goose.exe"), args=["mcp", "memory"])
+        custom = {**saved, "bundled": False}
+        payload = {"enabled_extensions.v0": {"extensions": [saved, custom]}, "unrelated": {"keep": 1}}
+        original = json.dumps(payload)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE sessions(id TEXT PRIMARY KEY,extension_data TEXT,description TEXT)")
+            db.executemany("INSERT INTO sessions VALUES(?,?,?)",
+                           [(key, original, "Keep") for key in ("a", "b")])
+        for _ in range(2):
+            extensions.migrate_session(self.root, "a")
+        with closing(sqlite3.connect(path)) as db:
+            first, second = db.execute("SELECT * FROM sessions ORDER BY id").fetchall()
+        self.assertEqual(second, ("b", original, "Keep"))
+        saved.update(extensions.native_command("memory"))
+        self.assertEqual(first[2], "Keep")
+        self.assertEqual(json.loads(first[1]), payload)
+
+    def test_rebind_only_bundled_extensions_and_keep_enablement(self):
+        self.settings.prepare()
+        raw = json.loads(self.settings.config.read_bytes())
+        extensions = raw["extensions"]
+        for key in ("memory", "tutorial", "custom"):
+            extensions[key] = dict(type="stdio", name=key, args=["mcp", key],
+                                   cmd=str(self.root / "old/goose.exe"), enabled=key == "memory",
+                                   bundled=key != "custom", timeout=25)
+        self.settings.config.write_text(json.dumps(raw), encoding="utf8")
+        self.settings.prepare_for_chat()
+        updated = json.loads(self.settings.config.read_bytes())["extensions"]
+        for key in ("memory", "tutorial"):
+            self.assertEqual(updated[key], {**extensions[key], **self.settings.extensions.native_command(key)})
+        self.assertEqual(updated["custom"], extensions["custom"])
+        updated["memory"]["args"][3] = str(self.root / "old/goose_native_mcp.py")
+        updated["tutorial"]["bundled"] = False
+        updated["tutorial"]["args"] = ["mcp", "tutorial"]
+        updated["tutorial"]["cmd"] = str(self.root / "custom/goose.exe")
+        self.settings.config.write_text(json.dumps({**raw, "extensions": updated}), encoding="utf8")
+        self.settings.prepare_for_chat()
+        again = json.loads(self.settings.config.read_bytes())["extensions"]
+        self.assertEqual(again["tutorial"], updated["tutorial"])
+        self.assertEqual(again["memory"]["args"], self.settings.extensions.native_command("memory")["args"])
+
+    def test_rebind_capitalized_names_and_goose_exe_case(self):
+        extensions = self.settings.extensions
+        memory_native = extensions.native_command("memory")
+        tutorial_native = extensions.native_command("tutorial")
+        legacy_memory = dict(type="stdio", name="Memory", bundled=True, enabled=True, timeout=41,
+                             cmd=str(self.root / "old" / "GoOsE.eXe"), args=["mcp", "Memory"])
+        legacy_tutorial = dict(type="stdio", name="Tutorial", bundled=True, enabled=False, timeout=32,
+                               cmd=str(self.root / "old" / "Goose.exe"), args=["mcp", "Tutorial"])
+        ours_memory = dict(type="stdio", name="Memory", bundled=True, enabled=True,
+                           cmd=str(self.root / "old-python.exe"),
+                           args=["-I", "-B", "-u", str(self.root / "old" / "Goose_Native_MCP.py"), "Memory",
+                                 str(self.root / "old-global")])
+        unbundled = {**legacy_memory, "bundled": False, "cmd": str(self.root / "old" / "Goose.exe")}
+        custom_cmd = {**legacy_memory, "cmd": str(self.root / "wrapper.exe"), "args": ["--serve"]}
+        lookalike = {**legacy_memory, "name": "memory-notes", "args": ["mcp", "memory-notes"]}
+        untouched = [unbundled, custom_cmd, lookalike]
+        untouched_before = json.loads(json.dumps(untouched))
+        batch = [legacy_memory, legacy_tutorial, ours_memory, *(item.copy() for item in untouched)]
+        self.assertTrue(extensions.rebind(batch))
+        self.assertEqual(legacy_memory, {**memory_native, "name": "Memory", "bundled": True,
+                                         "enabled": True, "timeout": 41})
+        self.assertEqual(legacy_tutorial, {**tutorial_native, "name": "Tutorial", "bundled": True,
+                                           "enabled": False, "timeout": 32})
+        self.assertEqual(ours_memory, {**memory_native, "name": "Memory", "bundled": True, "enabled": True})
+        self.assertEqual(batch[3:], untouched_before)
+        self.assertFalse(extensions.rebind(batch))
+
+        path = self.root / "data/sessions/sessions.db"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        session_legacy = dict(type="stdio", name="Memory", bundled=True, enabled=True,
+                              cmd=str(self.root / "old" / "gOoSe.ExE"), args=["mcp", "Memory"])
+        session_custom = {**session_legacy, "bundled": False}
+        payload = {"enabled_extensions.v0": {"extensions": [session_legacy, session_custom]}, "other": [1, 2]}
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE sessions(id TEXT PRIMARY KEY,extension_data TEXT)")
+            db.execute("INSERT INTO sessions VALUES(?,?)", ("cap", json.dumps(payload)))
+        extensions.migrate_session(self.root, "cap")
+        with closing(sqlite3.connect(path)) as db:
+            saved = json.loads(db.execute("SELECT extension_data FROM sessions WHERE id='cap'").fetchone()[0])
+        expected_item = {**memory_native, "name": "Memory", "bundled": True, "enabled": True}
+        self.assertEqual(saved, {"enabled_extensions.v0": {"extensions": [expected_item, session_custom]}, "other": [1, 2]})
+
+    def test_capitalized_config_upgrade_keeps_settings_and_current_descriptions(self):
+        self.settings.prepare()
+        extensions = self.settings.extensions
+        config = json.loads(self.settings.config.read_bytes())
+        config["extensions"] = {
+            "Memory": dict(type="stdio", name="Memory", bundled=True, enabled=True, timeout=42,
+                           cmd=str(self.root / "old" / "GoOsE.eXe"), args=["mcp", "Memory"],
+                           description="Outdated memory description", user_extra={"keep": True}),
+            "Tutorial": {**extensions.native_command("tutorial"), "name": "Tutorial", "bundled": True,
+                         "enabled": False, "timeout": 31, "description": "Outdated tutorial description"},
+            "custom": dict(type="stdio", name="custom", bundled=False, enabled=True, timeout=15,
+                           cmd=sys.executable, args=["-c", "pass"], description="My custom tool"),
+        }
+        self.settings.config.write_text(json.dumps(config), encoding="utf-8")
+        self.settings.prepare_for_chat()
+
+        saved = json.loads(self.settings.config.read_bytes())["extensions"]
+        for key in ("Memory", "Tutorial"):
+            self.assertEqual(saved[key]["cmd"], sys.executable)
+            self.assertEqual(saved[key]["args"], extensions.native_command(key.lower())["args"])
+        self.assertIs(saved["Memory"]["enabled"], True)
+        self.assertEqual(saved["Memory"]["timeout"], 42)
+        self.assertEqual(saved["Memory"]["user_extra"], {"keep": True})
+        self.assertIs(saved["Tutorial"]["enabled"], False)
+        self.assertEqual(saved["Tutorial"]["timeout"], 31)
+        self.assertEqual(saved["custom"], config["extensions"]["custom"])
+
+        rows = {row["key"]: row for row in self.snapshot()["extensions"]}
+        self.assertEqual(set(rows), {"memory", "tutorial", "custom"})
+        self.assertIn("user-wide notes", CATALOG["memory"][1])
+        self.assertEqual(rows["memory"]["description"], CATALOG["memory"][1])
+        self.assertEqual(rows["memory"]["catalog_id"], "memory")
+        self.assertIs(rows["memory"]["enabled"], True)
+        self.assertEqual(rows["tutorial"]["description"], CATALOG["tutorial"][1])
+        self.assertEqual(rows["tutorial"]["catalog_id"], "tutorial")
+        self.assertEqual(rows["custom"]["description"], "My custom tool")
+        self.assertNotIn("catalog_id", rows["custom"])
+
+        self.settings_update("extension", key="memory", enabled=False)
+        saved = json.loads(self.settings.config.read_bytes())["extensions"]
+        self.assertIs(saved["Memory"]["enabled"], False)
+        self.assertEqual(saved["Memory"]["user_extra"], {"keep": True})
+        self.settings_update("extension-remove", key="tutorial")
+        saved = json.loads(self.settings.config.read_bytes())["extensions"]
+        self.assertNotIn("Tutorial", saved)
+        self.assertIn("Memory", saved)
+        self.assertEqual({row["key"] for row in self.snapshot()["extensions"]}, {"memory", "custom"})
+
+    def test_session_entries_normalize_live_keys_and_descriptions(self):
+        class StubAcp:
+            @staticmethod
+            def request(method, params=None, timeout=12):
+                assert method.endswith("session/extensions/list")
+                return {"extensions": [
+                    {"extensionKey": "Memory", "extension": {
+                        "type": "mcp", "bundled": True, "description": "stale note text",
+                        "server": {"type": "stdio", "name": "Memory", "command": "python.exe",
+                                   "args": ["-u", "goose_native_mcp.py", "memory"]}}},
+                    {"extensionKey": "custom-tool", "extension": {
+                        "type": "mcp", "bundled": False, "description": "Custom live description",
+                        "server": {"type": "stdio", "name": "custom-tool", "command": "custom.exe", "args": []}}},
+                ]}
+
+        live = GooseExtensions().session_entries(StubAcp(), "session-1")
+        self.assertEqual(set(live), {"memory", "custom-tool"})
+        self.assertEqual(live["memory"]["name"], "Memory")
+        self.assertEqual(live["memory"]["description"], CATALOG["memory"][1])
+        self.assertEqual(live["custom-tool"]["description"], "Custom live description")
 
     def test_stdio_args_validation_and_activation(self):
         argument = 'hello "quoted" 世界'
