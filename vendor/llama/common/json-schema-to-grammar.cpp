@@ -1451,6 +1451,13 @@ public:
             return "";
         }
 
+        // RADIANCE: a bare boolean `true` is valid JSON Schema for "any value". `false` is
+        // already handled as unsatisfiable above; `true` used to fall through to the
+        // "Unrecognized schema" error and reject the whole request.
+        if (schema.is_boolean()) {
+            return _add_rule(rule_name, _add_primitive("value", PRIMITIVE_RULES.at("value")));
+        }
+
         if (schema.is_object() && schema.contains("not")) {
             if (const auto types = non_null_types(schema)) {
                 std::vector<std::string> rules;
