@@ -65,12 +65,12 @@ $Manifest  = Join-Path $Toolchain 'toolchain.json'
 # an array or as one string split on commas or semicolons (powershell -File joins an array into one
 # comma-joined argument).
 $DefaultTargets = @('gfx1201', 'gfx1200')
-$KnownTargets = $DefaultTargets + @('gfx1100')
+$KnownTargets = $DefaultTargets + @('gfx1101', 'gfx1100')
 function ConvertTo-TargetList([string[]]$Names) {
   $want = @($Names | ForEach-Object { "$_" -split '[,; ]+' } | Where-Object { $_ } | ForEach-Object { $_.Trim().ToLowerInvariant() })
   foreach ($t in $want) { if ($KnownTargets -notcontains $t) { throw "-GpuTarget: '$t' is not one of $($KnownTargets -join ', ')" } }
-  if ($want -contains 'gfx1100' -and ($want -match '^gfx12')) {
-    throw 'Build gfx1100 separately from RDNA4. Use -GpuTarget gfx1100 in a clean checkout.'
+  if ($want -contains 'gfx110' -and ($want -match '^gfx12')) {
+    throw 'Build gfx1100/gfx1101 separately from RDNA4. Use -GpuTarget gfx1100 or gfx1101 in a clean checkout.'
   }
   return @($KnownTargets | Where-Object { $want -contains $_ })
 }
@@ -97,6 +97,7 @@ $RocmVersion = '10.2.0'
 # from the file as downloaded (2026-12-10), the same way as the others.
 $DeviceSha = @{
   gfx1100 = '3b7e70b6ac994570c3167efd1347501c05fdce81a0c1a52b5befd83a4cab13c7'
+  gfx1101 = '4f6d0be252216e5788625591289f2219637a803665e0c15df457ec3a88bd4a85'
   gfx1201 = '1a002f3552287c49886f57afc8868db34603cd7189fd3431256dc7c724e57577'
   gfx1200 = '7f1145898c2c7789c96696dcfa7fba2b94326e97fdbfb677ddc6ac6b11c4d3d0'
 }
@@ -187,6 +188,7 @@ Say-Step 'AMD driver'
 # Installation hints only. HIP supplies the architecture when a device is opened.
 function Get-BrillianceSetupChip([string]$Name) {
   if ($Name -match '\bRX\s*7900(?:\s|XT|GRE|$)') { return 'gfx1100' }
+  if ($Name -match '\bRX\s*7[78]00(?:\s|XT|$)') { return 'gfx1101' }
   if ($Name -match '\bRX\s*9060') { return 'gfx1200' }
   if ($Name -match '\bR9[67]00\b|\bRX\s*9070') { return 'gfx1201' }
 }
