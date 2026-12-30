@@ -7,11 +7,21 @@
 
 # Brilliance 3
 
+> [!IMPORTANT]
+> **In-place upgrades from Brilliance 2 are disabled for v2026.12.30.**
+> [Install Full or Server in a new, empty folder](#2-get-the-package) or
+> [build from source](docs/WINDOWS-CORE.md#building-from-source) in a separate checkout.
+> Do not extract the ZIP over Brilliance 2. You can reuse your existing model files.
+> The December 27 updater may say you’re up to date because it doesn’t recognize
+> the new Full and Server ZIPs. [How to move your settings](#updating)
+
 Run AI models on Windows 11 x64 with AMD Radeon GPUs. Chat in **Desktop**, connect an
 API client, or run a **Server** for other machines on your network. Inference stays on
 your hardware. Download a verified model in the app or open a local `.rad` file.
 
-**[Download for Windows](https://github.com/adamczhang/Brilliance/releases/latest)** ·
+**[Download Brilliance Full for Windows](https://github.com/adamczhang/Brilliance/releases/download/v2026.12.30/Brilliance-2026.12.30-c78c9e9-win64-full.zip)** ·
+[Download Server only](https://github.com/adamczhang/Brilliance/releases/download/v2026.12.30/Brilliance-2026.12.30-c78c9e9-win64-server.zip)
+
 [Choose an edition](#choose-an-edition) · [Install](#installation) · [First chat](#first-chat-in-desktop) ·
 [First API request](#4-start-a-server) · [Get help](#getting-help)
 
@@ -36,7 +46,7 @@ your hardware. Download a verified model in the app or open a local `.rad` file.
 Pick **Full** if you're unsure. Both editions include Python, FFmpeg and an updater.
 **Check the filename ending even when the dates match.** Full and Server are Brilliance 3.
 The [original December 27 release](https://github.com/adamczhang/Brilliance/releases/tag/v2026.12.27) had only `-win64.zip`, a complete Brilliance 2 installation with its own instructions.
-On releases offering Full and Server, leave the plain `-win64.zip` to the Brilliance 2 updater.
+There is no plain `-win64.zip` for v2026.12.30.
 
 ## Status
 
@@ -47,8 +57,8 @@ Brilliance 3 is the product generation. The first line of the extracted `README.
 ## What changed in Brilliance 3
 
 - **Desktop opens on Models.** Its chat client, µPi, handles both ordinary Chat
-  and Agent mode, which can read files in a folder you choose. Keep the old
-  installation for conversations with Goose, the Brilliance 2 chat client.
+  and Agent mode, which can read files in a folder you choose. Keep your old
+  installation if you need your Brilliance 2 chat history.
 - **Desktop and the command line share launch settings.** Standalone Desktop
   can use an existing local Full or Server installation as its engine.
 - **Radiance 2.14.0 and KTQ r0.7.17** are the two [inference providers](win/SUPPORT.md#plugins).
@@ -62,7 +72,7 @@ Brilliance 3 is the product generation. The first line of the extracted `README.
   are separate controls in Desktop. On compatible presets, choose where to store
   experts and whether the engine can change which ones stay in VRAM.
 - **One updater per installation.** Update, repair and roll back the whole edition.
-  Stop all its servers and quit Desktop first. [Migration instructions](#updating)
+  Stop all its servers and quit Desktop first. [Update instructions](#updating)
 
 For the latest presets, measured gains and regressions, see the
 [speed card](win/PERFORMANCE.md#speed-card-measurements). Check
@@ -91,7 +101,7 @@ temporary parts. [Memory planning](win/SUPPORT.md#windows-memory-budget)
 
 ### 2. Get the package
 
-1. Open [Downloads](https://github.com/adamczhang/Brilliance/releases/latest). Under **Assets**, download your edition's ZIP and its matching `.zip.sha256` file into the same folder.
+1. Download the ZIP for [Full or Server](#brilliance-3). Save the matching [Full checksum](https://github.com/adamczhang/Brilliance/releases/download/v2026.12.30/Brilliance-2026.12.30-c78c9e9-win64-full.zip.sha256) or [Server checksum](https://github.com/adamczhang/Brilliance/releases/download/v2026.12.30/Brilliance-2026.12.30-c78c9e9-win64-server.zip.sha256) in the same folder as the ZIP.
 2. Open PowerShell there and paste the whole block. Enter the filename or paste Explorer's **Copy as path** result. Continue only if you see `Verified`.
 
 ```powershell
@@ -321,9 +331,19 @@ backend. Allow more time for generation.
 
 ### Updating
 
-[Update, repair or roll back](win/TROUBLESHOOTING.md#updates-and-recovery).
-Back up your user files first. The Brilliance 2 updater removes older rollback history
-even if you decline Full. To keep it or change editions, extract into a separate folder.
+**Coming from Brilliance 2?** The December 27 updater looks for a single package
+ending in `-win64.zip`. Brilliance 3 ships separate Full and Server ZIPs, so the old
+updater skips v2026.12.30.
+
+Ignore the automatic migration steps in the v2026.12.30 guides. Back up your settings
+and custom profiles, then [install in a fresh folder](win/TROUBLESHOOTING.md#install-in-a-fresh-folder-or-change-editions)
+or [build from source](docs/WINDOWS-CORE.md#building-from-source). Point the new installation
+at your existing models. Copy only your own profiles into `user\profiles` and reapply
+compatible settings. Leave the old program files and rollback folders untouched.
+
+**Already using Brilliance 3?** You can still [update, repair or roll back](win/TROUBLESHOOTING.md#updates-and-recovery)
+within the same edition. To switch between Full and Server, use a separate folder.
+
 Brilliance 3 removed `flashnext-coder-gguf-1card` and its GGUF tools. Check old scripts and saved defaults.
 See [profile changes](win/SUPPORT.md#what-the-december-29-profile-review-established) for Glimmer, DeepSeek, Qwen4 and Sandbox.
 
