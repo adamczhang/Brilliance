@@ -61,7 +61,7 @@ if ($Flavor -eq 'hip') {
   # The engine would still discover those kernels when loading the source tree.
   $chips = $env:BRILLIANCE_GPU_TARGETS -split ';'
   $kernels = Join-Path $build 'radiance_home\kernels'
-  if (($chips -notcontains 'gfx1100' -and (Test-Path -LiteralPath (Join-Path $kernels 'libr3d.dll'))) -or
+  if (($chips -notmatch '^gfx11' -and (Test-Path -LiteralPath (Join-Path $kernels 'libr3d.dll'))) -or
       (-not ($chips -match '^gfx12') -and (Test-Path -LiteralPath (Join-Path $kernels 'libr4d.dll')))) {
     throw "Incompatible kernels remain in $kernels. Move the old build-win\hip folder aside before switching GPU families."
   }
